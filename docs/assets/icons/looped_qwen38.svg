@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0ea5e9"/>
+      <stop offset="0.55" stop-color="#2563eb"/>
+      <stop offset="1" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <clipPath id="tile"><rect width="256" height="256" rx="56"/></clipPath>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="2.5" fill="none">
+    <circle cx="128" cy="128" r="56"/>
+    <circle cx="128" cy="128" r="88"/>
+    <circle cx="128" cy="128" r="120"/>
+  </g>
+  <!-- Recurrent depth loop (two interlocking curved arrows + inner depth ring) -->
+  <g fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 74 118 A 56 56 0 0 1 174 88" stroke-width="18"/>
+    <path d="M 182 138 A 56 56 0 0 1 82 168" stroke-width="18"/>
+    <circle cx="128" cy="128" r="24" stroke-width="10" stroke-opacity="0.6"/>
+  </g>
+  <g fill="#ffffff">
+    <!-- Top-right arrowhead -->
+    <polygon points="184,106 184,66 148,84"/>
+    <!-- Bottom-left arrowhead -->
+    <polygon points="72,150 72,190 108,172"/>
+    <!-- Center latent state dot -->
+    <circle cx="128" cy="128" r="8"/>
+  </g>
+</svg>

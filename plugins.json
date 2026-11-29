@@ -2,6 +2,20 @@
   "kit": "26.11.3",
   "plugins": [
     {
+      "name": "looped_qwen38",
+      "title": "Looped Qwen 3.8 - 27B",
+      "kind": "model",
+      "version": "0.3.4",
+      "summary": "Recurrent-depth Looped Qwen3.8-27B (v3 / v3.1, T=1..4 passes over layers 24-39) with LoopCD-Hidden contrastive decoding, calibrated BF16 MTP drafting, and Prism Bonsai Hadamard support.",
+      "models": [
+        "Qwen3.8-27B (4/6/8-bit or Bonsai 2-bit) + loop_adapter.safetensors from sliderforthewin/Looped-Qwen3.8-27B"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/jasontitus/loopedqwen",
+      "icon": "plugins/looped_qwen38/icon.png"
+    },
+    {
       "name": "sushi_ds41",
       "title": "Sushi - DeepSeek 4.1 Flash",
       "kind": "model",
