@@ -173,16 +173,32 @@ fn quantMode(name: []const u8) ?abi.QuantMode {
 fn quantizationOf(root: std.json.ObjectMap) ?abi.Quant {
     const q = field(root, "quantization") orelse field(root, "quantization_config") orelse return .{};
     if (q != .object) return null;
+    if (field(q.object, "quant_method") != null) return null;
     var out: abi.Quant = .{
         .bits = std.math.cast(u8, int(field(q.object, "bits")) orelse 0) orelse return null,
         .group_size = 64,
         .mode = .affine,
     };
     if (field(q.object, "group_size")) |g| out.group_size = int(g) orelse return null;
-    if (field(q.object, "mode")) |m| if (m == .string) {
+    if (field(q.object, "mode")) |m| {
+        if (m != .string) return null;
         out.mode = quantMode(m.string) orelse return null;
-    };
-    return if (out.bits == 0) .{} else out;
+    }
+    if (out.bits == 0) return .{};
+    switch (out.mode) {
+        .affine => {
+            switch (out.bits) {
+                2, 3, 4, 5, 6, 8 => {},
+                else => return null,
+            }
+            if (out.group_size != 32 and out.group_size != 64 and out.group_size != 128) return null;
+        },
+        .nvfp4 => if (out.bits != 4 or out.group_size != 16) return null,
+        .mxfp4 => if (out.bits != 4 or out.group_size != 32) return null,
+        .mxfp8 => if (out.bits != 8 or out.group_size != 32) return null,
+        else => return null,
+    }
+    return out;
 }
 
 fn readEnvPasses() ?u32 {
@@ -205,7 +221,7 @@ fn readEnvCdOmega() ?f32 {
             const s = std.mem.span(raw);
             if (s.len > 0) {
                 if (std.fmt.parseFloat(f32, s) catch null) |v| {
-                    if (std.math.isFinite(v)) return v;
+                    if (std.math.isFinite(v) and v >= 0.0) return v;
                 }
             }
         }
@@ -240,22 +256,32 @@ fn parseLoop(root: std.json.ObjectMap, cfg: std.json.ObjectMap, n_layers: u32) ?
     if (lobj_val) |lv| {
         if (lv != .object) return null;
         const lo = lv.object;
-        if (int(field(lo, "num_passes"))) |v| lp.num_passes = v;
-        if (int(field(lo, "core_start"))) |v| lp.core_start = v;
-        if (int(field(lo, "core_end"))) |v| lp.core_end = v;
-        if (int(field(lo, "coda_lora_layers"))) |v| lp.coda_lora_layers = v;
-        if (float(field(lo, "lora_alpha"))) |v| lp.lora_alpha = @floatCast(v);
-        if (boolean(field(lo, "mtp_pre_norm"))) |v| lp.mtp_pre_norm = v;
-        if (float(field(lo, "loop_cd_omega"))) |v| {
-            lp.loop_cd_omega = @floatCast(v);
+        if (field(lo, "num_passes")) |v| lp.num_passes = int(v) orelse return null;
+        if (field(lo, "core_start")) |v| lp.core_start = int(v) orelse return null;
+        if (field(lo, "core_end")) |v| lp.core_end = int(v) orelse return null;
+        if (field(lo, "coda_lora_layers")) |v| lp.coda_lora_layers = int(v) orelse return null;
+        if (field(lo, "lora_alpha")) |v| {
+            const f: f32 = @floatCast(float(v) orelse return null);
+            if (!std.math.isFinite(f) or f < 0.0) return null;
+            lp.lora_alpha = f;
+        }
+        if (field(lo, "mtp_pre_norm")) |v| lp.mtp_pre_norm = boolean(v) orelse return null;
+        if (field(lo, "loop_cd_omega")) |v| {
+            const f: f32 = @floatCast(float(v) orelse return null);
+            if (!std.math.isFinite(f) or f < 0.0) return null;
+            lp.loop_cd_omega = f;
             has_explicit_omega = true;
         }
-        if (field(lo, "loop_cd_ref")) |rv| if (rv == .string) {
-            if (std.mem.eql(u8, rv.string, "first")) ref_first = true;
-            if (std.mem.eql(u8, rv.string, "prev")) ref_first = false;
-        };
-        if (int(field(lo, "loop_cd_ref_pass"))) |v| explicit_ref_pass = v;
-        if (boolean(field(lo, "loop_cd_rms_match"))) |v| lp.loop_cd_rms_match = v;
+        if (field(lo, "loop_cd_ref")) |rv| {
+            if (rv != .string) return null;
+            if (std.mem.eql(u8, rv.string, "first")) {
+                ref_first = true;
+            } else if (std.mem.eql(u8, rv.string, "prev")) {
+                ref_first = false;
+            } else return null;
+        }
+        if (field(lo, "loop_cd_ref_pass")) |v| explicit_ref_pass = int(v) orelse return null;
+        if (field(lo, "loop_cd_rms_match")) |v| lp.loop_cd_rms_match = boolean(v) orelse return null;
     }
     if (readEnvPasses()) |override_t| lp.num_passes = override_t;
     if (!has_explicit_omega) {
@@ -323,9 +349,9 @@ fn applySettingsLoopCd(a: std.mem.Allocator, settings_json: []const u8, lp: *Loo
                     if (x != .string) return error.InvalidLoopCd;
                     mode = try parseMode(x.string);
                 } else if (std.mem.eql(u8, k, "omega")) {
-                    const f = float(x) orelse return error.InvalidLoopCd;
+                    const f: f32 = @floatCast(float(x) orelse return error.InvalidLoopCd);
                     if (!std.math.isFinite(f) or f < 0) return error.InvalidLoopCd;
-                    omega = @floatCast(f);
+                    omega = f;
                     tuned = true;
                 } else if (std.mem.eql(u8, k, "ref_pass")) {
                     const rp = int(x) orelse return error.InvalidLoopCd;
@@ -376,15 +402,19 @@ fn parseHadamardBlock(root: std.json.ObjectMap) ?u32 {
     };
     if (field(root, "modules")) |mv| {
         if (mv != .array) return null;
+        var seen: u32 = 0;
         for (mv.array.items) |item| {
             if (item != .object) continue;
-            if (int(field(item.object, "block"))) |b| {
+            if (field(item.object, "block")) |bv| {
+                const b = int(bv) orelse return null;
                 if (b > 0) {
                     if (b < 16 or !std.math.isPowerOfTwo(b)) return null;
-                    return b;
+                    if (seen != 0 and seen != b) return null;
+                    seen = b;
                 }
             }
         }
+        return seen;
     }
     return 0;
 }
@@ -404,11 +434,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const is_qwen35 = std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text");
     const is_prism = std.mem.eql(u8, mt, "prism_hadamard_qwen35");
     if (!is_own_type and !is_qwen35 and !is_prism) return unsupported("unsupported model_type");
-    if (!is_own_type and !dir.has("loop_adapter.safetensors") and field(root, "looped_qwen") == null) {
-        return unsupported("not a looped_qwen pack");
-    }
 
     const cfg = if (field(root, "text_config")) |tc| (if (tc == .object) tc.object else return failed("bad text_config")) else root;
+    if (!is_own_type and !dir.has("loop_adapter.safetensors") and field(root, "looped_qwen") == null and field(cfg, "looped_qwen") == null) {
+        return unsupported("not a looped_qwen pack");
+    }
     if (field(cfg, "num_experts")) |e| if ((int(e) orelse 0) > 0) return unsupported("MoE not supported by looped_qwen38");
 
     var c: Config = .{
@@ -433,8 +463,12 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         c.intermediate_size == 0 or c.num_hidden_layers < 2 or c.num_hidden_layers > 256 or
         c.num_attention_heads == 0 or c.num_key_value_heads == 0 or c.num_attention_heads % c.num_key_value_heads != 0 or
         c.head_dim == 0 or c.head_dim % 2 != 0 or c.head_dim > 512 or c.full_attention_interval == 0 or
-        c.linear_num_key_heads == 0 or c.linear_num_value_heads % c.linear_num_key_heads != 0 or
-        c.linear_key_head_dim == 0 or c.linear_value_head_dim == 0 or c.linear_conv_kernel_dim < 2 or
+        c.linear_num_key_heads == 0 or c.linear_num_key_heads > 256 or
+        c.linear_num_value_heads == 0 or c.linear_num_value_heads > 256 or
+        c.linear_num_value_heads % c.linear_num_key_heads != 0 or
+        c.linear_key_head_dim == 0 or c.linear_key_head_dim > 512 or
+        c.linear_value_head_dim == 0 or c.linear_value_head_dim > 512 or
+        c.linear_conv_kernel_dim < 2 or c.linear_conv_kernel_dim > 64 or
         !(c.rms_norm_eps > 0) or !(c.rope_theta > 0))
     {
         return failed("dimensions out of range");
@@ -512,15 +546,19 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     p.chat.reasoning_dialect = .think_tags;
 
     var sections: [3]u32 = .{ 0, 0, 0 };
+    var sections_sum: u32 = 0;
     const vision = field(root, "vision_config") != null;
     if (vision) {
         if (field(cfg, "rope_parameters")) |rp| if (rp == .object) if (field(rp.object, "mrope_section")) |v| if (v == .array) {
             for (v.array.items, 0..) |item, i| {
                 if (i >= 3) break;
-                sections[i] = int(item) orelse return failed("mrope_section");
+                const sec = int(item) orelse return failed("mrope_section");
+                if (sec > c.ropeDims() or sec > c.ropeDims() - sections_sum) return failed("mrope_section");
+                sections[i] = sec;
+                sections_sum += sec;
             }
         };
-        if (sections[0] + sections[1] + sections[2] > 0) {
+        if (sections_sum > 0) {
             if (int(field(root, "image_token_id")) orelse int(field(root, "image_token_index"))) |img_id| {
                 p.placeholder_ids = .{
                     .image = img_id,
@@ -539,7 +577,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         return failed("out of memory");
     };
     p.cache.layout_namespace = abi.Str.of(cfg_out.cache_ns);
-    if (vision and sections[0] + sections[1] + sections[2] > 0) {
+    if (vision and sections_sum > 0) {
         const rd = c.ropeDims();
         cfg_out.inv_freq = gpa.alloc(f64, rd / 2) catch {
             gpa.free(cfg_out.cache_ns);
@@ -723,6 +761,14 @@ test "looped_qwen38 loopcd settings: parses model-settings loopcd, namespaces SS
         try testing.expectEqualStrings("looped-qwen38-t3-cd-r1-w0.2500-rms0", p.cache.layout_namespace.slice());
     }
 
+    // Non-loopcd settings keys are ignored cleanly.
+    {
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, abi.Str.of(t3_json), abi.Str.of("{\"stream_experts\":true}"), null, true, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectApproxEqAbs(@as(f32, 0.15), of(&p).loop.loop_cd_omega, 1e-6);
+    }
+
     // Invalid or unsupported loopcd settings are refused by name.
     for ([_][]const u8{
         "{\"loopcd\":\"bogus\"}",
@@ -732,6 +778,7 @@ test "looped_qwen38 loopcd settings: parses model-settings loopcd, namespaces SS
         "{\"loopcd\":{\"omega\":0.2}}",
         "{\"loopcd\":{\"mode\":\"off\",\"omega\":0.2}}",
         "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":-0.1}}",
+        "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":1e300}}",
         "{\"loopcd\":{\"mode\":\"hidden\",\"ref_pass\":0}}",
         "{\"loopcd\":{\"mode\":\"hidden\",\"ref_pass\":3}}",
         "{\"loopcd\":{\"mode\":\"hidden\",\"foo\":1}}",
@@ -740,5 +787,71 @@ test "looped_qwen38 loopcd settings: parses model-settings loopcd, namespaces SS
         const v = parse(&dir, abi.Str.of(t3_json), abi.Str.of(bad), null, true, &p);
         try testing.expect(!v.isOk());
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
+    }
+
+    // T=1 refuses loopcd="hidden", T=4 allows ref_pass 1..3 and refuses 4.
+    const t1_json =
+        \\{"model_type":"qwen3_5",
+        \\ "text_config":{"hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
+        \\ "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"vocab_size":260,
+        \\ "full_attention_interval":4,"linear_num_key_heads":1,"linear_num_value_heads":2,
+        \\ "linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,
+        \\ "looped_qwen":{"core_start":1,"core_end":3,"num_passes":1}}}
+    ;
+    {
+        const f1 = [_]fixture.File{.{ .name = "config.json", .bytes = t1_json }};
+        const d1 = (fixture.MemDir{ .files = &f1 }).packDir();
+        // Claims and parses text_config.looped_qwen without sidecar file.
+        try testing.expectEqual(common.Claim.by_marker, claims(abi.Str.of("qwen3_5"), abi.Str.of(t1_json), &d1));
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&d1, abi.Str.of(t1_json), .{}, null, true, &p).isOk());
+        freeParsed(&p);
+        var p2: abi.Parsed = .{};
+        const v = parse(&d1, abi.Str.of(t1_json), abi.Str.of("{\"loopcd\":\"hidden\"}"), null, true, &p2);
+        try testing.expect(!v.isOk());
+        try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
+    }
+
+    const t4_json =
+        \\{"model_type":"looped_qwen38",
+        \\ "text_config":{"hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
+        \\ "num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"vocab_size":260,
+        \\ "full_attention_interval":4,"linear_num_key_heads":1,"linear_num_value_heads":2,
+        \\ "linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4},
+        \\ "looped_qwen":{"core_start":1,"core_end":3,"num_passes":4}}
+    ;
+    {
+        const f4 = [_]fixture.File{.{ .name = "config.json", .bytes = t4_json }};
+        const d4 = (fixture.MemDir{ .files = &f4 }).packDir();
+        for ([_]u32{ 1, 2, 3 }) |rp| {
+            var buf: [64]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "{{\"loopcd\":{{\"mode\":\"hidden\",\"ref_pass\":{d}}}}}", .{rp}) catch unreachable;
+            var p: abi.Parsed = .{};
+            try testing.expect(parse(&d4, abi.Str.of(t4_json), abi.Str.of(s), null, true, &p).isOk());
+            defer freeParsed(&p);
+            try testing.expectEqual(rp, of(&p).loop.loop_cd_ref_pass);
+        }
+        var p_bad: abi.Parsed = .{};
+        try testing.expect(!parse(&d4, abi.Str.of(t4_json), abi.Str.of("{\"loopcd\":{\"mode\":\"hidden\",\"ref_pass\":4}}"), null, true, &p_bad).isOk());
+    }
+
+    // Negative omega or foreign quant_method in config.json are refused.
+    for ([_][]const u8{
+        \\{"model_type":"looped_qwen38","hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
+        \\"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"vocab_size":260,
+        \\"linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":32,"linear_value_head_dim":32,
+        \\"looped_qwen":{"core_start":1,"core_end":3,"num_passes":3,"loop_cd_omega":-0.1}}
+        ,
+        \\{"model_type":"looped_qwen38","quantization_config":{"quant_method":"awq","bits":4,"group_size":128},
+        \\"hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,
+        \\"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"vocab_size":260,
+        \\"linear_num_key_heads":1,"linear_num_value_heads":2,"linear_key_head_dim":32,"linear_value_head_dim":32,
+        \\"looped_qwen":{"core_start":1,"core_end":3,"num_passes":3}}
+        ,
+    }) |bad_cfg| {
+        const fb = [_]fixture.File{.{ .name = "config.json", .bytes = bad_cfg }};
+        const db = (fixture.MemDir{ .files = &fb }).packDir();
+        var pb: abi.Parsed = .{};
+        try testing.expect(!parse(&db, abi.Str.of(bad_cfg), .{}, null, true, &pb).isOk());
     }
 }

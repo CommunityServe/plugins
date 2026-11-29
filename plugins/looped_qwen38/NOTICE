@@ -1,18 +1,24 @@
-looped_qwen38 packages the mlx-serve plugin from jasontitus/loopedqwen.
+looped_qwen38 originates from jasontitus/loopedqwen (plugins/looped_qwen38/ at
+commit 6fbac158d6f1dab9755d075d8eeb0b934c10f561, v0.3.3) and is maintained here
+as a CommunityServe plugin package.
 
 --------------------------------------------------------------------------------
 loopedqwen
 https://github.com/jasontitus/loopedqwen
 https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B
 Copyright (c) 2026 Jason Titus
-Licensed under the Apache License, Version 2.0.
+Licensed under the Apache License, Version 2.0 (see LICENSE in this folder).
 
-config.zig, plugin.zig, mtp.zig, build.zig and build.zig.zon originate from
-plugins/looped_qwen38/ at commit 6fbac158d6f1dab9755d075d8eeb0b934c10f561
-(v0.3.3). CommunityServe edits:
+CommunityServe changes over upstream v0.3.3:
 - build.zig.zon points mlx_serve_kit at ../../.kit/kit.
 - config.zig parses mlx-serve's per-model `loopcd` setting from
   ~/.mlx-serve/model-settings.json (matching inkling2's contract and named
-  refusal) and includes LoopCD parameters in `CacheFacts.layout_namespace` so
-  SSD prefix caches do not collide across LoopCD settings.
-- plugin.zig supports arbitrary 1-indexed `loop_cd_ref_pass` (1..T-1).
+  refusal), tightens untrusted config validation, and includes LoopCD
+  parameters in `CacheFacts.layout_namespace` so SSD prefix caches do not
+  collide across LoopCD settings.
+- plugin.zig supports arbitrary 1-indexed `loop_cd_ref_pass` (1..T-1), exposes
+  Hadamard rotation metadata via `trunkWeight` (`out.side`/`out.block`) instead
+  of duplicating an unrotated MTP head, bills sidecar adapter + expanded LoRA
+  memory via `WeightHooks.resident_bytes`, preserves unrotated residual hidden
+  state for post-norm MTP on Hadamard packs, and fixes error-path MLX array
+  ownership/bounds checks (with mtp.zig).

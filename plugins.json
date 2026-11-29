@@ -8,7 +8,7 @@
       "version": "0.3.4",
       "summary": "Recurrent-depth Looped Qwen3.8-27B (v3 / v3.1, T=1..4 passes over layers 24-39) with LoopCD-Hidden contrastive decoding, calibrated BF16 MTP drafting, and Prism Bonsai Hadamard support.",
       "models": [
-        "qwen3_5 / prism_hadamard_qwen35 with loop_adapter.safetensors or a looped_qwen block (adapter & MTP from sliderforthewin/Looped-Qwen3.8-27B over Qwen3.8-27B 4/6/8-bit or Bonsai 2-bit)"
+        "Qwen3.8-27B (4/6/8-bit or Bonsai 2-bit) + loop_adapter.safetensors from sliderforthewin/Looped-Qwen3.8-27B"
       ],
       "requires_mlx_serve": ">=26.11.3",
       "fixture": "kit",

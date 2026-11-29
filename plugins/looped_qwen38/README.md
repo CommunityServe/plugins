@@ -47,6 +47,11 @@ mlx-serve serve --model ~/.mlx-serve/models/Looped-Qwen3.8-27B
    - `LOOPED_QWEN38_CD_OMEGA`: override LoopCD-Hidden weight `ω`
    - `LOOPED_QWEN38_CD_REF`: `prev` (`m_{T-2}`) or `first` (`m_0`)
 
+## Measured
+
+- **Conformance suite (`mlx-serve plugin check`):** verified on Apple Silicon (M5 Max, macOS, `mlx-serve 26.11.4`, MLX `0.32.5`) on the built-in 4-layer `T=2` + LoRA + LoopCD (`ω=0.15`) + sidecar BF16 MTP fixture.
+- **Full 27B decode/prefill throughput:** upstream reports `36.7 tok/s` decode on Apple M5 Max with calibrated BF16 MTP (`3.57` accepted draft tokens/step, vs. `37.1 tok/s` stock); live 27B throughput on this CommunityServe build has not yet been independently re-measured here (prefill tok/s not measured).
+
 ## Credits
 
 Upstream architecture, weights, and original `mlx-serve` plugin by Jason Titus ([`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen), [blog post](https://blog.tiltastech.com/projects/looped-qwen38-recurrent-depth/)).

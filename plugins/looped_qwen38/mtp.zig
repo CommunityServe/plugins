@@ -145,6 +145,7 @@ fn normsAreDeltaEncoded(map: mlx.mlx_map_string_to_array, pfx: []const u8, s: ml
 fn loadNorm(map: mlx.mlx_map_string_to_array, key: []const u8, fold: bool, s: mlx.mlx_stream) !Array {
     const raw = mapGet(map, key) orelse return error.MissingMtpWeight;
     if (!fold) {
+        errdefer _ = mlx.mlx_array_free(raw);
         try mlx.check(mlx.mlx_array_eval(raw));
         return raw;
     }
@@ -168,33 +169,49 @@ fn loadNorm(map: mlx.mlx_map_string_to_array, key: []const u8, fold: bool, s: ml
 fn loadProj(map: mlx.mlx_map_string_to_array, base: []const u8, in_dim: u32, s: mlx.mlx_stream) !QProj {
     var kb: [320]u8 = undefined;
     const w = mapGet(map, try std.fmt.bufPrint(&kb, "{s}.weight", .{base})) orelse return error.MissingMtpWeight;
+    var w_transferred = false;
+    errdefer if (!w_transferred) {
+        _ = mlx.mlx_array_free(w);
+    };
     const sc = mapGet(map, try std.fmt.bufPrint(&kb, "{s}.scales", .{base})) orelse Array{};
+    var sc_transferred = false;
+    errdefer if (!sc_transferred and sc.ctx != null) {
+        _ = mlx.mlx_array_free(sc);
+    };
     const bi = mapGet(map, try std.fmt.bufPrint(&kb, "{s}.biases", .{base})) orelse Array{};
+    var bi_transferred = false;
+    errdefer if (!bi_transferred and bi.ctx != null) {
+        _ = mlx.mlx_array_free(bi);
+    };
     if (sc.ctx != null) {
-        errdefer {
-            _ = mlx.mlx_array_free(w);
-            _ = mlx.mlx_array_free(sc);
-            if (bi.ctx != null) _ = mlx.mlx_array_free(bi);
-        }
         const ws = mlx.getShape(w);
         const ss = mlx.getShape(sc);
         if (ws.len < 2 or ss.len < 2 or in_dim == 0) return error.UnsupportedMtpHead;
         const w_cols: u32 = @intCast(ws[ws.len - 1]);
         const s_cols: u32 = @intCast(ss[ss.len - 1]);
+        if (s_cols == 0) return error.UnsupportedMtpHead;
         const bits = (w_cols * 32) / in_dim;
         const gs = in_dim / s_cols;
         try mlx.check(mlx.mlx_array_eval(w));
         try mlx.check(mlx.mlx_array_eval(sc));
         if (bi.ctx != null) try mlx.check(mlx.mlx_array_eval(bi));
+        w_transferred = true;
+        sc_transferred = true;
+        bi_transferred = true;
         return .{ .w = w, .s = sc, .b = bi, .bits = bits, .group_size = gs };
     }
-    defer _ = mlx.mlx_array_free(w);
+    if (bi.ctx != null) {
+        _ = mlx.mlx_array_free(bi);
+        bi_transferred = true;
+    }
     var t = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(t);
     try mlx.check(mlx.mlx_transpose(&t, w, s));
     const copy = try arr_util.materializedOwnedCopy(s, t);
     errdefer _ = mlx.mlx_array_free(copy);
     try mlx.check(mlx.mlx_array_eval(copy));
+    _ = mlx.mlx_array_free(w);
+    w_transferred = true;
     return .{ .w = copy };
 }
 
@@ -397,19 +414,22 @@ fn embedRows(h: *const Head, ids: Array, n: c_int) !Array {
             var dq = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(dq);
             try mlx.check(mlx.mlx_dequantize(&dq, tw, ts, tb, mlx.mlx_optional_int.some(@intCast(e.group_size)), mlx.mlx_optional_int.some(@intCast(e.bits)), e.mode.cstr(), .{}, .{}, s));
+            const unrot = try fwht(dq, h.embed_signs_f32, h.hadamard_block, true, .bfloat16, s);
             _ = mlx.mlx_array_free(rows);
-            rows = try fwht(dq, h.embed_signs_f32, h.hadamard_block, true, .bfloat16, s);
+            rows = unrot;
         } else {
             try mlx.check(mlx.mlx_dequantize(&rows, tw, ts, tb, mlx.mlx_optional_int.some(@intCast(e.group_size)), mlx.mlx_optional_int.some(@intCast(e.bits)), e.mode.cstr(), .{}, .{ .value = .bfloat16, .has_value = true }, s));
         }
     }
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, rows, &shape, 3, s));
     return out;
 }
 
 fn cast(x: Array, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !Array {
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     if (mlx.mlx_array_dtype(x) == dt) {
         try mlx.check(mlx.mlx_array_set(&out, x));
     } else try mlx.check(mlx.mlx_astype(&out, x, dt, s));
@@ -691,6 +711,7 @@ fn forwardRows(h: *const Head, kv: Kv, ids: Array, hidden: Array, off: c_int, wa
     if (n == 1) return post;
     defer _ = mlx.mlx_array_free(post);
     var last = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(last);
     try mlx.check(mlx.mlx_slice(&last, post, &[_]c_int{ 0, n - 1, 0 }, 3, &[_]c_int{ 1, n, hs }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
     return last;
 }
@@ -706,7 +727,10 @@ pub fn forward(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     var mr: ?[2]Array = null;
     if (f.mrope.ctx != null) {
         if (f.logits == .last_row and f.rows > 1) return error.UnsupportedMropeSplit;
-        mr = .{ try angleHalf(.{ .ctx = f.mrope.ctx }, 0, s), try angleHalf(.{ .ctx = f.mrope.ctx }, 1, s) };
+        const a0 = try angleHalf(.{ .ctx = f.mrope.ctx }, 0, s);
+        errdefer _ = mlx.mlx_array_free(a0);
+        const a1 = try angleHalf(.{ .ctx = f.mrope.ctx }, 1, s);
+        mr = .{ a0, a1 };
     }
     defer if (mr) |m| for (m) |x| {
         _ = mlx.mlx_array_free(x);
