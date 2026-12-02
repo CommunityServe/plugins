@@ -1,0 +1,10 @@
+turboexl3_hy4f builds against the mlx-serve plugin kit and turboexl3 (build.zig.zon). It vendors no third-party code.
+
+build.zig, src/turboexl3_sdk.zig and src/host/log.zig are adapted from the turboexl3 plugin SDK wiring (turboexl3's
+README, Wiring); each file lists its edits.
+
+ExLlamaV3 (https://github.com/turboderp-org/exllamav3, Copyright (c) turboderp, MIT): the EXL3 format the plugin reads
+and the routed SwiGLU clamp it applies (`act_limit` after the SiLU) follow exllamav3; no exllamav3 code is shipped.
+
+config.zig's test fixture is not a copy of a pack file: its values are those of OpensourceWTF/Hy4-flash-exl3 (2.25bpw)
+config.json, cut to the fields the plugin reads.
