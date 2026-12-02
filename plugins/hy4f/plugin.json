@@ -1,0 +1,16 @@
+{
+  "name": "hy4f",
+  "title": "Hy4-flash - text runner",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "Tencent Hy4-flash (model_type hy_v4_flash) as a text model: 4-stream hyper-connections, gated MLA with learned sinks on a latent KV cache, the compressed indexer past 2048 keys, 512-wide sliding layers, the latent 512-expert MoE and Engram. EXL3 packs run their projections and experts through the turboexl3_hy4f quant plugin.",
+  "models": [
+    "hy_v4_flash with an exllamav3 quantization_config, codebook mcg (OpensourceWTF/Hy4-flash-exl3) or mul1 (turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked), beside turboexl3_hy4f"
+  ],
+  "requires_mlx_serve": ">=26.11.3",
+  "kit_note": "Needs a kit from mlx-serve main c60de411 or later (Host.quant_claimant, kit.outside_model, kit.bases.blocks.moe's router hook, ABI v3) with the native drafter hook (SpecHooks.native_drafter, settled by the host: Forward.settles_round), the BillFlags prefill options (cp_stride_on_chunk, prefill_keep_cache) and the request price (BillFlags.prices_request, with Shape.stream_kind, LoadCtx.stream_kind, Bill.decode_bytes, Bill.kv_widths, KVCache.blockStoreRows), the prompt chunk ceiling (Bill.prefill_chunk) and the tensor visitor (WeightHooks.resident_bytes_of).",
+  "fixture": "kit",
+  "test_step": "mlx-free-test",
+  "maintainers": ["davidtai"],
+  "license": "MIT"
+}
