@@ -255,10 +255,25 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         }
     }
 
-    var p: abi.Parsed = .{ .caps = .{
-        .batches_decode = batches_decode,
-        .moe = has_moe,
-    } };
+    var p: abi.Parsed = .{
+        .caps = .{
+            .batches_decode = batches_decode,
+            .moe = has_moe,
+            .dflash_capture = true,
+            .dflash_policy = has_moe,
+            .verify_truncates = true,
+            .prompt_last_row = true,
+        },
+        .chat = .{
+            .thinking_default = .on,
+            .reasoning_dialect = .ctrl_tags,
+            .tool_dialect = .ctrl_json,
+        },
+    };
+    if (c.vocab_size > 248) {
+        p.tokenizer.extra_eos[0] = 248; // <ctrl100> turn terminator
+        p.tokenizer.extra_eos_count = 1;
+    }
     p.cache.sliding_ring = if (has_local_sliding) slidingRingRows(c.local_attention_window) else 0;
     const s = &p.shell;
     s.* = .{
@@ -300,6 +315,23 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
 
 pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
+}
+
+/// Whether every sharded dimension (Q/KV heads, dense/MoE/shared FFN intermediates, MXFP4 32-weight groups,
+/// and vocabulary rows) divides evenly across `hosts` tensor-parallel ranks.
+pub fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+    if (hosts < 2) return false;
+    const c = of(p);
+    if (c.num_attention_heads % hosts != 0) return false;
+    if (c.num_key_value_heads % hosts != 0) return false;
+    if (c.vocab_size % hosts != 0) return false;
+    if (c.num_dense_blocks > 0 and c.first_dense_intermediate_size % hosts != 0) return false;
+    if (c.num_dense_blocks < c.total_layers) {
+        if (c.moe_intermediate_size % hosts != 0) return false;
+        if ((c.moe_intermediate_size / hosts) % 32 != 0) return false;
+        if (c.shared_intermediate_size % hosts != 0) return false;
+    }
+    return true;
 }
 
 /// 3:1 sliding (`local_attention_window`) / global NoPE cache layout, pinned to global layer indices.
@@ -410,4 +442,17 @@ test "ergo config: refuses unsupported variants by name" {
         var p: abi.Parsed = .{};
         try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(js, &p).code);
     }
+}
+
+test "ergo config: supportsTensor accepts 2/4/8 on 55B and refuses uneven splits" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(ergo_55b, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(!supportsTensor(&p, 1));
+    try testing.expect(supportsTensor(&p, 2));
+    try testing.expect(!supportsTensor(&p, 3));
+    try testing.expect(supportsTensor(&p, 4));
+    try testing.expect(supportsTensor(&p, 8));
+    try testing.expect(!supportsTensor(&p, 16)); // only 8 KV heads
+    try testing.expect(p.caps.dflash_capture and p.caps.verify_truncates and p.caps.dflash_policy and p.caps.prompt_last_row);
 }

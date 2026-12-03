@@ -35,17 +35,29 @@ pub const Mlp = union(enum) {
 };
 
 pub const ErgoHead = struct {
-    pub const Weights = Linear;
+    pub const Weights = struct {
+        linear: Linear = .{},
+        dist: ?abi.DistOps = null,
+        full_vocab: c_int = 0,
+    };
 
     /// `ErgoLinearWithFP32Output(cast_input_to_weight_dtype=True)`: round input to BF16
     /// (`output.weight`'s checkpoint dtype), then matmul in FP32 against the pre-cast FP32 head weight.
+    /// Under tensor parallelism (`w.dist != null`), each rank computes `[1, S, V/W]` and all-gathers full logits.
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         var t = c.g.scope();
         defer t.deinit();
         const x_bf16 = if (ops.dtype(x) == .bfloat16) x else try t.astype(x, .bfloat16);
         const x32 = try t.astype(x_bf16, .float32);
-        const w32 = if (ops.dtype(w.w) == .float32) w.w else try t.astype(w.w, .float32);
-        return c.g.keep(try t.matmul(x32, try t.transpose(w32, &.{ 1, 0 })));
+        const w32 = if (ops.dtype(w.linear.w) == .float32) w.linear.w else try t.astype(w.linear.w, .float32);
+        const local = try t.matmul(x32, try t.transpose(w32, &.{ 1, 0 }));
+        if (w.dist) |d| {
+            const ls = ops.shape(local);
+            const gathered = try sup.allGather(&t, d, local);
+            const transposed = try t.transpose(gathered, &.{ 1, 0, 2 });
+            return c.g.keep(try t.reshape(transposed, &.{ ls[0], ls[1], w.full_vocab }));
+        }
+        return c.g.keep(local);
     }
 };
 
@@ -74,7 +86,7 @@ pub const Model = struct {
         embed: Embed,
         layers: []const Layer,
         final_norm: Array,
-        head: Linear,
+        head: ErgoHead.Weights,
     };
 
     pub fn forward(w: *const Weights, shared: *const Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {
@@ -142,7 +154,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = config.layout },
-    .dist = &.{ .plan = &distPlan, .serve = &distServe },
+    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &config.supportsTensor },
     .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
     .spec = &.{ .trunk_weight = &trunkWeight },
 };
@@ -190,7 +202,7 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
     const m: *Loaded = @ptrCast(@alignCast(mp));
     const l = switch (which) {
         .embed => &m.base.weights.embed.table,
-        .head => &m.base.weights.head,
+        .head => if (m.full_head_bf16.w.ctx != null) &m.full_head_bf16 else &m.base.weights.head.linear,
     };
     if (l.w.ctx == null) return Verdict.refuse(.unsupported, "ergo: trunk weight is resident on rank 0 only");
     sup.trunkWeight(l, out);
@@ -252,6 +264,9 @@ pub const Loaded = struct {
     layers: []Model.Layer = &.{},
     inv_freq: []f64 = &.{},
     owned: sup.Owned = .{},
+    /// Unsharded BF16 `output.weight` retained on TP rank 0 so sidecar drafters (`DflashModel.buildDraftHead`)
+    /// can quantize the full vocabulary head without doubling rank 0's FP32 head footprint.
+    full_head_bf16: Linear = .{},
     span_start: u32 = 0,
     span_end: u32 = 0,
     total_layers: u32 = 0,
@@ -326,61 +341,119 @@ fn loadRouter(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32, expe
     return owned;
 }
 
-fn loadRawInOut(r: *sup.Reader, o: *sup.Owned, full: []const u8, in_dim: u32, out_dim: u32) !Linear {
-    const w = try r.need(full);
+fn loadRawInOut(r: *sup.Reader, o: *sup.Owned, full: []const u8, in_dim: u32, out_dim: u32, slice_axis: ?usize, slice_start: c_int, slice_end: c_int) !Linear {
+    const raw = try r.need(full);
+    const sh = ops.shape(raw);
+    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim))) {
+        _ = mlx.mlx_array_free(raw);
+        return error.InvalidSharedExpertShape;
+    }
+    if (slice_axis) |ax| {
+        defer _ = mlx.mlx_array_free(raw);
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const sliced = try g.contiguous(try g.sliceAxis(raw, ax, slice_start, slice_end));
+        try ops.eval(sliced);
+        const owned = g.escape(sliced);
+        errdefer _ = mlx.mlx_array_free(owned);
+        try o.own(owned);
+        return .{ .w = owned };
+    }
     var owned = false;
     errdefer if (!owned) {
-        _ = mlx.mlx_array_free(w);
+        _ = mlx.mlx_array_free(raw);
     };
-    const sh = ops.shape(w);
-    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim)))
-        return error.InvalidSharedExpertShape;
-    try o.own(w);
+    try o.own(raw);
     owned = true;
-    return .{ .w = w };
+    return .{ .w = raw };
 }
 
-fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, experts: u32, out_dim: u32) !Bank {
+fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, experts: u32, out_dim: u32, slice_axis: ?c_int, tp_rank: u32, tp_size: u32) !Bank {
     var nb: [256]u8 = undefined;
     const raw_w = try r.need(base);
     defer _ = mlx.mlx_array_free(raw_w);
     const raw_s = try r.need(try std.fmt.bufPrint(&nb, "{s}_scale", .{base}));
-    var s_owned = false;
-    errdefer if (!s_owned) {
-        _ = mlx.mlx_array_free(raw_s);
-    };
 
     const wsh = ops.shape(raw_w);
     const ssh = ops.shape(raw_s);
-    if (wsh.len != 3 or ssh.len != 3) return error.InvalidExpertShape;
-    if (ops.dtype(raw_w) != .uint8 or ops.dtype(raw_s) != .uint8) return error.InvalidExpertDtype;
-    if (in_dim % 32 != 0) return error.InvalidExpertShape;
-    if (wsh[0] != @as(c_int, @intCast(experts)) or wsh[1] != @as(c_int, @intCast(out_dim)) or wsh[2] != @as(c_int, @intCast(in_dim / 2)))
+    if (wsh.len != 3 or ssh.len != 3) {
+        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
-    if (ssh[0] != wsh[0] or ssh[1] != wsh[1] or ssh[2] != @as(c_int, @intCast(in_dim / 32)))
+    }
+    if (ops.dtype(raw_w) != .uint8 or ops.dtype(raw_s) != .uint8) {
+        _ = mlx.mlx_array_free(raw_s);
+        return error.InvalidExpertDtype;
+    }
+    if (in_dim % 32 != 0) {
+        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
+    }
+    if (wsh[0] != @as(c_int, @intCast(experts)) or wsh[1] != @as(c_int, @intCast(out_dim)) or wsh[2] != @as(c_int, @intCast(in_dim / 2))) {
+        _ = mlx.mlx_array_free(raw_s);
+        return error.InvalidExpertShape;
+    }
+    if (ssh[0] != wsh[0] or ssh[1] != wsh[1] or ssh[2] != @as(c_int, @intCast(in_dim / 32))) {
+        _ = mlx.mlx_array_free(raw_s);
+        return error.InvalidExpertShape;
+    }
 
     var g = Graph.init(gpa, r.s);
     defer g.deinit();
-    const w_u32 = try g.call(mlx.mlx_view, .{ try g.contiguous(raw_w), mlx.mlx_dtype.uint32 });
-    try ops.eval(w_u32);
+    var w_part = raw_w;
+    var s_part = raw_s;
+    const sliced = slice_axis != null and tp_size > 1;
+    if (sliced) {
+        const ax = slice_axis.?;
+        if (ax == 1) {
+            const out_local: c_int = @intCast(out_dim / tp_size);
+            const lo: c_int = @as(c_int, @intCast(tp_rank)) * out_local;
+            w_part = try g.sliceAxis(raw_w, 1, lo, lo + out_local);
+            s_part = try g.sliceAxis(raw_s, 1, lo, lo + out_local);
+        } else if (ax == 2) {
+            const in_local = in_dim / tp_size;
+            if (in_local % 32 != 0) {
+                _ = mlx.mlx_array_free(raw_s);
+                return error.InvalidExpertShape;
+            }
+            const w_step: c_int = @intCast(in_local / 2);
+            const s_step: c_int = @intCast(in_local / 32);
+            const rk: c_int = @intCast(tp_rank);
+            w_part = try g.sliceAxis(raw_w, 2, rk * w_step, (rk + 1) * w_step);
+            s_part = try g.sliceAxis(raw_s, 2, rk * s_step, (rk + 1) * s_step);
+        } else {
+            _ = mlx.mlx_array_free(raw_s);
+            return error.InvalidExpertShape;
+        }
+    }
+
+    const w_u32 = try g.call(mlx.mlx_view, .{ try g.contiguous(w_part), mlx.mlx_dtype.uint32 });
+    const s_out = if (sliced) try g.contiguous(s_part) else raw_s;
+    if (sliced) {
+        try ops.evalMany(&.{ w_u32, s_out });
+        _ = mlx.mlx_array_free(raw_s);
+    } else {
+        try ops.eval(w_u32);
+    }
     const owned_w = g.escape(w_u32);
+    const owned_s = if (sliced) g.escape(s_out) else raw_s;
     var w_owned = false;
-    errdefer if (!w_owned) {
-        _ = mlx.mlx_array_free(owned_w);
-    };
+    var s_owned = false;
+    errdefer {
+        if (!w_owned) _ = mlx.mlx_array_free(owned_w);
+        if (!s_owned) _ = mlx.mlx_array_free(owned_s);
+    }
     try o.own(owned_w);
     w_owned = true;
-    try o.own(raw_s);
+    try o.own(owned_s);
     s_owned = true;
     return .{
         .w = owned_w,
-        .s = raw_s,
+        .s = owned_s,
         .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 },
     };
 }
 
-fn loadHeadF32(r: *sup.Reader, o: *sup.Owned) !Linear {
+fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab_start: c_int, vocab_end: c_int, keep_full_bf16: ?*Linear) !Linear {
     const raw_ref = r.src.tensor("output.weight");
     if (raw_ref.ctx == null) return error.MissingWeight;
     if (r.has("output.scales") or r.has("output.biases")) return error.UnsupportedQuantizedHead;
@@ -389,19 +462,33 @@ fn loadHeadF32(r: *sup.Reader, o: *sup.Owned) !Linear {
         else => return error.UnsupportedQuantizedHead,
     }
     const head = try r.table("output");
-    if (ops.dtype(head.w) == .float32) {
+    const full_rows = ops.shape(head.w)[0];
+    const is_slice = vocab_start != 0 or vocab_end != full_rows;
+    if (!is_slice and ops.dtype(head.w) == .float32) {
         errdefer _ = mlx.mlx_array_free(head.w);
         try o.own(head.w);
         return head;
     }
-    defer _ = mlx.mlx_array_free(head.w);
+    var owned_full = false;
+    defer if (!owned_full) {
+        _ = mlx.mlx_array_free(head.w);
+    };
     var g = Graph.init(gpa, r.s);
     defer g.deinit();
-    const f32_w = try g.astype(head.w, .float32);
+    const src_w = if (is_slice) try g.sliceAxis(head.w, 0, vocab_start, vocab_end) else head.w;
+    const f32_w = if (ops.dtype(src_w) == .float32) try g.contiguous(src_w) else try g.contiguous(try g.astype(src_w, .float32));
     try ops.eval(f32_w);
     const owned = g.escape(f32_w);
     errdefer _ = mlx.mlx_array_free(owned);
     try o.own(owned);
+    if (is_slice) {
+        if (keep_full_bf16) |dst| {
+            try ops.eval(head.w);
+            try o.own(head.w);
+            owned_full = true;
+            dst.* = head;
+        }
+    }
     return .{ .w = owned };
 }
 
@@ -409,6 +496,14 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
     if (ctx.span) |sp| {
         if (sp.first != c.span_start or sp.count != c.localLayers()) return error.SpanMismatch;
+    }
+    const dist_opt: ?abi.DistOps = if (ctx.distOps()) |d| (if (d.world_size > 1) d.* else null) else null;
+    const tp = dist_opt != null;
+    const tp_rank: u32 = if (dist_opt) |d| d.rank else 0;
+    const tp_size: u32 = if (dist_opt) |d| d.world_size else 1;
+    if (tp) {
+        if (c.has_span) return error.UnsupportedHybridDist;
+        if (!config.supportsTensor(ctx.parsed, tp_size) or tp_rank >= tp_size) return error.DistShardUneven;
     }
     var r = try sup.Reader.open(ctx);
 
@@ -444,14 +539,40 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.inv_freq = try gpa.alloc(f64, c.head_dim / 2);
     attention_mod.fillInvFreq(m.inv_freq, c.head_dim, c.rope_theta);
 
+    const local_heads: u32 = c.num_attention_heads / tp_size;
+    const local_kv_heads: u32 = c.num_key_value_heads / tp_size;
+    const q_local: c_int = @intCast(local_heads * c.head_dim);
+    const kv_local: c_int = @intCast(local_kv_heads * c.head_dim);
+    const k_base: c_int = @intCast(c.num_attention_heads * c.head_dim);
+    const v_base: c_int = k_base + @as(c_int, @intCast(c.num_key_value_heads * c.head_dim));
+    const rk_i: c_int = @intCast(tp_rank);
+
     m.layers = try gpa.alloc(Model.Layer, c.localLayers());
     var nb: [256]u8 = undefined;
     for (m.layers, 0..) |*L, local_i| {
         const global_i: usize = @as(usize, c.span_start) + local_i;
         const global = c.isGlobalLayer(global_i);
-        const wqkv = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size);
+        const wqkv = if (tp)
+            try r.projQkvSlice(
+                try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}),
+                rk_i * q_local,
+                (rk_i + 1) * q_local,
+                k_base + rk_i * kv_local,
+                k_base + (rk_i + 1) * kv_local,
+                v_base + rk_i * kv_local,
+                v_base + (rk_i + 1) * kv_local,
+            )
+        else
+            try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size);
         try o.linear(wqkv);
-        const wo = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), c.num_attention_heads * c.head_dim);
+        const wo = if (tp)
+            try r.projColSlice(
+                try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}),
+                rk_i * q_local,
+                (rk_i + 1) * q_local,
+            )
+        else
+            try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), c.num_attention_heads * c.head_dim);
         try o.linear(wo);
         const q_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{global_i}));
         const k_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{global_i}));
@@ -460,19 +581,35 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         const ffn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{global_i}));
 
         const layer_mlp: Mlp = if (c.isDenseLayer(global_i)) blk: {
-            const up = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size);
+            const dense_local: c_int = @intCast(c.first_dense_intermediate_size / tp_size);
+            const up = if (tp)
+                try r.projRowSlice(
+                    try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}),
+                    rk_i * dense_local,
+                    (rk_i + 1) * dense_local,
+                )
+            else
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size);
             try o.linear(up);
-            const down = try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size);
+            const down = if (tp)
+                try r.projColSlice(
+                    try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}),
+                    rk_i * dense_local,
+                    (rk_i + 1) * dense_local,
+                )
+            else
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size);
             try o.linear(down);
-            break :blk .{ .dense = .{ .up = up, .down = down } };
+            break :blk .{ .dense = .{ .up = up, .down = down, .dist = dist_opt } };
         } else blk: {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
             const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
-            const up_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size);
-            const down_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size);
+            const up_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) @as(?c_int, 1) else null, tp_rank, tp_size);
+            const down_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size);
             const exp_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
-            const sh_up = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size);
-            const sh_down = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size);
+            const sh_local: c_int = @intCast(c.shared_intermediate_size / tp_size);
+            const sh_up = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size, if (tp) @as(?usize, 1) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
+            const sh_down = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
             const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{global_i}));
             break :blk .{ .moe = .{
                 .router = router_w,
@@ -486,8 +623,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .shared_norm = sh_norm,
                 .top_k = @intCast(c.num_experts_per_tok),
                 .experts = @intCast(c.num_experts),
-                .inter = @intCast(c.moe_intermediate_size),
+                .inter = @intCast(c.moe_intermediate_size / tp_size),
                 .route_scale = c.moe_routed_scaling_factor,
+                .dist = dist_opt,
             } };
         };
 
@@ -498,8 +636,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .wo = wo,
                 .q_norm = q_norm,
                 .k_norm = k_norm,
-                .heads = @intCast(c.num_attention_heads),
-                .kv_heads = @intCast(c.num_key_value_heads),
+                .heads = @intCast(local_heads),
+                .kv_heads = @intCast(local_kv_heads),
                 .head_dim = @intCast(c.head_dim),
                 .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim))),
                 .rope_base = c.rope_theta,
@@ -508,6 +646,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .global_qk_scale = if (global) (if (c.global_attention_scale) |gs| @sqrt(gs) else 1.0) else 1.0,
                 .window = if (global) 0 else c.local_attention_window,
                 .ring = if (global) 0 else ctx.parsed.cache.sliding_ring,
+                .dist = dist_opt,
             },
             .post_attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{global_i})),
             .post_attention_b = attn_gates[0],
@@ -518,16 +657,25 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             .post_ffn_b = ffn_gates[0],
             .post_ffn_r = ffn_gates[1],
         };
+        if (tp) _ = mlx.mlx_clear_cache();
     }
 
     var embed: Linear = .{};
     var final_norm: Array = .{};
-    var head: Linear = .{};
+    var head: ErgoHead.Weights = .{};
     if (c.isFirstRank()) {
         embed = try r.table("tok_embeddings");
         try o.linear(embed);
         final_norm = try loadF32(&r, o, "norm.weight");
-        head = try loadHeadF32(&r, o);
+        const v_local: c_int = @intCast(c.vocab_size / tp_size);
+        const v_s: c_int = if (tp) rk_i * v_local else 0;
+        const v_e: c_int = if (tp) (rk_i + 1) * v_local else @intCast(c.vocab_size);
+        const head_lin = try loadHeadF32(&r, o, v_s, v_e, if (tp and tp_rank == 0) &m.full_head_bf16 else null);
+        head = .{
+            .linear = head_lin,
+            .dist = dist_opt,
+            .full_vocab = @intCast(c.vocab_size),
+        };
     }
 
     m.base.weights = .{
@@ -549,7 +697,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (f.mode == .batched_rows) return Verdict.refuse(.unsupported, "forward mode not declared");
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (m.span_start != 0 or m.span_end != m.total_layers or
-        m.base.weights.embed.table.w.ctx == null or m.base.weights.head.w.ctx == null)
+        m.base.weights.embed.table.w.ctx == null or m.base.weights.head.linear.w.ctx == null)
         return Verdict.refuse(.unsupported, "ergo: partial rank forward requires dist.serve");
     return run_mod.tableForward(Model, &m.base, f, out);
 }
@@ -590,7 +738,7 @@ fn distServeRun(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     defer g.deinit();
 
     if (f.hidden_in.ctx != null) {
-        if (m.base.weights.final_norm.ctx == null or m.base.weights.head.w.ctx == null)
+        if (m.base.weights.final_norm.ctx == null or m.base.weights.head.linear.w.ctx == null)
             return error.MissingRank0Head;
         const pos: []const u32 = if (f.positions.len > 0) f.positions.slice()[0..1] else &[_]u32{0};
         const r: run_mod.Run = .{

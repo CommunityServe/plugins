@@ -176,6 +176,22 @@ pub fn sdpaRaw(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [:0]co
     return g.adopt(out);
 }
 
+/// Elementwise all-sum across a tensor-parallel group (`abi.DistOps.all_sum`).
+pub fn allSum(g: *Graph, d: abi.DistOps, x: Array) !Array {
+    var out: abi.Array = .{};
+    const v = d.all_sum(d.ctx, .{ .ctx = x.ctx }, &out);
+    if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
+    return g.adopt(.{ .ctx = out.ctx });
+}
+
+/// Concatenates every rank's `x` on axis 0 in rank order (`abi.DistOps.all_gather`).
+pub fn allGather(g: *Graph, d: abi.DistOps, x: Array) !Array {
+    var out: abi.Array = .{};
+    const v = d.all_gather(d.ctx, .{ .ctx = x.ctx }, &out);
+    if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
+    return g.adopt(.{ .ctx = out.ctx });
+}
+
 /// Owned handle list freed together at model unload.
 pub const Owned = struct {
     list: std.ArrayList(Array) = .empty,
@@ -209,11 +225,13 @@ pub const Reader = struct {
     }
 
     pub fn share(r: *const Reader, full: []const u8) !Array {
-        const a: Array = .{ .ctx = r.src.tensor(full).ctx };
+        const orig = r.src.tensor(full);
+        const a: Array = .{ .ctx = orig.ctx };
         if (a.ctx == null) return a;
         var h = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(h);
         try mlx.check(mlx.mlx_array_set(&h, a));
+        _ = r.src.releaseTensor(orig);
         return h;
     }
 
@@ -257,5 +275,50 @@ pub const Reader = struct {
         const key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
         const w = try r.need(key);
         return .{ .w = w };
+    }
+
+    /// Loads dense `<base>.weight` sliced along output rows `[out_start..out_end)`, pre-transposed to `[in, out_local]`.
+    pub fn projRowSlice(r: *const Reader, base: []const u8, out_start: c_int, out_end: c_int) !Linear {
+        var nb: [256]u8 = undefined;
+        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
+        const raw = try r.need(w_key);
+        defer _ = mlx.mlx_array_free(raw);
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const sliced = try g.sliceAxis(raw, 0, out_start, out_end);
+        const wt = try g.contiguous(try g.transpose(sliced, &.{ 1, 0 }));
+        try ops.eval(wt);
+        return .{ .w = g.escape(wt) };
+    }
+
+    /// Loads dense `<base>.weight` sliced along input columns `[in_start..in_end)`, pre-transposed to `[in_local, out]`.
+    pub fn projColSlice(r: *const Reader, base: []const u8, in_start: c_int, in_end: c_int) !Linear {
+        var nb: [256]u8 = undefined;
+        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
+        const raw = try r.need(w_key);
+        defer _ = mlx.mlx_array_free(raw);
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const sliced = try g.sliceAxis(raw, 1, in_start, in_end);
+        const wt = try g.contiguous(try g.transpose(sliced, &.{ 1, 0 }));
+        try ops.eval(wt);
+        return .{ .w = g.escape(wt) };
+    }
+
+    /// Loads fused dense `wqkv.weight` sliced into `[Q_local | K_local | V_local]` along axis 0, pre-transposed.
+    pub fn projQkvSlice(r: *const Reader, base: []const u8, q_s: c_int, q_e: c_int, k_s: c_int, k_e: c_int, v_s: c_int, v_e: c_int) !Linear {
+        var nb: [256]u8 = undefined;
+        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
+        const raw = try r.need(w_key);
+        defer _ = mlx.mlx_array_free(raw);
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const q_part = try g.sliceAxis(raw, 0, q_s, q_e);
+        const k_part = try g.sliceAxis(raw, 0, k_s, k_e);
+        const v_part = try g.sliceAxis(raw, 0, v_s, v_e);
+        const joined = try g.concat(&.{ q_part, k_part, v_part }, 0);
+        const wt = try g.contiguous(try g.transpose(joined, &.{ 1, 0 }));
+        try ops.eval(wt);
+        return .{ .w = g.escape(wt) };
     }
 };

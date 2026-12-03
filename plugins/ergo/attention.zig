@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
 const ops = kit.mlx_ops;
 const sdpa = kit.blocks.attention.sdpa;
 const kvq = kit.blocks.attention.kv_quant_attn;
@@ -41,6 +42,8 @@ pub const Attention = struct {
         window: u32 = 0,
         /// Ring rows kept by the KV cache on sliding layers; 0 on global layers.
         ring: u32 = 0,
+        /// Tensor-parallel collective table when sharded across ranks (`world_size > 1`); null otherwise.
+        dist: ?abi.DistOps = null,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
@@ -122,7 +125,9 @@ pub const Attention = struct {
                 out = try sup.sdpaRaw(g, q, dv.k, dv.v, w.scale, "", .{}, false);
             }
         }
-        return w.wo.forward(g, try g.mergeHeads(out.?));
+        const proj = try w.wo.forward(g, try g.mergeHeads(out.?));
+        if (w.dist) |d| return sup.allSum(g, d, proj);
+        return proj;
     }
 };
 

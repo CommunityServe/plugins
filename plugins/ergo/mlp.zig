@@ -4,6 +4,7 @@
 //! with FP32 output RMSNorm (`shared_expert_output_norm.scale`).
 
 const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const routing = kit.blocks.moe.routing;
@@ -28,6 +29,7 @@ pub const DenseMlp = struct {
     pub const Weights = struct {
         up: Linear,
         down: Linear,
+        dist: ?abi.DistOps = null,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
@@ -35,7 +37,8 @@ pub const DenseMlp = struct {
         defer t.deinit();
         const u = try w.up.forward(&t, x);
         const act = try relu2(&t, u);
-        return c.g.keep(try w.down.forward(&t, act));
+        const out = try w.down.forward(&t, act);
+        return c.g.keep(if (w.dist) |d| try sup.allSum(&t, d, out) else out);
     }
 };
 
@@ -60,6 +63,8 @@ pub const Moe = struct {
         experts: c_int,
         inter: c_int,
         route_scale: f32,
+        /// Tensor-parallel collective table when sharded across ranks (`world_size > 1`); null otherwise.
+        dist: ?abi.DistOps = null,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
@@ -79,19 +84,24 @@ pub const Moe = struct {
         const inds = r[0];
         const scores = r[1];
         const K = w.top_k;
-        const total = B * S * K;
+        const bs = B * S;
+        const total = bs * K;
         const flat = try g.reshape(inds, &.{total});
         const none = Array{ .ctx = null };
 
-        const experts_out = if (B * S == 1) blk: {
+        // Compute local routed `down_raw` (`[total, H]`) and local shared `sh_raw` (`[B, S, H]`).
+        // Under TP (`w.dist != null`), both partial projections are concatenated into one `[total + bs, H]`
+        // buffer and reduced with a SINGLE `all_sum` before per-expert and shared output RMSNorms.
+        var down_raw: Array = undefined;
+        var norm_sel: Array = flat;
+        var inv_opt: ?Array = null;
+        if (bs == 1) {
             const x1 = try g.reshape(x, &.{ 1, 1, H });
             const up3 = try expertMm(g, x1, &w.up, none, flat, false);
             const act = try relu2(g, try g.reshape(up3, &.{ K, w.inter }));
             const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, flat, false);
-            const down_raw = try g.reshape(down3, &.{ K, H });
-            const down = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, flat, c.shared.eps, dt);
-            break :blk try g.reshape(down, &.{ B, S, K, H });
-        } else blk: {
+            down_raw = try g.reshape(down3, &.{ K, H });
+        } else {
             var inv: Array = undefined;
             var sorted_inds: Array = undefined;
             var lhs: Array = undefined;
@@ -112,23 +122,36 @@ pub const Moe = struct {
                 sorted_inds = try g.take(flat, order, 0);
                 lhs = try g.call(mlx.mlx_floor_divide, .{ order, try g.adopt(mlx.mlx_array_new_int(K)) });
             }
-            const x_flat = try g.reshape(x, &.{ B * S, H });
+            const x_flat = try g.reshape(x, &.{ bs, H });
             const x_rep = try g.reshape(try g.take(x_flat, lhs, 0), &.{ total, 1, H });
             const up3 = try expertMm(g, x_rep, &w.up, none, sorted_inds, true);
             const act = try relu2(g, try g.reshape(up3, &.{ total, w.inter }));
             const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, sorted_inds, true);
-            const down_raw = try g.reshape(down3, &.{ total, H });
-            const down = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, sorted_inds, c.shared.eps, dt);
-            const unsorted = try g.take(down, inv, 0);
-            break :blk try g.reshape(unsorted, &.{ B, S, K, H });
-        };
-
-        const w_f32 = try g.expandDims(try g.astype(scores, .float32), -1);
-        const routed_sum = try g.astype(try g.sum(try g.mul(try g.astype(experts_out, .float32), w_f32), -2, false), dt);
+            down_raw = try g.reshape(down3, &.{ total, H });
+            norm_sel = sorted_inds;
+            inv_opt = inv;
+        }
 
         const sh_up = try w.shared_up.forward(g, x);
         const sh_act = try relu2(g, sh_up);
-        const sh_raw = try w.shared_down.forward(g, sh_act);
+        var sh_raw = try w.shared_down.forward(g, sh_act);
+
+        if (w.dist) |d| {
+            const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
+            const packed_in = try g.concat(&.{ down_raw, sh_2d }, 0);
+            const summed = try sup.allSum(g, d, packed_in);
+            down_raw = try g.sliceAxis(summed, 0, 0, total);
+            sh_raw = try g.reshape(try g.sliceAxis(summed, 0, total, total + bs), &.{ B, S, H });
+        }
+
+        const down_normed = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, norm_sel, c.shared.eps, dt);
+        const experts_out = if (inv_opt) |inv|
+            try g.reshape(try g.take(down_normed, inv, 0), &.{ B, S, K, H })
+        else
+            try g.reshape(down_normed, &.{ B, S, K, H });
+
+        const w_f32 = try g.expandDims(try g.astype(scores, .float32), -1);
+        const routed_sum = try g.astype(try g.sum(try g.mul(try g.astype(experts_out, .float32), w_f32), -2, false), dt);
         const sh_down = try g.astype(try g.rmsNorm(try g.astype(sh_raw, .float32), w.shared_norm, c.shared.eps), dt);
         return parent.keep(try g.add(routed_sum, sh_down));
     }
