@@ -82,6 +82,8 @@ GGUF_FIXTURES = ('src/sdk/quant/gguf/fixtures/', 'fixtures/gguf/')
 # Path edits beyond imports: the GGUF fixture blocks' folder, and the levers' rendered tables (README.md in mlx-serve,
 # the blocks alone here: src/ds41/LEVERS.md).
 EDITS = [('@embedFile("../../sdk/quant/gguf/fixtures/"', '@embedFile("../../fixtures/gguf/"'),
+         # native.zig's `Layout` is layout.zig's; the kit names layout.zig (native.zig reaches a module it does not ship).
+         ('@import("mlx_serve").quant.native.Layout', '@import("mlx_serve").quant.layout.Layout'),
          ('@embedFile("README.md")', '@embedFile("LEVERS.md")')]
 LEVERS_BLOCK = re.compile(r'<!-- levers:([a-z]+) -->.*?<!-- /levers:\1 -->\n', re.S)
 # Where a vendored file of another in-tree plugin lives here, for imports of it.
@@ -100,7 +102,8 @@ KIT = {
     'src/sdk/weights/streamed.zig': 'streamed', 'src/sdk/weights/resident.zig': 'weights.resident',
     'src/sdk/weights/load.zig': 'weights.load', 'src/sdk/weights/shard.zig': 'weights.shard',
     'src/sdk/quant/outside_model.zig': 'outside_model', 'src/sdk/quant/params.zig': 'quant.params',
-    'src/sdk/quant/native.zig': 'quant.native', 'src/sdk/quant/outside.zig': 'quant.outside',
+    'src/sdk/quant/native.zig': 'quant.native', 'src/sdk/quant/layout.zig': 'quant.layout',
+    'src/sdk/quant/outside.zig': 'quant.outside',
     'src/sdk/quant/fp4.zig': 'quant.fp4', 'src/sdk/quant/fp_encode.zig': 'quant.fp_encode',
     'src/sdk/quant/gguf/root.zig': 'quant.gguf.root', 'src/sdk/quant/gguf/kernels.zig': 'quant.gguf.kernels',
     'src/sdk/quant/gguf/quants.zig': 'quant.gguf.quants', 'src/sdk/quant/gguf/claim.zig': 'quant.gguf.claim',
