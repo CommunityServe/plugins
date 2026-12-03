@@ -18,7 +18,12 @@ pub fn build(b: *std.Build) void {
     const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding the libmlxc.dylib the engine tests load") orelse return;
     const engine_tests = b.addTest(.{ .root_module = engineRoot(b, root), .filters = &.{"breeze_tts"} });
     engine_tests.linker_allow_shlib_undefined = true;
+    // Link to the MLX the caller names (the server's own, so its pin), the way
+    // sushi_ds41's gpu-test does: the search path and rpath ride the option, so
+    // a nonstandard libmlxc resolves at link time, not only through DYLD.
+    engine_tests.root_module.addLibraryPath(.{ .cwd_relative = mlx_lib });
     engine_tests.root_module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
+    engine_tests.root_module.addRPath(.{ .cwd_relative = mlx_lib });
     const run = b.addRunArtifact(engine_tests);
     run.setEnvironmentVariable("DYLD_LIBRARY_PATH", mlx_lib);
     // The live tests name their pack and codec oracle; unset, they skip. A run step starts with a

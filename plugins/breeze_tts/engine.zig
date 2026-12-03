@@ -1445,14 +1445,10 @@ pub const Engine = struct {
         if (clone) {
             const d = try wav_mod.decode(allocator, req.ref_audio.?);
             defer allocator.free(d.pcm);
-            var pcm = d.pcm;
-            if (d.channels == 2) {
-                const m = try allocator.alloc(f32, d.pcm.len / 2);
-                defer allocator.free(m);
-                for (0..m.len) |i| m[i] = (d.pcm[i * 2] + d.pcm[i * 2 + 1]) / 2;
-                if (d.sample_rate != self.sampleRate()) return error.UnsupportedRefRate; // resample skipped
-                pcm = m;
-            }
+            // The table's check runs first; this is the second gate, for the
+            // engine's own callers (the live tests, the encoder parity oracle).
+            if (d.channels != 1) return error.UnsupportedRefRate;
+            if (d.sample_rate != self.sampleRate()) return error.UnsupportedRefRate; // resample skipped
             if (self.mimi == null) {
                 const tok_dir = try std.fs.path.join(allocator, &.{ self.model_dir, "audio_tokenizer" });
                 defer allocator.free(tok_dir);
@@ -1461,7 +1457,7 @@ pub const Engine = struct {
                 enc2.* = try tts.loadMimiEncoder(self.io, allocator, g_stream, tok_dir);
                 self.mimi = enc2;
             }
-            const fr = try self.mimi.?.encodeSamples(pcm);
+            const fr = try self.mimi.?.encodeSamples(d.pcm);
             defer allocator.free(fr);
             for (fr) |f| try ref_frames.append(allocator, f);
         }
@@ -1573,7 +1569,16 @@ pub const Engine = struct {
             }
 
             const text_len = ids.items.len;
+            // The frame budget is REQUEST-wide, not per turn: `max_frames` (or
+            // the config ceiling) covers every segment's speech and the
+            // stitched stream's decode, which is what admission priced. What
+            // is left after the finished segments is this turn's ceiling; a
+            // turn that would start past the budget ends the request.
+            const budget: usize = if (req.max_frames) |m| @min(@as(usize, m), @as(usize, self.cfg.max_frames)) else self.cfg.max_frames;
+            const spent: usize = frames.items.len / n_cb;
+            if (spent >= budget) break;
             var frames_cap = estimateFrames(speakUnits(seg_text), req.max_frames, self.cfg.max_frames);
+            if (spent + frames_cap > budget) frames_cap = @intCast(budget - spent);
             // The packer keeps segments window-safe; this clamp is the safety
             // net so even a model that never emits EOS stays in the span.
             if (text_len < max_seq and frames_cap > max_seq - text_len)

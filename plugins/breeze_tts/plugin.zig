@@ -153,12 +153,18 @@ fn step(e: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) c
     if (ref_audio) |b64| {
         ref_bytes = job.base64Decode(gpa, b64) catch
             return bad("'ref_audio' is not valid base64");
+        // The Mimi encoder takes 24 kHz mono f32 samples; anything else reaches
+        // it as silence-with-the-wrong-clock or an interleaved mess, so refuse
+        // it here by name rather than normalize it silently.
         const decoded = wav.decode(gpa, ref_bytes) catch {
             gpa.free(ref_bytes);
             ref_bytes = &.{};
             return bad("'ref_audio' is not a decodable WAV");
         };
-        gpa.free(decoded.pcm);
+        defer gpa.free(decoded.pcm);
+        if (decoded.channels != 1) return bad("'ref_audio' must be mono");
+        if (decoded.sample_rate != eng.eng.sampleRate())
+            return bad("'ref_audio' must be at the pack's rate (24 kHz)");
         const ref_text = body.str("ref_text") orelse
             return bad("'ref_audio' needs its transcript in 'ref_text'");
         if (ref_text.len == 0) return bad("'ref_text' is empty");
@@ -200,7 +206,7 @@ fn step(e: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) c
         error.EmptyText => bad("'input' has nothing speakable"),
         error.CloneMissingRefText => bad("'ref_audio' needs its transcript in 'ref_text'"),
         error.UnknownVoice => bad("'voice' must be \"S0\"..\"S9\""),
-        error.UnsupportedRefRate => bad("'ref_audio' must be mono PCM at 16 or 24 kHz"),
+        error.UnsupportedRefRate => bad("'ref_audio' must be mono PCM at 24 kHz"),
         error.PromptTooLongForFrameBudget => bad("the prompt needs more frames than the budget allows; raise 'max_frames'"),
         error.TokenBeyondTeVocab => bad("the prompt holds a token the text encoder cannot represent"),
         else => {
@@ -482,7 +488,50 @@ test "breeze_tts plugin: a fixture job is a deterministic WAV; misuse is refused
     try testing.expect(first.len < cap_bytes);
     try testing.expectEqualSlices(u8, first, (try pack.run(pack.fx.body)).ok);
     try testing.expectEqualStrings("this route needs text in 'input'", (try pack.run("{}")).refused.why.slice());
+    // A reference clip the Mimi encoder cannot read is refused here, by name,
+    // before a frame of it reaches the codec: 8 kHz mono, and stereo, and
+    // undecodable bytes.
+    const wav8k = wavSynth(8000, 1, 400);
+    const b64_8k = base64(arena.allocator(), wav8k);
+    try testing.expectEqualStrings("'ref_audio' must be at the pack's rate (24 kHz)",
+        (try pack.run(try refBody(arena.allocator(), b64_8k))).refused.why.slice());
+    const wavst = wavSynth(24000, 2, 400);
+    try testing.expectEqualStrings("'ref_audio' must be mono",
+        (try pack.run(try refBody(arena.allocator(), base64(arena.allocator(), wavst)))).refused.why.slice());
+    try testing.expectEqualStrings("'ref_audio' is not a decodable WAV",
+        (try pack.run(try refBody(arena.allocator(), "aGVsbG8gd29ybGQgaGVsbG8gd29ybGQ="))).refused.why.slice());
     // Without the host's message buffer, refuseFmt falls back to its short why; the per-field
     // text ("'max_new_tokens' is not supported by breeze_tts") is what the HTTP path delivers.
     try testing.expectEqualStrings("breeze_tts does not know this field", (try pack.run("{\"input\":\"hi\",\"max_new_tokens\":5}")).refused.why.slice());
+}
+
+/// A tiny valid-enough PCM16 WAV: `n` zero samples at `rate` Hz, `ch` channels.
+fn wavSynth(rate: u32, ch: u16, n: usize) []u8 {
+    const alloc = std.heap.c_allocator;
+    const data_len = n * @as(usize, ch) * 2;
+    const b = alloc.alloc(u8, 44 + data_len) catch @panic("oom");
+    @memcpy(b[0..4], "RIFF");
+    std.mem.writeInt(u32, b[4..8], @intCast(36 + data_len), .little);
+    @memcpy(b[8..12], "WAVE");
+    @memcpy(b[12..16], "fmt ");
+    std.mem.writeInt(u32, b[16..20], 16, .little);
+    std.mem.writeInt(u16, b[20..22], 1, .little); // PCM
+    std.mem.writeInt(u16, b[22..24], ch, .little);
+    std.mem.writeInt(u32, b[24..28], rate, .little);
+    std.mem.writeInt(u32, b[28..32], rate * @as(u32, ch) * 2, .little);
+    std.mem.writeInt(u16, b[32..34], ch * 2, .little);
+    std.mem.writeInt(u16, b[34..36], 16, .little);
+    @memcpy(b[36..40], "data");
+    std.mem.writeInt(u32, b[40..44], @intCast(data_len), .little);
+    @memset(b[44..], 0);
+    return b;
+}
+
+fn base64(a: std.mem.Allocator, bytes: []const u8) []u8 {
+    const buf = a.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len)) catch @panic("oom");
+    return std.base64.standard.Encoder.encode(buf, bytes);
+}
+
+fn refBody(a: std.mem.Allocator, b64: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{{\"input\":\"hi\",\"ref_audio\":\"{s}\",\"ref_text\":\"x\"}}", .{b64});
 }

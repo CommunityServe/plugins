@@ -170,6 +170,9 @@ fn parseFromValue(value: std.json.Value) (error{ BadPackConfig } || error{ Unsup
         .{ "text_vocab_size", "te_vocab" },
         .{ "max_position_embeddings", "max_seq" },
     }, o, &cfg);
+    // The vocab carries codes + pad + eos: below three rows there is no room
+    // for even one code, and the fallback subtraction below would trap.
+    if (cfg.audio_vocab_size < 3) return error.BadPackConfig;
     // mimi's codebook_size ships in the codec section; fall back to vocab−2
     // (codes + pad + eos) so a pack stating only audio_vocab_size parses.
     if (o.get("codec_config")) |cc| if (cc == .object) {
@@ -180,6 +183,9 @@ fn parseFromValue(value: std.json.Value) (error{ BadPackConfig } || error{ Unsup
     } else {
         cfg.codebook_size = cfg.audio_vocab_size - 2;
     }
+    // The fallback above gives vocab-2 only when the pack states no codebook_size; a
+    // stated one must still leave room for at least one code, the pad row and the eos row.
+    if (cfg.codebook_size + 2 > cfg.audio_vocab_size) return error.BadPackConfig;
 
     const te = try fields.section(o, "text_encoder_config");
     if (te.get("eoi_token_index")) |v| {
@@ -196,6 +202,10 @@ fn parseFromValue(value: std.json.Value) (error{ BadPackConfig } || error{ Unsup
         .{ "rms_norm_eps", "te_rms_eps" },
     }, te, &cfg);
     if (te.get("layer_types")) |lt| if (lt == .array) {
+        // The engine ropes full layers with the full theta and sliding layers
+        // with the window theta: a third name would rope wrong, so only the
+        // two it implements load, and the ladder must describe every layer.
+        if (lt.array.items.len != cfg.te_layers) return error.BadPackConfig;
         var n: usize = 0;
         for (lt.array.items, 0..) |v, i| {
             if (v != .string) return error.BadPackConfig;
@@ -203,7 +213,7 @@ fn parseFromValue(value: std.json.Value) (error{ BadPackConfig } || error{ Unsup
                 if (n == cfg.te_full_layers.len - 1) return error.UnsupportedBreezeGeometry;
                 cfg.te_full_layers[n] = @intCast(i);
                 n += 1;
-            }
+            } else if (!std.mem.eql(u8, v.string, "sliding_attention")) return error.UnsupportedBreezeGeometry;
         }
         cfg.te_full_layers[n] = SENT;
         @memset(cfg.te_full_layers[n + 1 ..], SENT);
@@ -390,9 +400,36 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     out.* = .{ .routes = .{ .speech = true } };
 }
 
+/// The engine's host-side tables: the f32 copies `Engine.load` keeps beside the
+/// device weights (the TE table, the audio table, the depth heads, the lm_head
+/// rows) plus the sampler's scratch.
+fn hostTables(cfg: Config) u64 {
+    const n_cb: u64 = cfg.num_codebooks;
+    const cbv: u64 = cfg.cbVocab();
+    const cb_lm: u64 = cfg.cbLm();
+    return (@as(u64, cfg.te_vocab) * cfg.te_hidden + @as(u64, cb_lm) * cfg.b_hidden +
+        (n_cb - 1) * cbv * cfg.d_hidden + n_cb * cbv * cfg.b_hidden + 2 * cb_lm) * 4;
+}
+
+/// The Mimi codec's device arrays: the 16 codebook sums (2048×512), the two
+/// pre/post conv chains (512↔1024, k3) and the upsample transposed convs
+/// (512→1024→2048→512, k2). The published geometry; a pack may not ship a
+/// codec the bill cannot price.
+fn codecResident(cfg: Config) u64 {
+    _ = cfg;
+    return (@as(u64, 2048) * 512 * 16 + @as(u64, 1024) * 512 * 3 + @as(u64, 512) * 1024 * 3 +
+        @as(u64, 512) * 1024 + @as(u64, 1024) * 2048 + @as(u64, 2048) * 512 + @as(u64, 512) * 512 * 7) * 2;
+}
+
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
     _ = m;
-    return bill.safetensorsIn(dir, "");
+    // `safetensorsIn` recurses into `audio_tokenizer/`, so the codec's stored
+    // bytes are counted with the trunk's. On top of them the load keeps the
+    // f32 host tables and the codec's device arrays after its maps free, and
+    // holds the maps themselves alive while it allocates the first copy.
+    const cfg = readDirConfig(dir) catch Config{};
+    const resident_tables = hostTables(cfg) + codecResident(cfg);
+    return bill.safetensorsIn(dir, "") + resident_tables * 2;
 }
 
 // ── tests ──
@@ -567,6 +604,74 @@ fn noDir() abi.PackDir {
         .list = struct { fn f(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict { return V; } }.f,
         .file_bytes = struct { fn f(_: ?*anyopaque, _: abi.Str) callconv(.c) u64 { return 0; } }.f,
     };
+}
+
+test "breeze_tts parseConfig: the audio vocab must hold a code, the pad row and the eos row" {
+    // vocab 2 leaves zero code rows: refused by name, never a trapped subtraction.
+    try testing.expectError(error.BadPackConfig, parseConfig(testing.allocator,
+        \\{"model_type":"breeze","audio_vocab_size":2,"num_codebooks":16}
+    ));
+    // vocab 3 leaves one code row: the floor, it loads.
+    _ = try parseConfig(testing.allocator,
+        \\{"model_type":"breeze","audio_vocab_size":3,"num_codebooks":16}
+    );
+    // a stated codebook_size must leave the same room.
+    try testing.expectError(error.BadPackConfig, parseConfig(testing.allocator,
+        \\{"model_type":"breeze","audio_vocab_size":4,"codebook_size":3,"num_codebooks":16}
+    ));
+    _ = try parseConfig(testing.allocator,
+        \\{"model_type":"breeze","audio_vocab_size":4,"codebook_size":2,"num_codebooks":16}
+    );
+}
+
+test "breeze_tts parseConfig: the TE layer ladder names only the two arms and covers every layer" {
+    const ladder = struct {
+        fn f(comptime types: []const u8, comptime layers: u3) []const u8 {
+            const head =
+                \\{"model_type":"breeze","audio_vocab_size":35,"num_codebooks":16,
+                \\ "text_encoder_config":{"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":1,
+                \\   "head_dim":16,"intermediate_size":128,"num_hidden_layers":
+            ;
+            const mid =
+                \\,"sliding_window":8,"rms_norm_eps":1e-05,"layer_types":[
+            ;
+            const tail =
+                \\],"rope_parameters":{"full_attention":{"rope_theta":1000000,"factor":8.0},"sliding_attention":{"rope_theta":10000}}},
+                \\ "backbone_config":{"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":2,
+                \\   "head_dim":32,"intermediate_size":256,"num_hidden_layers":1,"rope_theta":10000,"rms_norm_eps":1e-06},
+                \\ "depth_decoder_config":{"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,
+                \\   "head_dim":16,"intermediate_size":128,"num_hidden_layers":1,"rope_theta":10000,"rms_norm_eps":1e-05}}
+            ;
+            return head ++ std.fmt.comptimePrint("{d}", .{layers}) ++ mid ++ types ++ tail;
+        }
+    }.f;
+    // the published shape at three layers: sliding, sliding, full.
+    const cfg = try parseConfig(testing.allocator, ladder(
+        "\"sliding_attention\",\"sliding_attention\",\"full_attention\"", 3,
+    ));
+    try testing.expectEqual(@as(u32, 2), cfg.te_full_layers[0]);
+    try testing.expectEqual(SENT, cfg.te_full_layers[1]);
+    // a third attention name would rope wrong: refused by name.
+    try testing.expectError(error.UnsupportedBreezeGeometry, parseConfig(testing.allocator, ladder(
+        "\"sliding_attention\",\"sliding_attention\",\"sink_attention\"", 3,
+    )));
+    // an incomplete ladder (two entries for three layers) is refused too.
+    try testing.expectError(error.BadPackConfig, parseConfig(testing.allocator, ladder(
+        "\"sliding_attention\",\"full_attention\"", 3,
+    )));
+}
+
+test "breeze_tts billLoad: the host tables and their load overlap ride the bill" {
+    const gib = 1 << 30;
+    const mib = 1 << 20;
+    const dir = noDir(); // no config.json: the published defaults
+    const billed = billLoad(&dir, &.{});
+    // The TE table alone is ~1.1 GiB of f32 kept beside the device weights, and
+    // the load's peak holds the safetensors maps alive while it copies.
+    try testing.expect(billed > 2 * gib);
+    const cfg = Config{};
+    const tables = hostTables(cfg) + codecResident(cfg);
+    try testing.expect(tables > 1_500 * mib and tables < 1_700 * mib);
 }
 
 test "breeze_tts billRequest: a tiny request bills frames+window; the worst case stays under 2 GiB" {
