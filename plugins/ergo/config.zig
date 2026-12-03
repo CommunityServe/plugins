@@ -51,6 +51,7 @@ pub const Config = struct {
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
     moe_routed_scaling_factor: f32 = 1.0,
+    is_exl3: bool = false,
     quant: abi.Quant = .{},
 
     pub fn localLayers(c: *const Config) u32 {
@@ -125,12 +126,6 @@ fn floatField(obj: Object, name: []const u8) !?f64 {
     };
 }
 
-/// Amazon-FMR/Ergo ships `quantization_config: {"quant_method": "mxfp4"}` for its raw OCP MXFP4 expert banks.
-fn foreignQuantMethod(root: Object) ?[]const u8 {
-    const qc = asObject(field(root, "quantization_config")) orelse return null;
-    return asString(field(qc, "quant_method"));
-}
-
 fn parseEos(root: Object, s: *abi.Shell) !void {
     const v = field(root, "eos_token_id") orelse return;
     switch (v) {
@@ -166,8 +161,21 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     const mt = asString(field(root, "model_type")) orelse return unsupported("no model_type");
     if (!std.mem.eql(u8, mt, "ergo")) return unsupported("another model_type");
-    if (foreignQuantMethod(root)) |qm| {
-        if (!std.mem.eql(u8, qm, "mxfp4")) return unsupported("a quantization_config naming another quant_method");
+    var is_exl3 = false;
+    if (asObject(field(root, "quantization_config"))) |qc| {
+        if (asString(field(qc, "quant_method"))) |qm| {
+            if (std.mem.eql(u8, qm, "mxfp4")) {
+                // Amazon-FMR/Ergo raw OCP MXFP4 expert banks.
+            } else if (std.mem.eql(u8, qm, "exl3")) {
+                const cb = asString(field(qc, "codebook")) orelse return unsupported("exl3 missing codebook");
+                if (!std.mem.eql(u8, cb, "mul1")) return unsupported("exl3 codebook other than mul1");
+                const lay = asString(field(qc, "layout")) orelse return unsupported("exl3 missing layout");
+                if (!std.mem.eql(u8, lay, "ergoq-1")) return unsupported("exl3 layout other than ergoq-1");
+                is_exl3 = true;
+            } else {
+                return unsupported("a quantization_config naming another quant_method");
+            }
+        }
     }
 
     if ((intField(root, "moe_latent_size") catch return invalid("moe_latent_size")) orelse 0 != 0)
@@ -197,6 +205,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .max_position_embeddings = (intField(root, "max_position_embeddings") catch return invalid("max_position_embeddings")) orelse 524_288,
         .num_experts = (intField(root, "num_experts") catch return invalid("num_experts")) orelse 0,
         .num_experts_per_tok = (intField(root, "num_experts_per_tok") catch return invalid("num_experts_per_tok")) orelse 0,
+        .is_exl3 = is_exl3,
     };
     if (c.max_position_embeddings == 0) c.max_position_embeddings = 524_288;
 
@@ -238,6 +247,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         return unsupported("dimensions out of range");
     if (has_moe and (c.num_experts == 0 or c.num_experts > 4096 or c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or c.moe_intermediate_size == 0 or c.shared_intermediate_size == 0))
         return unsupported("MoE dimensions out of range");
+    if (c.is_exl3) {
+        if (c.hidden_size % 128 != 0 or c.vocab_size % 128 != 0 or
+            (c.num_attention_heads * c.head_dim) % 128 != 0 or
+            (c.num_key_value_heads * c.head_dim) % 128 != 0 or
+            (c.num_dense_blocks > 0 and c.first_dense_intermediate_size % 128 != 0) or
+            (has_moe and (c.moe_intermediate_size % 128 != 0 or c.shared_intermediate_size % 128 != 0)))
+            return unsupported("exl3 dimensions must be multiples of 128");
+    }
 
     var has_any_sliding = false;
     for (0..total_layers) |i| {
@@ -317,8 +334,8 @@ pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
 }
 
-/// Whether every sharded dimension (Q/KV heads, dense/MoE/shared FFN intermediates, MXFP4 32-weight groups,
-/// and vocabulary rows) divides evenly across `hosts` tensor-parallel ranks.
+/// Whether every sharded dimension (Q/KV heads, dense/MoE/shared FFN intermediates, MXFP4 32-weight groups or EXL3
+/// 128-weight Hadamard blocks, and vocabulary rows) divides evenly across `hosts` tensor-parallel ranks.
 pub fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
     if (hosts < 2) return false;
     const c = of(p);
@@ -330,6 +347,16 @@ pub fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
         if (c.moe_intermediate_size % hosts != 0) return false;
         if ((c.moe_intermediate_size / hosts) % 32 != 0) return false;
         if (c.shared_intermediate_size % hosts != 0) return false;
+    }
+    if (c.is_exl3) {
+        if (((c.num_attention_heads / hosts) * c.head_dim) % 128 != 0) return false;
+        if (((c.num_key_value_heads / hosts) * c.head_dim) % 128 != 0) return false;
+        if ((c.vocab_size / hosts) % 128 != 0) return false;
+        if (c.num_dense_blocks > 0 and (c.first_dense_intermediate_size / hosts) % 128 != 0) return false;
+        if (c.num_dense_blocks < c.total_layers) {
+            if ((c.moe_intermediate_size / hosts) % 128 != 0) return false;
+            if ((c.shared_intermediate_size / hosts) % 128 != 0) return false;
+        }
     }
     return true;
 }
@@ -455,4 +482,62 @@ test "ergo config: supportsTensor accepts 2/4/8 on 55B and refuses uneven splits
     try testing.expect(supportsTensor(&p, 8));
     try testing.expect(!supportsTensor(&p, 16)); // only 8 KV heads
     try testing.expect(p.caps.dflash_capture and p.caps.verify_truncates and p.caps.dflash_policy and p.caps.prompt_last_row);
+}
+
+test "ergo config: accepts exl3 ergoq-1 mul1 and refuses unknown codebooks, layouts, or unaligned dims" {
+    const exl3_55b =
+        \\{"architectures":["ErgoForCausalLM"],"model_type":"ergo","bos_token_id":2,"eos_token_id":1,
+        \\ "tie_word_embeddings":false,"vocab_size":262144,"max_position_embeddings":1048576,
+        \\ "num_hidden_layers":64,"num_dense_blocks":1,"hidden_size":8192,
+        \\ "first_dense_intermediate_size":32768,"moe_intermediate_size":4096,"shared_intermediate_size":8192,
+        \\ "num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"local_attention_window":512,
+        \\ "global_attention_every_n_layers":4,"rope_theta":1000000.0,"rms_norm_eps":1e-12,
+        \\ "num_experts":256,"num_experts_per_tok":8,"moe_expert_output_rms_norm":true,
+        \\ "moe_routed_scaling_factor":2.8284271247461903,"moe_routing_method":"sigmoid_topk",
+        \\ "quantization_config":{"quant_method":"exl3","codebook":"mul1","layout":"ergoq-1","bits_per_weight":3.2343,"head_bits":6}}
+    ;
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(exl3_55b, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).is_exl3);
+    try testing.expect(supportsTensor(&p, 2));
+    try testing.expect(supportsTensor(&p, 4));
+    try testing.expect(supportsTensor(&p, 8));
+    try testing.expect(!supportsTensor(&p, 16));
+
+    const exl3_tiny =
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":256,"num_hidden_layers":4,"num_dense_blocks":1,
+        \\ "first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,
+        \\ "num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"local_attention_window":4,
+        \\ "global_attention_every_n_layers":4,"num_experts":8,"num_experts_per_tok":2,
+        \\ "quantization_config":{"quant_method":"exl3","codebook":"mul1","layout":"ergoq-1"}}
+    ;
+    var pt: abi.Parsed = .{};
+    try testing.expect(parseJson(exl3_tiny, &pt).isOk());
+    defer freeParsed(&pt);
+    try testing.expect(of(&pt).is_exl3);
+    try testing.expect(supportsTensor(&pt, 2)); // Q/K/V/moe/shared locals all 128
+    try testing.expect(!supportsTensor(&pt, 4)); // Q/K/V/moe/shared locals would be 64
+
+    const bad_cases = [_][]const u8{
+        // Unknown codebook
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":256,"num_hidden_layers":4,"num_dense_blocks":1,"first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"num_experts":8,"num_experts_per_tok":2,"quantization_config":{"quant_method":"exl3","codebook":"mcg","layout":"ergoq-1"}}
+        ,
+        // Missing codebook
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":256,"num_hidden_layers":4,"num_dense_blocks":1,"first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"num_experts":8,"num_experts_per_tok":2,"quantization_config":{"quant_method":"exl3","layout":"ergoq-1"}}
+        ,
+        // Unknown layout
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":256,"num_hidden_layers":4,"num_dense_blocks":1,"first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"num_experts":8,"num_experts_per_tok":2,"quantization_config":{"quant_method":"exl3","codebook":"mul1","layout":"ergoq-2"}}
+        ,
+        // Missing layout
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":256,"num_hidden_layers":4,"num_dense_blocks":1,"first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"num_experts":8,"num_experts_per_tok":2,"quantization_config":{"quant_method":"exl3","codebook":"mul1"}}
+        ,
+        // Unaligned hidden_size (not multiple of 128)
+        \\{"model_type":"ergo","vocab_size":512,"hidden_size":192,"num_hidden_layers":4,"num_dense_blocks":1,"first_dense_intermediate_size":512,"moe_intermediate_size":256,"shared_intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":64,"num_experts":8,"num_experts_per_tok":2,"quantization_config":{"quant_method":"exl3","codebook":"mul1","layout":"ergoq-1"}}
+        ,
+    };
+    for (bad_cases) |js| {
+        var bp: abi.Parsed = .{};
+        try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(js, &bp).code);
+    }
 }

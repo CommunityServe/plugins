@@ -1,9 +1,10 @@
 //! Amazon Ergo FFNs: 2-matrix ReLU^2 dense MLP (`down(relu(up(x))^2)`, layer 0) and MoE (layers 1..63) with FP32
 //! `sigmoid_topk` routing (`scores + router_bias` selection, unbiased sum-normalized scaled weights), 2-matrix ReLU^2
-//! MXFP4 routed experts, per-expert FP32 output RMSNorm (`expert_output_norm.scale[e]`), and a ReLU^2 shared expert
-//! with FP32 output RMSNorm (`shared_expert_output_norm.scale`).
+//! MXFP4 or EXL3 (`mul1`) routed experts, per-expert FP32 output RMSNorm (`expert_output_norm.scale[e]`), and a ReLU^2
+//! shared expert with FP32 output RMSNorm (`shared_expert_output_norm.scale`).
 
 const kit = @import("mlx_serve");
+const sushi_exl3 = @import("sushi_exl3");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -44,13 +45,17 @@ pub const DenseMlp = struct {
 
 /// Routed ReLU^2 MoE with per-expert output RMSNorm + shared ReLU^2 expert with output RMSNorm.
 pub const Moe = struct {
+    pub const Experts = union(enum) {
+        mxfp4: struct { up: Bank, down: Bank },
+        exl3: struct { up: sushi_exl3.Proj, down: sushi_exl3.Proj },
+    };
+
     pub const Weights = struct {
         /// FP32 `[hidden, experts]` router kernel (`gate_kernel` pre-cast at load for FP32 accumulation).
         router: Array,
         /// FP32 `[experts]` selection bias added to sigmoid scores.
         router_bias: Array,
-        up: Bank,
-        down: Bank,
+        experts_bank: Experts,
         /// FP32 `[experts, hidden]` per-expert output RMSNorm scale.
         expert_output_norm: Array,
         /// Shared FP32 `[hidden]` ones vector for unit RMSNorm before multiplying `expert_output_norm[e]`.
@@ -95,41 +100,59 @@ pub const Moe = struct {
         var down_raw: Array = undefined;
         var norm_sel: Array = flat;
         var inv_opt: ?Array = null;
-        if (bs == 1) {
-            const x1 = try g.reshape(x, &.{ 1, 1, H });
-            const up3 = try expertMm(g, x1, &w.up, none, flat, false);
-            const act = try relu2(g, try g.reshape(up3, &.{ K, w.inter }));
-            const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, flat, false);
-            down_raw = try g.reshape(down3, &.{ K, H });
-        } else {
-            var inv: Array = undefined;
-            var sorted_inds: Array = undefined;
-            var lhs: Array = undefined;
-            if (try verify_kernels.moePrefillRoutePack(g.s, flat, K, w.experts)) |p| {
-                inv = g.adopt(p.inverse) catch |e| {
-                    _ = mlx.mlx_array_free(p.sorted);
-                    _ = mlx.mlx_array_free(p.lhs);
-                    return e;
-                };
-                sorted_inds = g.adopt(p.sorted) catch |e| {
-                    _ = mlx.mlx_array_free(p.lhs);
-                    return e;
-                };
-                lhs = try g.adopt(p.lhs);
-            } else {
-                const order = try g.argsort(flat, 0);
-                inv = try g.argsort(order, 0);
-                sorted_inds = try g.take(flat, order, 0);
-                lhs = try g.call(mlx.mlx_floor_divide, .{ order, try g.adopt(mlx.mlx_array_new_int(K)) });
-            }
-            const x_flat = try g.reshape(x, &.{ bs, H });
-            const x_rep = try g.reshape(try g.take(x_flat, lhs, 0), &.{ total, 1, H });
-            const up3 = try expertMm(g, x_rep, &w.up, none, sorted_inds, true);
-            const act = try relu2(g, try g.reshape(up3, &.{ total, w.inter }));
-            const down3 = try expertMm(g, try g.expandDims(act, -2), &w.down, none, sorted_inds, true);
-            down_raw = try g.reshape(down3, &.{ total, H });
-            norm_sel = sorted_inds;
-            inv_opt = inv;
+
+        switch (w.experts_bank) {
+            .mxfp4 => |eb| {
+                if (bs == 1) {
+                    const x1 = try g.reshape(x, &.{ 1, 1, H });
+                    const up3 = try expertMm(g, x1, &eb.up, none, flat, false);
+                    const act = try relu2(g, try g.reshape(up3, &.{ K, w.inter }));
+                    const down3 = try expertMm(g, try g.expandDims(act, -2), &eb.down, none, flat, false);
+                    down_raw = try g.reshape(down3, &.{ K, H });
+                } else {
+                    const pack = try packSortedRoute(g, flat, K, w.experts);
+                    const x_flat = try g.reshape(x, &.{ bs, H });
+                    const x_rep = try g.reshape(try g.take(x_flat, pack.lhs, 0), &.{ total, 1, H });
+                    const up3 = try expertMm(g, x_rep, &eb.up, none, pack.sorted, true);
+                    const act = try relu2(g, try g.reshape(up3, &.{ total, w.inter }));
+                    const down3 = try expertMm(g, try g.expandDims(act, -2), &eb.down, none, pack.sorted, true);
+                    down_raw = try g.reshape(down3, &.{ total, H });
+                    norm_sel = pack.sorted;
+                    inv_opt = pack.inv;
+                }
+            },
+            .exl3 => |eb| {
+                sushi_exl3.kernels.setDecodeParams(.mul1);
+                if (@as(usize, @intCast(bs)) <= sushi_exl3.kernels.DECODE_ROWS_MAX) {
+                    const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
+                    const x_in = if (bs == 1)
+                        try g.reshape(x, &.{H})
+                    else
+                        try g.repeat(try g.reshape(x, &.{ bs, H }), K, 0);
+                    const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
+                    const up_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
+                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total));
+                    const down_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
+                    down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, flat_u32, dt));
+                } else {
+                    const pack = try packSortedRoute(g, flat, K, w.experts);
+                    const sorted_u32 = if (ops.dtype(pack.sorted) == .uint32) pack.sorted else try g.astype(pack.sorted, .uint32);
+                    const x_flat = try g.reshape(x, &.{ bs, H });
+                    const x_rep_2d = try g.take(x_flat, pack.lhs, 0);
+                    const win = sushi_exl3.kernels.gemmWindowRows();
+                    const aligned = sushi_exl3.kernels.gemmWindowAligned();
+                    const tab = try sushi_exl3.kernels.gemmWindowTable(g.s, sorted_u32, total, win, aligned);
+                    defer _ = mlx.mlx_array_free(tab.starts);
+                    defer _ = mlx.mlx_array_free(tab.nlives);
+                    const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
+                    const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab));
+                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
+                    const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab));
+                    down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
+                    norm_sel = pack.sorted;
+                    inv_opt = pack.inv;
+                }
+            },
         }
 
         const sh_up = try w.shared_up.forward(g, x);
@@ -156,6 +179,160 @@ pub const Moe = struct {
         return parent.keep(try g.add(routed_sum, sh_down));
     }
 };
+
+const SortedRoutePack = struct {
+    inv: Array,
+    sorted: Array,
+    lhs: Array,
+};
+
+fn packSortedRoute(g: *Graph, flat: Array, K: c_int, experts: c_int) !SortedRoutePack {
+    if (try verify_kernels.moePrefillRoutePack(g.s, flat, K, experts)) |p| {
+        const inv = g.adopt(p.inverse) catch |e| {
+            _ = mlx.mlx_array_free(p.sorted);
+            _ = mlx.mlx_array_free(p.lhs);
+            return e;
+        };
+        const sorted = g.adopt(p.sorted) catch |e| {
+            _ = mlx.mlx_array_free(p.lhs);
+            return e;
+        };
+        const lhs = try g.adopt(p.lhs);
+        return .{ .inv = inv, .sorted = sorted, .lhs = lhs };
+    }
+    const order = try g.argsort(flat, 0);
+    const inv = try g.argsort(order, 0);
+    const sorted = try g.take(flat, order, 0);
+    const lhs = try g.call(mlx.mlx_floor_divide, .{ order, try g.adopt(mlx.mlx_array_new_int(K)) });
+    return .{ .inv = inv, .sorted = sorted, .lhs = lhs };
+}
+
+/// Fused EXL3 ReLU^2 bridge: finishes `up_proj` (`H128 * sc * up_svh[e]`), applies `relu(v)^2`, and prepares
+/// `down_proj` (`* down_suh[e]`, `H128 * sc`, stored as `F16 [nslots, dim]`) in a single Metal dispatch.
+const ERGO_EXL3_RELU2_BRIDGE_SOURCE: [:0]const u8 =
+    \\uint block = uint(threadgroup_position_in_grid.x);
+    \\uint slot = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\const uint base = block * 128u;
+    \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
+    \\const float sc = 0.08838834764831845f;
+    \\float4 v = float4(
+    \\  float(up_inner[xb + lane]),
+    \\  float(up_inner[xb + lane + 32u]),
+    \\  float(up_inner[xb + lane + 64u]),
+    \\  float(up_inner[xb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\float s0 = v.x + v.y;
+    \\float s1 = v.x - v.y;
+    \\float s2 = v.z + v.w;
+    \\float s3 = v.z - v.w;
+    \\const float u0 = max((s0 + s2) * sc * float(up_svh[sb + lane]), 0.0f);
+    \\const float u1 = max((s1 + s3) * sc * float(up_svh[sb + lane + 32u]), 0.0f);
+    \\const float u2 = max((s0 - s2) * sc * float(up_svh[sb + lane + 64u]), 0.0f);
+    \\const float u3 = max((s1 - s3) * sc * float(up_svh[sb + lane + 96u]), 0.0f);
+    \\v = float4(
+    \\  (u0 * u0) * float(down_suh[sb + lane]),
+    \\  (u1 * u1) * float(down_suh[sb + lane + 32u]),
+    \\  (u2 * u2) * float(down_suh[sb + lane + 64u]),
+    \\  (u3 * u3) * float(down_suh[sb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\s0 = v.x + v.y;
+    \\s1 = v.x - v.y;
+    \\s2 = v.z + v.w;
+    \\s3 = v.z - v.w;
+    \\y[xb + lane] = half((s0 + s2) * sc);
+    \\y[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\y[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\y[xb + lane + 96u] = half((s1 - s3) * sc);
+;
+
+const BridgeKey = struct { dim: c_int, nslots: c_int };
+
+const BridgeCfgCache = struct {
+    const cap = 16;
+    keys: [cap]?BridgeKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const BridgeCfgCache, key: BridgeKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.dim == key.dim and v.nslots == key.nslots) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *BridgeCfgCache, key: BridgeKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var relu2_bridge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var relu2_bridge_cfgs: BridgeCfgCache = .{};
+
+fn ergoExl3Relu2Bridge(
+    s: mlx.mlx_stream,
+    up_inner: Array,
+    up_svh: Array,
+    down_suh: Array,
+    slots: Array,
+    dim: c_int,
+    nslots: c_int,
+) !Array {
+    if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots };
+    const cfg = relu2_bridge_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = [_]c_int{ nslots, dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        relu2_bridge_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "up_inner", "up_svh", "down_suh", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(
+        &relu2_bridge_kernel,
+        "ergo_exl3_relu2_bridge",
+        &ins,
+        &outs,
+        ERGO_EXL3_RELU2_BRIDGE_SOURCE,
+        "",
+    );
+    const ov = try sushi_exl3.kernels.applyOuts(s, kernel, &.{ up_inner, up_svh, down_suh, slots }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
 
 fn applyExpertNorm(parent: *Graph, y: Array, ones_h: Array, scale: Array, sel: Array, eps: f32, out_dt: ops.Dtype) !Array {
     var t = parent.scope();

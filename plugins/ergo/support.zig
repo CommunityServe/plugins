@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const sushi_exl3 = @import("sushi_exl3");
 const abi = kit.abi.plugin;
 const quant_abi = kit.abi.quant;
 const mlx = kit.mlx;
@@ -28,7 +29,7 @@ pub fn slidingRingRows(window: u32) u32 {
     return if (window > 0) window + 2048 else 0;
 }
 
-/// Dense (`w` stored pre-transposed `[in, out]`, or raw `[out, in]` for tables) or quantized linear projection.
+/// Dense (`w` stored pre-transposed `[in, out]`, or raw `[out, in]` for tables), affine/mxfp4 quantized, or EXL3 linear.
 pub const Linear = struct {
     w: Array = .{},
     s: Array = .{},
@@ -36,8 +37,32 @@ pub const Linear = struct {
     bits: u32 = 0,
     group_size: u32 = 0,
     mode: QuantMode = .affine,
+    exl3: ?sushi_exl3.Proj = null,
+
+    pub fn isLoaded(l: *const Linear) bool {
+        return l.w.ctx != null or l.exl3 != null;
+    }
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
+        if (l.exl3) |proj| {
+            const sh = ops.shape(x);
+            if (sh.len < 2 or sh.len > 8) return error.InvalidExl3InputShape;
+            const in_dim = sh[sh.len - 1];
+            const out_dim = ops.shape(proj.svh)[1];
+            if (sh.len == 2) {
+                return g.adopt(try sushi_exl3.linear.linear(g.s, x, proj, .mul1));
+            }
+            var t = g.scope();
+            defer t.deinit();
+            var rows: c_int = 1;
+            for (sh[0 .. sh.len - 1]) |d| rows *= d;
+            const x2 = try t.reshape(x, &.{ rows, in_dim });
+            const y2 = try t.adopt(try sushi_exl3.linear.linear(t.s, x2, proj, .mul1));
+            var out_sh: [8]c_int = undefined;
+            for (sh[0 .. sh.len - 1], 0..) |d, i| out_sh[i] = d;
+            out_sh[sh.len - 1] = out_dim;
+            return g.keep(try t.reshape(y2, out_sh[0..sh.len]));
+        }
         return g.adopt(try qmatmulBits(x, l.w, l.s, l.b, l.bits, l.group_size, l.mode, g.s));
     }
 };
@@ -200,8 +225,24 @@ pub const Owned = struct {
         if (a.ctx != null) try o.list.append(gpa, a);
     }
 
+    pub fn takeExl3Proj(o: *Owned, tr: Array, su: Array, sv: Array) !sushi_exl3.Proj {
+        var owned_n: usize = 0;
+        const arrs = [3]Array{ tr, su, sv };
+        errdefer for (arrs[owned_n..]) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        for (arrs) |a| {
+            try o.own(a);
+            owned_n += 1;
+        }
+        return .{ .trellis = tr, .suh = su, .svh = sv };
+    }
+
     pub fn linear(o: *Owned, l: Linear) !void {
         for ([_]Array{ l.w, l.s, l.b }) |a| try o.own(a);
+        if (l.exl3) |p| {
+            for ([_]Array{ p.trellis, p.suh, p.svh }) |a| try o.own(a);
+        }
     }
 
     pub fn deinit(o: *Owned) void {
@@ -320,5 +361,146 @@ pub const Reader = struct {
         const wt = try g.contiguous(try g.transpose(joined, &.{ 1, 0 }));
         try ops.eval(wt);
         return .{ .w = g.escape(wt) };
+    }
+
+    fn viewExl3Trellis(g: *Graph, raw: Array, in_dim: u32, out_dim: u32) !Array {
+        if (in_dim == 0 or out_dim == 0 or in_dim % 128 != 0 or out_dim % 128 != 0) return error.InvalidExl3Shape;
+        const sh = ops.shape(raw);
+        if (sh.len != 3 or sh[0] != @as(c_int, @intCast(in_dim / 16)) or sh[1] != @as(c_int, @intCast(out_dim / 16)) or sh[2] <= 0)
+            return error.InvalidExl3Shape;
+        if (sushi_exl3.format.kFromPackedDim(@intCast(sh[2])) == null) return error.InvalidExl3Rate;
+        return switch (ops.dtype(raw)) {
+            .uint16 => g.contiguous(raw),
+            .int16 => g.call(mlx.mlx_view, .{ try g.contiguous(raw), mlx.mlx_dtype.uint16 }),
+            else => error.InvalidExl3Dtype,
+        };
+    }
+
+    fn validateExl3Vec(raw: Array, dim: u32) !void {
+        const sh = ops.shape(raw);
+        if (sh.len != 1 or sh[0] != @as(c_int, @intCast(dim))) return error.InvalidExl3Shape;
+        if (ops.dtype(raw) != .float16) return error.InvalidExl3Dtype;
+    }
+
+    /// Loads an unsharded EXL3 projection `<base>.{trellis,suh,svh}` into 1-bank `[1, in/16, out/16, n]`.
+    pub fn projExl3(r: *const Reader, o: *Owned, base: []const u8, in_dim: u32, out_dim: u32) !Linear {
+        var nb: [256]u8 = undefined;
+        const raw_tr = try r.need(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}));
+        defer _ = mlx.mlx_array_free(raw_tr);
+        const raw_su = try r.need(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_su);
+        const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_sv);
+        try validateExl3Vec(raw_su, in_dim);
+        try validateExl3Vec(raw_sv, out_dim);
+
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
+        const tr = try g.expandDims(tr_u16, 0);
+        const su = try g.expandDims(try g.contiguous(raw_su), 0);
+        const sv = try g.expandDims(try g.contiguous(raw_sv), 0);
+        try ops.evalMany(&.{ tr, su, sv });
+        return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
+    }
+
+    /// Loads column-sharded EXL3 `<base>.{trellis,suh,svh}` sliced along output `[out_start..out_end)` (128-aligned).
+    pub fn projExl3OutSlice(r: *const Reader, o: *Owned, base: []const u8, in_dim: u32, out_dim: u32, out_start: c_int, out_end: c_int) !Linear {
+        if (out_start < 0 or out_end <= out_start or out_end > @as(c_int, @intCast(out_dim)) or
+            @rem(out_start, 128) != 0 or @rem(out_end, 128) != 0)
+            return error.InvalidExl3Slice;
+        var nb: [256]u8 = undefined;
+        const raw_tr = try r.need(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}));
+        defer _ = mlx.mlx_array_free(raw_tr);
+        const raw_su = try r.need(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_su);
+        const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_sv);
+        try validateExl3Vec(raw_su, in_dim);
+        try validateExl3Vec(raw_sv, out_dim);
+
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
+        const tr_s = try g.sliceAxis(tr_u16, 1, @divExact(out_start, 16), @divExact(out_end, 16));
+        const tr = try g.expandDims(try g.contiguous(tr_s), 0);
+        const su = try g.expandDims(try g.contiguous(raw_su), 0);
+        const sv = try g.expandDims(try g.contiguous(try g.sliceAxis(raw_sv, 0, out_start, out_end)), 0);
+        try ops.evalMany(&.{ tr, su, sv });
+        return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
+    }
+
+    /// Loads row-sharded EXL3 `<base>.{trellis,suh,svh}` sliced along input `[in_start..in_end)` (128-aligned).
+    pub fn projExl3InSlice(r: *const Reader, o: *Owned, base: []const u8, in_dim: u32, out_dim: u32, in_start: c_int, in_end: c_int) !Linear {
+        if (in_start < 0 or in_end <= in_start or in_end > @as(c_int, @intCast(in_dim)) or
+            @rem(in_start, 128) != 0 or @rem(in_end, 128) != 0)
+            return error.InvalidExl3Slice;
+        var nb: [256]u8 = undefined;
+        const raw_tr = try r.need(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}));
+        defer _ = mlx.mlx_array_free(raw_tr);
+        const raw_su = try r.need(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_su);
+        const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_sv);
+        try validateExl3Vec(raw_su, in_dim);
+        try validateExl3Vec(raw_sv, out_dim);
+
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
+        const tr_s = try g.sliceAxis(tr_u16, 0, @divExact(in_start, 16), @divExact(in_end, 16));
+        const tr = try g.expandDims(try g.contiguous(tr_s), 0);
+        const su = try g.expandDims(try g.contiguous(try g.sliceAxis(raw_su, 0, in_start, in_end)), 0);
+        const sv = try g.expandDims(try g.contiguous(raw_sv), 0);
+        try ops.evalMany(&.{ tr, su, sv });
+        return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
+    }
+
+    /// Loads fused EXL3 `wqkv.{trellis,suh,svh}` sliced into `[Q_local | K_local | V_local]` along output (all 128-aligned).
+    pub fn projExl3QkvSlice(
+        r: *const Reader,
+        o: *Owned,
+        base: []const u8,
+        in_dim: u32,
+        out_dim: u32,
+        q_s: c_int,
+        q_e: c_int,
+        k_s: c_int,
+        k_e: c_int,
+        v_s: c_int,
+        v_e: c_int,
+    ) !Linear {
+        const out_c: c_int = @intCast(out_dim);
+        if (q_s < 0 or q_e <= q_s or q_e > out_c or
+            k_s < 0 or k_e <= k_s or k_e > out_c or
+            v_s < 0 or v_e <= v_s or v_e > out_c or
+            @rem(q_s, 128) != 0 or @rem(q_e, 128) != 0 or
+            @rem(k_s, 128) != 0 or @rem(k_e, 128) != 0 or
+            @rem(v_s, 128) != 0 or @rem(v_e, 128) != 0)
+            return error.InvalidExl3Slice;
+        var nb: [256]u8 = undefined;
+        const raw_tr = try r.need(try std.fmt.bufPrint(&nb, "{s}.trellis", .{base}));
+        defer _ = mlx.mlx_array_free(raw_tr);
+        const raw_su = try r.need(try std.fmt.bufPrint(&nb, "{s}.suh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_su);
+        const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
+        defer _ = mlx.mlx_array_free(raw_sv);
+        try validateExl3Vec(raw_su, in_dim);
+        try validateExl3Vec(raw_sv, out_dim);
+
+        var g = Graph.init(gpa, r.s);
+        defer g.deinit();
+        const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
+        const tr_q = try g.sliceAxis(tr_u16, 1, @divExact(q_s, 16), @divExact(q_e, 16));
+        const tr_k = try g.sliceAxis(tr_u16, 1, @divExact(k_s, 16), @divExact(k_e, 16));
+        const tr_v = try g.sliceAxis(tr_u16, 1, @divExact(v_s, 16), @divExact(v_e, 16));
+        const tr = try g.expandDims(try g.contiguous(try g.concat(&.{ tr_q, tr_k, tr_v }, 1)), 0);
+        const su = try g.expandDims(try g.contiguous(raw_su), 0);
+        const sv_q = try g.sliceAxis(raw_sv, 0, q_s, q_e);
+        const sv_k = try g.sliceAxis(raw_sv, 0, k_s, k_e);
+        const sv_v = try g.sliceAxis(raw_sv, 0, v_s, v_e);
+        const sv = try g.expandDims(try g.contiguous(try g.concat(&.{ sv_q, sv_k, sv_v }, 0)), 0);
+        try ops.evalMany(&.{ tr, su, sv });
+        return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
     }
 };

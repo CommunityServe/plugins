@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const sushi_exl3 = @import("sushi_exl3");
 const abi = kit.abi.plugin;
 const quant_abi = kit.abi.quant;
 const mlx = kit.mlx;
@@ -41,16 +42,20 @@ pub const ErgoHead = struct {
         full_vocab: c_int = 0,
     };
 
-    /// `ErgoLinearWithFP32Output(cast_input_to_weight_dtype=True)`: round input to BF16
-    /// (`output.weight`'s checkpoint dtype), then matmul in FP32 against the pre-cast FP32 head weight.
+    /// `ErgoLinearWithFP32Output(cast_input_to_weight_dtype=True)`: round input to BF16,
+    /// then project to FP32 logits (via EXL3 `mul1` when `w.linear.exl3 != null`, or FP32 matmul).
     /// Under tensor parallelism (`w.dist != null`), each rank computes `[1, S, V/W]` and all-gathers full logits.
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         var t = c.g.scope();
         defer t.deinit();
         const x_bf16 = if (ops.dtype(x) == .bfloat16) x else try t.astype(x, .bfloat16);
         const x32 = try t.astype(x_bf16, .float32);
-        const w32 = if (ops.dtype(w.linear.w) == .float32) w.linear.w else try t.astype(w.linear.w, .float32);
-        const local = try t.matmul(x32, try t.transpose(w32, &.{ 1, 0 }));
+        const local = if (w.linear.exl3 != null)
+            try w.linear.forward(&t, x32)
+        else blk: {
+            const w32 = if (ops.dtype(w.linear.w) == .float32) w.linear.w else try t.astype(w.linear.w, .float32);
+            break :blk try t.matmul(x32, try t.transpose(w32, &.{ 1, 0 }));
+        };
         if (w.dist) |d| {
             const ls = ops.shape(local);
             const gathered = try sup.allGather(&t, d, local);
@@ -163,11 +168,12 @@ fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     out.* = .{};
 }
 
-/// Filters checkpoint tensors for pipeline-parallel spans so workers load only their owned layers.
+/// Filters checkpoint tensors for pipeline-parallel spans and drops EXL3 `.mul1` marker scalars.
 pub fn keepKey(p: *const abi.Parsed, key_str: abi.Str) callconv(.c) bool {
     const c = config.of(p);
-    if (!c.has_span) return true;
     const key = key_str.slice();
+    if (c.is_exl3 and std.mem.endsWith(u8, key, ".mul1")) return false;
+    if (!c.has_span) return true;
     if (std.mem.startsWith(u8, key, "layers.")) {
         const rest = key["layers.".len..];
         const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
@@ -177,18 +183,20 @@ pub fn keepKey(p: *const abi.Parsed, key_str: abi.Str) callconv(.c) bool {
     if (!c.isFirstRank()) return false;
     return std.mem.eql(u8, key, "tok_embeddings.weight") or
         std.mem.eql(u8, key, "norm.weight") or
-        std.mem.eql(u8, key, "output.weight");
+        std.mem.eql(u8, key, "output.weight") or
+        (c.is_exl3 and std.mem.startsWith(u8, key, "output."));
 }
 
-/// Bills the pre-cast FP32 LM head (+`V * H * 2` bytes over BF16 on rank 0) and scales layer bytes across spans.
+/// Bills rank 0's extra LM head memory (FP32 head on MXFP4, or Q4 affine draft head on EXL3) and scales layer bytes across spans.
 pub fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
-    const head_extra: u64 = @as(u64, c.vocab_size) * @as(u64, c.hidden_size) * 2;
+    const vh: u64 = @as(u64, c.vocab_size) * @as(u64, c.hidden_size);
+    const head_extra: u64 = if (c.is_exl3) (vh * 9) / 16 else vh * 2;
     if (!c.has_span) {
         out.* = shards +| head_extra;
         return .ok;
     }
-    const embed_head_disk: u64 = @as(u64, c.vocab_size) * @as(u64, c.hidden_size) * 6;
+    const embed_head_disk: u64 = if (c.is_exl3) vh * 4 + (vh * 3) / 4 else vh * 6;
     const layers_disk: u64 = if (shards > embed_head_disk) shards - embed_head_disk else shards;
     const local_layers: u64 = @intCast(@as(u128, layers_disk) * c.localLayers() / c.total_layers);
     out.* = if (c.isFirstRank())
@@ -202,7 +210,7 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
     const m: *Loaded = @ptrCast(@alignCast(mp));
     const l = switch (which) {
         .embed => &m.base.weights.embed.table,
-        .head => if (m.full_head_bf16.w.ctx != null) &m.full_head_bf16 else &m.base.weights.head.linear,
+        .head => if (m.full_head_draft.w.ctx != null) &m.full_head_draft else &m.base.weights.head.linear,
     };
     if (l.w.ctx == null) return Verdict.refuse(.unsupported, "ergo: trunk weight is resident on rank 0 only");
     sup.trunkWeight(l, out);
@@ -264,9 +272,9 @@ pub const Loaded = struct {
     layers: []Model.Layer = &.{},
     inv_freq: []f64 = &.{},
     owned: sup.Owned = .{},
-    /// Unsharded BF16 `output.weight` retained on TP rank 0 so sidecar drafters (`DflashModel.buildDraftHead`)
-    /// can quantize the full vocabulary head without doubling rank 0's FP32 head footprint.
-    full_head_bf16: Linear = .{},
+    /// Unsharded rank-0 draft head for sidecar drafters (`DflashModel`): BF16 `output.weight` on MXFP4 TP rank 0,
+    /// or 4-bit affine `gs=64` dequantized-and-quantized `output` on EXL3 rank 0 / SOLO.
+    full_head_draft: Linear = .{},
     span_start: u32 = 0,
     span_end: u32 = 0,
     total_layers: u32 = 0,
@@ -284,6 +292,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return loadModel(ctx) catch |e| {
         out.* = switch (e) {
             error.UnsupportedQuantizedHead => Verdict.refuse(.unsupported, "ergo: quantized output.weight is unsupported"),
+            error.MetalOnly => Verdict.refuse(.unsupported, "ergo: EXL3 kernels require Metal GPU"),
             else => .{ .code = .failed, .why = abi.Str.of(@errorName(e)) },
         };
         return null;
@@ -492,6 +501,301 @@ fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab_start: c_int, vocab_end: c_i
     return .{ .w = owned };
 }
 
+const Exl3ExpertShard = enum { none, out_slice, in_slice };
+
+/// Loads per-expert EXL3 tensors `<base>.<e>.{trellis,suh,svh}` (`e = 0..experts-1`), bitcasts `I16 -> U16`,
+/// applies 128-aligned TP slicing when sharded, and stacks into `[E, in_local/16, out_local/16, n]`.
+/// Under TP, stacks in 32-expert batches so raw unsliced source buffers are freed incrementally.
+fn loadExl3ExpertBank(
+    r: *sup.Reader,
+    o: *sup.Owned,
+    base: []const u8,
+    in_dim: u32,
+    experts: u32,
+    out_dim: u32,
+    shard: Exl3ExpertShard,
+    tp_rank: u32,
+    tp_size: u32,
+) !sushi_exl3.Proj {
+    if (in_dim == 0 or out_dim == 0 or experts == 0 or in_dim % 128 != 0 or out_dim % 128 != 0)
+        return error.InvalidExl3Shape;
+    var s0: c_int = 0;
+    var s1: c_int = 0;
+    switch (shard) {
+        .none => {},
+        .out_slice => {
+            const local = out_dim / tp_size;
+            if (out_dim % tp_size != 0 or local % 128 != 0) return error.InvalidExl3Slice;
+            s0 = @intCast(tp_rank * local);
+            s1 = s0 + @as(c_int, @intCast(local));
+        },
+        .in_slice => {
+            const local = in_dim / tp_size;
+            if (in_dim % tp_size != 0 or local % 128 != 0) return error.InvalidExl3Slice;
+            s0 = @intCast(tp_rank * local);
+            s1 = s0 + @as(c_int, @intCast(local));
+        },
+    }
+
+    const batch_sz: u32 = if (shard == .none) experts else 32;
+    const chunk_tr = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(chunk_tr);
+    const chunk_su = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(chunk_su);
+    const chunk_sv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(chunk_sv);
+
+    var bank_n: c_int = 0;
+    var nb: [256]u8 = undefined;
+    var e0: u32 = 0;
+    while (e0 < experts) : (e0 += batch_sz) {
+        const e1 = @min(experts, e0 + batch_sz);
+        {
+            var bg = Graph.init(gpa, r.s);
+            defer bg.deinit();
+            const tr_v = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(tr_v);
+            const su_v = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(su_v);
+            const sv_v = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(sv_v);
+
+            var e = e0;
+            while (e < e1) : (e += 1) {
+                const raw_tr = try bg.adopt(try r.need(try std.fmt.bufPrint(&nb, "{s}.{d}.trellis", .{ base, e })));
+                const raw_su = try bg.adopt(try r.need(try std.fmt.bufPrint(&nb, "{s}.{d}.suh", .{ base, e })));
+                const raw_sv = try bg.adopt(try r.need(try std.fmt.bufPrint(&nb, "{s}.{d}.svh", .{ base, e })));
+
+                const tsh = ops.shape(raw_tr);
+                if (tsh.len != 3 or tsh[0] != @as(c_int, @intCast(in_dim / 16)) or tsh[1] != @as(c_int, @intCast(out_dim / 16)) or tsh[2] <= 0)
+                    return error.InvalidExl3Shape;
+                if (sushi_exl3.format.kFromPackedDim(@intCast(tsh[2])) == null) return error.InvalidExl3Rate;
+                if (bank_n == 0) bank_n = tsh[2] else if (tsh[2] != bank_n) return error.Exl3MixedExpertRate;
+
+                const sush = ops.shape(raw_su);
+                const svsh = ops.shape(raw_sv);
+                if (sush.len != 1 or sush[0] != @as(c_int, @intCast(in_dim)) or ops.dtype(raw_su) != .float16)
+                    return error.InvalidExl3Shape;
+                if (svsh.len != 1 or svsh[0] != @as(c_int, @intCast(out_dim)) or ops.dtype(raw_sv) != .float16)
+                    return error.InvalidExl3Shape;
+
+                const tr_u16 = switch (ops.dtype(raw_tr)) {
+                    .uint16 => try bg.contiguous(raw_tr),
+                    .int16 => try bg.call(mlx.mlx_view, .{ try bg.contiguous(raw_tr), mlx.mlx_dtype.uint16 }),
+                    else => return error.InvalidExl3Dtype,
+                };
+                const tr_part = switch (shard) {
+                    .none => tr_u16,
+                    .out_slice => try bg.sliceAxis(tr_u16, 1, @divExact(s0, 16), @divExact(s1, 16)),
+                    .in_slice => try bg.sliceAxis(tr_u16, 0, @divExact(s0, 16), @divExact(s1, 16)),
+                };
+                const su_part = switch (shard) {
+                    .none, .out_slice => raw_su,
+                    .in_slice => try bg.sliceAxis(raw_su, 0, s0, s1),
+                };
+                const sv_part = switch (shard) {
+                    .none, .in_slice => raw_sv,
+                    .out_slice => try bg.sliceAxis(raw_sv, 0, s0, s1),
+                };
+                try mlx.check(mlx.mlx_vector_array_append_value(tr_v, tr_part));
+                try mlx.check(mlx.mlx_vector_array_append_value(su_v, su_part));
+                try mlx.check(mlx.mlx_vector_array_append_value(sv_v, sv_part));
+            }
+
+            const ctr = try bg.call(mlx.mlx_stack_axis, .{ tr_v, @as(c_int, 0) });
+            const csu = try bg.call(mlx.mlx_stack_axis, .{ su_v, @as(c_int, 0) });
+            const csv = try bg.call(mlx.mlx_stack_axis, .{ sv_v, @as(c_int, 0) });
+            try ops.evalMany(&.{ ctr, csu, csv });
+            try mlx.check(mlx.mlx_vector_array_append_value(chunk_tr, ctr));
+            try mlx.check(mlx.mlx_vector_array_append_value(chunk_su, csu));
+            try mlx.check(mlx.mlx_vector_array_append_value(chunk_sv, csv));
+        }
+        if (shard != .none) _ = mlx.mlx_clear_cache();
+    }
+
+    if (mlx.mlx_vector_array_size(chunk_tr) == 1) {
+        var out_tr = mlx.mlx_array_new();
+        var out_su = mlx.mlx_array_new();
+        var out_sv = mlx.mlx_array_new();
+        var got = false;
+        errdefer if (!got) {
+            _ = mlx.mlx_array_free(out_tr);
+            _ = mlx.mlx_array_free(out_su);
+            _ = mlx.mlx_array_free(out_sv);
+        };
+        try mlx.check(mlx.mlx_vector_array_get(&out_tr, chunk_tr, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&out_su, chunk_su, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&out_sv, chunk_sv, 0));
+        got = true;
+        _ = mlx.mlx_clear_cache();
+        return o.takeExl3Proj(out_tr, out_su, out_sv);
+    }
+
+    var fg = Graph.init(gpa, r.s);
+    defer fg.deinit();
+    const ftr = try fg.call(mlx.mlx_concatenate_axis, .{ chunk_tr, @as(c_int, 0) });
+    const fsu = try fg.call(mlx.mlx_concatenate_axis, .{ chunk_su, @as(c_int, 0) });
+    const fsv = try fg.call(mlx.mlx_concatenate_axis, .{ chunk_sv, @as(c_int, 0) });
+    try ops.evalMany(&.{ ftr, fsu, fsv });
+    _ = mlx.mlx_clear_cache();
+    return o.takeExl3Proj(fg.escape(ftr), fg.escape(fsu), fg.escape(fsv));
+}
+
+/// Builds a compact 4-bit affine `gs=64` full-vocab `[V, H]` draft head from EXL3 `output.{trellis,suh,svh}`
+/// on rank 0 by dequantizing vocab chunks of 4096 rows through `sushi_exl3.linear.linear` over `eye(H)`.
+fn buildExl3DraftHeadQ4(
+    s: mlx.mlx_stream,
+    o: *sup.Owned,
+    raw_tr: Array,
+    raw_su: Array,
+    raw_sv: Array,
+    hidden: u32,
+    vocab: u32,
+) !Linear {
+    const h_c: c_int = @intCast(hidden);
+    const v_c: c_int = @intCast(vocab);
+    const chunk_v: c_int = @min(v_c, 4096);
+
+    const wv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(wv);
+    const sv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(sv);
+    const bv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(bv);
+
+    {
+        var g_eye = Graph.init(gpa, s);
+        defer g_eye.deinit();
+        const idx = try g_eye.arange(0, @floatFromInt(hidden), 1, .int32);
+        const row_i = try g_eye.reshape(idx, &.{ h_c, 1 });
+        const col_i = try g_eye.reshape(idx, &.{ 1, h_c });
+        const eye_h = try g_eye.astype(try g_eye.equal(row_i, col_i), .bfloat16);
+        const tr_u16 = switch (ops.dtype(raw_tr)) {
+            .uint16 => try g_eye.contiguous(raw_tr),
+            .int16 => try g_eye.call(mlx.mlx_view, .{ try g_eye.contiguous(raw_tr), mlx.mlx_dtype.uint16 }),
+            else => return error.InvalidExl3Dtype,
+        };
+        const su_full = try g_eye.expandDims(try g_eye.contiguous(raw_su), 0);
+        try ops.evalMany(&.{ eye_h, tr_u16, su_full });
+
+        var v0: c_int = 0;
+        while (v0 < v_c) : (v0 += chunk_v) {
+            const v1 = @min(v_c, v0 + chunk_v);
+            {
+                var cg = Graph.init(gpa, s);
+                defer cg.deinit();
+                const tr_c = try cg.expandDims(try cg.contiguous(try cg.sliceAxis(tr_u16, 1, @divExact(v0, 16), @divExact(v1, 16))), 0);
+                const sv_c = try cg.expandDims(try cg.contiguous(try cg.sliceAxis(raw_sv, 0, v0, v1)), 0);
+                const proj_c: sushi_exl3.Proj = .{ .trellis = tr_c, .suh = su_full, .svh = sv_c };
+                const w_in_out = try cg.adopt(try sushi_exl3.linear.linear(s, eye_h, proj_c, .mul1));
+                const w_out_in = try cg.contiguous(try cg.transpose(w_in_out, &.{ 1, 0 }));
+
+                var triple = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(triple);
+                try mlx.check(mlx.mlx_quantize(
+                    &triple,
+                    w_out_in,
+                    mlx.mlx_optional_int.some(64),
+                    mlx.mlx_optional_int.some(4),
+                    "affine",
+                    .{},
+                    s,
+                ));
+                if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
+                var parts = [3]Array{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+                defer for (parts) |p| {
+                    _ = mlx.mlx_array_free(p);
+                };
+                for (&parts, 0..) |*p, k| try mlx.check(mlx.mlx_vector_array_get(p, triple, k));
+                try ops.evalMany(&parts);
+                try mlx.check(mlx.mlx_vector_array_append_value(wv, parts[0]));
+                try mlx.check(mlx.mlx_vector_array_append_value(sv, parts[1]));
+                try mlx.check(mlx.mlx_vector_array_append_value(bv, parts[2]));
+            }
+            if (v_c > chunk_v) _ = mlx.mlx_clear_cache();
+        }
+    }
+
+    var fg = Graph.init(gpa, s);
+    defer fg.deinit();
+    const qw = try fg.call(mlx.mlx_concatenate_axis, .{ wv, @as(c_int, 0) });
+    const qs = try fg.call(mlx.mlx_concatenate_axis, .{ sv, @as(c_int, 0) });
+    const qb = try fg.call(mlx.mlx_concatenate_axis, .{ bv, @as(c_int, 0) });
+    try ops.evalMany(&.{ qw, qs, qb });
+    const arrs = [3]Array{ fg.escape(qw), fg.escape(qs), fg.escape(qb) };
+    var owned_n: usize = 0;
+    errdefer for (arrs[owned_n..]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (arrs) |a| {
+        try o.own(a);
+        owned_n += 1;
+    }
+    _ = mlx.mlx_clear_cache();
+    return .{
+        .w = arrs[0],
+        .s = arrs[1],
+        .b = arrs[2],
+        .bits = 4,
+        .group_size = 64,
+        .mode = .affine,
+    };
+}
+
+fn loadHeadExl3(
+    r: *sup.Reader,
+    o: *sup.Owned,
+    hidden: u32,
+    vocab: u32,
+    vocab_start: c_int,
+    vocab_end: c_int,
+    build_draft_q4: ?*Linear,
+) !Linear {
+    if (hidden == 0 or vocab == 0 or hidden % 128 != 0 or vocab % 128 != 0) return error.InvalidExl3Shape;
+    const v_c: c_int = @intCast(vocab);
+    if (vocab_start < 0 or vocab_end <= vocab_start or vocab_end > v_c or
+        @rem(vocab_start, 128) != 0 or @rem(vocab_end, 128) != 0)
+        return error.InvalidExl3Slice;
+
+    const raw_tr = try r.need("output.trellis");
+    defer _ = mlx.mlx_array_free(raw_tr);
+    const raw_su = try r.need("output.suh");
+    defer _ = mlx.mlx_array_free(raw_su);
+    const raw_sv = try r.need("output.svh");
+    defer _ = mlx.mlx_array_free(raw_sv);
+
+    const tsh = ops.shape(raw_tr);
+    if (tsh.len != 3 or tsh[0] != @as(c_int, @intCast(hidden / 16)) or tsh[1] != @as(c_int, @intCast(vocab / 16)) or tsh[2] <= 0)
+        return error.InvalidExl3Shape;
+    if (sushi_exl3.format.kFromPackedDim(@intCast(tsh[2])) == null) return error.InvalidExl3Rate;
+    const sush = ops.shape(raw_su);
+    const svsh = ops.shape(raw_sv);
+    if (sush.len != 1 or sush[0] != @as(c_int, @intCast(hidden)) or ops.dtype(raw_su) != .float16)
+        return error.InvalidExl3Shape;
+    if (svsh.len != 1 or svsh[0] != v_c or ops.dtype(raw_sv) != .float16)
+        return error.InvalidExl3Shape;
+
+    if (build_draft_q4) |dst| {
+        dst.* = try buildExl3DraftHeadQ4(r.s, o, raw_tr, raw_su, raw_sv, hidden, vocab);
+    }
+
+    const is_slice = vocab_start != 0 or vocab_end != v_c;
+    var g = Graph.init(gpa, r.s);
+    defer g.deinit();
+    const tr_u16 = switch (ops.dtype(raw_tr)) {
+        .uint16 => try g.contiguous(raw_tr),
+        .int16 => try g.call(mlx.mlx_view, .{ try g.contiguous(raw_tr), mlx.mlx_dtype.uint16 }),
+        else => return error.InvalidExl3Dtype,
+    };
+    const tr_sel = if (is_slice) try g.sliceAxis(tr_u16, 1, @divExact(vocab_start, 16), @divExact(vocab_end, 16)) else tr_u16;
+    const sv_sel = if (is_slice) try g.sliceAxis(raw_sv, 0, vocab_start, vocab_end) else raw_sv;
+    const tr = try g.expandDims(try g.contiguous(tr_sel), 0);
+    const su = try g.expandDims(try g.contiguous(raw_su), 0);
+    const sv = try g.expandDims(try g.contiguous(sv_sel), 0);
+    try ops.evalMany(&.{ tr, su, sv });
+    return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
+}
+
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
     if (ctx.span) |sp| {
@@ -506,6 +810,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         if (!config.supportsTensor(ctx.parsed, tp_size) or tp_rank >= tp_size) return error.DistShardUneven;
     }
     var r = try sup.Reader.open(ctx);
+    if (c.is_exl3 and !mlx.streamIsGpu(r.s)) return error.MetalOnly;
 
     const m = try gpa.create(Loaded);
     errdefer gpa.destroy(m);
@@ -547,33 +852,65 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const v_base: c_int = k_base + @as(c_int, @intCast(c.num_key_value_heads * c.head_dim));
     const rk_i: c_int = @intCast(tp_rank);
 
+    const qkv_out: u32 = (c.num_attention_heads + 2 * c.num_key_value_heads) * c.head_dim;
+    const attn_dim: u32 = c.num_attention_heads * c.head_dim;
+
     m.layers = try gpa.alloc(Model.Layer, c.localLayers());
     var nb: [256]u8 = undefined;
     for (m.layers, 0..) |*L, local_i| {
         const global_i: usize = @as(usize, c.span_start) + local_i;
         const global = c.isGlobalLayer(global_i);
-        const wqkv = if (tp)
-            try r.projQkvSlice(
-                try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}),
-                rk_i * q_local,
-                (rk_i + 1) * q_local,
-                k_base + rk_i * kv_local,
-                k_base + (rk_i + 1) * kv_local,
-                v_base + rk_i * kv_local,
-                v_base + (rk_i + 1) * kv_local,
-            )
-        else
-            try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size);
-        try o.linear(wqkv);
-        const wo = if (tp)
-            try r.projColSlice(
-                try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}),
-                rk_i * q_local,
-                (rk_i + 1) * q_local,
-            )
-        else
-            try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), c.num_attention_heads * c.head_dim);
-        try o.linear(wo);
+        const wqkv = if (c.is_exl3) blk: {
+            const base = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i});
+            break :blk if (tp)
+                try r.projExl3QkvSlice(
+                    o,
+                    base,
+                    c.hidden_size,
+                    qkv_out,
+                    rk_i * q_local,
+                    (rk_i + 1) * q_local,
+                    k_base + rk_i * kv_local,
+                    k_base + (rk_i + 1) * kv_local,
+                    v_base + rk_i * kv_local,
+                    v_base + (rk_i + 1) * kv_local,
+                )
+            else
+                try r.projExl3(o, base, c.hidden_size, qkv_out);
+        } else blk: {
+            const lin = if (tp)
+                try r.projQkvSlice(
+                    try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}),
+                    rk_i * q_local,
+                    (rk_i + 1) * q_local,
+                    k_base + rk_i * kv_local,
+                    k_base + (rk_i + 1) * kv_local,
+                    v_base + rk_i * kv_local,
+                    v_base + (rk_i + 1) * kv_local,
+                )
+            else
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size);
+            try o.linear(lin);
+            break :blk lin;
+        };
+        const wo = if (c.is_exl3) blk: {
+            const base = try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i});
+            break :blk if (tp)
+                try r.projExl3InSlice(o, base, attn_dim, c.hidden_size, rk_i * q_local, (rk_i + 1) * q_local)
+            else
+                try r.projExl3(o, base, attn_dim, c.hidden_size);
+        } else blk: {
+            const lin = if (tp)
+                try r.projColSlice(
+                    try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}),
+                    rk_i * q_local,
+                    (rk_i + 1) * q_local,
+                )
+            else
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), attn_dim);
+            try o.linear(lin);
+            break :blk lin;
+        };
         const q_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{global_i}));
         const k_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{global_i}));
 
@@ -582,40 +919,74 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
 
         const layer_mlp: Mlp = if (c.isDenseLayer(global_i)) blk: {
             const dense_local: c_int = @intCast(c.first_dense_intermediate_size / tp_size);
-            const up = if (tp)
-                try r.projRowSlice(
-                    try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}),
-                    rk_i * dense_local,
-                    (rk_i + 1) * dense_local,
-                )
-            else
-                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size);
-            try o.linear(up);
-            const down = if (tp)
-                try r.projColSlice(
-                    try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}),
-                    rk_i * dense_local,
-                    (rk_i + 1) * dense_local,
-                )
-            else
-                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size);
-            try o.linear(down);
+            const up = if (c.is_exl3) ublk: {
+                const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i});
+                break :ublk if (tp)
+                    try r.projExl3OutSlice(o, base, c.hidden_size, c.first_dense_intermediate_size, rk_i * dense_local, (rk_i + 1) * dense_local)
+                else
+                    try r.projExl3(o, base, c.hidden_size, c.first_dense_intermediate_size);
+            } else ublk: {
+                const lin = if (tp)
+                    try r.projRowSlice(
+                        try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}),
+                        rk_i * dense_local,
+                        (rk_i + 1) * dense_local,
+                    )
+                else
+                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size);
+                try o.linear(lin);
+                break :ublk lin;
+            };
+            const down = if (c.is_exl3) dblk: {
+                const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i});
+                break :dblk if (tp)
+                    try r.projExl3InSlice(o, base, c.first_dense_intermediate_size, c.hidden_size, rk_i * dense_local, (rk_i + 1) * dense_local)
+                else
+                    try r.projExl3(o, base, c.first_dense_intermediate_size, c.hidden_size);
+            } else dblk: {
+                const lin = if (tp)
+                    try r.projColSlice(
+                        try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}),
+                        rk_i * dense_local,
+                        (rk_i + 1) * dense_local,
+                    )
+                else
+                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size);
+                try o.linear(lin);
+                break :dblk lin;
+            };
             break :blk .{ .dense = .{ .up = up, .down = down, .dist = dist_opt } };
         } else blk: {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
             const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
-            const up_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) @as(?c_int, 1) else null, tp_rank, tp_size);
-            const down_bank = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size);
+            const experts_bank: mlp.Moe.Experts = if (c.is_exl3) .{ .exl3 = .{
+                .up = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) .out_slice else .none, tp_rank, tp_size),
+                .down = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) .in_slice else .none, tp_rank, tp_size),
+            } } else .{ .mxfp4 = .{
+                .up = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) @as(?c_int, 1) else null, tp_rank, tp_size),
+                .down = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size),
+            } };
             const exp_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
             const sh_local: c_int = @intCast(c.shared_intermediate_size / tp_size);
-            const sh_up = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size, if (tp) @as(?usize, 1) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
-            const sh_down = try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
+            const sh_up = if (c.is_exl3) sblk: {
+                const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i});
+                break :sblk if (tp)
+                    try r.projExl3OutSlice(o, base, c.hidden_size, c.shared_intermediate_size, rk_i * sh_local, (rk_i + 1) * sh_local)
+                else
+                    try r.projExl3(o, base, c.hidden_size, c.shared_intermediate_size);
+            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size, if (tp) @as(?usize, 1) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
+            const sh_down = if (c.is_exl3) sblk: {
+                const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i});
+                break :sblk if (tp)
+                    try r.projExl3InSlice(o, base, c.shared_intermediate_size, c.hidden_size, rk_i * sh_local, (rk_i + 1) * sh_local)
+                else
+                    try r.projExl3(o, base, c.shared_intermediate_size, c.hidden_size);
+            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
             const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{global_i}));
             break :blk .{ .moe = .{
                 .router = router_w,
                 .router_bias = router_bias,
-                .up = up_bank,
-                .down = down_bank,
+                .experts_bank = experts_bank,
                 .expert_output_norm = exp_norm,
                 .ones_h = ones_h,
                 .shared_up = sh_up,
@@ -670,7 +1041,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         const v_local: c_int = @intCast(c.vocab_size / tp_size);
         const v_s: c_int = if (tp) rk_i * v_local else 0;
         const v_e: c_int = if (tp) (rk_i + 1) * v_local else @intCast(c.vocab_size);
-        const head_lin = try loadHeadF32(&r, o, v_s, v_e, if (tp and tp_rank == 0) &m.full_head_bf16 else null);
+        const head_lin = if (c.is_exl3)
+            try loadHeadExl3(&r, o, c.hidden_size, c.vocab_size, v_s, v_e, if (tp_rank == 0) &m.full_head_draft else null)
+        else
+            try loadHeadF32(&r, o, v_s, v_e, if (tp and tp_rank == 0) &m.full_head_draft else null);
         head = .{
             .linear = head_lin,
             .dist = dist_opt,
@@ -697,7 +1071,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (f.mode == .batched_rows) return Verdict.refuse(.unsupported, "forward mode not declared");
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (m.span_start != 0 or m.span_end != m.total_layers or
-        m.base.weights.embed.table.w.ctx == null or m.base.weights.head.linear.w.ctx == null)
+        !m.base.weights.embed.table.isLoaded() or !m.base.weights.head.linear.isLoaded())
         return Verdict.refuse(.unsupported, "ergo: partial rank forward requires dist.serve");
     return run_mod.tableForward(Model, &m.base, f, out);
 }
@@ -738,7 +1112,7 @@ fn distServeRun(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     defer g.deinit();
 
     if (f.hidden_in.ctx != null) {
-        if (m.base.weights.final_norm.ctx == null or m.base.weights.head.linear.w.ctx == null)
+        if (m.base.weights.final_norm.ctx == null or !m.base.weights.head.linear.isLoaded())
             return error.MissingRank0Head;
         const pos: []const u32 = if (f.positions.len > 0) f.positions.slice()[0..1] else &[_]u32{0};
         const r: run_mod.Run = .{
