@@ -574,10 +574,20 @@ fn loadExl3ExpertBank(
 
                 const sush = ops.shape(raw_su);
                 const svsh = ops.shape(raw_sv);
-                if (sush.len != 1 or sush[0] != @as(c_int, @intCast(in_dim)) or ops.dtype(raw_su) != .float16)
+                if (sush.len != 1 or sush[0] != @as(c_int, @intCast(in_dim)))
                     return error.InvalidExl3Shape;
-                if (svsh.len != 1 or svsh[0] != @as(c_int, @intCast(out_dim)) or ops.dtype(raw_sv) != .float16)
+                if (svsh.len != 1 or svsh[0] != @as(c_int, @intCast(out_dim)))
                     return error.InvalidExl3Shape;
+                const su_f16 = switch (ops.dtype(raw_su)) {
+                    .float16 => raw_su,
+                    .bfloat16, .float32 => try bg.astype(raw_su, .float16),
+                    else => return error.InvalidExl3Dtype,
+                };
+                const sv_f16 = switch (ops.dtype(raw_sv)) {
+                    .float16 => raw_sv,
+                    .bfloat16, .float32 => try bg.astype(raw_sv, .float16),
+                    else => return error.InvalidExl3Dtype,
+                };
 
                 const tr_u16 = switch (ops.dtype(raw_tr)) {
                     .uint16 => try bg.contiguous(raw_tr),
@@ -590,12 +600,12 @@ fn loadExl3ExpertBank(
                     .in_slice => try bg.sliceAxis(tr_u16, 0, @divExact(s0, 16), @divExact(s1, 16)),
                 };
                 const su_part = switch (shard) {
-                    .none, .out_slice => raw_su,
-                    .in_slice => try bg.sliceAxis(raw_su, 0, s0, s1),
+                    .none, .out_slice => su_f16,
+                    .in_slice => try bg.sliceAxis(su_f16, 0, s0, s1),
                 };
                 const sv_part = switch (shard) {
-                    .none, .in_slice => raw_sv,
-                    .out_slice => try bg.sliceAxis(raw_sv, 0, s0, s1),
+                    .none, .in_slice => sv_f16,
+                    .out_slice => try bg.sliceAxis(sv_f16, 0, s0, s1),
                 };
                 try mlx.check(mlx.mlx_vector_array_append_value(tr_v, tr_part));
                 try mlx.check(mlx.mlx_vector_array_append_value(su_v, su_part));

@@ -376,10 +376,14 @@ pub const Reader = struct {
         };
     }
 
-    fn validateExl3Vec(raw: Array, dim: u32) !void {
+    fn exl3VecF16(g: *Graph, raw: Array, dim: u32) !Array {
         const sh = ops.shape(raw);
         if (sh.len != 1 or sh[0] != @as(c_int, @intCast(dim))) return error.InvalidExl3Shape;
-        if (ops.dtype(raw) != .float16) return error.InvalidExl3Dtype;
+        return switch (ops.dtype(raw)) {
+            .float16 => raw,
+            .bfloat16, .float32 => g.astype(raw, .float16),
+            else => error.InvalidExl3Dtype,
+        };
     }
 
     /// Loads an unsharded EXL3 projection `<base>.{trellis,suh,svh}` into 1-bank `[1, in/16, out/16, n]`.
@@ -391,15 +395,15 @@ pub const Reader = struct {
         defer _ = mlx.mlx_array_free(raw_su);
         const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
         defer _ = mlx.mlx_array_free(raw_sv);
-        try validateExl3Vec(raw_su, in_dim);
-        try validateExl3Vec(raw_sv, out_dim);
 
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
+        const su_f16 = try exl3VecF16(&g, raw_su, in_dim);
+        const sv_f16 = try exl3VecF16(&g, raw_sv, out_dim);
         const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
         const tr = try g.expandDims(tr_u16, 0);
-        const su = try g.expandDims(try g.contiguous(raw_su), 0);
-        const sv = try g.expandDims(try g.contiguous(raw_sv), 0);
+        const su = try g.expandDims(try g.contiguous(su_f16), 0);
+        const sv = try g.expandDims(try g.contiguous(sv_f16), 0);
         try ops.evalMany(&.{ tr, su, sv });
         return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
     }
@@ -416,16 +420,16 @@ pub const Reader = struct {
         defer _ = mlx.mlx_array_free(raw_su);
         const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
         defer _ = mlx.mlx_array_free(raw_sv);
-        try validateExl3Vec(raw_su, in_dim);
-        try validateExl3Vec(raw_sv, out_dim);
 
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
+        const su_f16 = try exl3VecF16(&g, raw_su, in_dim);
+        const sv_f16 = try exl3VecF16(&g, raw_sv, out_dim);
         const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
         const tr_s = try g.sliceAxis(tr_u16, 1, @divExact(out_start, 16), @divExact(out_end, 16));
         const tr = try g.expandDims(try g.contiguous(tr_s), 0);
-        const su = try g.expandDims(try g.contiguous(raw_su), 0);
-        const sv = try g.expandDims(try g.contiguous(try g.sliceAxis(raw_sv, 0, out_start, out_end)), 0);
+        const su = try g.expandDims(try g.contiguous(su_f16), 0);
+        const sv = try g.expandDims(try g.contiguous(try g.sliceAxis(sv_f16, 0, out_start, out_end)), 0);
         try ops.evalMany(&.{ tr, su, sv });
         return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
     }
@@ -442,16 +446,16 @@ pub const Reader = struct {
         defer _ = mlx.mlx_array_free(raw_su);
         const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
         defer _ = mlx.mlx_array_free(raw_sv);
-        try validateExl3Vec(raw_su, in_dim);
-        try validateExl3Vec(raw_sv, out_dim);
 
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
+        const su_f16 = try exl3VecF16(&g, raw_su, in_dim);
+        const sv_f16 = try exl3VecF16(&g, raw_sv, out_dim);
         const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
         const tr_s = try g.sliceAxis(tr_u16, 0, @divExact(in_start, 16), @divExact(in_end, 16));
         const tr = try g.expandDims(try g.contiguous(tr_s), 0);
-        const su = try g.expandDims(try g.contiguous(try g.sliceAxis(raw_su, 0, in_start, in_end)), 0);
-        const sv = try g.expandDims(try g.contiguous(raw_sv), 0);
+        const su = try g.expandDims(try g.contiguous(try g.sliceAxis(su_f16, 0, in_start, in_end)), 0);
+        const sv = try g.expandDims(try g.contiguous(sv_f16), 0);
         try ops.evalMany(&.{ tr, su, sv });
         return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
     }
@@ -485,20 +489,20 @@ pub const Reader = struct {
         defer _ = mlx.mlx_array_free(raw_su);
         const raw_sv = try r.need(try std.fmt.bufPrint(&nb, "{s}.svh", .{base}));
         defer _ = mlx.mlx_array_free(raw_sv);
-        try validateExl3Vec(raw_su, in_dim);
-        try validateExl3Vec(raw_sv, out_dim);
 
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
+        const su_f16 = try exl3VecF16(&g, raw_su, in_dim);
+        const sv_f16 = try exl3VecF16(&g, raw_sv, out_dim);
         const tr_u16 = try viewExl3Trellis(&g, raw_tr, in_dim, out_dim);
         const tr_q = try g.sliceAxis(tr_u16, 1, @divExact(q_s, 16), @divExact(q_e, 16));
         const tr_k = try g.sliceAxis(tr_u16, 1, @divExact(k_s, 16), @divExact(k_e, 16));
         const tr_v = try g.sliceAxis(tr_u16, 1, @divExact(v_s, 16), @divExact(v_e, 16));
         const tr = try g.expandDims(try g.contiguous(try g.concat(&.{ tr_q, tr_k, tr_v }, 1)), 0);
-        const su = try g.expandDims(try g.contiguous(raw_su), 0);
-        const sv_q = try g.sliceAxis(raw_sv, 0, q_s, q_e);
-        const sv_k = try g.sliceAxis(raw_sv, 0, k_s, k_e);
-        const sv_v = try g.sliceAxis(raw_sv, 0, v_s, v_e);
+        const su = try g.expandDims(try g.contiguous(su_f16), 0);
+        const sv_q = try g.sliceAxis(sv_f16, 0, q_s, q_e);
+        const sv_k = try g.sliceAxis(sv_f16, 0, k_s, k_e);
+        const sv_v = try g.sliceAxis(sv_f16, 0, v_s, v_e);
         const sv = try g.expandDims(try g.contiguous(try g.concat(&.{ sv_q, sv_k, sv_v }, 0)), 0);
         try ops.evalMany(&.{ tr, su, sv });
         return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
