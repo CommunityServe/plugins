@@ -589,15 +589,15 @@ fn loadExl3ExpertBank(
                     else => return error.InvalidExl3Dtype,
                 };
 
-                const tr_u16 = switch (ops.dtype(raw_tr)) {
-                    .uint16 => try bg.contiguous(raw_tr),
-                    .int16 => try bg.call(mlx.mlx_view, .{ try bg.contiguous(raw_tr), mlx.mlx_dtype.uint16 }),
-                    else => return error.InvalidExl3Dtype,
+                const tr_sliced = switch (shard) {
+                    .none => raw_tr,
+                    .out_slice => try bg.sliceAxis(raw_tr, 1, @divExact(s0, 16), @divExact(s1, 16)),
+                    .in_slice => try bg.sliceAxis(raw_tr, 0, @divExact(s0, 16), @divExact(s1, 16)),
                 };
-                const tr_part = switch (shard) {
-                    .none => tr_u16,
-                    .out_slice => try bg.sliceAxis(tr_u16, 1, @divExact(s0, 16), @divExact(s1, 16)),
-                    .in_slice => try bg.sliceAxis(tr_u16, 0, @divExact(s0, 16), @divExact(s1, 16)),
+                const tr_part = switch (ops.dtype(raw_tr)) {
+                    .uint16 => try bg.contiguous(tr_sliced),
+                    .int16 => try bg.call(mlx.mlx_view, .{ try bg.contiguous(tr_sliced), mlx.mlx_dtype.uint16 }),
+                    else => return error.InvalidExl3Dtype,
                 };
                 const su_part = switch (shard) {
                     .none, .out_slice => su_f16,
