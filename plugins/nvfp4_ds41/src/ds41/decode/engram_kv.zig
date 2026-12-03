@@ -16,7 +16,7 @@ const A = mlx.mlx_array;
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_engram_kv.metal");
 /// The e2m1, e4m3 and e8m0 reads (`fp4_scale.metal` and the mxfp8 pair decode).
-pub const HEADER = @import("mlx_serve").blocks.qmm.mxfp8_qmv.HEADER;
+pub const HEADER = @import("../../fp/mxfp8_qmv.zig").HEADER;
 pub const INS = [_][*:0]const u8{ "codes", "tsc", "ids", "geo", "w", "wsc" };
 /// A threadgroup's output rows (the kernel's SG x RT), its threads, and the inputs it stages at a time (CH).
 pub const cols = 16;

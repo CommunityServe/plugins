@@ -12,7 +12,7 @@ const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
 const moe_up = @import("moe_up.zig");
 const params = @import("mlx_serve").quant.params;
-const fp4 = @import("mlx_serve").quant.fp4;
+const fp4 = @import("../../fp/fp4.zig");
 
 const A = mlx.mlx_array;
 

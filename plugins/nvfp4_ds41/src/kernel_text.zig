@@ -1,7 +1,8 @@
 //! The Metal texts the copied runner embeds, by the path mlx-serve names them by under its `src/` (`mlx/kernels.zig`
 //! `source`): the runner's own (`plugins/deepseek_v41/kernels/`, copied to `ds41/kernels/`), glm5_next's
-//! hyper-connection expand (`glm5/kernels/`) and the two shared tensor-op headers (`kernels_common/`), each copied by
-//! scripts/sync_ds41.py. A path outside them is a compile error that names it.
+//! hyper-connection expand (`glm5/kernels/`), the two shared tensor-op headers and the fp4 / fp8 scale decode
+//! (`kernels_common/`) and the mxfp8 reads (`kernels_qmm/`), each copied by scripts/sync_ds41.py. A path outside them is
+//! a compile error that names it.
 
 const std = @import("std");
 
@@ -10,6 +11,7 @@ fn local(comptime path: []const u8) []const u8 {
         .{ "plugins/deepseek_v41/kernels/", "ds41/kernels/" },
         .{ "plugins/glm5_next/kernels/", "glm5/kernels/" },
         .{ "kernels/common/", "kernels_common/" },
+        .{ "kernels/qmm/", "kernels_qmm/" },
     };
     inline for (map) |m| {
         if (comptime std.mem.startsWith(u8, path, m[0])) return m[1] ++ path[m[0].len..];

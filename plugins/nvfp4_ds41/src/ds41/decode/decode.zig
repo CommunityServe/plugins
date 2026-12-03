@@ -167,7 +167,7 @@ pub fn expectNoWorse(label: []const u8, new: []const f32, chain: []const f32, tr
 }
 
 /// The mxfp8 reads (MLX's, or the 2^8 fold under `FOLD`): `fp8_read_header.metal` after the e4m3 / e8m0 reads.
-pub const FP8_READ_HEADER = @import("mlx_serve").quant.fp4.SCALE_HEADER ++ @import("../../kernel_text.zig").source("plugins/deepseek_v41/kernels/fp8_read_header.metal");
+pub const FP8_READ_HEADER = @import("../../fp/fp4.zig").SCALE_HEADER ++ @import("../../kernel_text.zig").source("plugins/deepseek_v41/kernels/fp8_read_header.metal");
 
 /// The mxfp8 reads' template int `FOLD` (`NVFP4_DS41_FP8_FOLD`, read every call): 1 the 2^8 fold (the default:
 /// the same product on every finite code under 247, fewer operations), 0 MLX's reads (=0, or where the load found a

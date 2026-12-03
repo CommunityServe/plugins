@@ -84,6 +84,11 @@ plugin on against `--no-plugins` (the in-tree runner of the same mlx-serve), gre
 Refresh the copy: `scripts/sync-ds41.sh <mlx-serve checkout> <rev>`; `scripts/sync-ds41.sh --check <checkout> <rev>`
 says whether a commit changes anything the copy reads.
 
+What the plugin carries beside the runner, because mlx-serve's main does not (NOTICE): the fp4 / fp8 decode its kernels
+read (`src/fp/`, synced with the runner) and the NAX gathers and GEMMs only DeepSeek-V4.1 calls (`src/nax/`: the staged
+and routed gathers with NVFP4's per-expert scales, the 32-column GEMM, the router's MLX-order GEMM; copied once, not
+synced). Main's own NAX kernels it calls through the kit (`blocks.linear.verify_qmm_nax`, `blocks.dit.w8a8`).
+
 ## Measured
 
 Not measured as an outside plugin yet. PR 1256 measured the in-tree runner on an M5 Ultra with 512 GiB, NVFP4 pack,

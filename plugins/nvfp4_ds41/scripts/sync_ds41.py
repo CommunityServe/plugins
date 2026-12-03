@@ -13,6 +13,9 @@ What it copies:
   ple_table.zig -> src/qwen4/ (tests cut); the Metal texts they embed -> src/glm5/kernels/, src/kernels_common/;
 - the engine's DSpark round policy, spec/dflash/policy2.zig, its declarations without the tests -> src/policy2.zig
   (CUTS; its round types from the kit's `spec.rounds`), the width cut src/drafter.zig runs;
+- the fp4 / fp8 decode the runner's kernels read, which mlx-serve's main does not carry (#1255's family stays with the
+  plugins that use it): sdk/quant/fp4.zig whole, with its tests -> src/fp/fp4.zig (CORE), mxfp8_qmv.zig's `HEADER` ->
+  src/fp/mxfp8_qmv.zig (CUTS), and their Metal texts -> src/kernels_common/, src/kernels_qmm/;
 - the pack converter and its draft vocabulary -> scripts/, the long-context KLD tool -> tests/;
 - the test fixtures the copied tests embed -> fixtures/, and the levers' rendered tables from the in-tree README ->
   src/ds41/LEVERS.md (the levers test embeds it in place of README.md);
@@ -20,7 +23,8 @@ What it copies:
 The rewrites:
 - an import of a core file becomes the kit's export of it (`KIT`), of src/env.zig the plugin's src/env.zig, of
   sdk/testing/world.zig the plugin's src/testing/world.zig, of mlx/kernels.zig's `source` the plugin's
-  src/kernel_text.zig (which embeds the copied texts); `@import("turbonax")` becomes the kit's TurboNAX;
+  src/kernel_text.zig (which embeds the copied texts); `@import("turbonax")` becomes this plugin's src/nax/root.zig
+  (the NAX gathers and GEMMs main lacks, copied once; not synced here);
 - `MLX_SERVE_DSV41_<X>` becomes `NVFP4_DS41_<X>`, so the levers are this plugin's options and never the in-tree
   runner's variables (the engine's own, `MLX_SERVE_DSPARK_POLICY2` and the rest, keep their names); the `Shared`
   state names likewise;
@@ -40,6 +44,10 @@ WHOLE = {
     'src/plugins/glm5_next/vision.zig': 'src/glm5/vision.zig',
     'src/plugins/qwen4_exp/ple_table.zig': 'src/qwen4/ple_table.zig',
 }
+# Core files mlx-serve's main does not carry, copied whole with their tests: source -> plugin path.
+CORE = {
+    'src/sdk/quant/fp4.zig': 'src/fp/fp4.zig',
+}
 # Top-level declarations cut from a large file, with the header the cut needs.
 CUTS = {
     'src/plugins/deepseek_v4/deepseek_v4.zig': ('src/v4/deepseek_v4.zig',
@@ -57,11 +65,17 @@ CUTS = {
         'const std = @import("std");\nconst policy = @import("mlx_serve").spec.rounds;\n',
         ['MAX_ROWS', 'MAX_DRAFTS', 'Costs', 'Choice', 'BASE', 'ROW', 'priorMs', 'RoundCost', 'Rate', 'ROW_TIE',
          'chooseRows', 'Calibration', 'Drafting', 'Policy', 'sigmoid']),
+    # The mxfp8 reads the runner's MoE and Engram headers start from (main's lack the shared fp4 / fp8 decode).
+    'src/sdk/blocks/qmm/mxfp8_qmv.zig': ('src/fp/mxfp8_qmv.zig',
+        'const kernelSource = @import("../../../mlx/kernels.zig").source;\n',
+        ['HEADER']),
 }
 TEXTS = {  # Metal texts the copies embed outside src/plugins/deepseek_v41/kernels: source -> plugin path.
     'src/plugins/glm5_next/kernels/expand.metal': 'src/glm5/kernels/expand.metal',
     'src/kernels/common/mpp_tensor.metal': 'src/kernels_common/mpp_tensor.metal',
     'src/kernels/common/mpp_tensor_ops.metal': 'src/kernels_common/mpp_tensor_ops.metal',
+    'src/kernels/common/fp4_scale.metal': 'src/kernels_common/fp4_scale.metal',
+    'src/kernels/qmm/mxfp8_qmv_header.metal': 'src/kernels_qmm/mxfp8_qmv_header.metal',
 }
 # The pack converter, its draft vocabulary and the long-context KLD tool, shipped with the plugin (levers renamed).
 SHIPPED = {
@@ -87,7 +101,7 @@ EDITS = [('@embedFile("../../sdk/quant/gguf/fixtures/"', '@embedFile("../../fixt
          ('@embedFile("README.md")', '@embedFile("LEVERS.md")')]
 LEVERS_BLOCK = re.compile(r'<!-- levers:([a-z]+) -->.*?<!-- /levers:\1 -->\n', re.S)
 # Where a vendored file of another in-tree plugin lives here, for imports of it.
-VENDORED = {**{k: v for k, v in WHOLE.items()}, **{k: v[0] for k, v in CUTS.items()},
+VENDORED = {**{k: v for k, v in WHOLE.items()}, **CORE, **{k: v[0] for k, v in CUTS.items()},
             'src/env.zig': 'src/env.zig', 'src/sdk/testing/world.zig': 'src/testing/world.zig'}
 KIT = {
     'src/abi/plugin.zig': 'abi.plugin', 'src/abi/quant.zig': 'abi.quant', 'src/abi/common.zig': 'abi.common',
@@ -104,20 +118,20 @@ KIT = {
     'src/sdk/quant/outside_model.zig': 'outside_model', 'src/sdk/quant/params.zig': 'quant.params',
     'src/sdk/quant/native.zig': 'quant.native', 'src/sdk/quant/layout.zig': 'quant.layout',
     'src/sdk/quant/outside.zig': 'quant.outside',
-    'src/sdk/quant/fp4.zig': 'quant.fp4', 'src/sdk/quant/fp_encode.zig': 'quant.fp_encode',
     'src/sdk/quant/gguf/root.zig': 'quant.gguf.root', 'src/sdk/quant/gguf/kernels.zig': 'quant.gguf.kernels',
     'src/sdk/quant/gguf/quants.zig': 'quant.gguf.quants', 'src/sdk/quant/gguf/claim.zig': 'quant.gguf.claim',
     'src/sdk/quant/gguf/contract.zig': 'quant.gguf.contract', 'src/sdk/quant/gguf/arch/deepseek41.zig': 'quant.gguf.deepseek41',
     'src/sdk/bill/prefill.zig': 'bill.prefill', 'src/sdk/bases/run.zig': 'bases.run',
     'src/sdk/testing/kernel_contract/root.zig': 'testing.kernel_contract', 'src/sdk/testing/pack_config.zig': 'testing.pack_config',
     'src/sdk/tokenizer/tokenizer.zig': 'tokenizer', 'src/sdk/spec/mtp_acceptance.zig': 'spec.mtp_acceptance',
-    'src/sdk/vision/qwen_vision.zig': 'vision.qwen_vision', 'src/sdk/nax_host.zig': 'nax_host',
+    'src/sdk/vision/qwen_vision.zig': 'vision.qwen_vision',
     'src/sdk/blocks/embedding.zig': 'blocks.embedding',
 }
 BLOCK = re.compile(r'^src/sdk/blocks/([a-z_0-9]+)/([a-z_0-9]+)\.zig$')
 IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)(\.source\b)?')
 RENAMES = [('MLX_SERVE_DSV41_', 'NVFP4_DS41_')]
 SHARED = re.compile(r'(Shared(?:ThreadLocal)?\([^,]+,\s*")dsv41_')
+NAX = 'src/nax/root.zig'
 DROP_LINE = re.compile(r'^\s*_ = @import\("(proof_test|streamed_test|ablation_test)\.zig"\);\s*\n', re.M)
 
 def git(repo, *a):
@@ -200,7 +214,7 @@ def rewrite(text, src_path, dst_path, misses):
         rel = posixpath.relpath(here, posixpath.dirname(dst_path))
         return f'@import("{rel}"){tail}'
     text = IMPORT.sub(sub, text)
-    text = text.replace('@import("turbonax")', '@import("mlx_serve").turbonax')
+    text = text.replace('@import("turbonax")', '@import("%s")' % posixpath.relpath(NAX, posixpath.dirname(dst_path)))
     text = DROP_LINE.sub('', text)
     for a, b in EDITS:
         text = text.replace(a, b)
@@ -236,7 +250,7 @@ def env_file(repo, rev, corpus):
     return note + head + 'pub const vars = struct {\n' + '\n'.join(keep) + '\n};\n'
 
 def slice_paths(repo, rev):
-    return ds_files(repo, rev) + list(WHOLE) + list(CUTS) + list(TEXTS) + list(SHIPPED) + list(FIXTURES) + [GGUF_FIXTURES[0], DS + 'README.md', 'src/env.zig']
+    return ds_files(repo, rev) + list(WHOLE) + list(CORE) + list(CUTS) + list(TEXTS) + list(SHIPPED) + list(FIXTURES) + [GGUF_FIXTURES[0], DS + 'README.md', 'src/env.zig']
 
 def write(path, data):
     full = os.path.join(PLUGIN, path)
@@ -261,6 +275,10 @@ def sync(repo, rev):
     for n, dst in WHOLE.items():
         t = strip_tests(show(repo, sha, n).decode())
         t = rename(rewrite(t, n, dst, misses))
+        corpus.append(t)
+        write(dst, t.encode())
+    for n, dst in CORE.items():
+        t = rename(rewrite(show(repo, sha, n).decode(), n, dst, misses))
         corpus.append(t)
         write(dst, t.encode())
     for n, (dst, header, names) in CUTS.items():

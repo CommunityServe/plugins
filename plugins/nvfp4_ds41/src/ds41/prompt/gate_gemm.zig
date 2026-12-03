@@ -18,7 +18,7 @@
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 /// MLX's fused NAX GEMM at a tile of our own, its words MLX's (TurboNAX, build.zig.zon).
-const mg = @import("mlx_serve").turbonax.mlx_gemm;
+const mg = @import("../../nax/root.zig").mlx_gemm;
 
 const A = mlx.mlx_array;
 

@@ -15,7 +15,7 @@ const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b.metal");
-pub const HEADER = dsv41.FP8_HEADER ++ @import("mlx_serve").quant.fp4.SCALE_HEADER ++ kernelSource("plugins/deepseek_v41/kernels/fp8_read_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
+pub const HEADER = dsv41.FP8_HEADER ++ @import("../../fp/fp4.zig").SCALE_HEADER ++ kernelSource("plugins/deepseek_v41/kernels/fp8_read_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
 pub const INS = [_][*:0]const u8{ "qa", "qn", "w_q", "s_q", "w_i", "s_i", "kv", "kvn", "periods", "periods_i", "pos", "z", "eps" };
 pub const OUTS = [_][*:0]const u8{ "q", "q_idx", "kv_row", "pre", "post", "comb" };
 

@@ -10,7 +10,7 @@ const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
 const moe_up = @import("moe_up.zig");
 const moe_fp4 = @import("moe_fp4.zig");
-const fp4 = @import("mlx_serve").quant.fp4;
+const fp4 = @import("../../fp/fp4.zig");
 const QuantParams = @import("mlx_serve").quant.params.QuantParams;
 const kc = @import("mlx_serve").testing.kernel_contract;
 

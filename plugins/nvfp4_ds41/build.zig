@@ -32,9 +32,11 @@ pub fn build(b: *std.Build) void {
     gpuTests(b, root, slow);
 }
 
-/// The kit's expert stream's read pool and the build options the copied tests read, over `m`.
+/// The kit's expert stream's read pool, the build options the copied tests read and the kit's MLX steel headers (the
+/// copied MLX-order GEMM, src/nax/mlx_gemm/, inlines them), over `m`.
 fn wire(b: *std.Build, m: *std.Build.Module, slow: bool) void {
     kit_build.streamSources(b, m, false);
+    m.addImport("mlx_steel_sources", m.import_table.get("mlx_serve").?.import_table.get("mlx_steel_sources").?);
     const opts = b.addOptions();
     opts.addOption(bool, "slow_tests", slow);
     m.addOptions("build_options", opts);

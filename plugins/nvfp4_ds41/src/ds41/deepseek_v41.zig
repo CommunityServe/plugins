@@ -22,7 +22,7 @@ const verify_qmm_nax = @import("mlx_serve").blocks.linear.verify_qmm_nax;
 const gather_qmv = @import("mlx_serve").blocks.moe.gather_qmv;
 const params = @import("mlx_serve").quant.params;
 const gguf_kernels = @import("mlx_serve").quant.gguf.kernels;
-const gather_nax = @import("mlx_serve").turbonax.gather;
+const gather_nax = @import("../nax/root.zig").gather;
 const log = @import("mlx_serve").log;
 const clampedSwiGLU = @import("mlx_serve").blocks.mlp.activations.clampedSwiGLU;
 const engram = @import("engram.zig");
@@ -32,7 +32,7 @@ const crt = @import("mlx_serve").util.crt;
 const cache_codec = @import("cache_codec.zig");
 const cache_abi = @import("mlx_serve").abi.plugin;
 const glm5 = @import("../glm5/glm5_next.zig");
-const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
+const mxfp8_qmv = @import("../fp/mxfp8_qmv.zig");
 const dsv4 = @import("../v4/deepseek_v4.zig");
 const streamed = @import("mlx_serve").streamed;
 const dkern = @import("decode/decode.zig");
@@ -5207,7 +5207,7 @@ pub fn idxHeadWeights(sc: *Scope, l: *const Lin, x: A) !?A {
     const y = (try tnx_narrow.gemmN32(x, l.w, .bfloat16, sc.s)) orelse return null;
     return try sc.keep(y);
 }
-const tnx_narrow = @import("mlx_serve").turbonax.narrow;
+const tnx_narrow = @import("../nax/root.zig").narrow;
 pub const IDX_WPROJ_SOURCE = tnx_narrow.SOURCE;
 pub const IDX_WPROJ_HEADER = tnx_narrow.HEADER;
 pub const idx_wproj_n: c_int = 32;

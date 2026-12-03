@@ -8,7 +8,7 @@ const env = @import("../../env.zig");
 const lev = @import("../levers.zig");
 const log = @import("mlx_serve").log;
 const mlx = @import("mlx_serve").mlx;
-const gather_nax = @import("mlx_serve").turbonax.gather;
+const gather_nax = @import("../../nax/root.zig").gather;
 const verify_qmm_nax = @import("mlx_serve").blocks.linear.verify_qmm_nax;
 const dsv41 = @import("../deepseek_v41.zig");
 
