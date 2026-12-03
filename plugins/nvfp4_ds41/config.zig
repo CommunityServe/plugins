@@ -1,0 +1,56 @@
+//! nvfp4_ds41's claim and parse, MLX-free. It claims a DeepSeek-V4.1 pack converted from NVIDIA's
+//! DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py: `model_type` deepseek_v41, ModelOpt's
+//! `quantization_config` (`quant_method` modelopt, linked from NVIDIA's config.json) and the converter's side shard of
+//! row scales, `model-mxfp8-scales.safetensors`. A marker claim outranks mlx-serve's in-tree deepseek_v41 (it claims by
+//! `model_type`), and the in-tree plugin keeps every other V4.1 pack: NVIDIA's checkpoint as published, mlx-community's
+//! packs, sushi's STQ packs (sushi_ds41) and the EXL3 repacks (turboexl3_ds41). The parse is the copied runner's
+//! (`src/ds41/config.zig`); the served drafter's block holds the stages' drafts and `t1` (`native_block`).
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const ds41 = @import("src/ds41/config.zig");
+
+pub const model_types = [_][]const u8{"deepseek_v41"};
+
+/// The converter's side shard (scripts/dsv41_nvfp4_pack.py `SIDE`): the fp8 linears' row scales.
+pub const marker_file = "model-mxfp8-scales.safetensors";
+
+pub const Config = ds41.Config;
+pub const of = ds41.of;
+pub const freeParsed = ds41.freeParsed;
+
+/// Whether `config_json` names a deepseek_v41 pack quantized by ModelOpt (the checkpoint's own config.json).
+pub fn isModelOpt(model_type: []const u8, config_json: []const u8) bool {
+    if (!std.mem.eql(u8, model_type, model_types[0])) return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return false;
+    if (doc != .object) return false;
+    const qc = doc.object.get("quantization_config") orelse return false;
+    if (qc != .object) return false;
+    const m = qc.object.get("quant_method") orelse return false;
+    return m == .string and std.mem.eql(u8, m.string, "modelopt");
+}
+
+pub fn claims(model_type: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
+    if (!isModelOpt(model_type.slice(), config_json.slice())) return .no;
+    return if (dir.has(marker_file)) .by_marker else .no;
+}
+
+/// The copied runner's parse; a load with DSpark stages drafts their whole block in a served round.
+pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+    const v = ds41.parse(dir, config_json, settings_json, span, stub, out);
+    if (v.isOk() and out.spec.native_stages > 0) out.spec.native_block = @intCast(of(out).dsv4_dspark_block_size + 1);
+    return v;
+}
+
+test "nvfp4_ds41 claim: a ModelOpt deepseek_v41 config, and nothing else" {
+    const t = std.testing;
+    try t.expect(isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"modelopt\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"exl3\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"expert_quant\":{\"format\":\"stq\"}}"));
+    try t.expect(!isModelOpt("deepseek_v4", "{\"quantization_config\":{\"quant_method\":\"modelopt\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "not json"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":\"modelopt\"}"));
+}

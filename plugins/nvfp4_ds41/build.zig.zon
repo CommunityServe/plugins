@@ -1,0 +1,10 @@
+.{
+    .name = .nvfp4_ds41,
+    .version = "0.1.0",
+    .fingerprint = 0x785ec7cc3d5b1e27,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "fixtures", "scripts", "tests", "NOTICE", "README.md" },
+}
