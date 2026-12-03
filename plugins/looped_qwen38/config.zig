@@ -542,8 +542,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     p.chat.tool_dialect = .qwen_xml;
     p.chat.sampling_defaults = .{ .top_k = 20, .top_p = 0.95 };
     if (!stub) kit.generation.apply(dir, s);
-    p.chat.thinking_default = .off;
+    // Thinking on: with it off the model solves multi-step problems with no scratchpad and
+    // drops constraints (measured on a 24 GB M4 Pro, loopedqwen 2b48a77).
+    p.chat.thinking_default = .on;
     p.chat.reasoning_dialect = .think_tags;
+    p.chat.effort_vocab = .qwen38;
 
     var sections: [3]u32 = .{ 0, 0, 0 };
     var sections_sum: u32 = 0;
@@ -666,6 +669,8 @@ test "looped_qwen38 parse: expands 64-layer Qwen3.8 T=2 pack to 80 hybrid cache 
     try testing.expectEqual(@as(u32, 80), p.cache.ssm_state.entries);
     try testing.expectEqual(abi.MtpLayout.sidecar, p.spec.mtp_layout);
     try testing.expect(!p.spec.head_reads_final_norm);
+    try testing.expectEqual(abi.ThinkingDefault.on, p.chat.thinking_default);
+    try testing.expectEqual(abi.EffortVocab.qwen38, p.chat.effort_vocab);
     var lay: [80]abi.LayerCache = undefined;
     try testing.expectEqual(@as(u32, 80), layout(&p, null, &lay, 80));
     try testing.expect(lay[0].kind == .linear and lay[3].kind == .full);

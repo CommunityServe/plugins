@@ -1,6 +1,6 @@
 .{
     .name = .looped_qwen38,
-    .version = "0.3.4",
+    .version = "0.3.5",
     .fingerprint = 0x7a021cc29651439e,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
