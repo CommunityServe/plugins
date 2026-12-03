@@ -15,9 +15,10 @@ const mlx = kit.mlx;
 const gt = @import("gpu_tests.zig");
 const model = @import("model.zig");
 const config = @import("../config.zig");
+const bill_kit = @import("bill_kit.zig");
 
 const testing = std.testing;
-const alloc = kit.bill.mlxAllocBytes;
+const alloc = bill_kit.mlxAllocBytes;
 
 const rows: u32 = 256;
 const repeats = 8;
@@ -212,14 +213,14 @@ fn reservedOps() abi.CacheOps {
     return t;
 }
 
-/// The engine's write-input term for a forward of `n` rows at the fixture (amendment A5, `Price.write_inputs`): what
-/// each layer's cache keeps alive after an evaluated write, the write's K and V rows at the served store's width (f32
-/// for hy4f), each buffer at MLX's allocation size. The engine prices it; hy4f's `prefill_bytes` leaves it out.
+/// The write inputs of a forward of `n` rows at the fixture: what each layer's cache keeps alive after an evaluated
+/// write, the write's K and V rows at the served store's width (f32 for hy4f), each buffer at MLX's allocation size.
+/// hy4f's `prefill_bytes` leaves it out; the measurements here add it back.
 fn writeInputs(c: *const config.Config, n: u64) u64 {
-    const f32_rows = kit.bill.KvStore.atShapeBits(32, c.act_dtype);
+    const f32_rows = bill_kit.KvStore.atShapeBits(32, c.act_dtype);
     var sum: u64 = 0;
     for (c.indexed[0..c.num_hidden_layers]) |ix|
-        sum += if (ix) kit.bill.kvLayerBytes(1, c.indexedK(), c.indexedV(), n, f32_rows) else kit.bill.kvLayerBytes(1, c.slidingK(), c.slidingV(), n, f32_rows);
+        sum += if (ix) bill_kit.kvLayerBytes(1, c.indexedK(), c.indexedV(), n, f32_rows) else bill_kit.kvLayerBytes(1, c.slidingK(), c.slidingV(), n, f32_rows);
     return sum;
 }
 
@@ -388,7 +389,7 @@ fn printSegments(what: []const u8, n: usize, c: *const config.Config, sv: config
     std.debug.print(", head {d} B; the bill's layer set {d} B (transient {d}, routed call {d}), streams {d} B, head {d} B\n", .{ seg[1 + n], config.layerSet(c, sv, rows_, seq), config.layerTransient(c, rows_), config.moeCallBytes(c, rows_), config.streamsBytes(c, rows_), config.headBytes(c, rows_) });
 }
 
-test "hy4f gpu: wsattr decode: decode steps and verify windows at the served cadence stay within decode_bytes, and so does what each leaves alive (worst of 3 runs), each by segment" {
+test "hy4f gpu: wsattr decode: decode steps and verify windows at the served cadence stay within decodeBytes, and so does what each leaves alive (worst of 3 runs), each by segment" {
     if (gt.skip()) return error.SkipZigTest;
     gt.startPass();
     const held_opts = config.options;
@@ -478,7 +479,7 @@ fn roundStep(p: *dg.Proof, cache: *gt.Dense, table: *const abi.CacheOps, t1: u32
     return got;
 }
 
-test "hy4f gpu: wsattr round: the drafter round at the served options stays within decode_bytes, and so does what it leaves alive (worst of 3 runs), by segment; again with the drafter fp16 (the turboderp repack's dtypes)" {
+test "hy4f gpu: wsattr round: the drafter round at the served options stays within decodeBytes, and so does what it leaves alive (worst of 3 runs), by segment; again with the drafter fp16 (the turboderp repack's dtypes)" {
     if (gt.skip()) return error.SkipZigTest;
     gt.startPass();
     const held_opts = config.options;

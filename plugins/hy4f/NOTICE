@@ -11,6 +11,10 @@ Licensed under the MIT License.
 src/hc.zig and src/kernels/*.metal (the fused hyper-connections) are mlx-serve's glm5_next mHC
 (src/plugins/glm5_next/glm5_next.zig and src/plugins/glm5_next/kernels/@c60de411) adapted to Hy4's iHC; each file
 lists its edits in its `copied_from:` line. src/kernels.zig is CommunityServe glm53f's src/kernels.zig.
+src/bill_kit.zig (MLX's allocation size, a KV layer's row bytes, the pack's activation dtype, the group keys' block rule
+and the safetensors header walk) is mlx-serve's src/sdk/bill/alloc.zig, src/sdk/bill/resident.zig,
+src/sdk/config/json.zig, src/sdk/kv/cache.zig and src/abi/plugin.zig from ddalcu/mlx-serve PR 1344 (@3ad7a395d), with
+the index readers of src/sdk/weights/{load,resident}.zig (@cb04d5607); it lists its edits in its `copied_from:` line.
 
 --------------------------------------------------------------------------------
 oMLX, by jundot

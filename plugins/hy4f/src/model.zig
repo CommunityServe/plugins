@@ -47,7 +47,7 @@ const moe = kit.bases.blocks.moe;
 const router_kernel = kit.blocks.moe.router_kernel;
 const config_mod = @import("../config.zig");
 const Config = config_mod.Config;
-const KVCache = kit.kv_cache.KVCache;
+const bill_kit = @import("bill_kit.zig");
 const dump = @import("dump.zig");
 const engram = @import("engram_hook.zig");
 const pf_reuse = @import("pf_reuse.zig");
@@ -499,7 +499,7 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
 }
 
 /// The step before a forward whose keys end at `end` (`slot`): each indexed layer's kept group keys' buffer
-/// (`Config.idx_pooli`) grown to the kit's block rule at the forward's groups (`KVCache.blockStoreRows`, the rows the
+/// (`Config.idx_pooli`) grown to the block rule at the forward's groups (`bill_kit.blockStoreRows`, the rows the
 /// bill prices: `config.groupKeysBytes`) where it holds fewer, each new buffer evaluated before the next, so no buffer
 /// grows inside the forward's graph. A new buffer is written to none (`pooliWritten`): the forward re-pools every group
 /// into it. Nothing at or below the threshold, where the forward drops the keys.
@@ -511,7 +511,7 @@ pub fn growGroupKeys(c: *const Config, s: ops.Stream, cops: *const abi.CacheOps,
 /// `growGroupKeys` on indexed layer `l`. A state of another shape is left to the forward, which refuses it by name.
 pub fn growGroupKeysLayer(c: *const Config, s: ops.Stream, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, end: u32) !void {
     const hd: c_int = @intCast(c.idx_head_dim);
-    const rows: c_int = @intCast(KVCache.blockStoreRows(end / c.idx_ratio));
+    const rows: c_int = @intCast(bill_kit.blockStoreRows(end / c.idx_ratio));
     const st: Array = .{ .ctx = cops.state(cache, l, .ssm).ctx };
     if (st.ctx != null) {
         const sh = ops.shape(st);

@@ -165,17 +165,18 @@ fn residentWhat(m: *const model.Model, s: ops.Stream) !void {
     kit.log.info("hy4f: resident W_hat engaged ({s}; {d} GiB of RAM, the rule's 96): {d} of {d} linear_gate and o_proj W_hat kept, {d} B (decoded once at the load; the per-call bytes)\n", .{ why, config.physicalRam() >> 30, st.kept, st.modules, st.held });
 }
 
+/// The stream kind a load in this process runs on, the one decision the load, the bill and the resident bytes read: the
+/// CPU only where MLX has no GPU backend (the engine loads on the GPU stream wherever there is one).
+pub fn streamKind() config.StreamKind {
+    return if (mlx.noGpuBackend()) .cpu else .gpu;
+}
+
 pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     const src = ctx.weights orelse return error.UnsupportedWeightSource;
     const s: ops.Stream = if (ctx.stream.ctx) |p| .{ .ctx = p } else mlx.gpuStream();
-    // The parse's options as a load of the engine's stream kind runs them (`config.configFor`: on `.cpu` every fused
-    // path declines to the composed MLX ops), the kind the bill and the resident bytes price. The engine refuses a load
-    // on a stream of the other kind; a host without the kind cannot price this plugin's load.
-    const kind = ctx.streamKind() orelse {
-        kit.log.err("hy4f: the host hands no stream kind (LoadCtx.stream_kind): it cannot price this load\n", .{});
-        return error.Hy4fHostWithoutStreamKind;
-    };
-    var c = config.configFor(config.of(ctx.parsed).*, kind);
+    // The parse's options as a load of this process's stream kind runs them (`config.configFor`: on `.cpu` every fused
+    // path declines to the composed MLX ops), the kind the bill and the resident bytes price.
+    var c = config.configFor(config.of(ctx.parsed).*, streamKind());
     // HY4F_PF_KVB_HALF (NOT EXACT, off by default; config.pfFlag): kv_b's prompt tile launches on fp16 operands
     c.pf_kvb_half = config.pfFlag(if (std.c.getenv("HY4F_PF_KVB_HALF")) |v| std.mem.span(v) else null) catch |e| {
         kit.log.err("hy4f: {s}: HY4F_PF_KVB_HALF takes 1 (unset or 0: off); the load is refused\n", .{@errorName(e)});

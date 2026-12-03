@@ -8,6 +8,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
+const bill_kit = @import("src/bill_kit.zig");
 
 pub const model_types = [_][]const u8{"hy_v4_flash"};
 pub const claims = kit.sdk.claimsByType(&model_types);
@@ -80,7 +81,7 @@ pub const Config = struct {
     /// (`whatResidentBytes`). On by default on a machine of `resident_what_min_ram` physical RAM or more (David,
     /// 2026-12-01: a machine rule, keyed on hw.memsize, never on the prompt), off below; =1 forces it on, =0 off.
     pf_resident_what: bool = false,
-    /// The pack's activation dtype (`kit.json.actDtype`: the config's `torch_dtype` or `dtype`, bf16 when it names
+    /// The pack's activation dtype (`bill_kit.actDtype`: the config's `torch_dtype` or `dtype`, bf16 when it names
     /// none): `Shell.act_dtype`, and the element size of a KV width that follows it (`kvStore`).
     act_dtype: abi.DType = .bf16,
     /// The indexer's pooled group keys kept in the cache, one `.ssm` state per indexed layer (`model.cachedGroupKeys`);
@@ -390,9 +391,9 @@ pub fn applyOptions(c: *Config, o: Options) void {
     c.idx_pooli = o.idx_pooli;
 }
 
-/// The stream kind the engine serves the model on (`Shape.stream_kind`, `LoadCtx.stream_kind`): the engine's one
-/// decision, which the bill, the resident bytes and the load read.
-pub const StreamKind = abi.StreamKind;
+/// The stream kind the model is served on: the GPU where this process has one, else the CPU (`load.streamKind`, the one
+/// decision the bill, the resident bytes and the load read).
+pub const StreamKind = enum(u8) { gpu, cpu };
 
 /// The options a load on a `kind` stream runs: `o` on the GPU. Off it every fused path declines to the composed MLX
 /// ops, since each launches Metal kernels; the kept group keys (which shape the cache layout the parse declared, and
@@ -438,7 +439,7 @@ test "hy4f pf flag: HY4F_PF_KVB_HALF reads 1 (unset, empty and 0: off); anything
 }
 
 /// The resident bytes of a load of `c` on a `kind` stream, each buffer at MLX's allocation size: the stored tensors the
-/// load reads (`s.all`, the engine's walk: `storedOf`) less those it frees for its own copies, the copies it makes
+/// load reads (`s.all`, the walk: `storedOf`) less those it frees for its own copies, the copies it makes
 /// (`derivedHeld`), the drafter's (`dflyHeld`); then the Engram's LRU (`lru` where the pack has Engram layers, in host
 /// RAM).
 pub fn residentFor(c: *const Config, kind: StreamKind, s: *const Stored, lru: u64) u64 {
@@ -536,7 +537,7 @@ pub const Dfly = struct {
     /// `sdk/spec/mtp_acceptance.zig` `typicalThreshold`, on a greedy request's own row); the bonus token stays the
     /// argmax after the last kept draft. 0 = the exact greedy accept.
     typical: f32 = 0,
-    /// `dfly.safetensors` sits beside an index (which names the shards only): the engine's walk reads it as an extra
+    /// `dfly.safetensors` sits beside an index (which names the shards only): the walk reads it as an extra
     /// file (`storedOf`). Without an index the walk reads every `.safetensors`, this one too.
     own_file: bool = false,
 };
@@ -823,7 +824,7 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     const t = tc.object;
 
     var c: Config = .{
-        .act_dtype = kit.json.actDtype(root, t),
+        .act_dtype = bill_kit.actDtype(root, t),
         .vocab_size = int(field(t, "vocab_size")) orelse return unsupported("vocab_size"),
         .hidden_size = int(field(t, "hidden_size")) orelse return unsupported("hidden_size"),
         .num_hidden_layers = int(field(t, "num_hidden_layers")) orelse return unsupported("num_hidden_layers"),
@@ -1024,44 +1025,45 @@ pub fn of(p: *const abi.Parsed) *const Config {
 
 // ── the bill ──
 //
-// hy4f prices its requests (`BillFlags.prices_request`): its Bill gives byte rates and the engine owns every count
-// (KV rows, ring rows, checkpoint positions, copies; mlx-serve's `admission/price.zig`). Each rate is priced for `c` as
-// its load runs it (`configFor` of the stream kind the engine hands: `Shape.stream_kind`).
+// hy4f's Bill is the stock engine's (`abi.Bill`): per-token KV, the slot's fixed rings and the prompt forward's working
+// set, each priced for `c` as its load runs it (`configFor` of `load.streamKind`). The engine sizes a request from them
+// with its own arithmetic. The byte rules (MLX's allocation size, a layer's row bytes, the group keys' block rule) are
+// `src/bill_kit.zig`'s.
 
-/// The KV store at `Shape.kv_bits` for the pack's activation dtype (`kit.bill.KvStore.atShapeBits`, amendment A4).
-/// hy4f's rows are f32 at every width (`Bill.kv_widths`), so the engine asks at 32.
-pub fn kvStore(c: *const Config, kv_bits: u8) kit.bill.KvStore {
+/// The KV store at a KV width for the pack's activation dtype (`bill_kit.KvStore.atShapeBits`). hy4f's rows are f32
+/// whatever `--kv-quant` asks (`kv_rows`).
+pub fn kvStore(c: *const Config, kv_bits: u8) bill_kit.KvStore {
     return .atShapeBits(kv_bits, c.act_dtype);
 }
 
 /// `Bill.kv_per_token`: the bytes one token adds to the slot's KV buffers, each indexed layer's layout row (`layout`:
 /// the latent and the roped key, `indexedK`, and the indexer's token key, `indexedV`) at `store`
-/// (`kit.bill.kvLayerRowBytes`). The indexer's kept group keys are the slot's state (`stateBytes`), not a KV row.
-pub fn kvPerToken(c: *const Config, store: kit.bill.KvStore) u64 {
-    return c.indexedCount() * kit.bill.kvLayerRowBytes(1, c.indexedK(), c.indexedV(), store);
+/// (`bill_kit.kvLayerRowBytes`). The indexer's kept group keys are the slot's state (`stateBytes`), not a KV row.
+pub fn kvPerToken(c: *const Config, store: bill_kit.KvStore) u64 {
+    return c.indexedCount() * bill_kit.kvLayerRowBytes(1, c.indexedK(), c.indexedV(), store);
 }
 
 /// `Bill.fixed_slot_bytes`: the bytes one ring row adds over the sliding layers, each layer's layout row (the latent and
 /// the roped key, `slidingK`, `slidingV`) at `store`. The engine counts the rings' rows.
-pub fn ringRowBytes(c: *const Config, store: kit.bill.KvStore) u64 {
-    return (c.num_hidden_layers - c.indexedCount()) * kit.bill.kvLayerRowBytes(1, c.slidingK(), c.slidingV(), store);
+pub fn ringRowBytes(c: *const Config, store: bill_kit.KvStore) u64 {
+    return (c.num_hidden_layers - c.indexedCount()) * bill_kit.kvLayerRowBytes(1, c.slidingK(), c.slidingV(), store);
 }
 
-/// The engine's KV cache rules: the kept group keys' buffer grows by its block rule (`KVCache.blockStoreRows`).
-const KVCache = kit.kv_cache.KVCache;
+/// The kept group keys' buffer grows by its block rule (`bill_kit.blockStoreRows`, which `model.growGroupKeys` reads).
+const blockStoreRows = bill_kit.blockStoreRows;
 
-/// MLX's allocation size of one buffer of `n` bytes (`kit.bill.mlxAllocBytes`): every byte count this bill gives for one
-/// buffer goes through it, one call a buffer; the rates (`kv_per_token`, `fixed_slot_bytes`) do not.
-const alloc = kit.bill.mlxAllocBytes;
+/// MLX's allocation size of one buffer of `n` bytes (`bill_kit.mlxAllocBytes`): every byte count this bill gives for one
+/// buffer goes through it, one call a buffer; the rates (`kv_per_token`) do not.
+const alloc = bill_kit.mlxAllocBytes;
 
 /// One indexed layer's kept group keys at position `p` (`Config.idx_cache`), f32 `[rows, idx_head_dim]`: none at or
 /// below the threshold, where the forward drops them; under `idx_pooli` the buffer's rows at the groups of `p` (the
-/// kit's block rule, `KVCache.blockStoreRows`, which the step before each forward grows it to:
+/// block rule, `blockStoreRows`, which the step before each forward grows it to:
 /// `model.growGroupKeys`), else the groups alone.
 pub fn groupKeysBytes(c: *const Config, p: u64) u64 {
     if (!c.idx_cache or p <= c.candidate()) return 0;
     const groups = p / c.idx_ratio;
-    const rows = if (c.idx_pooli) KVCache.blockStoreRows(groups) else groups;
+    const rows = if (c.idx_pooli) blockStoreRows(groups) else groups;
     return alloc(rows * c.idx_head_dim * 4);
 }
 
@@ -1076,9 +1078,8 @@ pub fn dflyTailBytes(c: *const Config, p: u64) u64 {
     return alloc(@as(u64, c.hidden_size) * 4) + (if (p > c.candidate()) @as(u64, d.layers) * alloc(p) else 0);
 }
 
-/// `Bill.ssm_checkpoint` at `Shape.context` = `p`: one copy of the slot's state at `p`, each buffer at MLX's allocation
-/// size: the indexed layers' kept group keys, the Engram's id history and the drafter's source row. The engine counts
-/// the live copy and each checkpoint.
+/// One copy of the slot's state at position `p`, each buffer at MLX's allocation size: the indexed layers' kept group
+/// keys, the Engram's id history and the drafter's source row.
 pub fn stateBytes(c: *const Config, p: u64) u64 {
     const history: u64 = if (c.engramCount() > 0 and p > 0) alloc(engram_history_bytes) else 0;
     return c.indexedCount() * groupKeysBytes(c, p) + history + dflyTailBytes(c, p);
@@ -1097,29 +1098,33 @@ pub const Serve = struct {
     reuse_min_rows: u64 = 2048,
 };
 
-/// The widest prompt chunk hy4f serves at (`Bill.prefill_chunk`, a ceiling): the published build's served width on
-/// a 128 GiB M5 Max, the width hy4f was tuned and digested at. The engine honours it exactly and evens a prompt under
-/// it (a 17,492-token prompt: 3,584 x 4 and 3,125, the published build's boundaries), stepping down only where the
-/// request's price does not fit.
+/// The prompt chunk hy4f was tuned and digested at: the published build's served width on a 128 GiB M5 Max (a
+/// 17,492-token prompt runs 3,584 x 4 and 3,125). The stock engine picks its own chunk; `--prefill-chunk 3584` keeps the
+/// published boundaries, and so the published text.
 pub const prompt_chunk_max: u32 = 3584;
 
-/// hy4f's Bill at `shape` for `c` as its load runs it (`configFor` of `shape.stream_kind`). `prefill` and `decode` are
-/// the working sets' hooks (plugin.zig's, over `promptBytes` and `decodeBytes`). The forward forms no score sheet
-/// (`prefill_score_width` 0); the state is all in `ssm_checkpoint` (`state_per_token` 0); its rows are f32 at every
-/// `--kv-quant` (`kv_widths`: the engine serves that width and logs a request that asked for another). Its prompt chunk
-/// ceiling is `prompt_chunk_max`.
-pub fn billFor(c: *const Config, shape: *const abi.Shape, prefill: @FieldType(abi.Bill, "prefill_bytes"), decode: @FieldType(abi.Bill, "decode_bytes")) abi.Bill {
-    const store = kvStore(c, shape.kv_bits);
+/// hy4f's rows are f32 at every KV width: the store its bill prices whatever `--kv-quant` asks.
+pub const kv_rows: bill_kit.KvStore = .atShapeBits(32, .bf16);
+
+/// The kept group keys' share of one token, over the indexed layers: one f32 key of `idx_head_dim` per `idx_ratio`
+/// tokens (rounded up a layer), under `idx_cache`; 0 without it.
+pub fn groupKeysPerToken(c: *const Config) u64 {
+    if (!c.idx_cache) return 0;
+    return c.indexedCount() * ((@as(u64, c.idx_head_dim) * 4 + c.idx_ratio - 1) / c.idx_ratio);
+}
+
+/// hy4f's Bill for `c` as its load runs it (`configFor` of `load.streamKind`), on the stock engine's terms: the KV of
+/// one token (`kv_per_token`: each indexed layer's f32 row, `kvPerToken`, and the kept group keys' share,
+/// `groupKeysPerToken`), the sliding rings a slot holds at any length (`fixed_slot_bytes`: a ring of `Config.ring` rows
+/// on each sliding layer, f32), and the prompt forward's working set (`prefill`: plugin.zig's hook over `promptBytes`).
+/// The forward forms no score sheet (`prefill_score_width` 0). It asks for no prefill option and prices no request:
+/// the engine sizes each request from these terms with its own arithmetic.
+pub fn billFor(c: *const Config, prefill: @FieldType(abi.Bill, "prefill_bytes")) abi.Bill {
     return .{
-        .kv_per_token = kvPerToken(c, store),
-        .fixed_slot_bytes = ringRowBytes(c, store),
-        .ssm_checkpoint = stateBytes(c, shape.context),
+        .kv_per_token = kvPerToken(c, kv_rows) + groupKeysPerToken(c),
+        .fixed_slot_bytes = ringRowBytes(c, kv_rows) * c.ring(),
         .prefill_score_width = 0,
         .prefill_bytes = prefill,
-        .decode_bytes = decode,
-        .kv_widths = .{ .f32 = true },
-        .prefill_chunk = prompt_chunk_max,
-        .flags = .{ .cp_stride_on_chunk = true, .prefill_keep_cache = true, .prices_request = true },
     };
 }
 
@@ -1411,7 +1416,7 @@ pub fn reuseCap(c: *const Config, rows: u64, pos: u64) u64 {
 }
 
 /// `Bill.prefill_bytes`: the working set of one prompt forward of `chunk` rows whose keys end at `seq`, with no KV,
-/// ring, state, floor or margin (those are the engine's counts of the Bill's rates): `forwardBytes` and the cache
+/// ring, state, floor or margin (the engine's own terms): `forwardBytes` and the cache
 /// limit the forward raises (`reuseCap`, where `pf_reuse.begin` raises it).
 pub fn promptBytes(c: *const Config, sv: Serve, seq: u64, chunk: u64) u64 {
     const rows = @max(@min(seq, chunk), 1);
@@ -1419,9 +1424,9 @@ pub fn promptBytes(c: *const Config, sv: Serve, seq: u64, chunk: u64) u64 {
     return forwardBytes(c, sv, rows, seq) + raise;
 }
 
-/// `Bill.decode_bytes`: the working set of one decode step or verify window of `rows` rows whose keys end at `seq`
-/// (the engine asks at the widest verify at the reply's last position): the forward (`forwardBytes`; no reuse raise,
-/// which a decode forward puts back) or the drafter's round, where it is wider (`dflyRoundBytes`).
+/// The working set of one decode step or verify window of `rows` rows whose keys end at `seq`: the forward
+/// (`forwardBytes`; no reuse raise, which a decode forward puts back) or the drafter's round, where it is wider
+/// (`dflyRoundBytes`). The stock engine bills no decode term; src/ws_attr_test.zig holds the forward to it.
 pub fn decodeBytes(c: *const Config, sv: Serve, seq: u64, rows: u64) u64 {
     return @max(forwardBytes(c, sv, @max(rows, 1), seq), dflyRoundBytes(c, sv, seq));
 }
@@ -1456,9 +1461,9 @@ pub const head_tail_rows: u64 = 64;
 //
 // The bytes a load holds in MLX active memory, buffer by buffer at MLX's allocation size (`alloc`): the stored tensors
 // it keeps a reference to (the engine's map of the shards' tensors goes once the load has read it, so a tensor the load
-// replaced by a copy is not held) and each copy it makes. The stored tensors come from the engine's walk of the pack's
-// safetensors headers (`abi.TensorVisitor`, amendment A5: each kept tensor's name, stored dtype, element count and
-// bytes at MLX's allocation size; `storedOf`); hy4f reads no header and rounds no total of its own.
+// replaced by a copy is not held) and each copy it makes. The stored tensors come from a walk of the pack's safetensors
+// headers (`bill_kit.TensorVisitor` over `bill_kit.PackVisitor`: each kept tensor's name, stored dtype, element count
+// and bytes at MLX's allocation size; `storedOf`).
 
 /// One class of the pack's tensors as stored: their bytes and elements, each tensor's buffer as stored and as an f32
 /// copy at MLX's allocation size (`a_stored`, `a_f32`), and kv_b's per-head halves (`a_split`: each half its own
@@ -1499,7 +1504,7 @@ pub const Tensors = struct {
     }
 };
 
-/// One stored tensor as the engine's walk yields it (`abi.StoredTensor`): its bytes as stored (its elements at its
+/// One stored tensor as the walk yields it (`bill_kit.StoredTensor`): its bytes as stored (its elements at its
 /// dtype's size, `dtypeBytes`), its elements, its dtype and the bytes its buffer holds (`held`, MLX's allocation size).
 pub const Tensor = struct { bytes: u64, elems: u64, dtype: []const u8, held: u64 };
 
@@ -1758,15 +1763,15 @@ pub fn dtypeBytes(dt: []const u8) ?u64 {
 
 pub const StoredOf = union(enum) { ok: Stored, refused: abi.Verdict };
 
-/// `Stored` from the engine's walk of the pack (`tensors`: the shards its index names and, for a drafter in its own
+/// `Stored` from the walk of the pack (`tensors`: the shards its index names and, for a drafter in its own
 /// file beside an index, `dfly.safetensors`, `Dfly.own_file`) at `c`'s geometry. Refused where the walk is (a file it
 /// cannot read, by name) or a tensor's dtype is one `dtypeBytes` does not name.
-pub fn storedOf(c: *const Config, tensors: *const abi.TensorVisitor) StoredOf {
+pub fn storedOf(c: *const Config, tensors: *const bill_kit.TensorVisitor) StoredOf {
     const Walk = struct {
         c: *const Config,
         s: Stored = .{},
         unknown: bool = false,
-        fn each(user: ?*anyopaque, t: *const abi.StoredTensor) callconv(.c) bool {
+        fn each(user: ?*anyopaque, t: *const bill_kit.StoredTensor) bool {
             const w: *@This() = @ptrCast(@alignCast(user.?));
             const dt = t.dtype.slice();
             const elem = dtypeBytes(dt) orelse {
@@ -1778,9 +1783,10 @@ pub fn storedOf(c: *const Config, tensors: *const abi.TensorVisitor) StoredOf {
         }
     };
     var w: Walk = .{ .c = c };
-    const extra = [_]abi.Str{abi.Str.of(dfly_file)};
+    const extra = [_][]const u8{dfly_file};
     const own = if (c.dfly) |d| d.own_file else false;
-    const v = tensors.visit(tensors.ctx, if (own) .of(&extra) else .{}, &w, &Walk.each);
+    const ex: []const []const u8 = if (own) &extra else &.{};
+    const v = tensors.visit(tensors.ctx, ex, &w, &Walk.each);
     if (!v.isOk()) return .{ .refused = v };
     if (w.unknown) return .{ .refused = unsupported("the resident bytes: a stored tensor of a dtype safetensors does not name") };
     return .{ .ok = w.s };
@@ -1795,10 +1801,10 @@ pub fn linearsF32(embed_f32: bool) bool {
 
 const testing = std.testing;
 const fixture = kit.sdk.fixture;
-/// hy4f's KV store: f32 rows (`Bill.kv_widths`), the width the engine asks at (`Shape.kv_bits` 32).
-const f32_rows = kit.bill.KvStore.atShapeBits(32, .bf16);
+/// hy4f's KV store: f32 rows (`kv_rows`).
+const f32_rows = kv_rows;
 
-/// The plugin's `keep_key` (`keeps`), for the engine's walk in these tests.
+/// The plugin's `keep_key` (`keeps`), for the walk in these tests.
 fn keepC(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     return keeps(key.slice());
 }
@@ -1806,8 +1812,8 @@ fn keepC(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
 /// `walkPack`'s result: the walk's `Stored`, or its refusal's text (copied into the caller's buffer).
 const Walked = struct { stored: ?Stored = null, why: []const u8 = "" };
 
-/// `files` written to a temporary directory and walked by the engine's own tensor visitor
-/// (`kit.bill.resident.PackVisitor`: the headers only, so a file may be its header alone) for `p`'s config.
+/// `files` written to a temporary directory and walked by the plugin's tensor visitor (`bill_kit.PackVisitor`: the
+/// headers only, so a file may be its header alone) for `p`'s config.
 fn walkPack(files: []const fixture.File, p: *const abi.Parsed, why: []u8) !Walked {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1815,7 +1821,7 @@ fn walkPack(files: []const fixture.File, p: *const abi.Parsed, why: []u8) !Walke
     for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var pv: kit.bill.resident.PackVisitor = .{ .io = io, .gpa = testing.allocator, .model_dir = path, .keep = .{ .p = p, .key = &keepC } };
+    var pv: bill_kit.PackVisitor = .{ .io = io, .gpa = testing.allocator, .model_dir = path, .keep = .{ .p = p, .key = &keepC } };
     const v = pv.visitor();
     return switch (storedOf(of(p), &v)) {
         .ok => |x| .{ .stored = x },
@@ -1907,7 +1913,7 @@ fn publishedFilesAt(a: std.mem.Allocator, c: *const Config, dfly: ?[]const u8, i
     return files.items;
 }
 
-/// The engine's walk of `publishedFiles` at `p`'s geometry.
+/// The walk of `publishedFiles` at `p`'s geometry.
 fn publishedStored(p: *const abi.Parsed, dfly: ?[]const u8) !Stored {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2182,7 +2188,7 @@ test "hy4f config: the cache layout keeps the latent form, an indexed layer's 57
     const c = of(&p);
     try testing.expectEqual(@as(u64, 12 * 704 * 4), kvPerToken(c, f32_rows));
     try testing.expectEqual(@as(u64, 30 * 576 * 4), ringRowBytes(c, f32_rows));
-    // the pack says bfloat16 (amendment A4): its Shell and the store at the activation width follow it; hy4f's rows
+    // the pack says bfloat16: its Shell and the store at the activation width follow it; hy4f's rows
     // are f32 (the width it declares) whatever the pack's dtype
     try testing.expectEqual(abi.DType.bf16, p.shell.act_dtype);
     try testing.expectEqual(@as(u64, 12 * 704 * 2), kvPerToken(c, kvStore(c, 0)));
@@ -2192,7 +2198,7 @@ test "hy4f config: the cache layout keeps the latent form, an indexed layer's 57
 // The Bill's rates at the conformance fixture's geometry (`reference.proofConfig`: 2 indexed and 2 sliding layers, an
 // indexer of 8 dims at ratio 4 past 12 keys) as the plugin serves it, against the bytes the forward's buffers hold: the
 // rows the forward appends (`model.attention`: each layer's layout row, f32), the rings', and the kept group keys'
-// buffer as the step before each forward grows it (`model.growGroupKeys`: to the kit's `KVCache.blockStoreRows` rows of
+// buffer as the step before each forward grows it (`model.growGroupKeys`: to `bill_kit.blockStoreRows` rows of
 // the forward's groups whenever it holds fewer) over a prompt in chunks of each width, then verify windows: the state
 // copy at every position is the bytes the buffer holds there.
 test "hy4f config: price: the Bill's rates at the fixture's geometry are the bytes its forward holds, term by term" {
@@ -2208,24 +2214,24 @@ test "hy4f config: price: the Bill's rates at the fixture's geometry are the byt
     var full_row: u64 = 0;
     var ring_row: u64 = 0;
     for (lc[0..n]) |l| {
-        const row = kit.bill.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, f32_rows);
+        const row = bill_kit.kvLayerRowBytes(l.kv_heads, l.k_dim, l.v_dim, f32_rows);
         if (l.kind == .full) full_row += row else ring_row += row;
     }
-    // the proof pack is f32 and says so (`torch_dtype`, amendment A4)
+    // the proof pack is f32 and says so (`torch_dtype`)
     try testing.expectEqual(abi.DType.f32, p.shell.act_dtype);
     try testing.expectEqual(abi.DType.f32, c.act_dtype);
-    const b = billFor(&c, &.{ .context = 0, .kv_bits = 32 }, null, null);
-    try testing.expectEqual(full_row, b.kv_per_token);
-    try testing.expectEqual(ring_row, b.fixed_slot_bytes);
-    try testing.expectEqual(@as(u64, 2 * (16 + 4 + 8) * 4), b.kv_per_token);
-    try testing.expectEqual(@as(u64, 2 * (16 + 4) * 4), b.fixed_slot_bytes);
+    const b = billFor(&c, null);
+    try testing.expectEqual(full_row, kvPerToken(&c, f32_rows));
+    try testing.expectEqual(ring_row, ringRowBytes(&c, f32_rows));
+    try testing.expectEqual(@as(u64, 2 * (16 + 4 + 8) * 4), full_row);
+    try testing.expectEqual(@as(u64, 2 * (16 + 4) * 4), ring_row);
+    // the stock engine's terms: a token's rows and the kept group keys' share (2 indexed layers, one f32 key of 8
+    // values per 4 tokens), a slot's full rings
+    try testing.expectEqual(full_row + (if (c.idx_cache) @as(u64, 2 * 8) else 0), b.kv_per_token);
+    try testing.expectEqual(ring_row * c.ring(), b.fixed_slot_bytes);
     try testing.expectEqual(@as(u64, 0), b.state_per_token);
     try testing.expectEqual(@as(u32, 0), b.prefill_score_width);
-    try testing.expect(b.flags.prices_request and !b.flags.reserves_request and b.flags.decode_room == .by_name);
-    try testing.expect(b.flags.cp_stride_on_chunk and b.flags.prefill_keep_cache);
-    try testing.expectEqual(abi.KvWidths{ .f32 = true }, b.kv_widths);
-    try testing.expectEqual(@as(u32, 3584), b.prefillChunk());
-    try testing.expectEqual(@as(u32, 0), b.specLayers());
+    try testing.expectEqual(abi.BillFlags{}, b.flags);
     for ([_]u64{ 1, 3, 6, 7, 64, 512, 4096 }) |chunk| {
         var cap: u64 = 0;
         var pos: u64 = 0;
@@ -2233,10 +2239,10 @@ test "hy4f config: price: the Bill's rates at the fixture's geometry are the byt
             const end = pos + @as(u64, if (pos < 5000) chunk else 6);
             if (end > c.candidate()) {
                 const groups = end / c.idx_ratio;
-                cap = @max(cap, KVCache.blockStoreRows(groups));
+                cap = @max(cap, blockStoreRows(groups));
             } else cap = 0;
             const held = c.indexedCount() * alloc(cap * c.idx_head_dim * 4);
-            try testing.expectEqual(held, billFor(&c, &.{ .context = end }, null, null).ssm_checkpoint);
+            try testing.expectEqual(held, stateBytes(&c, end));
             pos = end;
         }
     }
@@ -2337,11 +2343,11 @@ test "hy4f config: price: the reuse raise is the limit the run was tuned at, byt
 }
 
 // The resident bytes of the conformance fixture's pack (dense, f32: no quant plugin claims a projection) from the
-// engine's walk of its safetensors header (the kit's `PackVisitor`): the tensors' bytes in the file, each projection's
+// walk of its safetensors header (`bill_kit.PackVisitor`): the tensors' bytes in the file, each projection's
 // transposed copy beside it, the routed experts' f32 stacks, kv_b's per-head copies, the hyper-connections' f32 rows
 // beside their transposed copies (`hc_fused`) and the indexer query's f32 copy beside the stored one (`idx_qbf16`). Every
 // other f32 tensor the load reads stays as stored.
-test "hy4f config: price: the resident bytes of the fixture's pack from the engine's walk: the load's copies beside the tensors it keeps" {
+test "hy4f config: price: the resident bytes of the fixture's pack from the walk: the load's copies beside the tensors it keeps" {
     const reference = @import("src/reference.zig");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2397,7 +2403,7 @@ test "hy4f config: price: the resident bytes of the fixture's pack from the engi
     std.debug.print("hy4f config: price: the fixture pack's resident bytes {d} B (tensors {d}, projections {d}, experts {d}, kv_b {d}, page rounding {d})\n", .{ want, data, lin * 4, experts * 4, kvb * 4, page_rounding });
 }
 
-// The engine's walk refuses by name a file the pack names and does not hold (a drafter's own file beside the index),
+// The walk refuses by name a file the pack names and does not hold (a drafter's own file beside the index),
 // and the resident bytes refuse a stored dtype safetensors does not name rather than size it.
 test "hy4f config: price: the resident bytes refuse a walk that is refused, by its file, and a stored dtype they cannot size" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2602,7 +2608,7 @@ fn dflyHeaderAt(a: std.mem.Allocator, c: *const Config, d: *const Dfly, mat: []c
 
 // The bill at the turboderp repack's stored dtypes (td-port/MAP.md: the indexer's query, head-weight and token-key
 // projections fp16; the drafter's matrices fp16, its sinks and fusion gate f32; the embedding fp16, kept as stored, not in
-// these files): the engine's walk of those headers gives the resident bytes of our packs' dtypes (bf16 there, every
+// these files): the walk of those headers gives the resident bytes of our packs' dtypes (bf16 there, every
 // drafter tensor bf16), on the GPU and off it, with the served options and with every option off but the drafter.
 // Why they are equal: an fp16 tensor holds a bf16 one's bytes, and an f32 tensor the load reads as f32 (`f32Of`) is
 // held once in place of the bf16 one's f32 copy. The walk saw the dtypes (the drafter's sinks' stored bytes doubled).

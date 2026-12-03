@@ -16,12 +16,14 @@ decline and the composed MLX ops run.
 ## Requirements
 
 - mlx-serve 26.11.3 or later, with the native drafter hook (`SpecHooks.native_drafter`, a native round on the engine's
-  cache that the host settles after the round, `Forward.settles_round`; on a host without it the drafter stays off),
-  the plugin ABI's prefill options (`BillFlags.cp_stride_on_chunk`, `BillFlags.prefill_keep_cache`) and its request
-  price (`BillFlags.prices_request`). The plugin's bill asks for both prefill options, so the server needs no extra
-  flags or environment words for them. It gives the request's byte rates (KV and ring rows, the slot's state at a
-  position, one prompt forward's and one decode step's working set) and the engine counts the rows, positions and
-  copies. The server hands it the stream kind it serves on and serves its f32 KV rows at every `--kv-quant`.
+  cache that the host settles after the round, `Forward.settles_round`, and `NativeDrafter.every_round`; on a host
+  without the settle the drafter stays off). The plugin's bill is the stock engine's (`abi.Bill`): per-token KV with the
+  kept group keys' share, the slot's sliding rings, and one prompt forward's working set. The resident bytes come from a
+  walk of the pack's safetensors headers in the plugin (`src/bill_kit.zig`).
+- hy4f's KV rows are f32 at every `--kv-quant`: serve it without `--kv-quant`, which would bill the rows below what the
+  forward holds.
+- The published numbers and digests ran at a 3,584-row prompt chunk. The engine picks its own chunk; pass
+  `--prefill-chunk 3584` to keep the published chunk boundaries, and so the published text.
 - turboexl3 (davidtai/turboexl3) at the line build.zig.zon names; turboexl3_hy4f pins the same line.
 
 ## What it runs
@@ -70,8 +72,8 @@ The fast prefill profile (lossy, opt-in) sets `TURBOEXL3_HY4F_PF_INT8=1 HY4F_PF_
 
 ## Tests
 
-- `zig build mlx-free-test` (plugin.json's `test_step`): the parse, the cache layout, the bill, the float64 reference's
-  own checks and the Engram, indexer and kv_b host logic.
+- `zig build mlx-free-test` (plugin.json's `test_step`): the parse, the cache layout, the bill and the header walk, the
+  float64 reference's own checks and the Engram, indexer and kv_b host logic.
 - `zig build gpu-test -Dmlx-lib=<dir>`: the forward against the float64 reference on the GPU, then each fused path
   against the composed chain with its planted-fault red checks, in several processes (TF32 off and on, the kept group
   keys on, the fused finishes on at load). `-Dgpu-filter=<text>` runs only the tests whose names hold the text.

@@ -14,6 +14,7 @@ const quant_abi = kit.abi.quant;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const config = @import("../config.zig");
+const bill_kit = @import("bill_kit.zig");
 const model = @import("model.zig");
 const kvb_mix = @import("kvb_mix.zig");
 const dfly = @import("dfly.zig");
@@ -313,7 +314,7 @@ fn storedAt(a: std.mem.Allocator, c: *const config.Config, dt: Dtypes) !config.S
             .float16 => "F16",
             else => "BF16",
         };
-        config.classify(&s, c, try std.mem.concat(a, u8, &.{ config.dfly_prefix, w.name }), .{ .bytes = elems * eb, .elems = elems, .dtype = name, .held = kit.bill.mlxAllocBytes(elems * eb) });
+        config.classify(&s, c, try std.mem.concat(a, u8, &.{ config.dfly_prefix, w.name }), .{ .bytes = elems * eb, .elems = elems, .dtype = name, .held = bill_kit.mlxAllocBytes(elems * eb) });
     }
     return s;
 }

@@ -20,6 +20,7 @@ const engram_hook = @import("src/engram_hook.zig");
 const pf_reuse = @import("src/pf_reuse.zig");
 const sparse_sk = @import("src/sparse_sk.zig");
 const idx_sel = @import("src/idx_sel.zig");
+const bill_kit = @import("src/bill_kit.zig");
 pub const round_mod = @import("src/round.zig");
 pub const config = @import("config.zig");
 
@@ -42,7 +43,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .release_slot = &releaseSlot,
     .cache = &.{ .layout = &config.layout, .resume_prompt = &resumePrompt },
-    .weights = &.{ .keep_key = &keepKey, .resident_bytes_of = &residentBytesOf },
+    .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
     .spec = &spec_hooks,
     .meters = &meters,
 };
@@ -75,8 +76,8 @@ var meters_buf: [256]u8 = undefined;
 /// The drafter as the engine's native drafter. Its pointer is set only while a loaded model serves the drafter
 /// (`Config.dfly`; `load`, `unload`): a host that sees any native drafter turns PLD off, so a pack without a drafter
 /// leaves the engine's PLD on. The host reads it per request, after the load.
-// Hy4's DFly2 rounds pay at every draft count it serves: no drafting backoff. A sampled request's rounds go through
-// `verify` and `finish` (the engine's accept), a greedy one's through `step`.
+// Hy4's DFly2 rounds pay at every draft count it serves: every round drafts (`every_round`, no round policy). A sampled
+// request's rounds go through `verify` and `finish` (the engine's accept), a greedy one's through `step`.
 pub const native_drafter: abi.NativeDrafter = .{ .step = &step, .verify = &verify, .finish = &finish, .every_round = true };
 var spec_hooks: abi.SpecHooks = .{ .warmup_shapes = &warmupShapes };
 
@@ -123,35 +124,21 @@ fn finish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verd
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
 
-/// The request's byte rates (`config.billFor`: `BillFlags.prices_request`, the engine's counts times them) for the
-/// parse's config as a load of the engine's stream kind runs it (`config.configFor` of `Shape.stream_kind`). The flags
-/// also ask the engine for two prefill options: the SSM checkpoint stride rounded up to the running chunk, and MLX's
-/// buffer pool kept between same-width prompt chunks. The resident weights are `residentBytesOf`.
-fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    const c = config.configFor(config.of(p).*, shape.stream_kind);
-    out.* = switch (shape.stream_kind) {
-        inline else => |k| config.billFor(&c, shape, &Sets(k).prompt, &Sets(k).decode),
-    };
+/// hy4f's Bill (`config.billFor`) for the parse's config as a load in this process runs it (`config.configFor` of
+/// `load.streamKind`): per-token KV, the slot's rings and the prompt forward's working set (`prefillBytes`). The resident
+/// weights are `residentBytes`.
+fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+    const c = config.configFor(config.of(p).*, load_mod.streamKind());
+    out.* = config.billFor(&c, &prefillBytes);
 }
 
-/// The working sets' hooks at stream kind `kind` (the hooks take no shape, so `bill` hands the kind's pair): one prompt
-/// forward (`Bill.prefill_bytes`, `config.promptBytes`) and one decode step or verify window (`Bill.decode_bytes`,
-/// `config.decodeBytes`) for the parse's config as a load of that kind runs it, on the routes this process's forward
-/// takes (`serveOf`). The engine's own counts hold the KV and the margin; `kv_bits` (the forward keeps f32 rows, the
-/// one width it declares) and `warm` (the engine's credit) price nothing here.
-fn Sets(comptime kind: config.StreamKind) type {
-    return struct {
-        fn prompt(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
-            _ = .{ kv_bits, warm };
-            const c = config.configFor(config.of(p).*, kind);
-            return config.promptBytes(&c, serveOf(&c), seq, chunk);
-        }
-        fn decode(p: *const abi.Parsed, seq: u64, rows: u32, kv_bits: u8) callconv(.c) u64 {
-            _ = kv_bits;
-            const c = config.configFor(config.of(p).*, kind);
-            return config.decodeBytes(&c, serveOf(&c), seq, rows);
-        }
-    };
+/// `Bill.prefill_bytes`: one prompt forward's working set (`config.promptBytes`) for the parse's config as a load in this
+/// process runs it, on the routes this process's forward takes (`serveOf`). The engine's own terms hold the KV and the
+/// margin; `kv_bits` (the forward keeps f32 rows) and `warm` (the engine's credit) price nothing here.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
+    _ = .{ kv_bits, warm };
+    const c = config.configFor(config.of(p).*, load_mod.streamKind());
+    return config.promptBytes(&c, serveOf(&c), seq, chunk);
 }
 
 /// The runtime facts the forward's routes read for `c` (a config as its load runs it). The prompt attention kernel's
@@ -177,18 +164,28 @@ fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     return config.keeps(key.slice());
 }
 
-/// The resident bytes of the load the engine will make on a `kind` stream (`config.residentFor`) over the engine's walk
-/// of the pack's stored tensors (`tensors`, `config.storedOf`): the tensors the load keeps, its copies in place of those
-/// it frees, the Engram's 256 MiB LRU, the drafter's.
-fn residentBytesOf(p: *const abi.Parsed, _: abi.Str, kind: abi.StreamKind, tensors: *const abi.TensorVisitor, out: *u64) callconv(.c) Verdict {
+/// The resident bytes of the load the engine will make (`config.residentFor` at `load.streamKind`) over a walk of the
+/// pack's safetensors headers at `model_dir` (`bill_kit.PackVisitor` with this plugin's `keep_key`, `config.storedOf`):
+/// the tensors the load keeps, its copies in place of those it frees, the Engram's 256 MiB LRU, the drafter's. A walk
+/// that cannot read a file the pack names is refused by name.
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
-    const s = switch (config.storedOf(c, tensors)) {
-        .ok => |x| x,
-        .refused => |v| return v,
+    // A refusal's text lives in the visitor, which the host reads after the call returns.
+    resident_walk = .{
+        .io = std.Io.Threaded.global_single_threaded.io(),
+        .gpa = gpa,
+        .model_dir = model_dir.slice(),
+        .keep = .{ .p = p, .key = &keepKey },
     };
-    out.* = config.residentFor(c, kind, &s, @as(u64, engram_hook.engram.store.default_mb) << 20);
+    const v = resident_walk.visitor();
+    const s = switch (config.storedOf(c, &v)) {
+        .ok => |x| x,
+        .refused => |r| return r,
+    };
+    out.* = config.residentFor(c, load_mod.streamKind(), &s, @as(u64, engram_hook.engram.store.default_mb) << 20);
     return .ok;
 }
+var resident_walk: bill_kit.PackVisitor = undefined;
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const ld = load_mod.load(ctx) catch |e| {
