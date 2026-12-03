@@ -45,9 +45,9 @@ Needs an mlx-serve with the Inkling 2 hooks (branch `inkling2/core-hooks`): buil
     scripts/install.sh inkling2_fast --home ~/tmp/h
 
 - `zig build test` / `mlx-free-test`: the claim, the parse's prompt tail, the switches and their refusals, the bill at
-  the release's shapes (mlx-serve's PF_INT8 bill to the byte), the shims.
+  the release's shapes (mlx-serve's PF_INT8 bill to the byte), the format shim.
 - `zig build gpu-test -Dmlx-lib=<dir>` on an M5: the copied runner's tests and its kernel contract under the kit's
-  gates (`gpu-ink2:`), and the int8 paths' GPU tests (`gpu-i8:`).
+  gates (`gpu-ink2:`), the int8 paths' GPU tests (`gpu-i8:`), and the accelerator shim's.
 
 ## Measured
 

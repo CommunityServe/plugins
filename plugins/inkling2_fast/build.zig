@@ -3,7 +3,7 @@
 //! instead) over the kit's root as its `sdk`.
 //! - `zig build test`: config.zig's MLX-free tests (the kit's step).
 //! - `zig build mlx-free-test` (plugin.json's `test_step`): those and the plugin's own MLX-free tests (claim, switches,
-//!   bill, shims).
+//!   bill, the format shim).
 //! - `zig build gpu-test -Dmlx-lib=<dir>`: every test the copied runner carries (its kernel contract under the kit's
 //!   gates, its kernels against their references) and the fast paths' GPU tests, on the Metal device against the
 //!   server's own MLX (the directory holding its libmlx.dylib and libmlxc.dylib); `-Dgpu-filter=<text>` runs the tests
@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
     });
     root.addImport("turbonax", nax);
 
-    const tests = b.addTest(.{ .name = "mlx-free-test", .root_module = root, .filters = &.{"inkling2_fast"} });
+    const tests = b.addTest(.{ .name = "mlx-free-test", .root_module = root, .filters = &mlx_free_filters });
     tests.linker_allow_shlib_undefined = true;
     const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and the plugin's own");
     mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
@@ -52,6 +52,11 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&b.addRunArtifact(t).step);
     build_step.dependOn(&b.addInstallArtifact(t, .{}).step);
 }
+
+/// The tests `mlx-free-test` runs, by name: the claim, the parse, the switches, the bill and the format shim. The
+/// accelerator shim's test is not one of them: it takes the accelerator table's address, which links every fast path
+/// and so needs the server's MLX (gpu-test runs it).
+const mlx_free_filters = [_][]const u8{ "inkling2_fast:", "inkling2_fast claim", "inkling2_fast parse", "inkling2_fast shims" };
 
 /// The GPU tests' own graph over plugin.zig (whose test block reaches every copied test and the fast paths'), linked to
 /// the server's MLX at `mlx_lib` (null: analysed only).
