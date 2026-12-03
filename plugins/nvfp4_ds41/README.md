@@ -18,8 +18,8 @@ unchanged shards are symlinks to it.
 
 ## Which packs it claims
 
-A marker claim (`config.zig`): `model_type` deepseek_v41, ModelOpt's `quantization_config` (`quant_method`
-modelopt) and the converter's side shard `model-mxfp8-scales.safetensors`. mlx-serve hands a pack to an outside plugin
+A marker claim (`config.zig`): `model_type` deepseek_v41, ModelOpt's `quantization_config` (NVIDIA's own names
+`producer.name` modelopt beside `quant_method` fp8; `quant_method` modelopt also counts) and the converter's side shard `model-mxfp8-scales.safetensors`. mlx-serve hands a pack to an outside plugin
 only when its claim ranks above every built-in's; the in-tree deepseek_v41 claims by `model_type`, so it keeps every
 other V4.1 pack: NVIDIA's checkpoint as published, mlx-community's packs, sushi's STQ packs (`sushi_ds41`) and the EXL3
 repacks (`turboexl3_ds41`). `/v1/models` shows `"plugin": "nvfp4_ds41"` for a pack it serves.
