@@ -87,8 +87,14 @@ const spec = blk: {
     break :blk s;
 };
 
-/// The copied runner's load, once the server's host table is kept for the GPU shims.
+/// The copied runner's load, once the server's host table is kept for the GPU shims. A load split across Macs (a
+/// two-Mac pair's layers, a tensor rank) is refused by name: the engine joins only its in-tree deepseek_v41 to a cluster
+/// (`cluster/distributed.zig`), so this plugin's ranks would never hear from each other.
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+    if (ctx.size >= @offsetOf(abi.LoadCtx, "tp_size") + @sizeOf(u32) and (ctx.pair_remote.count > 0 or ctx.tp_size > 0)) {
+        out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 serves one Mac: tensor parallel and the two-Mac pair run on mlx-serve's in-tree deepseek_v41");
+        return null;
+    }
     _ = host_shims.install(ctx.host);
     return runner.table.load(ctx, out);
 }
