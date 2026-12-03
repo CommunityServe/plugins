@@ -1,0 +1,13 @@
+{
+  "name": "breeze_tts",
+  "title": "Breeze-TTS-2",
+  "kind": "media",
+  "version": "0.1.0",
+  "summary": "Breeze-TTS-2 on /v1/audio/speech: voice design, S0..S9 slots, zero-shot voice cloning. 24 kHz WAV.",
+  "models": ["breeze_tts (mlx-community/Breeze-TTS-2-mlx, non-commercial weights)"],
+  "requires_mlx_serve": ">=26.11.3",
+  "fixture": "kit",
+  "maintainers": ["nunez"],
+  "license": "MIT",
+  "homepage": "https://huggingface.co/mlx-community/Breeze-TTS-2-mlx"
+}
