@@ -1,7 +1,7 @@
 //! inkling2_fast: Inkling 2 (thinkingmachines/Inkling-2-Mini, `inkling2_loop`) on the runner of mlx-serve PR 1401 with
 //! PR 1396's long-context decode read, copied into src/ink2/ (scripts/sync-inkling2.sh, NOTICE), and every speed path
-//! of that work: the exact ones (#1330's prompt paths, the DFlash2 fusions), the order-class ones (the tensor-unit
-//! prompt read, the tiled message gates, the folded prompt tail, the one-row global read) on by default, and the
+//! of that work: the exact ones (#1330's prompt paths, the DFlash2 fusions) and the order-class reads (the tensor-unit
+//! prompt read, the tiled message gates, the one-row global read) on by default, and the folded prompt tail and the
 //! lossy ones (PF_INT8, TRUNK_Q8, MARKOV_Q8) behind their switches (src/fast/, folded in from inkling2_int8). The
 //! table is the copied runner's with this plugin's name, claim and parse (config.zig). Installing it is the opt-in:
 //! it serves every Inkling 2 pack in place of mlx-serve's in-tree inkling2, and its default text may differ from it.
