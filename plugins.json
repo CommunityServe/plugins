@@ -2,6 +2,20 @@
   "kit": "26.11.3",
   "plugins": [
     {
+      "name": "inkling2_fast",
+      "title": "Inkling 2 Mini - fast",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Inkling 2 Mini on the tuned runner of mlx-serve PRs 1401 and 1396, in place of mlx-serve's in-tree inkling2: faster prefill on M5-class Macs (NAX) and a faster long-context decode read; the order-class paths on by default, the lossy int8 paths (PF_INT8, TRUNK_Q8, MARKOV_Q8) opt-in.",
+      "models": [
+        "inkling2_loop (thinkingmachines/Inkling-2-Mini as MLX packs, ddalcu/Inkling-2-Mini-MLX-8bit, and the packs mlx-serve's in-tree inkling2 serves)"
+      ],
+      "requires_mlx_serve": ">=26.12.1",
+      "fixture": "kit",
+      "homepage": "https://github.com/ddalcu/mlx-serve/pull/1401",
+      "icon": "plugins/inkling2_fast/icon.png"
+    },
+    {
       "name": "looped_qwen38",
       "title": "Looped Qwen 3.8 - 27B",
       "kind": "model",
