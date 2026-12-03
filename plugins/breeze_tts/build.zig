@@ -22,14 +22,13 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(engine_tests);
     run.setEnvironmentVariable("DYLD_LIBRARY_PATH", mlx_lib);
     // The live tests name their pack and codec oracle; unset, they skip. A run step starts with a
-    // clean environment, so forward the four this suite reads.
+    // clean environment, so forward the four this suite reads — and through the env map, which a
+    // cached run re-checks, so setting a pack path re-runs the suite instead of replaying a
+    // cached all-skipped one.
     const env_map = run.getEnvMap();
     inline for ([_][]const u8{ "MLX_SERVE_BREEZE_MODEL", "MLX_SERVE_MIMI_ENCODE", "MLX_SERVE_MIMI_WAV", "MLX_SERVE_MIMI_ORACLE" }) |k| {
         if (b.graph.environ_map.get(k)) |v| env_map.put(k, v) catch {};
     }
-    // The live tests read their pack paths from the caller's environment.
-
-
     b.step("engine-test", "Run the engine's tests (needs -Dmlx-lib; the two live ones skip without a pack)").dependOn(&run.step);
 }
 
