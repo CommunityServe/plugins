@@ -28,9 +28,8 @@ them: set PF_INT8 only on an M5.
     scripts/install.sh inkling2_int8 --home ~/tmp/h
 
 Needs an mlx-serve with the accelerator plugin kind (`abi/accel.zig`, ddalcu/mlx-serve#1401): build against a kit
-staged from that branch (`zig build kit` in the checkout) until a kit release carries it. TurboNAX is pinned by URL;
-the hash is filled with `zig fetch --save=turbonax <url>` once branch `inkling2-accel` is pushed. Until then build with
-`-Dturbonax=<TurboNAX checkout>`.
+staged from that branch (`zig build kit` in the checkout) until a kit release carries it. TurboNAX is pinned by URL
+and hash (branch `inkling2-accel`, commit 6fc68c32); `-Dturbonax=<TurboNAX checkout>` builds against a local checkout.
 
 ## Measured
 
