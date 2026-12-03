@@ -18,6 +18,6 @@ fn local(comptime path: []const u8) []const u8 {
 }
 
 /// The file's bytes, comptime-known and typed like a string literal, so `++` and `std.fmt` compose them.
-pub inline fn source(comptime path: []const u8) @TypeOf(@embedFile(local(path))) {
-    return @embedFile(local(path));
+pub inline fn source(comptime path: []const u8) @TypeOf(@embedFile(comptime local(path))) {
+    return @embedFile(comptime local(path));
 }
