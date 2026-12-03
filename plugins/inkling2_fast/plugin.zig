@@ -67,16 +67,16 @@ test "gpu-ink2: kernel contract gates 1-4 on every kernel the copied runner regi
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
-test "inkling2_fast: the manifest's options name every switch once, the order-class paths on and the lossy ones off" {
+test "inkling2_fast: the manifest's options name every switch once, the order-class reads on, the prompt tail fold and the lossy paths off" {
     const t = std.testing;
     for (options, 0..) |o, i| {
         try t.expect(std.mem.startsWith(u8, o.name, "INKLING2_FAST_"));
         for (options[i + 1 ..]) |p| try t.expect(!std.mem.eql(u8, o.name, p.name));
     }
-    for ([_][]const u8{ "INKLING2_FAST_RELNAX", "INKLING2_FAST_GATE_MM", "INKLING2_FAST_PROMPT_TAIL" }) |n| {
+    for ([_][]const u8{ "INKLING2_FAST_RELNAX", "INKLING2_FAST_GATE_MM" }) |n| {
         for (options) |o| if (std.mem.eql(u8, o.name, n)) try t.expectEqualStrings("1", o.default);
     }
-    for ([_][]const u8{ "INKLING2_FAST_TRUNK_Q8", "INKLING2_FAST_MARKOV_Q8" }) |n| {
+    for ([_][]const u8{ "INKLING2_FAST_PROMPT_TAIL", "INKLING2_FAST_TRUNK_Q8", "INKLING2_FAST_MARKOV_Q8" }) |n| {
         for (options) |o| if (std.mem.eql(u8, o.name, n)) try t.expectEqualStrings("0", o.default);
     }
 }

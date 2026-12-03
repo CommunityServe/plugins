@@ -15,7 +15,7 @@ pub const model_type = "inkling2_loop";
 pub const options = [_]kit.sdk.plugin.Option{
     .{ .name = "INKLING2_FAST_RELNAX", .kind = .bool, .default = "1", .help = "A prompt's attention read on the tensor units, its bias made in the read (order class: the text can change)" },
     .{ .name = "INKLING2_FAST_GATE_MM", .kind = .bool, .default = "1", .help = "A prompt's message gates as one tiled f32 kernel (order class, precision up: the text can change)" },
-    .{ .name = "INKLING2_FAST_PROMPT_TAIL", .kind = .bool, .default = "1", .help = "A prompt's last chunk, backoff rows and last token as one forward, the head over its last row (order class)" },
+    .{ .name = "INKLING2_FAST_PROMPT_TAIL", .kind = .bool, .default = "0", .help = "A prompt's last chunk, backoff rows and last token as one forward, the head over its last row (order class; off: it flipped the text and lowered decode)" },
     .{ .name = "INKLING2_FAST_TRUNK_Q8", .kind = .bool, .default = "0", .help = "The dense trunk (attention and conv projections, embedding, head) at 8-bit affine, group 64, from load (lossy)" },
     .{ .name = "INKLING2_FAST_MARKOV_Q8", .kind = .bool, .default = "0", .help = "The bundled drafter's Markov fold as int8 a vocab row (lossy, drafts only)" },
 };
@@ -28,7 +28,7 @@ pub const level_env = "MLX_SERVE_INKLING2_PF_INT8";
 pub const Options = struct {
     relnax: bool = true,
     gate_mm: bool = true,
-    prompt_tail: bool = true,
+    prompt_tail: bool = false,
     trunk_q8: bool = false,
     markov_q8: bool = false,
     pf_int8: u8 = 0,
@@ -59,7 +59,7 @@ pub fn parse(r: Raw) Error!Options {
     return .{
         .relnax = try flag(r.relnax, true),
         .gate_mm = try flag(r.gate_mm, true),
-        .prompt_tail = try flag(r.prompt_tail, true),
+        .prompt_tail = try flag(r.prompt_tail, false),
         .trunk_q8 = try flag(r.trunk_q8, false),
         .markov_q8 = try flag(r.markov_q8, false),
         .pf_int8 = lv,
@@ -218,11 +218,11 @@ test "inkling2_fast: the load settings decline the bill only with accel false" {
     try testing.expect(!declinedBy("{\"mtp\":false}"));
 }
 
-test "inkling2_fast: switches default to the order-class reads on and the lossy paths off; a bad value is refused by name" {
+test "inkling2_fast: switches default to the order-class reads on, the prompt tail fold and the lossy paths off; a bad value is refused by name" {
     const d = try parse(.{});
-    try testing.expect(d.relnax and d.gate_mm and d.prompt_tail and !d.trunk_q8 and !d.markov_q8 and d.pf_int8 == 0);
-    const o = try parse(.{ .relnax = "0", .prompt_tail = "0", .pf_int8 = "2" });
-    try testing.expect(!o.relnax and !o.prompt_tail and o.pf_int8 == 2);
+    try testing.expect(d.relnax and d.gate_mm and !d.prompt_tail and !d.trunk_q8 and !d.markov_q8 and d.pf_int8 == 0);
+    const o = try parse(.{ .relnax = "0", .prompt_tail = "1", .pf_int8 = "2" });
+    try testing.expect(!o.relnax and o.prompt_tail and o.pf_int8 == 2);
     try testing.expectError(error.Inkling2FastLevelUnknown, parse(.{ .pf_int8 = "3" }));
     try testing.expectError(error.Inkling2FastLevelUnknown, parse(.{ .pf_int8 = "" }));
     try testing.expectError(error.Inkling2FastSwitchNotABool, parse(.{ .trunk_q8 = "yes" }));

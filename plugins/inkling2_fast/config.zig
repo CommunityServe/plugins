@@ -3,7 +3,7 @@
 //! `model_type`, a tie a built-in wins, so this claim ranks one higher (`.by_marker`) on the same type and nothing
 //! else; uninstall or disable the plugin and the in-tree runner serves the same packs again. The parse is the copied
 //! runner's (`src/ink2/config.zig`), and it asks the engine for the prompt tail fold where the plugin's switch says
-//! so (`INKLING2_FAST_PROMPT_TAIL`, on by default; the engine honors it on NAX only).
+//! so (`INKLING2_FAST_PROMPT_TAIL`, off by default; the engine honors it on NAX only).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -47,8 +47,8 @@ test "inkling2_fast claim: every Inkling 2 pack, one rank above a claim by type,
     try t.expectEqual(abi.Claim.no, claims(.of(""), .of("{}"), &dir));
 }
 
-test "inkling2_fast parse: the prompt tail fold follows the switch, on by default, off on a bad value" {
-    try std.testing.expect(promptTail(.{}));
-    try std.testing.expect(!promptTail(.{ .prompt_tail = false }));
+test "inkling2_fast parse: the prompt tail fold follows the switch, off by default, off on a bad value" {
+    try std.testing.expect(!promptTail(.{}));
+    try std.testing.expect(promptTail(.{ .prompt_tail = true }));
     try std.testing.expect(!promptTail(error.Inkling2FastSwitchNotABool));
 }

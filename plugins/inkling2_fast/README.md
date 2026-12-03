@@ -10,7 +10,7 @@ Every pack mlx-serve's in-tree `inkling2` serves (`model_type` `inkling2_loop`: 
 `ddalcu/Inkling-2-Mini-MLX-8bit` with its DFlash2 drafter). Installing the plugin is the opt-in: it claims those packs
 one rank above the in-tree runner's claim by type (`.by_marker` on the same `model_type`, `config.zig`), so it serves
 all of them while it is installed and enabled, and the in-tree runner serves them again when it is not. Its default
-text may differ from mlx-serve's in-tree runner: the order-class paths below are on.
+text may differ from mlx-serve's in-tree runner: the order-class reads below are on.
 
 The runner is a copy (`src/ink2/`, from the commit in `src/ink2/INKLING2_COMMIT`), made by
 `scripts/sync-inkling2.sh <mlx-serve checkout> <rev>`; `--check` says whether a newer commit changes anything it
@@ -21,7 +21,7 @@ copies. Every edit to the copy is in `scripts/sync_inkling2.py`.
 | #1330's prompt paths (row norm, strided prep, async eval points, row-mapped gate_up with its SwiGLU epilogue), the DFlash2 fused draft launches, the first launches replayed at load | exact (bit for bit, NAX only) | on | `INKLING2_FAST_PIPELINES_AT_LOAD` (`0`: no replay) |
 | The tensor-unit prompt read (`relnax`) | order | on | `INKLING2_FAST_RELNAX` |
 | The tiled message gates (`gate_mm`) | order (more precise than the TF32 matmuls) | on | `INKLING2_FAST_GATE_MM` |
-| The prompt's last chunk, backoff rows and last token as one forward | order | on | `INKLING2_FAST_PROMPT_TAIL` |
+| The prompt's last chunk, backoff rows and last token as one forward | order | off (it flipped the text and lowered decode, 216.6 to 204.7 tok/s) | `INKLING2_FAST_PROMPT_TAIL` |
 | The one-row global read from 131,072 keys (`relread`), one row's gate down projections in the step kernels (#1396) | order | on | none |
 | PF_INT8: the trunk's projections (1), and the routed experts (2), on int8 | lossy | 0 | `MLX_SERVE_INKLING2_PF_INT8` (environment) |
 | TRUNK_Q8: the dense trunk at 8-bit affine from load | lossy | off | `INKLING2_FAST_TRUNK_Q8` |
