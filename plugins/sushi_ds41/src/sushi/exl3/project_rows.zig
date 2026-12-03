@@ -308,6 +308,14 @@ const ROWS_FINISH_SOURCE: [:0]const u8 =
 ;
 
 pub const PROJECT_ROWS_MAX: c_int = 8;
+/// NAX `matmul2d(16, 32, 16)` naturally covers up to 16 rows in one matrix tile (e.g. DSpark `block_size = 9`)
+/// as long as the threadgroup partial buffer (`rows * kph * 128 * 4`) stays within Apple Silicon's 32 KiB TG cap.
+pub const PROJECT_ROWS_NAX_MAX: c_int = 16;
+
+pub fn maxRowsFor(g: RowsGeom) c_int {
+    if (!g.nax) return PROJECT_ROWS_MAX;
+    return @min(PROJECT_ROWS_NAX_MAX, @divFloor(32768, @max(g.kph, 1) * 128 * 4));
+}
 
 /// Threadgroup memory a launch stages its prepared rows in: an occupancy bound.
 const ROWS_TG_BYTES: c_int = 8192;
@@ -441,7 +449,8 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
     const rows = @divExact(xs[0], groups);
     const in_dim = xs[1];
     const out_tiles = ts[ts.len - 2];
-    if (rows < 1 or rows > PROJECT_ROWS_MAX or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const max_rows = maxRowsFor(g);
+    if (rows < 1 or rows > max_rows or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
     switch (mlx.mlx_array_dtype(x)) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,

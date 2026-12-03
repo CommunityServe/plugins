@@ -79,7 +79,11 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
     kernels.setDecodeParams(dec);
-    if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
+    const rows_max: usize = if (rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_NAX_MAX))) blk: {
+        const g = project_rows.rowsGeometry(tsh[1] * 16, tsh[2] * 16, @intCast(rows), @intCast(groups));
+        break :blk @intCast(project_rows.maxRowsFor(g));
+    } else @intCast(project_rows.PROJECT_ROWS_MAX);
+    if ((force_arm orelse if (rows <= rows_max) Arm.rows else Arm.gemm) == .rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
     const alloc = std.heap.page_allocator;
     const ids = try alloc.alloc(u32, groups * rows);

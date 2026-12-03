@@ -123,34 +123,58 @@ pub const Moe = struct {
             },
             .exl3 => |eb| {
                 sushi_exl3.kernels.setDecodeParams(.mul1);
-                if (@as(usize, @intCast(bs)) <= sushi_exl3.kernels.DECODE_ROWS_MAX) {
+                if (bs == 1) {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
-                    const x_in = if (bs == 1)
-                        try g.reshape(x, &.{H})
-                    else
-                        try g.repeat(try g.reshape(x, &.{ bs, H }), K, 0);
+                    const x_in = try g.reshape(x, &.{H});
                     const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
                     const up_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
                     const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total));
                     const down_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
                     down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, flat_u32, dt));
                 } else {
-                    const pack = try packSortedRoute(g, flat, K, w.experts);
-                    const sorted_u32 = if (ops.dtype(pack.sorted) == .uint32) pack.sorted else try g.astype(pack.sorted, .uint32);
-                    const x_flat = try g.reshape(x, &.{ bs, H });
-                    const x_rep_2d = try g.take(x_flat, pack.lhs, 0);
-                    const win = sushi_exl3.kernels.gemmWindowRows();
+                    const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
+                    const win: c_int = if (bs <= 16) 16 else sushi_exl3.kernels.gemmWindowRows();
                     const aligned = sushi_exl3.kernels.gemmWindowAligned();
-                    const tab = try sushi_exl3.kernels.gemmWindowTable(g.s, sorted_u32, total, win, aligned);
-                    defer _ = mlx.mlx_array_free(tab.starts);
-                    defer _ = mlx.mlx_array_free(tab.nlives);
-                    const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
-                    const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab));
-                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
-                    const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab));
-                    down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
-                    norm_sel = pack.sorted;
-                    inv_opt = pack.inv;
+                    const use_gpu_win = aligned and w.experts > 0 and w.experts <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS;
+                    if (use_gpu_win) {
+                        const order = try g.argsort(flat, 0);
+                        const order_i = if (ops.dtype(order) == .int32) order else try g.astype(order, .int32);
+                        const sorted_u32 = try g.take(flat_u32, order, 0);
+                        const lhs = try g.call(mlx.mlx_floor_divide, .{ order_i, try g.adopt(mlx.mlx_array_new_int(K)) });
+                        const x_flat = try g.reshape(x, &.{ bs, H });
+                        const x_rep_2d = try g.take(x_flat, lhs, 0);
+                        const gpu_meta = try sushi_exl3.sorted_windows.buildGpuWindowTable(g.s, sorted_u32, order_i, total, win, w.experts);
+                        defer _ = mlx.mlx_array_free(gpu_meta.table.starts);
+                        defer _ = mlx.mlx_array_free(gpu_meta.table.nlives);
+                        const inv = try g.adopt(gpu_meta.inverse);
+                        const tab: sushi_exl3.kernels.WindowTable = .{
+                            .starts = gpu_meta.table.starts,
+                            .nlives = gpu_meta.table.nlives,
+                            .nwin = @min(gpu_meta.table.nwin, total),
+                        };
+                        const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
+                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, true, tab));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
+                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, true, tab));
+                        down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
+                        norm_sel = sorted_u32;
+                        inv_opt = inv;
+                    } else {
+                        const pack = try packSortedRoute(g, flat, K, w.experts);
+                        const sorted_u32 = if (ops.dtype(pack.sorted) == .uint32) pack.sorted else try g.astype(pack.sorted, .uint32);
+                        const x_flat = try g.reshape(x, &.{ bs, H });
+                        const x_rep_2d = try g.take(x_flat, pack.lhs, 0);
+                        const tab = try sushi_exl3.kernels.gemmWindowTable(g.s, sorted_u32, total, win, aligned);
+                        defer _ = mlx.mlx_array_free(tab.starts);
+                        defer _ = mlx.mlx_array_free(tab.nlives);
+                        const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
+                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
+                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab));
+                        down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
+                        norm_sel = pack.sorted;
+                        inv_opt = pack.inv;
+                    }
                 }
             },
         }
