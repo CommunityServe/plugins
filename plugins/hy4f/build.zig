@@ -16,8 +16,8 @@
 //!   gpu-test-tf32 (TF32 on), gpu-test-idxcache and gpu-test-sk (TF32 on) where the text names their proofs
 //!   (`gpuFilterIn`); where neither TF32-on process does, the TF32-on-only proofs the text names
 //!   (`tf32_rerun_filters`) once more with TF32 on (gpu-test-tf32-filter). Every process sets MLX_ENABLE_TF32.
-//! - `zig build memory-census` (also in mlx-free-test): every call site that reads live memory, the ceiling or MLX's
-//!   pool against `memory_census.tsv` (`tests/memory_census.py`).
+//! - `memory_census.tsv` lists every call site that reads live memory, the ceiling or MLX's pool; llm-test-infra's
+//!   `lint/memory_census.py <plugin dir>` checks the git-tracked sources against it (the box gate runs it).
 //! - `zig build check`: the dylib's root and the GPU tests analysed, nothing emitted.
 //! - `zig build t3-test -Dmlx-lib=<dir>`: turboexl3's own suite (the pin in build.zig.zon) over this plugin's `sdk` for
 //!   it, linked to the server's MLX; TURBOEXL3_GPU=1 runs its GPU tests (a Metal run).
@@ -39,13 +39,6 @@ pub fn build(b: *std.Build) void {
     const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and those rooted at the plugin");
     mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
     mlx_free.dependOn(&b.addRunArtifact(tests).step);
-    // The memory census (memory_census.tsv): every call site that reads live memory or MLX's pool has a verdict.
-    const census = b.addSystemCommand(&.{ "python3", "-I" });
-    census.addFileArg(b.path("tests/memory_census.py"));
-    census.addDirectoryArg(b.path("."));
-    census.has_side_effects = true;
-    b.step("memory-census", "Check every live-memory call site against memory_census.tsv").dependOn(&census.step);
-    mlx_free.dependOn(&census.step);
 
     const check = b.step("check", "Analyse the dylib's root and the GPU tests, emitting nothing");
     check.dependOn(&b.addLibrary(.{ .name = "hy4f-check", .linkage = .dynamic, .root_module = lib.root_module }).step);

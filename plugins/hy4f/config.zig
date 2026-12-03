@@ -391,9 +391,9 @@ pub fn applyOptions(c: *Config, o: Options) void {
     c.idx_pooli = o.idx_pooli;
 }
 
-/// The stream kind the model is served on: the GPU where this process has one, else the CPU (`load.streamKind`, the one
-/// decision the bill, the resident bytes and the load read).
-pub const StreamKind = enum(u8) { gpu, cpu };
+/// The kind of the stream a load runs on, as the host states it (`LoadCtx.stream_kind`). The load reads it; the bill and
+/// the resident bytes get no stream on the stock ABI, so they price the GPU kind the engine serves on.
+pub const StreamKind = abi.StreamKind;
 
 /// The options a load on a `kind` stream runs: `o` on the GPU. Off it every fused path declines to the composed MLX
 /// ops, since each launches Metal kernels; the kept group keys (which shape the cache layout the parse declared, and
@@ -1026,7 +1026,7 @@ pub fn of(p: *const abi.Parsed) *const Config {
 // ── the bill ──
 //
 // hy4f's Bill is the stock engine's (`abi.Bill`): per-token KV, the slot's fixed rings and the prompt forward's working
-// set, each priced for `c` as its load runs it (`configFor` of `load.streamKind`). The engine sizes a request from them
+// set, each priced for `c` as a GPU load runs it (`configFor` at `.gpu`). The engine sizes a request from them
 // with its own arithmetic. The byte rules (MLX's allocation size, a layer's row bytes, the group keys' block rule) are
 // `src/bill_kit.zig`'s.
 
@@ -1113,7 +1113,7 @@ pub fn groupKeysPerToken(c: *const Config) u64 {
     return c.indexedCount() * ((@as(u64, c.idx_head_dim) * 4 + c.idx_ratio - 1) / c.idx_ratio);
 }
 
-/// hy4f's Bill for `c` as its load runs it (`configFor` of `load.streamKind`), on the stock engine's terms: the KV of
+/// hy4f's Bill for `c` as a GPU load runs it (`configFor` at `.gpu`), on the stock engine's terms: the KV of
 /// one token (`kv_per_token`: each indexed layer's f32 row, `kvPerToken`, and the kept group keys' share,
 /// `groupKeysPerToken`), the sliding rings a slot holds at any length (`fixed_slot_bytes`: a ring of `Config.ring` rows
 /// on each sliding layer, f32), and the prompt forward's working set (`prefill`: plugin.zig's hook over `promptBytes`).

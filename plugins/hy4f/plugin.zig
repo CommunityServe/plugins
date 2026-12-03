@@ -124,20 +124,20 @@ fn finish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verd
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
 
-/// hy4f's Bill (`config.billFor`) for the parse's config as a load in this process runs it (`config.configFor` of
-/// `load.streamKind`): per-token KV, the slot's rings and the prompt forward's working set (`prefillBytes`). The resident
-/// weights are `residentBytes`.
+/// hy4f's Bill (`config.billFor`) for the parse's config as a GPU load runs it (`config.configFor` at `.gpu`: the stock
+/// ABI hands the bill no stream, and the engine serves on the GPU): per-token KV, the slot's rings and the prompt
+/// forward's working set (`prefillBytes`). The resident weights are `residentBytes`.
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
-    const c = config.configFor(config.of(p).*, load_mod.streamKind());
+    const c = config.configFor(config.of(p).*, .gpu);
     out.* = config.billFor(&c, &prefillBytes);
 }
 
-/// `Bill.prefill_bytes`: one prompt forward's working set (`config.promptBytes`) for the parse's config as a load in this
-/// process runs it, on the routes this process's forward takes (`serveOf`). The engine's own terms hold the KV and the
+/// `Bill.prefill_bytes`: one prompt forward's working set (`config.promptBytes`) for the parse's config as a GPU load
+/// runs it, on the routes this process's forward takes (`serveOf`). The engine's own terms hold the KV and the
 /// margin; `kv_bits` (the forward keeps f32 rows) and `warm` (the engine's credit) price nothing here.
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
     _ = .{ kv_bits, warm };
-    const c = config.configFor(config.of(p).*, load_mod.streamKind());
+    const c = config.configFor(config.of(p).*, .gpu);
     return config.promptBytes(&c, serveOf(&c), seq, chunk);
 }
 
@@ -164,7 +164,7 @@ fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     return config.keeps(key.slice());
 }
 
-/// The resident bytes of the load the engine will make (`config.residentFor` at `load.streamKind`) over a walk of the
+/// The resident bytes of a GPU load, the one the engine makes (`config.residentFor` at `.gpu`), over a walk of the
 /// pack's safetensors headers at `model_dir` (`bill_kit.PackVisitor` with this plugin's `keep_key`, `config.storedOf`):
 /// the tensors the load keeps, its copies in place of those it frees, the Engram's 256 MiB LRU, the drafter's. A walk
 /// that cannot read a file the pack names is refused by name.
@@ -182,7 +182,7 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, _: u64, o
         .ok => |x| x,
         .refused => |r| return r,
     };
-    out.* = config.residentFor(c, load_mod.streamKind(), &s, @as(u64, engram_hook.engram.store.default_mb) << 20);
+    out.* = config.residentFor(c, .gpu, &s, @as(u64, engram_hook.engram.store.default_mb) << 20);
     return .ok;
 }
 var resident_walk: bill_kit.PackVisitor = undefined;

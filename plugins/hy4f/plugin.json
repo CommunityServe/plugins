@@ -8,7 +8,7 @@
     "hy_v4_flash with an exllamav3 quantization_config, codebook mcg (OpensourceWTF/Hy4-flash-exl3) or mul1 (turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked), beside turboexl3_hy4f"
   ],
   "requires_mlx_serve": ">=26.11.3",
-  "kit_note": "Needs a kit from mlx-serve main c60de411 or later (Host.quant_claimant, kit.outside_model, kit.bases.blocks.moe's router hook, ABI v3) with the native drafter hook (SpecHooks.native_drafter, settled by the host: Forward.settles_round; NativeDrafter.every_round), newer than this repository's MLX_SERVE_REF; build it locally (MLX_SERVE_KIT).",
+  "kit_note": "Needs a kit from mlx-serve main c60de411 or later (Host.quant_claimant, kit.outside_model, kit.bases.blocks.moe's router hook, ABI v3) with the native drafter hook (SpecHooks.native_drafter, settled by the host: Forward.settles_round; NativeDrafter.every_round) and LoadCtx.stream_kind, newer than this repository's MLX_SERVE_REF; build it locally (MLX_SERVE_KIT).",
   "fixture": "kit",
   "test_step": "mlx-free-test",
   "maintainers": ["davidtai"],

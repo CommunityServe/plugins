@@ -17,7 +17,8 @@ decline and the composed MLX ops run.
 
 - mlx-serve 26.11.3 or later, with the native drafter hook (`SpecHooks.native_drafter`, a native round on the engine's
   cache that the host settles after the round, `Forward.settles_round`, and `NativeDrafter.every_round`; on a host
-  without the settle the drafter stays off). The plugin's bill is the stock engine's (`abi.Bill`): per-token KV with the
+  without the settle the drafter stays off), and `LoadCtx.stream_kind` (the kind of the stream the load runs on; a host
+  without it is refused by name). The plugin's bill is the stock engine's (`abi.Bill`): per-token KV with the
   kept group keys' share, the slot's sliding rings, and one prompt forward's working set. The resident bytes come from a
   walk of the pack's safetensors headers in the plugin (`src/bill_kit.zig`).
 - hy4f's KV rows are f32 at every `--kv-quant`: serve it without `--kv-quant`, which would bill the rows below what the
