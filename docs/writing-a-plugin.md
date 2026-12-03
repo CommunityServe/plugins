@@ -8,6 +8,7 @@ specific to a model or format. Pick the shallowest seam that works.
 | model | an LLM, vision or embedding arch: config parse, weight load, memory bill, forward | `scripts/new-plugin.sh x` |
 | media | an image, audio, video or 3D generator | `scripts/new-plugin.sh x --media` |
 | quant | a weight encoding (a tensor layout and its matmul) | `scripts/new-plugin.sh x --quant` |
+| accel | a built-in model's inexact paths at the sites it names (`abi/accel.zig`) | `plugins/inkling2_int8` |
 
 ## The loop
 

@@ -1,0 +1,26 @@
+inkling2_int8 builds against the mlx-serve plugin kit and TurboNAX (build.zig.zon, by URL and hash). It vendors
+nothing: the code below came from mlx-serve, which no longer carries it, and is maintained here.
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+src/ is mlx-serve's Inkling 2 code for these paths, moved out of mlx-serve at ddalcu/mlx-serve#1401 (d163e053f) with
+the imports pointed at the kit and TurboNAX: src/relnax.zig (`kernels.relativeNaxStates`), src/gates.zig
+(`kernels.gateAt`'s tiled arm), src/trunk.zig (`pf_int8.zig`), src/experts.zig (`experts_i8.zig`,
+`sdk/blocks/dit/w8a8_grouped.zig`'s `convert` and `refusal`, `kernels.tileScan`), src/dense.zig (`plugin.zig`'s
+`quant8`), src/markov.zig (`draft.zig`'s MARKOV_Q8 block and `quantizeFoldRows`, the Markov kernels' launchers) and
+src/launch.zig (`kernels.launchGrid` without the host kernel cache). The GPU tests are mlx-serve's tests of the same
+kernels. The prompt tail fold itself is mlx-serve's inkling2 code, which runs when this plugin asks for it.
+
+--------------------------------------------------------------------------------
+TurboNAX
+https://github.com/davidtai/turbonax
+Copyright (c) 2026 David Tai
+Licensed under the MIT License.
+
+The kernels (TurboNAX src/inkling2/): the tensor-unit relative attention read is Stéphane Busso's work, on MLX's NAX
+attention loop (Copyright (c) 2024-25 Apple Inc., MIT) by way of oMLX's port (Apache-2.0); TurboNAX's NOTICE lists
+each one's provenance.

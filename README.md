@@ -46,6 +46,7 @@ Pick the shallowest seam that works:
 | **model** | config parse, weight load, memory bill, forward | `scripts/new-plugin.sh my_model` |
 | **media** | an image, audio, video or 3D generator | `scripts/new-plugin.sh my_gen --media` |
 | **quant** | a weight encoding and its matmul | `scripts/new-plugin.sh my_fmt --quant` |
+| **accel** | a built-in model's inexact paths at the sites it names | `plugins/inkling2_int8` |
 
 ## Build one (people and agents)
 

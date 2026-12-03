@@ -1,0 +1,17 @@
+.{
+    .name = .inkling2_int8,
+    .version = "0.1.0",
+    .fingerprint = 0x10288fce59dcfab8,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // TurboNAX (davidtai/turbonax), branch inkling2-accel: Inkling 2's kernels (src/inkling2/). The hash is filled by
+        // `zig fetch --save=turbonax <url>` once the commit is pushed; until then build with -Dturbonax=<checkout>.
+        .turbonax = .{
+            .url = "https://github.com/davidtai/turbonax/archive/6fc68c32411a60860b60dafcf69a760feefe305d.tar.gz",
+            .hash = "turbonax-0.1.0-PLACEHOLDER",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "NOTICE", "README.md" },
+}

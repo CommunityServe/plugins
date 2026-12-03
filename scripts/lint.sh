@@ -29,8 +29,8 @@ for d in sorted((root / "plugins").glob("*/")):
         bad.append(f"plugins/{n}/plugin.json: {e}"); continue
     if p.get("name") != n:
         bad.append(f"plugins/{n}/plugin.json: name must equal the folder")
-    if p.get("kind") not in ("model", "media", "quant"):
-        bad.append(f"plugins/{n}/plugin.json: kind is model, media or quant")
+    if p.get("kind") not in ("model", "media", "quant", "accel"):
+        bad.append(f"plugins/{n}/plugin.json: kind is model, media, quant or accel")
     for k in ("title", "version", "summary", "models", "requires_mlx_serve", "fixture", "license", "maintainers"):
         if k not in p:
             bad.append(f"plugins/{n}/plugin.json: missing {k}")

@@ -1,0 +1,19 @@
+{
+  "name": "inkling2_int8",
+  "title": "Inkling 2 Mini - fast prefill (accelerator)",
+  "kind": "accel",
+  "version": "0.1.0",
+  "summary": "Inkling 2 Mini's faster prefill paths that are not mlx-serve's exact path, beside mlx-serve's own inkling2 on M5-class Macs (NAX): the tensor-unit attention read and tiled message gates (order class, on by default), and the opt-in int8 prefill (PF_INT8), 8-bit trunk (TRUNK_Q8), prompt tail fold and int8 Markov drafter (lossy or order class).",
+  "models": [
+    "inkling2_loop (thinkingmachines/Inkling-2-Mini, ddalcu/Inkling-2-Mini-MLX-8bit), served by mlx-serve's inkling2"
+  ],
+  "requires_mlx_serve": ">=26.12.1",
+  "fixture": "kit",
+  "test_step": "mlx-free-test",
+  "maintainers": [
+    "davidtai"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/davidtai/turbonax",
+  "icon": "icon.png"
+}
