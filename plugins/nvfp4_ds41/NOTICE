@@ -9,6 +9,7 @@ request 1256, by David Tai), copied by scripts/sync-ds41.sh from the commit name
 - src/qwen4/ple_table.zig: src/plugins/qwen4_exp/ple_table.zig (tests cut);
 - src/kernels_common/: src/kernels/common/mpp_tensor.metal and mpp_tensor_ops.metal;
 - src/env.zig: src/env.zig's accessors and the variables the copy reads;
+- src/policy2.zig: src/engines/mlx/spec/dflash/policy2.zig, the DSpark round policy (cut, without its tests);
 - scripts/dsv41_nvfp4_pack.py, scripts/dsv41_draft_vocab.py, scripts/dsv41_draft_vocab.txt, tests/dsv41_long_kld*;
 - fixtures/: the test fixtures the copied tests embed (src/fixtures/, src/sdk/quant/gguf/fixtures/).
 

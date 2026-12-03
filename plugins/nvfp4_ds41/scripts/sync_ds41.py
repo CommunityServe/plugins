@@ -11,6 +11,8 @@ What it copies:
   the DSpark round types of deepseek_v4.zig and the token helpers of its plugin.zig -> src/v4/ (CUTS), glm5_next's
   hyper-connection expand -> src/glm5/glm5_next.zig (CUTS) and vision.zig -> src/glm5/ (tests cut), qwen4_exp's
   ple_table.zig -> src/qwen4/ (tests cut); the Metal texts they embed -> src/glm5/kernels/, src/kernels_common/;
+- the engine's DSpark round policy, spec/dflash/policy2.zig, its declarations without the tests -> src/policy2.zig
+  (CUTS; its round types from the kit's `spec.rounds`), the width cut src/drafter.zig runs;
 - the pack converter and its draft vocabulary -> scripts/, the long-context KLD tool -> tests/;
 - the test fixtures the copied tests embed -> fixtures/, and the levers' rendered tables from the in-tree README ->
   src/ds41/LEVERS.md (the levers test embeds it in place of README.md);
@@ -49,6 +51,12 @@ CUTS = {
     'src/plugins/glm5_next/glm5_next.zig': ('src/glm5/glm5_next.zig',
         'const std = @import("std");\nconst kernelSource = @import("../../mlx/kernels.zig").source;\nconst mlx = @import("../../mlx/ffi.zig");\nconst Scope = @import("../../mlx/scope.zig").Scope;\n',
         ['HC', 'Collapsed', 'EXPAND_SOURCE', 'expand_kernel', 'expand', 'expandOps']),
+    # The DSpark round policy (#1256's engine default, MLX_SERVE_DSPARK_POLICY2 modeled): src/drafter.zig's width cut.
+    # Its engine import, the shared round types, is the kit's `spec.rounds`.
+    'src/engines/mlx/spec/dflash/policy2.zig': ('src/policy2.zig',
+        'const std = @import("std");\nconst policy = @import("mlx_serve").spec.rounds;\n',
+        ['MAX_ROWS', 'MAX_DRAFTS', 'Costs', 'Choice', 'BASE', 'ROW', 'priorMs', 'RoundCost', 'Rate', 'ROW_TIE',
+         'chooseRows', 'Calibration', 'Drafting', 'Policy', 'sigmoid']),
 }
 TEXTS = {  # Metal texts the copies embed outside src/plugins/deepseek_v41/kernels: source -> plugin path.
     'src/plugins/glm5_next/kernels/expand.metal': 'src/glm5/kernels/expand.metal',

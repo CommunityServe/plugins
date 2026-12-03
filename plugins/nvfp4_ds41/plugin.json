@@ -8,7 +8,7 @@
     "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)"
   ],
   "requires_mlx_serve": ">=26.11.3",
-  "kit_note": "Needs a kit from an mlx-serve with the copied runner's core exports (kit.mlx_kernels, mlx_state, util, quant, weights, tokenizer, spec, vision, blocks.attention.contract, testing.pack_config) and TurboNAX (kit.turbonax, kit.nax_host): mlx-serve branch ds41/core-split. Built here against a kit staged from it (MLX_SERVE_KIT).",
+  "kit_note": "Needs a kit from an mlx-serve with the copied runner's core exports (kit.mlx_kernels, mlx_state, util, quant, weights, tokenizer, spec, vision, blocks.attention.contract, testing.pack_config) and TurboNAX (kit.turbonax, kit.nax_host), the round types (kit.spec.rounds) and the ABI's ModelTable.passes and NativeDrafter.default_typical: mlx-serve branch ds41/core-split. Built here against a kit staged from it (MLX_SERVE_KIT).",
   "fixture": "none",
   "fixture_reason": "The runner needs the release's DeepSeek-V4.1 layout (compressed caches, Engram, DSpark stages) that the conformance suite's tiny pack does not have; the copied fixture packs run in gpu-test.",
   "test_step": "mlx-free-test",

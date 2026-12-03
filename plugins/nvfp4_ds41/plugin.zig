@@ -1,8 +1,10 @@
 //! nvfp4_ds41: DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint (converted by scripts/dsv41_nvfp4_pack.py), on the
 //! runner of mlx-serve PR 1256 copied into src/ds41/ (scripts/sync-ds41.sh, NOTICE). The table is the copied runner's
 //! with this plugin's name, claim and parse (config.zig), DSpark behind the engine's served-drafter seam
-//! (src/drafter.zig), and the server's GPU internals reached through its host table (src/host_shims.zig). The runner's
-//! switches are this plugin's options, `NVFP4_DS41_<NAME>` (src/ds41/levers.zig).
+//! (src/drafter.zig: solo and group rounds, the round policy, the prompt's draft vocabulary, the lossy typical pair),
+//! the prompt passes it sizes and cuts itself (src/passes.zig, `abi.PassHooks`), and the server's GPU internals reached
+//! through its host table (src/host_shims.zig). The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>`
+//! (src/ds41/levers.zig).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -12,6 +14,7 @@ const runner = @import("src/ds41/plugin.zig");
 const levers = @import("src/ds41/levers.zig");
 const drafter = @import("src/drafter.zig");
 const host_shims = @import("src/host_shims.zig");
+const passes = @import("src/passes.zig");
 
 /// Shown at install and in Settings.
 pub const version = "0.1.0";
@@ -57,8 +60,25 @@ pub const table = blk: {
     t.parse = &config.parse;
     t.load = &load;
     t.release_slot = &releaseSlot;
+    t.forward = &forward;
+    t.cache = &cache;
     t.spec = &spec;
+    t.passes = &passes.hooks;
     break :blk t;
+};
+
+/// The copied runner's cache hooks, its prompt hooks first noting the prompt for the draft vocabulary.
+const cache = blk: {
+    var c = runner.table.cache.*;
+    c.resume_prompt = &resumePrompt;
+    c.aux = &aux;
+    break :blk c;
+};
+
+const aux = blk: {
+    var a = runner.table.cache.aux.?.*;
+    a.begin_prompt = &beginPrompt;
+    break :blk a;
 };
 
 const spec = blk: {
@@ -74,8 +94,31 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
 }
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
-    drafter.released(slot);
+    drafter.released(mp, slot);
     runner.table.release_slot.?(mp, slot);
+}
+
+/// The copied runner's forward. A prompt pass first arms `NVFP4_DS41_PF_KEEP_WIDE`'s reserve at the pinned pass
+/// (`passes.armOnce`, once a load, on the inference thread); a plain decode step is a plain tick of its slots' round
+/// policy (`drafter.plainTicks`).
+fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const prompt = f.mode == .prefill or (f.size >= @offsetOf(abi.Forward, "prefill") + @sizeOf(bool) and f.prefill);
+    if (prompt) passes.armOnce();
+    const v = runner.table.forward(mp, f, out);
+    if (v.isOk() and !prompt and (f.mode == .decode or f.mode == .batched_rows)) drafter.plainTicks(mp, f.slots.slice());
+    return v;
+}
+
+fn resumePrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), media_rows: abi.Array) callconv(.c) u64 {
+    drafter.notePrompt(mp, slot, prompt.slice());
+    return runner.table.cache.resume_prompt.?(mp, slot, prompt, media_rows);
+}
+
+fn beginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), rows: abi.Array, restored_at: u64, capture: bool) callconv(.c) abi.Verdict {
+    const v = runner.table.cache.aux.?.begin_prompt(mp, slot, prompt, rows, restored_at, capture);
+    // After the runner took it: a slot already released (no state) records nothing.
+    if (v.isOk()) drafter.notePrompt(mp, slot, prompt.slice());
+    return v;
 }
 
 /// The tiny pack the conformance suite runs (the copied runner's).
@@ -85,4 +128,5 @@ test {
     _ = config;
     _ = runner;
     _ = drafter;
+    _ = passes;
 }

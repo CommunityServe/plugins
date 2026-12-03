@@ -31,27 +31,34 @@ The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>` (mlx-serve'
 them; a shell variable works the same.
 
 - `NVFP4_DS41_PRECISION`: `lossless` (default) or `lossy`. Lossy adds the LOSSY switches (PF_INT8=4, the f16
-  attention core without NAX). The in-tree runner's third lossy pick, typical acceptance for sampled DSpark rounds,
-  is the engine's here: pass `--mtp-typical 0.3 --mtp-typical-eps 0.09` to have it.
+  attention core without NAX) and typical acceptance for sampled DSpark rounds (delta 0.3, eps 0.09): the plugin
+  names the pair (`NativeDrafter.default_typical`) and the engine applies it where the request, the model's settings
+  and the launch set no acceptance of their own; drafts copied from the context keep the exact rule.
 - `NVFP4_DS41_STACK_<PREFILL|ATTENTION|DECODE|SPEC|MEMORY>=0`: one stack's default-on switches take their `=0` path.
 - Every switch, its class (EXACT, REORDER, TF32, DRAFT-ONLY, REQUANT, LOSSY), default and evidence:
   [src/ds41/LEVERS.md](src/ds41/LEVERS.md), rendered from `src/ds41/levers.zig` (a test holds the two together).
 
 ## What differs from the in-tree runner of PR 1256
 
-The model code is the same commit (`src/ds41/DS41_COMMIT`). What an outside plugin cannot reach:
+The model code is the same commit (`src/ds41/DS41_COMMIT`). PR 1256's engine drove it through private links; here
+every part runs through the plugin ABI:
 
-- **DSpark** runs behind the engine's served-drafter seam (`src/drafter.zig`, `abi.NativeDrafter`): the engine's
-  round ladder picks each round's width and its copies of the context; greedy rounds keep the runner's exact argmax
-  accept; sampled rounds are accepted by the engine (exact rule; `DRAFT_SAMPLE` draws the drafts as in-tree). Not
-  here: the runner's confidence and policy2 width policies, group rounds (one request's round at a time) and
-  `DRAFT_VOCAB_PROMPT` (the seam hands no prompt ids; the pack's `draft-vocab.txt` serves alone). LEVERS.md's engine
-  rows `MLX_SERVE_DSPARK_POLICY2` and `_MODELED` are the in-tree engine path's; nothing here reads them.
-- **Prompt passes**: the engine's DeepSeek pass planner (`PF_PASS_SIZE`'s near-equal memory-sized passes,
-  `PF_PASS_CEIL`) is in-tree only. The engine cuts the prompt by its default chunking (`--prefill-chunk`).
-- **Tensor parallel and the two-Mac pair**: engine-private, not served.
+- **DSpark** runs behind the engine's served-drafter seam (`src/drafter.zig`, `abi.NativeDrafter`). The engine's round
+  ladder picks plain, copy or drafted rounds and hands its copies of the context; greedy rounds keep the runner's
+  exact argmax accept; sampled rounds are accepted by the engine (`DRAFT_SAMPLE` draws the drafts as in-tree).
+  Several slots' rounds verify as one batch (`verify_group`, `finish_group`: one stage pass for every drafting slot,
+  one `extendBatched` verify), as PR 1256's group rounds. Each slot's width is PR 1256's default round policy
+  (`MLX_SERVE_DSPARK_POLICY2`, modeled: `src/policy2.zig`, copied by the sync script) over the confidence head, its
+  backoff verifying `t1` alone; the `=0` arms of `MLX_SERVE_DSPARK_POLICY2` and `_MODELED` (the older confidence
+  policy, the timed costs) are not served. A group prices each slot's width alone, not the group's rows together. A
+  request's prompt ids join the draft vocabulary at its first solo round (`DRAFT_VOCAB_PROMPT`).
+- **Prompt passes**: `PF_PASS_SIZE`'s near-equal memory-sized passes and `PF_PASS_CEIL`'s cap are this plugin's
+  (`src/passes.zig`, `abi.PassHooks`): the engine asks for the widest pass at load and the cut per prompt, and bills
+  each pass with this plugin's prompt bill.
+- **Tensor parallel and the two-Mac pair**: engine-private (`cluster/distributed.zig` drives the in-tree runner's
+  worker protocol), not served; a converted pack runs on one Mac.
 - **`PF_KEEP_WIDE`** needs mlx-serve's patched MLX (`patches/mlx-metal-wide-reserve.patch`); without it the switch
-  declines by name and the pass allocates as before.
+  declines by name and the pass allocates as before. Armed at the first prompt pass, at the pinned pass width.
 
 ## Build and test
 
@@ -70,7 +77,8 @@ From `plugins/nvfp4_ds41`:
     ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir> -Dslow-tests           # the wide tests at 384 experts
 
 Not copied (they need mlx-serve's engine harness): `proof_test.zig`, `streamed_test.zig`, `ablation_test.zig` and
-their tapes, and the engine's served DSpark and pass-plan tests. The served behaviour is checked on the real pack:
+their tapes, and the engine's served DSpark tests. The pass-plan tests run against `src/passes.zig` (gpu-test: the
+prompt bill reads the device). The served behaviour is checked on the real pack:
 plugin on against `--no-plugins` (the in-tree runner of the same mlx-serve), greedy text compared.
 
 Refresh the copy: `scripts/sync-ds41.sh <mlx-serve checkout> <rev>`; `scripts/sync-ds41.sh --check <checkout> <rev>`
@@ -80,4 +88,4 @@ says whether a commit changes anything the copy reads.
 
 Not measured as an outside plugin yet. PR 1256 measured the in-tree runner on an M5 Ultra with 512 GiB, NVFP4 pack,
 16K standard cell, greedy with DSpark: 98.80 tok/s decode, 5,551 tok/s prefill (p01); those numbers are the in-tree
-runner's, with its pass planner and DSpark policy, not this plugin's.
+runner's, not this plugin's.
