@@ -1,0 +1,5 @@
+startlux ports the decision pipeline of StartLux-Decision (github.com/StartLuxLabs/StartLux-Decision, commit
+f081ff14, Apache License 2.0): the prompt format, option rendering, letter read-out, knock-out of long choice lists,
+none-of-the-above handling and confidence formulas of startlux_decide/{prompt,readout,pipeline,controls,modelcfg}.py,
+rewritten in Zig. The model weights it serves are not part of this package; their own license (CC BY-NC 4.0 for the
+StartLux-Decision packs) applies to them.
