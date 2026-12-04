@@ -24,13 +24,13 @@ const std = @import("std");
 pub const Mode = enum { off, on };
 
 /// The switch (`configure`, at load).
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     mode: Mode = .on,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_frac", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 pub const Error = error{FracSetting};

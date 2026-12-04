@@ -24,13 +24,13 @@ pub const Setting = struct {
 };
 
 /// Set at load.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     setting: Setting = .{},
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_expert_usage", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 pub const Error = error{ ResidentSeedSetting, ExpertUsageDirSetting };

@@ -103,25 +103,6 @@ fn taskVmInfo() ?TaskVmInfo {
     return info;
 }
 
-/// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
-const MemoryState = struct {
-    /// Bytes the host's other models hold in this process (its own bill's footprint reads count them too). The host
-    /// keeps it current; a plugin's absolute footprint bounds rise by it.
-    foreign_bytes: std.atomic.Value(u64) = .init(0),
-};
-pub const memoryState_shared = @import("shared.zig").Shared(MemoryState, "streamed_memory", .{});
-inline fn memoryState() *MemoryState {
-    return memoryState_shared.get();
-}
-
-pub fn setForeignBytes(n: u64) void {
-    memoryState().foreign_bytes.store(n, .monotonic);
-}
-
-pub fn foreignBytes() u64 {
-    return memoryState().foreign_bytes.load(.monotonic);
-}
-
 /// This process's phys_footprint (MLX's Metal / IOKit memory included) and its lifetime peak, in bytes.
 pub const Footprint = struct { now: u64, peak: u64 };
 

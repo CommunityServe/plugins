@@ -63,15 +63,15 @@ pub const Set = struct {
     }
 };
 
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     sets: [2]Set = .{ .{}, .{} },
     call_live: bool = false,
     no_dep: A = none,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_scratch_waves", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 /// The bank pool (bank_pool.zig): the twelve regions the stream's pool holds, set by set in `Set`'s field
 /// order (x0, x1, zg, zu, hd, z), at `set_rows` rows: `Set.ensure`'s shapes.
