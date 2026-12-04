@@ -403,6 +403,15 @@ fn indexOwners(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir) ?Owners {
     return out;
 }
 
+/// The function type a vtable field points at: mlx-c's fields are optional pointers as translate-c writes them.
+fn calleeOf(comptime T: type) type {
+    const P = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        else => T,
+    };
+    return @typeInfo(P).pointer.child;
+}
+
 /// An MLX IO reader whose reads bypass the page cache (`sdk/weights/nocache_reader.zig`, mlx-stream's, MIT). MLX's own
 /// safetensors reader is a plain open + pread, so a load leaves the file's pages cached beside the array buffers: a
 /// pack near the RAM size then has its weights compressed under the cache. This one opens the file with F_NOCACHE and
@@ -474,15 +483,53 @@ const nocache = struct {
         return @ptrCast(@alignCast(ctx.?));
     }
 
-    fn isOpen(ctx: ?*anyopaque) callconv(.c) bool {
+    // Each callback takes its parameter and return types from the kit's `mlx_io_vtable` (mlx/c/io_types.h), so the
+    // reader is written against the mlx-c the server runs: a header that changes them fails the build here.
+    const V = mlx.mlx_io_vtable;
+
+    /// Callback `name`'s function type in the kit's header.
+    fn Callback(comptime name: []const u8) type {
+        return calleeOf(@FieldType(V, name));
+    }
+
+    /// The type of callback `name`'s parameter `i` in the kit's header.
+    fn Param(comptime name: []const u8, comptime i: usize) type {
+        return @typeInfo(Callback(name)).@"fn".param_types[i].?;
+    }
+
+    /// Callback `name`'s return type in the kit's header.
+    fn Ret(comptime name: []const u8) type {
+        return @typeInfo(Callback(name)).@"fn".return_type.?;
+    }
+
+    /// What a transfer callback returns after moving all `n` bytes: the count (mlx-c 0.8.0 refuses any other), or
+    /// nothing under a header whose callback returns void.
+    fn moved(comptime name: []const u8, n: usize) Ret(name) {
+        return switch (Ret(name)) {
+            void => {},
+            usize => n,
+            else => @compileError("mlx_io_vtable." ++ name ++ " returns " ++ @typeName(Ret(name)) ++ ": the nocache reader needs updating"),
+        };
+    }
+
+    /// What `seek` returns once it moved: 0 (mlx-c 0.8.0 refuses a negative status), or nothing under a void header.
+    fn sought() Ret("seek") {
+        return switch (Ret("seek")) {
+            void => {},
+            c_int => 0,
+            else => @compileError("mlx_io_vtable.seek returns " ++ @typeName(Ret("seek")) ++ ": the nocache reader needs updating"),
+        };
+    }
+
+    fn isOpen(ctx: ?*anyopaque) callconv(.c) Ret("is_open") {
         return of(ctx).fd >= 0;
     }
 
-    fn tell(ctx: ?*anyopaque) callconv(.c) usize {
+    fn tell(ctx: ?*anyopaque) callconv(.c) Ret("tell") {
         return @intCast(of(ctx).pos);
     }
 
-    fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
+    fn seek(ctx: ?*anyopaque, off: Param("seek", 1), whence: Param("seek", 2)) callconv(.c) Ret("seek") {
         const d = of(ctx);
         const base: i64 = switch (whence) {
             0 => 0,
@@ -490,35 +537,38 @@ const nocache = struct {
             2 => @intCast(d.size),
             else => std.debug.panic("nocache reader: {s}: seek whence {d}", .{ d.label, whence }),
         };
-        d.pos = @intCast(base + off);
+        d.pos = @intCast(base + @as(i64, off));
+        return sought();
     }
 
-    fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) void {
+    fn read(ctx: ?*anyopaque, data: Param("read", 1), n: Param("read", 2)) callconv(.c) Ret("read") {
         const d = of(ctx);
         d.readAt(data[0..n], d.pos);
         d.pos += n;
+        return moved("read", n);
     }
 
-    fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) void {
+    fn readAtOffset(ctx: ?*anyopaque, data: Param("read_at_offset", 1), n: Param("read_at_offset", 2), off: Param("read_at_offset", 3)) callconv(.c) Ret("read_at_offset") {
         of(ctx).readAt(data[0..n], off);
+        return moved("read_at_offset", n);
     }
 
-    fn write(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {
+    fn write(ctx: ?*anyopaque, _: Param("write", 1), _: Param("write", 2)) callconv(.c) Ret("write") {
         std.debug.panic("nocache reader: {s}: write on a reader", .{of(ctx).label});
     }
 
-    fn label(ctx: ?*anyopaque) callconv(.c) [*:0]const u8 {
+    fn label(ctx: ?*anyopaque) callconv(.c) Ret("label") {
         return of(ctx).label.ptr;
     }
 
-    fn free(ctx: ?*anyopaque) callconv(.c) void {
+    fn free(ctx: ?*anyopaque) callconv(.c) Ret("free") {
         const d = of(ctx);
         _ = std.c.close(d.fd);
         std.heap.c_allocator.free(d.label);
         std.heap.c_allocator.destroy(d);
     }
 
-    const vtable: mlx.mlx_io_vtable = .{ .is_open = isOpen, .good = isOpen, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAtOffset, .write = write, .label = label, .free = free };
+    const vtable: V = .{ .is_open = isOpen, .good = isOpen, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAtOffset, .write = write, .label = label, .free = free };
 
     /// `path`'s tensors past the page cache, lazily as `mlx_load_safetensors` loads them.
     fn loadSafetensors(tensors: *mlx.mlx_map_string_to_array, meta: *mlx.mlx_map_string_to_string, path: [*:0]const u8, s: mlx.mlx_stream) !void {
@@ -1442,15 +1492,6 @@ test "direct load: a trellis n-gram table takes its per-head bias from the map, 
     try testing.expectError(error.NgramTableHeader, trellisHeadBias(&table, &w, 3));
 }
 
-
-/// The function type a vtable field points at: mlx-c's fields are optional pointers as translate-c writes them.
-fn calleeOf(comptime T: type) type {
-    const P = switch (@typeInfo(T)) {
-        .optional => |o| o.child,
-        else => T,
-    };
-    return @typeInfo(P).pointer.child;
-}
 
 test "direct load: the nocache reader's callbacks have the kit's mlx_io_vtable types" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
