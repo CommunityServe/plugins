@@ -688,6 +688,7 @@ fn loadExl3ExpertBank(
     shard: Exl3ExpertShard,
     tp_rank: u32,
     tp_size: u32,
+    tile_major: bool,
 ) !sushi_exl3.Proj {
     if (in_dim == 0 or out_dim == 0 or experts == 0 or in_dim % 128 != 0 or out_dim % 128 != 0)
         return error.InvalidExl3Shape;
@@ -766,11 +767,20 @@ fn loadExl3ExpertBank(
                     .out_slice => try bg.sliceAxis(raw_tr, 1, @divExact(s0, 16), @divExact(s1, 16)),
                     .in_slice => try bg.sliceAxis(raw_tr, 0, @divExact(s0, 16), @divExact(s1, 16)),
                 };
-                const tr_part = switch (ops.dtype(raw_tr)) {
+                const tr_u16 = switch (ops.dtype(raw_tr)) {
                     .uint16 => try bg.contiguous(tr_sliced),
                     .int16 => try bg.call(mlx.mlx_view, .{ try bg.contiguous(tr_sliced), mlx.mlx_dtype.uint16 }),
                     else => return error.InvalidExl3Dtype,
                 };
+                const tr_part = if (tile_major) blk_tm: {
+                    const psh = ops.shape(tr_u16);
+                    const it = psh[0];
+                    const ot = psh[1];
+                    const nn = psh[2];
+                    const r4 = try bg.reshape(tr_u16, &.{ it, @divExact(ot, 2), 2, nn });
+                    const tr4 = try bg.contiguous(try bg.transpose(r4, &.{ 1, 0, 2, 3 }));
+                    break :blk_tm try bg.reshape(tr4, &.{ it, ot, nn });
+                } else tr_u16;
                 const su_part = switch (shard) {
                     .none, .out_slice => su_f16,
                     .in_slice => try bg.sliceAxis(su_f16, 0, s0, s1),
@@ -1242,10 +1252,15 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         } else blk: {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
             const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
-            const experts_bank: mlp.Moe.Experts = if (c.is_exl3) .{ .exl3 = .{
-                .up = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) .out_slice else .none, tp_rank, tp_size),
-                .down = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) .in_slice else .none, tp_rank, tp_size),
-            } } else .{ .mxfp4 = .{
+            const want_tm = envBool("ERGO_EXL3_TILE_MAJOR") orelse true;
+            const experts_bank: mlp.Moe.Experts = if (c.is_exl3) blk_exl3: {
+                if (global_i == 1 and want_tm) kit.log.info("[ergo] EXL3 routed experts using tile_major [OT/2, IT, 2, N] + ONE_ROW_COOP\n", .{});
+                break :blk_exl3 .{ .exl3 = .{
+                    .up = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) .out_slice else .none, tp_rank, tp_size, want_tm),
+                    .down = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) .in_slice else .none, tp_rank, tp_size, want_tm),
+                    .tile_major = want_tm,
+                } };
+            } else .{ .mxfp4 = .{
                 .up = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) @as(?c_int, 1) else null, tp_rank, tp_size),
                 .down = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size),
             } };

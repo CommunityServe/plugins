@@ -47,7 +47,7 @@ pub const DenseMlp = struct {
 pub const Moe = struct {
     pub const Experts = union(enum) {
         mxfp4: struct { up: Bank, down: Bank },
-        exl3: struct { up: sushi_exl3.Proj, down: sushi_exl3.Proj },
+        exl3: struct { up: sushi_exl3.Proj, down: sushi_exl3.Proj, tile_major: bool = false },
     };
 
     pub const Weights = struct {
@@ -130,16 +130,29 @@ pub const Moe = struct {
             },
             .exl3 => |eb| {
                 sushi_exl3.kernels.setDecodeParams(.mul1);
+                const tile_order: sushi_exl3.kernels.TileOrder = if (eb.tile_major) .tile_major else .pack;
                 if (bs == 1) {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
                     const x_in = try g.reshape(x, &.{H});
-                    const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
+                    const use_one_row = eb.tile_major or (sup.exl3OneRowEnabled() and
+                        sushi_exl3.kernels.oneRowCoopServes(@divExact(H, 16), @divExact(w.inter, 16)) and
+                        sushi_exl3.kernels.oneRowCoopServes(@divExact(w.inter, 16), @divExact(H, 16)));
+                    const prep_up = try g.adopt(if (use_one_row)
+                        try ergoPrepareLane(g.s, x_in, eb.up.suh, flat_u32, H, total)
+                    else
+                        try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
                     sup.Prof.mark(.routed_prep, prep_up);
-                    const up_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
+                    const up_inner = try g.adopt(if (use_one_row)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_up, eb.up.trellis, flat_u32, true, tile_order)
+                    else
+                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
                     sup.Prof.mark(.routed_up, up_inner);
-                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total));
+                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total, use_one_row));
                     sup.Prof.mark(.routed_brg, prep_down);
-                    const down_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
+                    const down_inner = try g.adopt(if (use_one_row)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_down, eb.down.trellis, flat_u32, true, tile_order)
+                    else
+                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
                     sup.Prof.mark(.routed_dn, down_inner);
                     down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, flat_u32, dt));
                     sup.Prof.mark(.routed_fin, down_raw);
@@ -165,9 +178,9 @@ pub const Moe = struct {
                             .nwin = @min(gpu_meta.table.nwin, total),
                         };
                         const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
-                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, true, tab));
-                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
-                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, true, tab));
+                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_up, eb.up.trellis, sorted_u32, win, true, tab, tile_order));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false));
+                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_down, eb.down.trellis, sorted_u32, win, true, tab, tile_order));
                         down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
                         norm_sel = sorted_u32;
                         inv_opt = inv;
@@ -180,9 +193,9 @@ pub const Moe = struct {
                         defer _ = mlx.mlx_array_free(tab.starts);
                         defer _ = mlx.mlx_array_free(tab.nlives);
                         const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
-                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab));
-                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total));
-                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTable(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab));
+                        const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab, tile_order));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false));
+                        const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab, tile_order));
                         down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
                         norm_sel = pack.sorted;
                         inv_opt = pack.inv;
@@ -355,8 +368,139 @@ const BridgeCfgCache = struct {
     }
 };
 
+const ERGO_PREPARE_LANE_SOURCE: [:0]const u8 =
+    \\uint block = uint(threadgroup_position_in_grid.x);
+    \\uint slot = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\const uint base = block * 128u;
+    \\const size_t yb = (size_t)slot * (size_t)(DIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
+    \\float4 v = float4(
+    \\  float(x[base + lane]) * float(suh[sb + lane]),
+    \\  float(x[base + lane + 32u]) * float(suh[sb + lane + 32u]),
+    \\  float(x[base + lane + 64u]) * float(suh[sb + lane + 64u]),
+    \\  float(x[base + lane + 96u]) * float(suh[sb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\const float s0 = v.x + v.y;
+    \\const float s1 = v.x - v.y;
+    \\const float s2 = v.z + v.w;
+    \\const float s3 = v.z - v.w;
+    \\const float sc = 0.08838834764831845f;
+    \\const uint lslot = ((lane & 16u) + ((lane & 7u) >> 1u) * 4u + ((lane & 15u) >> 3u) * 2u + (lane & 1u));
+    \\y[yb + lslot] = half((s0 + s2) * sc);
+    \\y[yb + lslot + 32u] = half((s1 + s3) * sc);
+    \\y[yb + lslot + 64u] = half((s0 - s2) * sc);
+    \\y[yb + lslot + 96u] = half((s1 - s3) * sc);
+;
+
+const ERGO_EXL3_RELU2_BRIDGE_LANE_SOURCE: [:0]const u8 =
+    \\uint block = uint(threadgroup_position_in_grid.x);
+    \\uint slot = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\const uint base = block * 128u;
+    \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
+    \\const float sc = 0.08838834764831845f;
+    \\float4 v = float4(
+    \\  float(up_inner[xb + lane]),
+    \\  float(up_inner[xb + lane + 32u]),
+    \\  float(up_inner[xb + lane + 64u]),
+    \\  float(up_inner[xb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\float s0 = v.x + v.y;
+    \\float s1 = v.x - v.y;
+    \\float s2 = v.z + v.w;
+    \\float s3 = v.z - v.w;
+    \\const float u0 = max((s0 + s2) * sc * float(up_svh[sb + lane]), 0.0f);
+    \\const float u1 = max((s1 + s3) * sc * float(up_svh[sb + lane + 32u]), 0.0f);
+    \\const float u2 = max((s0 - s2) * sc * float(up_svh[sb + lane + 64u]), 0.0f);
+    \\const float u3 = max((s1 - s3) * sc * float(up_svh[sb + lane + 96u]), 0.0f);
+    \\v = float4(
+    \\  (u0 * u0) * float(down_suh[sb + lane]),
+    \\  (u1 * u1) * float(down_suh[sb + lane + 32u]),
+    \\  (u2 * u2) * float(down_suh[sb + lane + 64u]),
+    \\  (u3 * u3) * float(down_suh[sb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\s0 = v.x + v.y;
+    \\s1 = v.x - v.y;
+    \\s2 = v.z + v.w;
+    \\s3 = v.z - v.w;
+    \\const uint lslot = ((lane & 16u) + ((lane & 7u) >> 1u) * 4u + ((lane & 15u) >> 3u) * 2u + (lane & 1u));
+    \\y[xb + lslot] = half((s0 + s2) * sc);
+    \\y[xb + lslot + 32u] = half((s1 + s3) * sc);
+    \\y[xb + lslot + 64u] = half((s0 - s2) * sc);
+    \\y[xb + lslot + 96u] = half((s1 - s3) * sc);
+;
+
+var prepare_lane_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var prepare_lane_cfgs: BridgeCfgCache = .{};
 var relu2_bridge_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var relu2_bridge_lane_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var relu2_bridge_cfgs: BridgeCfgCache = .{};
+
+fn ergoPrepareLane(s: mlx.mlx_stream, x_in: Array, suh: Array, slots: Array, dim: c_int, nslots: c_int) !Array {
+    if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots };
+    const cfg = prepare_lane_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = [_]c_int{ nslots, dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        prepare_lane_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "x", "suh", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(
+        &prepare_lane_kernel,
+        "ergo_exl3_prepare_lane",
+        &ins,
+        &outs,
+        ERGO_PREPARE_LANE_SOURCE,
+        "",
+    );
+    const ov = try sushi_exl3.kernels.applyOuts(s, kernel, &.{ x_in, suh, slots }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
 
 fn ergoExl3Relu2Bridge(
     s: mlx.mlx_stream,
@@ -366,6 +510,7 @@ fn ergoExl3Relu2Bridge(
     slots: Array,
     dim: c_int,
     nslots: c_int,
+    lane_order: bool,
 ) !Array {
     if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
     const key: BridgeKey = .{ .dim = dim, .nslots = nslots };
@@ -382,14 +527,24 @@ fn ergoExl3Relu2Bridge(
     };
     const ins = [_][*:0]const u8{ "up_inner", "up_svh", "down_suh", "slots" };
     const outs = [_][*:0]const u8{"y"};
-    const kernel = try sushi_exl3.kernels.getNamedKernel(
-        &relu2_bridge_kernel,
-        "ergo_exl3_relu2_bridge",
-        &ins,
-        &outs,
-        ERGO_EXL3_RELU2_BRIDGE_SOURCE,
-        "",
-    );
+    const kernel = if (lane_order)
+        try sushi_exl3.kernels.getNamedKernel(
+            &relu2_bridge_lane_kernel,
+            "ergo_exl3_relu2_bridge_lane",
+            &ins,
+            &outs,
+            ERGO_EXL3_RELU2_BRIDGE_LANE_SOURCE,
+            "",
+        )
+    else
+        try sushi_exl3.kernels.getNamedKernel(
+            &relu2_bridge_kernel,
+            "ergo_exl3_relu2_bridge",
+            &ins,
+            &outs,
+            ERGO_EXL3_RELU2_BRIDGE_SOURCE,
+            "",
+        );
     const ov = try sushi_exl3.kernels.applyOuts(s, kernel, &.{ up_inner, up_svh, down_suh, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();

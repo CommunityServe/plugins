@@ -9623,8 +9623,22 @@ pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 =
 ++ ONE_ROW_COOP_SOURCE;
 var lane_pair_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
 var lane_pair_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
 var down_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var down_one_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+pub const ONE_ROW_COOP_TM_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        metalReplaceFound(
+            ONE_ROW_COOP_SOURCE,
+            "((size_t)sg * (size_t)OT + ot) * PACKED_W;",
+            "((size_t)(ot >> 1u) * (size_t)IT + (size_t)sg) * 2u * PACKED_W;",
+        ),
+        "wp + u * SGS * OT * PACKED_W + o * PACKED_W",
+        "wp + (u * SGS * 2u + o) * PACKED_W",
+    ),
+    "wp += 2u * SGS * OT * PACKED_W;",
+    "wp += 2u * SGS * 2u * PACKED_W;",
+);
 /// Dispatches of the one-row kernels; a test seam, like the other engagement counters.
 var one_row_coop_dispatches: usize = 0;
 pub var one_row_coop_off: bool = false;
@@ -9643,6 +9657,9 @@ fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slo
     return downLaneCoopWith(s, x, trellis, slots, false);
 }
 pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) !mlx.mlx_array {
+    return downLaneCoopOrdered(s, x, trellis, slots, one_row, .pack);
+}
+pub fn downLaneCoopOrdered(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool, order: TileOrder) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     const ssh = mlx.getShape(slots);
@@ -9654,6 +9671,7 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const rate = try packedRate(tsh[3]);
     if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
     if (one_row and !oneRowCoopServes(tsh[1], tsh[2])) return error.BadExl3Shape;
+    if (order == .tile_major and !one_row) return error.BadExl3Shape;
     const key = IndexedKey{ .in_dim = in_dim, .out_dim = out_dim, .topk = topk, .n = rate.n };
     const cache = if (one_row) &down_one_cfgs else &down_lane_coop_cfgs;
     const cfg = cache.get(key) orelse blk: {
@@ -9673,7 +9691,10 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     const kernel = if (one_row)
-        try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
+        if (order == .tile_major)
+            try kernel_src.codebookKernel(&down_one_tm_kernel, "sushi_glm_down_one_tm", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_TM_SOURCE)
+        else
+            try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
     else
         try getDownLaneCoopKernel();
     if (one_row) countOneRow(rate.n);

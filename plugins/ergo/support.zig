@@ -205,6 +205,19 @@ var tp_sum_checked = false;
 var tp_sum_disabled = false;
 var fused_glue_checked = false;
 var fused_glue_on = true;
+var exl3_one_row_checked = false;
+var exl3_one_row_on = true;
+
+pub fn exl3OneRowEnabled() bool {
+    if (!exl3_one_row_checked) {
+        exl3_one_row_checked = true;
+        if (std.c.getenv("ERGO_EXL3_ONE_ROW")) |v| {
+            const s = std.mem.span(v);
+            exl3_one_row_on = !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+        }
+    }
+    return exl3_one_row_on;
+}
 var prof_checked = false;
 var prof_target: u32 = 0;
 var wired_override_checked = false;
