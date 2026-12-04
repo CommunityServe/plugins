@@ -191,6 +191,30 @@ pub const Moe = struct {
             sh_raw = try g.reshape(try g.sliceAxis(summed, 0, total, total + bs), &.{ B, S, H });
         }
 
+        if (sup.fusedGlueEnabled() and dt == .bfloat16 and ops.dtype(down_raw) == .bfloat16 and ops.dtype(sh_raw) == .bfloat16 and mlx.streamIsGpu(g.s) and B == 1 and @rem(H, 4) == 0 and H >= 128 and K >= 1 and K <= 16) {
+            const sel_u32 = if (ops.dtype(norm_sel) == .uint32) norm_sel else try g.astype(norm_sel, .uint32);
+            const inv_u32 = if (inv_opt) |inv|
+                (if (ops.dtype(inv) == .uint32) inv else try g.astype(inv, .uint32))
+            else
+                sel_u32;
+            const out_fused = try ergoMoeEpilogueFused(
+                g,
+                down_raw,
+                sh_raw,
+                w.expert_output_norm,
+                w.shared_norm,
+                sel_u32,
+                scores,
+                inv_u32,
+                S,
+                H,
+                K,
+                inv_opt != null,
+                c.shared.eps,
+            );
+            return parent.keep(out_fused);
+        }
+
         const down_normed = try applyExpertNorm(g, down_raw, w.ones_h, w.expert_output_norm, norm_sel, c.shared.eps, dt);
         const experts_out = if (inv_opt) |inv|
             try g.reshape(try g.take(down_normed, inv, 0), &.{ B, S, K, H })
@@ -387,4 +411,143 @@ fn expertMm(parent: *Graph, x: Array, bank: *const Bank, lhs: Array, rhs: Array,
         return e;
     };
     return parent.keep(try t.adopt(y));
+}
+
+/// Fused MoE epilogue: per-expert FP32 output RMSNorm + optional sorted-to-unsorted remap + weighted routed sum
+/// + shared expert FP32 output RMSNorm + residual branch addition in one vectorized float4 Metal dispatch.
+const ERGO_MOE_EPILOGUE_SOURCE: [:0]const u8 =
+    \\uint row = uint(threadgroup_position_in_grid.x);
+    \\uint tid = uint(thread_index_in_threadgroup);
+    \\constexpr uint H = uint(HIDDEN);
+    \\constexpr uint H4 = H / 4u;
+    \\constexpr uint K = uint(TOP_K);
+    \\constexpr uint TGS = 256u;
+    \\threadgroup float tg_sum[8];
+    \\threadgroup float inv_r[K + 1u];
+    \\threadgroup uint eids[K];
+    \\threadgroup uint src_idx[K];
+    \\threadgroup float wts[K];
+    \\if (tid < K) {
+    \\  const uint slot = row * K + tid;
+    \\  const uint src = (USE_INV != 0) ? uint(inv_map[slot]) : slot;
+    \\  src_idx[tid] = src;
+    \\  eids[tid] = uint(sel[src]);
+    \\  wts[tid] = float(scores[slot]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float eps = eps_in[0];
+    \\const device bfloat4* dr4 = (const device bfloat4*)down_raw;
+    \\const device bfloat4* sh4 = (const device bfloat4*)sh_raw;
+    \\const device float4* en4  = (const device float4*)exp_norm;
+    \\const device float4* sn4  = (const device float4*)sh_norm;
+    \\device bfloat4* out4      = (device bfloat4*)out;
+    \\for (uint k = 0; k <= K; k++) {
+    \\  const size_t base4 = (k < K) ? (size_t)src_idx[k] * H4 : (size_t)row * H4;
+    \\  float sq = 0.0f;
+    \\  if (k < K) {
+    \\    for (uint i = tid; i < H4; i += TGS) {
+    \\      const float4 v = float4(dr4[base4 + i]);
+    \\      sq += dot(v, v);
+    \\    }
+    \\  } else {
+    \\    for (uint i = tid; i < H4; i += TGS) {
+    \\      const float4 v = float4(sh4[base4 + i]);
+    \\      sq += dot(v, v);
+    \\    }
+    \\  }
+    \\  const float s = simd_sum(sq);
+    \\  if (thread_index_in_simdgroup == 0) tg_sum[simdgroup_index_in_threadgroup] = s;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (simdgroup_index_in_threadgroup == 0) {
+    \\    const float x = (thread_index_in_simdgroup < 8) ? tg_sum[thread_index_in_simdgroup] : 0.0f;
+    \\    const float r = simd_sum(x);
+    \\    if (thread_index_in_simdgroup == 0) inv_r[k] = rsqrt(r * (1.0f / float(H)) + eps);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\const size_t sh_base4 = (size_t)row * H4;
+    \\for (uint i = tid; i < H4; i += TGS) {
+    \\  float4 acc = float4(0.0f);
+    \\  for (uint k = 0; k < K; k++) {
+    \\    const float4 v = float4(dr4[(size_t)src_idx[k] * H4 + i]) * inv_r[k] * en4[(size_t)eids[k] * H4 + i];
+    \\    acc += float4(bfloat4(v)) * wts[k];
+    \\  }
+    \\  const float4 sh_v = float4(sh4[sh_base4 + i]) * inv_r[K] * sn4[i];
+    \\  out4[sh_base4 + i] = bfloat4(float4(bfloat4(acc)) + float4(bfloat4(sh_v)));
+    \\}
+;
+
+const MoeEpKey = struct { h: c_int, k: c_int, s: c_int, use_inv: bool };
+
+const MoeEpCfgCache = struct {
+    const cap = 32;
+    keys: [cap]?MoeEpKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const MoeEpCfgCache, key: MoeEpKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.h == key.h and v.k == key.k and v.s == key.s and v.use_inv == key.use_inv) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *MoeEpCfgCache, key: MoeEpKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var moe_ep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var moe_ep_cfgs: MoeEpCfgCache = .{};
+
+fn ergoMoeEpilogueFused(
+    g: *Graph,
+    down_raw: Array,
+    sh_raw: Array,
+    exp_norm: Array,
+    sh_norm: Array,
+    sel: Array,
+    scores: Array,
+    inv_map: Array,
+    s_rows: c_int,
+    hidden: c_int,
+    top_k: c_int,
+    use_inv: bool,
+    eps: f32,
+) !Array {
+    const key: MoeEpKey = .{ .h = hidden, .k = top_k, .s = s_rows, .use_inv = use_inv };
+    const cfg = moe_ep_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_sh = [_]c_int{ 1, s_rows, hidden };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, s_rows * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOP_K", top_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "USE_INV", if (use_inv) 1 else 0));
+        moe_ep_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "down_raw", "sh_raw", "exp_norm", "sh_norm", "sel", "scores", "inv_map", "eps_in" };
+    const outs = [_][*:0]const u8{"out"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(
+        &moe_ep_kernel,
+        "ergo_moe_epilogue",
+        &ins,
+        &outs,
+        ERGO_MOE_EPILOGUE_SOURCE,
+        "",
+    );
+    const eps_slice = [_]f32{eps};
+    const eps_arr = try g.fromSlice(f32, &eps_slice, &.{1});
+    const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ down_raw, sh_raw, exp_norm, sh_norm, sel, scores, inv_map, eps_arr }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return g.adopt(out);
 }

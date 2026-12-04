@@ -203,6 +203,19 @@ pub fn sdpaRaw(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [:0]co
 
 var tp_sum_checked = false;
 var tp_sum_disabled = false;
+var fused_glue_checked = false;
+var fused_glue_on = true;
+
+pub fn fusedGlueEnabled() bool {
+    if (!fused_glue_checked) {
+        fused_glue_checked = true;
+        if (std.c.getenv("ERGO_FUSED_GLUE")) |v| {
+            const s = std.mem.span(v);
+            fused_glue_on = !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+        }
+    }
+    return fused_glue_on;
+}
 
 fn tpSumOff() bool {
     if (!tp_sum_checked) {

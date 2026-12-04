@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const sushi_exl3 = @import("sushi_exl3");
 const abi = kit.abi.plugin;
+const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const sdpa = kit.blocks.attention.sdpa;
 const kvq = kit.blocks.attention.kv_quant_attn;
@@ -54,27 +56,57 @@ pub const Attention = struct {
         const dt = ops.dtype(x);
 
         const qkv_raw = try w.wqkv.forward(g, x);
-        const total_heads = w.heads + 2 * w.kv_heads;
-        const qkv = try g.reshape(qkv_raw, &.{ 1, s, total_heads, w.head_dim });
-        const q_raw = try g.sliceAxis(qkv, 2, 0, w.heads);
-        const k_raw = try g.sliceAxis(qkv, 2, w.heads, w.heads + w.kv_heads);
-        const v_raw = try g.sliceAxis(qkv, 2, w.heads + w.kv_heads, total_heads);
+        var q: Array = undefined;
+        var k: Array = undefined;
+        var v: Array = undefined;
+        if (sup.fusedGlueEnabled() and w.head_dim == 128 and dt == .bfloat16 and mlx.streamIsGpu(g.s)) {
+            const use_rope = !w.global;
+            const use_gscale = w.global and w.global_qk_scale != 1.0;
+            const angles = if (use_rope)
+                try ropeAngles(c, w.head_dim, w.rope_base, w.inv_freq, c.offset(), s)
+            else
+                [2]Array{ w.q_norm, w.q_norm };
+            const qkv_out = try ergoQkvPrepFused(
+                g,
+                qkv_raw,
+                w.q_norm,
+                w.k_norm,
+                angles[0],
+                angles[1],
+                c.shared.eps,
+                w.global_qk_scale,
+                w.heads,
+                w.kv_heads,
+                s,
+                use_rope,
+                use_gscale,
+            );
+            q = qkv_out[0];
+            k = qkv_out[1];
+            v = qkv_out[2];
+        } else {
+            const total_heads = w.heads + 2 * w.kv_heads;
+            const qkv = try g.reshape(qkv_raw, &.{ 1, s, total_heads, w.head_dim });
+            const q_raw = try g.sliceAxis(qkv, 2, 0, w.heads);
+            const k_raw = try g.sliceAxis(qkv, 2, w.heads, w.heads + w.kv_heads);
+            const v_raw = try g.sliceAxis(qkv, 2, w.heads + w.kv_heads, total_heads);
 
-        // ErgoRMSNorm: compute in FP32 with FP32 norm weights, cast back to branch dtype.
-        const q_normed = try g.astype(try g.rmsNorm(try g.astype(q_raw, .float32), w.q_norm, c.shared.eps), dt);
-        const k_normed = try g.astype(try g.rmsNorm(try g.astype(k_raw, .float32), w.k_norm, c.shared.eps), dt);
+            // ErgoRMSNorm: compute in FP32 with FP32 norm weights, cast back to branch dtype.
+            const q_normed = try g.astype(try g.rmsNorm(try g.astype(q_raw, .float32), w.q_norm, c.shared.eps), dt);
+            const k_normed = try g.astype(try g.rmsNorm(try g.astype(k_raw, .float32), w.k_norm, c.shared.eps), dt);
 
-        var q = try g.transpose(q_normed, &perm);
-        var k = try g.transpose(k_normed, &perm);
-        const v = try g.transpose(v_raw, &perm);
+            q = try g.transpose(q_normed, &perm);
+            k = try g.transpose(k_normed, &perm);
+            v = try g.transpose(v_raw, &perm);
 
-        if (!w.global) {
-            const angles = try ropeAngles(c, w.head_dim, w.rope_base, w.inv_freq, c.offset(), s);
-            q = try applyInterleavedRopeF32(g, q, angles[0], angles[1], dt);
-            k = try applyInterleavedRopeF32(g, k, angles[0], angles[1], dt);
-        } else if (w.global_qk_scale != 1.0) {
-            q = try g.mulScalar(q, w.global_qk_scale);
-            k = try g.mulScalar(k, w.global_qk_scale);
+            if (!w.global) {
+                const angles = try ropeAngles(c, w.head_dim, w.rope_base, w.inv_freq, c.offset(), s);
+                q = try applyInterleavedRopeF32(g, q, angles[0], angles[1], dt);
+                k = try applyInterleavedRopeF32(g, k, angles[0], angles[1], dt);
+            } else if (w.global_qk_scale != 1.0) {
+                q = try g.mulScalar(q, w.global_qk_scale);
+                k = try g.mulScalar(k, w.global_qk_scale);
+            }
         }
 
         const total_kv = offset + s;
@@ -199,4 +231,153 @@ pub fn applyInterleavedRopeF32(parent: *Graph, x: Array, cos_arr: Array, sin_arr
     const stacked = try t.concat(&.{ try t.expandDims(r_even, 4), try t.expandDims(r_odd, 4) }, 4);
     const out32 = try t.reshape(stacked, &.{ sh[0], sh[1], sh[2], sh[3] });
     return parent.keep(try t.astype(out32, out_dt));
+}
+
+/// Fused QKV split + FP32 per-head RMSNorm + [1, H, S, 128] transpose + interleaved GPT-J RoPE / global scale.
+const ERGO_QKV_PREP_SOURCE: [:0]const u8 =
+    \\uint head = uint(threadgroup_position_in_grid.x);
+    \\uint row  = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\constexpr uint HQ = uint(H_Q);
+    \\constexpr uint HKV = uint(H_KV);
+    \\constexpr uint TH = HQ + 2u * HKV;
+    \\constexpr uint D = 128u;
+    \\const size_t in_base = ((size_t)row * TH + head) * D;
+    \\if (head < HQ + HKV) {
+    \\  const bool is_q = head < HQ;
+    \\  const device float* nw = is_q ? q_norm : k_norm;
+    \\  float4 v = float4(
+    \\    float(qkv[in_base + lane * 4u + 0u]),
+    \\    float(qkv[in_base + lane * 4u + 1u]),
+    \\    float(qkv[in_base + lane * 4u + 2u]),
+    \\    float(qkv[in_base + lane * 4u + 3u]));
+    \\  const float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    \\  const float inv = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + params[0]);
+    \\  v = float4(
+    \\    v.x * inv * nw[lane * 4u + 0u],
+    \\    v.y * inv * nw[lane * 4u + 1u],
+    \\    v.z * inv * nw[lane * 4u + 2u],
+    \\    v.w * inv * nw[lane * 4u + 3u]);
+    \\  if constexpr (USE_ROPE != 0) {
+    \\    v = float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w)));
+    \\    const size_t ab = (size_t)row * 64u + lane * 2u;
+    \\    const float c0 = cos_t[ab + 0u], s0 = sin_t[ab + 0u];
+    \\    const float c1 = cos_t[ab + 1u], s1 = sin_t[ab + 1u];
+    \\    v = float4(
+    \\      v.x * c0 - v.y * s0,
+    \\      v.y * c0 + v.x * s0,
+    \\      v.z * c1 - v.w * s1,
+    \\      v.w * c1 + v.z * s1);
+    \\  } else if constexpr (USE_GSCALE != 0) {
+    \\    v = float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w))) * params[1];
+    \\  }
+    \\  if (is_q) {
+    \\    const size_t ob = ((size_t)head * uint(S_ROWS) + row) * D;
+    \\    q_out[ob + lane * 4u + 0u] = bfloat(v.x);
+    \\    q_out[ob + lane * 4u + 1u] = bfloat(v.y);
+    \\    q_out[ob + lane * 4u + 2u] = bfloat(v.z);
+    \\    q_out[ob + lane * 4u + 3u] = bfloat(v.w);
+    \\  } else {
+    \\    const uint kh = head - HQ;
+    \\    const size_t ob = ((size_t)kh * uint(S_ROWS) + row) * D;
+    \\    k_out[ob + lane * 4u + 0u] = bfloat(v.x);
+    \\    k_out[ob + lane * 4u + 1u] = bfloat(v.y);
+    \\    k_out[ob + lane * 4u + 2u] = bfloat(v.z);
+    \\    k_out[ob + lane * 4u + 3u] = bfloat(v.w);
+    \\  }
+    \\} else {
+    \\  const uint vh = head - (HQ + HKV);
+    \\  const size_t ob = ((size_t)vh * uint(S_ROWS) + row) * D;
+    \\  v_out[ob + lane * 4u + 0u] = qkv[in_base + lane * 4u + 0u];
+    \\  v_out[ob + lane * 4u + 1u] = qkv[in_base + lane * 4u + 1u];
+    \\  v_out[ob + lane * 4u + 2u] = qkv[in_base + lane * 4u + 2u];
+    \\  v_out[ob + lane * 4u + 3u] = qkv[in_base + lane * 4u + 3u];
+    \\}
+;
+
+const QkvPrepKey = struct { hq: c_int, hkv: c_int, s: c_int, rope: bool, gscale: bool };
+
+const QkvPrepCfgCache = struct {
+    const cap = 32;
+    keys: [cap]?QkvPrepKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const QkvPrepCfgCache, key: QkvPrepKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.hq == key.hq and v.hkv == key.hkv and v.s == key.s and v.rope == key.rope and v.gscale == key.gscale) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *QkvPrepCfgCache, key: QkvPrepKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var qkv_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var qkv_prep_cfgs: QkvPrepCfgCache = .{};
+
+fn ergoQkvPrepFused(
+    g: *Graph,
+    qkv_raw: Array,
+    q_norm: Array,
+    k_norm: Array,
+    cos_t: Array,
+    sin_t: Array,
+    eps: f32,
+    gscale: f32,
+    hq: c_int,
+    hkv: c_int,
+    s_rows: c_int,
+    use_rope: bool,
+    use_gscale: bool,
+) ![3]Array {
+    const key: QkvPrepKey = .{ .hq = hq, .hkv = hkv, .s = s_rows, .rope = use_rope, .gscale = use_gscale };
+    const cfg = qkv_prep_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_sh = [_]c_int{ 1, hq, s_rows, 128 };
+        const kv_sh = [_]c_int{ 1, hkv, s_rows, 128 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &kv_sh, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &kv_sh, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, (hq + 2 * hkv) * 32, s_rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_Q", hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H_KV", hkv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S_ROWS", s_rows));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "USE_ROPE", if (use_rope) 1 else 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "USE_GSCALE", if (use_gscale) 1 else 0));
+        qkv_prep_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "qkv", "q_norm", "k_norm", "cos_t", "sin_t", "params" };
+    const outs = [_][*:0]const u8{ "q_out", "k_out", "v_out" };
+    const kernel = try sushi_exl3.kernels.getNamedKernel(
+        &qkv_prep_kernel,
+        "ergo_qkv_prep",
+        &ins,
+        &outs,
+        ERGO_QKV_PREP_SOURCE,
+        "",
+    );
+    const params_slice = [_]f32{ eps, gscale };
+    const params_arr = try g.fromSlice(f32, &params_slice, &.{2});
+    const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ qkv_raw, q_norm, k_norm, cos_t, sin_t, params_arr }, cfg, 3);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var res: [3]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    var adopted: usize = 0;
+    errdefer for (res[adopted..]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (&res, 0..) |*slot, idx| {
+        try mlx.check(mlx.mlx_vector_array_get(slot, ov, idx));
+        slot.* = try g.adopt(slot.*);
+        adopted += 1;
+    }
+    return res;
 }
