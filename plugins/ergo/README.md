@@ -22,31 +22,33 @@ tok_embeddings (F32 [V, H]) -> residual (FP32)
     else:
       router: FP32 matmul(x, gate_kernel) -> sigmoid -> top-k on (scores + router_bias)
               -> gather unbiased scores -> sum-norm * routed_scaling_factor
-      routed: OCP MXFP4 (U8 -> U32 + UE8M0 g32) ReLU^2 -> per-expert FP32 RMSNorm -> weighted sum
-      shared: ReLU^2 up/down ([in, out]) -> FP32 RMSNorm -> add to routed sum
+      routed: OCP MXFP4 (U8 -> U32 + UE8M0 g32) or ergoq-1 EXL3 (mul1 K2-K6, fused ReLU^2 bridge)
+              -> per-expert FP32 RMSNorm -> weighted sum
+      shared: ReLU^2 up/down (BF16 or EXL3) -> FP32 RMSNorm -> add to routed sum
+      (under --dist tensor: routed [total, H] and shared [bs, H] share one all_sum per MoE layer)
     h = rms_norm(float32(ffn), post_ffn_norm, eps=1e-12)
     residual = b * h + r * residual
 
-  final = rms_norm(residual, norm, eps=1e-12) -> round to BF16 -> FP32 matmul(pre-cast output.weight) -> FP32 logits
+  final = rms_norm(residual, norm, eps=1e-12) -> round to BF16 -> pre-cast FP32 or EXL3 output head -> FP32 logits
 ```
 
 ## What it serves and what it refuses
 
-- **Serves:** `model_type == "ergo"` with BF16 dense/attention/shared projections, `quantization_config.quant_method == "mxfp4"` OCP MXFP4 routed experts, `sigmoid_topk` routing, and optional `abi.LayerSpan` pipeline splits (`ModelTable.dist`, `WeightHooks.keep_key`).
-- **Pre-cast LM head:** `output.weight` (`BF16 [262144, 8192]`) is cast once to resident FP32 at load (freeing the BF16 copy and billing `+V * H * 2` bytes via `WeightHooks.resident_bytes`). Quantized `output.weight` is refused by name.
-- **Refuses by name:** non-`mxfp4` foreign `quant_method`, `moe_latent_size != 0`, non-`sigmoid_topk` routing, `tie_word_embeddings == true`, `moe_expert_output_rms_norm == false`, `shared_intermediate_size == 0`, out-of-range layer spans, and direct `table.forward` on partial ranks.
+- **Serves:** `model_type == "ergo"` with either `quant_method == "mxfp4"` (BF16 dense/attention/shared + OCP MXFP4 routed experts + pre-cast FP32 LM head) or `quant_method == "exl3"` (`codebook == "mul1"`, `layout == "ergoq-1"`, K2-K6 trellis weights across attention/dense/shared/routed/head), `sigmoid_topk` routing, N-rank pipeline splits (`--dist pipeline`, `WeightHooks.keep_key`), N-rank tensor parallelism (`--dist tensor`, `DistHooks.supports_tensor`), and `Amazon-FMR/Ergo-dspark` sidecar speculation (`SpecHooks.trunk_weight` with a compact 4-bit affine draft head on EXL3 rank 0).
+- **Refuses by name:** foreign `quant_method` other than `mxfp4`/`exl3`, non-`mul1` EXL3 codebook, non-`ergoq-1` EXL3 layout, non-128-aligned EXL3 dimensions, quantized `output.weight` on MXFP4, `moe_latent_size != 0`, non-`sigmoid_topk` routing, `tie_word_embeddings == true`, `moe_expert_output_rms_norm == false`, `shared_intermediate_size == 0`, out-of-range layer spans, uneven TP splits, and direct `table.forward` on partial ranks.
 
 ## Measured numbers
 
-Hardware: 3x Apple M5 Ultra Mac Studios (256 GB unified memory each, macOS 27.2.1), Thunderbolt 5 JACCL RDMA mesh, `Amazon-FMR/Ergo` (`583.1 GiB`, 65 shards), `--dist pipeline --dist-size 3 --dist-split 20`.
+Hardware: Apple M5 Ultra Mac Studios (256 GB unified memory each, macOS 27.2.1), Thunderbolt 5 JACCL RDMA mesh, `MLX_ENABLE_TF32=0`.
 
 | Workload | Decode | Prefill | Notes |
 |---|---:|---:|---|
-| Real `Amazon-FMR/Ergo` (583.1 GiB, PP3, 28 tok, cold) | `7.5 tok/s` | `28.1 tok/s` | R0 `[0,20)` 195.9 GiB wired / 33.8 GiB free; W1 `[20,42)` 204.7 GiB / 46.6 GiB; W2 `[42,64)` 204.8 GiB / 41.8 GiB |
-| Real `Amazon-FMR/Ergo` (583.1 GiB, PP3, 28 tok, warm) | `8.2 tok/s` | `50.2 tok/s` | Second request verifying clean offset-0 reset; per-rank shard skipping opens `21 / 22 / 22` of 65 shards |
-| Synthetic 12-layer 3-shard Ergo (PP3 vs SOLO, 317 tok, `--prefill-chunk 64`, 5 chunks) | `32/32` exact | `0.000e+00` max logprob diff | Both token and top-5 logprob diff `0.000e+00` across SWA-8 rollover and global NoPE layers `3, 7, 11` |
-
-Not measured on the real 583.1 GiB pack at the final commit: the 583.1 GiB bring-up ran prior to the FP32 RoPE table fix (`f64 -> f32`); multi-chunk prefill (`>1` chunk) and logit parity were verified on the live 3-Mac TB5 RDMA synthetic 12-layer pack instead. Pipeline parallelism is sequential across ranks (~1x single-Mac memory bandwidth); fast decode requires tensor parallelism (planned next).
+| `HawkBearPig/Ergo-EXL3-3.23bpw` (424.9 GiB, TP4 plain) | `29.8-30.0 tok/s` | `214-341 tok/s` | `33.55 ms/tok` (`+60%` vs MXFP4 TP4); `104.9 GiB` R1-R3, `114.6 GiB` R0 |
+| `HawkBearPig/Ergo-EXL3-3.23bpw` + `Ergo-dspark` (TP4, `block_size=9`) | `34.1 tok/s` thinking | `246.5 tok/s` | Active DSpark `w8 = 26.87 ms/tok` (`37.2 tok/s`); `166/166` exact match on `fib(n)` (`29.9 tok/s`) |
+| `Amazon-FMR/Ergo` (583.1 GiB MXFP4, TP4 plain, BF16 `all_sum`) | `18.7 tok/s` | `183-325 tok/s` | `53.5 ms/tok`; `148.5 GiB` R1-R3, `152.7 GiB` R0 |
+| `Amazon-FMR/Ergo` + `Ergo-dspark` (TP4, `block_size=9`) | `39.4 tok/s` code / `21.0` thinking | - | `2.18x` on `fib(n)` (`4.18` acc/rnd, `166/166` exact); `163.2 GiB` R0 |
+| `Amazon-FMR/Ergo` (583.1 GiB, PP3 `--dist-split 20`, 28 tok, warm) | `8.2 tok/s` | `50.2 tok/s` | `195.9 / 204.7 / 204.8 GiB` wired across 3 ranks (`21 / 22 / 22` shards opened) |
+| Synthetic 4-layer EXL3 K2-K6 (TP2 vs SOLO) | `16/16` exact | `16/16` exact (148 tok NAX) | `tok0_lp_diff = 0.0011` (decode) / `0.0054` (148-tok prefill) |
 
 ## Install
 
@@ -54,4 +56,4 @@ Not measured on the real 583.1 GiB pack at the final commit: the 583.1 GiB bring
 scripts/install.sh ergo
 ```
 
-Multi-Mac serving of `Amazon-FMR/Ergo` requires an `mlx-serve` build with generic `ModelTable.dist` N-rank pipeline support (`--dist pipeline --dist-size 3 --dist-split 20`).
+Multi-Mac tensor parallelism (`--dist tensor`) and `ergoq-1` EXL3 `.suh`/`.svh` F16 preservation require an `mlx-serve` build with generic `ModelTable.dist` N-rank tensor parallelism.
