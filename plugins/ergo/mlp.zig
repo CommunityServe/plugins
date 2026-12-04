@@ -84,7 +84,13 @@ pub const Moe = struct {
         const H = xs[2];
         const dt = ops.dtype(x);
 
-        const logits = try g.matmul(try g.astype(x, .float32), w.router);
+        const logits = if (ops.dtype(w.router) == .bfloat16)
+            if (sup.fusedGlueEnabled() and dt == .bfloat16 and mlx.streamIsGpu(g.s) and B == 1 and S >= 1 and S <= 16 and @rem(H, 4) == 0 and H >= 4)
+                try ergoRouterBf16Mr(g, x, w.router, S, H, w.experts)
+            else
+                try g.matmul(try g.astype(x, .float32), try g.astype(try g.transpose(w.router, &.{ 1, 0 }), .float32))
+        else
+            try g.matmul(try g.astype(x, .float32), w.router);
         const r = try route(w, g, logits, dt);
         const inds = r[0];
         const scores = r[1];
@@ -545,6 +551,97 @@ fn ergoMoeEpilogueFused(
     const eps_slice = [_]f32{eps};
     const eps_arr = try g.fromSlice(f32, &eps_slice, &.{1});
     const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ down_raw, sh_raw, exp_norm, sh_norm, sel, scores, inv_map, eps_arr }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return g.adopt(out);
+}
+
+/// Multi-row BF16-weight FP32-accum router GEMV (`[1, S, H] x [E, H]^T -> [1, S, E]` FP32, `S <= 16`).
+/// Reads each expert's BF16 row once across all `S` rows and accumulates exact FP32 dot products.
+const ERGO_ROUTER_BF16_MR_SOURCE: [:0]const u8 =
+    \\uint e = uint(threadgroup_position_in_grid.x);
+    \\uint tid = uint(thread_index_in_threadgroup);
+    \\constexpr uint H4 = uint(HIDDEN) / 4u;
+    \\constexpr uint S = uint(ROWS);
+    \\constexpr uint TGS = 128u;
+    \\threadgroup float tg_sum[4];
+    \\const device bfloat4* x4 = (const device bfloat4*)x;
+    \\const device bfloat4* w4 = (const device bfloat4*)w_t + (size_t)e * H4;
+    \\float acc[S];
+    \\for (uint r = 0u; r < S; r++) acc[r] = 0.0f;
+    \\for (uint i = tid; i < H4; i += TGS) {
+    \\  const float4 wv = float4(w4[i]);
+    \\  for (uint r = 0u; r < S; r++) {
+    \\    acc[r] += dot(float4(x4[(size_t)r * H4 + i]), wv);
+    \\  }
+    \\}
+    \\for (uint r = 0u; r < S; r++) {
+    \\  const float s = simd_sum(acc[r]);
+    \\  if (thread_index_in_simdgroup == 0u) tg_sum[simdgroup_index_in_threadgroup] = s;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (simdgroup_index_in_threadgroup == 0u) {
+    \\    const float v = (thread_index_in_simdgroup < 4u) ? tg_sum[thread_index_in_simdgroup] : 0.0f;
+    \\    const float res = simd_sum(v);
+    \\    if (thread_index_in_simdgroup == 0u) out[(size_t)r * uint(EXPERTS) + e] = res;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
+const RouterMrKey = struct { h: c_int, e: c_int, s: c_int };
+
+const RouterMrCfgCache = struct {
+    const cap = 32;
+    keys: [cap]?RouterMrKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const RouterMrCfgCache, key: RouterMrKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.h == key.h and v.e == key.e and v.s == key.s) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *RouterMrCfgCache, key: RouterMrKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var router_mr_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var router_mr_cfgs: RouterMrCfgCache = .{};
+
+fn ergoRouterBf16Mr(g: *Graph, x: Array, w_t: Array, s_rows: c_int, hidden: c_int, experts: c_int) !Array {
+    const key: RouterMrKey = .{ .h = hidden, .e = experts, .s = s_rows };
+    const cfg = router_mr_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_sh = [_]c_int{ 1, s_rows, experts };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, experts * 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EXPERTS", experts));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ROWS", s_rows));
+        router_mr_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "x", "w_t" };
+    const outs = [_][*:0]const u8{"out"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(
+        &router_mr_kernel,
+        "ergo_router_bf16_mr",
+        &ins,
+        &outs,
+        ERGO_ROUTER_BF16_MR_SOURCE,
+        "",
+    );
+    const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ x, w_t }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);

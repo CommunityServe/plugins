@@ -492,9 +492,13 @@ fn loadRouter(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32, expe
         return error.InvalidRouterShape;
     var g = Graph.init(gpa, r.s);
     defer g.deinit();
-    const f32_w = try g.astype(raw, .float32);
-    try ops.eval(f32_w);
-    const owned = g.escape(f32_w);
+    // Preserve native BF16 transposed `[E, H]` (saves 252 MiB/rank & 2x router DRAM BW with FP32 dot accumulation).
+    const out_w = if (ops.dtype(raw) == .bfloat16)
+        try g.contiguous(try g.transpose(raw, &.{ 1, 0 }))
+    else
+        try g.contiguous(try g.astype(raw, .float32));
+    try ops.eval(out_w);
+    const owned = g.escape(out_w);
     errdefer _ = mlx.mlx_array_free(owned);
     try o.own(owned);
     return owned;
@@ -1065,8 +1069,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     var r = try sup.Reader.open(ctx);
     if (c.is_exl3 and !mlx.streamIsGpu(r.s)) return error.MetalOnly;
 
-    // Bound MLX's Metal buffer pool BEFORE loading layers so TP2 never hoards 8 GiB of freed staging buffers.
-    const cache_limit_mb: ?u64 = envU64("ERGO_CACHE_LIMIT_MB") orelse if (tp and tp_size == 2 and c.is_exl3) @as(u64, 1024) else null;
+    // Bound MLX's Metal buffer pool BEFORE loading layers so TP2 never hoards GiB of freed staging buffers.
+    const cache_limit_mb: ?u64 = envU64("ERGO_CACHE_LIMIT_MB") orelse if (tp and tp_size == 2 and c.is_exl3) @as(u64, 256) else null;
     if (cache_limit_mb) |mb| {
         var old_cap: usize = 0;
         _ = mlx.mlx_set_cache_limit(&old_cap, @intCast(mb * 1024 * 1024));
