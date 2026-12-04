@@ -28,6 +28,9 @@ M5-class GPUs (NAX) only; any other GPU is refused by name at load. MTP needs ml
 - The prefix cache's snapshots (src/cache/aux.zig: KV, recurrent state with the QSA history, the head's history) go to
   the server's disk tier with `--prefix-cache-disk`, and at exit within `--shutdown-persist-secs`, in
   src/cache/codec.zig's form; a later prompt, after a restart too, restores from there as it would from RAM.
+- The server's process state is never copied: the copies import `Shared`, system.zig and lane_qmm.zig from the kit,
+  whose cells a dylib binds to the server's one storage, and the copied built-in's own state is plain vars (the
+  sync's OWN_STATE).
 
 ## Measured
 
