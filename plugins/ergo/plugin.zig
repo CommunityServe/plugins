@@ -174,7 +174,7 @@ pub const DiskEmbed = struct {
             try preadAll(d.fd, std.mem.sliceAsBytes(dst), d.base_off + @as(u64, tok) * row_b);
         } else {
             const row_b: u64 = @as(u64, h) * 2;
-            var raw = try gpa.alloc(u16, h);
+            const raw = try gpa.alloc(u16, h);
             defer gpa.free(raw);
             try preadAll(d.fd, std.mem.sliceAsBytes(raw), d.base_off + @as(u64, tok) * row_b);
             for (raw, dst) |b16, *f| f.* = @bitCast(@as(u32, b16) << 16);
