@@ -1284,8 +1284,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         } else blk: {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
             const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
-            const want_tm = envBool("ERGO_EXL3_TILE_MAJOR") orelse true;
-            const use_ep = c.is_exl3 and tp and (c.num_experts % tp_size == 0) and (envBool("ERGO_EXPERT_PARALLEL") orelse true);
+            const ep_cand = c.is_exl3 and tp and (c.num_experts % tp_size == 0) and
+                (c.num_experts / tp_size <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS) and
+                sushi_exl3.kernels.gemmWindowAligned() and
+                c.hidden_size >= 128 and (c.hidden_size % 128 == 0) and (c.moe_intermediate_size % 128 == 0) and
+                c.num_experts_per_tok >= 1 and c.num_experts_per_tok <= 16 and
+                sushi_exl3.kernels.oneRowCoopServes(@intCast(c.hidden_size / 16), @intCast(c.moe_intermediate_size / 16)) and
+                sushi_exl3.kernels.oneRowCoopServes(@intCast(c.moe_intermediate_size / 16), @intCast(c.hidden_size / 16));
+            const use_ep = ep_cand and (envBool("ERGO_EXPERT_PARALLEL") orelse true);
+            const local_inter: u32 = if (use_ep) c.moe_intermediate_size else c.moe_intermediate_size / tp_size;
+            const can_tm = c.is_exl3 and (c.hidden_size % 128 == 0) and (local_inter % 128 == 0) and
+                sushi_exl3.kernels.oneRowCoopServes(@intCast(c.hidden_size / 16), @intCast(local_inter / 16)) and
+                sushi_exl3.kernels.oneRowCoopServes(@intCast(local_inter / 16), @intCast(c.hidden_size / 16));
+            const want_tm = can_tm and (envBool("ERGO_EXL3_TILE_MAJOR") orelse true);
             const ep_local: u32 = if (use_ep) c.num_experts / tp_size else c.num_experts;
             const ep_start: c_int = if (use_ep) @intCast(tp_rank * ep_local) else 0;
             const experts_bank: mlp.Moe.Experts = if (c.is_exl3) blk_exl3: {

@@ -143,9 +143,10 @@ pub const Moe = struct {
                     else
                         flat_u32;
                     const x_in = try g.reshape(x, &.{H});
-                    const use_one_row = is_ep or eb.tile_major or (sup.exl3OneRowEnabled() and
-                        sushi_exl3.kernels.oneRowCoopServes(@divExact(H, 16), @divExact(w.inter, 16)) and
-                        sushi_exl3.kernels.oneRowCoopServes(@divExact(w.inter, 16), @divExact(H, 16)));
+                    const can_one_row = sushi_exl3.kernels.oneRowCoopServes(@divExact(H, 16), @divExact(w.inter, 16)) and
+                        sushi_exl3.kernels.oneRowCoopServes(@divExact(w.inter, 16), @divExact(H, 16));
+                    const use_one_row = (is_ep or eb.tile_major or sup.exl3OneRowEnabled()) and can_one_row;
+                    if (is_ep and !use_one_row) return error.InvalidExl3Shape;
                     const prep_up = try g.adopt(if (use_one_row)
                         try ergoPrepareLane(g.s, x_in, eb.up.suh, slots_use, H, total, ep_lim)
                     else
@@ -178,7 +179,8 @@ pub const Moe = struct {
                     const win_experts: c_int = if (is_ep) w.ep_count else w.experts;
                     const win: c_int = if (bs <= 16) 16 else sushi_exl3.kernels.gemmWindowRows();
                     const aligned = sushi_exl3.kernels.gemmWindowAligned();
-                    const use_gpu_win = is_ep or (aligned and win_experts > 0 and win_experts <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS);
+                    const use_gpu_win = aligned and win_experts > 0 and win_experts <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS;
+                    if (is_ep and !use_gpu_win) return error.InvalidExl3Shape;
                     if (use_gpu_win) {
                         const order = try g.argsort(slots_src, 0);
                         const order_i = if (ops.dtype(order) == .int32) order else try g.astype(order, .int32);
@@ -249,7 +251,7 @@ pub const Moe = struct {
                 sel_u32,
                 scores,
                 inv_u32,
-                S,
+                bs,
                 H,
                 K,
                 w.ep_count,
@@ -266,7 +268,8 @@ pub const Moe = struct {
                 sh_raw = try g.reshape(try g.sliceAxis(summed, 0, bs, 2 * bs), &.{ B, S, H });
             }
             const sh_down = try g.astype(try g.rmsNorm(try g.astype(sh_raw, .float32), w.shared_norm, c.shared.eps), dt);
-            return parent.keep(try g.add(try g.reshape(routed_local, &.{ B, S, H }), sh_down));
+            const routed_out = if (ops.dtype(routed_local) == dt) routed_local else try g.astype(routed_local, dt);
+            return parent.keep(try g.add(try g.reshape(routed_out, &.{ B, S, H }), sh_down));
         }
 
         if (w.dist) |d| {
