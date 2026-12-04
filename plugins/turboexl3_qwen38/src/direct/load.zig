@@ -1442,3 +1442,85 @@ test "direct load: a trellis n-gram table takes its per-head bias from the map, 
     try testing.expectError(error.NgramTableHeader, trellisHeadBias(&table, &w, 3));
 }
 
+
+/// The function type a vtable field points at: mlx-c's fields are optional pointers as translate-c writes them.
+fn calleeOf(comptime T: type) type {
+    const P = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        else => T,
+    };
+    return @typeInfo(P).pointer.child;
+}
+
+test "direct load: the nocache reader's callbacks have the kit's mlx_io_vtable types" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    // mlx-c 0.8.0 checks what `read`, `read_at_offset` and `write` return (the bytes moved) and `seek` (its status):
+    // a callback typed apart from the kit's header hands it whatever is in the return register.
+    const Header = mlx.c.mlx_io_vtable;
+    var differ: usize = 0;
+    const fields = @typeInfo(Header).@"struct";
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        const want = calleeOf(T);
+        const got = calleeOf(@FieldType(@TypeOf(nocache.vtable), name));
+        if (want != got) {
+            std.debug.print("mlx_io_vtable.{s}: the kit's header has {s}, the nocache reader {s}\n", .{ name, @typeName(want), @typeName(got) });
+            differ += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), differ);
+}
+
+test "direct load: the nocache reader loads a safetensors file byte-identical to MLX's own reader" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    // Odd sizes put every tensor off a page boundary; the big one spans two stages.
+    const sizes = [_]usize{ 3, 5000, nocache.stage_bytes + 4099, 77 };
+    var hdr: std.Io.Writer.Allocating = .init(t.allocator);
+    defer hdr.deinit();
+    try hdr.writer.writeAll("{");
+    var off: usize = 0;
+    for (sizes, 0..) |n, i| {
+        try hdr.writer.print("{s}\"t{d}\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ if (i > 0) "," else "", i, n, off, off + n });
+        off += n;
+    }
+    try hdr.writer.writeAll("}");
+    const image = try t.allocator.alloc(u8, 8 + hdr.written().len + off);
+    defer t.allocator.free(image);
+    std.mem.writeInt(u64, image[0..8], hdr.written().len, .little);
+    @memcpy(image[8..][0..hdr.written().len], hdr.written());
+    for (image[8 + hdr.written().len ..], 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+    try td.dir.writeFile(io, .{ .sub_path = "x.safetensors", .data = image });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/x.safetensors", .{dir}, 0);
+    defer t.allocator.free(path);
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var plain = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(plain);
+    var plain_meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(plain_meta);
+    try mlx.check(mlx.mlx_load_safetensors(&plain, &plain_meta, path.ptr, s));
+    var ours = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(ours);
+    var ours_meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(ours_meta);
+    try nocache.loadSafetensors(&ours, &ours_meta, path.ptr, s);
+    for (sizes, 0..) |n, i| {
+        const name = [_:0]u8{ 't', '0' + @as(u8, @intCast(i)) };
+        var a = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a);
+        var b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b);
+        try mlx.check(mlx.c.mlx_map_string_to_array_get(&a, plain, &name));
+        try mlx.check(mlx.c.mlx_map_string_to_array_get(&b, ours, &name));
+        try mlx.check(mlx.mlx_array_eval(a));
+        try mlx.check(mlx.mlx_array_eval(b));
+        try t.expectEqual(n, mlx.mlx_array_size(b));
+        try t.expectEqualSlices(u8, mlx.mlx_array_data_uint8(a).?[0..n], mlx.mlx_array_data_uint8(b).?[0..n]);
+    }
+}
