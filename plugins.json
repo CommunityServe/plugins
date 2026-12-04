@@ -1,5 +1,5 @@
 {
-  "kit": "26.11.3",
+  "kit": "26.12.1",
   "plugins": [
     {
       "name": "looped_qwen38",
