@@ -233,7 +233,6 @@ pub const Model = struct {
 
     pub fn forward(w: *const Weights, shared: *const Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {
         if (run.mode == .batched_rows) return error.BatchedRowsUnsupported;
-        sup.maybeApplyWiredOverride();
         sup.Prof.beginStep(run.rows);
         defer sup.Prof.endStep();
         var c = run.ctx(g, shared);

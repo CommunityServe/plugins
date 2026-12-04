@@ -220,28 +220,11 @@ pub fn exl3OneRowEnabled() bool {
 }
 var prof_checked = false;
 var prof_target: u32 = 0;
-var wired_override_checked = false;
-var wired_override_mb: u64 = 0;
 
 extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
 
 pub fn nowNs() u64 {
     return clock_gettime_nsec_np(8); // CLOCK_UPTIME_RAW on macOS
-}
-
-pub fn maybeApplyWiredOverride() void {
-    if (wired_override_checked) return;
-    wired_override_checked = true;
-    if (std.c.getenv("ERGO_WIRED_LIMIT_MB")) |v| {
-        const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
-        wired_override_mb = std.fmt.parseInt(u64, s, 10) catch 0;
-        if (wired_override_mb > 0) {
-            var prev: usize = 0;
-            const bytes: usize = @intCast(wired_override_mb * 1024 * 1024);
-            _ = mlx.mlx_set_wired_limit(&prev, bytes);
-            kit.log.info("[ergo] applied ERGO_WIRED_LIMIT_MB={d} (prev={d} MB)\n", .{ wired_override_mb, prev >> 20 });
-        }
-    }
 }
 
 pub const Prof = struct {

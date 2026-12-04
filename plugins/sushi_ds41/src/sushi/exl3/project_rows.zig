@@ -407,35 +407,11 @@ const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2 },
 };
 
-var rows1_mode_checked = false;
-var rows1_mode_val: u32 = 0;
-
-fn rows1Mode() u32 {
-    if (!rows1_mode_checked) {
-        rows1_mode_checked = true;
-        if (std.c.getenv("SUSHI_EXL3_ROWS1_MODE")) |v| {
-            rows1_mode_val = std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(v), " \t\r\n"), 10) catch 0;
-        }
-    }
-    return rows1_mode_val;
-}
-
 fn rowsGeometryFor(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, nax: bool) RowsGeom {
     if (nax) for (NAX_TUNED) |t| {
         if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups)
             return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .nax = true };
     };
-    if (!nax and rows == 1 and groups == 1 and in_dim >= 2048 and out_dim >= 2048 and out_dim < 65536 and @rem(out_dim, 128) == 0) {
-        const blocks = @divExact(in_dim, 128);
-        switch (rows1Mode()) {
-            1 => return .{ .tgrp = 4, .kph = 2, .nsplit = 1, .chunk = rowsChunk(in_dim, 1, 1) },
-            2 => return .{ .tgrp = 4, .kph = 4, .nsplit = 1, .chunk = rowsChunk(in_dim, 1, 1) },
-            3 => if (@rem(blocks, 2) == 0) return .{ .tgrp = 4, .kph = 2, .nsplit = 2, .chunk = rowsChunk(in_dim, 1, 2) },
-            4 => if (@rem(blocks, 2) == 0) return .{ .tgrp = 2, .kph = 4, .nsplit = 2, .chunk = rowsChunk(in_dim, 1, 2) },
-            5 => if (@rem(blocks, 4) == 0) return .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = rowsChunk(in_dim, 1, 4) },
-            else => {},
-        }
-    }
     if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax };
     const blocks = @divExact(in_dim, 128);
     const tgs = groups * @divExact(out_dim, @as(c_int, if (nax) 128 else 32));
