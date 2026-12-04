@@ -100,7 +100,7 @@ pub const DiskEmbed = struct {
         const a = arena.allocator();
 
         // Find which safetensors shard owns `tok_embeddings.weight`.
-        var shard_name: []const u8 = "model.safetensors";
+        var indexed_shard: ?[]const u8 = null;
         const idx_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors.index.json", .{model_dir}, 0);
         const idx_fd = std.c.open(idx_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
         if (idx_fd >= 0) {
@@ -114,7 +114,7 @@ pub const DiskEmbed = struct {
                             if (root.object.get("weight_map")) |wm| {
                                 if (wm == .object) {
                                     if (wm.object.get("tok_embeddings.weight")) |v| {
-                                        if (v == .string) shard_name = v.string;
+                                        if (v == .string) indexed_shard = v.string;
                                     }
                                 }
                             }
@@ -124,8 +124,17 @@ pub const DiskEmbed = struct {
             }
         }
 
-        const shard_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ model_dir, shard_name }, 0);
-        const fd = std.c.open(shard_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+        const candidates = [_]?[]const u8{ indexed_shard, "top.safetensors", "model.safetensors" };
+        var fd: std.c.fd_t = -1;
+        for (candidates) |cand_opt| {
+            const cname = cand_opt orelse continue;
+            const shard_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ model_dir, cname }, 0);
+            const try_fd = std.c.open(shard_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (try_fd >= 0) {
+                fd = try_fd;
+                break;
+            }
+        }
         if (fd < 0) return null;
         errdefer _ = std.c.close(fd);
 
