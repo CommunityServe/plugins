@@ -22,8 +22,10 @@ The rewrites:
   (the host's, through `Host.format_claimant`), the bases' root (the kit's blocks) and the accelerator registry (this
   plugin's own accelerator, src/fast/);
 - `MLX_SERVE_INKLING2_<X>` becomes `INKLING2_FAST_<X>`, so the switches are this plugin's options and never the
-  in-tree runner's variables; the `Shared` state names likewise; the gather's kernel names become the plugin's own,
-  so its text never meets the server's kernel of the same name;
+  in-tree runner's variables; the gather's kernel names become the plugin's own, so its text never meets the server's
+  kernel of the same name;
+- the runner's own `Shared` state (an `inkling2_` cell) becomes this plugin's plain state (src/shims/state.zig): a kit
+  dylib binds every `Shared` to the server's cell of that name, and the server has none of the runner's;
 - imports of the dropped tests are removed.
 """
 import os, posixpath, re, subprocess, sys
@@ -108,7 +110,8 @@ BLOCK = re.compile(r'^src/sdk/blocks/([a-z_0-9]+)/([a-z_0-9]+)\.zig$')
 BASES_BLOCK = re.compile(r'^src/sdk/bases/blocks/([a-z_0-9]+)\.zig$')
 IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)(\.source\b)?')
 RENAMES = [('MLX_SERVE_INKLING2_', 'INKLING2_FAST_'), ('"msv_gqmm_', '"msv_ink2f_gqmm_')]
-SHARED = re.compile(r'(Shared(?:ThreadLocal)?\([^,]+,\s*")inkling2_')
+SHARED = re.compile(r'@import\("mlx_serve"\)\.util\.shared\.Shared\(([^,]+),\s*"inkling2_(\w+)",\s*')
+SHARED_TLS = re.compile(r'SharedThreadLocal\([^,]+,\s*"inkling2_')
 DROP_LINE = re.compile(r'^\s*_ = @import\("(' + '|'.join(re.escape(d[:-4]) for d in sorted(DROPPED) if d.endswith('.zig')) + r')\.zig"\);\s*\n', re.M)
 
 def git(repo, *a):
@@ -196,7 +199,14 @@ def rewrite(text, src_path, dst_path, misses):
 def rename(text):
     for a, b in RENAMES:
         text = text.replace(a, b)
-    return SHARED.sub(r'\1inkling2_fast_', text)
+    return text
+
+def private_state(text, dst):
+    """The runner's own `Shared` cells as this plugin's plain state (`Var` in src/shims/state.zig)."""
+    if SHARED_TLS.search(text):
+        sys.exit(f'sync-inkling2: {dst} declares a SharedThreadLocal of its own: give src/shims/state.zig its form')
+    rel = posixpath.relpath('src/shims/state.zig', posixpath.dirname(dst))
+    return SHARED.sub(lambda m: f'@import("{rel}").Var({m.group(1)}, "inkling2_fast_{m.group(2)}", ', text)
 
 ENV_VAR = re.compile(r'^\s*pub const ([A-Z][A-Z0-9_]*): Var = .*;\s*$')
 
@@ -238,7 +248,7 @@ def sync(repo, rev):
         dst = DST + n[len(INK):]
         data = show(repo, sha, n)
         if n.endswith('.zig'):
-            data = rename(rewrite(data.decode(), n, dst, misses)).encode()
+            data = private_state(rename(rewrite(data.decode(), n, dst, misses)), dst).encode()
         elif n.endswith(('.txt', '.metal')):
             data = rename(data.decode()).encode()
         out[dst] = data

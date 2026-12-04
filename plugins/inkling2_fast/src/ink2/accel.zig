@@ -45,7 +45,7 @@ pub const Open = struct {
 };
 
 /// The load's opened accelerator; null = none (every site runs core's code).
-pub const current = @import("mlx_serve").util.shared.Shared(?*Open, "inkling2_fast_accel_open", null);
+pub const current = @import("../shims/state.zig").Var(?*Open, "inkling2_fast_accel_open", null);
 
 /// The accelerator that claims Inkling 2, if one is loaded.
 pub fn claimant() ?*const abi.AccelTable {

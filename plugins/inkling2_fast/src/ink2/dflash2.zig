@@ -42,7 +42,7 @@ pub const conv_norm_source = std.fmt.comptimePrint(kernelSource("kernels/norms/a
 });
 pub var dflash_conv_norm_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_conv_norm", .ins = &.{ "H", "X", "DYN", "BASE", "W", "eps" }, .outs = &.{ "H_NEW", "HN" }, .source = conv_norm_source };
 /// A GPU whose pipeline refused the conv-norm launch's threadgroup: the draft keeps the two launches.
-pub const conv_norm_refused = @import("mlx_serve").util.shared.Shared(bool, "inkling2_fast_dflash2_conv_norm_refused", false);
+pub const conv_norm_refused = @import("../shims/state.zig").Var(bool, "inkling2_fast_dflash2_conv_norm_refused", false);
 var dflash_tree_kernel: kernels.Kernel = .{ .name = "msv_inkling2_dflash_tree", .ins = &.{ "T1", "CANDS", "PROBS", "CALIB", "TEMPS", "SEEDS", "COPY_IDS", "COPY_LEN", "COPY_RATE", "STOPS", "PARAMS" }, .outs = &.{ "TOKENS", "PARENT", "TMETA", "NEXT_Q", "DRAWS", "SCORES" }, .source = kernelSource("plugins/inkling2/kernels/dflash_tree.metal") };
 
 /// One sublayer's grouped dynamic convolution: `base` `[2, kernel, hidden]` (prepare, finish) and the projection of
