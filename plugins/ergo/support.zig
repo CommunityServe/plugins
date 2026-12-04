@@ -201,8 +201,24 @@ pub fn sdpaRaw(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [:0]co
     return g.adopt(out);
 }
 
+var tp_sum_checked = false;
+var tp_sum_disabled = false;
+
+fn tpSumOff() bool {
+    if (!tp_sum_checked) {
+        tp_sum_checked = true;
+        if (std.c.getenv("ERGO_TP_SUM")) |v| {
+            const s = std.mem.span(v);
+            tp_sum_disabled = std.ascii.eqlIgnoreCase(s, "off") or std.mem.eql(u8, s, "0");
+        }
+    }
+    return tp_sum_disabled;
+}
+
 /// Elementwise all-sum across a tensor-parallel group (`abi.DistOps.all_sum`).
+/// `ERGO_TP_SUM=off` skips the collective (timing-only comm isolation, output wrong).
 pub fn allSum(g: *Graph, d: abi.DistOps, x: Array) !Array {
+    if (tpSumOff()) return x;
     var out: abi.Array = .{};
     const v = d.all_sum(d.ctx, .{ .ctx = x.ctx }, &out);
     if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
