@@ -20,7 +20,7 @@
 //! p live changes.
 
 const std = @import("std");
-/// The regions' event wait is the host's MLX shim (`sdk/weights/streamed/csrc/`), on the macOS graphs only.
+/// The regions' event wait is the host's (`HostGpu.wait`), on the macOS graphs only.
 const shimmed = @import("builtin").os.tag == .macos;
 const mlx = @import("mlx_serve").mlx;
 const scratch = @import("scratch.zig");
@@ -299,7 +299,8 @@ pub fn headsRunEnd(s: mlx.mlx_stream) !?A {
         _ = mlx.mlx_array_free(x);
     };
     errdefer _ = mlx.mlx_array_free(outs[0]);
-    if (dsv41ev_wait(&gated, n, try readyEvent(), 1, null, 0, true, s, &outs) != 0) return error.ScratchHeadsPublish;
+    const g = try scratch.hostGpu();
+    if (!g.wait(g.ctx, @ptrCast(&gated), n, try readyEvent(), 1, null, 0, true, .{ .ctx = s.ctx }, @ptrCast(&outs)).isOk()) return error.ScratchHeadsPublish;
     return outs[0];
 }
 /// The run region `run`'s reader (its `wo_a` output): the region's next writers bind it.
@@ -313,17 +314,15 @@ pub fn headsLayerEnd() void {
     ps().span_live = false;
 }
 
-/// The host's event wait (`sdk/weights/streamed/csrc/mlx_event_shim.cpp`) over an event already at 1 (scratch.zig's `publish`, with more gated
+/// The host's event wait (`HostGpu.wait`) over an event already at 1 (scratch.zig's `publish`, with more gated
 /// carriers).
-extern fn dsv41ev_create_metal(start: u64, object: *u64) i32;
-extern fn dsv41ev_wait(xs: [*]const A, n: usize, event: i32, value: u64, deps: ?[*]const A, n_deps: usize, track_inputs: bool, s: mlx.mlx_stream, outs: [*]A) c_int;
 fn readyEvent() !i32 {
     if (comptime !shimmed) return error.ScratchHeadsEvent;
     if (ps().ready_event < 0) {
-        var object: u64 = 0;
-        const id = dsv41ev_create_metal(1, &object);
-        if (id < 0) return error.ScratchHeadsEvent;
-        ps().ready_event = id;
+        const g = try scratch.hostGpu();
+        var ev: @import("mlx_serve").abi.host.Event = .{};
+        if (!g.event_metal(g.ctx, 1, &ev).isOk()) return error.ScratchHeadsEvent;
+        ps().ready_event = ev.id;
     }
     return ps().ready_event;
 }

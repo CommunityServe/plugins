@@ -33,18 +33,20 @@
 //! fresh path.
 
 const std = @import("std");
-/// The regions ride the host's MLX shims (`sdk/weights/streamed/csrc/`), which only the macOS graphs compile: elsewhere
-/// every caller takes the fresh path.
+/// The regions ride the host's `HostGpu` (its MLX shims), which only the macOS graphs build: elsewhere every caller
+/// takes the fresh path.
 const shimmed = @import("builtin").os.tag == .macos;
 const mlx = @import("mlx_serve").mlx;
+const kit_host = @import("mlx_serve").host;
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
-/// The host's C shims (`sdk/weights/streamed/csrc/mlx_alloc_shim.cpp`, `mlx_event_shim.cpp`): an evaluated array over one fresh buffer, bytes unspecified; the event wait.
-extern fn dsv41_alloc_uninit(out: *A, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
-extern fn dsv41ev_create_metal(start: u64, object: *u64) i32;
-extern fn dsv41ev_wait(xs: [*]const A, n: usize, event: i32, value: u64, deps: ?[*]const A, n_deps: usize, track_inputs: bool, s: mlx.mlx_stream, outs: [*]A) c_int;
+/// The process's `HostGpu` (the server's in a served load): `alloc_uninit` (an evaluated array over one fresh buffer,
+/// bytes unspecified) and the event wait.
+pub fn hostGpu() !*const kit_host.abi.HostGpu {
+    return (kit_host.Host.process() catch return error.ScratchHost).gpu();
+}
 
 /// An event already at 1: `publish`'s waits pass at once (only their ordering and aliasing matter).
 /// This file's process state.
@@ -59,10 +61,10 @@ pub inline fn ps() *State {
 fn readyEvent() !i32 {
     if (comptime !shimmed) return error.ScratchEvent;
     if (ps().ready_event < 0) {
-        var object: u64 = 0;
-        const id = dsv41ev_create_metal(1, &object);
-        if (id < 0) return error.ScratchEvent;
-        ps().ready_event = id;
+        const g = try hostGpu();
+        var ev: kit_host.abi.Event = .{};
+        if (!g.event_metal(g.ctx, 1, &ev).isOk()) return error.ScratchEvent;
+        ps().ready_event = ev.id;
     }
     return ps().ready_event;
 }
@@ -103,7 +105,8 @@ pub const Region = struct {
         var out = mlx.mlx_array_new();
         // The bank pool: the pool's array when its shape is the one asked (a reference, nothing allocated).
         const pooled = r.pooled.ctx != null and r.pooled_shape.ndim == shape.len and std.mem.eql(c_int, r.pooled_shape.shape[0..shape.len], shape) and r.pooled_shape.dtype == dtype;
-        if (if (pooled) mlx.mlx_array_set(&out, r.pooled) != 0 else dsv41_alloc_uninit(&out, shape.ptr, shape.len, dtype) != 0) {
+        const g = try hostGpu();
+        if (if (pooled) mlx.mlx_array_set(&out, r.pooled) != 0 else !g.alloc_uninit(g.ctx, @ptrCast(shape.ptr), shape.len, @intFromEnum(dtype), @ptrCast(&out)).isOk()) {
             _ = mlx.mlx_array_free(out);
             return error.ScratchAlloc;
         }
@@ -156,7 +159,8 @@ pub const Region = struct {
         var outs = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
         defer _ = mlx.mlx_array_free(outs[1]);
         errdefer _ = mlx.mlx_array_free(outs[0]);
-        if (dsv41ev_wait(&gated, 2, try readyEvent(), 1, null, 0, true, s, &outs) != 0) return error.ScratchPublish;
+        const g = try hostGpu();
+        if (!g.wait(g.ctx, @ptrCast(&gated), 2, try readyEvent(), 1, null, 0, true, .{ .ctx = s.ctx }, @ptrCast(&outs)).isOk()) return error.ScratchPublish;
         return outs[0];
     }
     /// The bank pool: the pool's array for the region (`ensure` takes it), a reference kept until `dropPooled`.

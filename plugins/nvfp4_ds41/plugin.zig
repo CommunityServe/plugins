@@ -3,7 +3,7 @@
 //! with this plugin's name, claim and parse (config.zig), DSpark behind the engine's served-drafter seam
 //! (src/drafter.zig: solo and group rounds, the round policy, the prompt's draft vocabulary, the lossy typical pair),
 //! the prompt passes it sizes and cuts itself (src/passes.zig, `abi.PassHooks`), and the server's GPU internals reached
-//! through its host table (src/host_shims.zig). The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>`
+//! through the process's host table (`Host.process()`). The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>`
 //! (src/ds41/levers.zig).
 
 const std = @import("std");
@@ -13,7 +13,6 @@ pub const config = @import("config.zig");
 const runner = @import("src/ds41/plugin.zig");
 const levers = @import("src/ds41/levers.zig");
 const drafter = @import("src/drafter.zig");
-const host_shims = @import("src/host_shims.zig");
 const passes = @import("src/passes.zig");
 
 /// Shown at install and in Settings.
@@ -87,7 +86,7 @@ const spec = blk: {
     break :blk s;
 };
 
-/// The copied runner's load, once the server's host table is kept for the GPU shims. A load split across Macs (a
+/// The copied runner's load, on a host whose table has `HostGpu.row_qmv`. A load split across Macs (a
 /// two-Mac pair's layers, a tensor rank) is refused by name: the engine joins only its in-tree deepseek_v41 to a cluster
 /// (`cluster/distributed.zig`), so this plugin's ranks would never hear from each other.
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
@@ -95,7 +94,14 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 serves one Mac: tensor parallel and the two-Mac pair run on mlx-serve's in-tree deepseek_v41");
         return null;
     }
-    _ = host_shims.install(ctx.host);
+    const h = kit.host.Host.of(ctx.host) catch |e| {
+        out.* = abi.Verdict.named(.unsupported, @errorName(e));
+        return null;
+    };
+    if (h.rowQmv() == null) {
+        out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 needs the server's HostGpu.row_qmv: update mlx-serve");
+        return null;
+    }
     return runner.table.load(ctx, out);
 }
 
@@ -131,9 +137,6 @@ fn beginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), rows: abi.Array
 pub const conformanceFixture = runner.conformanceFixture;
 
 test {
-    // The C symbols the copied runner calls, which the GPU tests' executable (no server) takes from this plugin's own
-    // shims; the MLX-free tests link no MLX, which the shims call.
-    if (@import("build_options").gpu_tests) _ = host_shims;
     _ = config;
     _ = runner;
     _ = drafter;

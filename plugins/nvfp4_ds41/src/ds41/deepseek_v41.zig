@@ -998,19 +998,15 @@ test "dsv41 exact: NVFP4_DS41_EXACT values" {
     try std.testing.expect(b.on and b.tail and b.engram and !b.head and !b.argmax);
 }
 
-/// The expert stream's shim's one-row-kernel launch (csrc/dsv41_row_qmv.inc), on the macOS graphs that compile the
-/// shims (as `host/plugin_host_impl.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
-/// on its own.
-const row_qmv_shim: ?type = if (builtin.os.tag == .macos) struct {
-    extern "c" fn dsv41_row_qmv(res: *A, x: A, w: A, scales: A, biases: A, group_size: c_int, bits: c_int, mode: [*:0]const u8, s: mlx.mlx_stream) c_int;
-    extern "c" fn dsv41_alloc_last_error() [*:0]const u8;
-} else null;
+/// The host's one-row-kernel launch (`HostGpu.row_qmv`), on the macOS graphs that build it; elsewhere `rowQmv`
+/// declines and exact runs each row's projection on its own.
+const row_qmv_built = builtin.os.tag == .macos;
 
 /// `l` over up to 16 rows `x` (`[M, K]`, or `[B, M, K]` against a grouped `[B, N, K']`) on MLX's own one-row kernel
 /// (csrc/dsv41_row_qmv.inc): every row bit-equal to `l.apply` of that row alone. Null where it does not apply (a dense
 /// or f32 linear, a width off the kernel's block, more rows).
 pub fn rowQmv(sc: *Scope, l: *const Lin, x: A) !?A {
-    const shim = row_qmv_shim orelse return null;
+    if (comptime !row_qmv_built) return null;
     if (l.s.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
     const mode = l.qp.mode;
     if (!((mode == .affine and l.qp.bits == 8) or (mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32))) return null;
@@ -1023,9 +1019,13 @@ pub fn rowQmv(sc: *Scope, l: *const Lin, x: A) !?A {
     const xn = mlx.mlx_array_ndim(x);
     const wn = mlx.mlx_array_ndim(l.w);
     if (!((xn == 2 and wn == 2) or (xn == 3 and wn == 3 and dim(x, 0) == dim(l.w, 0)))) return null;
+    const h = @import("mlx_serve").host.Host.process() catch return error.Dsv41RowQmv;
+    const row_qmv = h.rowQmv() orelse return error.Dsv41RowQmv;
+    const g = h.gpu();
     var o = mlx.mlx_array_new();
-    if (shim.dsv41_row_qmv(&o, x, l.w, l.s, l.b, @intCast(l.qp.group_size), @intCast(l.qp.bits), mode.cstr(), sc.s) != 0) {
-        log.warn("deepseek_v41: dsv41_row_qmv: {s}\n", .{shim.dsv41_alloc_last_error()});
+    const mode_name = std.mem.span(mode.cstr());
+    // The host logs the shim's reason.
+    if (!row_qmv(g.ctx, .{ .ctx = x.ctx }, .{ .ctx = l.w.ctx }, .{ .ctx = l.s.ctx }, .{ .ctx = l.b.ctx }, @intCast(l.qp.group_size), @intCast(l.qp.bits), .of(mode_name), .{ .ctx = sc.s.ctx }, @ptrCast(&o)).isOk()) {
         _ = mlx.mlx_array_free(o);
         return error.Dsv41RowQmv;
     }
