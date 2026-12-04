@@ -484,6 +484,20 @@ fn loadF32(r: *sup.Reader, o: *sup.Owned, full: []const u8) !Array {
     return owned;
 }
 
+fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, start: c_int, end: c_int) !Array {
+    const raw = try r.need(full);
+    defer _ = mlx.mlx_array_free(raw);
+    var g = Graph.init(gpa, r.s);
+    defer g.deinit();
+    const sliced = try g.sliceAxis(raw, 0, start, end);
+    const out = if (ops.dtype(sliced) == .float32) try g.contiguous(sliced) else try g.contiguous(try g.astype(sliced, .float32));
+    try ops.eval(out);
+    const owned = g.escape(out);
+    errdefer _ = mlx.mlx_array_free(owned);
+    try o.own(owned);
+    return owned;
+}
+
 fn loadSpherical(r: *sup.Reader, o: *sup.Owned, full: []const u8) ![2]Array {
     const scale = try r.need(full);
     defer _ = mlx.mlx_array_free(scale);
@@ -672,11 +686,11 @@ fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab_start: c_int, vocab_end: c_i
     return .{ .w = owned };
 }
 
-const Exl3ExpertShard = enum { none, out_slice, in_slice };
+const Exl3ExpertShard = enum { none, out_slice, in_slice, expert_slice };
 
 /// Loads per-expert EXL3 tensors `<base>.<e>.{trellis,suh,svh}` (`e = 0..experts-1`), bitcasts `I16 -> U16`,
-/// applies 128-aligned TP slicing when sharded, and stacks into `[E, in_local/16, out_local/16, n]`.
-/// Under TP, stacks in 32-expert batches so raw unsliced source buffers are freed incrementally.
+/// applies 128-aligned TP slicing or EP expert-range slicing when sharded, and stacks into `[E_local, in_local/16, out_local/16, n]`.
+/// Under TP/EP, stacks in 32-expert batches so raw unsliced source buffers are freed incrementally.
 fn loadExl3ExpertBank(
     r: *sup.Reader,
     o: *sup.Owned,
@@ -693,6 +707,8 @@ fn loadExl3ExpertBank(
         return error.InvalidExl3Shape;
     var s0: c_int = 0;
     var s1: c_int = 0;
+    var e_start: u32 = 0;
+    var e_end: u32 = experts;
     switch (shard) {
         .none => {},
         .out_slice => {
@@ -707,6 +723,24 @@ fn loadExl3ExpertBank(
             s0 = @intCast(tp_rank * local);
             s1 = s0 + @as(c_int, @intCast(local));
         },
+        .expert_slice => {
+            if (experts % tp_size != 0) return error.InvalidExl3Slice;
+            const local_e = experts / tp_size;
+            e_start = tp_rank * local_e;
+            e_end = e_start + local_e;
+        },
+    }
+
+    var nb: [256]u8 = undefined;
+    if (shard == .expert_slice) {
+        for (0..experts) |ei| {
+            const e: u32 = @intCast(ei);
+            if (e >= e_start and e < e_end) continue;
+            for ([_][]const u8{ "trellis", "suh", "svh" }) |suf| {
+                const raw = r.src.tensor(try std.fmt.bufPrint(&nb, "{s}.{d}.{s}", .{ base, e, suf }));
+                if (raw.ctx != null) _ = r.src.releaseTensor(raw);
+            }
+        }
     }
 
     const batch_sz: u32 = if (shard == .none) experts else 32;
@@ -718,10 +752,9 @@ fn loadExl3ExpertBank(
     defer _ = mlx.mlx_vector_array_free(chunk_sv);
 
     var bank_n: c_int = 0;
-    var nb: [256]u8 = undefined;
-    var e0: u32 = 0;
-    while (e0 < experts) : (e0 += batch_sz) {
-        const e1 = @min(experts, e0 + batch_sz);
+    var e0: u32 = e_start;
+    while (e0 < e_end) : (e0 += batch_sz) {
+        const e1 = @min(e_end, e0 + batch_sz);
         {
             var bg = Graph.init(gpa, r.s);
             defer bg.deinit();
@@ -762,7 +795,7 @@ fn loadExl3ExpertBank(
                 };
 
                 const tr_sliced = switch (shard) {
-                    .none => raw_tr,
+                    .none, .expert_slice => raw_tr,
                     .out_slice => try bg.sliceAxis(raw_tr, 1, @divExact(s0, 16), @divExact(s1, 16)),
                     .in_slice => try bg.sliceAxis(raw_tr, 0, @divExact(s0, 16), @divExact(s1, 16)),
                 };
@@ -781,11 +814,11 @@ fn loadExl3ExpertBank(
                     break :blk_tm try bg.reshape(tr4, &.{ it, ot, nn });
                 } else tr_u16;
                 const su_part = switch (shard) {
-                    .none, .out_slice => su_f16,
+                    .none, .out_slice, .expert_slice => su_f16,
                     .in_slice => try bg.sliceAxis(su_f16, 0, s0, s1),
                 };
                 const sv_part = switch (shard) {
-                    .none, .in_slice => sv_f16,
+                    .none, .in_slice, .expert_slice => sv_f16,
                     .out_slice => try bg.sliceAxis(sv_f16, 0, s0, s1),
                 };
                 try mlx.check(mlx.mlx_vector_array_append_value(tr_v, tr_part));
@@ -1252,18 +1285,31 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
             const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
             const want_tm = envBool("ERGO_EXL3_TILE_MAJOR") orelse true;
+            const use_ep = c.is_exl3 and tp and (c.num_experts % tp_size == 0) and (envBool("ERGO_EXPERT_PARALLEL") orelse true);
+            const ep_local: u32 = if (use_ep) c.num_experts / tp_size else c.num_experts;
+            const ep_start: c_int = if (use_ep) @intCast(tp_rank * ep_local) else 0;
             const experts_bank: mlp.Moe.Experts = if (c.is_exl3) blk_exl3: {
-                if (global_i == 1 and want_tm) kit.log.info("[ergo] EXL3 routed experts using tile_major [OT/2, IT, 2, N] + ONE_ROW_COOP\n", .{});
+                if (global_i == 1) {
+                    if (use_ep)
+                        kit.log.info("[ergo] EXL3 routed experts using EP ({d}/{d} full-width experts, tile_major={}, 4.5x smaller all_sum)\n", .{ ep_local, c.num_experts, want_tm })
+                    else if (want_tm)
+                        kit.log.info("[ergo] EXL3 routed experts using TP tile_major [OT/2, IT, 2, N] + ONE_ROW_COOP\n", .{});
+                }
+                const up_shard: Exl3ExpertShard = if (use_ep) .expert_slice else if (tp) .out_slice else .none;
+                const dn_shard: Exl3ExpertShard = if (use_ep) .expert_slice else if (tp) .in_slice else .none;
                 break :blk_exl3 .{ .exl3 = .{
-                    .up = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) .out_slice else .none, tp_rank, tp_size, want_tm),
-                    .down = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) .in_slice else .none, tp_rank, tp_size, want_tm),
+                    .up = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, up_shard, tp_rank, tp_size, want_tm),
+                    .down = try loadExl3ExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, dn_shard, tp_rank, tp_size, want_tm),
                     .tile_major = want_tm,
                 } };
             } else .{ .mxfp4 = .{
                 .up = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up_proj", .{global_i}), c.hidden_size, c.num_experts, c.moe_intermediate_size, if (tp) @as(?c_int, 1) else null, tp_rank, tp_size),
                 .down = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size),
             } };
-            const exp_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
+            const exp_norm = if (use_ep)
+                try loadF32Slice0(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}), ep_start, ep_start + @as(c_int, @intCast(ep_local)))
+            else
+                try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
             const sh_s: c_int = blk_sh: {
                 if (!tp) break :blk_sh 0;
                 if (tp_size == 2) {
@@ -1314,7 +1360,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .shared_norm = sh_norm,
                 .top_k = @intCast(c.num_experts_per_tok),
                 .experts = @intCast(c.num_experts),
-                .inter = @intCast(c.moe_intermediate_size / tp_size),
+                .inter = @intCast(if (use_ep) c.moe_intermediate_size else c.moe_intermediate_size / tp_size),
+                .ep_start = ep_start,
+                .ep_count = if (use_ep) @intCast(ep_local) else 0,
                 .route_scale = c.moe_routed_scaling_factor,
                 .dist = dist_opt,
             } };

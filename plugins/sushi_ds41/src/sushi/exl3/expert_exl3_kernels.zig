@@ -9570,8 +9570,10 @@ pub const ONE_ROW_COOP_SOURCE: [:0]const u8 =
     \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
     \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
     \\float acc[2][8] = {};
+    \\const uint raw_eid = uint(slots[slot]);
+    \\if (raw_eid == 0xffffffffu) return;
     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
-    \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
+    \\const device uint* wp = (const device uint*)(trellis + (size_t)raw_eid * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
     \\const device half* xp = x + (size_t)slot * (size_t)(IDIM) + sg * TILE + (lane & 3u) * 4u;
     \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
     \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {

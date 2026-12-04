@@ -67,6 +67,9 @@ pub const Moe = struct {
         top_k: c_int,
         experts: c_int,
         inter: c_int,
+        /// Expert-parallel range `[ep_start, ep_start + ep_count)` when `ep_count > 0`; 0 = TP/non-EP.
+        ep_start: c_int = 0,
+        ep_count: c_int = 0,
         route_scale: f32,
         /// Tensor-parallel collective table when sharded across ranks (`world_size > 1`); null otherwise.
         dist: ?abi.DistOps = null,
@@ -131,44 +134,59 @@ pub const Moe = struct {
             .exl3 => |eb| {
                 sushi_exl3.kernels.setDecodeParams(.mul1);
                 const tile_order: sushi_exl3.kernels.TileOrder = if (eb.tile_major) .tile_major else .pack;
+                const is_ep = w.ep_count > 0;
+                const ep_lim: c_int = if (is_ep) w.ep_count else 0x7fffffff;
                 if (bs == 1) {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
+                    const slots_use = if (is_ep)
+                        try ergoEpMapSlots(g, flat_u32, total, w.ep_start, w.ep_count, 0xffffffff)
+                    else
+                        flat_u32;
                     const x_in = try g.reshape(x, &.{H});
-                    const use_one_row = eb.tile_major or (sup.exl3OneRowEnabled() and
+                    const use_one_row = is_ep or eb.tile_major or (sup.exl3OneRowEnabled() and
                         sushi_exl3.kernels.oneRowCoopServes(@divExact(H, 16), @divExact(w.inter, 16)) and
                         sushi_exl3.kernels.oneRowCoopServes(@divExact(w.inter, 16), @divExact(H, 16)));
                     const prep_up = try g.adopt(if (use_one_row)
-                        try ergoPrepareLane(g.s, x_in, eb.up.suh, flat_u32, H, total)
+                        try ergoPrepareLane(g.s, x_in, eb.up.suh, slots_use, H, total, ep_lim)
                     else
-                        try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
+                        try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, slots_use));
                     sup.Prof.mark(.routed_prep, prep_up);
                     const up_inner = try g.adopt(if (use_one_row)
-                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_up, eb.up.trellis, flat_u32, true, tile_order)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_up, eb.up.trellis, slots_use, true, tile_order)
                     else
-                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
+                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, slots_use));
                     sup.Prof.mark(.routed_up, up_inner);
-                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total, use_one_row));
+                    const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, slots_use, w.inter, total, use_one_row, ep_lim));
                     sup.Prof.mark(.routed_brg, prep_down);
                     const down_inner = try g.adopt(if (use_one_row)
-                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_down, eb.down.trellis, flat_u32, true, tile_order)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_down, eb.down.trellis, slots_use, true, tile_order)
                     else
-                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
+                        try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, slots_use));
                     sup.Prof.mark(.routed_dn, down_inner);
-                    down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, flat_u32, dt));
+                    down_raw = try g.adopt(if (is_ep)
+                        try ergoFinishEp(g.s, down_inner, eb.down.svh, slots_use, H, total, ep_lim)
+                    else
+                        try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, slots_use, dt));
                     sup.Prof.mark(.routed_fin, down_raw);
+                    if (is_ep) norm_sel = slots_use;
                 } else {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
+                    const slots_src = if (is_ep)
+                        try ergoEpMapSlots(g, flat_u32, total, w.ep_start, w.ep_count, @intCast(w.ep_count))
+                    else
+                        flat_u32;
+                    const win_experts: c_int = if (is_ep) w.ep_count else w.experts;
                     const win: c_int = if (bs <= 16) 16 else sushi_exl3.kernels.gemmWindowRows();
                     const aligned = sushi_exl3.kernels.gemmWindowAligned();
-                    const use_gpu_win = aligned and w.experts > 0 and w.experts <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS;
+                    const use_gpu_win = is_ep or (aligned and win_experts > 0 and win_experts <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS);
                     if (use_gpu_win) {
-                        const order = try g.argsort(flat, 0);
+                        const order = try g.argsort(slots_src, 0);
                         const order_i = if (ops.dtype(order) == .int32) order else try g.astype(order, .int32);
-                        const sorted_u32 = try g.take(flat_u32, order, 0);
+                        const sorted_u32 = try g.take(slots_src, order, 0);
                         const lhs = try g.call(mlx.mlx_floor_divide, .{ order_i, try g.adopt(mlx.mlx_array_new_int(K)) });
                         const x_flat = try g.reshape(x, &.{ bs, H });
                         const x_rep_2d = try g.take(x_flat, lhs, 0);
-                        const gpu_meta = try sushi_exl3.sorted_windows.buildGpuWindowTable(g.s, sorted_u32, order_i, total, win, w.experts);
+                        const gpu_meta = try sushi_exl3.sorted_windows.buildGpuWindowTable(g.s, sorted_u32, order_i, total, win, win_experts);
                         defer _ = mlx.mlx_array_free(gpu_meta.table.starts);
                         defer _ = mlx.mlx_array_free(gpu_meta.table.nlives);
                         const inv = try g.adopt(gpu_meta.inverse);
@@ -177,11 +195,17 @@ pub const Moe = struct {
                             .nlives = gpu_meta.table.nlives,
                             .nwin = @min(gpu_meta.table.nwin, total),
                         };
-                        const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
+                        const prep_up = try g.adopt(if (is_ep)
+                            try ergoPrepare2dEp(g.s, x_rep_2d, eb.up.suh, sorted_u32, H, total, ep_lim)
+                        else
+                            try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
                         const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_up, eb.up.trellis, sorted_u32, win, true, tab, tile_order));
-                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false, ep_lim));
                         const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_down, eb.down.trellis, sorted_u32, win, true, tab, tile_order));
-                        down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
+                        down_raw = try g.adopt(if (is_ep)
+                            try ergoFinishEp(g.s, down_inner, eb.down.svh, sorted_u32, H, total, ep_lim)
+                        else
+                            try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
                         norm_sel = sorted_u32;
                         inv_opt = inv;
                     } else {
@@ -194,7 +218,7 @@ pub const Moe = struct {
                         defer _ = mlx.mlx_array_free(tab.nlives);
                         const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_rep_2d, eb.up.suh, sorted_u32));
                         const up_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_up, eb.up.trellis, sorted_u32, win, aligned, tab, tile_order));
-                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false));
+                        const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, sorted_u32, w.inter, total, false, ep_lim));
                         const down_inner = try g.adopt(try sushi_exl3.kernels.innerGemmSortedTableOrdered(g.s, prep_down, eb.down.trellis, sorted_u32, win, aligned, tab, tile_order));
                         down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, sorted_u32, dt));
                         norm_sel = pack.sorted;
@@ -209,6 +233,41 @@ pub const Moe = struct {
         sup.Prof.mark(.shared_up, sh_act);
         var sh_raw = try w.shared_down.forward(g, sh_act);
         sup.Prof.mark(.shared_dn, sh_raw);
+
+        if (w.ep_count > 0) {
+            // Expert-parallel path: each rank reduces its local full-width experts BEFORE all_sum,
+            // packing only [routed_local (bs, H), sh_raw (bs, H)] = [2*bs, H] (4.5x smaller RDMA).
+            const sel_u32 = if (ops.dtype(norm_sel) == .uint32) norm_sel else try g.astype(norm_sel, .uint32);
+            const inv_u32 = if (inv_opt) |inv|
+                (if (ops.dtype(inv) == .uint32) inv else try g.astype(inv, .uint32))
+            else
+                sel_u32;
+            var routed_local = try ergoEpRoutedSumFused(
+                g,
+                down_raw,
+                w.expert_output_norm,
+                sel_u32,
+                scores,
+                inv_u32,
+                S,
+                H,
+                K,
+                w.ep_count,
+                inv_opt != null,
+                c.shared.eps,
+            );
+            sup.Prof.mark(.moe_epil, routed_local);
+            if (w.dist) |d| {
+                const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
+                const packed_in = try g.concat(&.{ routed_local, sh_2d }, 0);
+                const summed = try sup.allSum(g, d, packed_in);
+                sup.Prof.mark(.moe_allsum, summed);
+                routed_local = try g.sliceAxis(summed, 0, 0, bs);
+                sh_raw = try g.reshape(try g.sliceAxis(summed, 0, bs, 2 * bs), &.{ B, S, H });
+            }
+            const sh_down = try g.astype(try g.rmsNorm(try g.astype(sh_raw, .float32), w.shared_norm, c.shared.eps), dt);
+            return parent.keep(try g.add(try g.reshape(routed_local, &.{ B, S, H }), sh_down));
+        }
 
         if (w.dist) |d| {
             const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
@@ -291,6 +350,7 @@ const ERGO_EXL3_RELU2_BRIDGE_SOURCE: [:0]const u8 =
     \\uint slot = uint(threadgroup_position_in_grid.y);
     \\ushort lane = thread_index_in_simdgroup;
     \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(E_LIM)) return;
     \\const uint base = block * 128u;
     \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
@@ -345,17 +405,17 @@ const ERGO_EXL3_RELU2_BRIDGE_SOURCE: [:0]const u8 =
     \\y[xb + lane + 96u] = half((s1 - s3) * sc);
 ;
 
-const BridgeKey = struct { dim: c_int, nslots: c_int };
+const BridgeKey = struct { dim: c_int, nslots: c_int, ep_lim: c_int };
 
 const BridgeCfgCache = struct {
-    const cap = 16;
+    const cap = 32;
     keys: [cap]?BridgeKey = @splat(null),
     cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
     next: usize = 0,
 
     fn get(self: *const BridgeCfgCache, key: BridgeKey) ?mlx.mlx_fast_metal_kernel_config {
         for (self.keys, 0..) |k, i| {
-            if (k) |v| if (v.dim == key.dim and v.nslots == key.nslots) return self.cfgs[i];
+            if (k) |v| if (v.dim == key.dim and v.nslots == key.nslots and v.ep_lim == key.ep_lim) return self.cfgs[i];
         }
         return null;
     }
@@ -373,6 +433,7 @@ const ERGO_PREPARE_LANE_SOURCE: [:0]const u8 =
     \\uint slot = uint(threadgroup_position_in_grid.y);
     \\ushort lane = thread_index_in_simdgroup;
     \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(E_LIM)) return;
     \\const uint base = block * 128u;
     \\const size_t yb = (size_t)slot * (size_t)(DIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
@@ -409,6 +470,7 @@ const ERGO_EXL3_RELU2_BRIDGE_LANE_SOURCE: [:0]const u8 =
     \\uint slot = uint(threadgroup_position_in_grid.y);
     \\ushort lane = thread_index_in_simdgroup;
     \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(E_LIM)) return;
     \\const uint base = block * 128u;
     \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
@@ -470,9 +532,9 @@ var relu2_bridge_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var relu2_bridge_lane_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var relu2_bridge_cfgs: BridgeCfgCache = .{};
 
-fn ergoPrepareLane(s: mlx.mlx_stream, x_in: Array, suh: Array, slots: Array, dim: c_int, nslots: c_int) !Array {
+fn ergoPrepareLane(s: mlx.mlx_stream, x_in: Array, suh: Array, slots: Array, dim: c_int, nslots: c_int, ep_lim: c_int) !Array {
     if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
-    const key: BridgeKey = .{ .dim = dim, .nslots = nslots };
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots, .ep_lim = ep_lim };
     const cfg = prepare_lane_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -481,6 +543,7 @@ fn ergoPrepareLane(s: mlx.mlx_stream, x_in: Array, suh: Array, slots: Array, dim
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E_LIM", ep_lim));
         prepare_lane_cfgs.put(key, c);
         break :blk c;
     };
@@ -511,9 +574,10 @@ fn ergoExl3Relu2Bridge(
     dim: c_int,
     nslots: c_int,
     lane_order: bool,
+    ep_lim: c_int,
 ) !Array {
     if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
-    const key: BridgeKey = .{ .dim = dim, .nslots = nslots };
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots, .ep_lim = ep_lim };
     const cfg = relu2_bridge_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -522,6 +586,7 @@ fn ergoExl3Relu2Bridge(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E_LIM", ep_lim));
         relu2_bridge_cfgs.put(key, c);
         break :blk c;
     };
@@ -807,6 +872,319 @@ fn ergoRouterBf16Mr(g: *Graph, x: Array, w_t: Array, s_rows: c_int, hidden: c_in
         "",
     );
     const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ x, w_t }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return g.adopt(out);
+}
+
+const ERGO_EP_MAP_SLOTS_SOURCE: [:0]const u8 =
+    \\uint i = uint(thread_position_in_grid.x);
+    \\const uint e = uint(slots[i]);
+    \\const uint s = uint(params[0]);
+    \\const uint n = uint(params[1]);
+    \\out[i] = (e >= s && e < s + n) ? (e - s) : uint(params[2]);
+;
+
+const EpMapKey = struct { n: c_int };
+const EpMapCfgCache = struct {
+    const cap = 32;
+    keys: [cap]?EpMapKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const EpMapCfgCache, key: EpMapKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.n == key.n) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *EpMapCfgCache, key: EpMapKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var ep_map_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var ep_map_cfgs: EpMapCfgCache = .{};
+
+fn ergoEpMapSlots(g: *Graph, flat_u32: Array, total: c_int, ep_start: c_int, ep_count: c_int, sentinel: u32) !Array {
+    const key: EpMapKey = .{ .n = total };
+    const cfg = ep_map_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_sh = [_]c_int{total};
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 1, .uint32));
+        const tg: c_int = @min(total, 256);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+        ep_map_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "slots", "params" };
+    const outs = [_][*:0]const u8{"out"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(&ep_map_kernel, "ergo_ep_map_slots", &ins, &outs, ERGO_EP_MAP_SLOTS_SOURCE, "");
+    const params_data = [_]u32{ @intCast(ep_start), @intCast(ep_count), sentinel };
+    const params_arr = try g.fromSlice(u32, &params_data, &.{3});
+    const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ flat_u32, params_arr }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return g.adopt(out);
+}
+
+const ERGO_PREPARE_2D_EP_SOURCE: [:0]const u8 =
+    \\uint block = uint(threadgroup_position_in_grid.x);
+    \\uint slot = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(E_LIM)) return;
+    \\const uint base = block * 128u;
+    \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
+    \\float4 v = float4(
+    \\  float(x[xb + lane]) * float(suh[sb + lane]),
+    \\  float(x[xb + lane + 32u]) * float(suh[sb + lane + 32u]),
+    \\  float(x[xb + lane + 64u]) * float(suh[sb + lane + 64u]),
+    \\  float(x[xb + lane + 96u]) * float(suh[sb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\const float s0 = v.x + v.y;
+    \\const float s1 = v.x - v.y;
+    \\const float s2 = v.z + v.w;
+    \\const float s3 = v.z - v.w;
+    \\const float sc = 0.08838834764831845f;
+    \\y[xb + lane] = half((s0 + s2) * sc);
+    \\y[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\y[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\y[xb + lane + 96u] = half((s1 - s3) * sc);
+;
+
+var prepare_2d_ep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var prepare_2d_ep_cfgs: BridgeCfgCache = .{};
+
+fn ergoPrepare2dEp(s: mlx.mlx_stream, x_2d: Array, suh: Array, slots: Array, dim: c_int, nslots: c_int, ep_lim: c_int) !Array {
+    if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots, .ep_lim = ep_lim };
+    const cfg = prepare_2d_ep_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = [_]c_int{ nslots, dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E_LIM", ep_lim));
+        prepare_2d_ep_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "x", "suh", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(&prepare_2d_ep_kernel, "ergo_exl3_prepare_2d_ep", &ins, &outs, ERGO_PREPARE_2D_EP_SOURCE, "");
+    const ov = try sushi_exl3.kernels.applyOuts(s, kernel, &.{ x_2d, suh, slots }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+const ERGO_FINISH_EP_SOURCE: [:0]const u8 =
+    \\uint block = uint(threadgroup_position_in_grid.x);
+    \\uint slot = uint(threadgroup_position_in_grid.y);
+    \\ushort lane = thread_index_in_simdgroup;
+    \\const uint eid = uint(slots[slot]);
+    \\if (eid >= uint(E_LIM)) return;
+    \\const uint base = block * 128u;
+    \\const size_t xb = (size_t)slot * (size_t)(DIM) + base;
+    \\const size_t sb = (size_t)eid * (size_t)(DIM) + base;
+    \\float4 v = float4(
+    \\  float(inner[xb + lane]),
+    \\  float(inner[xb + lane + 32u]),
+    \\  float(inner[xb + lane + 64u]),
+    \\  float(inner[xb + lane + 96u]));
+    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const bool lower = (lane & bit) == 0u;
+    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\}
+    \\const float s0 = v.x + v.y;
+    \\const float s1 = v.x - v.y;
+    \\const float s2 = v.z + v.w;
+    \\const float s3 = v.z - v.w;
+    \\const float sc = 0.08838834764831845f;
+    \\y[xb + lane] = bfloat((s0 + s2) * sc * float(svh[sb + lane]));
+    \\y[xb + lane + 32u] = bfloat((s1 + s3) * sc * float(svh[sb + lane + 32u]));
+    \\y[xb + lane + 64u] = bfloat((s0 - s2) * sc * float(svh[sb + lane + 64u]));
+    \\y[xb + lane + 96u] = bfloat((s1 - s3) * sc * float(svh[sb + lane + 96u]));
+;
+
+var finish_ep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var finish_ep_cfgs: BridgeCfgCache = .{};
+
+fn ergoFinishEp(s: mlx.mlx_stream, inner: Array, svh: Array, slots: Array, dim: c_int, nslots: c_int, ep_lim: c_int) !Array {
+    if (dim <= 0 or @rem(dim, 128) != 0 or nslots <= 0) return error.InvalidExl3Shape;
+    const key: BridgeKey = .{ .dim = dim, .nslots = nslots, .ep_lim = ep_lim };
+    const cfg = finish_ep_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = [_]c_int{ nslots, dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * @divExact(dim, 128), nslots, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E_LIM", ep_lim));
+        finish_ep_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "inner", "svh", "slots" };
+    const outs = [_][*:0]const u8{"y"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(&finish_ep_kernel, "ergo_exl3_finish_ep_bf16", &ins, &outs, ERGO_FINISH_EP_SOURCE, "");
+    const ov = try sushi_exl3.kernels.applyOuts(s, kernel, &.{ inner, svh, slots }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+/// Fused EP local routed reduction: for each row, applies FP32 per-expert RMSNorm + weighted sum
+/// ONLY over local experts (`eid < E_LOCAL`), outputting `[S, H]` BF16 ready for `[2*S, H]` all_sum.
+const ERGO_EP_ROUTED_SUM_SOURCE: [:0]const u8 =
+    \\uint row = uint(threadgroup_position_in_grid.x);
+    \\uint tid = uint(thread_index_in_threadgroup);
+    \\constexpr uint H = uint(HIDDEN);
+    \\constexpr uint H4 = H / 4u;
+    \\constexpr uint K = uint(TOP_K);
+    \\constexpr uint EL = uint(E_LOCAL);
+    \\constexpr uint TGS = 256u;
+    \\threadgroup float tg_sum[8];
+    \\threadgroup float inv_r[K];
+    \\threadgroup uint eids[K];
+    \\threadgroup uint src_idx[K];
+    \\threadgroup float wts[K];
+    \\if (tid < K) {
+    \\  const uint slot = row * K + tid;
+    \\  const uint src = (USE_INV != 0) ? uint(inv_map[slot]) : slot;
+    \\  src_idx[tid] = src;
+    \\  eids[tid] = uint(sel[src]);
+    \\  wts[tid] = float(scores[slot]);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float eps = eps_in[0];
+    \\const device bfloat4* dr4 = (const device bfloat4*)down_raw;
+    \\const device float4* en4  = (const device float4*)exp_norm;
+    \\device bfloat4* out4      = (device bfloat4*)out;
+    \\for (uint k = 0; k < K; k++) {
+    \\  if (eids[k] >= EL) continue;
+    \\  const size_t base4 = (size_t)src_idx[k] * H4;
+    \\  float sq = 0.0f;
+    \\  for (uint i = tid; i < H4; i += TGS) {
+    \\    const float4 v = float4(dr4[base4 + i]);
+    \\    sq += dot(v, v);
+    \\  }
+    \\  const float s = simd_sum(sq);
+    \\  if (thread_index_in_simdgroup == 0) tg_sum[simdgroup_index_in_threadgroup] = s;
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (simdgroup_index_in_threadgroup == 0) {
+    \\    const float x = (thread_index_in_simdgroup < 8) ? tg_sum[thread_index_in_simdgroup] : 0.0f;
+    \\    const float r = simd_sum(x);
+    \\    if (thread_index_in_simdgroup == 0) inv_r[k] = rsqrt(r * (1.0f / float(H)) + eps);
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\const size_t out_base4 = (size_t)row * H4;
+    \\for (uint i = tid; i < H4; i += TGS) {
+    \\  float4 acc = float4(0.0f);
+    \\  for (uint k = 0; k < K; k++) {
+    \\    if (eids[k] >= EL) continue;
+    \\    const float4 v = float4(dr4[(size_t)src_idx[k] * H4 + i]) * inv_r[k] * en4[(size_t)eids[k] * H4 + i];
+    \\    acc += float4(bfloat4(v)) * wts[k];
+    \\  }
+    \\  out4[out_base4 + i] = bfloat4(acc);
+    \\}
+;
+
+const EpSumKey = struct { h: c_int, k: c_int, s: c_int, el: c_int, use_inv: bool };
+const EpSumCfgCache = struct {
+    const cap = 32;
+    keys: [cap]?EpSumKey = @splat(null),
+    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
+    next: usize = 0,
+
+    fn get(self: *const EpSumCfgCache, key: EpSumKey) ?mlx.mlx_fast_metal_kernel_config {
+        for (self.keys, 0..) |k, i| {
+            if (k) |v| if (v.h == key.h and v.k == key.k and v.s == key.s and v.el == key.el and v.use_inv == key.use_inv) return self.cfgs[i];
+        }
+        return null;
+    }
+
+    fn put(self: *EpSumCfgCache, key: EpSumKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
+        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
+        self.keys[self.next] = key;
+        self.cfgs[self.next] = cfg;
+        self.next = (self.next + 1) % cap;
+    }
+};
+
+var ep_sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var ep_sum_cfgs: EpSumCfgCache = .{};
+
+fn ergoEpRoutedSumFused(
+    g: *Graph,
+    down_raw: Array,
+    exp_norm: Array,
+    sel: Array,
+    scores: Array,
+    inv_map: Array,
+    s_rows: c_int,
+    hidden: c_int,
+    top_k: c_int,
+    ep_local: c_int,
+    use_inv: bool,
+    eps: f32,
+) !Array {
+    const key: EpSumKey = .{ .h = hidden, .k = top_k, .s = s_rows, .el = ep_local, .use_inv = use_inv };
+    const cfg = ep_sum_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_sh = [_]c_int{ s_rows, hidden };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, s_rows * 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HIDDEN", hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOP_K", top_k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "E_LOCAL", ep_local));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "USE_INV", if (use_inv) 1 else 0));
+        ep_sum_cfgs.put(key, c);
+        break :blk c;
+    };
+    const ins = [_][*:0]const u8{ "down_raw", "exp_norm", "sel", "scores", "inv_map", "eps_in" };
+    const outs = [_][*:0]const u8{"out"};
+    const kernel = try sushi_exl3.kernels.getNamedKernel(&ep_sum_kernel, "ergo_ep_routed_sum", &ins, &outs, ERGO_EP_ROUTED_SUM_SOURCE, "");
+    const eps_slice = [_]f32{eps};
+    const eps_arr = try g.fromSlice(f32, &eps_slice, &.{1});
+    const ov = try sushi_exl3.kernels.applyOuts(g.s, kernel, &.{ down_raw, exp_norm, sel, scores, inv_map, eps_arr }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
