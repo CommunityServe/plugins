@@ -94,6 +94,7 @@ pub const Moe = struct {
         const r = try route(w, g, logits, dt);
         const inds = r[0];
         const scores = r[1];
+        sup.Prof.markPair(.router, inds, scores);
         const K = w.top_k;
         const bs = B * S;
         const total = bs * K;
@@ -133,10 +134,15 @@ pub const Moe = struct {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
                     const x_in = try g.reshape(x, &.{H});
                     const prep_up = try g.adopt(try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, flat_u32));
+                    sup.Prof.mark(.routed_prep, prep_up);
                     const up_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, flat_u32));
+                    sup.Prof.mark(.routed_up, up_inner);
                     const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, flat_u32, w.inter, total));
+                    sup.Prof.mark(.routed_brg, prep_down);
                     const down_inner = try g.adopt(try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, flat_u32));
+                    sup.Prof.mark(.routed_dn, down_inner);
                     down_raw = try g.adopt(try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, flat_u32, dt));
+                    sup.Prof.mark(.routed_fin, down_raw);
                 } else {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
                     const win: c_int = if (bs <= 16) 16 else sushi_exl3.kernels.gemmWindowRows();
@@ -187,12 +193,15 @@ pub const Moe = struct {
 
         const sh_up = try w.shared_up.forward(g, x);
         const sh_act = try relu2(g, sh_up);
+        sup.Prof.mark(.shared_up, sh_act);
         var sh_raw = try w.shared_down.forward(g, sh_act);
+        sup.Prof.mark(.shared_dn, sh_raw);
 
         if (w.dist) |d| {
             const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
             const packed_in = try g.concat(&.{ down_raw, sh_2d }, 0);
             const summed = try sup.allSum(g, d, packed_in);
+            sup.Prof.mark(.moe_allsum, summed);
             down_raw = try g.sliceAxis(summed, 0, 0, total);
             sh_raw = try g.reshape(try g.sliceAxis(summed, 0, total, total + bs), &.{ B, S, H });
         }
@@ -218,6 +227,7 @@ pub const Moe = struct {
                 inv_opt != null,
                 c.shared.eps,
             );
+            sup.Prof.mark(.moe_epil, out_fused);
             return parent.keep(out_fused);
         }
 

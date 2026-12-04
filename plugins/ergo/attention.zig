@@ -56,6 +56,7 @@ pub const Attention = struct {
         const dt = ops.dtype(x);
 
         const qkv_raw = try w.wqkv.forward(g, x);
+        sup.Prof.mark(.wqkv, qkv_raw);
         var q: Array = undefined;
         var k: Array = undefined;
         var v: Array = undefined;
@@ -108,6 +109,7 @@ pub const Attention = struct {
                 k = try g.mulScalar(k, w.global_qk_scale);
             }
         }
+        sup.Prof.markPair(.qkv_prep, q, k);
 
         const total_kv = offset + s;
         const sv = sliding.view(w.window, w.head_dim, total_kv, s);
@@ -157,8 +159,14 @@ pub const Attention = struct {
                 out = try sup.sdpaRaw(g, q, dv.k, dv.v, w.scale, "", .{}, false);
             }
         }
+        sup.Prof.mark(.kv_sdpa, out.?);
         const proj = try w.wo.forward(g, try g.mergeHeads(out.?));
-        if (w.dist) |d| return sup.allSum(g, d, proj);
+        sup.Prof.mark(.wo, proj);
+        if (w.dist) |d| {
+            const summed = try sup.allSum(g, d, proj);
+            sup.Prof.mark(.attn_allsum, summed);
+            return summed;
+        }
         return proj;
     }
 };

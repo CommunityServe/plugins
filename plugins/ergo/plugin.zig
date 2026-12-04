@@ -233,13 +233,20 @@ pub const Model = struct {
 
     pub fn forward(w: *const Weights, shared: *const Shared, g: *Graph, ids: Array, run: run_mod.Run) !run_mod.Out {
         if (run.mode == .batched_rows) return error.BatchedRowsUnsupported;
+        sup.maybeApplyWiredOverride();
+        sup.Prof.beginStep(run.rows);
+        defer sup.Prof.endStep();
         var c = run.ctx(g, shared);
         var memo: Memo = .{ .g = g };
         c.memo = &memo;
         const h_init = try run.input(g, try embedF32(&w.embed, g, ids), ids);
+        sup.Prof.mark(.embed, h_init);
         const h = try runLayers(w.layers, shared, g, &c, h_init, run, 0);
         const final = try preNorm(g, h, w.final_norm, shared.eps);
-        return run.finish(g, &c, final, ErgoHead, &w.head);
+        sup.Prof.mark(.prenorm, final);
+        const res = try run.finish(g, &c, final, ErgoHead, &w.head);
+        sup.Prof.mark(.lm_head, if (res.logits.ctx != null) res.logits else res.hidden);
+        return res;
     }
 };
 
@@ -262,15 +269,19 @@ fn runLayers(
         c.layer = @intCast(i);
 
         const attn_in = try preNorm(&lg, h, L.attention_norm, shared.eps);
+        sup.Prof.mark(.prenorm, attn_in);
         const attn_out = try Attention.forward(&L.attention, c, attn_in);
         const h_mid = try sphericalResidual(&lg, h, attn_out, L.post_attention_norm, L.post_attention_b, L.post_attention_r, shared.eps);
+        sup.Prof.mark(.attn_res, h_mid);
 
         const ffn_in = try preNorm(&lg, h_mid, L.ffn_norm, shared.eps);
+        sup.Prof.mark(.prenorm, ffn_in);
         const ffn_out = switch (L.mlp) {
             .dense => |*d| try mlp.DenseMlp.forward(d, c, ffn_in),
             .moe => |*mo| try mlp.Moe.forward(mo, c, ffn_in),
         };
         const h_end = try sphericalResidual(&lg, h_mid, ffn_out, L.post_ffn_norm, L.post_ffn_b, L.post_ffn_r, shared.eps);
+        sup.Prof.mark(.ffn_res, h_end);
 
         c.g = g;
         const old_h = h;
