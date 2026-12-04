@@ -10,13 +10,13 @@ const env = @import("../../env.zig");
 const lev = @import("../levers.zig");
 const log = @import("mlx_serve").log;
 
-/// The passes that left their last wide layer unwaited, one count across `-Dunits` units (pass_async_test.zig reads it).
-pub const shared_state = @import("mlx_serve").util.shared.Shared(usize, "nvfp4_ds41_pass_async", 0);
+/// The passes that left their last wide layer unwaited, one count (pass_async_test.zig reads it).
+pub var plugin_state: usize = 0;
 
 /// Whether a wide pass over `rows` rows leaves its last layer unwaited; each such pass is counted and logged.
 pub fn on(rows: usize) bool {
     if (!lev.onUnlessZero(.PROMPT_ASYNC_EVAL)) return false;
-    shared_state.get().* += 1;
+    plugin_state += 1;
     log.info(lev.line(.PROMPT_ASYNC_EVAL) ++ ": a {d}-row pass's last wide layer goes to the GPU without the host's wait\n", .{rows});
     return true;
 }

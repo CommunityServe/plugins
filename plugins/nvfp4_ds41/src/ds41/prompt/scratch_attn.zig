@@ -33,7 +33,7 @@ const none: A = .{ .ctx = null };
 pub const slots = 2;
 
 /// The ring's regions, made at a wide layer's start and kept while their shape holds; freed at the decode phase change.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     s_region: scratch.Region = .{},
     p_region: scratch.Region = .{},
@@ -62,9 +62,9 @@ const State = struct {
     run_n: usize = 0,
     ready_event: i32 = -1,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_scratch_attn", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 /// Each slot's `soff` (a `[1]` uint32: the slot's first word, the same in S and P), made with the regions.
 /// A `[1]` uint32 zeros: the `dep` of a slot's first qk (nothing read the slot yet).

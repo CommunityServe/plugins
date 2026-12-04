@@ -12,11 +12,11 @@ const dsv41 = @import("../deepseek_v41.zig");
 
 const A = mlx.mlx_array;
 
-/// The levers `settle` left serving: the last load's verdict (one model loads at a time), one copy across `-Dunits`.
+/// The levers `settle` left serving: the last load's verdict (one model loads at a time).
 const State = struct { fold: bool = true, reads: bool = true };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_fp8_codes", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// A code an mxfp8 linear holds that the levers read apart from MLX.

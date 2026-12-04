@@ -19,7 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// The LRU's bytes in MiB (`NVFP4_DS41_ENGRAM_LRU_MB`), set at load.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     lru_mb: u32 = default_mb,
     lru: Lru = .{},
@@ -27,9 +27,9 @@ const State = struct {
     pool: Pool = .{},
     early_jobs: [max_tables]Early = @splat(.{}),
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_engram_decode", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 pub const default_mb: u32 = 256;
 pub const max_mb: u32 = 16384;

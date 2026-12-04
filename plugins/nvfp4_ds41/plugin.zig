@@ -131,6 +131,9 @@ fn beginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), rows: abi.Array
 pub const conformanceFixture = runner.conformanceFixture;
 
 test {
+    // The C symbols the copied runner calls, which the GPU tests' executable (no server) takes from this plugin's own
+    // shims; the MLX-free tests link no MLX, which the shims call.
+    if (@import("build_options").gpu_tests) _ = host_shims;
     _ = config;
     _ = runner;
     _ = drafter;

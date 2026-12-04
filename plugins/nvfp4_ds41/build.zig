@@ -17,7 +17,7 @@ pub fn build(b: *std.Build) void {
     const lib = kit_build.plugin(b, .{ .name = "nvfp4_ds41" });
     const root = lib.root_module.import_table.get("plugin").?;
     const slow = b.option(bool, "slow-tests", "The wide tests at the release's 384 experts (gpu-test)") orelse false;
-    wire(b, root, slow);
+    wire(b, root, slow, false);
 
     const tests = b.addTest(.{ .name = "mlx-free-test", .root_module = root, .filters = &mlx_free_filters });
     tests.linker_allow_shlib_undefined = true;
@@ -34,11 +34,12 @@ pub fn build(b: *std.Build) void {
 
 /// The kit's expert stream's read pool, the build options the copied tests read and the kit's MLX steel headers (the
 /// copied MLX-order GEMM, src/nax/mlx_gemm/, inlines them), over `m`.
-fn wire(b: *std.Build, m: *std.Build.Module, slow: bool) void {
+fn wire(b: *std.Build, m: *std.Build.Module, slow: bool, gpu: bool) void {
     kit_build.streamSources(b, m, false);
     m.addImport("mlx_steel_sources", m.import_table.get("mlx_serve").?.import_table.get("mlx_steel_sources").?);
     const opts = b.addOptions();
     opts.addOption(bool, "slow_tests", slow);
+    opts.addOption(bool, "gpu_tests", gpu);
     m.addOptions("build_options", opts);
 }
 
@@ -58,12 +59,14 @@ fn gpuModule(b: *std.Build, root: *std.Build.Module, mlx_lib: ?[]const u8, slow:
             .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
         },
     });
-    wire(b, mod, slow);
+    wire(b, mod, slow, true);
     if (mlx_lib) |dir| {
         mod.addLibraryPath(.{ .cwd_relative = dir });
         mod.addRPath(.{ .cwd_relative = dir });
         mod.linkSystemLibrary("mlxc", .{});
         mod.linkSystemLibrary("mlx", .{});
+        // The server's `dsv41_row_qmv`, which a dylib binds to at load and a test executable compiles in.
+        kit_build.rowQmvSource(b, mod);
         // The kit's device and system readings call IOKit and CoreFoundation, which the dylib reaches through the
         // server's process; a test executable links them.
         if (mod.resolved_target.?.result.os.tag == .macos) for ([_][]const u8{ "CoreFoundation", "IOKit" }) |f| mod.linkFramework(f, .{});

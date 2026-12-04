@@ -34,7 +34,7 @@ pub const header_trim_psum = @import("../decode/attn.zig").HEADER ++ plan.define
 
 /// Off until the plugin's load configures it (on unless the setting says otherwise): a harness that loads the model
 /// without the plugin's configure keeps the gather's words.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     mode: Mode = .off,
     explicit: bool = false,
@@ -43,9 +43,9 @@ const State = struct {
     /// NVFP4_DS41_FLASH_PSUM: the kernel built with `header_psum`.
     psum: bool = false,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_flash_attn", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 /// The setting named on itself (`=1`), not by default: a span the kernel cannot take is refused, not the gather's.
 

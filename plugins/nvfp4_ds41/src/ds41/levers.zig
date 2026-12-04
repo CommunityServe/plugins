@@ -14,7 +14,6 @@
 
 const std = @import("std");
 const env = @import("../env.zig");
-const shared = @import("mlx_serve").util.shared;
 const log = @import("mlx_serve").log;
 const acceptance = @import("mlx_serve").spec.mtp_acceptance;
 const plan = @import("decode/plan.zig");
@@ -190,8 +189,7 @@ fn stackBit(comptime s: Stack) u8 {
     };
 }
 
-/// Listed in `src/shared_all.zig`, so the host unit exports it under `-Dunits` (the server build).
-pub const shared_state = shared.Shared(std.atomic.Value(u8), "nvfp4_ds41_levers", .init(0));
+pub var plugin_state: std.atomic.Value(u8) = .init(0);
 
 fn read() u8 {
     var b: u8 = READY;
@@ -210,14 +208,14 @@ fn read() u8 {
 /// Reads precision and the stack switches again (a model's load calls it, through `check`; a test that sets them,
 /// too). Before the first load, the first read takes them: the bill and admission read the same values as the load.
 pub fn refresh() void {
-    shared_state.get().store(read(), .monotonic);
+    plugin_state.store(read(), .monotonic);
 }
 
 fn bits() u8 {
-    const b = shared_state.get().load(.monotonic);
+    const b = plugin_state.load(.monotonic);
     if (b & READY != 0) return b;
     const r = read();
-    shared_state.get().store(r, .monotonic);
+    plugin_state.store(r, .monotonic);
     return r;
 }
 

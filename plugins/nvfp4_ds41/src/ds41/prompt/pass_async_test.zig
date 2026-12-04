@@ -149,7 +149,7 @@ fn arm(fx: *fixture.Fixture, ids: []const u32, plan: []const isize, next: []cons
     const m = fx.m;
     const ae = env.override(.NVFP4_DS41_PROMPT_ASYNC_EVAL, if (async_end) "1" else "0");
     defer ae.restore();
-    const passes0 = pass_async.shared_state.get().*;
+    const passes0 = pass_async.plugin_state;
     try dsv41.reset(m, gpa);
     try dsv41.armPrompt(m, ids, null, capture);
     const st = &m.dec_state.?;
@@ -177,7 +177,7 @@ fn arm(fx: *fixture.Fixture, ids: []const u32, plan: []const isize, next: []cons
         defer _ = mlx.mlx_array_free(l);
         try out.add("logits at {d}", .{st.n}, l);
     };
-    return pass_async.shared_state.get().* - passes0;
+    return pass_async.plugin_state - passes0;
 }
 
 /// Every part of `got` has `want`'s words.

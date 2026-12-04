@@ -54,7 +54,7 @@ pub const Stats = struct {
     missed_bytes: usize = 0,
 };
 
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     looked: bool = false,
     reserve_fn: ?ReserveFn = null,
@@ -74,9 +74,9 @@ const State = struct {
     /// The engagement line printed (the load's first pass served from the reserve).
     engaged: bool = false,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_keep_wide", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 fn lookUp() void {

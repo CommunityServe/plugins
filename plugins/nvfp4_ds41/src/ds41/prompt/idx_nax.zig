@@ -45,9 +45,9 @@ pub fn ranges(rows: usize, nb: usize) usize {
 }
 
 const State = struct { k: ?mlx.mlx_fast_metal_kernel = null, logged: bool = false };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_idx_nax", .{});
+pub var plugin_state: State = .{};
 inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 pub fn kernel() !mlx.mlx_fast_metal_kernel {

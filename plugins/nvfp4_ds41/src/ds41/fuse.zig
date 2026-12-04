@@ -34,11 +34,11 @@ pub const Fuse = struct {
     }
 };
 
-/// What `Lin.denseAt` reads (it has no model), one copy across `-Dunits` units.
+/// What `Lin.denseAt` reads (it has no model).
 const State = struct { mxfp8_qmm: bool = false };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_fuse", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// `NVFP4_DS41_WEIGHT_PATH`.

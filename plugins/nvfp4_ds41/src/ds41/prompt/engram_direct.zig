@@ -25,7 +25,7 @@ pub const max_span: usize = 16384;
 
 /// The tables' files read through their blocks (`register`): fd and block.
 const max_files = 8;
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     files: [max_files]struct { fd: c_int, block: u64 } = @splat(.{ .fd = -1, .block = 0 }),
     n_files: usize = 0,
@@ -65,9 +65,9 @@ fn readHeld(fd: c_int, dst: []u8, off: u64) bool {
     }
     return false;
 }
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_engram_direct", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// At a table's open: the file set F_NOCACHE and its block kept, when the block is a power of two

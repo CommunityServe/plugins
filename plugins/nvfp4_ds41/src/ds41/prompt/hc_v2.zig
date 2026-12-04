@@ -105,7 +105,7 @@ pub fn slicesFor(L: usize) usize {
     return 40;
 }
 
-/// The kernels and the attention side handed to the next layer; one copy across `-Dunits` units.
+/// The kernels and the attention side handed to the next layer.
 const State = struct {
     k: [all.len]?mlx.mlx_fast_metal_kernel = @splat(null),
     /// The combining tails reading their down rows in pair order (`MoeParts.tok`).
@@ -114,9 +114,9 @@ const State = struct {
     logged: bool = false,
     slot: Slot = .{},
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_hc_v2", .{});
+pub var plugin_state: State = .{};
 inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// A wide layer's attention-side hc, made by the layer before's tail: the layer, the handle of the stream it belongs

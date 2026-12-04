@@ -2491,7 +2491,7 @@ pub const Pair = struct {
     }
 };
 
-/// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
+/// The cluster's hooks into this plugin's copied runner.
 const ClusterHooksState = struct {
     /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
     /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
@@ -2526,9 +2526,9 @@ const ClusterHooksState = struct {
 /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
 /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
 pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
-pub const clusterHooks_shared = @import("mlx_serve").util.shared.Shared(ClusterHooksState, "nvfp4_ds41_cluster", .{});
+pub var cluster_hooks: ClusterHooksState = .{};
 pub inline fn clusterHooks() *ClusterHooksState {
-    return clusterHooks_shared.get();
+    return &cluster_hooks;
 }
 
 /// The highest set bit of `mask` at or below `l`, or -1.

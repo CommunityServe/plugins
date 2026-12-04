@@ -12,13 +12,13 @@ const scratch = @import("scratch.zig");
 const A = mlx.mlx_array;
 
 /// The region.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     x1: scratch.Region = .{},
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_scratch_x1", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// The decode phase change (or the model's end): the region's buffer let go.

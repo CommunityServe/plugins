@@ -37,14 +37,14 @@ pub const min_bytes: u64 = 64 << 20;
 pub const max_kept = 4;
 
 /// The references a layer keeps (`layerEnd`) until the next wide layer's `release`.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     kept: [max_kept]A = undefined,
     n_kept: usize = 0,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_transient_keep", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 fn bytesOf(x: A) u64 {
