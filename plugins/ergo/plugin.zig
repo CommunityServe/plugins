@@ -40,12 +40,19 @@ pub const ErgoHead = struct {
         linear: Linear = .{},
         dist: ?abi.DistOps = null,
         full_vocab: c_int = 0,
+        rank0_only: bool = false,
+
+        pub fn isReady(w: *const Weights) bool {
+            return w.linear.isLoaded() or w.rank0_only;
+        }
     };
 
     /// `ErgoLinearWithFP32Output(cast_input_to_weight_dtype=True)`: round input to BF16,
     /// then project to FP32 logits (via EXL3 `mul1` when `w.linear.exl3 != null`, or FP32 matmul).
-    /// Under tensor parallelism (`w.dist != null`), each rank computes `[1, S, V/W]` and all-gathers full logits.
+    /// Under tensor parallelism (`w.dist != null`), each rank computes `[1, S, V/W]` and all-gathers full logits,
+    /// unless `rank0_only` is set (rank 0 holds full head without `allGather`; worker ranks return `x` to drive graph eval).
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
+        if (w.rank0_only and !w.linear.isLoaded()) return c.g.reshape(x, ops.shape(x));
         var t = c.g.scope();
         defer t.deinit();
         const x_bf16 = if (ops.dtype(x) == .bfloat16) x else try t.astype(x, .bfloat16);
@@ -1232,21 +1239,44 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .down = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size),
             } };
             const exp_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
-            const sh_local: c_int = @intCast(c.shared_intermediate_size / tp_size);
+            const sh_s: c_int = blk_sh: {
+                if (!tp) break :blk_sh 0;
+                if (tp_size == 2) {
+                    if (envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
+                        if (r0_u >= 128 and r0_u < c.shared_intermediate_size and r0_u % 128 == 0) {
+                            break :blk_sh if (tp_rank == 0) 0 else @intCast(r0_u);
+                        }
+                    }
+                }
+                const sh_local: c_int = @intCast(c.shared_intermediate_size / tp_size);
+                break :blk_sh rk_i * sh_local;
+            };
+            const sh_e: c_int = blk_she: {
+                if (!tp) break :blk_she @intCast(c.shared_intermediate_size);
+                if (tp_size == 2) {
+                    if (envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
+                        if (r0_u >= 128 and r0_u < c.shared_intermediate_size and r0_u % 128 == 0) {
+                            break :blk_she if (tp_rank == 0) @intCast(r0_u) else @intCast(c.shared_intermediate_size);
+                        }
+                    }
+                }
+                const sh_local: c_int = @intCast(c.shared_intermediate_size / tp_size);
+                break :blk_she (rk_i + 1) * sh_local;
+            };
             const sh_up = if (c.is_exl3) sblk: {
                 const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i});
                 break :sblk if (tp)
-                    try r.projExl3OutSlice(o, base, c.hidden_size, c.shared_intermediate_size, rk_i * sh_local, (rk_i + 1) * sh_local)
+                    try r.projExl3OutSlice(o, base, c.hidden_size, c.shared_intermediate_size, sh_s, sh_e)
                 else
                     try r.projExl3(o, base, c.hidden_size, c.shared_intermediate_size);
-            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size, if (tp) @as(?usize, 1) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
+            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_up_proj", .{global_i}), c.hidden_size, c.shared_intermediate_size, if (tp) @as(?usize, 1) else null, sh_s, sh_e);
             const sh_down = if (c.is_exl3) sblk: {
                 const base = try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i});
                 break :sblk if (tp)
-                    try r.projExl3InSlice(o, base, c.shared_intermediate_size, c.hidden_size, rk_i * sh_local, (rk_i + 1) * sh_local)
+                    try r.projExl3InSlice(o, base, c.shared_intermediate_size, c.hidden_size, sh_s, sh_e)
                 else
                     try r.projExl3(o, base, c.shared_intermediate_size, c.hidden_size);
-            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, rk_i * sh_local, (rk_i + 1) * sh_local);
+            } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, sh_s, sh_e);
             const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{global_i}));
             break :blk .{ .moe = .{
                 .router = router_w,
@@ -1320,19 +1350,36 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             try o.linear(embed);
         }
         final_norm = try loadF32(&r, o, "norm.weight");
-        const v_local: c_int = @intCast(c.vocab_size / tp_size);
-        const v_s: c_int = if (tp) rk_i * v_local else 0;
-        const v_e: c_int = if (tp) (rk_i + 1) * v_local else @intCast(c.vocab_size);
+        const head_rank0 = tp and (envBool("ERGO_HEAD_RANK0") orelse (tp_size == 2 and c.is_exl3));
         const build_draft = (tp_rank == 0) and !skip_draft_head;
-        const head_lin = if (c.is_exl3)
-            try loadHeadExl3(&r, o, c.hidden_size, c.vocab_size, v_s, v_e, if (build_draft) &m.full_head_draft else null)
-        else
-            try loadHeadF32(&r, o, v_s, v_e, if (tp and build_draft) &m.full_head_draft else null);
-        head = .{
-            .linear = head_lin,
-            .dist = dist_opt,
-            .full_vocab = @intCast(c.vocab_size),
-        };
+        if (head_rank0 and tp_rank != 0) {
+            for ([_][]const u8{ "output.trellis", "output.suh", "output.svh", "output.weight" }) |k| {
+                const raw_h = r.src.tensor(k);
+                if (raw_h.ctx != null) _ = r.src.releaseTensor(raw_h);
+            }
+            kit.log.info("[ergo] rank {d} skipping LM head (rank0-only, -768 MiB & no allGather)\n", .{tp_rank});
+            head = .{
+                .linear = .{},
+                .dist = null,
+                .full_vocab = @intCast(c.vocab_size),
+                .rank0_only = true,
+            };
+        } else {
+            const v_local: c_int = @intCast(c.vocab_size / tp_size);
+            const v_s: c_int = if (tp and !head_rank0) rk_i * v_local else 0;
+            const v_e: c_int = if (tp and !head_rank0) (rk_i + 1) * v_local else @intCast(c.vocab_size);
+            const head_lin = if (c.is_exl3)
+                try loadHeadExl3(&r, o, c.hidden_size, c.vocab_size, v_s, v_e, if (build_draft) &m.full_head_draft else null)
+            else
+                try loadHeadF32(&r, o, v_s, v_e, if (tp and build_draft) &m.full_head_draft else null);
+            head = .{
+                .linear = head_lin,
+                .dist = if (head_rank0) null else dist_opt,
+                .full_vocab = @intCast(c.vocab_size),
+                .rank0_only = head_rank0,
+            };
+            if (head_rank0) kit.log.info("[ergo] rank 0 owns full LM head (no allGather)\n", .{});
+        }
     }
 
     if (tp) _ = mlx.mlx_clear_cache();
@@ -1360,7 +1407,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (f.mode == .batched_rows) return Verdict.refuse(.unsupported, "forward mode not declared");
     const m: *Loaded = @ptrCast(@alignCast(mp));
     if (m.span_start != 0 or m.span_end != m.total_layers or
-        !m.base.weights.embed.isLoaded() or !m.base.weights.head.linear.isLoaded())
+        !m.base.weights.embed.isLoaded() or !m.base.weights.head.isReady())
         return Verdict.refuse(.unsupported, "ergo: partial rank forward requires dist.serve");
     return run_mod.tableForward(Model, &m.base, f, out);
 }
