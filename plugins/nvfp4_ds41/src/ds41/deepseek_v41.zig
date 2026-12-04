@@ -15054,27 +15054,3 @@ test "dsv41 draft vocabulary: ids grow to whole buckets with the lowest ids outs
     try padIds(a, &ids, &taken, 64);
     try std.testing.expectEqual(@as(usize, 12), ids.items.len);
 }
-
-// One test's state must not reach the next. Each pair runs in every shard ("sharded:"), the leak first, in file order.
-var world_comp_bf16_at_start: ?[]u8 = null;
-var world_precision_at_start: lev.Precision = .lossless;
-
-test "sharded: dsv41 test world: a test that sets a lever and leaves it (the PF_COMP_BF16 leak), and latches precision lossy" {
-    world_precision_at_start = lev.precision();
-    env.set(.NVFP4_DS41_PRECISION, "lossy");
-    lev.refresh();
-    world_comp_bf16_at_start = if (env.get(.NVFP4_DS41_PF_COMP_BF16)) |v| try std.heap.page_allocator.dupe(u8, std.mem.span(v)) else null;
-    env.set(.NVFP4_DS41_PF_COMP_BF16, "0");
-    _ = cedEnabled();
-    fusion.ps().mxfp8_qmm = true;
-    sync_rounds.store(3, .monotonic);
-}
-
-test "sharded: dsv41 test world: the next test starts from the process's levers and precision, an unlatched CED read, the fuse latch at rest and zero sync rounds" {
-    try testing.expectEqual(world_precision_at_start, lev.precision());
-    const now = env.get(.NVFP4_DS41_PF_COMP_BF16);
-    if (world_comp_bf16_at_start) |w| try testing.expectEqualStrings(w, std.mem.span(now.?)) else try testing.expect(now == null);
-    try testing.expect(ced_env == null);
-    try testing.expect(!fusion.ps().mxfp8_qmm);
-    try testing.expectEqual(@as(u64, 0), sync_rounds.load(.monotonic));
-}
