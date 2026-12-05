@@ -83,3 +83,26 @@ test "nvfp4_ds41 exact solo: only NVFP4_DS41_EXACT=solo keeps every request alon
     try t.expect(isSolo("solo") and isSolo(" solo "));
     for ([_]?[*:0]const u8{ null, "", "0", "1", "on", "solo2" }) |v| try t.expect(!isSolo(v));
 }
+
+test "nvfp4_ds41 claim: every pack the converter writes outranks mlx-serve's in-tree deepseek_v41; other V4.1 packs stay with it" {
+    const t = std.testing;
+    const MemDir = kit.sdk.fixture.MemDir;
+    // NVIDIA's config.json as the converter links it (both expert views: NVFP4, and MXFP4 with --experts-mxfp4).
+    const nv = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":{\"name\":\"modelopt\",\"version\":\"dsv4-nvfp4-experts\"}}}";
+    const converted: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = nv }, .{ .name = marker_file, .bytes = "" } } };
+    const raw: MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = nv }} };
+    const exl3 = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"exl3\",\"bits\":2.81}}";
+    const stq = "{\"model_type\":\"deepseek_v41\",\"expert_quant\":{\"format\":\"stq\"}}";
+    const mt: abi.Str = .of("deepseek_v41");
+    const cd = converted.packDir();
+    const rd = raw.packDir();
+    // The in-tree runner claims by type; a marker claim outranks it, so an installed plugin serves the converted pack.
+    try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(nv), &cd));
+    try t.expect(@intFromEnum(claims(mt, .of(nv), &cd)) > @intFromEnum(abi.Claim.by_type));
+    // NVIDIA's checkpoint as published (no side shard: the runner reads the converted layout), the EXL3 repacks
+    // (turboexl3_ds41) and sushi's STQ packs (sushi_ds41): not claimed.
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(nv), &rd));
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(exl3), &cd));
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(stq), &cd));
+}
+
