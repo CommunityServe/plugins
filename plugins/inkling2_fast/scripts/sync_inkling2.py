@@ -81,12 +81,6 @@ EDITS = [
     # The pack's format comes from the host (`Host.format_claimant`): the shim's claimant takes the load's host.
     ('src/vendor/llama_load.zig', 'formats.claimant(block_json, "{}")', 'formats.claimant(ctx.host, block_json, "{}")'),
     ('src/vendor/bases_reader.zig', 'formats.claimant(block_json, "{}")', 'formats.claimant(ctx.host, block_json, "{}")'),
-    # The repeatable chunk pin is not a hook this plugin's mlx-serve has (the pin for Inkling 2 is main's static one).
-    (DST + 'config.zig', ', .repeatable_prefill = true', ''),
-    (DST + 'config.zig', '// Bar: a repeatable request\'s prompt width is pinned from the machine and the pack, never from live memory.\n'
-     'test "inkling2 config: a repeatable prompt reads no live memory for its width" {\n'
-     '    var p: abi.Parsed = .{};\n    try testing.expect(parseJson(fixture_config, &p).isOk());\n    defer freeParsed(&p);\n'
-     '    try testing.expect(p.caps.repeatable_prefill);\n}\n\n', ''),
     # The kit's kernel contract names the NAX skip only; the off-NAX twin skips under it there.
     (DST + 'contract.zig', 'error.OffNaxKernel', 'error.NaxOnly'),
     # The pipeline record lives beside the in-tree runner's, never in it.
