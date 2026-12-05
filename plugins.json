@@ -44,6 +44,20 @@
       "icon": "plugins/turboexl3_ds41/icon.png"
     },
     {
+      "name": "turboexl3_hy4f",
+      "title": "TurboEXL3 - Hy4 Flash",
+      "kind": "quant",
+      "version": "0.1.0",
+      "summary": "Hy4-flash EXL3 (mcg and mul1) packs for the hy4f model plugin: the trunk's EXL3 linears and the head on turboexl3, the routed experts resident with exllamav3's clamped SwiGLU, on M5-class Macs (NAX).",
+      "models": [
+        "hy_v4_flash with an exllamav3 quantization_config (codebook mcg): OpensourceWTF/Hy4-flash-exl3 (2.25bpw, 3.08bpw), experts resident",
+        "hy_v4_flash with an exllamav3 quantization_config (codebook mul1): turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked to this layout, experts resident"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/davidtai/turboexl3"
+    },
+    {
       "name": "turboexl3_qwen38",
       "title": "TurboEXL3 - Qwen 3.8 Flash",
       "kind": "model",
