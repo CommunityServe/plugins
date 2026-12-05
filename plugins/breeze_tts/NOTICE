@@ -1,0 +1,49 @@
+breeze_tts is original work by Steven Nunez (MIT). It ships under the mlx-serve plugin kit (MIT),
+built against kit 26.11.3.
+
+The kit exports no weights loader, tokenizer reader or media-job helpers, so this plugin vendors the
+mlx-serve SDK files it needs under src/, each marked sdk_*, copied from the mlx-serve source at the
+v26.11.3 tag (MIT, David Dalcu) and rebuilt to import the `mlx_serve` kit module in place of in-tree
+relative paths. Copied with their tests unless noted:
+
+  src/sdk_crt.zig              src/sdk/util/crt.zig
+  src/sdk_io_util.zig          src/sdk/util/io_util.zig
+  src/sdk_os_mutex.zig         src/sdk/util/os_mutex.zig
+  src/sdk_pack_dir.zig         src/sdk/util/pack_dir.zig
+  src/sdk_shared.zig           src/sdk/util/shared.zig
+  src/sdk_system.zig           src/sdk/util/system.zig
+  src/sdk_media_bill.zig       src/sdk/media/bill.zig
+  src/sdk_media_config_fields  src/sdk/media/config_fields.zig
+  src/sdk_media_progress.zig   src/sdk/media/progress.zig
+                               (trimmed: the preview Encoded/Opts ride here as plain value types;
+                               a speech backend emits no preview frames, so the JPEG encoder stays
+                               out of the plugin)
+  src/sdk_media_job.zig        src/sdk/media/job.zig
+                               (trimmed: the image-upload WebP/PNG arm and the preview plumbing are
+                               dropped; the Progress adapter reads the kit's abi.media.Progress)
+  src/sdk_media_pack.zig       src/sdk/testing/media_pack.zig
+  src/sdk_nfc.zig              src/sdk/tokenizer/nfc.zig
+  src/sdk_nfc_table.zig        src/sdk/tokenizer/nfc_table.zig
+  src/sdk_pretokenize.zig      src/sdk/tokenizer/pretokenize.zig
+  src/sdk_tokenizer.zig        src/sdk/tokenizer/tokenizer.zig
+  src/sdk_tokenizer_load.zig   src/sdk/tokenizer/load.zig
+                               (edited: ByteLevel detection inlined from the tokenizer tests; the
+                               GGUF sidecar lookup dropped — Breeze packs are safetensors, never GGUF)
+  src/sdk_weights_load.zig     src/sdk/weights/load.zig
+  src/sdk_resident.zig         src/sdk/weights/resident.zig
+                               (edited: the w8a8 Overlay arm is a local empty overlay type; this
+                               plugin never fills it)
+  src/sdk_shard.zig            src/sdk/weights/shard.zig
+  src/sdk_nocache_reader.zig   src/sdk/weights/nocache_reader.zig
+  src/sdk_params.zig           src/sdk/quant/params.zig
+  src/sdk_modelopt_pack.zig    src/sdk/quant/nvfp4/modelopt_pack.zig
+  src/sdk_sushi_pack.zig       src/sdk/quant/exl3/sushi_pack.zig
+
+src/mimi_codec.zig is this plugin's own copy of the Kyutai Mimi codec mlx-serve keeps in its SDK
+(src/sdk/media/mimi_codec.zig, MIT, David Dalcu), rebuilt the same way; Breeze-TTS-2 shares the codec
+with qwen3_tts but the kit exports none of it. The plugin's one added mlx-c extern is
+`mlx_argmin_axis` (declared in mlx-c's ops.h, outside the kit's FFI set); it resolves against the
+server's own libmlxc at load.
+
+The Breeze-TTS-2 weights themselves (mlx-community/Breeze-TTS-2-mlx) carry their own non-commercial
+license: see the pack's README. This plugin is the implementation, not the weights.
