@@ -2,6 +2,18 @@
   "kit": "26.11.4",
   "plugins": [
     {
+      "name": "hy4f",
+      "title": "Hy4-flash - text runner",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Tencent Hy4-flash (model_type hy_v4_flash) as a text model: 4-stream hyper-connections, gated MLA with learned sinks on a latent KV cache, the compressed indexer past 2048 keys, 512-wide sliding layers, the latent 512-expert MoE and Engram. EXL3 packs run their projections and experts through the turboexl3_hy4f quant plugin.",
+      "models": [
+        "hy_v4_flash with an exllamav3 quantization_config, codebook mcg (OpensourceWTF/Hy4-flash-exl3) or mul1 (turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked), beside turboexl3_hy4f"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit"
+    },
+    {
       "name": "looped_qwen38",
       "title": "Looped Qwen 3.8 - 27B",
       "kind": "model",
