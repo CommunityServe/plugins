@@ -1,7 +1,8 @@
-//! The GPU tests (`zig build gpu-test -Dmlx-lib=<dir>`), on an M5 (NAX): every test name starts `gpu-i8:`, so the
-//! MLX-free step's `inkling2_fast` filter never runs one. They are mlx-serve's tests of these kernels at d163e053f
-//! (`experts_i8.zig`, `pf_int8.zig`, `w8a8_grouped.zig`, `proof_test.zig`), which left mlx-serve with them: the
-//! bit-for-bit forms and the lossy paths' error budgets against float64.
+//! The GPU tests (`zig build gpu-test -Dmlx-lib=<dir>`), on an M5 (NAX): every test name starts `gpu-i8:` or
+//! `gpu-ink2:`, so the MLX-free step's `inkling2_fast` filter never runs one. They are mlx-serve's tests of these
+//! kernels at d163e053f (`experts_i8.zig`, `pf_int8.zig`, `w8a8_grouped.zig`, `proof_test.zig`) and #1396's at
+//! f793c23fd (`proof_test.zig`), which left mlx-serve with them: the bit-for-bit forms, the lossy paths' error budgets
+//! against float64, and the copied runner's one-row long-cache read.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -11,6 +12,8 @@ const experts = @import("experts.zig");
 const relnax = @import("relnax.zig");
 const options = @import("options.zig");
 const trunk = @import("trunk.zig");
+const ink2_kernels = @import("../ink2/kernels.zig");
+const ink2_layers = @import("../ink2/layers.zig");
 
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -600,3 +603,53 @@ test "gpu-i8: the tensor-unit read is the masked chain's" {
     };
 }
 
+// Bar: a long cache's one-row read through `relread` + `relcomb` matches MLX's attention under the same bias and sinks
+// (bf16 and f16, 24 query heads over 8 KV heads of 128, the keys a view of a longer buffer, run on the kernels directly
+// at lengths under `relread_min_keys`) within 1e-2, and `relRead` takes a cache from `relread_min_keys` keys and
+// declines a sliding visit and a shorter cache.
+test "gpu-ink2: the one-row split read matches MLX's attention over a long cache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(17000);
+    const rng = prng.random();
+    const r: c_int = 16;
+    const heads: c_int = 24;
+    const kv_heads: c_int = 8;
+    const hd: c_int = 128;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, 128));
+    const sdpa = kit.bases.blocks.decoder_attention.sdpaSinks;
+    for ([_]ops.Dtype{ .bfloat16, .float16 }) |dt| for ([_]c_int{ 4099, 20011 }) |keys| {
+        var g = Graph.init(gpa, mlx.gpuStream());
+        defer g.deinit();
+        var L: ink2_layers.Layer = undefined;
+        L.global = true;
+        L.rel_proj = try g.zeros(&.{ 16, r }, .float32);
+        const consts: ink2_layers.Consts = .{ .ones_gate = try g.ones(&.{heads * hd}, .float32), .attn_scale = try g.scalar(scale, .float32) };
+        const q = try randomRow(&g, a, rng, &.{ 1, heads, 1, hd }, 1.0, dt);
+        const k = try g.sliceAxis(try randomRow(&g, a, rng, &.{ 1, kv_heads, keys + 64, hd }, 1.0, dt), 2, 0, keys);
+        const v = try g.sliceAxis(try randomRow(&g, a, rng, &.{ 1, kv_heads, keys + 64, hd }, 1.0, dt), 2, 0, keys);
+        // prep's bias row: zero before the last R keys.
+        const near = try randomRow(&g, a, rng, &.{ 1, heads, 1, r }, 1.0, dt);
+        const bias = try g.concat(&.{ try g.zeros(&.{ 1, heads, 1, keys - r }, dt), near }, 3);
+        const sinks = try randomRow(&g, a, rng, &.{heads}, 1.0, dt);
+        // relRead's own launches, under its threshold.
+        const parts = try ink2_kernels.relReadParts(&g, q, k, v, bias, sinks, r, consts.attn_scale);
+        const got = try ink2_kernels.splitJoin(&g, parts, consts.ones_gate, 1, dt);
+        const want = try sdpa(&g, q, k, v, scale, "array", bias, sinks, false);
+        const d = try maxAbsDiff(&g, try g.reshape(got, &.{heads * hd}), try g.reshape(want, &.{heads * hd}));
+        if (!(d <= 1e-2)) std.debug.print("[inkling2_fast] one-row split read ({s}, {d} keys): max diff {d:.6}\n", .{ @tagName(dt), keys, d });
+        try testing.expect(d <= 1e-2);
+        var sliding = L;
+        sliding.global = false;
+        try testing.expect((try ink2_kernels.relRead(&g, &sliding, &consts, q, k, v, bias, sinks, scale)) == null);
+        // The threshold's two sides, unevaluated: a lazy cache costs no memory.
+        for ([_]c_int{ ink2_kernels.relread_min_keys - 1, ink2_kernels.relread_min_keys }) |n| {
+            const lk = try g.zeros(&.{ 1, kv_heads, n, hd }, dt);
+            const lb = try g.zeros(&.{ 1, heads, 1, n }, dt);
+            const served = try ink2_kernels.relRead(&g, &L, &consts, q, lk, lk, lb, sinks, scale);
+            try testing.expectEqual(n >= ink2_kernels.relread_min_keys, served != null);
+        }
+    };
+}
