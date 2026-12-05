@@ -29,7 +29,10 @@ The rewrites:
 - `MLX_SERVE_DSV41_<X>` becomes `NVFP4_DS41_<X>`, so the levers are this plugin's options and never the in-tree
   runner's variables (the engine's own, `MLX_SERVE_DSPARK_POLICY2` and the rest, keep their names); the `Shared`
   state names likewise;
-- imports of the dropped tests are removed.
+- imports of the dropped tests are removed;
+- last, scripts/ds41_edits.patch: the plugin's hand edits of the copy (the runner's own state as plain vars, its GPU
+  internals through the process's Host table, the copied test-world leak pair dropped), applied with no fuzz; a sync
+  whose copy it no longer fits stops.
 """
 import os, posixpath, re, subprocess, sys
 
@@ -152,6 +155,7 @@ IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)(\.source\b)?')
 RENAMES = [('MLX_SERVE_DSV41_', 'NVFP4_DS41_')]
 SHARED = re.compile(r'(Shared(?:ThreadLocal)?\([^,]+,\s*")dsv41_')
 NAX = 'src/nax/root.zig'
+PATCH = 'scripts/ds41_edits.patch'
 DROP_LINE = re.compile(r'^\s*_ = @import\("(proof_test|streamed_test|ablation_test)\.zig"\);\s*\n', re.M)
 
 def git(repo, *a):
@@ -321,6 +325,8 @@ def sync(repo, rev):
                                  'src/plugins/deepseek_v41/README.md by scripts/sync_ds41.py, the levers renamed `NVFP4_DS41_<NAME>`.\n\n'
                                  + '\n'.join(blocks)).encode())
     write('src/env.zig', env_file(repo, sha, '\n'.join(corpus)).encode())
+    if subprocess.run(['patch', '-p1', '-s', '-N', '-F', '0', '-i', PATCH], cwd=PLUGIN).returncode != 0:
+        sys.exit(f'sync-ds41: {PATCH} does not apply to the copy at {sha[:9]}: redo the edits')
     write('src/ds41/DS41_COMMIT', (sha + '\n').encode())
     if misses:
         sys.exit('sync-ds41: imports with no kit export:\n  ' + '\n  '.join(sorted(misses)))
