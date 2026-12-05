@@ -780,7 +780,31 @@ fn randomBank(experts: c_int, n: c_int, k: c_int, bits: u32, group: u32, mx: boo
 
 
 
+test "segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue is the soft-capped SwiGLU of the mapped products" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    // Every layout `bankLayoutOk` takes: NVFP4 g16 (the release), MXFP4 g32, affine 2, 3, 4 and 8 bits at g32, 64, 128.
+    try interleavedCase(4, 16, true, 0x2267);
+    try interleavedCase(4, 32, true, 0x2268);
+    var seed: u64 = 0x2270;
+    for ([_]u32{ 2, 3, 4, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |group| {
+        seed += 1;
+        try interleavedCase(bits, group, false, seed);
+    };
+}
 
+test "segmented NAX sorted gather: a bank layout the mapped kernels do not decode is not taken" {
+    try std.testing.expect(bankLayoutOk(4, 16, true, .uint8, null));
+    try std.testing.expect(bankLayoutOk(4, 32, true, .uint8, null));
+    try std.testing.expect(bankLayoutOk(4, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(bankLayoutOk(8, 64, false, .bfloat16, .bfloat16));
+    // MXFP8, affine 5 and 6 bits, f16 scales, an affine bank without biases.
+    try std.testing.expect(!bankLayoutOk(8, 32, true, .uint8, null));
+    try std.testing.expect(!bankLayoutOk(5, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(!bankLayoutOk(6, 64, false, .bfloat16, .bfloat16));
+    try std.testing.expect(!bankLayoutOk(4, 64, false, .float16, .float16));
+    try std.testing.expect(!bankLayoutOk(4, 64, false, .bfloat16, null));
+}
 
 /// The interleaved epilogue against the f64 soft-capped SwiGLU of the plain mapped call's products, on a bank of
 /// `bits` at `group` (`mx`: FP4) at Inkling 2 Mini's expert shape (2304 -> 2 x 1152, 128 experts, top 8), a short prompt.
@@ -850,6 +874,49 @@ fn interleavedCase(bits: u32, group: u32, mx: bool, bank_seed: u64) !void {
 // Bar: at Inkling 2 Mini's 8192-token prompt chunk (128 experts, 2304 -> 2 x 1152, top 8: 512 rows an expert) the
 // interleaved gate_up takes the paired seg 128 plan, and its bytes are those of the unpaired plan it took before, bit
 // for bit, on the release's NVFP4 bank and on MXFP4 and affine 4-bit g64 ones.
+test "segmented NAX sorted gather: the interleaved gate_up at a prompt chunk takes the paired plan, bit for bit" {
+    try requireNax();
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    const alloc = std.testing.allocator;
+    const tokens: c_int = 8192;
+    const rows = tokens * 8;
+    const experts: c_int = 128;
+    const n2: c_int = 2304;
+    const k: c_int = 2304;
+    const unpaired = plan(rows, experts, k, n2, false);
+    const ids_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(ids_data);
+    skewedRouting(ids_data, @intCast(experts));
+    const map_data = try alloc.alloc(u32, @intCast(rows));
+    defer alloc.free(map_data);
+    for (map_data, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % @as(usize, @intCast(tokens)));
+    const ids = mlx.mlx_array_new_data(ids_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    const row_map = mlx.mlx_array_new_data(map_data.ptr, &[_]c_int{rows}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(row_map);
+    var aux_host: [4 + 128]f32 = undefined;
+    aux_host[0..4].* = .{ 1.0 / 4.0, 4.0, 1.0 / 25.0, 25.0 };
+    for (aux_host[4..], 0..) |*v, e| v.* = 0.5 + @as(f32, @floatFromInt(e)) / 64.0;
+    const aux = mlx.mlx_array_new_data(&aux_host, &[_]c_int{aux_host.len}, 1, .float32);
+    defer _ = mlx.mlx_array_free(aux);
+    const Layout = struct { bits: u32, group: u32, mx: bool };
+    for ([_]Layout{ .{ .bits = 4, .group = 16, .mx = true }, .{ .bits = 4, .group = 32, .mx = true }, .{ .bits = 4, .group = 64, .mx = false } }, 0..) |c, i| {
+        const bank = try randomBank(experts, n2, k, c.bits, c.group, c.mx, 0x2290 + i, s);
+        defer bank.deinit();
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 2.0, bank.key, s));
+        const key = interleavedKey(x, bank.w, ids, c.bits, c.group, c.mx);
+        try std.testing.expectEqualDeep(Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 }, key.plan);
+        try std.testing.expect(!std.meta.eql(key.plan, unpaired));
+        const got = (try sortedGateUpInterleaved(x, row_map, bank.w, bank.sc, bank.bi, ids, aux, c.bits, c.group, c.mx, true, s)) orelse return error.KernelDeclinedTestShape;
+        defer _ = mlx.mlx_array_free(got);
+        const want = try launchMapped(x, row_map, bank.w, bank.sc, bank.bi, ids, .{ .w = bank.w, .sc = bank.sc, .bi = bank.bi, .sigtab = aux, .il = true }, c.bits, c.group, c.mx, unpaired, s);
+        defer _ = mlx.mlx_array_free(want);
+        try expectBitEqual(got, want, s);
+    }
+}
 
 /// `a` and `b` interleaved per rep after one warm run each: per-arm medians of the wall
 /// time of the build plus the eval of what it returns.

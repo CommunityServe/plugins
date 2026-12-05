@@ -12,7 +12,7 @@ decode read, merged with main. What it copies:
 - from the other files the runner imports: inkling's relative-attention helpers (CUTS) -> src/vendor/; llama's config
   readers and pack reader, the SDK's base reader, the row-mapped NAX gather (#1401's, with its interleaved gate_up
   epilogue) and the accelerator interface the runner calls (#1401's abi/accel.zig, now this plugin's own seam) ->
-  src/vendor/ (WHOLE, tests cut);
+  src/vendor/ (WHOLE, tests cut but the ones KEEP_TESTS names: the gather's Inkling 2 tests);
 - the Metal texts they embed outside the runner's own kernels -> src/kernels/ (TEXTS);
 - src/env.zig's accessors and the variables the copy reads -> src/env.zig (the runner's switches renamed, below).
 The rewrites:
@@ -42,6 +42,14 @@ WHOLE = {
     'src/sdk/bases/reader.zig': 'src/vendor/bases_reader.zig',
     'src/sdk/blocks/moe/gather_qmm_nax.zig': 'src/vendor/gather_qmm_nax.zig',
     'src/abi/accel.zig': 'src/vendor/accel_abi.zig',
+}
+# The tests a WHOLE file keeps, by name: the gather's interleaved gate_up tests, which #1401 added for Inkling 2.
+KEEP_TESTS = {
+    'src/sdk/blocks/moe/gather_qmm_nax.zig': {
+        'segmented NAX sorted gather: the interleaved soft-capped SwiGLU epilogue is the soft-capped SwiGLU of the mapped products',
+        'segmented NAX sorted gather: a bank layout the mapped kernels do not decode is not taken',
+        'segmented NAX sorted gather: the interleaved gate_up at a prompt chunk takes the paired plan, bit for bit',
+    },
 }
 # Top-level declarations cut from a large file, with the header the cut needs.
 CUTS = {
@@ -124,10 +132,11 @@ def ink_files(repo, rev):
     names = git(repo, 'ls-tree', '-r', '--name-only', rev, INK).decode().split()
     return [n for n in names if n[len(INK):] not in DROPPED]
 
-def strip_tests(text):
+def strip_tests(text, keep=()):
     out, skip = [], False
     for line in text.splitlines(keepends=True):
-        if not skip and re.match(r'^test\b.*\{\s*$', line):
+        m = re.match(r'^test\b(?: "(.*)")?.*\{\s*$', line)
+        if not skip and m and m.group(1) not in keep:
             skip = True
             continue
         if skip:
@@ -253,7 +262,8 @@ def sync(repo, rev):
             data = rename(data.decode()).encode()
         out[dst] = data
     for n, dst in WHOLE.items():
-        out[dst] = rename(rewrite(strip_tests(show(repo, sha, n).decode()), n, dst, misses)).encode()
+        text = strip_tests(show(repo, sha, n).decode(), KEEP_TESTS.get(n, ()))
+        out[dst] = rename(rewrite(text, n, dst, misses)).encode()
     for n, (dst, header, names) in CUTS.items():
         t = f'//! Cut from mlx-serve {n} by scripts/sync_inkling2.py: only what the runner names.\n\n' + header + '\n' + cut(show(repo, sha, n).decode(), names)
         out[dst] = rename(rewrite(t, n, dst, misses)).encode()
