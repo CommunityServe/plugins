@@ -1,0 +1,20 @@
+{
+  "name": "nvfp4_ds41",
+  "title": "NVIDIA NVFP4 - DeepSeek 4.1 Flash",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint, converted header-only and served with DSpark on M5-class Macs: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
+  "models": [
+    "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)"
+  ],
+  "requires_mlx_serve": ">=26.11.3",
+  "kit_note": "Needs a kit from mlx-serve main with ddalcu/mlx-serve#1438 (the copied runner's core exports, the round types, ModelTable.passes, NativeDrafter.default_typical, digest-named Metal kernels), #1462 (one Shared storage per process), #1475 (the kernel contract's Geometry holds the wq_b ring's 7 outputs) and #1481 (the runner reaches the server's GPU internals through the Host table: HostGpu.row_qmv, Host.process(), the kit's testHost). Until #1481 merges, stage a kit from main with it (MLX_SERVE_KIT).",
+  "fixture": "none",
+  "fixture_reason": "The runner needs the release's DeepSeek-V4.1 layout (compressed caches, Engram, DSpark stages) that the conformance suite's tiny pack does not have; the copied fixture packs run in gpu-test.",
+  "test_step": "mlx-free-test",
+  "maintainers": [
+    "davidtai"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/ddalcu/mlx-serve/pull/1256"
+}
