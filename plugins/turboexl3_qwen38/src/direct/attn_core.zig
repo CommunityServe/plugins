@@ -54,7 +54,8 @@ const Q8_WM: c_int = 4;
 const Q8_BQ: c_int = 16 * Q8_WM;
 const Q8_BK: c_int = 32;
 
-/// mlx-serve's own at MLX_SERVE_REF (the copy's), so the helpers its kernels call (pack8.metal's since #1042) follow it.
+/// mlx-serve's own at the plugin's MLX_SERVE_REF (the copy's), so the helpers its kernels call (pack8.metal's since
+/// #1042) follow it.
 const ATTN256_KERNEL_HEADER = @import("../mlx_serve/sdk/blocks/attention/attn256.zig").ATTN256_KERNEL_HEADER;
 const ATTN256_KERNEL_SOURCE = kernelSource("kernels/attention/attn256.metal");
 const ATTN_QSA256_KERNEL_HEADER = ATTN256_KERNEL_HEADER ++ kernelSource("plugins/qwen4_exp/kernels/attn_qsa256_header.metal");

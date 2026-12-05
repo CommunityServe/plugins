@@ -2,7 +2,7 @@
 # Generates src/mlx_serve/ (git-ignored): the slice of mlx-serve this plugin runs (scripts/slice.txt), at the same
 # paths as in mlx-serve's src/ so their relative imports hold, with the Metal kernels they and this plugin's own code
 # embed. scripts/prepare.sh runs it.
-# Usage: OVERLAY=<overlay/mlx_serve> scripts/sync-mlx-serve.sh <mlx-serve checkout at MLX_SERVE_REF>
+# Usage: OVERLAY=<overlay/mlx_serve> scripts/sync-mlx-serve.sh <mlx-serve checkout at this plugin's MLX_SERVE_REF>
 # OVERLAY holds what is not mlx-serve's text at that ref: the cut edges (EDGES), and each copy, kernel and abi/quant.zig
 # whose text at mlx-serve 1b3e624b (ddalcu/mlx-serve#1005's head), as this script writes it from there, differs from
 # what it writes at the ref. A slice file the overlay has is kept as the overlay has it; everything else is written

@@ -77,7 +77,8 @@ Full list in [CONTRIBUTING.md](CONTRIBUTING.md).
 plugins/<name>/   one standalone package per plugin (build.zig, config.zig, plugin.zig, plugin.json, README)
 scripts/          setup, build, check, install, new-plugin, lint, gen-index
 docs/             writing-a-plugin, using-plugins, agent-guide, releasing
-KIT_VERSION       the mlx-serve kit release every plugin builds against
+MLX_SERVE_REF     the mlx-serve commit whose kit every plugin builds against
+KIT_VERSION       the version that kit reports
 plugins.json      generated index
 ```
 
