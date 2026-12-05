@@ -25,6 +25,7 @@ The rewrites:
   sdk/testing/world.zig the plugin's src/testing/world.zig, of mlx/kernels.zig's `source` the plugin's
   src/kernel_text.zig (which embeds the copied texts); `@import("turbonax")` becomes this plugin's src/nax/root.zig
   (the NAX gathers and GEMMs main lacks, copied once; not synced here);
+- `PF_KEEP_WIDE` is opt-in (EDITS): its reserve needs mlx-serve's MLX patch, which stock MLX lacks;
 - `MLX_SERVE_DSV41_<X>` becomes `NVFP4_DS41_<X>`, so the levers are this plugin's options and never the in-tree
   runner's variables (the engine's own, `MLX_SERVE_DSPARK_POLICY2` and the rest, keep their names); the `Shared`
   state names likewise;
@@ -98,7 +99,26 @@ GGUF_FIXTURES = ('src/sdk/quant/gguf/fixtures/', 'fixtures/gguf/')
 EDITS = [('@embedFile("../../sdk/quant/gguf/fixtures/"', '@embedFile("../../fixtures/gguf/"'),
          # native.zig's `Layout` is layout.zig's; the kit names layout.zig (native.zig reaches a module it does not ship).
          ('@import("mlx_serve").quant.native.Layout', '@import("mlx_serve").quant.layout.Layout'),
-         ('@embedFile("README.md")', '@embedFile("LEVERS.md")')]
+         ('@embedFile("README.md")', '@embedFile("LEVERS.md")'),
+         # PF_KEEP_WIDE is opt-in here: its reserve needs mlx-serve's MLX patch (patches/mlx-metal-wide-reserve.patch),
+         # which stock MLX and mlx-serve's main lack, so on by default it only declined. The table row, its read site,
+         # its variable and the rendered tables and check list that count it.
+         ('.name = "PF_KEEP_WIDE", .stack = .memory, .class = .exact, .kind = .on, .off = .{ .value = "0" }, .engage = .canonical, .class_text = "EXACT (memory)", .what = "Prompt buffers from the MLX patch\'s reserve"',
+          '.name = "PF_KEEP_WIDE", .stack = .memory, .class = .exact, .kind = .off, .off = null, .engage = .canonical, .class_text = "EXACT (memory)", .what = "Prompt buffers from the MLX patch\'s reserve (opt-in: stock MLX lacks the patch)"'),
+         ('!lev.onUnlessZero(.PF_KEEP_WIDE)', '!lev.on(.PF_KEEP_WIDE)'),
+         ('//! `MLX_SERVE_DSV41_PF_KEEP_WIDE` (on by default):', '//! `MLX_SERVE_DSV41_PF_KEEP_WIDE` (opt-in, =1; stock MLX lacks the patch):'),
+         ('MLX_SERVE_DSV41_PF_KEEP_WIDE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "on (default; =0 fresh allocations, the reserve never armed):',
+          'MLX_SERVE_DSV41_PF_KEEP_WIDE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "=1 (off by default: stock MLX lacks the patch; unset or 0 fresh allocations, the reserve never armed):'),
+         ('[dsv41] MLX_SERVE_DSV41_PF_KEEP_WIDE engaged\n', ''),
+         ('56 default-on switches: 32 EXACT', '55 default-on switches: 31 EXACT'),
+         ('| EXACT | 32 | 0 |', '| EXACT | 31 | 0 |'),
+         ('| PF_KEEP_WIDE, ENGRAM_KV_CACHE,', '| ENGRAM_KV_CACHE,'),
+         ("| PF_KEEP_WIDE | Prompt buffers from the MLX patch's reserve | EXACT (memory) | test |\n", '')]
+
+def edit(text):
+    for a, b in EDITS:
+        text = text.replace(a, b)
+    return text
 LEVERS_BLOCK = re.compile(r'<!-- levers:([a-z]+) -->.*?<!-- /levers:\1 -->\n', re.S)
 # Where a vendored file of another in-tree plugin lives here, for imports of it.
 VENDORED = {**{k: v for k, v in WHOLE.items()}, **CORE, **{k: v[0] for k, v in CUTS.items()},
@@ -216,9 +236,7 @@ def rewrite(text, src_path, dst_path, misses):
     text = IMPORT.sub(sub, text)
     text = text.replace('@import("turbonax")', '@import("%s")' % posixpath.relpath(NAX, posixpath.dirname(dst_path)))
     text = DROP_LINE.sub('', text)
-    for a, b in EDITS:
-        text = text.replace(a, b)
-    return text
+    return edit(text)
 
 def rename(text):
     for a, b in RENAMES:
@@ -229,7 +247,7 @@ ENV_VAR = re.compile(r'^\s*pub const ([A-Z][A-Z0-9_]*): Var = .*;\s*$')
 
 def env_file(repo, rev, corpus):
     """src/env.zig's accessors (the test world's and flip proof's cut) with only the variables the copy names."""
-    src = show(repo, rev, 'src/env.zig').decode()
+    src = edit(show(repo, rev, 'src/env.zig').decode())
     head, rest = src.split('pub const vars = struct {\n', 1)
     body, _tests = rest.split('\n};\n', 1)
     w0 = head.index('// ── the test world')
@@ -269,7 +287,7 @@ def sync(repo, rev):
         if n.endswith('.zig'):
             data = rename(rewrite(data.decode(), n, dst, misses)).encode()
         elif n.endswith(('.txt', '.metal')):
-            data = rename(data.decode()).encode()
+            data = rename(edit(data.decode())).encode()
         corpus.append(data.decode(errors='replace'))
         write(dst, data)
     for n, dst in WHOLE.items():
@@ -297,7 +315,7 @@ def sync(repo, rev):
         write(dst, show(repo, sha, n))
     for n in git(repo, 'ls-tree', '-r', '--name-only', sha, GGUF_FIXTURES[0]).decode().split():
         write(GGUF_FIXTURES[1] + n[len(GGUF_FIXTURES[0]):], show(repo, sha, n))
-    readme = rename(show(repo, sha, DS + 'README.md').decode())
+    readme = rename(edit(show(repo, sha, DS + 'README.md').decode()))
     blocks = [m.group(0) for m in LEVERS_BLOCK.finditer(readme)]
     write('src/ds41/LEVERS.md', ('# nvfp4_ds41 switches\n\nRendered from src/ds41/levers.zig (its test holds each block to the table); copied from mlx-serve\'s\n'
                                  'src/plugins/deepseek_v41/README.md by scripts/sync_ds41.py, the levers renamed `NVFP4_DS41_<NAME>`.\n\n'

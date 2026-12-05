@@ -61,8 +61,10 @@ every part runs through the plugin ABI:
   time; PR 1256 kept it drafting.
 - **Tensor parallel and the two-Mac pair**: engine-private (`cluster/distributed.zig` drives the in-tree runner's
   worker protocol), not served; a converted pack runs on one Mac.
-- **`PF_KEEP_WIDE`** needs mlx-serve's patched MLX (`patches/mlx-metal-wide-reserve.patch`); without it the switch
-  declines by name and the pass allocates as before. Armed at the first prompt pass, at the pinned pass width.
+- **`PF_KEEP_WIDE`** is off by default (in-tree: on). Its reserve needs PR 1256's patched MLX
+  (`patches/mlx-metal-wide-reserve.patch`), which stock MLX and mlx-serve's main lack, so on by default it only
+  declined. `NVFP4_DS41_PF_KEEP_WIDE=1` arms it on a patched MLX, at the first prompt pass, at the pinned pass width;
+  without the patch it declines by name and the pass allocates as before.
 
 ## Build and test
 
