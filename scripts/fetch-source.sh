@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# A checkout of mlx-serve at MLX_SERVE_REF in .kit-src/ (no submodules), for plugins that run a built-in's forward and
-# generate their copy of it from that source. Idempotent; prints the checkout's path. build-kit.sh uses the same one.
+# A checkout of mlx-serve at MLX_SERVE_REF in .kit-src/ (no submodules), the one build-kit.sh builds the kit from.
+# Usage: scripts/fetch-source.sh [<ref> <folder>]: a plugin that generates a copy of a built-in from its own pinned
+# ref (its own MLX_SERVE_REF file) passes that ref and a folder of its own. Idempotent; prints the checkout's path.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REF="$(tr -d '[:space:]' < "$ROOT/MLX_SERVE_REF")"
-SRC="$ROOT/.kit-src"
+REF="${1:-$(tr -d '[:space:]' < "$ROOT/MLX_SERVE_REF")}"
+SRC="${2:-$ROOT/.kit-src}"
 if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null)" != "$REF" ]; then
   mkdir -p "$SRC"
   git -C "$SRC" init -q

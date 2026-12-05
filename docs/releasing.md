@@ -4,5 +4,5 @@
 2. Merge to `main`, then tag `<name>-v<x.y.z>`.
 3. `release.yml` builds that plugin from source on macOS arm64 and attaches `lib<name>.dylib` and its sha256.
 
-A kit bump is its own PR: change `KIT_VERSION`, rebuild everything, fix what the ABI change broke. No plugin merges
-against a kit that is not a published mlx-serve release, except with `MLX_SERVE_KIT` and a note saying so.
+A kit bump is its own PR: change `MLX_SERVE_REF`, and `KIT_VERSION` to the version mlx-serve reports at that commit,
+rebuild everything, fix what the ABI change broke. CI builds against the kit at exactly `MLX_SERVE_REF`.
