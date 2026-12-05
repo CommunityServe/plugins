@@ -26,7 +26,7 @@ const compiled = kit.bases.blocks.compiled;
 pub const config = @import("config.zig");
 const mtp = @import("mtp.zig");
 
-pub const version = "0.3.4";
+pub const version = "0.3.5";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "looped_qwen38",
