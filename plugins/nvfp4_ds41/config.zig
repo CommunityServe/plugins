@@ -11,6 +11,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const ds41 = @import("src/ds41/config.zig");
+const lev = @import("src/ds41/levers.zig");
 
 pub const model_types = [_][]const u8{"deepseek_v41"};
 
@@ -44,11 +45,24 @@ pub fn claims(model_type: abi.Str, config_json: abi.Str, dir: *const abi.PackDir
     return if (dir.has(marker_file)) .by_marker else .no;
 }
 
-/// The copied runner's parse; a load with DSpark stages drafts their whole block in a served round.
+/// The copied runner's parse; a load with DSpark stages drafts their whole block in a served round. Under
+/// `exactSolo` the pack declares no batched decode.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     const v = ds41.parse(dir, config_json, settings_json, span, stub, out);
     if (v.isOk() and out.spec.native_stages > 0) out.spec.native_block = @intCast(of(out).dsv4_dspark_block_size + 1);
+    if (v.isOk() and exactSolo()) out.caps.batches_decode = false;
     return v;
+}
+
+/// `NVFP4_DS41_EXACT=solo`: every request decodes alone, on any GPU. The pack declares no batched decode (the
+/// scheduler ticks each slot on its own) and the drafter no group rounds (src/drafter.zig `groupWidth`), so no
+/// request's rows share a forward with another's.
+pub fn exactSolo() bool {
+    return isSolo(lev.get(.EXACT));
+}
+
+fn isSolo(v: ?[*:0]const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v orelse return false), " "), "solo");
 }
 
 test "nvfp4_ds41 claim: a ModelOpt deepseek_v41 config, and nothing else" {
@@ -62,4 +76,10 @@ test "nvfp4_ds41 claim: a ModelOpt deepseek_v41 config, and nothing else" {
     try t.expect(isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":{\"name\":\"modelopt\"}}}"));
     try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\"}}"));
     try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":\"modelopt\"}}"));
+}
+
+test "nvfp4_ds41 exact solo: only NVFP4_DS41_EXACT=solo keeps every request alone" {
+    const t = std.testing;
+    try t.expect(isSolo("solo") and isSolo(" solo "));
+    for ([_]?[*:0]const u8{ null, "", "0", "1", "on", "solo2" }) |v| try t.expect(!isSolo(v));
 }

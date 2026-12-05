@@ -9,7 +9,8 @@
 //!   `NVFP4_DS41_DRAFT_SAMPLE` draws them), `finish` keeps what the engine accepted;
 //! - `verify_group` + `finish_group`: several slots' rounds as one batched verify (`extendBatched`), the stages drafting
 //!   every staging slot's block in one pass (`dsparkDraftBatched`), as PR 1256's `moduleGroupRound`; `group_width` 16
-//!   where the module batches (no pair, no streamed bank, not exact's whole-row path), else 1;
+//!   where the module batches (no pair, no streamed bank, not exact's whole-row path, not `NVFP4_DS41_EXACT=solo`),
+//!   else 1;
 //! - the width a round verifies: PR 1256's DSpark round policy (`policy2.zig`, `MLX_SERVE_DSPARK_POLICY2` modeled, its
 //!   default) per slot over the confidence head, its drafting backoff (a skipped round verifies `t1` alone), its rate
 //!   counting the engine's plain ticks (`plainTicks`);
@@ -25,6 +26,7 @@ const mlx = kit.mlx;
 const dsv41 = @import("ds41/deepseek_v41.zig");
 const runner = @import("ds41/plugin.zig");
 const policy2 = @import("policy2.zig");
+const config = @import("../config.zig");
 
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
@@ -383,9 +385,10 @@ fn rowsOf(a: mlx.mlx_array, lo: usize, n: usize, s: mlx.mlx_stream) !mlx.mlx_arr
 // ── group rounds ──
 
 /// Whether the module runs several slots' rounds as one batch: its stages loaded, its states batched (no pair, no
-/// streamed bank) and not exact's whole-row path (exact covers one request at a time).
+/// streamed bank), not exact's whole-row path (exact covers one request at a time) and not exact solo (every request
+/// alone, `config.exactSolo`).
 fn groups(mdl: *const dsv41.Dsv41Model) bool {
-    return mdl.dspark != null and mdl.pair == null and mdl.streamed == null and !dsv41.exactServes(mdl);
+    return mdl.dspark != null and mdl.pair == null and mdl.streamed == null and !dsv41.exactServes(mdl) and !config.exactSolo();
 }
 
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {

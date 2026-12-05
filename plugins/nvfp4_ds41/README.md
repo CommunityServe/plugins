@@ -55,6 +55,10 @@ every part runs through the plugin ABI:
 - **Prompt passes**: `PF_PASS_SIZE`'s near-equal memory-sized passes and `PF_PASS_CEIL`'s cap are this plugin's
   (`src/passes.zig`, `abi.PassHooks`): the engine asks for the widest pass at load and the cut per prompt, and bills
   each pass with this plugin's prompt bill.
+- **`EXACT=solo`**: PR 1256's scheduler read the runner to decode each request alone. Here the plugin declares it:
+  under `NVFP4_DS41_EXACT=solo` the pack declares no batched decode and the drafter no group rounds, on every GPU
+  (in-tree, only without NAX). With company a DSpark slot yields to plain decode, which still runs one request at a
+  time; PR 1256 kept it drafting.
 - **Tensor parallel and the two-Mac pair**: engine-private (`cluster/distributed.zig` drives the in-tree runner's
   worker protocol), not served; a converted pack runs on one Mac.
 - **`PF_KEEP_WIDE`** needs mlx-serve's patched MLX (`patches/mlx-metal-wide-reserve.patch`); without it the switch
