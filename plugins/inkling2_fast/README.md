@@ -33,7 +33,7 @@ path. `INKLING2_FAST_FUSED` and `INKLING2_FAST_TREE` are the runner's own kill s
 plugin's options (the app's Models > Plugins page). `MLX_SERVE_INKLING2_PF_INT8` keeps its mlx-serve name, so it is
 set in the server's environment (an `MLX_` name cannot be an option); a value that is not 0, 1 or 2 is refused by
 name. The int8 copies are billed (PF_INT8=1 0.70 GB, PF_INT8=2 26.18 GB more at the release's shapes); a load that
-cannot fit them is refused by the preflight, so turn the switch off.
+cannot fit them serves without them (mlx-serve declines them by name, `"accel":false`).
 
 ## Build and test
 

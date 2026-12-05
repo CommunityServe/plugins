@@ -119,8 +119,8 @@ pub fn bankBytes(experts: u64, n: u64, k: u64, group: u64) u64 {
     return experts * n * (k + 4 * (k / group));
 }
 
-/// Whether the load settings decline the accelerator's bill (`"accel":false`, which #1401's host wrote; mlx-serve main
-/// writes none, so a load that cannot fit the copies is refused by the preflight and a lossy switch goes off).
+/// Whether the load settings decline the accelerator's bill (`"accel":false`: the host writes it when the copies do not
+/// fit, and the load then serves without them).
 pub fn declinedBy(settings_json: []const u8) bool {
     if (settings_json.len == 0) return false;
     var buf: [4096]u8 = undefined;
