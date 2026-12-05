@@ -1,6 +1,7 @@
 //! The GPU tests (`zig build gpu-test -Dmlx-lib=<dir>`), on an M5 (NAX): every test name starts `gpu-i8:`, so the
 //! MLX-free step's `inkling2_fast` filter never runs one. They are mlx-serve's tests of these kernels at d163e053f
-//! (`experts_i8.zig`, `proof_test.zig`), which left mlx-serve with them.
+//! (`experts_i8.zig`, `pf_int8.zig`, `w8a8_grouped.zig`, `proof_test.zig`), which left mlx-serve with them: the
+//! bit-for-bit forms and the lossy paths' error budgets against float64.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -8,6 +9,8 @@ const nax = @import("turbonax").inkling2;
 const launch = @import("launch.zig");
 const experts = @import("experts.zig");
 const relnax = @import("relnax.zig");
+const options = @import("options.zig");
+const trunk = @import("trunk.zig");
 
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -134,6 +137,362 @@ test "gpu-i8: the cooperative expert GEMMs write the grouped GEMMs' bits" {
     try testing.expect(caught);
 }
 
+fn softSwiglu(gate: f64, up: f64) f64 {
+    const capped = (std.math.tanh(gate * caps_host[0]) * caps_host[1]) * (std.math.tanh(up * caps_host[2]) * caps_host[3]);
+    return capped / (1.0 + @exp(-gate));
+}
+
+/// The f64 GEMM of int8 operands over groups of `group`: row `xq` (`k` codes, `k / group` scales `xs`) against expert
+/// rows `wq` `[n, k]` with scales `ws` `[n, k / group]`, into `out` `[n]`; `mag` gets each output's sum of |terms|.
+fn refRow(xq: []const f32, xs: []const f32, wq: []const f32, ws: []const f32, k: usize, n: usize, group: usize, out: []f64, mag: []f64) void {
+    const kg = k / group;
+    for (0..n) |col| {
+        var y: f64 = 0;
+        var m: f64 = 0;
+        for (0..kg) |j| {
+            var c: i64 = 0;
+            for (j * group..(j + 1) * group) |kk| c += @as(i64, @intFromFloat(xq[kk])) * @as(i64, @intFromFloat(wq[col * k + kk]));
+            const t = @as(f64, xs[j]) * @as(f64, ws[col * kg + j]) * @as(f64, @floatFromInt(c));
+            y += t;
+            m += @abs(t);
+        }
+        out[col] = y;
+        mag[col] = m;
+    }
+}
+
+/// Pairs a host reference checks: the first and last of each expert's run, and every 127th.
+fn samples(a: std.mem.Allocator, ids: []const u32) ![]usize {
+    var out: std.ArrayList(usize) = .empty;
+    for (ids, 0..) |e, i| {
+        const first = i == 0 or ids[i - 1] != e;
+        const last = i + 1 == ids.len or ids[i + 1] != e;
+        if (first or last or i % 127 == 0) try out.append(a, i);
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn intsAsF32(a: std.mem.Allocator, v: []const i8) ![]f32 {
+    const f = try a.alloc(f32, v.len);
+    for (v, f) |x, *y| y.* = @floatFromInt(x);
+    return f;
+}
+
+// Bar: the served (cooperative) gate_up's int8 SwiGLU and down's bf16 rows are the f64 sums of their own int8 operands
+// at Inkling 2 Mini's shapes: codes within half a step (and a 1e-4 slack) of the f64 act, scales within 1e-4, down
+// outputs within a bf16 rounding plus 2^-16 of their terms' magnitude; full, partial and empty expert tiles.
+test "gpu-i8: the int8 gate_up and down kernels serve the f64 sums of their int8 operands" {
+    try skipUnlessNax();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var g = Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(0x18e7);
+    const rng = prng.random();
+    const hid: usize = @intCast(t_hidden);
+    const inter: usize = @intCast(t_inter);
+    const ne: usize = @intCast(t_experts);
+    const nt: usize = @intCast(t_tokens);
+    const n: usize = nt * @as(usize, @intCast(t_top));
+    const ids = try a.alloc(u32, n);
+    routing(ids, ne);
+    const map = try a.alloc(u32, n);
+    for (map, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % nt);
+    const pairs: c_int = @intCast(n);
+    const sel = try g.adopt(hostArray(ids, &.{pairs}, .uint32));
+    const token = try g.adopt(hostArray(map, &.{pairs}, .uint32));
+
+    const xq = try randomCodes(a, rng, nt * hid);
+    const xs = try randomScales(a, rng, nt * hid / 128, 1e-3);
+    const gq = try randomCodes(a, rng, ne * 2 * inter * hid);
+    const gs = try randomScales(a, rng, ne * 2 * inter * hid / 128, 1e-2);
+    const dq = try randomCodes(a, rng, ne * hid * inter);
+    const ds = try randomScales(a, rng, ne * hid * inter / 64, 1e-2);
+    var scale_host: [16]f32 = undefined;
+    for (&scale_host, 0..) |*v, e| v.* = 0.5 + @as(f32, @floatFromInt(e)) / 32.0;
+    const p: experts.Pair = .{
+        .gate_up = .{ .q = try g.adopt(hostArray(gq, &.{ t_experts, 2 * t_inter, t_hidden }, .int8)), .s = try g.adopt(hostArray(gs, &.{ t_experts, 2 * t_inter, @divExact(t_hidden, 128) }, .float32)) },
+        .down = .{ .q = try g.adopt(hostArray(dq, &.{ t_experts, t_hidden, t_inter }, .int8)), .s = try g.adopt(hostArray(ds, &.{ t_experts, t_hidden, @divExact(t_inter, 64) }, .float32)) },
+    };
+    const caps = try g.adopt(hostArray(@as([]const f32, &caps_host), &.{4}, .float32));
+    const scale = try g.adopt(hostArray(@as([]const f32, &scale_host), &.{t_experts}, .float32));
+    const xq_arr = try g.adopt(hostArray(xq, &.{ t_tokens, t_hidden }, .int8));
+    const xs_arr = try g.adopt(hostArray(xs, &.{ t_tokens, @divExact(t_hidden, 128) }, .float32));
+    const out = try experts.runOn(&g, &p, xq_arr, xs_arr, token, sel, caps, scale, .bfloat16, .coop);
+    const yq = try hostF32(&g, out[0]);
+    const ys = try hostF32(&g, out[1]);
+    const yd = try hostF32(&g, out[2]);
+
+    const xqf = try intsAsF32(a, xq);
+    const gqf = try intsAsF32(a, gq);
+    const dqf = try intsAsF32(a, dq);
+    const prod = try a.alloc(f64, 2 * inter);
+    const pmag = try a.alloc(f64, 2 * inter);
+    const dref = try a.alloc(f64, hid);
+    const dmag = try a.alloc(f64, hid);
+    const want = try a.alloc(f64, inter);
+    var bad_codes: usize = 0;
+    var bad_scales: usize = 0;
+    var bad_down: usize = 0;
+    var worst_down: f64 = 0;
+    const picked = try samples(a, ids);
+    for (picked) |r| {
+        const e: usize = ids[r];
+        const t: usize = map[r];
+        refRow(xqf[t * hid ..][0..hid], xs[t * hid / 128 ..][0 .. hid / 128], gqf[e * 2 * inter * hid ..][0 .. 2 * inter * hid], gs[e * 2 * inter * hid / 128 ..][0 .. 2 * inter * hid / 128], hid, 2 * inter, 128, prod, pmag);
+        for (0..inter) |i| want[i] = softSwiglu(prod[2 * i] * scale_host[e], prod[2 * i + 1] * scale_host[e]);
+        for (0..inter / 64) |j| {
+            var am: f64 = 0;
+            for (want[j * 64 ..][0..64]) |v| am = @max(am, @abs(v));
+            const got_s: f64 = ys[r * (inter / 64) + j];
+            if (@abs(got_s - am / 127.0) > 1e-4 * am / 127.0 + 1e-30) bad_scales += 1;
+            for (0..64) |i| {
+                const c = j * 64 + i;
+                if (@abs(@as(f64, yq[r * inter + c]) * got_s - want[c]) > 0.5 * got_s + 1e-4 * am) bad_codes += 1;
+            }
+        }
+        refRow(yq[r * inter ..][0..inter], ys[r * (inter / 64) ..][0 .. inter / 64], dqf[e * hid * inter ..][0 .. hid * inter], ds[e * hid * inter / 64 ..][0 .. hid * inter / 64], inter, hid, 64, dref, dmag);
+        for (0..hid) |col| {
+            const err = @abs(@as(f64, yd[r * hid + col]) - dref[col]);
+            const bound = 0x1p-8 * @abs(dref[col]) + 0x1p-16 * dmag[col] + 1e-30;
+            worst_down = @max(worst_down, err / bound);
+            if (err > bound) bad_down += 1;
+        }
+    }
+    std.debug.print("[inkling2_fast] int8 experts, {d} pairs checked: {d} codes and {d} scales off the f64 act, {d} down outputs past their bound (worst {d:.3} of it)\n", .{ picked.len, bad_codes, bad_scales, bad_down, worst_down });
+    try testing.expectEqual(@as(usize, 0), bad_codes);
+    try testing.expectEqual(@as(usize, 0), bad_scales);
+    try testing.expectEqual(@as(usize, 0), bad_down);
+}
+
+/// A random NVFP4 bank `[E, n, k]` (MLX's quantize of normal bf16 values at `sd`): { words, scales }.
+fn nvfp4Bank(g: *Graph, shape: [3]c_int, sd: f32, seed: u64) ![2]Array {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    const wf = try g.call(mlx.mlx_random_normal, .{ &shape, 3, .bfloat16, 0, sd, key });
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", .{}, g.s));
+    var w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&w, q, 0));
+    var sc = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&sc, q, 1));
+    return .{ try g.adopt(w), try g.adopt(sc) };
+}
+
+/// `b` as the bank inkling2 lends.
+fn nvfp4Weight(b: [2]Array) abi.Weight {
+    return .{ .w = launch.abiArr(b[0]), .scales = launch.abiArr(b[1]), .mode = .nvfp4, .bits = 4, .group_size = 16 };
+}
+
+/// MLX's f32 dequantize of an NVFP4 bank, on the host.
+fn nvfp4Values(g: *Graph, b: [2]Array) ![]const f32 {
+    return hostF32(g, try g.call(mlx.mlx_dequantize, .{ b[0], b[1], Array{}, mlx.mlx_optional_int.some(16), mlx.mlx_optional_int.some(4), "nvfp4", Array{}, mlx.mlx_optional_dtype{ .value = .float32, .has_value = true } }));
+}
+
+/// l2 distance of `got` from `want` over `want`'s l2, and the largest |difference| over `want`'s largest |value|.
+fn relative(got: []const f64, want: []const f64) [2]f64 {
+    var d2: f64 = 0;
+    var w2: f64 = 0;
+    var dm: f64 = 0;
+    var wm: f64 = 0;
+    for (got, want) |x, y| {
+        d2 += (x - y) * (x - y);
+        w2 += y * y;
+        dm = @max(dm, @abs(x - y));
+        wm = @max(wm, @abs(y));
+    }
+    return .{ @sqrt(d2 / w2), dm / wm };
+}
+
+// Bar: the whole served int8 chain (the 128-group quantizer over a bf16 MLP input with outlier channels, the load's
+// int8 copies of NVFP4 banks, the cooperative GEMMs) stays within 3% (relative l2) of the f64 expert outputs over the
+// NVFP4 values; the exact bf16 path's distance prints beside it (the int8 arm is the inexact one).
+test "gpu-i8: the int8 chain of NVFP4 banks stays within its error budget of the f64 product" {
+    try skipUnlessNax();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const st = mlx.gpuStream();
+    var g = Graph.init(gpa, st);
+    defer g.deinit();
+    const gnax = @import("../vendor/gather_qmm_nax.zig");
+    const hid: usize = @intCast(t_hidden);
+    const inter: usize = @intCast(t_inter);
+    const nt: usize = @intCast(t_tokens);
+    const n: usize = nt * @as(usize, @intCast(t_top));
+    const ids = try a.alloc(u32, n);
+    routing(ids, @intCast(t_experts));
+    const map = try a.alloc(u32, n);
+    for (map, 0..) |*v, i| v.* = @intCast((i * 73 + 11) % nt);
+    const pairs: c_int = @intCast(n);
+    const sel = try g.adopt(hostArray(ids, &.{pairs}, .uint32));
+    const token = try g.adopt(hostArray(map, &.{pairs}, .uint32));
+    const gu = try nvfp4Bank(&g, .{ t_experts, 2 * t_inter, t_hidden }, 0.02, 0x51);
+    const dw = try nvfp4Bank(&g, .{ t_experts, t_hidden, t_inter }, 0.03, 0x52);
+    const gu8 = try experts.convert(st, nvfp4Weight(gu), t_hidden, nax.gu_group);
+    const dw8 = try experts.convert(st, nvfp4Weight(dw), t_inter, nax.dn_group);
+    const p: experts.Pair = .{
+        .gate_up = .{ .q = try g.adopt(gu8.q), .s = try g.adopt(gu8.s) },
+        .down = .{ .q = try g.adopt(dw8.q), .s = try g.adopt(dw8.s) },
+    };
+    const caps = try g.adopt(hostArray(@as([]const f32, &caps_host), &.{4}, .float32));
+
+    // The MLP input: normal bf16 rows, two outlier channels at 12 sigma.
+    const key = try g.call(mlx.mlx_random_key, .{0x53});
+    const xn = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ t_tokens, t_hidden }, 2, .bfloat16, 0, 1, key });
+    const xh = try a.dupe(f32, try hostF32(&g, xn));
+    for (0..nt) |t| for ([_]usize{ 7, 1500 }) |c| {
+        xh[t * hid + c] *= 12.0;
+    };
+    const x_bf = try g.astype(try g.adopt(hostArray(@as([]const f32, xh), &.{ t_tokens, t_hidden }, .float32)), .bfloat16);
+    const xb = try hostF32(&g, x_bf);
+    const q = try experts.quantRows(&g, x_bf);
+    const y8 = try hostF32(&g, (try experts.runOn(&g, &p, q[0], q[1], token, sel, caps, Array{}, .bfloat16, .coop))[2]);
+
+    // The exact bf16 path over the same banks: the interleaved gate_up epilogue, then the sorted gather.
+    const aux = try g.contiguous(try g.concat(&.{ caps, try g.ones(&.{t_experts}, .float32) }, 0));
+    const x3 = try g.reshape(x_bf, &.{ t_tokens, 1, t_hidden });
+    const act16 = (try gnax.sortedGateUpInterleaved(x3, token, gu[0], gu[1], Array{}, sel, aux, 4, 16, true, true, st)) orelse return error.KernelDeclinedTestShape;
+    const y16_arr = (try gnax.sortedGatherPrompt(try g.adopt(act16), dw[0], dw[1], Array{}, sel, 4, 16, true, true, st)) orelse return error.KernelDeclinedTestShape;
+    const y16 = try hostF32(&g, try g.adopt(y16_arr));
+
+    // The f64 truth over the NVFP4 values (exact in f32) and the bf16 input.
+    const wg = try nvfp4Values(&g, gu);
+    const wd = try nvfp4Values(&g, dw);
+    const picked = try samples(a, ids);
+    const ref = try a.alloc(f64, picked.len * hid);
+    const got8 = try a.alloc(f64, picked.len * hid);
+    const got16 = try a.alloc(f64, picked.len * hid);
+    const act = try a.alloc(f64, inter);
+    for (picked, 0..) |r, pi| {
+        const e: usize = ids[r];
+        const x = xb[@as(usize, map[r]) * hid ..][0..hid];
+        for (0..inter) |i| {
+            var gate: f64 = 0;
+            var up: f64 = 0;
+            const rg = wg[(e * 2 * inter + 2 * i) * hid ..][0..hid];
+            const ru = wg[(e * 2 * inter + 2 * i + 1) * hid ..][0..hid];
+            for (x, rg, ru) |xv, gv, uv| {
+                gate += @as(f64, xv) * gv;
+                up += @as(f64, xv) * uv;
+            }
+            act[i] = softSwiglu(gate, up);
+        }
+        for (0..hid) |col| {
+            var y: f64 = 0;
+            for (act, wd[(e * hid + col) * inter ..][0..inter]) |av, wv| y += av * wv;
+            ref[pi * hid + col] = y;
+            got8[pi * hid + col] = y8[r * hid + col];
+            got16[pi * hid + col] = y16[r * hid + col];
+        }
+    }
+    const d8 = relative(got8, ref);
+    const d16 = relative(got16, ref);
+    std.debug.print("[inkling2_fast] expert outputs vs f64 over the NVFP4 values, {d} pairs: int8 l2 {d:.4} max {d:.4}; exact bf16 l2 {d:.4} max {d:.4}\n", .{ picked.len, d8[0], d8[1], d16[0], d16[1] });
+    try testing.expect(d8[0] <= 0.03);
+}
+
+// Bar: a bank's copy holds the bytes the bill gives it (`options.bankBytes`), and each code times its group's scale is
+// MLX's dequantized value within half a step.
+test "gpu-i8: a bank's int8 copy holds its billed bytes and MLX's dequantized values within half a step" {
+    try skipUnlessNax();
+    const st = mlx.gpuStream();
+    var g = Graph.init(gpa, st);
+    defer g.deinit();
+    const b = try nvfp4Bank(&g, .{ 20, 256, 512 }, 0.02, 0x5a);
+    const copy = try experts.convert(st, nvfp4Weight(b), 512, 128);
+    const q = try g.adopt(copy.q);
+    const s = try g.adopt(copy.s);
+    try testing.expectEqual(options.bankBytes(20, 256, 512, 128), mlx.mlx_array_size(q) + 4 * mlx.mlx_array_size(s));
+    const deq = try nvfp4Values(&g, b);
+    const qh = try hostF32(&g, q);
+    const sh = try hostF32(&g, s);
+    var bad: usize = 0;
+    for (deq, qh, 0..) |v, c, i| {
+        // Half a step, plus the f32 rounding of the scale and its reciprocal at |c| <= 127: NVFP4 values sit on ties.
+        const step = sh[i / 128];
+        if (@abs(@as(f64, c) * step - v) > step * (0.5 + 128.0 * 0x1p-22) + 1e-30) bad += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), bad);
+}
+
+/// The f64 product of `x` `[m, k]` and `w` `[n, k]` at every `stride`th output column, over its rms: the int8 path's
+/// relative error there.
+fn relError(got: []const f32, x: []const f32, w: []const f32, m: usize, k: usize, n: usize, stride: usize) f64 {
+    var d2: f64 = 0;
+    var w2: f64 = 0;
+    for (0..m) |r| {
+        var col: usize = 0;
+        while (col < n) : (col += stride) {
+            var y: f64 = 0;
+            for (x[r * k ..][0..k], w[col * k ..][0..k]) |xa, wb| y += @as(f64, xa) * wb;
+            const e = @as(f64, got[r * n + col]) - y;
+            d2 += e * e;
+            w2 += y * y;
+        }
+    }
+    return @sqrt(d2 / w2);
+}
+
+// Bar: a joined q | gate | r | sink projection (6,552 rows, padded to 6,592) on the int8 path, from a dense bf16 weight
+// and from its 8-bit affine pack, is within w8a8's own bound (relative rms 0.02) of the f64 product of a bf16 input
+// with outlier channels, at 300 rows; the planted control (the input's rows a row late) is past it; a call at
+// `packed_rows` rows keeps the exact path.
+test "gpu-i8: a trunk projection on the int8 path stays within w8a8's bound of the f64 product" {
+    try skipUnlessNax();
+    const st = mlx.gpuStream();
+    var g = Graph.init(gpa, st);
+    defer g.deinit();
+    const m: c_int = 300;
+    const k: c_int = 2304;
+    const n: c_int = 6552;
+    const kx = try g.call(mlx.mlx_random_key, .{0x7a});
+    const xr = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, m, k }, 3, .float32, 0, 1, kx });
+    var gain: [2304]f32 = undefined;
+    for (&gain, 0..) |*v, i| v.* = if (i % 197 == 3) 20.0 else 1.0;
+    const x = try g.astype(try g.mul(xr, try g.fromSlice(f32, &gain, &.{k})), .bfloat16);
+    const kw = try g.call(mlx.mlx_random_key, .{0x7b});
+    const w = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ n, k }, 2, .float32, 0, 0.02, kw }), .bfloat16);
+    var qv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qv);
+    try mlx.check(mlx.mlx_quantize(&qv, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{}, st));
+    var parts: [3]Array = undefined;
+    for (&parts, 0..) |*pt, i| {
+        var arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&arr, qv, i));
+        pt.* = try g.adopt(arr);
+    }
+    const dense: abi.Weight = .{ .w = launch.abiArr(w) };
+    const affine: abi.Weight = .{ .w = launch.abiArr(parts[0]), .scales = launch.abiArr(parts[1]), .biases = launch.abiArr(parts[2]), .mode = .affine, .bits = 8, .group_size = 64 };
+    const want: abi.Shape = .{ .n = @intCast(n), .k = @intCast(k) };
+    const xh = try hostF32(&g, x);
+    const wd = try hostF32(&g, w);
+    const wa = try hostF32(&g, try g.call(mlx.mlx_dequantize, .{ parts[0], parts[1], parts[2], mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", Array{}, mlx.mlx_optional_dtype{ .value = .float32, .has_value = true } }));
+    const late = try g.concat(&.{ try g.sliceAxis(x, 1, 1, m), try g.sliceAxis(x, 1, 0, 1) }, 1);
+    var errs: [3]f64 = undefined;
+    for ([_]abi.Weight{ dense, affine, dense }, [_][]const f32{ wd, wa, wd }, [_]Array{ x, x, late }, &errs) |l, wh, xin, *e| {
+        var t = (try trunk.weightOf(st, l, want)) orelse return error.TestUnexpectedResult;
+        defer t.w.deinit();
+        try testing.expectEqual(@as(c_int, 6592), t.w.n);
+        var slots: [trunk.Copies.slots]?trunk.Trunk8 = @splat(null);
+        slots[0] = t;
+        const c: trunk.Copies = .{ .layers = &slots };
+        var p: abi.Project = .{ .layer = 0, .n = 1, .x = launch.abiArr(xin) };
+        const y = ((try trunk.project(&g, &c, &p)) orelse return error.TestUnexpectedResult)[0];
+        try testing.expectEqual(n, ops.shape(y)[2]);
+        e.* = relError(try hostF32(&g, try g.contiguous(y)), xh, wh, @intCast(m), @intCast(k), @intCast(n), 7);
+        if (e == &errs[0]) {
+            // A call at `packed_rows` rows keeps the exact path.
+            var few: abi.Project = .{ .layer = 0, .n = 1, .x = launch.abiArr(try g.sliceAxis(x, 1, 0, @intCast(trunk.packed_rows))) };
+            try testing.expect((try trunk.project(&g, &c, &few)) == null);
+        }
+    }
+    std.debug.print("[inkling2_fast] trunk projection vs f64: dense {d:.4}, 8-bit affine {d:.4}, planted {d:.4} (bound 0.02)\n", .{ errs[0], errs[1], errs[2] });
+    try testing.expect(errs[0] < 0.02 and errs[1] < 0.02);
+    try testing.expect(errs[2] > 0.02);
+}
+
 /// `rint`'s rounding (ties to even), as the kernels round.
 fn roundEven(x: f32) f32 {
     const r = @round(x);
@@ -240,3 +599,4 @@ test "gpu-i8: the tensor-unit read is the masked chain's" {
         try testing.expect(d <= 5e-2);
     };
 }
+
