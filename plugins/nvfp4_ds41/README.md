@@ -64,10 +64,12 @@ every part runs through the plugin ABI:
   time; PR 1256 kept it drafting.
 - **Tensor parallel and the two-Mac pair**: engine-private (`cluster/distributed.zig` drives the in-tree runner's
   worker protocol), not served; a converted pack runs on one Mac.
-- **`PF_KEEP_WIDE`** is off by default (in-tree: on). Its reserve needs PR 1256's patched MLX
-  (`patches/mlx-metal-wide-reserve.patch`), which stock MLX and mlx-serve's main lack, so on by default it only
-  declined. `NVFP4_DS41_PF_KEEP_WIDE=1` arms it on a patched MLX, at the first prompt pass, at the pinned pass width;
-  without the patch it declines by name and the pass allocates as before.
+- **`PF_KEEP_WIDE`** is on by default (`NVFP4_DS41_PF_KEEP_WIDE=0` turns it off), as in-tree. Its reserve needs the
+  MLX patch `patches/mlx-metal-wide-reserve.patch` in mlx-serve's patch list; on an MLX without it the switch declines
+  by name and the pass allocates as before. Armed at the first prompt pass, at the pinned pass width.
+- **`NVFP4_DS41_ENGRAM_RESIDENT=wired`** mlocks the held Engram tables' host pages. It is not GPU residency: mlx-serve's
+  MLX keeps the tables' no-copy buffers in its wired residency set whatever this setting is, and the server's `[wired]`
+  line reports the wired and tracked bytes.
 
 ## Build and test
 

@@ -1,4 +1,4 @@
-//! `NVFP4_DS41_PF_KEEP_WIDE` (opt-in, =1; stock MLX lacks the patch): a prompt pass's large intermediates come from a reserve of Metal
+//! `NVFP4_DS41_PF_KEEP_WIDE` (on by default): a prompt pass's large intermediates come from a reserve of Metal
 //! buffers MLX keeps outside its cache (`patches/mlx-metal-wide-reserve.patch`), allocated and written once at load at
 //! the pinned pass width, not fresh in every request's first layer.
 //!
@@ -156,7 +156,7 @@ pub fn prepare(cfg: anytype) void {
 pub fn pinned(rows: usize, bill: u64) void {
     ps().rows = rows;
     ps().bill = bill;
-    if (ps().decided or ps().n_per_row == 0 or !lev.on(.PF_KEEP_WIDE)) return;
+    if (ps().decided or ps().n_per_row == 0 or !lev.onUnlessZero(.PF_KEEP_WIDE)) return;
     ps().decided = true;
     if (!available()) return log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE declined: the loaded libmlx has no mlx_metal_wide_reserve (patches/mlx-metal-wide-reserve.patch)\n", .{});
     var buf: [max_buffers]usize = undefined;
@@ -240,6 +240,7 @@ test "dsv41 keep wide: MLX's reserve counts as active memory, serves a narrower 
     }
     disarm();
     defer disarm();
+    try mlx.check(mlx.mlx_clear_cache());
     const s = mlx.gpuStream();
     var active0: usize = 0;
     _ = mlx.mlx_get_active_memory(&active0);

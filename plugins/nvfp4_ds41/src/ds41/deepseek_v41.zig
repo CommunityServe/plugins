@@ -2882,7 +2882,7 @@ fn holdEngram(m: *Dsv41Model) !void {
         for (m.engrams[0 .. k + 1]) |*h| h.table.unholdAll();
         return log.warn("deepseek_v41: Engram tables read from disk per lookup: holding them failed ({s})\n", .{@errorName(err)});
     };
-    log.info("deepseek_v41: Engram tables held in memory: {d} tables, {d:.1} GB read in {d} ms{s}\n", .{ m.engrams.len, gb, crt.monotonicMs() - t0, if (set == .wired) ", wired" else "" });
+    log.info("deepseek_v41: Engram tables held in memory: {d} tables, {d:.1} GB read in {d} ms{s}\n", .{ m.engrams.len, gb, crt.monotonicMs() - t0, if (set == .wired) ", host pages mlock'd" else "" });
 }
 
 /// `NVFP4_DS41_PF_PASS_SIZE`, at load once the Engram tables are held or not (`holdEngram`). On a resident bank

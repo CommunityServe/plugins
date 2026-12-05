@@ -345,7 +345,8 @@ pub const Table = struct {
     }
 
     /// The table read into memory once (past the page cache, on `threads` threads), every later lookup a copy from
-    /// it; with `wire`, mlock'd. Exact: the same bytes, only where they are read from. Frees what it took on failure.
+    /// it; with `wire`, its host pages mlock'd (host only, not GPU residency). Exact: the same bytes, only where
+    /// they are read from. Frees what it took on failure.
     pub fn hold(self: *Table, threads: usize, wire: bool) !void {
         if (comptime !builtin.os.tag.isDarwin()) return error.EngramHoldUnsupported;
         var path: [std.c.PATH_MAX]u8 = undefined;
@@ -966,7 +967,8 @@ pub const Table = struct {
 };
 
 /// `NVFP4_DS41_ENGRAM_RESIDENT`: unset, empty, `auto` or 1 holds the tables where they fit, `wired` also
-/// mlocks them, 0 or `off` reads them from disk per lookup.
+/// mlocks their host pages (host only: the GPU's residency of the tables is mlx-serve's MLX residency set), 0 or
+/// `off` reads them from disk per lookup.
 pub const Resident = enum { off, auto, wired };
 
 pub fn residentSetting(raw: ?[]const u8) !Resident {

@@ -18,17 +18,17 @@ src/plugins/deepseek_v41/README.md by scripts/sync_ds41.py, the levers renamed `
 | `NVFP4_DS41_STACK_ATTENTION` | FLASH_TRIM, FLASH_ATTN, ATTN_F16 |
 | `NVFP4_DS41_STACK_DECODE` | IN_PROJ_MIXR, FFN_IN_SINK, FFN_IN_R5_COLS1, FUSE_WQB_RING, FP4_DEC_WORD, FP4_UP_SPLIT, FP8_FOLD, MOE_DOWN_ORDER, FUSE_DOWN_SCALE, MOE_FP4_NAX, ENGRAM_GPU_IDS, ENGRAM_KV_SLOTS, FP4_READS, ATTN_DEC, WOA_PLAIN, HEAD8 |
 | `NVFP4_DS41_STACK_SPEC` | SPEC_ENGRAM_AHEAD, DRAFT_POS_ONCE, DRAFT_FUSED, DRAFT_SAMPLE, DRAFT_QKV, SPEC_SYNC, DRAFT_VOCAB, DRAFT_VOCAB_PROMPT |
-| `NVFP4_DS41_STACK_MEMORY` | ENGRAM_KV_CACHE, PF_PASS_SIZE, PF_PASS_CEIL |
+| `NVFP4_DS41_STACK_MEMORY` | PF_KEEP_WIDE, ENGRAM_KV_CACHE, PF_PASS_SIZE, PF_PASS_CEIL |
 <!-- /levers:stacks -->
 
 <!-- levers:counts -->
-Under `precision=lossless` (the default) the plugin has 55 default-on switches: 31 EXACT, 17 REORDER, 6 DRAFT-ONLY and `HEAD8`, the 8-bit LM head, the one accepted requantization (REQUANT). `precision=lossy` adds the LOSSY picks below. `src/plugins/deepseek_v41/levers.zig` holds every switch; this block and the tables marked `levers:` are rendered from it.
+Under `precision=lossless` (the default) the plugin has 56 default-on switches: 32 EXACT, 17 REORDER, 6 DRAFT-ONLY and `HEAD8`, the 8-bit LM head, the one accepted requantization (REQUANT). `precision=lossy` adds the LOSSY picks below. `src/plugins/deepseek_v41/levers.zig` holds every switch; this block and the tables marked `levers:` are rendered from it.
 <!-- /levers:counts -->
 
 <!-- levers:classes -->
 | Class | Plugin switches (default-on) | Engine variables |
 |---|---|---|
-| EXACT | 31 | 0 |
+| EXACT | 32 | 0 |
 | REORDER | 17 | `MLX_SERVE_DSV4_DSPARK` (the verify's multi-row kernels, by reasoning) |
 | DRAFT-ONLY | 6 | `MLX_SERVE_DSPARK_POLICY2` (picks verify widths); `MLX_SERVE_DSPARK_POLICY2_MODELED` (picks verify widths) |
 | TF32 | 0 | `MLX_ENABLE_TF32` (MLX's TF32 matmuls; on M5 at the defaults only the drafter's P·V) |
@@ -56,6 +56,7 @@ Under `precision=lossless` (the default) the plugin has 55 default-on switches: 
 | WOA_JOIN | Joins the spans' wo_a rows in one copy | EXACT | commit |
 | PF_ROUTE_PACK | Router top-6 on a simdgroup per row; one-threadgroup scan | EXACT | test |
 | PF_ROUTER_BF16 | Router logits on a bf16 MMA, only where MLX runs one sum (1,707 rows and more) | EXACT | test |
+| PF_KEEP_WIDE | Prompt buffers from the MLX patch's reserve | EXACT (memory) | test |
 | PF_ENGRAM_PASS | Engram wkv once per 16 spans | EXACT | test |
 | MOE_TAIL | MoE combine and hc expand in one launch | EXACT | test |
 | FLASH_TRIM | FLASH_ATTN with a raw-score block max and 8-byte stores | EXACT (to FLASH_ATTN) | test |

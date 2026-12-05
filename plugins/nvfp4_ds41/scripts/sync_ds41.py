@@ -25,7 +25,7 @@ The rewrites:
   sdk/testing/world.zig the plugin's src/testing/world.zig, of mlx/kernels.zig's `source` the plugin's
   src/kernel_text.zig (which embeds the copied texts); `@import("turbonax")` becomes this plugin's src/nax/root.zig
   (the NAX gathers and GEMMs main lacks, copied once; not synced here);
-- `PF_KEEP_WIDE` is opt-in (EDITS): its reserve needs mlx-serve's MLX patch, which stock MLX lacks;
+- `ENGRAM_RESIDENT=wired` is labelled host-only (EDITS): it mlocks host pages; GPU residency is mlx-serve's;
 - `MLX_SERVE_DSV41_<X>` becomes `NVFP4_DS41_<X>`, so the levers are this plugin's options and never the in-tree
   runner's variables (the engine's own, `MLX_SERVE_DSPARK_POLICY2` and the rest, keep their names); the `Shared`
   state names likewise;
@@ -103,20 +103,20 @@ EDITS = [('@embedFile("../../sdk/quant/gguf/fixtures/"', '@embedFile("../../fixt
          # native.zig's `Layout` is layout.zig's; the kit names layout.zig (native.zig reaches a module it does not ship).
          ('@import("mlx_serve").quant.native.Layout', '@import("mlx_serve").quant.layout.Layout'),
          ('@embedFile("README.md")', '@embedFile("LEVERS.md")'),
-         # PF_KEEP_WIDE is opt-in here: its reserve needs mlx-serve's MLX patch (patches/mlx-metal-wide-reserve.patch),
-         # which stock MLX and mlx-serve's main lack, so on by default it only declined. The table row, its read site,
-         # its variable and the rendered tables and check list that count it.
-         ('.name = "PF_KEEP_WIDE", .stack = .memory, .class = .exact, .kind = .on, .off = .{ .value = "0" }, .engage = .canonical, .class_text = "EXACT (memory)", .what = "Prompt buffers from the MLX patch\'s reserve"',
-          '.name = "PF_KEEP_WIDE", .stack = .memory, .class = .exact, .kind = .off, .off = null, .engage = .canonical, .class_text = "EXACT (memory)", .what = "Prompt buffers from the MLX patch\'s reserve (opt-in: stock MLX lacks the patch)"'),
-         ('!lev.onUnlessZero(.PF_KEEP_WIDE)', '!lev.on(.PF_KEEP_WIDE)'),
-         ('//! `MLX_SERVE_DSV41_PF_KEEP_WIDE` (on by default):', '//! `MLX_SERVE_DSV41_PF_KEEP_WIDE` (opt-in, =1; stock MLX lacks the patch):'),
-         ('MLX_SERVE_DSV41_PF_KEEP_WIDE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "on (default; =0 fresh allocations, the reserve never armed):',
-          'MLX_SERVE_DSV41_PF_KEEP_WIDE: Var = .{ .kind = .kill, .type = .flag, .default = "off", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "=1 (off by default: stock MLX lacks the patch; unset or 0 fresh allocations, the reserve never armed):'),
-         ('[dsv41] MLX_SERVE_DSV41_PF_KEEP_WIDE engaged\n', ''),
-         ('56 default-on switches: 32 EXACT', '55 default-on switches: 31 EXACT'),
-         ('| EXACT | 32 | 0 |', '| EXACT | 31 | 0 |'),
-         ('| PF_KEEP_WIDE, ENGRAM_KV_CACHE,', '| ENGRAM_KV_CACHE,'),
-         ("| PF_KEEP_WIDE | Prompt buffers from the MLX patch's reserve | EXACT (memory) | test |\n", '')]
+         # ENGRAM_RESIDENT=wired mlocks the tables' host pages; it is not GPU residency. mlx-serve's MLX keeps every
+         # no-copy buffer (the held tables' too) in its wired residency set for its life, whatever this setting says.
+         ("wired: auto, then mlock'd; 0: read from disk per lookup",
+          "wired: auto, then their host pages mlock'd (host only, not GPU residency: mlx-serve's MLX keeps the held tables' no-copy buffers in its wired residency set either way); 0: read from disk per lookup"),
+         ("/// mlocks them, 0 or `off` reads them from disk per lookup.",
+          "/// mlocks their host pages (host only: the GPU's residency of the tables is mlx-serve's MLX residency set), 0 or\n/// `off` reads them from disk per lookup."),
+         ("with `wire`, mlock'd. Exact: the same bytes, only where they are read from. Frees what it took on failure.",
+          "with `wire`, its host pages mlock'd (host only, not GPU residency). Exact: the same bytes, only where\n"
+          "    /// they are read from. Frees what it took on failure."),
+         ('if (set == .wired) ", wired" else ""', 'if (set == .wired) ", host pages mlock\'d" else ""'),
+         # The reserve test starts from an empty MLX cache: the gpu-test's earlier tests leave tens of GB there, and a
+         # cached buffer within two pages of the narrow array served it before the reserve could.
+         ("    disarm();\n    defer disarm();\n    const s = mlx.gpuStream();\n    var active0: usize = 0;\n",
+          "    disarm();\n    defer disarm();\n    try mlx.check(mlx.mlx_clear_cache());\n    const s = mlx.gpuStream();\n    var active0: usize = 0;\n")]
 
 def edit(text):
     for a, b in EDITS:
