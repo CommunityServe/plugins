@@ -192,8 +192,6 @@ test "turboexl3_qwen38 refuses by name a trunk block that is no object and EXL3 
 test {
     // The NAX gate's pure parts (the plugin's own mlx-c layer): MLX-free, no GPU.
     _ = @import("src/mlx_serve/mlx/device.zig");
-    // The plugin's globals, one per name (turboexl3's `Global` takes them too).
-    _ = @import("src/mlx_serve/sdk/util/shared.zig");
     // The prefix cache's snapshot boundary.
     _ = @import("src/cache/aux.zig");
 }

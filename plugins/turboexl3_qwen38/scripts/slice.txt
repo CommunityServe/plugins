@@ -78,7 +78,6 @@ sdk/blocks/moe/moe_affine4.zig
 sdk/blocks/moe/router_kernel.zig
 sdk/blocks/moe/routing.zig
 sdk/blocks/moe/weights.zig
-sdk/blocks/qmm/lane_qmm.zig
 sdk/blocks/rope/mrope.zig
 sdk/quant/block.zig
 sdk/quant/block_test.zig
@@ -89,7 +88,6 @@ sdk/quant/resident.zig
 sdk/spec/mtp/mtp.zig
 sdk/util/crt.zig
 sdk/util/io_util.zig
-sdk/util/system.zig
 sdk/weights/load.zig
 sdk/weights/resident.zig
 sdk/blocks/rope/qk_norm_rope.zig

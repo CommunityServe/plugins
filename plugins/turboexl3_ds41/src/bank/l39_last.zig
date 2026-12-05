@@ -17,14 +17,14 @@
 //! row's misses, not the 128 rows'.
 
 /// The copied model's `runLayers` arms the replaying chunk's last decoder layer's last span (`block` then takes `moeLast`).
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     armed_flag: bool = false,
     force: bool = false,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_l39_last", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 pub fn arm(v: bool) void {
     ps().armed_flag = v;

@@ -44,14 +44,14 @@ extern fn dsv41ev_create_metal(start: u64, object: *u64) i32;
 extern fn dsv41ev_wait(xs: [*]const A, n: usize, event: i32, value: u64, deps: ?[*]const A, n_deps: usize, track_inputs: bool, s: mlx.mlx_stream, outs: [*]A) c_int;
 
 /// An event already at 1: `publish`'s waits pass at once (only their ordering and aliasing matter).
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     ready_event: i32 = -1,
     held_bytes: u64 = 0,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_scratch", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 fn readyEvent() !i32 {
     if (ps().ready_event < 0) {
