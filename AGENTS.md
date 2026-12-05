@@ -7,9 +7,10 @@ package built against one pinned kit. This file is the whole contract; humans re
 
     scripts/setup.sh          # pinned Zig into .zig-toolchain/, pinned kit into .kit/kit/. Idempotent.
 
-Never use a system Zig and never edit `.zig-toolchain/` or `.kit/`. `KIT_VERSION` names the kit release; the kit's MLX
-pin must equal the mlx-serve that loads the plugin. If the release for `KIT_VERSION` has no kit asset yet, point
-`MLX_SERVE_KIT` at a staged kit (`zig build kit` in an mlx-serve checkout) and say so in the PR.
+Never use a system Zig and never edit `.zig-toolchain/` or `.kit/`. The kit is mlx-serve's at exactly `MLX_SERVE_REF`
+(`KIT_VERSION` is the version it reports); the kit's MLX pin must equal the mlx-serve that loads the plugin. When the
+`KIT_VERSION` release's tag is not at `MLX_SERVE_REF`, setup needs `MLX_SERVE_KIT_FROM_SOURCE=1` (builds it there) or
+`MLX_SERVE_KIT` pointed at a kit staged from that commit (`zig build kit` in an mlx-serve checkout).
 
 ## The rules
 
