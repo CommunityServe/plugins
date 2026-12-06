@@ -1,10 +1,12 @@
-//! The expert streamer's own SDK (module `sdk`): MLX, the host's log, environment and process globals as this plugin
-//! serves them, the memory ledgers, the pack peeks, file helpers and the comptime interface checks.
+//! The expert streamer's own SDK (module `sdk`): MLX, the host table the plugin keeps at its load, the host's log,
+//! environment and process globals as this plugin serves them, the memory ledgers, the pack peeks, file helpers and the
+//! comptime interface checks.
 
 /// The profile probes (mlx-serve's `-Dplugin-profile`), never built into this plugin.
 pub const plugin_profile = false;
 
 pub const mlx = @import("mlx_serve").mlx;
+pub const host = @import("host.zig");
 pub const log = @import("log.zig");
 pub const env = @import("env.zig");
 pub const shared = @import("shared.zig");
