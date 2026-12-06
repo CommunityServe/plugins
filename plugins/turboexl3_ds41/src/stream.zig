@@ -4,8 +4,6 @@
 
 pub const sdk = @import("sdk");
 pub const exl3_source = @import("streamed/exl3_source.zig");
-/// The event shim's ABI version the streamer checks at its first event (src/host_shims.zig serves it).
-pub const event_abi = @import("mlx_serve").streamed.expert.event.abi_version;
 pub const buffer_mb = @import("bank/buffer_mb.zig");
 pub const decode_stop = @import("bank/decode_stop.zig");
 pub const expert_usage_cfg = @import("bank/expert_usage_cfg.zig");
