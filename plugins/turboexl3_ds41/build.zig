@@ -39,7 +39,8 @@ pub fn build(b: *std.Build) void {
     root.addImport("turboexl3_kit", tkit);
 
     // The EXL3 lane over the kit's expert stream: its own `sdk`, the module, and the kit's read pool C. The stream's MLX
-    // internals (events, aliases, the launch cache) are this plugin's C symbols over the host's table (src/host_shims.zig).
+    // internals (events, aliases, the launch cache) come through the host table the plugin keeps at its load
+    // (src/streamed/sdk/host.zig; on a kit before mlx-serve #1481, the kit's stream names them, src/host_shims.zig).
     const ssdk = b.createModule(.{
         .root_source_file = b.path("src/streamed/sdk/root.zig"),
         .target = target,

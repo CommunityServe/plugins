@@ -17,7 +17,7 @@ kernels, and streams the routed experts from the repack's `experts.bin` (a4k lay
   the EXL3 bank, its source and waves over its own `sdk`; `src/exl3/` the prompt lane's kernels; `src/bank/`
   DeepSeek-V4.1's schedule over them), its decode waves on turboexl3's grouped banked decode, any layer at
   exllamav3's half-integer rates on turboexl3's MoE. MLX's internals the stream needs (events, buffer aliases, the
-  launch cache, the command-buffer split) come through the host table (`src/host_shims.zig`).
+  launch cache, the command-buffer split) come through the host table (`src/streamed/sdk/host.zig`).
 
 The bank's prompt lane needs an M5-class GPU (NAX; elsewhere the bank is refused by name). Only the mul1 codebook is
 served (an mcg pack is refused by name). Images are not served on these packs yet (the vision tower is EXL3 too). The

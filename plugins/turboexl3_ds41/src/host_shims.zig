@@ -1,8 +1,9 @@
-//! The C symbols the expert streamer calls that mlx-serve serves from C++ shims over MLX's private headers (its
-//! sdk/weights/streamed/csrc: mlx_event_shim.cpp, mlx_alloc_shim.cpp, mlx_launch_cache.inc, q3_event_shim.mm), as this
-//! plugin's own, each over the server's host table (`abi.host`), which serves them from those same shims. The kit ships
-//! no MLX headers: a plugin reaches MLX's internals only through the table. `install` keeps the table at load, before
-//! the streamer opens; with none kept, every call refuses (kernels fall back to mlx-c's own).
+//! The C symbols a kit's expert streamer calls by name on mlx-serve before #1481 (82f8b266: its event gate, its slot
+//! buffers' allocation and alias, its read pool's Metal completion), which mlx-serve serves from C++ shims over MLX's
+//! private headers (sdk/weights/streamed/csrc: mlx_event_shim.cpp, mlx_alloc_shim.cpp, q3_event_shim.mm), as this
+//! plugin's own, each over the host table the plugin keeps at its load (`sdk.host`), which serves them from those same
+//! shims; with none kept, every call refuses. plugin.zig compiles this file only on such a kit: from #1481 on, the
+//! kit's streamer reaches the table itself, and the kit's build fails a dylib that defines or imports these names.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -10,20 +11,9 @@ const host = kit.abi.host;
 const common = kit.abi.common;
 const mlx = kit.mlx;
 
-var table: ?*const host.Host = null;
 var last_error: [256:0]u8 = @splat(0);
 
-/// Keeps the server's host table (the load's `LoadCtx.host`); false when it is absent or older than the kit's.
-pub fn install(raw: ?*const anyopaque) bool {
-    _ = kit.host.Host.of(raw) catch return false;
-    table = @ptrCast(@alignCast(raw.?));
-    return true;
-}
-
-fn gpu() ?*const host.HostGpu {
-    const t = table orelse return null;
-    return t.gpu;
-}
+const gpu = @import("mlx_stream").sdk.host.gpu;
 
 fn fail(comptime op: []const u8, v: common.Verdict) c_int {
     const text = std.fmt.bufPrint(last_error[0 .. last_error.len - 1], op ++ ": {s}", .{v.why.slice()}) catch op;
@@ -48,7 +38,7 @@ fn arrays(xs: [*]const mlx.mlx_array) [*]const common.Array {
 /// (the kit's `streamed.expert.event` `abi_version`).
 const event_abi = 2026092801;
 comptime {
-    if (@import("mlx_stream").event_abi != event_abi) @compileError("the expert streamer's event ABI changed: re-check src/host_shims.zig against mlx-serve's mlx_event_shim.cpp");
+    if (kit.streamed.expert.event.abi_version != event_abi) @compileError("the expert streamer's event ABI changed: re-check src/host_shims.zig against mlx-serve's mlx_event_shim.cpp");
 }
 
 export fn dsv41ev_abi() i32 {
@@ -112,25 +102,12 @@ export fn dsv41_alloc_uninit(out: *mlx.mlx_array, shape: [*]const c_int, ndim: u
     return if (v.isOk()) 0 else fail("alloc_uninit", v);
 }
 
-export fn dsv41_alloc_last_error() [*:0]const u8 {
-    return &last_error;
-}
-
 /// The bank pool (the stream's `BankPool`): `out` an evaluated array of `dtype` over `base`'s bytes from `offset`, its
 /// own buffer (the host's `HostGpu.alias`).
 export fn dsv41_alloc_alias(out: *mlx.mlx_array, base: mlx.mlx_array, offset: u64, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int {
     const g = gpu() orelse return noTable("alloc_alias");
     const v = g.alias(g.ctx, .{ .ctx = base.ctx }, offset, @ptrCast(shape), ndim, @intFromEnum(dtype), @ptrCast(out));
     return if (v.isOk()) 0 else fail("alloc_alias", v);
-}
-
-/// MLX's command-buffer split (`HostGpu.command_buffer_limits`); refused on a host without the member.
-export fn dsv41_command_buffer_limits(ops: c_int, mb: c_int, prev_ops: *c_int, prev_mb: *c_int) c_int {
-    const t = table orelse return noTable("command_buffer_limits");
-    const g = t.gpu;
-    if (!host.gpuHas(g, "command_buffer_limits")) return noTable("command_buffer_limits");
-    const v = g.command_buffer_limits(g.ctx, ops, mb, prev_ops, prev_mb);
-    return if (v.isOk()) 0 else fail("command_buffer_limits", v);
 }
 
 // ── q3_event_shim.mm ──
@@ -140,58 +117,4 @@ export fn dsv41_command_buffer_limits(ops: c_int, mb: c_int, prev_ops: *c_int, p
 export fn q3ld_mtl_signal(event: ?*anyopaque, value: u64) void {
     const g = gpu() orelse return;
     g.event_set(g.ctx, .{ .kind = .metal, .object = @intFromPtr(event) }, value);
-}
-
-// ── mlx_launch_cache.inc ──
-
-extern "c" fn mlx_vector_string_size(vec: mlx.mlx_vector_string) usize;
-extern "c" fn mlx_vector_string_get(res: *?[*:0]const u8, vec: mlx.mlx_vector_string, idx: usize) c_int;
-
-/// The most input or output names one kernel takes.
-const max_names = 32;
-
-/// `mlx_fast_metal_kernel_new` with the launch cache: the server's kernel of the text (one per name and text for the
-/// process, launched through its pipeline once MLX has built it); mlx-c's own with no table kept.
-export fn mlxlc_kernel_new(name: [*:0]const u8, input_names: mlx.mlx_vector_string, output_names: mlx.mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx.mlx_fast_metal_kernel {
-    const t = table orelse return mlx.mlx_fast_metal_kernel_new(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
-    var ins: [max_names]common.Str = undefined;
-    var outs: [max_names]common.Str = undefined;
-    const n_in = names(input_names, &ins) orelse return .{};
-    const n_out = names(output_names, &outs) orelse return .{};
-    const src = std.mem.span(source);
-    const hdr = std.mem.span(header);
-    const desc: host.KernelDesc = .{
-        .ensure_row_contiguous = ensure_row_contiguous,
-        .atomic_outputs = atomic_outputs,
-        .digest = kit.host.digest(src, hdr),
-        .name = .of(std.mem.span(name)),
-        .source = .of(src),
-        .header = .of(hdr),
-        .inputs = .of(ins[0..n_in]),
-        .outputs = .of(outs[0..n_out]),
-    };
-    return .{ .ctx = t.kernel(t.ctx, &desc) };
-}
-
-fn names(v: mlx.mlx_vector_string, out: *[max_names]common.Str) ?usize {
-    const n = mlx_vector_string_size(v);
-    if (n > max_names) return null;
-    for (out[0..n], 0..) |*o, i| {
-        var p: ?[*:0]const u8 = null;
-        if (mlx_vector_string_get(&p, v, i) != 0) return null;
-        o.* = .of(std.mem.span(p orelse return null));
-    }
-    return n;
-}
-
-/// The server keeps its kernels for the process; mlx-c's own are freed.
-export fn mlxlc_kernel_free(k: mlx.mlx_fast_metal_kernel) void {
-    if (table == null) _ = mlx.mlx_fast_metal_kernel_free(k);
-}
-
-/// `mlx_fast_metal_kernel_apply`'s contract through the server's launcher.
-export fn mlxlc_apply(outputs: *mlx.mlx_vector_array, k: mlx.mlx_fast_metal_kernel, inputs: mlx.mlx_vector_array, config: mlx.mlx_fast_metal_kernel_config, stream: mlx.mlx_stream) c_int {
-    const g = gpu() orelse return mlx.mlx_fast_metal_kernel_apply(outputs, k, inputs, config, stream);
-    const v = g.launch(g.ctx, @ptrCast(outputs), k.ctx, .{ .ctx = inputs.ctx }, .{ .ctx = config.ctx }, .{ .ctx = stream.ctx });
-    return if (v.isOk()) 0 else fail("launch", v);
 }

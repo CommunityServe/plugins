@@ -13,7 +13,13 @@ const woaj = @import("src/woa_join.zig");
 const shared_swiglu = @import("src/shared_swiglu.zig");
 const stream = @import("mlx_stream");
 const exl3 = stream.exl3_source;
-const shims = @import("src/host_shims.zig");
+/// The server's MLX shims by name (src/host_shims.zig), on a kit whose expert streamer still calls them by name
+/// (mlx-serve before #1481, whose `streamed.expert.event` has `abi_version`). A kit with #1481 reaches the host table
+/// itself and fails the build of a dylib that defines or imports those names, so this file is not compiled there.
+const shims = if (@hasDecl(kit.streamed.expert.event, "abi_version")) @import("src/host_shims.zig") else struct {};
+comptime {
+    _ = shims;
+}
 const pf_int8 = @import("src/pf_int8.zig");
 pub const config = @import("config.zig");
 
@@ -56,9 +62,8 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     _ = config.codebookOf(ctx.block_json.slice()) orelse return Verdict.refuse(.unsupported, "turboexl3_ds41: not an exllamav3 mul1 block");
     // Kernels from the server's cache, launched through its launcher; MLX's matrix units only where its NAX gate holds.
     tkit.bind(h.t);
-    // The streamer's events, slot buffers and launches, and its log lines, through the server's table.
-    if (!shims.install(ctx.host)) return Verdict.refuse(.unsupported, "turboexl3_ds41: the server's host table is older than this plugin's kit");
-    stream.sdk.log.use(h);
+    // The stream's events, slot buffers, launches, command-buffer split and log lines, through the server's table.
+    stream.sdk.host.use(h);
     const nax = tkit.nax.available();
     // A streaming pack's bank needs NAX: refused here, before its trunk loads.
     if (!nax) if (ctx.dir) |d| if (d.fileBytes("experts.bin") > 0) return no_nax;
