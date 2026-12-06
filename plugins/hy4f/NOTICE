@@ -1,0 +1,50 @@
+hy4f vendors no third-party file unchanged. Its forward and its float64 reference are written from the Hy4-flash model
+in Hugging Face transformers (modeling_hy_v4_flash.py) and the exllamav3 hy_v4_flash port; parts are copied from
+mlx-serve (MIT), each file citing its source.
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+src/hc.zig and src/kernels/*.metal (the fused hyper-connections) are mlx-serve's glm5_next mHC
+(src/plugins/glm5_next/glm5_next.zig and src/plugins/glm5_next/kernels/@c60de411) adapted to Hy4's iHC; each file
+lists its edits in its `copied_from:` line. src/kernels.zig is CommunityServe glm53f's src/kernels.zig.
+src/bill_kit.zig (MLX's allocation size, a KV layer's row bytes, the pack's activation dtype, the group keys' block rule
+and the safetensors header walk) is mlx-serve's src/sdk/bill/alloc.zig, src/sdk/bill/resident.zig,
+src/sdk/config/json.zig, src/sdk/kv/cache.zig and src/abi/plugin.zig from ddalcu/mlx-serve PR 1344 (@3ad7a395d), with
+the index readers of src/sdk/weights/{load,resident}.zig (@cb04d5607); it lists its edits in its `copied_from:` line.
+
+--------------------------------------------------------------------------------
+oMLX, by jundot
+https://github.com/jundot/omlx
+Copyright oMLX contributors
+Licensed under the Apache License, Version 2.0.
+
+From oMLX 0.7.0, by way of mlx-serve (its NOTICE carries the full entry): the design of the one-dispatch
+hyper-connection collapse with the expand deferred into the next sublayer (`hc.pre`, src/kernels/hc_pre_*.metal),
+from `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py` `hc_pre_fused`; the cross-threadgroup reduction is
+mlx-serve's.
+
+
+From oMLX 0.7.0, by way of mlx-serve and the glm53f plugin (mlx-serve's NOTICE carries the full entry): the sparse
+latent attention on the tensor units' header (src/kernels/sparse_sink_nax_header.metal, which the prompt attention kernel
+src/kernels/sparse_sk.metal embeds), from `omlx/patches/glm_moe_dsa/sparse_mla_nax.py`, with a learned sink added to
+its softmax.
+
+--------------------------------------------------------------------------------
+MLX and mlx-vlm
+https://github.com/ml-explore/mlx, https://github.com/Blaizzy/mlx-vlm
+Copyright (c) 2023-2026 Apple Inc. (MLX); mlx-vlm contributors
+Licensed under the MIT License.
+
+The collapse kernel's structure (src/kernels/collapse.metal) is mlx-vlm's `deepseek_v4/hyper_connection.py`
+`_make_hc_sinkhorn_collapse_kernel`, by way of mlx-serve, with the Sinkhorn removed (Hy4's comb is the identity).
+src/kernels/hc_header.metal's `hy4_sigmoid` is MLX's `Sigmoid` (mlx/backend/metal/kernels/unary_ops.h).
+The Engram's exact kernels (src/engram/fused.zig) copy MLX@c69303b0: src/kernels/engram_nax_header.metal
+is mlx/backend/metal/kernels/steel/{defines.h, utils/type_traits.h, utils/integral_constant.h, gemm/nax.h,
+gemm/gemm_nax.h} (includes dropped; `gemm_loop`'s B element type its own), src/kernels/engram_nax.metal is
+steel/gemm/kernels/steel_gemm_fused_nax.h's `gemm`, src/kernels/engram_gemv1.metal is kernels/gemv.h's `GEMVKernel`,
+and the row sums in src/kernels/engram_pro.metal and engram_epi.metal follow kernels/reduction/reduce_row.h; each file
+lists its edits in its `copied_from:` line.
