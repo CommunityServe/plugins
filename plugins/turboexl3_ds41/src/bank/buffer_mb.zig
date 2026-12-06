@@ -7,14 +7,14 @@ const std = @import("std");
 /// The prompt phase's split, MB.
 pub const prompt_mb: i32 = 500;
 
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     on: bool = false,
     before: ?i32 = null,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_buffer_mb", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 /// The split in effect before the prompt's raise (null: not raised).
 

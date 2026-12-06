@@ -6,4 +6,9 @@
 /// A struct: `Shared` hands its storage out as `*anyopaque`, which a function pointer does not coerce to.
 pub const Pending = struct { f: ?*const fn () callconv(.c) u64 = null };
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`).
-pub const pending = @import("../util/shared.zig").Shared(Pending, "quant_resident_pending", .{});
+pub const pending = struct {
+    var storage: Pending = .{};
+    pub inline fn get() *Pending {
+        return &storage;
+    }
+};

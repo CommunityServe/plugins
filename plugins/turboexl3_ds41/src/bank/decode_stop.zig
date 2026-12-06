@@ -24,13 +24,13 @@ pub const cache_bytes: usize = 512 << 20;
 pub const cut_bytes: u64 = 1_000_000_000 + ((1 << 30) - cache_bytes);
 
 /// The cap in effect before decode's (restored at the change back to a prompt); null outside decode.
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     prompt_cap: ?usize = null,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_decode_stop", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 
 /// The phase change to decode, after the grow: MLX's cache capped at `cache_bytes` (never raised: a tighter cap stays),
