@@ -46,23 +46,7 @@ pub const table = abi.ModelTable{
     .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
     .spec = &spec_hooks,
     .meters = &meters,
-    .passes = &pass_hooks,
 };
-
-/// `ModelTable.passes`: hy4f cuts its own prompt passes at the width its published text and digests ran at
-/// (`config.passWidth`: 3,584 rows where they fit the engine's share), every pass at that width but a prompt's last.
-const pass_hooks: abi.PassHooks = .{ .widest = &passWidest, .chunk = &passChunk };
-
-fn passWidest(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
-    _ = ladder;
-    const c = config.configFor(config.of(p).*, .gpu);
-    return config.passWidth(&c, serveOf(&c), budget, context, explicit);
-}
-
-fn passChunk(_: *const abi.Parsed, rows: u64, widest: u32) callconv(.c) u32 {
-    _ = rows;
-    return widest;
-}
 
 /// `CacheHooks.resume_prompt`, called before a prefill with the whole prompt: the plugin keeps no conversation state,
 /// so 0 (the engine prefills the prompt as it would without the hook). Under `Config.engram_ahead` with an Engram it

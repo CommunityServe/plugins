@@ -1103,18 +1103,6 @@ pub const Serve = struct {
 /// published boundaries, and so the published text.
 pub const prompt_chunk_max: u32 = 3584;
 
-/// The step a prompt pass narrows by when `prompt_chunk_max` rows do not fit (`passWidth`).
-pub const pass_step: u32 = 512;
-
-/// The widest prompt pass hy4f cuts (`ModelTable.passes`): `prompt_chunk_max`, or an explicit `--prefill-chunk` below
-/// it, narrowed by `pass_step` rows until one pass's working set (`promptBytes` with keys to the served `context`)
-/// fits the engine's `budget`; never below `pass_step`.
-pub fn passWidth(c: *const Config, sv: Serve, budget: u64, context: u64, explicit: u32) u32 {
-    var w: u32 = if (explicit > 0) @min(explicit, prompt_chunk_max) else prompt_chunk_max;
-    while (w > pass_step and promptBytes(c, sv, @max(context, w), w) > budget) w = @max(pass_step, w - pass_step);
-    return w;
-}
-
 /// hy4f's rows are f32 at every KV width: the store its bill prices whatever `--kv-quant` asks.
 pub const kv_rows: bill_kit.KvStore = .atShapeBits(32, .bf16);
 
@@ -2272,25 +2260,6 @@ test "hy4f config: price: the Bill's rates at the fixture's geometry are the byt
 // KV (a 128K longer prompt adds far less than its 4.1 GiB of rows), is below the composed chain's a CPU load runs, prices
 // a verify window's draft round on the source row's selected rows (the dense round a CPU load runs: GiBs), and adds the
 // reuse raise at a prompt chunk of 2,048 rows or more.
-test "hy4f config: passes: 3,584 rows where they fit the share, an explicit narrower chunk kept, narrower in 512-row steps where they do not fit" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var p: abi.Parsed = .{};
-    try testing.expect((try dflyParseWith(arena.allocator(), pack_config, dfly_header, Options.served, &p)).isOk());
-    defer freeParsed(&p);
-    const c = configFor(of(&p).*, .gpu);
-    const sv: Serve = .{ .sk_indexed = true, .sk_sliding = true, .pool_kernel = true };
-    const ctx: u64 = 19456;
-    const full = promptBytes(&c, sv, ctx, prompt_chunk_max);
-    try testing.expectEqual(prompt_chunk_max, passWidth(&c, sv, full, ctx, 0));
-    try testing.expectEqual(prompt_chunk_max, passWidth(&c, sv, full, ctx, 8192));
-    try testing.expectEqual(@as(u32, 2048), passWidth(&c, sv, full, ctx, 2048));
-    const narrower = passWidth(&c, sv, full - 1, ctx, 0);
-    try testing.expect(narrower < prompt_chunk_max and narrower % pass_step == 0);
-    try testing.expect(promptBytes(&c, sv, ctx, narrower) <= full - 1);
-    try testing.expectEqual(pass_step, passWidth(&c, sv, 0, ctx, 0));
-}
-
 test "hy4f config: price: the working sets are the served forward's: no KV, the sparse draft round in the decode set, the reuse raise at a wide prompt chunk" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

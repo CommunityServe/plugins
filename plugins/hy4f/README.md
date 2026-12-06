@@ -23,9 +23,8 @@ decline and the composed MLX ops run.
   walk of the pack's safetensors headers in the plugin (`src/bill_kit.zig`).
 - hy4f's KV rows are f32 at every `--kv-quant`: serve it without `--kv-quant`, which would bill the rows below what the
   forward holds.
-- The published numbers and digests ran at a 3,584-row prompt chunk. hy4f cuts its own prompt passes at that width
-  (`ModelTable.passes`, mlx-serve with #1438) wherever one pass fits the engine's prompt share at the served context,
-  narrower in 512-row steps where it does not; a narrower `--prefill-chunk` is kept.
+- The published numbers and digests ran at a 3,584-row prompt chunk. The engine picks its own chunk; pass
+  `--prefill-chunk 3584` to keep the published chunk boundaries, and so the published text.
 - turboexl3 (davidtai/turboexl3) at the line build.zig.zon names; turboexl3_hy4f pins the same line.
 
 ## What it runs
