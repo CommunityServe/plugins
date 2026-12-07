@@ -1,0 +1,16 @@
+{
+  "name": "qwen4_hint8",
+  "title": "Qwen4 - Uniform HINT8 TurboNAX",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text) CommunityServe model plugin supporting both BF16 reference and uniform HINT8 (I8-H256-B256F / I8-H256-RF) 8-bit NAX GEMM and GEMV acceleration via TurboNAX.",
+  "models": [
+    "Qwen/Qwen4-35B-A3B (qwen4_moe BF16 reference and uniform HINT8 quantized packs)"
+  ],
+  "requires_mlx_serve": ">=26.11.4",
+  "fixture": "none",
+  "fixture_reason": "Qwen4-35B-A3B uses 128 embedded PLE n-gram shards.",
+  "test_step": "mlx-free-test",
+  "maintainers": ["davidtai"],
+  "license": "MIT"
+}

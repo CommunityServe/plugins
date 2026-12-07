@@ -1,0 +1,55 @@
+//! Standalone CommunityServe model plugin entrypoint for Qwen4-35B-A3B (BF16 + uniform HINT8).
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+
+pub const config = @import("config.zig");
+pub const env_file = @import("src/env_file.zig");
+pub const serve = @import("src/serve.zig");
+pub const hint8_linear = @import("src/hint8_linear.zig");
+pub const hint8_moe = @import("src/hint8_moe.zig");
+pub const ple_table = @import("src/ple_table.zig");
+pub const ple = @import("src/ple.zig");
+pub const hc = @import("src/hc.zig");
+pub const gdn = @import("src/gdn.zig");
+pub const attn = @import("src/attn.zig");
+pub const load = @import("src/load.zig");
+pub const model = @import("src/model.zig");
+pub const mtp = @import("src/mtp.zig");
+pub const dflash2 = @import("src/dflash2.zig");
+
+pub const version = "0.1.0";
+pub const plugin = config.plugin;
+
+pub const table = abi.ModelTable{
+    .name = abi.Str.of(plugin.name),
+    .claims = config.claims,
+    .parse = &config.parse,
+    .free_parsed = &config.freeParsed,
+    .bill = &serve.bill,
+    .load = &serve.load,
+    .unload = &serve.unload,
+    .forward = &serve.forward,
+    .release_slot = &serve.releaseSlot,
+    .cache = &.{ .layout = &serve.layout },
+    .spec = &.{ .native_drafter = &.{
+        .step = &serve.draftStep,
+        .verify = &serve.draftVerify,
+        .finish = &serve.draftFinish,
+        .active = &serve.draftActive,
+    } },
+    .weights = &.{ .keep_key = &serve.keepKey, .resident_bytes = &serve.residentBytes },
+};
+
+pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
+    _ = a;
+    return error.NoFixture;
+}
+
+comptime {
+    _ = config;
+    _ = env_file;
+    if (@import("builtin").is_test) _ = ple_table;
+    _ = @import("src/gpu_tests.zig");
+}
