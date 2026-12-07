@@ -1925,9 +1925,12 @@ const SHARED_MID_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalR
 
 const SHARED_PREPARE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
-/// `REDUCE_FUSED_SOURCE` over a sorted down plane: the routed slot's row is `inverse[slot]`, and the sum is the f32 add
-/// of the routed bf16 sum and the shared bf16 result, stored f32 (the add the forward makes after both).
-const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_SOURCE, "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;", "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;"), "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));", "y[yb + lane] = float(T(a0)) + float(ST(b0));"), "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));", "y[yb + lane + 32u] = float(T(a1)) + float(ST(b1));"), "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));", "y[yb + lane + 64u] = float(T(a2)) + float(ST(b2));"), "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));", "y[yb + lane + 96u] = float(T(a3)) + float(ST(b3));");
+/// Sum the separately rounded routed and shared results in f32, then store in the caller's output dtype.
+const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(
+    REDUCE_FUSED_SOURCE,
+    "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
+    "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;",
+), "] = T(float(T(a", "] = OutT(float(T(a");
 
 /// `PREFILL_REDUCE_SOURCE` reading a routed row from the plane of its rate group (`inner0..`).
 const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
@@ -2257,10 +2260,10 @@ fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse:
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", dt));
         if (fast) {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * @divFloor(rows + 3, 4), @divExact(rb.hidden, 128), 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", dt));
         } else {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
@@ -3167,7 +3170,7 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
     for ([_]usize{ 1, 2, 4, 16 }) |rows| try redoCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 0xe5 + rows);
 }
 
-fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, inter: usize, rates: []const [3]u32, experts: []const u32, rows: usize, topk: usize, x_scale: f32, seed: u64) !void {
+pub fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, inter: usize, rates: []const [3]u32, experts: []const u32, rows: usize, topk: usize, x_scale: f32, seed: u64, out_dtype: mlx.mlx_dtype) !void {
     const limit: c_int = 10;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     const sdec = exl3.Decode.tabled(.spec1, .w15);
@@ -3197,14 +3200,19 @@ fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, int
     kernels.setDecodeParams(dec);
     kernels.resetFusedDispatchCount();
     const combines_before = combineCount();
-    const got = (try moePrefillClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se)) orelse return error.TestUnexpectedResult;
+    const got = (try moePrefillSharedFusedTo(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se, null, out_dtype)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(got);
     var cg = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cg);
     const got_bytes = try bytesOf(s, got, &cg);
     try std.testing.expectEqual(combines_before, combineCount());
     try std.testing.expectEqual(dec, kernels.activeDecode());
-    try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
+    try std.testing.expectEqual(out_dtype, mlx.mlx_array_dtype(got));
+    const expected = try cast(s, want, out_dtype);
+    defer _ = mlx.mlx_array_free(expected);
+    var contiguous = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(contiguous);
+    try std.testing.expectEqualSlices(u8, try bytesOf(s, expected, &contiguous), got_bytes);
 }
 
 test "exl3 rate groups: the shared expert riding the prefill launches writes the forward's two-step sum, 17 to 600 rows" {
@@ -3215,7 +3223,7 @@ test "exl3 rate groups: the shared expert riding the prefill launches writes the
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
     const experts = [_]u32{ 20, 12, 16, 8 };
     // 4000 pushes the gate and up past the clamp, 400 stays inside it.
-    for ([_]f32{ 400, 4000 }) |x_scale| for ([_]usize{ 17, 33, 128, 600, 2500 }) |rows| try sharedPrefillCase(t.allocator, s, 512, 256, &rates, &experts, rows, 6, x_scale, 0x91 + rows);
+    for ([_]f32{ 400, 4000 }) |x_scale| for ([_]usize{ 17, 33, 128, 600, 2500 }) |rows| try sharedPrefillCase(t.allocator, s, 512, 256, &rates, &experts, rows, 6, x_scale, 0x91 + rows, .float32);
 }
 
 test "exl3 rate groups: the shared expert riding the prefill launches at 5120x2304 with 384 experts in five groups, 17 to 2048 rows" {
@@ -3226,7 +3234,7 @@ test "exl3 rate groups: the shared expert riding the prefill launches at 5120x23
     // The plan's layer 23: 384 experts in five groups, one with a mixed class.
     const rates = [_][3]u32{ .{ 40, 40, 40 }, .{ 32, 32, 32 }, .{ 32, 32, 26 }, .{ 26, 26, 26 }, .{ 24, 24, 24 } };
     const experts = [_]u32{ 51, 75, 1, 109, 148 };
-    for ([_]usize{ 17, 128, 512, 2048 }) |rows| try sharedPrefillCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 400, 0xd7 + rows);
+    for ([_]usize{ 17, 128, 512, 2048 }) |rows| try sharedPrefillCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 400, 0xd7 + rows, .float32);
 }
 
 test "exl3 rate groups: groups sharing one rate equal the uniform layer to the byte at n40 and K4, shared tail folded" {

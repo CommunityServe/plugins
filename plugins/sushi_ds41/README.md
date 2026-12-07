@@ -18,7 +18,7 @@ The slice is sushi ec2f5a29 (main, past v1.4.1; NOTICE). The numbers below were 
 and later ones. Against the cc1981df slice, ec2f5a29 measured prefill +1.5-2.4% (8k-64k) and decode +1.2-4.6% on an
 M5 Ultra, output byte-identical (https://github.com/CommunityServe/plugins/pull/28). This repo's edits to the slice are `patches/index-nax.patch`,
 `patches/prefill-pipeline.patch`, `patches/shared-expert-ane.patch`, `patches/stream-ablation.patch` and `patches/wide-prefill.patch`, applied in that
-order by `scripts/sync-sushi.sh`.
+order by `scripts/sync-sushi.sh`. The last patch also preserves the plugin’s existing `SUSHI_DS41_PREFILL_TOP_K` setting on sync.
 
 The wide-prefill patch ports the Metal attention, FP4 indexer, router, HC expand, Engram and EXL3 kernels from
 sushi 45ccca64 to the MLX path. On supported layouts, `SUSHI_EXL3_INT8_PREFILL=1` enables dense INT8 prefill
