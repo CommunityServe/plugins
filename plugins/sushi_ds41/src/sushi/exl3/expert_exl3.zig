@@ -356,13 +356,6 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
     }
 }
 
-pub const Int8WeightScale = struct {
-    /// FP16 bit pattern of `half(127.0 / M_max)`.
-    inv_sw_h_bits: u16,
-    /// FP32 weight dequant scale `1.0 / f32(half(127.0 / M_max))`, matching the rounded `half` multiplier.
-    sw_f32: f32,
-};
-
 const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
 const n_pair1_rates: usize = (64 - 24) / 2 + 1;
 
@@ -414,16 +407,11 @@ pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
     return safe_mx;
 }
 
-/// Quantization multiplier (`half(127.0 / M_max)`) and unbiased dequantization scale (`1.0 / f32(half(127.0 / M_max))`)
-/// for direct `trellis -> int8` conversion with zero clipping and zero dynamic reduction.
-pub fn int8WeightScale(dec: Decode, rate: Rate) ?Int8WeightScale {
+/// FP16 bits of the weight multiplier used by the INT8 Metal kernels.
+pub fn int8WeightScale(dec: Decode, rate: Rate) ?u16 {
     const mx = maxAbsWeight(dec, rate) orelse return null;
     const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
-    const inv_f32: f32 = @floatCast(inv_h);
-    return .{
-        .inv_sw_h_bits = @bitCast(inv_h),
-        .sw_f32 = 1.0 / inv_f32,
-    };
+    return @bitCast(inv_h);
 }
 
 /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's

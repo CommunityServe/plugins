@@ -101,3 +101,21 @@ test "sushi_ds41 gpu: wide FP4 scan and gather preserve scores and causal masks 
         }
     }
 }
+
+test "sushi_ds41 gpu: prefill dispatch rejects incompatible tensor layouts before launch" {
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const codes = try sc.zeros(&.{ 2, 48 }, .uint8);
+    const scales = try sc.zeros(&.{ 2, 4 }, .uint8);
+    try std.testing.expectError(error.TensorShape, kernels.dequantCompFp4(&sc, codes, scales, 96, 24, .fp4_ue8m0, .bfloat16));
+    const vector = try sc.reshape(codes, &.{96});
+    try std.testing.expectError(error.TensorShape, kernels.dequantCompFp4(&sc, vector, scales, 96, 32, .fp4_ue8m0, .bfloat16));
+    const q = try sc.zeros(&.{ 2, 32, 128 }, .bfloat16);
+    const w = try sc.zeros(&.{ 2, 32 }, .bfloat16);
+    const packed_keys = try sc.zeros(&.{ 2, 64 }, .uint8);
+    try std.testing.expectError(error.TensorShape, kernels.indexScoresWideNax(&sc, q, packed_keys, scales, w, 1, 0, 0, 0));
+    const ids = try sc.zeros(&.{ 1, 2 }, .int32);
+    try std.testing.expectError(error.TensorShape, kernels.indexScoresWideGatherNax(&sc, q, packed_keys, scales, w, 1, 0, 2, ids, 8));
+    try std.testing.expect(!kernels.gateLogitsNaxFits(w, q));
+}

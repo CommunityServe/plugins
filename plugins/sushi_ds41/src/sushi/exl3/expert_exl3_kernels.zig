@@ -1560,18 +1560,35 @@ pub fn int8Requested(comptime name: [:0]const u8) bool {
 
 pub const decoded_weight_limit: u64 = 128 << 20;
 
+fn i8TrellisDims(trellis: mlx.mlx_array) !struct { idim: c_int, odim: c_int } {
+    const ts = mlx.getShape(trellis);
+    if (ts.len != 4 or ts[0] <= 0 or ts[1] <= 0 or ts[2] <= 0 or mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
+    return .{
+        .idim = std.math.mul(c_int, ts[1], 16) catch return error.BadExl3Shape,
+        .odim = std.math.mul(c_int, ts[2], 16) catch return error.BadExl3Shape,
+    };
+}
+
+fn i8ArrayFits(arr: mlx.mlx_array, shape: []const c_int, dtype: mlx.mlx_dtype) bool {
+    return mlx.mlx_array_dtype(arr) == dtype and std.mem.eql(c_int, mlx.getShape(arr), shape);
+}
+
 pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array) !?mlx.mlx_array {
     if (!int8Requested("SUSHI_EXL3_INT8_PREFILL") or !gemmNaxOn()) return null;
+    const dims = try i8TrellisDims(trellis);
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
-    const idim = ts[1] * 16;
-    const odim = ts[2] * 16;
-    if (sh.len != 2 or sh[0] <= 0 or ts[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim or
-        idim <= 0 or odim <= 0 or @rem(idim, 128) != 0 or @rem(odim, 128) != 0 or
-        mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_dtype(svh) != .float16) return null;
+    const idim = dims.idim;
+    const odim = dims.odim;
+    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim or
+        !i8ArrayFits(slots, &.{sh[0]}, .uint32)) return error.BadExl3Shape;
+    const dt = mlx.mlx_array_dtype(x);
+    if ((dt != .float16 and dt != .bfloat16 and dt != .float32) or
+        !i8ArrayFits(suh, &.{ ts[0], idim }, .float16) or !i8ArrayFits(svh, &.{ ts[0], odim }, .float16) or
+        @rem(idim, 128) != 0 or @rem(odim, 128) != 0) return null;
     if (@as(u64, @intCast(ts[0])) *| @as(u64, @intCast(idim)) *| @as(u64, @intCast(odim)) > decoded_weight_limit) return null;
     const rate = try packedRate(ts[3]);
-    const ws = exl3.int8WeightScale(active_decode, rate) orelse return null;
+    const inv_sw_h_bits = exl3.int8WeightScale(active_decode, rate) orelse return null;
     var prepared = try prepareIndexedI8(s, x, suh, slots);
     defer prepared.deinit();
 
@@ -1579,37 +1596,42 @@ pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh:
     const dc = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(dc);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(dc, &.{ ts[0], odim, idim }, 3, .int8));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(dc, @divTrunc(odim + 127, 128) * 128, @divExact(idim, 32), ts[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(dc, odim, @divExact(idim, 32), ts[0]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(dc, 128, 1, 1));
-    inline for (.{ "IDIM", "ODIM", "NHW", "INV_SW_H", "OT_STRIDE", "OT_LO" }, .{ idim, odim, ts[3], ws.inv_sw_h_bits, 0, 0 }) |key, v|
+    inline for (.{ "IDIM", "ODIM", "NHW", "INV_SW_H" }, .{ idim, odim, ts[3], inv_sw_h_bits }) |key, v|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(dc, key, v));
     const w = try applyUnary(s, decode, &.{trellis}, dc);
     defer _ = mlx.mlx_array_free(w);
     const fused = try getNamedKernel(&i8_dense, "sushi_ds41_i8_dense_finish", &.{ "x", "xs", "w", "svh" }, &.{"y"}, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
     const fc = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(fc);
-    const dt = mlx.mlx_array_dtype(x);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(fc, &.{ sh[0], odim }, 2, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fc, "OutT", dt));
-    inline for (.{ "IDIM", "ODIM", "INV_SW_H", "ROW_MAJOR_OUT" }, .{ idim, odim, ws.inv_sw_h_bits, 0 }) |key, v|
+    inline for (.{ "IDIM", "ODIM", "INV_SW_H" }, .{ idim, odim, inv_sw_h_bits }) |key, v|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fc, key, v));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, @divTrunc(@divExact(sh[0], ts[0]) + 31, 32), ts[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(@divExact(sh[0], ts[0])), ts[0]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fc, 128, 1, 1));
     return try applyUnary(s, fused, &.{ prepared.q, prepared.scales, w, svh }, fc);
 }
 
 pub fn routedI8(s: mlx.mlx_stream, x: mlx.mlx_array, xs: mlx.mlx_array, trellis: mlx.mlx_array, eids: mlx.mlx_array, win: c_int, tab: WindowTable) !mlx.mlx_array {
+    const dims = try i8TrellisDims(trellis);
     const ts = mlx.getShape(trellis);
-    const rows = mlx.getShape(x)[0];
-    const idim = ts[1] * 16;
-    const odim = ts[2] * 16;
-    const ws = exl3.int8WeightScale(active_decode, try packedRate(ts[3])) orelse return error.BadExl3Shape;
+    const sh = mlx.getShape(x);
+    const idim = dims.idim;
+    const odim = dims.odim;
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] != idim or mlx.mlx_array_dtype(x) != .int8 or
+        win <= 0 or win > 64 or tab.nwin <= 0 or @rem(idim, 128) != 0 or @rem(odim, 64) != 0) return error.BadExl3Shape;
+    const rows = sh[0];
+    if (!i8ArrayFits(xs, &.{ rows, @divExact(idim, 128) }, .float32) or !i8ArrayFits(eids, &.{rows}, .uint32) or
+        !i8ArrayFits(tab.starts, &.{tab.nwin}, .uint32) or !i8ArrayFits(tab.nlives, &.{tab.nwin}, .uint32)) return error.BadExl3Shape;
+    const inv_sw_h_bits = exl3.int8WeightScale(active_decode, try packedRate(ts[3])) orelse return error.BadExl3Shape;
     const yx = windowGridYx(idim, odim, tab.nwin, win);
     const kernel = try kernel_src.codebookKernelWith(&i8_routed, "sushi_ds41_i8_moe_bn64", &.{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" }, &.{"y"}, src_i8.MOE_GEMM_I8_BN64_SOURCE, src_i8.routed_header);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, odim }, 2, .float16));
-    inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "INV_SW_H" }, .{ ts[3], idim, odim, if (yx) win + 65536 else win, ws.inv_sw_h_bits }) |key, v|
+    inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "INV_SW_H" }, .{ ts[3], idim, odim, if (yx) win + 65536 else win, inv_sw_h_bits }) |key, v|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, key, v));
     const cols = @divExact(odim, 64);
     const gx = try std.math.mul(c_int, if (yx) tab.nwin else cols, 128);
@@ -1659,28 +1681,15 @@ fn gridSlotsY(rows: c_int) !c_int {
     return std.math.cast(c_int, @divFloor(@as(i64, rows) + 31, 32)) orelse error.BadExl3Shape;
 }
 
-pub fn prepareIndexedI8(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !PreparedI8 {
+fn prepareIndexedI8(s: mlx.mlx_stream, x: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !PreparedI8 {
     const ssh = mlx.getShape(slots);
     if (ssh.len != 1) return error.BadExl3Shape;
     const topk = ssh[0];
-    const xsh = mlx.getShape(x_in);
-    if (xsh.len == 0) return error.BadExl3Shape;
-    const in_dim = xsh[xsh.len - 1];
-    if (topk <= 0 or in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadExl3Shape;
-    if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 2 or xsh[0] != topk) return error.BadExl3Shape;
+    const in_dim = xsh[1];
+    if (in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadExl3Shape;
     const grid_y = try gridSlotsY(topk);
-    var x = x_in;
-    var owned = false;
-    if (xsh.len == 1) {
-        var b = mlx.mlx_array_new();
-        const shape = [_]c_int{ topk, in_dim };
-        try mlx.check(mlx.mlx_broadcast_to(&b, x_in, &shape, 2, s));
-        x = b;
-        owned = true;
-    }
-    defer if (owned) {
-        _ = mlx.mlx_array_free(x);
-    };
     const blocks = @divExact(in_dim, 128);
     const key = UnaryKey{ .dim = in_dim, .topk = topk };
     const cfg = prepare_i8_cfgs.get(key) orelse blk: {

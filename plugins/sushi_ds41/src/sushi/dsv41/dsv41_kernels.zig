@@ -437,14 +437,10 @@ const ROUTE_SPLIT_SOURCE =
 ++ ROUTE_SOURCE;
 
 pub const VEC_LOAD_HEADER: [:0]const u8 =
-    \\template <typename V> inline metal::vec<V, 2> dsv41_ld2(const device V* p) { return *(const device metal::vec<V, 2>*)p; }
-    \\template <typename V> inline metal::vec<V, 2> dsv41_ld2(const constant V* p) { return *(const constant metal::vec<V, 2>*)p; }
     \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const device V* p) { return *(const device metal::vec<V, 4>*)p; }
     \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const constant V* p) { return *(const constant metal::vec<V, 4>*)p; }
     \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const device V* p) { return *(const device metal::vec<V, 8>*)p; }
     \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const constant V* p) { return *(const constant metal::vec<V, 8>*)p; }
-    \\inline ushort dsv41_ld_u16(const device uchar* p) { return *(const device ushort*)p; }
-    \\inline ushort dsv41_ld_u16(const constant uchar* p) { return *(const constant ushort*)p; }
     \\inline uint dsv41_ld_u32(const device uchar* p) { return *(const device uint*)p; }
     \\inline uint dsv41_ld_u32(const constant uchar* p) { return *(const constant uint*)p; }
     \\
@@ -534,13 +530,14 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
 var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = ATTN_NAX_HEADER };
 /// Whether `gateLogitsNax` serves `x` `[L, D]` and `w` `[E, D]` on NAX hardware with exact bf16*bf16->f32 precision.
 pub fn gateLogitsNaxFits(x: A, w: A) bool {
-    return nax_gate.verifyQmmNaxAvailable() and
-        mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16 and
+    return mlx.getShape(x).len == 2 and mlx.getShape(w).len == 2 and dim(x, 1) == dim(w, 1) and
+        nax_gate.verifyQmmNaxAvailable() and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16 and
         dim(x, 0) > 0 and dim(x, 1) > 0 and dim(w, 0) > 0 and dim(x, 1) % 8 == 0;
 }
 
 /// Wide NAX router logits `[L, E]` f32 from `x` `[L, D]` bf16 and `w` `[E, D]` bf16.
 pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
+    if (!gateLogitsNaxFits(x, w)) return error.TensorShape;
     const L = dim(x, 0);
     const E = dim(w, 0);
     var o: [1]A = undefined;
@@ -1649,8 +1646,8 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     \\const int DS = D / NSG, QS = DS / 32;
     \\const int d0 = int(sg) * DS;
     \\auto sw = [](int r) { return (r & 1) << 4; };
-    \\threadgroup float sp[NSG * HB * KT];
-    \\threadgroup metal::vec<T, 2> phl[HB * KT];
+    \\alignas(16) threadgroup float sp[NSG * HB * KT];
+    \\alignas(16) threadgroup metal::vec<T, 2> phl[HB * KT];
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
@@ -2004,10 +2001,14 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
 }
 
 pub fn dequantCompFp4(sc: *Scope, codes: A, scales: A, d: usize, group: usize, mode: qat_mod.Qat, dt: mlx.mlx_dtype) !A {
+    if (mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or
+        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
     const nc = dim(codes, 0);
-    if (nc == 0 or d == 0 or d % 32 != 0 or group == 0 or group % 8 != 0 or d % group != 0 or
+    if (nc == 0 or d == 0 or d > std.math.maxInt(c_int) or d % 32 != 0 or group == 0 or
+        (group != 8 and group != 16 and group % 32 != 0) or d % group != 0 or
         dim(codes, 1) != d / 2 or dim(scales, 0) != nc or dim(scales, 1) != d / group) return error.TensorShape;
     const total = try std.math.mul(usize, nc, d / 32);
+    if (total > std.math.maxInt(c_int)) return error.TensorShape;
     var comp_bf: [1]A = undefined;
     try launch(sc, &dequant_comp_fp4_def, &.{ codes, scales }, &.{.{ .shape = &.{ ci(nc), ci(d) }, .dt = dt }}, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 }, &.{
         .{ .name = "D", .v = ci(d) },
@@ -2669,7 +2670,7 @@ pub const IDX_NAX_WIDE_SOURCE: [:0]const u8 =
     \\};
     \\auto store_kt = [&](int buf, uint pk0, uint pk1, uint sb) {
     \\  threadgroup B4* dst = (threadgroup B4*)(kt[buf] + k_local * KSTR + c_sub * 16);
-    \\  const float kf = sb == 0u ? 0.0f : as_type<float>(sb << 23);
+    \\  const float kf = as_type<float>(clamp(sb, 1u, 254u) << 23);
     \\  dst[0] = B4(float4(dsv41_e2m1_half4(ushort(pk0 & 0xffffu))) * kf);
     \\  dst[1] = B4(float4(dsv41_e2m1_half4(ushort(pk0 >> 16))) * kf);
     \\  dst[2] = B4(float4(dsv41_e2m1_half4(ushort(pk1 & 0xffffu))) * kf);
@@ -2743,10 +2744,7 @@ pub const IDX_NAX_WIDE_SOURCE: [:0]const u8 =
     \\}
 ;
 
-/// Direct-FP4 wide NAX gather indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`):
-/// Zero threadgroup memory, zero barriers! `8` independent SGs (`256` threads, `1` query row/SG, `64 KiB` Q in L1)
-/// stream `Q` from L1 via `B8` loads (no `a[4][2][16]` spill -> ~68 regs total) and decode `4` gathered keys/lane
-/// branchlessly into `kb_ct[32]` via `fcol = fn * 2` for full-width `16x32x32` `matmul2d`, reducing 32 heads in 3 shuffles.
+/// Each of eight independent simdgroups scores one query row against its gathered FP4 keys.
 pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
     \\using B4 = metal::vec<bfloat, 4>;
     \\using B8 = metal::vec<bfloat, 8>;
@@ -2787,9 +2785,9 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
     \\  bool vis = false;
     \\  if (n_lane < NC) {
     \\    const int blk = blocks[size_t(l) * KB + n_lane / BS];
-    \\    const int raw_k = blk >= 0 ? blk * BS + n_lane % BS : 0;
-    \\    vis = blk >= 0 && raw_k < seen && raw_k < nb;
-    \\    mykey = vis ? raw_k : 0;
+    \\    const size_t raw_k = size_t(uint(blk)) * size_t(BS) + size_t(n_lane % BS);
+    \\    vis = blk >= 0 && raw_k < size_t(seen) && raw_k < size_t(nb);
+    \\    mykey = vis ? int(raw_k) : 0;
     \\  }
     \\  const uint vis_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(vis)));
     \\  if (vis_mask == 0u) {
@@ -2816,8 +2814,8 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
     \\      const uint pk1 = dsv41_ld_u32(codes + size_t(k1) * 64 + goff);
     \\      const uint sb0 = (sc_w0 >> uint(g * 8)) & 255u;
     \\      const uint sb1 = (sc_w1 >> uint(g * 8)) & 255u;
-    \\      const float kf0 = sb0 == 0u ? 0.0f : as_type<float>(sb0 << 23);
-    \\      const float kf1 = sb1 == 0u ? 0.0f : as_type<float>(sb1 << 23);
+    \\      const float kf0 = as_type<float>(clamp(sb0, 1u, 254u) << 23);
+    \\      const float kf1 = as_type<float>(clamp(sb1, 1u, 254u) << 23);
     \\      const B4 r0a = B4(float4(dsv41_e2m1_half4(ushort(pk0 & 0xffffu))) * kf0);
     \\      const B4 r0b = B4(float4(dsv41_e2m1_half4(ushort(pk0 >> 16))) * kf0);
     \\      const B4 r1a = B4(float4(dsv41_e2m1_half4(ushort(pk1 & 0xffffu))) * kf1);
@@ -2833,8 +2831,8 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
     \\      const uint pk3 = dsv41_ld_u32(codes + size_t(k3) * 64 + goff);
     \\      const uint sb2 = (sc_w2 >> uint(g * 8)) & 255u;
     \\      const uint sb3 = (sc_w3 >> uint(g * 8)) & 255u;
-    \\      const float kf2 = sb2 == 0u ? 0.0f : as_type<float>(sb2 << 23);
-    \\      const float kf3 = sb3 == 0u ? 0.0f : as_type<float>(sb3 << 23);
+    \\      const float kf2 = as_type<float>(clamp(sb2, 1u, 254u) << 23);
+    \\      const float kf3 = as_type<float>(clamp(sb3, 1u, 254u) << 23);
     \\      const B4 r2a = B4(float4(dsv41_e2m1_half4(ushort(pk2 & 0xffffu))) * kf2);
     \\      const B4 r2b = B4(float4(dsv41_e2m1_half4(ushort(pk2 >> 16))) * kf2);
     \\      const B4 r3a = B4(float4(dsv41_e2m1_half4(ushort(pk3 & 0xffffu))) * kf3);
@@ -2899,12 +2897,21 @@ pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
 pub const IDX_NAX_WIDE_HEADER: [:0]const u8 = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_NAX_FP4_HELPER;
 var idx_nax_wide_def = Def{ .name = "dsv41_index_nax_wide", .ins = &.{ "q", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_WIDE_SOURCE, .header = IDX_NAX_WIDE_HEADER };
 var idx_nax_wide_gather_def = Def{ .name = "dsv41_index_nax_wide_gather", .ins = &.{ "q", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_WIDE_GATHER_SOURCE, .header = IDX_NAX_WIDE_HEADER };
+fn checkWideIndex(q: A, codes: A, scales: A, w: A, p0: usize, ratio: usize) !void {
+    if (mlx.getShape(q).len != 3 or mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or mlx.getShape(w).len != 2 or
+        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or
+        dim(q, 0) == 0 or dim(q, 1) != 32 or dim(q, 2) != 128 or dim(codes, 0) == 0 or dim(codes, 1) != 64 or
+        dim(scales, 0) != dim(codes, 0) or dim(scales, 1) != 4 or dim(w, 0) != dim(q, 0) or dim(w, 1) != 32 or
+        ratio == 0 or ratio > std.math.maxInt(c_int) or p0 > std.math.maxInt(c_int) - dim(q, 0)) return error.TensorShape;
+}
+
 /// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`), scoring `codes`/`scales` starting
 /// at `key0` directly with `8` SGs (`RB = 24` rows/TG), double-buffered `16 KiB` TG `kt`, and `matmul2d(32, 32, 128)`.
 pub fn indexScoresWideNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, key0: usize) !A {
+    try checkWideIndex(q, codes, scales, w, p0, ratio);
     const L = dim(q, 0);
     const nb = dim(codes, 0);
-    if (L == 0 or nb == 0 or dim(q, 1) != 32 or dim(q, 2) != 128) return error.TensorShape;
+    if (key0 > std.math.maxInt(c_int) - nb) return error.TensorShape;
     const q_bf = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
     const row_blocks = (L + 23) / 24;
     const it: usize = blk: {
@@ -2926,9 +2933,11 @@ pub fn indexScoresWideNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f
 
 /// Direct-FP4 wide NAX prefill gather indexer over candidate `blocks` `[L, KB]` (`bs` keys per block).
 pub fn indexScoresWideGatherNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
+    try checkWideIndex(q, codes, scales, w, p0, ratio);
     const L = dim(q, 0);
+    if (mlx.getShape(blocks).len != 2 or mlx.mlx_array_dtype(blocks) != .int32 or dim(blocks, 0) != L or
+        bs == 0 or dim(blocks, 1) == 0 or bs > std.math.maxInt(c_int) / dim(blocks, 1)) return error.TensorShape;
     const nc = dim(blocks, 1) * bs;
-    if (L == 0 or nc == 0 or bs == 0 or dim(q, 1) != 32 or dim(q, 2) != 128) return error.TensorShape;
     const q_bf = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
     const row_blocks = (L + 7) / 8;
     const it: usize = blk: {

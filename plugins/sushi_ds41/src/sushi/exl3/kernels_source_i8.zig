@@ -158,7 +158,7 @@ pub const GEMM_NAX_I8_HEADER: [:0]const u8 = kernels.GEMM_NAX_INCLUDES ++
 pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
     \\constexpr uint N = uint(NHW);
     \\constexpr uint PACKED_W = N / 2u;
-    \\const uint OT_S = (OT_STRIDE != 0) ? uint(OT_STRIDE) : (uint(ODIM) / 16u);
+    \\const uint OT_S = uint(ODIM) / 16u;
     \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
     \\const uint lane = uint(thread_index_in_simdgroup);
     \\const uint pair = uint(threadgroup_position_in_grid.x) * 4u + uint(simdgroup_index_in_threadgroup);
@@ -169,7 +169,7 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
     \\uint4 tl[2];
     \\for (uint h = 0u; h < 2u; h++) {
     \\  const size_t tk = (size_t)ks * 2u + h;
-    \\  const device uint *words = (const device uint *)trellis + bank_t + (tk * (size_t)OT_S + uint(OT_LO) + pair * 2u) * PACKED_W;
+    \\  const device uint *words = (const device uint *)trellis + bank_t + (tk * (size_t)OT_S + pair * 2u) * PACKED_W;
     \\  const uint2 t0 = nax_wfrag_i8_k<N>(words, lane, inv_sw_h);
     \\  const uint2 t1 = nax_wfrag_i8_k<N>(words + PACKED_W, lane, inv_sw_h);
     \\  tl[h] = uint4(t0.x, t0.y, t1.x, t1.y);
@@ -308,8 +308,7 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     return denseI8FastBody(t, defs ++
         \\const float sc = 0.08838834764831845f;
         \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
-        \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
-        \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
+        \\const uint col_base = output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
         \\constexpr uint NPASS = BM / EPR;
         \\for (uint m_pass = 0u; m_pass < NPASS; m_pass++) {
@@ -344,8 +343,8 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\        const bool lower = (lane & bit) == 0u;
         \\        v = lower ? (v + p) : (p - v);
         \\      }
-        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_base_m + r) : (grp * rows + row_base_m + r);
-        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\      const uint out_row = grp * rows + row_base_m + r;
+        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)ODIM + col_base) = Out4((v * sc) * sh);
         \\    }
         \\  }
         \\  if (m_pass + 1u < NPASS) threadgroup_barrier(mem_flags::mem_threadgroup);
