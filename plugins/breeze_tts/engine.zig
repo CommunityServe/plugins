@@ -2031,3 +2031,51 @@ test "breeze_tts: mimi encoder parity vs oracle (MIMI_ENCODE)" {
     try std.testing.expectEqual(@as(usize, 0), mism);
     try std.testing.expectEqual(@as(u32, 259), frames[0][0]);
 }
+
+// The codec's tail eval is decode's LAST checked op: a materialization failure (a Metal OOM
+// reporting through mlx.check) must surface as error.MlxError before any host data read. The
+// sweep walks every checked op of decode; the count pin holds the eval itself inside the set.
+test "breeze_tts: codec decode refuses a failed op by name, never reads null data (BREEZE_MODEL)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = env.span(env.BREEZE_MODEL) orelse return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const tok_dir = try std.fmt.allocPrint(alloc, "{s}/audio_tokenizer", .{dir});
+    defer alloc.free(tok_dir);
+    var dec = try tts.loadCodecDecoderFrom(io, alloc, s, tok_dir);
+    defer dec.deinit();
+
+    var codes: [4][16]u32 = undefined;
+    for (0..codes.len) |t| {
+        for (0..16) |q| codes[t][q] = @intCast((t * 7 + q * 13) % 256);
+    }
+
+    const c0 = mlx.op_count.load(.monotonic);
+    const pcm = try dec.decode(&codes);
+    defer alloc.free(pcm);
+    const n_ops: u64 = @intCast(mlx.op_count.load(.monotonic) - c0);
+    try std.testing.expectEqual(@as(usize, 4) * dec.samplesPerFrame(), pcm.len);
+    // The exact count pins the tail eval inside the swept set: it is decode's LAST checked
+    // op, so a failed materialization surfaces as error.MlxError before the host data read.
+    try std.testing.expectEqual(@as(u64, 647), n_ops);
+
+    var fired: u64 = 0;
+    var k: u64 = 1;
+    while (k <= n_ops) : (k += 1) {
+        mlx.fault.arm(k);
+        const r = dec.decode(&codes);
+        const did = mlx.fault.didFire();
+        mlx.fault.disarm();
+        if (r) |ok| {
+            alloc.free(ok);
+        } else |err| {
+            try std.testing.expectEqual(error.MlxError, err);
+            try std.testing.expect(did);
+            fired += 1;
+        }
+    }
+    try std.testing.expectEqual(n_ops, fired);
+}

@@ -742,7 +742,7 @@ pub const CodecDecoder = struct {
         var f32arr = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(f32arr);
         try mlx.check(mlx.mlx_astype(&f32arr, clipped, .float32, s));
-        _ = mlx.mlx_array_eval(f32arr);
+        try mlx.check(mlx.mlx_array_eval(f32arr));
 
         const n: usize = @intCast(mlx.mlx_array_size(f32arr));
         const data = mlx.mlx_array_data_float32(f32arr) orelse return error.NoData;
@@ -945,7 +945,7 @@ fn computeCodebook(w: *const Weights, a: std.mem.Allocator, s: S, comptime base_
     try mlx.check(mlx.mlx_maximum(&cu_clip, cu2, eps, s));
     var embed_w = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_divide(&embed_w, es, cu_clip, s));
-    _ = mlx.mlx_array_eval(embed_w);
+    try mlx.check(mlx.mlx_array_eval(embed_w));
     return embed_w;
 }
 
@@ -1187,7 +1187,7 @@ fn eluArr(x: mlx.mlx_array, s: S) !mlx.mlx_array {
     try mlx.check(mlx.mlx_greater_equal(&ge, x, zero, s));
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_where(&out, ge, x, expm1, s));
-    _ = mlx.mlx_array_eval(out);
+    try mlx.check(mlx.mlx_array_eval(out));
     return out;
 }
 
@@ -1243,7 +1243,7 @@ fn codebookNearest(x: mlx.mlx_array, cb: mlx.mlx_array, s: S) !mlx.mlx_array {
 
     var idx = mlx.mlx_array_new();
     try mlx.check(mlx_argmin_axis(&idx, dist2, 1, false, s));
-    _ = mlx.mlx_array_eval(idx);
+    try mlx.check(mlx.mlx_array_eval(idx));
     return idx; // [N*T]
 }
 
@@ -1251,7 +1251,7 @@ fn codebookNearest(x: mlx.mlx_array, cb: mlx.mlx_array, s: S) !mlx.mlx_array {
 fn codebookGather(cb: mlx.mlx_array, idx: mlx.mlx_array, s: S) !mlx.mlx_array {
     var e = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_take_axis(&e, cb, idx, 0, s));
-    _ = mlx.mlx_array_eval(e);
+    try mlx.check(mlx.mlx_array_eval(e));
     return e;
 }
 
@@ -1281,7 +1281,7 @@ fn recomputeCodebookEncode(w: *const Weights, a: std.mem.Allocator, s: S, compti
     try mlx.check(mlx.mlx_maximum(&cu_clip, cu2, eps, s));
     var embed_w = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_divide(&embed_w, es, cu_clip, s));
-    _ = mlx.mlx_array_eval(embed_w);
+    try mlx.check(mlx.mlx_array_eval(embed_w));
     return embed_w;
 }
 
@@ -1505,7 +1505,7 @@ fn flattenNLC(x: mlx.mlx_array, s: S) !mlx.mlx_array {
     const C = sh[2];
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_reshape(&out, x, &[_]c_int{ T, C }, 2, s));
-    _ = mlx.mlx_array_eval(out);
+    try mlx.check(mlx.mlx_array_eval(out));
     return out;
 }
 
@@ -1515,7 +1515,7 @@ fn idxHostF32(a: mlx.mlx_array, alloc: std.mem.Allocator, s: S) ![]f32 {
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);
     try mlx.check(mlx.mlx_astype(&f, a, .float32, s));
-    _ = mlx.mlx_array_eval(f);
+    try mlx.check(mlx.mlx_array_eval(f));
     const n: usize = @intCast(mlx.mlx_array_size(f));
     const d = mlx.mlx_array_data_float32(f) orelse { std.debug.print("idxHostF32 NoData\n", .{}); return error.NoData; };
     const out = try alloc.alloc(f32, n);
