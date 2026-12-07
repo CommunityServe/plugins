@@ -237,14 +237,16 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\nax_zero(destination);
     \\const short2 origin = nax_origin(lane);
-    \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
+    \\const uint xrow0 = min(uint(origin.y), uint(ROWS) - 1u);
+    \\const uint xrow1 = min(uint(origin.y) + 8u, uint(ROWS) - 1u);
     \\const uint lid = uint(thread_index_in_threadgroup);
     \\const uint col0 = sg & 3u;
     \\const uint kslice = sg >> 2u;
     \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
     \\
 ++ ROWS_CHUNK_OPEN ++
-    \\  const threadgroup half *pl = prep + xrow * uint(CHUNK) + uint(origin.x);
+    \\  const threadgroup half *pl0 = prep + xrow0 * uint(CHUNK) + uint(origin.x);
+    \\  const threadgroup half *pl1 = prep + xrow1 * uint(CHUNK) + uint(origin.x);
     \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(KPH)) {
     \\    const device uint *wp = wcol + (size_t)(tk - tk0) * OT * PACKED_W;
     \\    const nfrag w0 = nax_wfrag_k<N>(wp, lane);
@@ -253,10 +255,18 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      right[s] = w0[s];
     \\      right[8 + s] = w1[s];
     \\    }
-    \\    const half4 v = *((const threadgroup half4 *)(pl + (tk - c0) * TILE));
-    \\    for (uint c = 0u; c < 4u; c++) {
-    \\      left[c] = v[c];
-    \\      left[4 + c] = half(0.0h);
+    \\    const half4 v0 = *((const threadgroup half4 *)(pl0 + (tk - c0) * TILE));
+    \\    if constexpr (uint(ROWS) > 8u) {
+    \\      const half4 v1 = *((const threadgroup half4 *)(pl1 + (tk - c0) * TILE));
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        left[c] = v0[c];
+    \\        left[4 + c] = v1[c];
+    \\      }
+    \\    } else {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        left[c] = v0[c];
+    \\        left[4 + c] = half(0.0h);
+    \\      }
     \\    }
     \\    op.run(left, right, destination);
     \\  }
@@ -268,6 +278,17 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
     \\      if constexpr (FOLD || KPARTS > 1u) tgm[(uint(origin.y) * KPARTS + kslice) * 128u + col] = destination[ct * 8u + c];
     \\      else exl3_store(y + (size_t)(uint(origin.y) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, float(destination[ct * 8u + c]));
+    \\    }
+    \\  }
+    \\}
+    \\if constexpr (uint(ROWS) > 8u) {
+    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\    for (uint ct = 0u; ct < 2u; ct++) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[((uint(origin.y) + 8u) * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u + c];
+    \\        else exl3_store(y + (size_t)((uint(origin.y) + 8u) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, float(destination[ct * 8u + 4u + c]));
+    \\      }
     \\    }
     \\  }
     \\}
@@ -308,6 +329,14 @@ const ROWS_FINISH_SOURCE: [:0]const u8 =
 ;
 
 pub const PROJECT_ROWS_MAX: c_int = 8;
+/// NAX `matmul2d(16, 32, 16)` naturally covers up to 16 rows in one matrix tile (e.g. DSpark `block_size = 9`)
+/// as long as the threadgroup partial buffer (`rows * kph * 128 * 4`) stays within Apple Silicon's 32 KiB TG cap.
+pub const PROJECT_ROWS_NAX_MAX: c_int = 16;
+
+pub fn maxRowsFor(g: RowsGeom) c_int {
+    if (!g.nax) return PROJECT_ROWS_MAX;
+    return @min(PROJECT_ROWS_NAX_MAX, @divFloor(32768, @max(g.kph, 1) * 128 * 4));
+}
 
 /// Threadgroup memory a launch stages its prepared rows in: an occupancy bound.
 const ROWS_TG_BYTES: c_int = 8192;
@@ -441,7 +470,8 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
     const rows = @divExact(xs[0], groups);
     const in_dim = xs[1];
     const out_tiles = ts[ts.len - 2];
-    if (rows < 1 or rows > PROJECT_ROWS_MAX or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+    const max_rows = maxRowsFor(g);
+    if (rows < 1 or rows > max_rows or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
     switch (mlx.mlx_array_dtype(x)) {
         .float16, .bfloat16, .float32 => {},
         else => return error.BadExl3Shape,

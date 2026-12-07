@@ -9511,7 +9511,7 @@ pub const DOWN_LANE_MID_SOURCE = metalReplaceAll(MID_SOURCE, "yd[xb + lane", "yd
 pub const DOWN_LANE_COOP_SOURCE = downLaneReads(INDEXED_COOP_SOURCE, "device");
 var down_lane_mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
 var down_lane_mid_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
 var down_lane_coop_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 fn getDownLaneCoopKernel() !mlx.mlx_fast_metal_kernel {
     return kernel_src.codebookKernel(&down_lane_coop_kernel, "sushi_glm_down_lane_coop", &.{ "x", "trellis", "slots" }, &.{"y"}, DOWN_LANE_COOP_SOURCE);
@@ -9570,8 +9570,10 @@ pub const ONE_ROW_COOP_SOURCE: [:0]const u8 =
     \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
     \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
     \\float acc[2][8] = {};
+    \\const uint raw_eid = uint(slots[slot]);
+    \\if (raw_eid == 0xffffffffu) return;
     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
-    \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
+    \\const device uint* wp = (const device uint*)(trellis + (size_t)raw_eid * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
     \\const device half* xp = x + (size_t)slot * (size_t)(IDIM) + sg * TILE + (lane & 3u) * 4u;
     \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
     \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {
@@ -9623,8 +9625,22 @@ pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 =
 ++ ONE_ROW_COOP_SOURCE;
 var lane_pair_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
 var lane_pair_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
 var down_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var down_one_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+pub const ONE_ROW_COOP_TM_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        metalReplaceFound(
+            ONE_ROW_COOP_SOURCE,
+            "((size_t)sg * (size_t)OT + ot) * PACKED_W;",
+            "((size_t)(ot >> 1u) * (size_t)IT + (size_t)sg) * 2u * PACKED_W;",
+        ),
+        "wp + u * SGS * OT * PACKED_W + o * PACKED_W",
+        "wp + (u * SGS * 2u + o) * PACKED_W",
+    ),
+    "wp += 2u * SGS * OT * PACKED_W;",
+    "wp += 2u * SGS * 2u * PACKED_W;",
+);
 /// Dispatches of the one-row kernels; a test seam, like the other engagement counters.
 var one_row_coop_dispatches: usize = 0;
 pub var one_row_coop_off: bool = false;
@@ -9643,6 +9659,9 @@ fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slo
     return downLaneCoopWith(s, x, trellis, slots, false);
 }
 pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) !mlx.mlx_array {
+    return downLaneCoopOrdered(s, x, trellis, slots, one_row, .pack);
+}
+pub fn downLaneCoopOrdered(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool, order: TileOrder) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     const ssh = mlx.getShape(slots);
@@ -9654,6 +9673,7 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const rate = try packedRate(tsh[3]);
     if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
     if (one_row and !oneRowCoopServes(tsh[1], tsh[2])) return error.BadExl3Shape;
+    if (order == .tile_major and !one_row) return error.BadExl3Shape;
     const key = IndexedKey{ .in_dim = in_dim, .out_dim = out_dim, .topk = topk, .n = rate.n };
     const cache = if (one_row) &down_one_cfgs else &down_lane_coop_cfgs;
     const cfg = cache.get(key) orelse blk: {
@@ -9673,7 +9693,10 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     const kernel = if (one_row)
-        try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
+        if (order == .tile_major)
+            try kernel_src.codebookKernel(&down_one_tm_kernel, "sushi_glm_down_one_tm", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_TM_SOURCE)
+        else
+            try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
     else
         try getDownLaneCoopKernel();
     if (one_row) countOneRow(rate.n);
