@@ -37,8 +37,6 @@ pub fn build(b: *std.Build) void {
         test_step.step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = file, .root_module = m })).step);
     }
 
-    // Optional Metal GPU parity tests, in a process that runs plugin code as the server does: the server's MLX and the
-    // kit's `testHost` shims behind the `Host` table (never the plugin dylib): `zig build gpu-test -Dmlx-lib=<dir>`
     const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding the server's libmlx.dylib and libmlxc.dylib (gpu-test)") orelse return;
     const gpu = b.createModule(.{
         .root_source_file = b.path("ep_gpu_test.zig"),

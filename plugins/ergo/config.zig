@@ -194,7 +194,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
     if (c.max_position_embeddings == 0) c.max_position_embeddings = 524_288;
 
-    if (c.num_attention_heads == 0 or c.num_attention_heads > untrusted.max_heads or c.num_hidden_layers == 0 or c.num_hidden_layers > max_layers)
+    if (c.num_attention_heads == 0 or c.num_hidden_layers == 0 or c.num_hidden_layers > max_layers)
         return unsupported("dimensions out of range");
     c.head_dim = (intField(root, "head_dim") catch return invalid("head_dim")) orelse c.hidden_size / c.num_attention_heads;
 
@@ -232,17 +232,15 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         c.shared_intermediate_size > untrusted.max_intermediate or
         c.local_attention_window > untrusted.max_window or
         c.max_position_embeddings > untrusted.max_positions or
-        c.num_key_value_heads == 0 or c.num_key_value_heads > untrusted.max_heads or c.num_attention_heads % c.num_key_value_heads != 0 or
-        c.head_dim == 0 or c.head_dim % 2 != 0 or c.head_dim > untrusted.max_head_dim or
         !untrusted.attentionDimsFit(c.num_attention_heads, c.num_key_value_heads, c.head_dim) or
+        c.num_attention_heads % c.num_key_value_heads != 0 or c.head_dim % 2 != 0 or
         !(c.rms_norm_eps > 0) or !(c.rope_theta > 0) or
         (c.num_dense_blocks > 0 and c.first_dense_intermediate_size == 0))
         return unsupported("dimensions out of range");
-    if (has_moe and (c.num_experts == 0 or c.num_experts > untrusted.max_experts or c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or c.moe_intermediate_size == 0 or c.shared_intermediate_size == 0))
+    if (has_moe and (c.num_experts > untrusted.max_experts or c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or c.moe_intermediate_size == 0 or c.shared_intermediate_size == 0))
         return unsupported("MoE dimensions out of range");
     if (c.is_exl3) {
         if (c.hidden_size % 128 != 0 or c.vocab_size % 128 != 0 or
-            (c.num_attention_heads * c.head_dim) % 128 != 0 or
             (c.num_key_value_heads * c.head_dim) % 128 != 0 or
             (c.num_dense_blocks > 0 and c.first_dense_intermediate_size % 128 != 0) or
             (has_moe and (c.moe_intermediate_size % 128 != 0 or c.shared_intermediate_size % 128 != 0)))
@@ -360,7 +358,7 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     const c = of(p);
     const first: u32 = if (span) |sp| sp.first else c.span_start;
     const count: u32 = if (span) |sp| sp.count else c.localLayers();
-    if (count == 0 or first >= c.total_layers or count > c.total_layers - first) return 0;
+    if (first >= c.total_layers or count > c.total_layers - first) return 0;
     const n = @min(count, cap);
     for (out[0..n], 0..) |*o, local_i| {
         const global_i = @as(usize, first) + local_i;
@@ -376,6 +374,11 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
 
 const testing = std.testing;
 const fixture = kit.sdk.fixture;
+
+// The kit's `test` step roots config.zig: the distribution hooks' tests (dist.zig) ride along.
+test {
+    _ = @import("dist.zig");
+}
 
 fn parseJson(js: []const u8, out: *abi.Parsed) abi.Verdict {
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = js }} };
@@ -537,22 +540,33 @@ test "ergo config: accepts exl3 ergoq-1 mul1 and refuses unknown codebooks, layo
 }
 
 /// A tiny MoE config whose varying fields the tests below set; `extra` is appended as `,"key":value` members.
-fn tinyConfig(a: std.mem.Allocator, o: struct {
+const Tiny = struct {
+    vocab: []const u8 = "64",
+    hidden: []const u8 = "64",
+    layers: []const u8 = "4",
+    dense_blocks: []const u8 = "1",
     heads: []const u8 = "4",
     kv_heads: []const u8 = "2",
+    head_dim: []const u8 = "16",
     window: []const u8 = "4",
     dense: []const u8 = "96",
     moe: []const u8 = "64",
     shared: []const u8 = "48",
+    experts: []const u8 = "4",
+    topk: []const u8 = "2",
     extra: []const u8 = "",
-}) ![]u8 {
+};
+
+fn tinyConfig(a: std.mem.Allocator, o: Tiny) ![]u8 {
     return std.fmt.allocPrint(a,
-        \\{{"model_type":"ergo","vocab_size":64,"hidden_size":64,"num_hidden_layers":4,"num_dense_blocks":1,
+        \\{{"model_type":"ergo","vocab_size":{s},"hidden_size":{s},"num_hidden_layers":{s},"num_dense_blocks":{s},
         \\ "first_dense_intermediate_size":{s},"moe_intermediate_size":{s},"shared_intermediate_size":{s},
-        \\ "num_attention_heads":{s},"num_key_value_heads":{s},"head_dim":16,"local_attention_window":{s},
-        \\ "num_experts":4,"num_experts_per_tok":2{s}}}
-    , .{ o.dense, o.moe, o.shared, o.heads, o.kv_heads, o.window, o.extra });
+        \\ "num_attention_heads":{s},"num_key_value_heads":{s},"head_dim":{s},"local_attention_window":{s},
+        \\ "num_experts":{s},"num_experts_per_tok":{s}{s}}}
+    , .{ o.vocab, o.hidden, o.layers, o.dense_blocks, o.dense, o.moe, o.shared, o.heads, o.kv_heads, o.head_dim, o.window, o.experts, o.topk, o.extra });
 }
+
+const exl3_extra = ",\"quantization_config\":{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"layout\":\"ergoq-1\"}";
 
 fn expectParse(a: std.mem.Allocator, js: []u8, want: abi.Verdict.Code) !void {
     _ = a;
@@ -606,4 +620,150 @@ test "ergo config: a malformed quantization_config, flag, float or token id fail
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":\"2\"" }), .failed);
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":2" }), .ok);
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":null" }), .ok);
+}
+
+test "ergo config: each dimension guard refuses by name at its bound and accepts the bound itself" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const U = abi.Verdict.Code.unsupported;
+    const F = abi.Verdict.Code.failed;
+    const cases = [_]struct { o: Tiny, want: abi.Verdict.Code }{
+        .{ .o = .{}, .want = .ok },
+        // vocabulary 1..2^22
+        .{ .o = .{ .vocab = "0" }, .want = U },
+        .{ .o = .{ .vocab = "4194305" }, .want = U },
+        .{ .o = .{ .vocab = "4194304" }, .want = .ok },
+        // hidden 1..2^16
+        .{ .o = .{ .hidden = "0" }, .want = U },
+        .{ .o = .{ .hidden = "65537" }, .want = U },
+        .{ .o = .{ .hidden = "65536" }, .want = .ok },
+        // head_dim: set, even, at most 512
+        .{ .o = .{ .head_dim = "0" }, .want = U },
+        .{ .o = .{ .head_dim = "15" }, .want = U },
+        .{ .o = .{ .head_dim = "514" }, .want = U },
+        .{ .o = .{ .head_dim = "512" }, .want = .ok },
+        // positions up to 2^30
+        .{ .o = .{ .extra = ",\"max_position_embeddings\":1073741825" }, .want = U },
+        .{ .o = .{ .extra = ",\"max_position_embeddings\":1073741824" }, .want = .ok },
+        // heads divide by kv heads, kv heads set; heads and kv heads at most 1024
+        .{ .o = .{ .heads = "4", .kv_heads = "3" }, .want = U },
+        .{ .o = .{ .kv_heads = "0" }, .want = U },
+        .{ .o = .{ .heads = "0" }, .want = U },
+        .{ .o = .{ .heads = "1025", .kv_heads = "1" }, .want = U },
+        .{ .o = .{ .heads = "1024", .kv_heads = "1025" }, .want = U },
+        .{ .o = .{ .heads = "1024", .kv_heads = "1024" }, .want = .ok },
+        // layers 1..256, dense blocks within the layers
+        .{ .o = .{ .layers = "0" }, .want = U },
+        .{ .o = .{ .layers = "257" }, .want = U },
+        .{ .o = .{ .layers = "256" }, .want = .ok },
+        .{ .o = .{ .layers = "0", .dense_blocks = "0", .moe = "0", .shared = "0", .experts = "0", .topk = "0", .dense = "0" }, .want = U },
+        .{ .o = .{ .dense_blocks = "5" }, .want = U },
+        .{ .o = .{ .dense_blocks = "4", .moe = "0", .shared = "0", .experts = "0", .topk = "0" }, .want = .ok },
+        .{ .o = .{ .dense = "0" }, .want = U },
+        // the MoE block: experts 1..4096, 1 <= top-k <= experts, both intermediates set
+        .{ .o = .{ .experts = "0", .topk = "1" }, .want = U },
+        .{ .o = .{ .experts = "4097", .topk = "2" }, .want = U },
+        .{ .o = .{ .experts = "4096", .topk = "2" }, .want = .ok },
+        .{ .o = .{ .topk = "0" }, .want = U },
+        .{ .o = .{ .topk = "5" }, .want = U },
+        .{ .o = .{ .topk = "4" }, .want = .ok },
+        .{ .o = .{ .moe = "0" }, .want = U },
+        .{ .o = .{ .shared = "0" }, .want = U },
+        // routing, norm and positive floats
+        .{ .o = .{ .extra = ",\"moe_routing_method\":\"softmax\"" }, .want = U },
+        .{ .o = .{ .extra = ",\"moe_routing_method\":3" }, .want = F },
+        .{ .o = .{ .extra = ",\"moe_routing_method\":\"sigmoid_topk\"" }, .want = .ok },
+        .{ .o = .{ .extra = ",\"rms_norm_eps\":0" }, .want = U },
+        .{ .o = .{ .extra = ",\"rms_norm_eps\":-1e-6" }, .want = U },
+        .{ .o = .{ .extra = ",\"rope_theta\":0" }, .want = U },
+        .{ .o = .{ .extra = ",\"rope_theta\":-10.0" }, .want = U },
+        .{ .o = .{ .extra = ",\"moe_latent_size\":0" }, .want = .ok },
+        .{ .o = .{ .extra = ",\"moe_latent_size\":-1" }, .want = F },
+        .{ .o = .{ .extra = ",\"moe_latent_size\":16" }, .want = U },
+        // a sliding layer needs a window
+        .{ .o = .{ .window = "0" }, .want = U },
+        .{ .o = .{ .window = "1" }, .want = .ok },
+        // token ids
+        .{ .o = .{ .extra = ",\"eos_token_id\":-1" }, .want = F },
+        .{ .o = .{ .extra = ",\"eos_token_id\":4294967296" }, .want = F },
+        .{ .o = .{ .extra = ",\"eos_token_id\":[1,-2]" }, .want = F },
+        .{ .o = .{ .extra = ",\"eos_token_id\":\"x\"" }, .want = F },
+        .{ .o = .{ .extra = ",\"eos_token_id\":[1,2]" }, .want = .ok },
+        // EXL3 packs: hidden, vocab, the Q and KV widths and every intermediate are multiples of 128
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .want = .ok },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "16", .extra = exl3_extra }, .want = U },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "8", .kv_heads = "4", .head_dim = "16", .extra = exl3_extra }, .want = U },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "8", .kv_heads = "4", .head_dim = "32", .extra = exl3_extra }, .want = .ok },
+        .{ .o = .{ .vocab = "500", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .want = U },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "500", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .want = U },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "250", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .want = U },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "250", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .want = U },
+    };
+    for (cases, 0..) |c, i| expectParse(a, try tinyConfig(a, c.o), c.want) catch |e| {
+        std.debug.print("guard case {d} failed\n", .{i});
+        return e;
+    };
+}
+
+test "ergo config: supportsTensor refuses a vocabulary, MoE or shared width the ranks cannot split" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { o: Tiny, hosts: u32, want: bool }{
+        .{ .o = .{}, .hosts = 1, .want = false },
+        .{ .o = .{}, .hosts = 2, .want = true },
+        .{ .o = .{ .vocab = "63" }, .hosts = 2, .want = false },
+        // 96 / 2 = 48 is not a multiple of the 32-weight MXFP4 group
+        .{ .o = .{ .moe = "96" }, .hosts = 2, .want = false },
+        .{ .o = .{ .moe = "128" }, .hosts = 2, .want = true },
+        .{ .o = .{ .moe = "65" }, .hosts = 2, .want = false },
+        .{ .o = .{ .shared = "47" }, .hosts = 2, .want = false },
+        .{ .o = .{ .dense = "95" }, .hosts = 2, .want = false },
+        .{ .o = .{ .heads = "4", .kv_heads = "1" }, .hosts = 2, .want = false },
+        // EXL3: the locals are 128-aligned: 2 hosts split 4 KV heads * 64 into 128, 4 hosts into 64
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "512", .shared = "512", .heads = "8", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = true },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "512", .shared = "512", .heads = "8", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 4, .want = false },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "512", .moe = "256", .shared = "512", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = true },
+        .{ .o = .{ .vocab = "256", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = true },
+        .{ .o = .{ .vocab = "384", .hidden = "256", .dense = "512", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = false },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "768", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = true },
+        .{ .o = .{ .vocab = "512", .hidden = "256", .dense = "640", .moe = "256", .shared = "256", .heads = "4", .kv_heads = "4", .head_dim = "64", .extra = exl3_extra }, .hosts = 2, .want = false },
+    };
+    for (cases, 0..) |c, i| {
+        const js = try tinyConfig(a, c.o);
+        var p: abi.Parsed = .{};
+        const v = parseJson(js, &p);
+        try testing.expect(v.isOk());
+        defer freeParsed(&p);
+        testing.expectEqual(c.want, supportsTensor(&p, c.hosts)) catch |e| {
+            std.debug.print("tensor case {d} failed\n", .{i});
+            return e;
+        };
+    }
+}
+
+test "ergo config: layout refuses a span outside the layers and caps at the buffer; the ring is window + 2048" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(ergo_55b, &p).isOk());
+    defer freeParsed(&p);
+    var lc: [64]abi.LayerCache = undefined;
+    const bad = [_]abi.LayerSpan{
+        .{ .first = 0, .count = 0 },
+        .{ .first = 64, .count = 1 },
+        .{ .first = 63, .count = 2 },
+        .{ .first = 60, .count = 10 },
+        .{ .first = 70, .count = 1 },
+        .{ .first = std.math.maxInt(u32), .count = 1 },
+    };
+    for (&bad) |sp| try testing.expectEqual(@as(u32, 0), layout(&p, &sp, &lc, lc.len));
+    const last: abi.LayerSpan = .{ .first = 63, .count = 1 };
+    try testing.expectEqual(@as(u32, 1), layout(&p, &last, &lc, lc.len));
+    try testing.expect(lc[0].kind == .full and lc[0].nope);
+    try testing.expectEqual(@as(u32, 2), layout(&p, null, &lc, 2));
+    try testing.expectEqual(@as(u32, 2560), slidingRingRows(512));
+    try testing.expectEqual(@as(u32, 2049), slidingRingRows(1));
+    try testing.expectEqual(@as(u32, 0), slidingRingRows(0));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), slidingRingRows(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(u32, 2560), p.cache.sliding_ring);
 }

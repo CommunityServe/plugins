@@ -1,0 +1,197 @@
+diff --git a/src/sushi/exl3/expert_exl3_kernels.zig b/src/sushi/exl3/expert_exl3_kernels.zig
+index feb8ff4..f723488 100644
+--- a/src/sushi/exl3/expert_exl3_kernels.zig
++++ b/src/sushi/exl3/expert_exl3_kernels.zig
+@@ -9511,7 +9511,7 @@ pub const DOWN_LANE_MID_SOURCE = metalReplaceAll(MID_SOURCE, "yd[xb + lane", "yd
+ pub const DOWN_LANE_COOP_SOURCE = downLaneReads(INDEXED_COOP_SOURCE, "device");
+ var down_lane_mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
+ var down_lane_mid_kernel: ?mlx.mlx_fast_metal_kernel = null;
+-var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
++var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
+ var down_lane_coop_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+ fn getDownLaneCoopKernel() !mlx.mlx_fast_metal_kernel {
+     return kernel_src.codebookKernel(&down_lane_coop_kernel, "sushi_glm_down_lane_coop", &.{ "x", "trellis", "slots" }, &.{"y"}, DOWN_LANE_COOP_SOURCE);
+@@ -9570,8 +9570,10 @@ pub const ONE_ROW_COOP_SOURCE: [:0]const u8 =
+     \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
+     \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
+     \\float acc[2][8] = {};
++    \\const uint raw_eid = uint(slots[slot]);
++    \\if (raw_eid == 0xffffffffu) return;
+     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
+-    \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
++    \\const device uint* wp = (const device uint*)(trellis + (size_t)raw_eid * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
+     \\const device half* xp = x + (size_t)slot * (size_t)(IDIM) + sg * TILE + (lane & 3u) * 4u;
+     \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
+     \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {
+@@ -9623,8 +9625,22 @@ pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 =
+ ++ ONE_ROW_COOP_SOURCE;
+ var lane_pair_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+ var lane_pair_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+-var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
++var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
+ var down_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
++var down_one_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
++pub const ONE_ROW_COOP_TM_SOURCE: [:0]const u8 = metalReplaceFound(
++    metalReplaceFound(
++        metalReplaceFound(
++            ONE_ROW_COOP_SOURCE,
++            "((size_t)sg * (size_t)OT + ot) * PACKED_W;",
++            "((size_t)(ot >> 1u) * (size_t)IT + (size_t)sg) * 2u * PACKED_W;",
++        ),
++        "wp + u * SGS * OT * PACKED_W + o * PACKED_W",
++        "wp + (u * SGS * 2u + o) * PACKED_W",
++    ),
++    "wp += 2u * SGS * OT * PACKED_W;",
++    "wp += 2u * SGS * 2u * PACKED_W;",
++);
+ /// Dispatches of the one-row kernels; a test seam, like the other engagement counters.
+ var one_row_coop_dispatches: usize = 0;
+ pub var one_row_coop_off: bool = false;
+@@ -9643,6 +9659,9 @@ fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slo
+     return downLaneCoopWith(s, x, trellis, slots, false);
+ }
+ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) !mlx.mlx_array {
++    return downLaneCoopOrdered(s, x, trellis, slots, one_row, .pack);
++}
++pub fn downLaneCoopOrdered(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool, order: TileOrder) !mlx.mlx_array {
+     const xsh = mlx.getShape(x);
+     const tsh = mlx.getShape(trellis);
+     const ssh = mlx.getShape(slots);
+@@ -9654,6 +9673,7 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
+     const rate = try packedRate(tsh[3]);
+     if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
+     if (one_row and !oneRowCoopServes(tsh[1], tsh[2])) return error.BadExl3Shape;
++    if (order == .tile_major and !one_row) return error.BadExl3Shape;
+     const key = IndexedKey{ .in_dim = in_dim, .out_dim = out_dim, .topk = topk, .n = rate.n };
+     const cache = if (one_row) &down_one_cfgs else &down_lane_coop_cfgs;
+     const cfg = cache.get(key) orelse blk: {
+@@ -9673,7 +9693,10 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
+     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+     defer _ = mlx.mlx_vector_array_free(inputs_vec);
+     const kernel = if (one_row)
+-        try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
++        if (order == .tile_major)
++            try kernel_src.codebookKernel(&down_one_tm_kernel, "sushi_glm_down_one_tm", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_TM_SOURCE)
++        else
++            try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
+     else
+         try getDownLaneCoopKernel();
+     if (one_row) countOneRow(rate.n);
+diff --git a/src/sushi/exl3/linear.zig b/src/sushi/exl3/linear.zig
+index 6ca4a8e..ae54075 100644
+--- a/src/sushi/exl3/linear.zig
++++ b/src/sushi/exl3/linear.zig
+@@ -79,7 +79,11 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
+     const tsh = mlx.getShape(p.trellis);
+     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
+     kernels.setDecodeParams(dec);
+-    if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
++    const rows_max: usize = if (rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_NAX_MAX))) blk: {
++        const g = project_rows.rowsGeometry(tsh[1] * 16, tsh[2] * 16, @intCast(rows), @intCast(groups));
++        break :blk @intCast(project_rows.maxRowsFor(g));
++    } else @intCast(project_rows.PROJECT_ROWS_MAX);
++    if ((force_arm orelse if (rows <= rows_max) Arm.rows else Arm.gemm) == .rows)
+         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
+     const alloc = std.heap.page_allocator;
+     const ids = try alloc.alloc(u32, groups * rows);
+diff --git a/src/sushi/exl3/project_rows.zig b/src/sushi/exl3/project_rows.zig
+index c298057..428cfe0 100644
+--- a/src/sushi/exl3/project_rows.zig
++++ b/src/sushi/exl3/project_rows.zig
+@@ -237,14 +237,16 @@ const ROWS_NAX_BODY: [:0]const u8 =
+     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+     \\nax_zero(destination);
+     \\const short2 origin = nax_origin(lane);
+-    \\const uint xrow = min(uint(origin.y), uint(ROWS) - 1u);
++    \\const uint xrow0 = min(uint(origin.y), uint(ROWS) - 1u);
++    \\const uint xrow1 = min(uint(origin.y) + 8u, uint(ROWS) - 1u);
+     \\const uint lid = uint(thread_index_in_threadgroup);
+     \\const uint col0 = sg & 3u;
+     \\const uint kslice = sg >> 2u;
+     \\const device uint *wcol = (const device uint *)trellis + ((size_t)tk0 * OT + ot0 + 2u * col0) * PACKED_W;
+     \\
+ ++ ROWS_CHUNK_OPEN ++
+-    \\  const threadgroup half *pl = prep + xrow * uint(CHUNK) + uint(origin.x);
++    \\  const threadgroup half *pl0 = prep + xrow0 * uint(CHUNK) + uint(origin.x);
++    \\  const threadgroup half *pl1 = prep + xrow1 * uint(CHUNK) + uint(origin.x);
+     \\  for (uint tk = c0 + (kslice + uint(KPH) - (c0 - tk0) % uint(KPH)) % uint(KPH); tk < c1; tk += uint(KPH)) {
+     \\    const device uint *wp = wcol + (size_t)(tk - tk0) * OT * PACKED_W;
+     \\    const nfrag w0 = nax_wfrag_k<N>(wp, lane);
+@@ -253,10 +255,18 @@ const ROWS_NAX_BODY: [:0]const u8 =
+     \\      right[s] = w0[s];
+     \\      right[8 + s] = w1[s];
+     \\    }
+-    \\    const half4 v = *((const threadgroup half4 *)(pl + (tk - c0) * TILE));
+-    \\    for (uint c = 0u; c < 4u; c++) {
+-    \\      left[c] = v[c];
+-    \\      left[4 + c] = half(0.0h);
++    \\    const half4 v0 = *((const threadgroup half4 *)(pl0 + (tk - c0) * TILE));
++    \\    if constexpr (uint(ROWS) > 8u) {
++    \\      const half4 v1 = *((const threadgroup half4 *)(pl1 + (tk - c0) * TILE));
++    \\      for (uint c = 0u; c < 4u; c++) {
++    \\        left[c] = v0[c];
++    \\        left[4 + c] = v1[c];
++    \\      }
++    \\    } else {
++    \\      for (uint c = 0u; c < 4u; c++) {
++    \\        left[c] = v0[c];
++    \\        left[4 + c] = half(0.0h);
++    \\      }
+     \\    }
+     \\    op.run(left, right, destination);
+     \\  }
+@@ -271,6 +281,17 @@ const ROWS_NAX_BODY: [:0]const u8 =
+     \\    }
+     \\  }
+     \\}
++    \\if constexpr (uint(ROWS) > 8u) {
++    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
++    \\    for (uint ct = 0u; ct < 2u; ct++) {
++    \\      for (uint c = 0u; c < 4u; c++) {
++    \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
++    \\        if constexpr (FOLD || KPARTS > 1u) tgm[((uint(origin.y) + 8u) * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u + c];
++    \\        else exl3_store(y + (size_t)((uint(origin.y) + 8u) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, float(destination[ct * 8u + 4u + c]));
++    \\      }
++    \\    }
++    \\  }
++    \\}
+     \\if constexpr (FOLD) {
+     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+     \\
+@@ -308,6 +329,14 @@ const ROWS_FINISH_SOURCE: [:0]const u8 =
+ ;
+ 
+ pub const PROJECT_ROWS_MAX: c_int = 8;
++/// NAX `matmul2d(16, 32, 16)` naturally covers up to 16 rows in one matrix tile (e.g. DSpark `block_size = 9`)
++/// as long as the threadgroup partial buffer (`rows * kph * 128 * 4`) stays within Apple Silicon's 32 KiB TG cap.
++pub const PROJECT_ROWS_NAX_MAX: c_int = 16;
++
++pub fn maxRowsFor(g: RowsGeom) c_int {
++    if (!g.nax) return PROJECT_ROWS_MAX;
++    return @min(PROJECT_ROWS_NAX_MAX, @divFloor(32768, @max(g.kph, 1) * 128 * 4));
++}
+ 
+ /// Threadgroup memory a launch stages its prepared rows in: an occupancy bound.
+ const ROWS_TG_BYTES: c_int = 8192;
+@@ -441,7 +470,8 @@ pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arr
+     const rows = @divExact(xs[0], groups);
+     const in_dim = xs[1];
+     const out_tiles = ts[ts.len - 2];
+-    if (rows < 1 or rows > PROJECT_ROWS_MAX or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
++    const max_rows = maxRowsFor(g);
++    if (rows < 1 or rows > max_rows or @rem(in_dim, 128) != 0 or ts[ts.len - 3] * 16 != in_dim or @rem(out_tiles, 8) != 0) return error.BadExl3Shape;
+     switch (mlx.mlx_array_dtype(x)) {
+         .float16, .bfloat16, .float32 => {},
+         else => return error.BadExl3Shape,
+diff --git a/src/sushi/exl3/root.zig b/src/sushi/exl3/root.zig
+index 0e03997..cc10da1 100644
+--- a/src/sushi/exl3/root.zig
++++ b/src/sushi/exl3/root.zig
+@@ -7,6 +7,7 @@ const mlx = @import("mlx_host").mlx;
+ pub const format = @import("expert_exl3.zig");
+ pub const kernels = @import("expert_exl3_kernels.zig");
+ pub const project_rows = @import("project_rows.zig");
++pub const sorted_windows = @import("sorted_windows.zig");
+ pub const glm_group2 = @import("glm_group2.zig");
+ pub const glm_fold = @import("glm_fold.zig");
+ pub const qwen_riders = @import("qwen_riders.zig");

@@ -3,3 +3,6 @@ sushi-ds41 vendors a slice of sushi (MIT, Theinruj Toranavikrai and David Dalcu)
 model.zig, transformer.zig, status.zig, scheduler.zig, test_models.zig, tokenizer.zig, dflash.zig, model_load.zig,
 pair_major_pack_test.zig, dsv41/transient_peak.zig and dsv41/repack.zig there are this repo's own cut edges. It is built against the mlx-serve plugin kit.
 The sync then applies this repo's edits to the copy: patches/*.patch.
+patches/exl3-nax16.patch is the ergo plugin's edit of src/sushi/exl3/: NAX project_rows up to 16 rows, a tile-major one-row
+down kernel, sorted-window slots that skip -1 experts, and the sorted_windows export. plugins/ergo builds on it, so a sync
+that drops it breaks that plugin's build.

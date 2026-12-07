@@ -16,6 +16,7 @@ const untrusted = @import("untrusted.zig");
 const attention_mod = @import("attention.zig");
 const Attention = attention_mod.Attention;
 const mlp = @import("mlp.zig");
+const dist = @import("dist.zig");
 pub const config = @import("config.zig");
 
 pub const version = "0.1.0";
@@ -184,51 +185,13 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = config.layout },
-    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &config.supportsTensor },
-    .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
+    .dist = &.{ .plan = &dist.distPlan, .serve = &distServe, .supports_tensor = &config.supportsTensor },
+    .weights = &.{ .keep_key = &dist.keepKey, .resident_bytes = &dist.residentBytes },
     .spec = &.{ .trunk_weight = &trunkWeight },
 };
 
 fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     out.* = .{};
-}
-
-/// Filters checkpoint tensors for pipeline-parallel spans and drops EXL3 `.mul1` marker scalars.
-pub fn keepKey(p: *const abi.Parsed, key_str: abi.Str) callconv(.c) bool {
-    const c = config.of(p);
-    const key = key_str.slice();
-    if (c.is_exl3 and std.mem.endsWith(u8, key, ".mul1")) return false;
-    if (!c.has_span) return true;
-    if (std.mem.startsWith(u8, key, "layers.")) {
-        const rest = key["layers.".len..];
-        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-        const layer_idx = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
-        return layer_idx >= c.span_start and layer_idx < c.span_end;
-    }
-    if (!c.isFirstRank()) return false;
-    return std.mem.eql(u8, key, "tok_embeddings.weight") or
-        std.mem.eql(u8, key, "norm.weight") or
-        std.mem.eql(u8, key, "output.weight") or
-        (c.is_exl3 and std.mem.startsWith(u8, key, "output."));
-}
-
-/// Bills rank 0's extra LM head memory (FP32 head on MXFP4, or Q4 affine draft head on EXL3) and scales layer bytes across spans.
-pub fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    const c = config.of(p);
-    const vh: u64 = @as(u64, c.vocab_size) * @as(u64, c.hidden_size);
-    const head_extra: u64 = if (c.is_exl3) (vh * 9) / 16 else vh * 2;
-    if (!c.has_span) {
-        out.* = shards +| head_extra;
-        return .ok;
-    }
-    const embed_head_disk: u64 = if (c.is_exl3) vh * 4 + (vh * 3) / 4 else vh * 6;
-    const layers_disk: u64 = if (shards > embed_head_disk) shards - embed_head_disk else shards;
-    const local_layers: u64 = @intCast(@as(u128, layers_disk) * c.localLayers() / c.total_layers);
-    out.* = if (c.isFirstRank())
-        local_layers +| (if (shards > embed_head_disk) embed_head_disk else 0) +| head_extra
-    else
-        local_layers;
-    return .ok;
 }
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
@@ -242,20 +205,6 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
     return .ok;
 }
 
-pub fn distPlan(p: *const abi.Parsed, hosts: u32, out: [*]abi.LayerSpan, cap: u32) callconv(.c) u32 {
-    const c = config.of(p);
-    const total = c.total_layers;
-    if (hosts == 0 or hosts > total or hosts > cap) return 0;
-    const base = total / hosts;
-    const rem = total % hosts;
-    var cursor: u32 = 0;
-    for (0..hosts) |i| {
-        const count: u32 = base + @as(u32, if (i < rem) 1 else 0);
-        out[i] = .{ .first = cursor, .count = count };
-        cursor += count;
-    }
-    return hosts;
-}
 
 fn embedF32(w: *const Model.Embed, parent: *Graph, ids: Array) !Array {
     var t = parent.scope();
@@ -1680,4 +1629,5 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 
 test {
     _ = config;
+    _ = dist;
 }

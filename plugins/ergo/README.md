@@ -57,12 +57,15 @@ Hardware: Apple M5 Ultra Mac Studios (256 GB unified memory each, macOS 27.2.1),
 ## Build and test
 
 ```bash
-scripts/build.sh ergo                    # from the repo root: the MLX-free tests (config, disk_embed, untrusted), then ReleaseFast
-zig build gpu-test -Dmlx-lib=<dir>       # in the plugin's folder, against the server's MLX (libmlx, libmlxc)
+scripts/build.sh ergo                                       # from the repo root: the MLX-free tests (config, dist, disk_embed, untrusted), then ReleaseFast
+../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir>     # in this folder, on a Metal device
 ```
 
-`gpu-test` (EP2 against SOLO, DSpark bs=9, batched B>1, NAX rows 9..16) runs in a process that runs plugin code as the
-server does: the kit's `testHost` links the server's MLX and installs the `Host` table's shims. It needs a Metal device.
+Run `gpu-test` with the repo's pinned Zig (`scripts/setup.sh` stages it at `.zig-toolchain/`), never a system Zig.
+`<dir>` is the `lib/mlx/lib` of an mlx-serve checkout at `MLX_SERVE_REF` after its `scripts/build-mlx.sh`: the kit's
+`testHost` reads the stage's stamp (`lib/mlx/.version`) and stops unless it equals the kit's MLX pin (`mlx.version`).
+`gpu-test` covers EP2 against SOLO, DSpark bs=9, batched B>1 and NAX `projectRows` at 9..16 rows (skipped without NAX).
+It links the server's MLX and installs the `Host` table's shims, as the server does.
 
 ## Install
 
