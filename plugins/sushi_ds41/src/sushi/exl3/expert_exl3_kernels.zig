@@ -693,7 +693,8 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
         \\
     ;
     break :blk
-    \\uint win = uint(threadgroup_position_in_grid.y);
+    \\const bool grid_yx = WIN >= 65536;
+    \\uint win = grid_yx ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
     \\uint sg = uint(simdgroup_index_in_threadgroup);
     \\uint lane = uint(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -704,7 +705,7 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
-    \\if (n == 0u || n > uint(WIN)) return;
+    \\if (n == 0u || n > uint(WIN & 65535)) return;
     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
@@ -712,7 +713,7 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
     \\const short2 origin = nax_origin(lane);
-    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
+    \\const uint output_base = (grid_yx ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * 128u + sg * 32u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
     \\uint row = start;
     \\const uint end = start + n;
@@ -900,73 +901,83 @@ const TOKEN_REDUCE_SOURCE: [:0]const u8 =
 ;
 
 const PREPARE_SOURCE: [:0]const u8 =
-    \\uint block = uint(threadgroup_position_in_grid.x);
-    \\uint slot = uint(threadgroup_position_in_grid.y);
-    \\ushort lane = thread_index_in_simdgroup;
-    \\const uint eid = uint(slots[slot]);
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint nslots = uint(slots_shape[0]);
     \\const uint base = block * 128u;
-    \\const size_t xb = (size_t)slot * (size_t)(IDIM) + base;
-    \\const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
-    \\float4 v = float4(
-    \\  float(x[xb + lane]) * float(suh[sb + lane]),
-    \\  float(x[xb + lane + 32u]) * float(suh[sb + lane + 32u]),
-    \\  float(x[xb + lane + 64u]) * float(suh[sb + lane + 64u]),
-    \\  float(x[xb + lane + 96u]) * float(suh[sb + lane + 96u]));
-    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
-    \\  const bool lower = (lane & bit) == 0u;
-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
-    \\}
-    \\const float s0 = v.x + v.y;
-    \\const float s1 = v.x - v.y;
-    \\const float s2 = v.z + v.w;
-    \\const float s3 = v.z - v.w;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
     \\const float sc = 0.08838834764831845f;
-    \\y[xb + lane] = half((s0 + s2) * sc);
-    \\y[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\y[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\y[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\uint prev_eid = 0xffffffffu;
+    \\float4 sh = 0.0f;
+    \\for (uint r = 0u; r < 8u; r++) {
+    \\  const uint slot = slot0 + r * 4u;
+    \\  if (slot >= nslots) break;
+    \\  const uint eid = uint(slots[slot]);
+    \\  if (eid != prev_eid) {
+    \\    prev_eid = eid;
+    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
+    \\    sh = float4(float(suh[sb + lane]), float(suh[sb + lane + 32u]), float(suh[sb + lane + 64u]), float(suh[sb + lane + 96u]));
+    \\  }
+    \\  const size_t xb = (size_t)slot * (size_t)(IDIM) + base;
+    \\  float4 v = float4(
+    \\    float(x[xb + lane]) * sh.x,
+    \\    float(x[xb + lane + 32u]) * sh.y,
+    \\    float(x[xb + lane + 64u]) * sh.z,
+    \\    float(x[xb + lane + 96u]) * sh.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  const float s0 = v.x + v.y;
+    \\  const float s1 = v.x - v.y;
+    \\  const float s2 = v.z + v.w;
+    \\  const float s3 = v.z - v.w;
+    \\  y[xb + lane] = half((s0 + s2) * sc);
+    \\  y[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\  y[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\}
 ;
 
 const FINISH_SOURCE: [:0]const u8 =
-    \\uint block = uint(threadgroup_position_in_grid.x);
-    \\uint slot = uint(threadgroup_position_in_grid.y);
-    \\ushort lane = thread_index_in_simdgroup;
-    \\const uint eid = uint(slots[slot]);
-    \\const uint base = block * 128u;
-    \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
-    \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
-    \\float4 v = float4(
-    \\  float(inner[xb + lane]),
-    \\  float(inner[xb + lane + 32u]),
-    \\  float(inner[xb + lane + 64u]),
-    \\  float(inner[xb + lane + 96u]));
-    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
-    \\  const bool lower = (lane & bit) == 0u;
-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
-    \\}
-    \\const float s0 = v.x + v.y;
-    \\const float s1 = v.x - v.y;
-    \\const float s2 = v.z + v.w;
-    \\const float s3 = v.z - v.w;
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint nslots = uint(slots_shape[0]);
+    \\const uint base = block * 128u + (uint)lane * 4u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
     \\const float sc = 0.08838834764831845f;
-    \\y[xb + lane] = OutT((s0 + s2) * sc * float(svh[sb + lane]));
-    \\y[xb + lane + 32u] = OutT((s1 + s3) * sc * float(svh[sb + lane + 32u]));
-    \\y[xb + lane + 64u] = OutT((s0 - s2) * sc * float(svh[sb + lane + 64u]));
-    \\y[xb + lane + 96u] = OutT((s1 - s3) * sc * float(svh[sb + lane + 96u]));
+    \\uint prev_eid = 0xffffffffu;
+    \\float4 sh = 0.0f;
+    \\using Out4 = vec<OutT, 4>;
+    \\for (uint r = 0u; r < 8u; r++) {
+    \\  const uint slot = slot0 + r * 4u;
+    \\  if (slot >= nslots) break;
+    \\  const uint eid = uint(slots[slot]);
+    \\  if (eid != prev_eid) {
+    \\    prev_eid = eid;
+    \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
+    \\    sh = float4(svh[sb], svh[sb + 1], svh[sb + 2], svh[sb + 3]);
+    \\  }
+    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
+    \\  float4 v = float4(inner[xb], inner[xb + 1], inner[xb + 2], inner[xb + 3]);
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 p = simd_shuffle_xor(v, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v = lower ? (v + p) : (p - v);
+    \\  }
+    \\  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);
+    \\}
 ;
 
 var gemm_sorted_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -1491,8 +1502,15 @@ pub fn innerGemmSortedTableOrdered(
         // decode tick's `MlxFailure`.
         const had_error = mlx.errorPending();
         if (getGemmNaxKernelFor(order)) |nk| {
-            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, key);
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
+            const grid_yx = !nax_reference_override and windowGridYx(in_dim, out_dim, tab.nwin, win);
+            var nax_key = key;
+            if (grid_yx) nax_key.win += 65536;
+            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, nax_key);
+            if (grid_yx) {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, tab.nwin * 128, @divExact(out_dim, 128), 1));
+            } else {
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
+            }
             const ninputs = [_]mlx.mlx_array{ x, trellis, eids, tab.starts, tab.nlives };
             const ninputs_vec = mlx.mlx_vector_array_new_data(&ninputs, ninputs.len);
             defer _ = mlx.mlx_vector_array_free(ninputs_vec);
@@ -1526,6 +1544,167 @@ pub fn innerGemmSortedTableOrdered(
     const cfg = try sortedGemmCfg(&gemm_sorted_cfgs, key);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_tiles * 128, tab.nwin, 1));
     return applySortedGemm(s, try getGemmSortedKernel(order), cfg, x, trellis, eids, tab);
+}
+
+const src_i8 = @import("kernels_source_i8.zig");
+var prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var prepare_i8_cfgs: kernel_src.CfgCache(UnaryKey, 8) = .{};
+var i8_decode: kernel_src.KernelSlots = kernel_src.no_kernels;
+var i8_routed: kernel_src.KernelSlots = kernel_src.no_kernels;
+var i8_dense: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn int8Requested(comptime name: [:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(raw), "1");
+}
+
+pub const decoded_weight_limit: u64 = 128 << 20;
+
+pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array) !?mlx.mlx_array {
+    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL") or !gemmNaxOn()) return null;
+    const ts = mlx.getShape(trellis);
+    const sh = mlx.getShape(x);
+    const idim = ts[1] * 16;
+    const odim = ts[2] * 16;
+    if (sh.len != 2 or sh[0] <= 0 or ts[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim or
+        idim <= 0 or odim <= 0 or @rem(idim, 128) != 0 or @rem(odim, 128) != 0 or
+        mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_dtype(svh) != .float16) return null;
+    if (@as(u64, @intCast(ts[0])) *| @as(u64, @intCast(idim)) *| @as(u64, @intCast(odim)) > decoded_weight_limit) return null;
+    const rate = try packedRate(ts[3]);
+    const ws = exl3.int8WeightScale(active_decode, rate) orelse return null;
+    var prepared = try prepareIndexedI8(s, x, suh, slots);
+    defer prepared.deinit();
+
+    const decode = try kernel_src.codebookKernelWith(&i8_decode, "sushi_ds41_i8_decode", &.{"trellis"}, &.{"y"}, src_i8.DENSE_I8_DECODE_SOURCE, src_i8.decode_header);
+    const dc = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(dc);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(dc, &.{ ts[0], odim, idim }, 3, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(dc, @divTrunc(odim + 127, 128) * 128, @divExact(idim, 32), ts[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(dc, 128, 1, 1));
+    inline for (.{ "IDIM", "ODIM", "NHW", "INV_SW_H", "OT_STRIDE", "OT_LO" }, .{ idim, odim, ts[3], ws.inv_sw_h_bits, 0, 0 }) |key, v|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(dc, key, v));
+    const w = try applyUnary(s, decode, &.{trellis}, dc);
+    defer _ = mlx.mlx_array_free(w);
+    const fused = try getNamedKernel(&i8_dense, "sushi_ds41_i8_dense_finish", &.{ "x", "xs", "w", "svh" }, &.{"y"}, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
+    const fc = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(fc);
+    const dt = mlx.mlx_array_dtype(x);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(fc, &.{ sh[0], odim }, 2, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fc, "OutT", dt));
+    inline for (.{ "IDIM", "ODIM", "INV_SW_H", "ROW_MAJOR_OUT" }, .{ idim, odim, ws.inv_sw_h_bits, 0 }) |key, v|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fc, key, v));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, @divTrunc(@divExact(sh[0], ts[0]) + 31, 32), ts[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fc, 128, 1, 1));
+    return try applyUnary(s, fused, &.{ prepared.q, prepared.scales, w, svh }, fc);
+}
+
+pub fn routedI8(s: mlx.mlx_stream, x: mlx.mlx_array, xs: mlx.mlx_array, trellis: mlx.mlx_array, eids: mlx.mlx_array, win: c_int, tab: WindowTable) !mlx.mlx_array {
+    const ts = mlx.getShape(trellis);
+    const rows = mlx.getShape(x)[0];
+    const idim = ts[1] * 16;
+    const odim = ts[2] * 16;
+    const ws = exl3.int8WeightScale(active_decode, try packedRate(ts[3])) orelse return error.BadExl3Shape;
+    const yx = windowGridYx(idim, odim, tab.nwin, win);
+    const kernel = try kernel_src.codebookKernelWith(&i8_routed, "sushi_ds41_i8_moe_bn64", &.{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" }, &.{"y"}, src_i8.MOE_GEMM_I8_BN64_SOURCE, src_i8.routed_header);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, odim }, 2, .float16));
+    inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "INV_SW_H" }, .{ ts[3], idim, odim, if (yx) win + 65536 else win, ws.inv_sw_h_bits }) |key, v|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, key, v));
+    const cols = @divExact(odim, 64);
+    const gx = try std.math.mul(c_int, if (yx) tab.nwin else cols, 128);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) cols else tab.nwin, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    return applyUnary(s, kernel, &.{ x, xs, trellis, eids, tab.starts, tab.nlives }, cfg);
+}
+
+fn windowGridYx(idim: c_int, odim: c_int, windows: c_int, win: c_int) bool {
+    return windows > 1 and (odim >= idim or @as(i64, windows) * win < 32768);
+}
+
+pub const PreparedI8 = struct {
+    q: mlx.mlx_array,
+    scales: mlx.mlx_array,
+
+    pub fn deinit(self: *PreparedI8) void {
+        _ = mlx.mlx_array_free(self.q);
+        _ = mlx.mlx_array_free(self.scales);
+    }
+};
+
+fn getPrepareI8Kernel() !mlx.mlx_fast_metal_kernel {
+    if (prepare_i8_kernel) |k| return k;
+    const input_names = [_][*:0]const u8{ "x", "suh", "slots" };
+    const output_names = [_][*:0]const u8{ "y", "scales" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "sushi_exl3_prepare_h128_i8",
+        in_vec,
+        out_vec,
+        src_i8.PREPARE_I8_SOURCE,
+        "",
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    prepare_i8_kernel = kernel;
+    return kernel;
+}
+
+fn gridSlotsY(rows: c_int) !c_int {
+    if (rows <= 0) return error.BadExl3Shape;
+    return std.math.cast(c_int, @divFloor(@as(i64, rows) + 31, 32)) orelse error.BadExl3Shape;
+}
+
+pub fn prepareIndexedI8(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !PreparedI8 {
+    const ssh = mlx.getShape(slots);
+    if (ssh.len != 1) return error.BadExl3Shape;
+    const topk = ssh[0];
+    const xsh = mlx.getShape(x_in);
+    if (xsh.len == 0) return error.BadExl3Shape;
+    const in_dim = xsh[xsh.len - 1];
+    if (topk <= 0 or in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadExl3Shape;
+    if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
+    const grid_y = try gridSlotsY(topk);
+    var x = x_in;
+    var owned = false;
+    if (xsh.len == 1) {
+        var b = mlx.mlx_array_new();
+        const shape = [_]c_int{ topk, in_dim };
+        try mlx.check(mlx.mlx_broadcast_to(&b, x_in, &shape, 2, s));
+        x = b;
+        owned = true;
+    }
+    defer if (owned) {
+        _ = mlx.mlx_array_free(x);
+    };
+    const blocks = @divExact(in_dim, 128);
+    const key = UnaryKey{ .dim = in_dim, .topk = topk };
+    const cfg = prepare_i8_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_shape = [_]c_int{ topk, in_dim };
+        const s_shape = [_]c_int{ topk, blocks };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_shape, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, in_dim, grid_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        prepare_i8_cfgs.put(key, c);
+        break :blk c;
+    };
+    const outputs_vec = try applyOuts(s, try getPrepareI8Kernel(), &.{ x, suh, slots }, cfg, 2);
+    defer _ = mlx.mlx_vector_array_free(outputs_vec);
+    var q = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q);
+    var scales = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(scales);
+    try mlx.check(mlx.mlx_vector_array_get(&q, outputs_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&scales, outputs_vec, 1));
+    return .{ .q = q, .scales = scales };
 }
 
 fn getPrepareKernel() !mlx.mlx_fast_metal_kernel {
@@ -1593,6 +1772,7 @@ fn applyUnary(
 pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
     const topk = mlx.getShape(slots)[0];
     const xsh = mlx.getShape(x_in);
+    if (xsh.len == 0) return error.BadExl3Shape;
     const in_dim = xsh[xsh.len - 1];
     // The kernel reads `topk` rows of x, so a rank-2 x must already carry them.
     if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
@@ -1615,8 +1795,8 @@ pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         const out_shape = [_]c_int{ topk, in_dim };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, topk, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, try gridSlotsY(topk), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
         prepare_cfgs.put(key, c);
         break :blk c;
@@ -1641,8 +1821,8 @@ pub fn finishIndexedAs(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_arr
         const out_shape = [_]c_int{ topk, out_dim };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, out_dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, topk, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, try gridSlotsY(topk), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
         finish_cfgs.put(key, c);
         break :blk c;
@@ -7263,23 +7443,23 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
 fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint split = uint(threadgroup_position_in_grid.z);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint split = uint(threadgroup_position_in_grid.z);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\
     ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
 }
 

@@ -76,3 +76,28 @@ test "sushi_ds41 gpu: indexScoresNax gives indexScoresTile's scores, and a slice
         }
     }
 }
+
+test "sushi_ds41 gpu: wide FP4 scan and gather preserve scores and causal masks on partial tiles" {
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null or !inax.fits(32, 128, .bfloat16)) return error.SkipZigTest;
+    const qat = @import("sushi/dsv41/dsv41_qat.zig");
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const rows = 33;
+    const nb = 67;
+    const q = try randn(&sc, &.{ rows, 32, 128 }, 51, .bfloat16);
+    const w = try randn(&sc, &.{ rows, 32 }, 52, .bfloat16);
+    const raw = try randn(&sc, &.{ nb, 128 }, 53, .bfloat16);
+    const keys = try qat.packFp4(&sc, try qat.qat(&sc, raw, .fp4_ue8m0, 32), .fp4_ue8m0, 32);
+    var ids: [rows * 3]i32 = undefined;
+    for (0..rows) |l| @memcpy(ids[l * 3 ..][0..3], &[_]i32{ @intCast(l % 3), 6, -1 });
+    const blocks = try sc.ints(&ids, &.{ rows, 3 });
+    const qf = try sc.astype(q, .float32);
+    const scale: f32 = 1.0 / 64.0;
+    for ([_]bool{ false, true }) |gather| {
+        const want = if (gather) try kernels.indexScoresGather(&sc, qf, keys.codes, keys.scales, w, scale, 99, 2, .fp4_ue8m0, 32, blocks, 8) else try kernels.indexScoresPacked(&sc, qf, keys.codes, keys.scales, w, scale, 99, 2, .fp4_ue8m0, 32);
+        const got = if (gather) try kernels.indexScoresWideGatherNax(&sc, q, keys.codes, keys.scales, w, scale, 99, 2, blocks, 8) else try kernels.indexScoresWideNax(&sc, q, keys.codes, keys.scales, w, scale, 99, 2, 0);
+        for (try sc_mod.hostF32(want), try sc_mod.hostF32(got)) |v, g| {
+            if (std.math.isInf(v)) try std.testing.expectEqual(v, g) else try std.testing.expectApproxEqAbs(v, g, 1e-5 * @max(1, @abs(v)));
+        }
+    }
+}

@@ -118,7 +118,7 @@ pub const Window = enum(u8) {
 
     pub fn bits(self: Window) u8 {
         if (self == .w16) return 16;
-        return @intFromEnum(self) + min_bits - 1;
+        return @backingInt(self) + min_bits - 1;
     }
 
     pub fn mask(self: Window) u16 {
@@ -126,13 +126,13 @@ pub const Window = enum(u8) {
     }
 
     pub fn index(self: Window) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub fn fromBits(w: i64) ?Window {
         if (w == 16) return .w16;
         if (w < min_bits or w > 15) return null;
-        return @enumFromInt(w - min_bits + 1);
+        return @fromBackingInt(@intCast(w - min_bits + 1));
     }
 };
 
@@ -354,6 +354,76 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
     for (codewords, 0..) |cw, i| {
         out[perm[i]] = if (hm) |h| decodeHashMask(cw & mask, h) else decodeCodeword(cw & mask, dec.codebook);
     }
+}
+
+pub const Int8WeightScale = struct {
+    /// FP16 bit pattern of `half(127.0 / M_max)`.
+    inv_sw_h_bits: u16,
+    /// FP32 weight dequant scale `1.0 / f32(half(127.0 / M_max))`, matching the rounded `half` multiplier.
+    sw_f32: f32,
+};
+
+const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
+const n_pair1_rates: usize = (64 - 24) / 2 + 1;
+
+var max_abs_scalar_cache: [2][Window.count]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_pair1_cache: [Window.count][n_pair1_rates]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rates]std.atomic.Value(u32) = @splat(@splat(@splat(std.atomic.Value(u32).init(0))));
+
+fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
+    if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
+    const wi = dec.window.index();
+    return switch (dec.codebook) {
+        .mul1 => &max_abs_scalar_cache[0][wi],
+        .mcg => &max_abs_scalar_cache[1][wi],
+        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
+        .spec1, .std1 => blk: {
+            const tid = dec.table orelse return null;
+            if (tid >= codebook_tables.tables.len) return null;
+            break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
+        },
+    };
+}
+
+/// Hard algebraic ceiling `max |w|` over all masked codewords for `(dec, rate)`.
+/// Returns null if `dec`/`rate` has no valid decode (e.g. missing table row).
+pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
+    const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
+    const cached = slot.load(.acquire);
+    if (cached != 0) return @bitCast(cached);
+    const limit: u32 = @as(u32, dec.window.mask()) + 1;
+    var mx: f32 = 0;
+    if (dec.codebook.pair(rate)) |p| {
+        for (0..limit) |cw| {
+            const w = decodePair(@intCast(cw), p);
+            mx = @max(mx, @abs(f16BitsToF32(w[0])));
+            mx = @max(mx, @abs(f16BitsToF32(w[1])));
+        }
+    } else if (dec.codebook.tabledHashMask()) {
+        const hm = dec.hashMask(rate) orelse return null;
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeHashMask(@intCast(cw), hm))));
+        }
+    } else {
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeCodeword(@intCast(cw), dec.codebook))));
+        }
+    }
+    const safe_mx = @max(mx, 1e-6);
+    slot.store(@bitCast(safe_mx), .release);
+    return safe_mx;
+}
+
+/// Quantization multiplier (`half(127.0 / M_max)`) and unbiased dequantization scale (`1.0 / f32(half(127.0 / M_max))`)
+/// for direct `trellis -> int8` conversion with zero clipping and zero dynamic reduction.
+pub fn int8WeightScale(dec: Decode, rate: Rate) ?Int8WeightScale {
+    const mx = maxAbsWeight(dec, rate) orelse return null;
+    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
+    const inv_f32: f32 = @floatCast(inv_h);
+    return .{
+        .inv_sw_h_bits = @bitCast(inv_h),
+        .sw_f32 = 1.0 / inv_f32,
+    };
 }
 
 /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's

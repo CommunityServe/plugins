@@ -229,7 +229,9 @@ pub const Config = struct {
         const ctx = @max(seq, 1);
         const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
         const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
-        return (by_rows +| growth) *| 5 / 4 +| cap_slack_bytes;
+        const dequant_bytes = if (rows > narrow_rows) @min(ctx, 131072) *| self.head_dim *| act_bytes else 0;
+        const dense_bytes: u64 = if (sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) sushi_exl3.kernels.decoded_weight_limit else 0;
+        return (by_rows +| growth +| dequant_bytes +| dense_bytes) *| 5 / 4 +| cap_slack_bytes;
     }
 
     /// `forwardCap` of a prefill chunk of `chunk` rows ending at `seq`: the last chunk of a prompt absorbs a tail of

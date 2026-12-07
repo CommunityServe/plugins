@@ -87,6 +87,9 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
     const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
     defer _ = mlx.mlx_array_free(slots);
+    if ((force_arm orelse .gemm) == .gemm) {
+        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh, slots)) |out| return out;
+    }
     const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
     defer _ = mlx.mlx_array_free(prepared);
     const inner = if ((force_arm orelse .gemm) == .gemm) blk: {

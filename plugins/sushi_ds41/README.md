@@ -17,8 +17,13 @@ Needs an mlx-serve with the native drafter round (`NativeDrafter.step`, `verify`
 The slice is sushi ec2f5a29 (main, past v1.4.1; NOTICE). The numbers below were measured on the slice of sushi 3fc47d8a
 and later ones. Against the cc1981df slice, ec2f5a29 measured prefill +1.5-2.4% (8k-64k) and decode +1.2-4.6% on an
 M5 Ultra, output byte-identical (https://github.com/CommunityServe/plugins/pull/28). This repo's edits to the slice are `patches/index-nax.patch`,
-`patches/prefill-pipeline.patch`, `patches/shared-expert-ane.patch` and `patches/stream-ablation.patch`, applied in that
+`patches/prefill-pipeline.patch`, `patches/shared-expert-ane.patch`, `patches/stream-ablation.patch` and `patches/wide-prefill.patch`, applied in that
 order by `scripts/sync-sushi.sh`.
+
+The wide-prefill patch ports the Metal attention, FP4 indexer, router, HC expand, Engram and EXL3 kernels from
+sushi 45ccca64 to the MLX path. On supported layouts, `SUSHI_EXL3_INT8_PREFILL=1` enables dense INT8 prefill
+and `SUSHI_EXL3_INT8_MOE=1` enables routed INT8 prefill. Both default off and change intermediate precision.
+The measurements below predate this patch.
 
 Measured on M4 Max 128 GB, Sushi-STQ-1.75bpw, greedy:
 
@@ -87,7 +92,7 @@ DSpark on or off.
   each attention output, each FFN output (in the fused decode kernel's expanded stream through its component formula)
   and each Engram value. Armed per call on `forward`, `NativeDrafter.step` and `verify`; a request without one runs
   the graphs unchanged. An armed request does not take the slice's decode fold of the hyper-connection expand, so its
-  FFN output is ablated before the expand. The slice edit is `patches/stream-ablation.patch` (applied last).
+  FFN output is ablated before the expand. The slice edit is `patches/stream-ablation.patch`.
 - Calibration tap: `SUSHI_DS41_TAP_DIR=<dir>` writes each prompt's stream (the mean of the hc copies entering every
   layer and leaving the last, for the prefix pass's last 4 rows and the last token) as `tap-<seq>.npy` (f32
   `[layers + 1, rows, dim]`) plus a line in `index.jsonl`. Route speculation is off only for the passes it records.
