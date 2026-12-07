@@ -7,15 +7,14 @@ const std = @import("std");
 /// The prompt phase's split, MB.
 pub const prompt_mb: i32 = 500;
 
-extern "c" fn dsv41_command_buffer_limits(ops: c_int, mb: c_int, prev_ops: *c_int, prev_mb: *c_int) c_int;
-/// This file's process state, one copy across `-Dunits` units.
+/// This file's process state.
 const State = struct {
     on: bool = false,
     before: ?i32 = null,
 };
-pub const shared_state = @import("sdk").shared.Shared(State, "dsv41_buffer_mb", .{});
+pub var plugin_state: State = .{};
 pub inline fn ps() *State {
-    return shared_state.get();
+    return &plugin_state;
 }
 /// The split in effect before the prompt's raise (null: not raised).
 
@@ -24,10 +23,14 @@ pub fn configure(user: ?[]const u8) void {
     ps().on = user == null;
 }
 
+/// MLX's split set to `mb` through the host's `HostGpu.command_buffer_limits`, the one before it returned; null with no
+/// table kept or on a host without the member.
 fn set(mb: i32) ?i32 {
+    const h = @import("sdk").host.get() orelse return null;
+    const limits = h.commandBufferLimits() orelse return null;
     var po: c_int = 0;
     var pm: c_int = 0;
-    return if (dsv41_command_buffer_limits(-1, mb, &po, &pm) == 0) pm else null;
+    return if (limits(h.gpu().ctx, -1, mb, &po, &pm).isOk()) pm else null;
 }
 
 /// The phase change to a prompt (before its first op): the split raised to `prompt_mb`, the one before it kept.

@@ -30,9 +30,9 @@ const gpa = std.heap.c_allocator;
 
 /// The context the drafter lends a solo verify's PLE flush (src/spec/drafter.zig `PleLend`): its id arrays, nothing else.
 pub fn engineCtx() *?*const ForwardCtx {
-    return EngineCtx.get();
+    return &engine_ctx;
 }
-pub const EngineCtx = @import("../mlx_serve/sdk/util/shared.zig").SharedThreadLocal(?*const ForwardCtx, "qwen4_engine_ctx", null);
+threadlocal var engine_ctx: ?*const ForwardCtx = null;
 
 /// GatedDeltaNet layers keep a recurrent state; every `full_attention_interval`-th layer caches KV at the shell's
 /// geometry (QSA reads a sparse subset of it past the indexer budget).

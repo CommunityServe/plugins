@@ -2,6 +2,18 @@
   "kit": "26.11.4",
   "plugins": [
     {
+      "name": "hy4f",
+      "title": "Hy4-flash - text runner",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Tencent Hy4-flash (model_type hy_v4_flash) as a text model: 4-stream hyper-connections, gated MLA with learned sinks on a latent KV cache, the compressed indexer past 2048 keys, 512-wide sliding layers, the latent 512-expert MoE and Engram. EXL3 packs run their projections and experts through the turboexl3_hy4f quant plugin.",
+      "models": [
+        "hy_v4_flash with an exllamav3 quantization_config, codebook mcg (OpensourceWTF/Hy4-flash-exl3) or mul1 (turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked), beside turboexl3_hy4f"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit"
+    },
+    {
       "name": "inkling2_fast",
       "title": "Inkling 2 Mini - fast",
       "kind": "model",
@@ -47,7 +59,7 @@
       "name": "turboexl3_ds41",
       "title": "TurboEXL3 - DeepSeek 4.1 Flash",
       "kind": "quant",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "summary": "DeepSeek-V4.1-Flash EXL3 packs on mlx-serve's own DeepSeek-V4.1 model: the trunk's EXL3 math in turboexl3, the routed experts streamed from the pack's experts.bin by this plugin's own streamer, on M5-class Macs (NAX).",
       "models": [
         "deepseek_v41 with an exllamav3 quantization_config and an experts.bin bank (OpensourceWTF/DeepSeek-V4.1-Flash-1017-streaming-repack-exl3@2.81bpw)"
@@ -56,6 +68,20 @@
       "fixture": "kit",
       "homepage": "https://github.com/davidtai/turboexl3",
       "icon": "plugins/turboexl3_ds41/icon.png"
+    },
+    {
+      "name": "turboexl3_hy4f",
+      "title": "TurboEXL3 - Hy4 Flash",
+      "kind": "quant",
+      "version": "0.1.0",
+      "summary": "Hy4-flash EXL3 (mcg and mul1) packs for the hy4f model plugin: the trunk's EXL3 linears and the head on turboexl3, the routed experts resident with exllamav3's clamped SwiGLU, on M5-class Macs (NAX).",
+      "models": [
+        "hy_v4_flash with an exllamav3 quantization_config (codebook mcg): OpensourceWTF/Hy4-flash-exl3 (2.25bpw, 3.08bpw), experts resident",
+        "hy_v4_flash with an exllamav3 quantization_config (codebook mul1): turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked to this layout, experts resident"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/davidtai/turboexl3"
     },
     {
       "name": "turboexl3_qwen38",

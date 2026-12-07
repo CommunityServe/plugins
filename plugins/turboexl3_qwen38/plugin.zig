@@ -5,14 +5,13 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 pub const config = @import("config.zig");
-/// The plugin's mlx-c layer, log, env and io_util, the quant ABI the copies and turboexl3's table share, and its
-/// globals; turboexl3's `sdk` reads the layer, the ABI and the globals through this root (`mlx_host`).
+/// The plugin's mlx-c layer, log, env and io_util, and the quant ABI the copies and turboexl3's table share; turboexl3's
+/// `sdk` reads the layer and the ABI through this root (`mlx_host`).
 pub const mlx = @import("src/mlx_serve/mlx/ffi.zig");
 pub const log = @import("src/mlx_serve/sdk/util/log.zig");
 pub const env = @import("src/mlx_serve/env.zig");
 pub const io_util = @import("src/mlx_serve/sdk/util/io_util.zig");
 pub const quant_abi = @import("src/mlx_serve/abi/quant.zig");
-pub const shared = @import("src/mlx_serve/sdk/util/shared.zig");
 const device = @import("src/mlx_serve/mlx/device.zig");
 const q4 = @import("src/direct/serve.zig");
 const mtp_head = @import("src/direct/mtp_head.zig");
