@@ -8,7 +8,7 @@
     "inkling2_loop (thinkingmachines/Inkling-2-Mini as MLX packs, ddalcu/Inkling-2-Mini-MLX-8bit, and the packs mlx-serve's in-tree inkling2 serves)"
   ],
   "requires_mlx_serve": ">=26.12.1",
-  "kit_note": "Needs a kit from an mlx-serve with the Inkling 2 hooks: Caps.folds_prompt_tail, clears_pool_early and repeatable_prefill, ModelTable.ready, Host.format_claimant, Run.prompt_checkpoints, the last-row head, Shared of a pointer type, and the kit names of the runner's core imports (mlx-serve branch inkling2/core-hooks). Built here against a kit staged from it (MLX_SERVE_KIT).",
+  "kit_note": "Needs a kit from an mlx-serve with the Inkling 2 hooks: Caps.folds_prompt_tail, ModelTable.ready, Host.format_claimant, Run.prompt_checkpoints, the last-row head, Shared of a pointer type, and the kit names of the runner's core imports (mlx-serve branch inkling2/core-hooks). Built here against a kit staged from it (MLX_SERVE_KIT).",
   "fixture": "kit",
   "test_step": "mlx-free-test",
   "maintainers": [
