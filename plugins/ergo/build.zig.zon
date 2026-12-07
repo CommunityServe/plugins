@@ -1,0 +1,11 @@
+.{
+    .name = .ergo,
+    .version = "0.1.0",
+    .fingerprint = 0x8d78e5ba384c2462,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        .sushi_ds41 = .{ .path = "../sushi_ds41" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "attention.zig", "mlp.zig", "support.zig", "exl3_host.zig", "ep_gpu_test.zig", "README.md" },
+}
