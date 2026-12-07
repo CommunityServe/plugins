@@ -1,0 +1,38 @@
+inkling2_fast builds against the mlx-serve plugin kit and TurboNAX (build.zig.zon, by URL and hash).
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+Vendored by scripts/sync_inkling2.py from the commit in src/ink2/INKLING2_COMMIT (davidtai/mlx-serve branch
+inkling2/cs-source: ddalcu/mlx-serve#1401's runner with #1396's decode read, merged with main); every edit is in that
+script:
+- src/ink2/: src/plugins/inkling2/, less its engine harness tests;
+- src/vendor/: src/plugins/inkling/attention.zig (three functions), src/plugins/llama/config.zig and load.zig,
+  src/sdk/bases/reader.zig, src/sdk/blocks/moe/gather_qmm_nax.zig and src/abi/accel.zig (tests cut);
+- src/kernels/: src/kernels/moe/gather_qmm_nax*.metal, src/kernels/common/mpp_tensor_ops.metal,
+  src/kernels/norms/add_norm.fmt.metal;
+- src/env.zig: src/env.zig's accessors and the variables the copy reads.
+
+src/fast/ is mlx-serve's Inkling 2 code for its paths that are not the runner's exact code, moved out of mlx-serve at
+#1401 (d163e053f) into CommunityServe's inkling2_int8 and folded in here: src/fast/relnax.zig
+(`kernels.relativeNaxStates`), gates.zig (`kernels.gateAt`'s tiled arm), trunk.zig (`pf_int8.zig`), experts.zig
+(`experts_i8.zig`, `sdk/blocks/dit/w8a8_grouped.zig`'s `convert` and `refusal`, `kernels.tileScan`), dense.zig
+(`plugin.zig`'s `quant8`), markov.zig (`draft.zig`'s MARKOV_Q8 block and `quantizeFoldRows`, the Markov kernels'
+launchers) and launch.zig (`kernels.launchGrid` without the host kernel cache). Its GPU tests are mlx-serve's tests of
+the same kernels. src/shims/ is this plugin's own.
+
+The row-mapped NAX gather (src/vendor/gather_qmm_nax.zig and its kernels) is ported from oMLX (jundot/omlx)
+omlx/patches/m5_gather_qmm_nax.py, Apache-2.0, as mlx-serve's file states.
+
+--------------------------------------------------------------------------------
+TurboNAX
+https://github.com/davidtai/turbonax
+Copyright (c) 2026 David Tai
+Licensed under the MIT License.
+
+The fast paths' kernels (TurboNAX src/inkling2/, branch inkling2-accel at 6fc68c32): the tensor-unit relative
+attention read is Stéphane Busso's work, on MLX's NAX attention loop (Copyright (c) 2024-25 Apple Inc., MIT) by way of
+oMLX's port (Apache-2.0); TurboNAX's NOTICE lists each one's provenance.
