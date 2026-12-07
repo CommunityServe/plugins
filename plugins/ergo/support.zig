@@ -23,6 +23,8 @@ pub const QuantMode = @TypeOf((@as(Bank, undefined)).qp.mode);
 const Array = ops.Array;
 const Graph = ops.Graph;
 const gpa = std.heap.c_allocator;
+const untrusted = @import("untrusted.zig");
+const quantGeometry = untrusted.quantGeometry;
 
 /// Rows past the window kept by a sliding ring cache (`window + 2048`).
 pub fn slidingRingRows(window: u32) u32 {
@@ -459,26 +461,46 @@ pub const Reader = struct {
         return a;
     }
 
-    /// Loads `<base>.weight` as a pre-transposed `[in, out]` dense `Linear` (`x @ w`), or quantized affine/mxfp4 if scales exist.
-    pub fn proj(r: *const Reader, base: []const u8, in_dim: u32) !Linear {
-        var nb: [256]u8 = undefined;
-        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const raw = try r.need(w_key);
-        const s_key = try std.fmt.bufPrint(&nb, "{s}.scales", .{base});
+    /// `<base>.weight` of exactly `[rows, cols]` and a floating dtype; the handle is freed when it is not.
+    fn denseRaw(r: *const Reader, key: []const u8, rows: u32, cols: u32) !Array {
+        const raw = try r.need(key);
+        errdefer _ = mlx.mlx_array_free(raw);
+        const sh = ops.shape(raw);
+        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(rows)) or sh[1] != @as(c_int, @intCast(cols))) return error.InvalidTensorShape;
+        switch (ops.dtype(raw)) {
+            .bfloat16, .float16, .float32 => {},
+            else => return error.InvalidTensorDtype,
+        }
+        return raw;
+    }
+
+    /// A slice `[start, end)` of an axis of `len` rows.
+    fn expectRange(start: c_int, end: c_int, len: u32) !void {
+        if (start < 0 or end <= start or end > @as(c_int, @intCast(len))) return error.InvalidSlice;
+    }
+
+    /// Loads `<base>.weight` (`[out, in]`) as a pre-transposed `[in, out]` dense `Linear` (`x @ w`), or quantized
+    /// affine/mxfp4 if scales exist. Every shape is checked against `in_dim` and `out_dim` before it is used.
+    pub fn proj(r: *const Reader, base: []const u8, in_dim: u32, out_dim: u32) !Linear {
+        var wb: [256]u8 = undefined;
+        var sb: [256]u8 = undefined;
+        var bb: [256]u8 = undefined;
+        const w_key = try std.fmt.bufPrint(&wb, "{s}.weight", .{base});
+        const s_key = try std.fmt.bufPrint(&sb, "{s}.scales", .{base});
         if (r.has(s_key)) {
+            const raw = try r.need(w_key);
             errdefer _ = mlx.mlx_array_free(raw);
             const sc = try r.need(s_key);
             errdefer _ = mlx.mlx_array_free(sc);
-            const b_key = try std.fmt.bufPrint(&nb, "{s}.biases", .{base});
-            const bi = try r.share(b_key);
-            const wsh = ops.shape(raw);
-            const ssh = ops.shape(sc);
-            if (wsh.len != 2 or ssh.len != 2 or ssh[1] <= 0) return error.InvalidQuantShape;
-            const gs: u32 = @divExact(in_dim, @as(u32, @intCast(ssh[1])));
-            const bits: u32 = @divExact(@as(u32, @intCast(wsh[1])) * 32, in_dim);
+            const bi = try r.share(try std.fmt.bufPrint(&bb, "{s}.biases", .{base}));
+            errdefer if (bi.ctx != null) {
+                _ = mlx.mlx_array_free(bi);
+            };
+            const q = try quantGeometry(ops.shape(raw), ops.shape(sc), if (bi.ctx != null) ops.shape(bi) else null, in_dim, out_dim);
             const mode: QuantMode = if (bi.ctx != null) .affine else .mxfp4;
-            return .{ .w = raw, .s = sc, .b = bi, .bits = bits, .group_size = gs, .mode = mode };
+            return .{ .w = raw, .s = sc, .b = bi, .bits = q.bits, .group_size = q.group_size, .mode = mode };
         }
+        const raw = try r.denseRaw(w_key, out_dim, in_dim);
         defer _ = mlx.mlx_array_free(raw);
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
@@ -487,19 +509,18 @@ pub const Reader = struct {
         return .{ .w = g.escape(wt) };
     }
 
-    /// Loads `<base>.weight` kept in `[out, in]` layout (embedding or LM head).
-    pub fn table(r: *const Reader, base: []const u8) !Linear {
+    /// Loads `<base>.weight` kept in `[out, in]` layout (embedding or LM head), of exactly `[rows, cols]`.
+    pub fn table(r: *const Reader, base: []const u8, rows: u32, cols: u32) !Linear {
         var nb: [256]u8 = undefined;
         const key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const w = try r.need(key);
-        return .{ .w = w };
+        return .{ .w = try r.denseRaw(key, rows, cols) };
     }
 
-    /// Loads dense `<base>.weight` sliced along output rows `[out_start..out_end)`, pre-transposed to `[in, out_local]`.
-    pub fn projRowSlice(r: *const Reader, base: []const u8, out_start: c_int, out_end: c_int) !Linear {
+    /// Loads dense `<base>.weight` (`[out_dim, in_dim]`) sliced along output rows `[out_start..out_end)`, pre-transposed to `[in, out_local]`.
+    pub fn projRowSlice(r: *const Reader, base: []const u8, in_dim: u32, out_dim: u32, out_start: c_int, out_end: c_int) !Linear {
+        try expectRange(out_start, out_end, out_dim);
         var nb: [256]u8 = undefined;
-        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const raw = try r.need(w_key);
+        const raw = try r.denseRaw(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), out_dim, in_dim);
         defer _ = mlx.mlx_array_free(raw);
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
@@ -509,11 +530,11 @@ pub const Reader = struct {
         return .{ .w = g.escape(wt) };
     }
 
-    /// Loads dense `<base>.weight` sliced along input columns `[in_start..in_end)`, pre-transposed to `[in_local, out]`.
-    pub fn projColSlice(r: *const Reader, base: []const u8, in_start: c_int, in_end: c_int) !Linear {
+    /// Loads dense `<base>.weight` (`[out_dim, in_dim]`) sliced along input columns `[in_start..in_end)`, pre-transposed to `[in_local, out]`.
+    pub fn projColSlice(r: *const Reader, base: []const u8, in_dim: u32, out_dim: u32, in_start: c_int, in_end: c_int) !Linear {
+        try expectRange(in_start, in_end, in_dim);
         var nb: [256]u8 = undefined;
-        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const raw = try r.need(w_key);
+        const raw = try r.denseRaw(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), out_dim, in_dim);
         defer _ = mlx.mlx_array_free(raw);
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
@@ -523,11 +544,13 @@ pub const Reader = struct {
         return .{ .w = g.escape(wt) };
     }
 
-    /// Loads fused dense `wqkv.weight` sliced into `[Q_local | K_local | V_local]` along axis 0, pre-transposed.
-    pub fn projQkvSlice(r: *const Reader, base: []const u8, q_s: c_int, q_e: c_int, k_s: c_int, k_e: c_int, v_s: c_int, v_e: c_int) !Linear {
+    /// Loads fused dense `wqkv.weight` (`[out_dim, in_dim]`) sliced into `[Q_local | K_local | V_local]` along axis 0, pre-transposed.
+    pub fn projQkvSlice(r: *const Reader, base: []const u8, in_dim: u32, out_dim: u32, q_s: c_int, q_e: c_int, k_s: c_int, k_e: c_int, v_s: c_int, v_e: c_int) !Linear {
+        try expectRange(q_s, q_e, out_dim);
+        try expectRange(k_s, k_e, out_dim);
+        try expectRange(v_s, v_e, out_dim);
         var nb: [256]u8 = undefined;
-        const w_key = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const raw = try r.need(w_key);
+        const raw = try r.denseRaw(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), out_dim, in_dim);
         defer _ = mlx.mlx_array_free(raw);
         var g = Graph.init(gpa, r.s);
         defer g.deinit();

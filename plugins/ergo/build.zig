@@ -24,6 +24,19 @@ pub fn build(b: *std.Build) void {
     });
     root.addImport("sushi_exl3", exl3);
 
+    // The std-only files that read the pack's untrusted bytes (disk_embed.zig, untrusted.zig), MLX-free: roots of their
+    // own in the kit's `test` step.
+    const test_step = b.top_level_steps.get("test").?;
+    for ([_][]const u8{ "disk_embed.zig", "untrusted.zig" }) |file| {
+        const m = b.createModule(.{
+            .root_source_file = b.path(file),
+            .target = root.resolved_target,
+            .optimize = root.optimize,
+            .link_libc = true,
+        });
+        test_step.step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = file, .root_module = m })).step);
+    }
+
     // Optional Metal GPU parity tests, in a process that runs plugin code as the server does: the server's MLX and the
     // kit's `testHost` shims behind the `Host` table (never the plugin dylib): `zig build gpu-test -Dmlx-lib=<dir>`
     const mlx_lib = b.option([]const u8, "mlx-lib", "The directory holding the server's libmlx.dylib and libmlxc.dylib (gpu-test)") orelse return;

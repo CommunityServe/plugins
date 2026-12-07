@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const generation = kit.generation;
+const untrusted = @import("untrusted.zig");
 
 pub const plugin = kit.sdk.Plugin{
     .name = "ergo",
@@ -21,9 +22,9 @@ pub const claims = kit.sdk.claimsByType(&model_types);
 pub const batches_decode = false;
 pub const max_layers = 256;
 
-/// Rows a sliding layer's ring cache keeps (`window + 2048`).
+/// Rows a sliding layer's ring cache keeps (`window + 2048`; `parse` bounds the window, the sum saturates anyway).
 pub fn slidingRingRows(window: u32) u32 {
-    return if (window > 0) window + 2048 else 0;
+    return if (window > 0) window +| 2048 else 0;
 }
 
 pub const Config = struct {
@@ -93,16 +94,6 @@ fn asString(val: ?std.json.Value) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
-fn asObject(val: ?std.json.Value) ?Object {
-    const v = val orelse return null;
-    return if (v == .object) v.object else null;
-}
-
-fn asBool(val: ?std.json.Value) ?bool {
-    const v = val orelse return null;
-    return if (v == .bool) v.bool else null;
-}
-
 fn asU32(val: std.json.Value) ?u32 {
     return switch (val) {
         .integer => |i| if (i >= 0 and i <= std.math.maxInt(u32)) @intCast(i) else null,
@@ -161,22 +152,16 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     const mt = asString(field(root, "model_type")) orelse return unsupported("no model_type");
     if (!std.mem.eql(u8, mt, "ergo")) return unsupported("another model_type");
-    var is_exl3 = false;
-    if (asObject(field(root, "quantization_config"))) |qc| {
-        if (asString(field(qc, "quant_method"))) |qm| {
-            if (std.mem.eql(u8, qm, "mxfp4")) {
-                // Amazon-FMR/Ergo raw OCP MXFP4 expert banks.
-            } else if (std.mem.eql(u8, qm, "exl3")) {
-                const cb = asString(field(qc, "codebook")) orelse return unsupported("exl3 missing codebook");
-                if (!std.mem.eql(u8, cb, "mul1")) return unsupported("exl3 codebook other than mul1");
-                const lay = asString(field(qc, "layout")) orelse return unsupported("exl3 missing layout");
-                if (!std.mem.eql(u8, lay, "ergoq-1")) return unsupported("exl3 layout other than ergoq-1");
-                is_exl3 = true;
-            } else {
-                return unsupported("a quantization_config naming another quant_method");
-            }
-        }
-    }
+    const quant_kind = untrusted.quantKind(root) catch |e| return switch (e) {
+        error.MalformedQuantConfig => invalid("quantization_config is not an object with a string quant_method"),
+        error.OtherQuantMethod => unsupported("a quantization_config naming another quant_method"),
+        error.ExlMissingCodebook => unsupported("exl3 missing codebook"),
+        error.ExlOtherCodebook => unsupported("exl3 codebook other than mul1"),
+        error.ExlMissingLayout => unsupported("exl3 missing layout"),
+        error.ExlOtherLayout => unsupported("exl3 layout other than ergoq-1"),
+    };
+    // Amazon-FMR/Ergo raw OCP MXFP4 expert banks, or HawkBearPig's ergoq-1 EXL3 packs.
+    const is_exl3 = quant_kind == .exl3;
 
     if ((intField(root, "moe_latent_size") catch return invalid("moe_latent_size")) orelse 0 != 0)
         return unsupported("moe_latent_size != 0");
@@ -184,9 +169,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         const s = asString(rm) orelse return invalid("moe_routing_method");
         if (!std.mem.eql(u8, s, "sigmoid_topk")) return unsupported("moe_routing_method other than sigmoid_topk");
     }
-    if (asBool(field(root, "tie_word_embeddings")) orelse false)
+    if (untrusted.boolField(root, "tie_word_embeddings", false) catch return invalid("tie_word_embeddings is not a boolean"))
         return unsupported("tie_word_embeddings");
-    if (!(asBool(field(root, "moe_expert_output_rms_norm")) orelse true))
+    if (!(untrusted.boolField(root, "moe_expert_output_rms_norm", true) catch return invalid("moe_expert_output_rms_norm is not a boolean")))
         return unsupported("moe_expert_output_rms_norm == false");
 
     var c: Config = .{
@@ -209,16 +194,18 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
     if (c.max_position_embeddings == 0) c.max_position_embeddings = 524_288;
 
-    if (c.num_attention_heads == 0 or c.num_hidden_layers == 0 or c.num_hidden_layers > max_layers)
+    if (c.num_attention_heads == 0 or c.num_attention_heads > untrusted.max_heads or c.num_hidden_layers == 0 or c.num_hidden_layers > max_layers)
         return unsupported("dimensions out of range");
     c.head_dim = (intField(root, "head_dim") catch return invalid("head_dim")) orelse c.hidden_size / c.num_attention_heads;
 
-    if (floatField(root, "rms_norm_eps") catch return invalid("rms_norm_eps")) |v| c.rms_norm_eps = @floatCast(v);
+    if (floatField(root, "rms_norm_eps") catch return invalid("rms_norm_eps")) |v|
+        c.rms_norm_eps = untrusted.finiteF32(v) orelse return invalid("rms_norm_eps");
     if (floatField(root, "rope_theta") catch return invalid("rope_theta")) |v| c.rope_theta = v;
-    if (floatField(root, "moe_routed_scaling_factor") catch return invalid("moe_routed_scaling_factor")) |v| c.moe_routed_scaling_factor = @floatCast(v);
+    if (floatField(root, "moe_routed_scaling_factor") catch return invalid("moe_routed_scaling_factor")) |v|
+        c.moe_routed_scaling_factor = untrusted.finiteF32(v) orelse return invalid("moe_routed_scaling_factor");
     if (floatField(root, "global_attention_scale") catch return invalid("global_attention_scale")) |v| {
         if (!(v > 0)) return invalid("global_attention_scale");
-        c.global_attention_scale = @floatCast(v);
+        c.global_attention_scale = untrusted.finiteF32(v) orelse return invalid("global_attention_scale");
     }
 
     const total_layers = c.num_hidden_layers;
@@ -237,15 +224,21 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.num_hidden_layers = span_end - span_start;
 
     const has_moe = c.num_dense_blocks < total_layers;
-    if (c.vocab_size == 0 or c.vocab_size > (1 << 22) or
-        c.hidden_size == 0 or c.hidden_size > (1 << 16) or
+    if (c.vocab_size == 0 or c.vocab_size > untrusted.max_vocab or
+        c.hidden_size == 0 or c.hidden_size > untrusted.max_hidden or
         c.num_dense_blocks > total_layers or
-        c.num_key_value_heads == 0 or c.num_attention_heads % c.num_key_value_heads != 0 or
-        c.head_dim == 0 or c.head_dim % 2 != 0 or c.head_dim > 512 or
+        c.first_dense_intermediate_size > untrusted.max_intermediate or
+        c.moe_intermediate_size > untrusted.max_intermediate or
+        c.shared_intermediate_size > untrusted.max_intermediate or
+        c.local_attention_window > untrusted.max_window or
+        c.max_position_embeddings > untrusted.max_positions or
+        c.num_key_value_heads == 0 or c.num_key_value_heads > untrusted.max_heads or c.num_attention_heads % c.num_key_value_heads != 0 or
+        c.head_dim == 0 or c.head_dim % 2 != 0 or c.head_dim > untrusted.max_head_dim or
+        !untrusted.attentionDimsFit(c.num_attention_heads, c.num_key_value_heads, c.head_dim) or
         !(c.rms_norm_eps > 0) or !(c.rope_theta > 0) or
         (c.num_dense_blocks > 0 and c.first_dense_intermediate_size == 0))
         return unsupported("dimensions out of range");
-    if (has_moe and (c.num_experts == 0 or c.num_experts > 4096 or c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or c.moe_intermediate_size == 0 or c.shared_intermediate_size == 0))
+    if (has_moe and (c.num_experts == 0 or c.num_experts > untrusted.max_experts or c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or c.moe_intermediate_size == 0 or c.shared_intermediate_size == 0))
         return unsupported("MoE dimensions out of range");
     if (c.is_exl3) {
         if (c.hidden_size % 128 != 0 or c.vocab_size % 128 != 0 or
@@ -309,8 +302,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .act_dtype = .bf16,
         .model_type = abi.Str.of("ergo"),
     };
-    if (field(root, "bos_token_id")) |v| if (v == .integer and v.integer >= 0) {
-        s.bos = asU32(v) orelse return invalid("bos_token_id");
+    if (field(root, "bos_token_id")) |v| switch (v) {
+        .null => {},
+        else => s.bos = asU32(v) orelse return invalid("bos_token_id"),
     };
     parseEos(root, s) catch return invalid("eos_token_id");
     if (!stub) generation.apply(dir, s);
@@ -540,4 +534,76 @@ test "ergo config: accepts exl3 ergoq-1 mul1 and refuses unknown codebooks, layo
         var bp: abi.Parsed = .{};
         try testing.expectEqual(abi.Verdict.Code.unsupported, parseJson(js, &bp).code);
     }
+}
+
+/// A tiny MoE config whose varying fields the tests below set; `extra` is appended as `,"key":value` members.
+fn tinyConfig(a: std.mem.Allocator, o: struct {
+    heads: []const u8 = "4",
+    kv_heads: []const u8 = "2",
+    window: []const u8 = "4",
+    dense: []const u8 = "96",
+    moe: []const u8 = "64",
+    shared: []const u8 = "48",
+    extra: []const u8 = "",
+}) ![]u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"model_type":"ergo","vocab_size":64,"hidden_size":64,"num_hidden_layers":4,"num_dense_blocks":1,
+        \\ "first_dense_intermediate_size":{s},"moe_intermediate_size":{s},"shared_intermediate_size":{s},
+        \\ "num_attention_heads":{s},"num_key_value_heads":{s},"head_dim":16,"local_attention_window":{s},
+        \\ "num_experts":4,"num_experts_per_tok":2{s}}}
+    , .{ o.dense, o.moe, o.shared, o.heads, o.kv_heads, o.window, o.extra });
+}
+
+fn expectParse(a: std.mem.Allocator, js: []u8, want: abi.Verdict.Code) !void {
+    _ = a;
+    var p: abi.Parsed = .{};
+    const v = parseJson(js, &p);
+    if (v.isOk()) freeParsed(&p);
+    try testing.expectEqual(want, v.code);
+}
+
+test "ergo config: a hostile window, head count or intermediate size is refused, not wrapped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectParse(a, try tinyConfig(a, .{}), .ok);
+    // the bounds are inclusive
+    try expectParse(a, try tinyConfig(a, .{ .window = "16777216" }), .ok);
+    // window + 2048 wrapped u32 to 2047; a window past 2^31 overflowed c_int
+    try expectParse(a, try tinyConfig(a, .{ .window = "16777217" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .window = "4294967295" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .window = "2147483648" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .window = "4294967296" }), .failed);
+    // 67108864 heads * head_dim wrapped u32 past `% 128`
+    try expectParse(a, try tinyConfig(a, .{ .heads = "67108864", .kv_heads = "67108864", .extra = ",\"quantization_config\":{\"quant_method\":\"exl3\",\"codebook\":\"mul1\",\"layout\":\"ergoq-1\"}" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .heads = "1025", .kv_heads = "1025" }), .unsupported);
+    // intermediate sizes past c_int
+    try expectParse(a, try tinyConfig(a, .{ .dense = "2147483648" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .moe = "2147483648" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .shared = "2147483648" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .moe = "1048577" }), .unsupported);
+}
+
+test "ergo config: a malformed quantization_config, flag, float or token id fails closed" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // quantization_config that is not an object, or names no quant_method, is no unquantized pack
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"quantization_config\":\"awq\"" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"quantization_config\":{\"bits\":4,\"group_size\":64}" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"quantization_config\":null" }), .ok);
+    // finite as f64, infinite as f32
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rms_norm_eps\":1e308" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"moe_routed_scaling_factor\":1e308" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"global_attention_scale\":1e308" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rms_norm_eps\":1e-12,\"global_attention_scale\":2.0" }), .ok);
+    // a flag of another type is no default
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"tie_word_embeddings\":\"false\"" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"moe_expert_output_rms_norm\":0" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"moe_expert_output_rms_norm\":false" }), .unsupported);
+    // a token id that is not a non-negative integer
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":-1" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":\"2\"" }), .failed);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":2" }), .ok);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"bos_token_id\":null" }), .ok);
 }

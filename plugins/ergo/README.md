@@ -37,6 +37,8 @@ tok_embeddings (F32 [V, H]) -> residual (FP32)
 - **Serves:** `model_type == "ergo"` with either `quant_method == "mxfp4"` (BF16 dense/attention/shared + OCP MXFP4 routed experts + pre-cast FP32 LM head) or `quant_method == "exl3"` (`codebook == "mul1"`, `layout == "ergoq-1"`, K2-K6 trellis weights across attention/dense/shared/routed/head), `sigmoid_topk` routing, N-rank pipeline splits (`--dist pipeline`, `WeightHooks.keep_key`), N-rank tensor/expert parallelism (`--dist tensor`, `DistHooks.supports_tensor`, disk-backed `tok_embeddings` + rank-0 LM head for 2x256 GB fit), and `Amazon-FMR/Ergo-dspark` sidecar speculation (`SpecHooks.trunk_weight` with compact 4-bit affine draft embed/head on EXL3 rank 0).
 - **Refuses by name:** foreign `quant_method` other than `mxfp4`/`exl3`, non-`mul1` EXL3 codebook, non-`ergoq-1` EXL3 layout, non-128-aligned EXL3 dimensions, quantized `output.weight` on MXFP4, `moe_latent_size != 0`, non-`sigmoid_topk` routing, `tie_word_embeddings == true`, `moe_expert_output_rms_norm == false`, `shared_intermediate_size == 0`, out-of-range layer spans, uneven TP splits, and direct `table.forward` on partial ranks.
 
+- **Treats the pack as untrusted:** `config.json` sizes have upper bounds (`untrusted.zig`) and a malformed `quantization_config`, boolean, float or `bos_token_id` is refused by name; every loaded tensor's shape is checked against the config before a kernel indexes it; the disk-backed `tok_embeddings` opens only a plain shard name inside the pack's folder (`disk_embed.zig`: `O_NOFOLLOW`, regular files only, offsets checked against the file's size).
+
 ## Measured numbers
 
 Hardware: Apple M5 Ultra Mac Studios (256 GB unified memory each, macOS 27.2.1), Thunderbolt 5 JACCL RDMA mesh, `MLX_ENABLE_TF32=0`, `iogpu.wired_limit_mb=0`.
@@ -55,7 +57,7 @@ Hardware: Apple M5 Ultra Mac Studios (256 GB unified memory each, macOS 27.2.1),
 ## Build and test
 
 ```bash
-scripts/build.sh ergo                    # from the repo root: the MLX-free config tests, then ReleaseFast
+scripts/build.sh ergo                    # from the repo root: the MLX-free tests (config, disk_embed, untrusted), then ReleaseFast
 zig build gpu-test -Dmlx-lib=<dir>       # in the plugin's folder, against the server's MLX (libmlx, libmlxc)
 ```
 

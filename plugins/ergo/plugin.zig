@@ -12,6 +12,7 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const run_mod = kit.bases.run;
 const sup = @import("support.zig");
+const untrusted = @import("untrusted.zig");
 const attention_mod = @import("attention.zig");
 const Attention = attention_mod.Attention;
 const mlp = @import("mlp.zig");
@@ -73,130 +74,7 @@ pub const ErgoHead = struct {
     }
 };
 
-pub const DiskEmbed = struct {
-    fd: std.c.fd_t = -1,
-    base_off: u64 = 0,
-    vocab: u32 = 0,
-    hidden: u32 = 0,
-    is_bf16: bool = false,
-
-    pub fn close(d: *DiskEmbed) void {
-        if (d.fd >= 0) {
-            _ = std.c.close(d.fd);
-            d.fd = -1;
-        }
-    }
-
-    fn preadAll(fd: std.c.fd_t, dst: []u8, off: u64) !void {
-        var got: usize = 0;
-        while (got < dst.len) {
-            const n = std.c.pread(fd, dst[got..].ptr, dst.len - got, @intCast(off + got));
-            if (n < 0) {
-                if (std.c._errno().* == @intFromEnum(std.posix.E.INTR)) continue;
-                return error.DiskEmbedReadFailed;
-            }
-            if (n == 0) return error.DiskEmbedEof;
-            got += @intCast(n);
-        }
-    }
-
-    fn open(model_dir: []const u8, vocab: u32, hidden: u32) !?DiskEmbed {
-        if (model_dir.len == 0 or vocab == 0 or hidden == 0) return null;
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-
-        // Find which safetensors shard owns `tok_embeddings.weight`.
-        var indexed_shard: ?[]const u8 = null;
-        const idx_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors.index.json", .{model_dir}, 0);
-        const idx_fd = std.c.open(idx_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-        if (idx_fd >= 0) {
-            defer _ = std.c.close(idx_fd);
-            const sz = std.c.lseek(idx_fd, 0, std.c.SEEK.END);
-            if (sz > 0 and sz <= 64 * 1024 * 1024) {
-                const buf = try a.alloc(u8, @intCast(sz));
-                if (preadAll(idx_fd, buf, 0)) |_| {
-                    if (std.json.parseFromSliceLeaky(std.json.Value, a, buf, .{})) |root| {
-                        if (root == .object) {
-                            if (root.object.get("weight_map")) |wm| {
-                                if (wm == .object) {
-                                    if (wm.object.get("tok_embeddings.weight")) |v| {
-                                        if (v == .string) indexed_shard = v.string;
-                                    }
-                                }
-                            }
-                        }
-                    } else |_| {}
-                } else |_| {}
-            }
-        }
-
-        const candidates = [_]?[]const u8{ indexed_shard, "top.safetensors", "model.safetensors" };
-        var fd: std.c.fd_t = -1;
-        for (candidates) |cand_opt| {
-            const cname = cand_opt orelse continue;
-            const shard_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ model_dir, cname }, 0);
-            const try_fd = std.c.open(shard_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-            if (try_fd >= 0) {
-                fd = try_fd;
-                break;
-            }
-        }
-        if (fd < 0) return null;
-        errdefer _ = std.c.close(fd);
-
-        var len_bytes: [8]u8 = undefined;
-        try preadAll(fd, &len_bytes, 0);
-        const hdr_len = std.mem.readInt(u64, &len_bytes, .little);
-        if (hdr_len == 0 or hdr_len > 64 * 1024 * 1024) return null;
-
-        const hdr_buf = try a.alloc(u8, @intCast(hdr_len));
-        try preadAll(fd, hdr_buf, 8);
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, hdr_buf, .{}) catch return null;
-        if (parsed != .object) return null;
-        const entry = parsed.object.get("tok_embeddings.weight") orelse return null;
-        if (entry != .object) return null;
-        const dt_v = entry.object.get("dtype") orelse return null;
-        if (dt_v != .string) return null;
-        const is_bf16 = if (std.mem.eql(u8, dt_v.string, "F32")) false else if (std.mem.eql(u8, dt_v.string, "BF16")) true else return null;
-        const offs_v = entry.object.get("data_offsets") orelse return null;
-        if (offs_v != .array or offs_v.array.items.len != 2) return null;
-        const s_off: u64 = switch (offs_v.array.items[0]) {
-            .integer => |i| if (i >= 0) @intCast(i) else return null,
-            else => return null,
-        };
-        const e_off: u64 = switch (offs_v.array.items[1]) {
-            .integer => |i| if (i >= 0) @intCast(i) else return null,
-            else => return null,
-        };
-        const elem_b: u64 = if (is_bf16) 2 else 4;
-        const expected: u64 = @as(u64, vocab) * @as(u64, hidden) * elem_b;
-        if (e_off <= s_off or e_off - s_off != expected) return null;
-
-        return .{
-            .fd = fd,
-            .base_off = 8 + hdr_len + s_off,
-            .vocab = vocab,
-            .hidden = hidden,
-            .is_bf16 = is_bf16,
-        };
-    }
-
-    pub fn readRowF32(d: *const DiskEmbed, tok: u32, dst: []f32) !void {
-        if (tok >= d.vocab or dst.len != d.hidden) return error.InvalidTokenId;
-        const h: usize = d.hidden;
-        if (!d.is_bf16) {
-            const row_b: u64 = @as(u64, h) * 4;
-            try preadAll(d.fd, std.mem.sliceAsBytes(dst), d.base_off + @as(u64, tok) * row_b);
-        } else {
-            const row_b: u64 = @as(u64, h) * 2;
-            const raw = try gpa.alloc(u16, h);
-            defer gpa.free(raw);
-            try preadAll(d.fd, std.mem.sliceAsBytes(raw), d.base_off + @as(u64, tok) * row_b);
-            for (raw, dst) |b16, *f| f.* = @bitCast(@as(u32, b16) << 16);
-        }
-    }
-};
+pub const DiskEmbed = @import("disk_embed.zig").DiskEmbed;
 
 pub const Model = struct {
     pub const batches_decode = false;
@@ -383,9 +261,11 @@ fn embedF32(w: *const Model.Embed, parent: *Graph, ids: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
     const sh = ops.shape(ids);
+    if (sh.len != 2) return error.InvalidIdsShape;
     if (w.disk) |d| {
         const flat = try t.reshape(ids, &.{sh[0] * sh[1]});
-        const flat_i32 = if (ops.dtype(flat) == .int32) flat else try t.astype(flat, .int32);
+        // `mlx_array_data_int32` reads the buffer flat: a strided view of the ids would be read in storage order.
+        const flat_i32 = try t.contiguous(if (ops.dtype(flat) == .int32) flat else try t.astype(flat, .int32));
         try ops.eval(flat_i32);
         const n: usize = @intCast(sh[0] * sh[1]);
         const h: usize = @intCast(w.hidden);
@@ -466,8 +346,23 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
 }
 
-fn loadF32(r: *sup.Reader, o: *sup.Owned, full: []const u8) !Array {
+/// `raw` must be exactly `want`; its handle is freed when it is not.
+fn expectShape(raw: Array, want: []const c_int) !void {
+    if (!std.mem.eql(c_int, ops.shape(raw), want)) {
+        _ = mlx.mlx_array_free(raw);
+        return error.InvalidTensorShape;
+    }
+}
+
+fn ci(x: u32) c_int {
+    return @intCast(x);
+}
+
+/// A tensor of exactly the shape `want`, as an owned FP32 array: the raw Metal kernels that read the norms and the
+/// router bias index them by the model's dimensions, so a short tensor would be read past its end.
+fn loadF32(r: *sup.Reader, o: *sup.Owned, full: []const u8, want: []const c_int) !Array {
     const raw = try r.need(full);
+    try expectShape(raw, want);
     if (ops.dtype(raw) == .float32) {
         errdefer _ = mlx.mlx_array_free(raw);
         try o.own(raw);
@@ -484,9 +379,12 @@ fn loadF32(r: *sup.Reader, o: *sup.Owned, full: []const u8) !Array {
     return owned;
 }
 
-fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, start: c_int, end: c_int) !Array {
+/// Rows `[start, end)` of a tensor of exactly the shape `want`, as an owned contiguous FP32 array.
+fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, want: []const c_int, start: c_int, end: c_int) !Array {
+    if (want.len == 0 or start < 0 or end <= start or end > want[0]) return error.InvalidSlice;
     const raw = try r.need(full);
     defer _ = mlx.mlx_array_free(raw);
+    if (!std.mem.eql(c_int, ops.shape(raw), want)) return error.InvalidTensorShape;
     var g = Graph.init(gpa, r.s);
     defer g.deinit();
     const sliced = try g.sliceAxis(raw, 0, start, end);
@@ -498,9 +396,10 @@ fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, start: c_int, 
     return owned;
 }
 
-fn loadSpherical(r: *sup.Reader, o: *sup.Owned, full: []const u8) ![2]Array {
+fn loadSpherical(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32) ![2]Array {
     const scale = try r.need(full);
     defer _ = mlx.mlx_array_free(scale);
+    if (mlx.mlx_array_size(scale) != hidden) return error.InvalidTensorShape;
     const pair = try sphericalGates(scale, r.s);
     var b_owned = false;
     var r_owned = false;
@@ -647,7 +546,8 @@ fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, 
     };
 }
 
-fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab_start: c_int, vocab_end: c_int, keep_full_bf16: ?*Linear) !Linear {
+fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab: u32, hidden: u32, vocab_start: c_int, vocab_end: c_int, keep_full_bf16: ?*Linear) !Linear {
+    if (vocab_start < 0 or vocab_end <= vocab_start or vocab_end > ci(vocab)) return error.InvalidSlice;
     const raw_ref = r.src.tensor("output.weight");
     if (raw_ref.ctx == null) return error.MissingWeight;
     if (r.has("output.scales") or r.has("output.biases")) return error.UnsupportedQuantizedHead;
@@ -655,9 +555,8 @@ fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab_start: c_int, vocab_end: c_i
         .bfloat16, .float16, .float32 => {},
         else => return error.UnsupportedQuantizedHead,
     }
-    const head = try r.table("output");
-    const full_rows = ops.shape(head.w)[0];
-    const is_slice = vocab_start != 0 or vocab_end != full_rows;
+    const head = try r.table("output", vocab, hidden);
+    const is_slice = vocab_start != 0 or vocab_end != ci(vocab);
     if (!is_slice and ops.dtype(head.w) == .float32) {
         errdefer _ = mlx.mlx_array_free(head.w);
         try o.own(head.w);
@@ -1133,7 +1032,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const cache_limit_mb: ?u64 = envU64("ERGO_CACHE_LIMIT_MB") orelse if (tp and tp_size == 2 and c.is_exl3) @as(u64, 256) else null;
     if (cache_limit_mb) |mb| {
         var old_cap: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&old_cap, @intCast(mb * 1024 * 1024));
+        _ = mlx.mlx_set_cache_limit(&old_cap, try untrusted.cacheLimitBytes(mb));
         kit.log.info("[ergo] MLX cache limit set to {d} MB (was {d} MB)\n", .{ mb, old_cap >> 20 });
     }
 
@@ -1206,6 +1105,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const lin = if (tp)
                 try r.projQkvSlice(
                     try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}),
+                    c.hidden_size,
+                    qkv_out,
                     rk_i * q_local,
                     (rk_i + 1) * q_local,
                     k_base + rk_i * kv_local,
@@ -1214,7 +1115,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                     v_base + (rk_i + 1) * kv_local,
                 )
             else
-                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size);
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wqkv", .{global_i}), c.hidden_size, qkv_out);
             try o.linear(lin);
             break :blk lin;
         };
@@ -1228,19 +1129,21 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const lin = if (tp)
                 try r.projColSlice(
                     try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}),
+                    attn_dim,
+                    c.hidden_size,
                     rk_i * q_local,
                     (rk_i + 1) * q_local,
                 )
             else
-                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), attn_dim);
+                try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.attention.wo", .{global_i}), attn_dim, c.hidden_size);
             try o.linear(lin);
             break :blk lin;
         };
-        const q_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{global_i}));
-        const k_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{global_i}));
+        const q_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.q_norm.weight", .{global_i}), &.{ci(c.head_dim)});
+        const k_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention.k_norm.weight", .{global_i}), &.{ci(c.head_dim)});
 
-        const attn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{global_i}));
-        const ffn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{global_i}));
+        const attn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_residual.scale", .{global_i}), c.hidden_size);
+        const ffn_gates = try loadSpherical(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_residual.scale", .{global_i}), c.hidden_size);
 
         const layer_mlp: Mlp = if (c.isDenseLayer(global_i)) blk: {
             const dense_local: c_int = @intCast(c.first_dense_intermediate_size / tp_size);
@@ -1254,11 +1157,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 const lin = if (tp)
                     try r.projRowSlice(
                         try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}),
+                        c.hidden_size,
+                        c.first_dense_intermediate_size,
                         rk_i * dense_local,
                         (rk_i + 1) * dense_local,
                     )
                 else
-                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size);
+                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.up", .{global_i}), c.hidden_size, c.first_dense_intermediate_size);
                 try o.linear(lin);
                 break :ublk lin;
             };
@@ -1272,18 +1177,20 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 const lin = if (tp)
                     try r.projColSlice(
                         try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}),
+                        c.first_dense_intermediate_size,
+                        c.hidden_size,
                         rk_i * dense_local,
                         (rk_i + 1) * dense_local,
                     )
                 else
-                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size);
+                    try r.proj(try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down", .{global_i}), c.first_dense_intermediate_size, c.hidden_size);
                 try o.linear(lin);
                 break :dblk lin;
             };
             break :blk .{ .dense = .{ .up = up, .down = down, .dist = dist_opt } };
         } else blk: {
             const router_w = try loadRouter(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.gate_kernel", .{global_i}), c.hidden_size, c.num_experts);
-            const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}));
+            const router_bias = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.router_bias", .{global_i}), &.{ci(c.num_experts)});
             const ep_cand = c.is_exl3 and tp and (c.num_experts % tp_size == 0) and
                 (c.num_experts / tp_size <= sushi_exl3.sorted_windows.GPU_WINDOW_MAX_EXPERTS) and
                 sushi_exl3.kernels.gemmWindowAligned() and
@@ -1318,9 +1225,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .down = try loadExpertBank(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.down_proj", .{global_i}), c.moe_intermediate_size, c.num_experts, c.hidden_size, if (tp) @as(?c_int, 2) else null, tp_rank, tp_size),
             } };
             const exp_norm = if (use_ep)
-                try loadF32Slice0(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}), ep_start, ep_start + @as(c_int, @intCast(ep_local)))
+                try loadF32Slice0(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}), &.{ ci(c.num_experts), ci(c.hidden_size) }, ep_start, ep_start + @as(c_int, @intCast(ep_local)))
             else
-                try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}));
+                try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.expert_output_norm.scale", .{global_i}), &.{ ci(c.num_experts), ci(c.hidden_size) });
             const sh_s: c_int = blk_sh: {
                 if (!tp) break :blk_sh 0;
                 if (tp_size == 2) {
@@ -1359,7 +1266,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 else
                     try r.projExl3(o, base, c.shared_intermediate_size, c.hidden_size);
             } else try loadRawInOut(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_down_proj", .{global_i}), c.shared_intermediate_size, c.hidden_size, if (tp) @as(?usize, 0) else null, sh_s, sh_e);
-            const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{global_i}));
+            const sh_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.feed_forward.shared_expert_output_norm.scale", .{global_i}), &.{ci(c.hidden_size)});
             break :blk .{ .moe = .{
                 .router = router_w,
                 .router_bias = router_bias,
@@ -1380,7 +1287,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         };
 
         L.* = .{
-            .attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{global_i})),
+            .attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.attention_norm.weight", .{global_i}), &.{ci(c.hidden_size)}),
             .attention = .{
                 .wqkv = wqkv,
                 .wo = wo,
@@ -1398,12 +1305,12 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 .ring = if (global) 0 else ctx.parsed.cache.sliding_ring,
                 .dist = dist_opt,
             },
-            .post_attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{global_i})),
+            .post_attention_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_norm.weight", .{global_i}), &.{ci(c.hidden_size)}),
             .post_attention_b = attn_gates[0],
             .post_attention_r = attn_gates[1],
-            .ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{global_i})),
+            .ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.ffn_norm.weight", .{global_i}), &.{ci(c.hidden_size)}),
             .mlp = layer_mlp,
-            .post_ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{global_i})),
+            .post_ffn_norm = try loadF32(&r, o, try std.fmt.bufPrint(&nb, "layers.{d}.post_ffn_norm.weight", .{global_i}), &.{ci(c.hidden_size)}),
             .post_ffn_b = ffn_gates[0],
             .post_ffn_r = ffn_gates[1],
         };
@@ -1417,23 +1324,25 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const skip_draft_head = envBool("ERGO_NO_DRAFT_HEAD") orelse false;
     if (c.isFirstRank()) {
         if (want_disk_embed) {
-            if (try DiskEmbed.open(ctx.model_dir.slice(), c.vocab_size, c.hidden_size)) |de| {
+            const disk = try DiskEmbed.open(gpa, ctx.model_dir.slice(), c.vocab_size, c.hidden_size);
+            if (disk == null) kit.log.warn("[ergo] no usable tok_embeddings.weight shard to pread (a plain shard name, F32 or BF16 [{d}, {d}] inside the file): loading the table through the weight source\n", .{ c.vocab_size, c.hidden_size });
+            if (disk) |de| {
                 m.disk_embed = de;
                 const raw_emb = r.src.tensor("tok_embeddings.weight");
                 if (raw_emb.ctx != null) _ = r.src.releaseTensor(raw_emb);
                 kit.log.info("[ergo] tok_embeddings.weight backed by disk pread (0 GiB wired GPU)\n", .{});
                 if (tp_rank == 0 and !skip_draft_head) {
-                    const emb_bits: c_int = @intCast(envU64("ERGO_DRAFT_EMBED_BITS") orelse 4);
+                    const emb_bits: c_int = try untrusted.draftEmbedBits(envU64("ERGO_DRAFT_EMBED_BITS"));
                     m.draft_embed = try buildDiskDraftEmbedQuant(r.s, o, &m.disk_embed.?, emb_bits);
                     kit.log.info("[ergo] rank 0 built compact Q{d} g64 draft_embed for DSpark\n", .{emb_bits});
                 }
             }
         }
         if (m.disk_embed == null) {
-            embed = try r.table("tok_embeddings");
+            embed = try r.table("tok_embeddings", c.vocab_size, c.hidden_size);
             try o.linear(embed);
         }
-        final_norm = try loadF32(&r, o, "norm.weight");
+        final_norm = try loadF32(&r, o, "norm.weight", &.{ci(c.hidden_size)});
         const head_rank0 = tp and (envBool("ERGO_HEAD_RANK0") orelse (tp_size == 2 and c.is_exl3));
         const build_draft = (tp_rank == 0) and !skip_draft_head;
         if (head_rank0 and tp_rank != 0) {
@@ -1455,7 +1364,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const head_lin = if (c.is_exl3)
                 try loadHeadExl3(&r, o, c.hidden_size, c.vocab_size, v_s, v_e, if (build_draft) &m.full_head_draft else null)
             else
-                try loadHeadF32(&r, o, v_s, v_e, if (tp and build_draft) &m.full_head_draft else null);
+                try loadHeadF32(&r, o, c.vocab_size, c.hidden_size, v_s, v_e, if (tp and build_draft) &m.full_head_draft else null);
             head = .{
                 .linear = head_lin,
                 .dist = if (head_rank0) null else dist_opt,

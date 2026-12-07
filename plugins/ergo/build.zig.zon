@@ -7,5 +7,5 @@
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         .sushi_ds41 = .{ .path = "../sushi_ds41" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "attention.zig", "mlp.zig", "support.zig", "exl3_host.zig", "ep_gpu_test.zig", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "attention.zig", "mlp.zig", "support.zig", "exl3_host.zig", "disk_embed.zig", "untrusted.zig", "ep_gpu_test.zig", "README.md" },
 }
