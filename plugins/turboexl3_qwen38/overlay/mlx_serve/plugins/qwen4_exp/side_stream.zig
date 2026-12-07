@@ -7,7 +7,6 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
-const shared = @import("../../sdk/util/shared.zig");
 const Trunk = @import("trunk.zig").Trunk;
 /// Calls recorded on the side stream (the tests' proof that a part engaged).
 pub var side_stream_calls: u64 = 0;
@@ -28,7 +27,12 @@ pub const SideStream = struct {
     /// thread makes its own side stream, and the wavefront's later half its own. `failed`: MLX made none on this thread
     /// (it is not asked again).
     pub const Tls = struct { stream: mlx.mlx_stream = .{ .ctx = null }, wave_route: WaveRoute = .off, wave_side: mlx.mlx_stream = .{ .ctx = null }, failed: bool = false };
-    pub const tls_shared = shared.SharedThreadLocal(Tls, "qwen4_side_tls", .{});
+    pub const tls_shared = struct {
+        threadlocal var storage: Tls = .{};
+        pub inline fn get() *Tls {
+            return &storage;
+        }
+    };
     /// The parts a trunk's pack serves: both on an EXL3 trunk pack (`Formats.profile`), the configuration they were
     /// measured on; none on any other.
     pub fn partsFor(profile: bool) Parts {

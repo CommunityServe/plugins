@@ -1,0 +1,16 @@
+.{
+    .name = .turboexl3_hy4f,
+    .version = "0.0.0",
+    .fingerprint = 0xc2351b8e5417abb7,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // turboexl3 (davidtai/turboexl3): the EXL3 kernels and its plugin-kit launcher.
+        // At d5920c6 on davidtai/turboexl3 (its PR 14, branch hy4f-publish).
+        .turboexl3 = .{
+            .url = "https://github.com/davidtai/turboexl3/archive/d5920c635cfa92881635cc334a95afe2d5179bef.tar.gz",
+            .hash = "turboexl3-0.1.0-tZE8b0vCbQFroXmsmhvea4DrpVYgR0PC9Rn9o30pQSZg",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "gpu_test.zig", "src", "tests", "NOTICE", "README.md" },
+}

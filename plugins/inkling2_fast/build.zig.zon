@@ -1,0 +1,17 @@
+.{
+    .name = .inkling2_fast,
+    .version = "0.1.0",
+    .fingerprint = 0x733c43d9c4f0b937,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // TurboNAX (davidtai/turbonax), branch inkling2-accel: the fast paths' kernels (src/inkling2/), the pin
+        // inkling2_int8 (#60) carried. Build against a local checkout with -Dturbonax=<checkout>.
+        .turbonax = .{
+            .url = "git+https://github.com/davidtai/turbonax#6fc68c32411a60860b60dafcf69a760feefe305d",
+            .hash = "turbonax-0.1.0-1X9VxFVJDwBP7j2kRR_ScEqTvAv2fu30l3eXoLh2vcq6",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "scripts", "NOTICE", "README.md" },
+}

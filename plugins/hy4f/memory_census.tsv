@@ -1,0 +1,22 @@
+# hy4f memory census: file, function, call, verdict, reason (tests/memory_census.py checks it against the source).
+# Verdicts: report-only (a log or a test reads it, no size follows), priced-raise (the pool raise the Bill prices),
+# test-measure (a test measures what a load or a forward holds), bounded-commit (work handed to the GPU without the host's
+# wait, its depth bounded and priced). No hy4f call site reads memory to decide a size.
+# sparse_sk.available reads no memory: the GPU backend, the device architecture and macOS version, and MLX_ENABLE_TF32.
+src/pf_reuse.zig	cacheBytes	mlx_get_cache_memory	report-only	the pass line's held and carried counts; the raise is reuseCap, not the cache's bytes
+src/pf_reuse.zig	setCacheLimit	mlx_set_cache_limit	priced-raise	prefill reuse raises the limit by config.reuseCap, which prefill_bytes prices; its read of the limit in force only puts it back
+src/pf_reuse.zig	peak	mlx_get_peak_memory	report-only	the pass line's MLX peak
+src/dfly_hy4_test.zig	residentAfterLoad	mlx_get_active_memory	test-measure	the drafter's resident bytes against the bill
+src/f32t_test.zig	residentOf	mlx_set_cache_limit	test-measure	the pool off while the test measures a load's resident bytes, put back after
+src/f32t_test.zig	settled	mlx_get_active_memory	test-measure	active memory settled before a reading
+src/pf_test.zig	chunkedDecode	mlx_reset_peak_memory	test-measure	the peak reset before a prompt's pass lines
+src/router_nax_test.zig	test hy4f gpu: routernax: the load's resident bytes for one Hy4 router [512, 3072], the f32 copy against the fp16 transpose, and over the pack's 41 MoE layers	mlx_get_active_memory	test-measure	the fp16 router's resident bytes against the f32 copy
+src/ws_attr_test.zig	active	mlx_get_active_memory	test-measure	the working-set attribution's start of a forward and of each segment
+src/ws_attr_test.zig	peak	mlx_get_peak_memory	test-measure	the working-set attribution's peak of a forward and of each segment
+src/ws_attr_test.zig	probe	mlx_reset_peak_memory	test-measure	the peak reset at each segment's start
+src/ws_attr_test.zig	run	mlx_reset_peak_memory	test-measure	the peak reset before the forward
+src/model.zig	commit	mlx_async_eval	bounded-commit	the prompt cadence's layers: the host waits for the layer config.prompt_inflight + 1 back before each commit (model.promptEnd), and the working set prices prompt_inflight + 1 layers (config.layersInFlight)
+src/model.zig	handOver	mlx_async_eval	bounded-commit	the selection pieces inside one indexed layer: the host waits for the piece Switches.sel_depth back (model.selectRows), and the working set prices sel_depth + 1 pieces (config.selectionBytes)
+src/round.zig	keepTail	mlx_async_eval	bounded-commit	the slot's source-row copies (one hidden row and a selection row per draft layer): one set a slot, replaced at the slot's next forward, which waits on them; priced in the state copy (config.dflyTailBytes)
+src/ws_attr_test.zig	chunk	mlx_reset_peak_memory	test-measure	the peak reset before each of the check's prompt chunks
+src/ws_attr_test.zig	measured	mlx_reset_peak_memory	test-measure	the peak reset before each decode step, verify window or drafter round it measures

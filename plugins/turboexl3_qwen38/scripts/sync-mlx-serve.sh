@@ -10,7 +10,9 @@
 # The copies are unchanged but for the edits below, made here and nowhere else:
 #   - a `//! copied_from: src/<path>@<sha>` first line;
 #   - the imports of what the plugin kit ships (abi, the SDK's plugin helpers and root, generation, the test fixture)
-#     pointed at the kit's `mlx_serve` module;
+#     pointed at the kit's `mlx_serve` module; so are the server's process state (`sdk/util/shared.zig`) and the
+#     modules that hold it (`sdk/util/system.zig`, `sdk/blocks/qmm/lane_qmm.zig`), which the slice never copies: a
+#     dylib binds the kit's `Shared` cells to the server's one storage, so no copy keeps a private one;
 #   - mlx-c handles a copy default-initialises (`mlx.mlx_array = .{}`) given their one field, since the kit's `mlx_c`
 #     declares them without field defaults;
 #   - in the built-in's root (plugins/qwen4_exp/plugin.zig), `pub` on the functions this plugin's table takes from it,
@@ -18,6 +20,8 @@
 #   - in plugins/qwen4_exp/qwen4_exp.zig, `pub` on the n-gram table's `parse`, which the direct load's open calls;
 #   - in plugins/qwen4_exp/trunk/fusion.zig, `pub` on the calls into the trunk format's fused entries and their
 #     helpers, which the direct model (src/direct) makes itself;
+#   - the `Shared` cells OWN_STATE names (the copied built-in's state, which this plugin sets and reads itself) each a
+#     plain var: the server's cell of that name, where it has one, is its built-in Qwen3.8's;
 #   - abi/quant.zig, the quant ABI as #1005 extends it (`QuantTable`'s fused members, read only between the copies and
 #     turboexl3's table, both inside this dylib): each declaration the kit's quant ABI has unchanged is re-exported from
 #     the kit, so the types the host's tables carry are one type on both sides;
@@ -38,7 +42,7 @@ dst="$here/src/mlx_serve"
 # and mlx-serve's own MLX layer (which this plugin replaces with mlx-c through the kit's `mlx_c`).
 EDGES="env.zig mlx/ffi.zig mlx/array.zig mlx/device.zig mlx/dtype.zig mlx/kernel_cache.zig mlx/kernels.zig sdk/util/log.zig
 engines/mlx/transformer.zig engines/mlx/cluster/distributed.zig engines/mlx/plugin/config.zig sdk/blocks/dit/w8a8.zig
-plugins/hy_v3/load.zig sdk/util/shared.zig engines/mlx/generate/generator.zig engines/mlx/spec/mtp_head_ref.zig
+plugins/hy_v3/load.zig engines/mlx/generate/generator.zig engines/mlx/spec/mtp_head_ref.zig
 sdk/ane/offload.zig sdk/quant/formats.zig engines/mlx/load/exl3_bank.zig sdk/kv/cache.zig engines/mlx/forward_ctx.zig
 plugins/qwen4_exp/trunk.zig sdk/config/model.zig sdk/quant/gguf/root.zig"
 
@@ -56,7 +60,32 @@ kit = {  # mlx-serve path -> what the kit's `mlx_serve` module calls it
     "abi/plugin.zig": "abi.plugin", "abi/common.zig": "abi.common",
     "abi/host.zig": "abi.host", "abi/dylib.zig": "abi.dylib", "sdk/plugin.zig": "sdk.plugin", "sdk/root.zig": "sdk",
     "sdk/config/generation.zig": "generation", "sdk/testing/fixture.zig": "sdk.fixture",
+    # The server's process state and the modules that hold it: never copied (each copy's cells would be its own).
+    "sdk/util/shared.zig": "util.shared", "sdk/util/system.zig": "system", "sdk/blocks/qmm/lane_qmm.zig": "blocks.qmm.lane_qmm",
 }
+if set(kit) & (set(files) | edges):
+    sys.exit(f"the kit's modules are not copies or cut edges: {sorted(set(kit) & (set(files) | edges))}")
+# This plugin's own state in the copies of the built-in Qwen3.8 (file -> cell names): each `Shared` a plain var.
+OWN_STATE = {
+    "plugins/qwen4_exp/qwen4_exp.zig": ["qwen4_warm"],
+    "plugins/qwen4_exp/side_stream.zig": ["qwen4_side_tls"],
+    "sdk/quant/resident.zig": ["quant_resident_pending"],
+}
+def own_state(f, text):
+    for name in OWN_STATE.get(f, []):
+        # (the import already points at the kit's: `to_kit` runs first)
+        cell = re.compile(r'^([ \t]*)(.*= )(?:@import\("mlx_serve"\)\.util\.shared|\bshared)\.(Shared|SharedThreadLocal)\(([^,()]+), "' + name + r'", (\.\{\}|[^,()]+)\);$', re.M)
+        def plain(m):
+            i, tl, ty = m.group(1), "threadlocal " if m.group(3) == "SharedThreadLocal" else "", m.group(4)
+            return f"{i}{m.group(2)}struct {{\n{i}    {tl}var storage: {ty} = {m.group(5)};\n{i}    pub inline fn get() *{ty} {{\n{i}        return &storage;\n{i}    }}\n{i}}};"
+        text, n = cell.subn(plain, text)
+        if n != 1:
+            sys.exit(f"{f}: the `Shared` cell \"{name}\" is not there once: OWN_STATE needs updating")
+    # an alias of the kit's `shared` that no line uses any more goes too
+    alias = re.compile(r'^const shared = @import\("mlx_serve"\)\.util\.shared;\n', re.M)
+    if alias.search(text) and not re.search(r'\bshared\.', alias.sub("", text)):
+        text = alias.sub("", text)
+    return text
 handles = "mlx_array|mlx_stream|mlx_device|mlx_device_info|mlx_string|mlx_vector_array|mlx_vector_int|mlx_vector_string|" \
           "mlx_map_string_to_array|mlx_map_string_to_string|mlx_closure|mlx_fast_metal_kernel|mlx_fast_metal_kernel_config|" \
           "mlx_fast_cuda_kernel|mlx_fast_cuda_kernel_config|mlx_io_reader|mlx_distributed_group"
@@ -307,6 +336,7 @@ for f in files:
             text, n = re.subn(r'^fn ' + fn + r'\(', 'pub fn ' + fn + '(', text, flags=re.M)
             if n != 1:
                 sys.exit(f"plugins/qwen4_exp/trunk/fusion.zig: `fn {fn}(` is not there once: the direct model's edit needs updating")
+    text = own_state(f, text)
     text, n = strip_tests(f, text, lambda name: any(x in name for x in test_filters))
     tests_out += n
     text, n = cut_names(f, text)

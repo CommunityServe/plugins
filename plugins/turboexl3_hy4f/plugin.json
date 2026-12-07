@@ -1,0 +1,18 @@
+{
+  "name": "turboexl3_hy4f",
+  "title": "TurboEXL3 - Hy4 Flash",
+  "kind": "quant",
+  "version": "0.1.0",
+  "summary": "Hy4-flash EXL3 (mcg and mul1) packs for the hy4f model plugin: the trunk's EXL3 linears and the head on turboexl3, the routed experts resident with exllamav3's clamped SwiGLU, on M5-class Macs (NAX).",
+  "models": [
+    "hy_v4_flash with an exllamav3 quantization_config (codebook mcg): OpensourceWTF/Hy4-flash-exl3 (2.25bpw, 3.08bpw), experts resident",
+    "hy_v4_flash with an exllamav3 quantization_config (codebook mul1): turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked to this layout, experts resident"
+  ],
+  "requires_mlx_serve": ">=26.11.3",
+  "kit_note": "Needs a kit from mlx-serve main c60de411 or later (sdk/quant/outside_model.zig, Swiglu.limit_out), newer than this repository's MLX_SERVE_REF; build it locally (MLX_SERVE_KIT). Needs the model plugin hy4f installed beside it.",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": ["davidtai"],
+  "license": "MIT",
+  "homepage": "https://github.com/davidtai/turboexl3"
+}

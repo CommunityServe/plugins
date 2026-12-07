@@ -89,12 +89,12 @@ fn kvCopyBytes(cache: *const KVCache, self: *const Trunk, kv_end: usize) usize {
 /// makes it), made at the first chunk that engages, with its side stream (`SideStream.Tls.wave_side`); `failed`: MLX
 /// made none on this thread, so its chunks run as one.
 const Later = struct { stream: mlx.mlx_stream = .{ .ctx = null }, failed: bool = false };
-const later_shared = @import("../mlx_serve/sdk/util/shared.zig").SharedThreadLocal(Later, "qwen4_wave_stream", .{});
+threadlocal var later_state: Later = .{};
 
 /// The wavefront's streams beside `main`: false when MLX makes no second stream. Without a side stream of its own the
 /// later half's side-stream parts stay on its stream.
 fn streams(main: mlx.mlx_stream) bool {
-    const later = later_shared.get();
+    const later = &later_state;
     if (later.stream.ctx == null) {
         if (later.failed) return false;
         later.stream = newStream(main) orelse {
@@ -211,7 +211,7 @@ pub fn forward(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, halves:
     const generation = self.fwd_gen;
     var hv = [2]Half{
         .{ .offset = base_offset, .seq = @intCast(halves.a), .generation = generation +% 1, .stream = main, .later = false },
-        .{ .offset = base_offset + halves.a, .seq = @intCast(halves.b), .generation = generation +% 2, .stream = later_shared.get().stream, .later = true },
+        .{ .offset = base_offset + halves.a, .seq = @intCast(halves.b), .generation = generation +% 2, .stream = later_state.stream, .later = true },
     };
     defer for (&hv) |*x| x.deinit();
     hv[0].ids = try ids(token_ids, 0, halves.a);
