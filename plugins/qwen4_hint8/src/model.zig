@@ -688,9 +688,8 @@ pub fn forward(
             const bytes_mb = sf * 0.25 + 2400.0;
             const phase: []const u8 = if (seq_len == 1) "decode" else if (seq_len <= 16) "verify" else "prefill";
             kit.log.info("[qwen4-roofline] phase={s} S={d} wall_ms={d:.2} encode_ms={d:.2} cpu_pct={d:.1} tflops={d:.2} gbs={d:.1} | hc={d:.2} gdn={d:.2} attn={d:.2} moe={d:.2} ple={d:.2} lm=0.00\n", .{
-                phase, seq_len, wall_ms, @as(f64, @floatFromInt(ns_eval)) / 1e6, cpu_pct, gflops / wall_ms, bytes_mb / wall_ms,
-                @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6,
-                @as(f64, @floatFromInt(ns_moe)) / 1e6, @as(f64, @floatFromInt(ns_ple)) / 1e6,
+                phase,                                seq_len,                               wall_ms,                                @as(f64, @floatFromInt(ns_eval)) / 1e6, cpu_pct,                               gflops / wall_ms, bytes_mb / wall_ms,
+                @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6, @as(f64, @floatFromInt(ns_moe)) / 1e6,  @as(f64, @floatFromInt(ns_ple)) / 1e6,
             });
         }
         return;
@@ -737,9 +736,8 @@ pub fn forward(
         const bytes_mb = if (seq_len > 16) (sf * 0.25 + 2915.0) else 2915.0;
         const phase: []const u8 = if (seq_len == 1) "decode" else if (seq_len <= 16) "verify" else "prefill";
         kit.log.info("[qwen4-roofline] phase={s} S={d} wall_ms={d:.2} encode_ms={d:.2} cpu_pct={d:.1} tflops={d:.2} gbs={d:.1} | hc={d:.2} gdn={d:.2} attn={d:.2} moe={d:.2} ple={d:.2} lm={d:.2}\n", .{
-            phase, seq_len, wall_ms, @as(f64, @floatFromInt(ns_eval)) / 1e6, cpu_pct, gflops / wall_ms, bytes_mb / wall_ms,
-            @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6,
-            @as(f64, @floatFromInt(ns_moe)) / 1e6, @as(f64, @floatFromInt(ns_ple)) / 1e6, @as(f64, @floatFromInt(ns_lm)) / 1e6,
+            phase,                                seq_len,                               wall_ms,                                @as(f64, @floatFromInt(ns_eval)) / 1e6, cpu_pct,                               gflops / wall_ms,                     bytes_mb / wall_ms,
+            @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6, @as(f64, @floatFromInt(ns_moe)) / 1e6,  @as(f64, @floatFromInt(ns_ple)) / 1e6, @as(f64, @floatFromInt(ns_lm)) / 1e6,
         });
     }
     out.logits = .{ .ctx = logits2.ctx };

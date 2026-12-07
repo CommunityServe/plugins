@@ -277,13 +277,13 @@ const W8a16DecodeMode = enum(u8) { auto = 1, force_off = 2, force_on = 3 };
 
 fn w8a16DecodeMode() W8a16DecodeMode {
     const cached = g_w8a16_dec_flag.load(.monotonic);
-    if (cached != 0) return @enumFromInt(cached);
+    if (cached != 0) return @fromBackingInt(@intCast(cached));
     const mode: W8a16DecodeMode = if (std.c.getenv("MLX_SERVE_QWEN4_W8A16_DECODE")) |v| switch (v[0]) {
         '0' => .force_off,
         '1' => .force_on,
         else => .auto,
     } else .auto;
-    g_w8a16_dec_flag.store(@intFromEnum(mode), .monotonic);
+    g_w8a16_dec_flag.store(@backingInt(mode), .monotonic);
     return mode;
 }
 
@@ -322,14 +322,14 @@ const W8a8DecodeMode = enum(u8) { off = 1, simd = 2, nax = 3, simd_large = 4 };
 
 fn w8a8DecodeMode() W8a8DecodeMode {
     const cached = g_w8a8_dec_flag.load(.monotonic);
-    if (cached != 0) return @enumFromInt(cached);
+    if (cached != 0) return @fromBackingInt(@intCast(cached));
     const mode: W8a8DecodeMode = if (std.c.getenv("MLX_SERVE_QWEN4_W8A8_DECODE")) |v| switch (v[0]) {
         '1' => .simd,
         '2' => .nax,
         '3' => .simd_large,
         else => .off,
     } else .off;
-    g_w8a8_dec_flag.store(@intFromEnum(mode), .monotonic);
+    g_w8a8_dec_flag.store(@backingInt(mode), .monotonic);
     return mode;
 }
 

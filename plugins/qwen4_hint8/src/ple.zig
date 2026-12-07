@@ -93,10 +93,10 @@ pub const PleWeights = struct {
     key_proj: LinearWeight,
     value_proj: LinearWeight,
     joined_kv: ?LinearWeight = null, // [10240, 1024] joined key|value
-    norm_key: Array,   // [hc, hidden] bf16
+    norm_key: Array, // [hc, hidden] bf16
     norm_query: Array, // [hc, hidden] bf16
-    norm_conv: Array,  // [hc, hidden] bf16
-    conv_w: Array,     // [hc*hidden, kernel, 1] bf16
+    norm_conv: Array, // [hc, hidden] bf16
+    conv_w: Array, // [hc*hidden, kernel, 1] bf16
 
     pub fn deinit(self: *PleWeights) void {
         self.key_proj.deinit();

@@ -2218,8 +2218,23 @@ test "gpu-q4h8: HINT4L real-shape E=256 M=1,4,256 parity and MoE timing (QWEN4_B
                 \\
             , .{
                 m_rows,
-                ms_h8, ms_h8 * 40.0, ms_rot, ms_s1_8, ms_sw, ms_s2_8, ms_coop8, ms_h8_w8, ms_h8_w8 * 40.0,
-                ms_h4, ms_h4 * 40.0, ms_rot, ms_s1_4, ms_sw, ms_s2_4, ms_h4_w8, ms_h4_w8 * 40.0,
+                ms_h8,
+                ms_h8 * 40.0,
+                ms_rot,
+                ms_s1_8,
+                ms_sw,
+                ms_s2_8,
+                ms_coop8,
+                ms_h8_w8,
+                ms_h8_w8 * 40.0,
+                ms_h4,
+                ms_h4 * 40.0,
+                ms_rot,
+                ms_s1_4,
+                ms_sw,
+                ms_s2_4,
+                ms_h4_w8,
+                ms_h4_w8 * 40.0,
             });
 
             if (m_rows == 3 or m_rows == 8 or m_rows == 12 or m_rows == 16) {
@@ -2400,8 +2415,17 @@ test "gpu-q4h8: HINT4L real-shape E=256 M=1,4,256 parity and MoE timing (QWEN4_B
                 \\
             , .{
                 m_rows,
-                ms_h8, ms_h8 * 40.0, ms_s1_8, ms_s2_8, @max(0.0, ms_h8 - ms_s1_8 - ms_s2_8),
-                ms_h4, ms_h4 * 40.0, ms_s1_4, ms_sq, ms_s2_4, @max(0.0, ms_h4 - ms_s1_4 - ms_sq - ms_s2_4),
+                ms_h8,
+                ms_h8 * 40.0,
+                ms_s1_8,
+                ms_s2_8,
+                @max(0.0, ms_h8 - ms_s1_8 - ms_s2_8),
+                ms_h4,
+                ms_h4 * 40.0,
+                ms_s1_4,
+                ms_sq,
+                ms_s2_4,
+                @max(0.0, ms_h4 - ms_s1_4 - ms_sq - ms_s2_4),
             });
         }
     }
@@ -2508,7 +2532,7 @@ test "gpu-q4h8: HINT4L real-shape E=256 M=1,4,256 parity and MoE timing (QWEN4_B
 
                 const x_rot_m = try tnx.rotateHint8(x, 256, .float32, s);
                 defer _ = mlx.mlx_array_free(x_rot_m);
-                try evalAll(&[_]mlx.mlx_array{ia_flat, x_rot_m});
+                try evalAll(&[_]mlx.mlx_array{ ia_flat, x_rot_m });
 
                 const ti8 = nowNs();
                 for (0..iters) |i| {
@@ -2785,19 +2809,38 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
         var ms_gdn: f64 = 0;
         if (m == 1) {
             const din = kit.blocks.gdn.decode.Inputs{
-                .qkv = qkv_g, .z = z_g, .a = a_g, .b = b_g, .conv_state = conv_st, .ssm_state = ssm_st,
-                .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale,
-                .norm_w = gdn_norm_w, .eps = gsc.eps_arr, .signs = .{ .ctx = null },
+                .qkv = qkv_g,
+                .z = z_g,
+                .a = a_g,
+                .b = b_g,
+                .conv_state = conv_st,
+                .ssm_state = ssm_st,
+                .conv_w = conv_w,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .norm_w = gdn_norm_w,
+                .eps = gsc.eps_arr,
+                .signs = .{ .ctx = null },
             };
             const rw = (try kit.blocks.gdn.decode.recur(g, din, s)).?;
-            defer { _ = mlx.mlx_array_free(rw.y); _ = mlx.mlx_array_free(rw.conv_state); _ = mlx.mlx_array_free(rw.ssm_state); }
+            defer {
+                _ = mlx.mlx_array_free(rw.y);
+                _ = mlx.mlx_array_free(rw.conv_state);
+                _ = mlx.mlx_array_free(rw.ssm_state);
+            }
             const ngw = (try kit.blocks.gdn.decode_fused.gdnNormGateFused(s, rw.y, z_g, 0, 4096, gdn_norm_w, gsc.eps_arr, false, g.hv, g.dv, 1, 1)).?;
             defer _ = mlx.mlx_array_free(ngw);
             try evalSync(ngw);
             const tg0 = nowNs();
             for (0..iters) |i| {
                 const r = (try kit.blocks.gdn.decode.recur(g, din, s)).?;
-                defer { _ = mlx.mlx_array_free(r.y); _ = mlx.mlx_array_free(r.conv_state); _ = mlx.mlx_array_free(r.ssm_state); }
+                defer {
+                    _ = mlx.mlx_array_free(r.y);
+                    _ = mlx.mlx_array_free(r.conv_state);
+                    _ = mlx.mlx_array_free(r.ssm_state);
+                }
                 g_outs[i] = (try kit.blocks.gdn.decode_fused.gdnNormGateFused(s, r.y, z_g, 0, 4096, gdn_norm_w, gsc.eps_arr, false, g.hv, g.dv, 1, 1)).?;
             }
             try evalAll(g_outs[0..iters]);
@@ -2805,12 +2848,21 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             freeSlice(&g_outs);
 
             const fw = (try kit.blocks.gdn.decode.recurSeqFold(g, 1, din, false, s)).?;
-            defer { _ = mlx.mlx_array_free(fw.gated); _ = mlx.mlx_array_free(fw.conv_state); _ = mlx.mlx_array_free(fw.ssm_state); _ = mlx.mlx_array_free(fw.state_seq); _ = mlx.mlx_array_free(fw.conv_input); }
+            defer {
+                _ = mlx.mlx_array_free(fw.gated);
+                _ = mlx.mlx_array_free(fw.conv_state);
+                _ = mlx.mlx_array_free(fw.ssm_state);
+                _ = mlx.mlx_array_free(fw.state_seq);
+                _ = mlx.mlx_array_free(fw.conv_input);
+            }
             try evalSync(fw.gated);
             const tgf0 = nowNs();
             for (0..iters) |i| {
                 const rf = (try kit.blocks.gdn.decode.recurSeqFold(g, 1, din, false, s)).?;
-                _ = mlx.mlx_array_free(rf.conv_state); _ = mlx.mlx_array_free(rf.ssm_state); _ = mlx.mlx_array_free(rf.state_seq); _ = mlx.mlx_array_free(rf.conv_input);
+                _ = mlx.mlx_array_free(rf.conv_state);
+                _ = mlx.mlx_array_free(rf.ssm_state);
+                _ = mlx.mlx_array_free(rf.state_seq);
+                _ = mlx.mlx_array_free(rf.conv_input);
                 g_outs[i] = rf.gated;
             }
             try evalAll(g_outs[0..iters]);
@@ -2819,17 +2871,37 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             ms_gdn = @min(ms_gdn, ms_gdn_fold);
         } else if (m == 3 or m == 4) {
             const din = kit.blocks.gdn.decode.Inputs{
-                .qkv = qkv_g, .z = z_g, .a = a_g, .b = b_g, .conv_state = conv_st, .ssm_state = ssm_st,
-                .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale,
-                .norm_w = gdn_norm_w, .eps = gsc.eps_arr, .signs = .{ .ctx = null },
+                .qkv = qkv_g,
+                .z = z_g,
+                .a = a_g,
+                .b = b_g,
+                .conv_state = conv_st,
+                .ssm_state = ssm_st,
+                .conv_w = conv_w,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .norm_w = gdn_norm_w,
+                .eps = gsc.eps_arr,
+                .signs = .{ .ctx = null },
             };
             const rw = (try kit.blocks.gdn.decode.recurSeqFold(g, m, din, false, s)).?;
-            defer { _ = mlx.mlx_array_free(rw.gated); _ = mlx.mlx_array_free(rw.conv_state); _ = mlx.mlx_array_free(rw.ssm_state); _ = mlx.mlx_array_free(rw.state_seq); _ = mlx.mlx_array_free(rw.conv_input); }
+            defer {
+                _ = mlx.mlx_array_free(rw.gated);
+                _ = mlx.mlx_array_free(rw.conv_state);
+                _ = mlx.mlx_array_free(rw.ssm_state);
+                _ = mlx.mlx_array_free(rw.state_seq);
+                _ = mlx.mlx_array_free(rw.conv_input);
+            }
             try evalSync(rw.gated);
             const tg0 = nowNs();
             for (0..iters) |i| {
                 const r = (try kit.blocks.gdn.decode.recurSeqFold(g, m, din, false, s)).?;
-                _ = mlx.mlx_array_free(r.conv_state); _ = mlx.mlx_array_free(r.ssm_state); _ = mlx.mlx_array_free(r.state_seq); _ = mlx.mlx_array_free(r.conv_input);
+                _ = mlx.mlx_array_free(r.conv_state);
+                _ = mlx.mlx_array_free(r.ssm_state);
+                _ = mlx.mlx_array_free(r.state_seq);
+                _ = mlx.mlx_array_free(r.conv_input);
                 g_outs[i] = r.gated;
             }
             try evalAll(g_outs[0..iters]);
@@ -2848,24 +2920,46 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             const conv_rows: [3]i32 = .{ m, m + 1, m + 2 };
             const path_sl: []const i32 = if (m == 3) &path_3 else &path_4;
             const tree_in = kit.blocks.gdn.decode.Inputs{
-                .qkv = qkv_g, .z = .{ .ctx = null }, .a = a_g, .b = b_g, .conv_state = conv_st, .ssm_state = ssm_st,
-                .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale,
-                .norm_w = .{ .ctx = null }, .eps = gsc.eps_arr, .signs = .{ .ctx = null },
+                .qkv = qkv_g,
+                .z = .{ .ctx = null },
+                .a = a_g,
+                .b = b_g,
+                .conv_state = conv_st,
+                .ssm_state = ssm_st,
+                .conv_w = conv_w,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .norm_w = .{ .ctx = null },
+                .eps = gsc.eps_arr,
+                .signs = .{ .ctx = null },
             };
             const tw = (try kit.blocks.gdn.decode.recurTree(g, m, tree_in, null, tbl_arr, s)).?;
             const ng0 = (try kit.blocks.gdn.decode_fused.gdnNormGateFused(s, tw.y, z_g, 0, 4096, gdn_norm_w, gsc.eps_arr, false, g.hv, g.dv, 1, m)).?;
             const rp0 = (try kit.blocks.gdn.decode.replay(g, ssm_st, tw.prework, path_sl, tw.conv_input, conv_rows, s)).?;
             try evalAll(&[_]mlx.mlx_array{ ng0, rp0.ssm_state, rp0.conv_state });
-            _ = mlx.mlx_array_free(tw.y); _ = mlx.mlx_array_free(tw.conv_input); _ = mlx.mlx_array_free(tw.prework.k); _ = mlx.mlx_array_free(tw.prework.v); _ = mlx.mlx_array_free(tw.prework.gb);
-            _ = mlx.mlx_array_free(ng0); _ = mlx.mlx_array_free(rp0.ssm_state); _ = mlx.mlx_array_free(rp0.conv_state);
+            _ = mlx.mlx_array_free(tw.y);
+            _ = mlx.mlx_array_free(tw.conv_input);
+            _ = mlx.mlx_array_free(tw.prework.k);
+            _ = mlx.mlx_array_free(tw.prework.v);
+            _ = mlx.mlx_array_free(tw.prework.gb);
+            _ = mlx.mlx_array_free(ng0);
+            _ = mlx.mlx_array_free(rp0.ssm_state);
+            _ = mlx.mlx_array_free(rp0.conv_state);
 
             const tt0 = nowNs();
             for (0..iters) |i| {
                 const tr = (try kit.blocks.gdn.decode.recurTree(g, m, tree_in, null, tbl_arr, s)).?;
                 const ng = (try kit.blocks.gdn.decode_fused.gdnNormGateFused(s, tr.y, z_g, 0, 4096, gdn_norm_w, gsc.eps_arr, false, g.hv, g.dv, 1, m)).?;
                 const rp = (try kit.blocks.gdn.decode.replay(g, ssm_st, tr.prework, path_sl, tr.conv_input, conv_rows, s)).?;
-                _ = mlx.mlx_array_free(tr.y); _ = mlx.mlx_array_free(tr.conv_input); _ = mlx.mlx_array_free(tr.prework.k); _ = mlx.mlx_array_free(tr.prework.v); _ = mlx.mlx_array_free(tr.prework.gb);
-                _ = mlx.mlx_array_free(rp.conv_state); _ = mlx.mlx_array_free(ng);
+                _ = mlx.mlx_array_free(tr.y);
+                _ = mlx.mlx_array_free(tr.conv_input);
+                _ = mlx.mlx_array_free(tr.prework.k);
+                _ = mlx.mlx_array_free(tr.prework.v);
+                _ = mlx.mlx_array_free(tr.prework.gb);
+                _ = mlx.mlx_array_free(rp.conv_state);
+                _ = mlx.mlx_array_free(ng);
                 g_outs[i] = rp.ssm_state;
             }
             try evalAll(g_outs[0..iters]);
@@ -2895,12 +2989,39 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             const tg0 = nowNs();
             for (0..iters) |i| {
                 const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-                    .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-                    .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-                    .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-                    .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+                    .qkv = qkv_g,
+                    .qkv_off = 0,
+                    .qkv_stride = conv_dim,
+                    .b = b_g,
+                    .b_off = 0,
+                    .b_stride = g.hv,
+                    .a = a_g,
+                    .a_off = 0,
+                    .a_stride = g.hv,
+                    .A_log = a_log,
+                    .dt_bias = dt_bias,
+                    .conv_state = conv_st,
+                    .conv_w = conv_w,
+                    .q_scale = gsc.q_scale,
+                    .k_scale = gsc.k_scale,
+                    .qk_eps = c.rms_norm_eps,
+                    .hk = g.hk,
+                    .hv = g.hv,
+                    .dk = g.dk,
+                    .dv = g.dv,
+                    .seq = m,
+                    .batch = 1,
+                    .gate = true,
+                    .g_dtype = .bfloat16,
                 })).?;
-                defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+                defer {
+                    _ = mlx.mlx_array_free(p.q);
+                    _ = mlx.mlx_array_free(p.k);
+                    _ = mlx.mlx_array_free(p.v);
+                    _ = mlx.mlx_array_free(p.conv_state);
+                    _ = mlx.mlx_array_free(p.g);
+                    _ = mlx.mlx_array_free(p.beta);
+                }
                 const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc, seq_st };
                 const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
                 defer _ = mlx.mlx_vector_array_free(ivec);
@@ -3005,17 +3126,35 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             \\
         , .{
             m,
-            ms_hc, ms_hc * 80.0, ms_hc_one, ms_hc_two,
-            ms_qkvz, ms_qkvz * 30.0,
-            ms_out, ms_out * 30.0,
-            ms_qkvi, ms_qkvi * 10.0,
-            ms_out, ms_out * 10.0,
-            ms_sgu + ms_sdn, (ms_sgu + ms_sdn) * 40.0, ms_sgu, ms_sdn,
-            ms_rtr, ms_rtr * 40.0,
+            ms_hc,
+            ms_hc * 80.0,
+            ms_hc_one,
+            ms_hc_two,
+            ms_qkvz,
+            ms_qkvz * 30.0,
+            ms_out,
+            ms_out * 30.0,
+            ms_qkvi,
+            ms_qkvi * 10.0,
+            ms_out,
+            ms_out * 10.0,
+            ms_sgu + ms_sdn,
+            (ms_sgu + ms_sdn) * 40.0,
+            ms_sgu,
+            ms_sdn,
+            ms_rtr,
+            ms_rtr * 40.0,
             ms_lm,
-            ms_gdn, ms_gdn * 30.0,
-            ms_qsa, ms_qsa * 10.0, ms_qscore, ms_qpick, ms_qsdpa, ms_qtree,
-            ms_hc * 80.0 + tot_2d + ms_gdn * 30.0 + ms_qsa * 10.0, tot_2d,
+            ms_gdn,
+            ms_gdn * 30.0,
+            ms_qsa,
+            ms_qsa * 10.0,
+            ms_qscore,
+            ms_qpick,
+            ms_qsdpa,
+            ms_qtree,
+            ms_hc * 80.0 + tot_2d + ms_gdn * 30.0 + ms_qsa * 10.0,
+            tot_2d,
         });
     }
 
@@ -3896,7 +4035,11 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
         var qsa_t = try tnx.hint8_moe_fused.swigluQuantHint8(x_sgu_out, fmt_512, s);
         defer qsa_t.deinit();
         const y2 = try tnx.gemmI8Block(qsa_t.q, w_sdn.hint8.q, qsa_t.s, w_sdn.hint8.s, cfg_sdn, .bfloat16, s);
-        defer { _ = mlx.mlx_array_free(y0); _ = mlx.mlx_array_free(y1); _ = mlx.mlx_array_free(y2); }
+        defer {
+            _ = mlx.mlx_array_free(y0);
+            _ = mlx.mlx_array_free(y1);
+            _ = mlx.mlx_array_free(y2);
+        }
         try evalAll(&[_]mlx.mlx_array{ y0, y1, y2 });
     }
     const tr_h8 = nowNs();
@@ -3945,7 +4088,11 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     _ = mlx.mlx_array_free(inj_t);
     try evalSync(inj_c);
     var hcw = hc.HcWeights{ .norm_w = norm_w, .down = dn_w, .up = up_w, .inject = .{ .bf16 = inj_c } };
-    defer { hcw.down.deinit(); hcw.up.deinit(); if (hcw.inject) |*ij| ij.deinit(); }
+    defer {
+        hcw.down.deinit();
+        hcw.up.deinit();
+        if (hcw.inject) |*ij| ij.deinit();
+    }
     const ones_h = try makeRandBf16(5104, &[_]c_int{2048}, 1.0, s);
     defer _ = mlx.mlx_array_free(ones_h);
     const h_s = try makeRandBf16(5105, &[_]c_int{ 1, m, 8192 }, 0.3, s);
@@ -4152,12 +4299,39 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg_gdn, "Hv", g.hv));
     {
         const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-            .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-            .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-            .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-            .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+            .qkv = qkv_g,
+            .qkv_off = 0,
+            .qkv_stride = conv_dim,
+            .b = b_g,
+            .b_off = 0,
+            .b_stride = g.hv,
+            .a = a_g,
+            .a_off = 0,
+            .a_stride = g.hv,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .conv_state = conv_st,
+            .conv_w = conv_w,
+            .q_scale = gsc.q_scale,
+            .k_scale = gsc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .hk = g.hk,
+            .hv = g.hv,
+            .dk = g.dk,
+            .dv = g.dv,
+            .seq = m,
+            .batch = 1,
+            .gate = true,
+            .g_dtype = .bfloat16,
         })).?;
-        defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+        defer {
+            _ = mlx.mlx_array_free(p.q);
+            _ = mlx.mlx_array_free(p.k);
+            _ = mlx.mlx_array_free(p.v);
+            _ = mlx.mlx_array_free(p.conv_state);
+            _ = mlx.mlx_array_free(p.g);
+            _ = mlx.mlx_array_free(p.beta);
+        }
         const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
         const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(ivec);
@@ -4174,12 +4348,39 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     const tg0 = nowNs();
     for (0..iters) |i| {
         const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-            .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-            .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-            .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-            .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+            .qkv = qkv_g,
+            .qkv_off = 0,
+            .qkv_stride = conv_dim,
+            .b = b_g,
+            .b_off = 0,
+            .b_stride = g.hv,
+            .a = a_g,
+            .a_off = 0,
+            .a_stride = g.hv,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .conv_state = conv_st,
+            .conv_w = conv_w,
+            .q_scale = gsc.q_scale,
+            .k_scale = gsc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .hk = g.hk,
+            .hv = g.hv,
+            .dk = g.dk,
+            .dv = g.dv,
+            .seq = m,
+            .batch = 1,
+            .gate = true,
+            .g_dtype = .bfloat16,
         })).?;
-        defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+        defer {
+            _ = mlx.mlx_array_free(p.q);
+            _ = mlx.mlx_array_free(p.k);
+            _ = mlx.mlx_array_free(p.v);
+            _ = mlx.mlx_array_free(p.conv_state);
+            _ = mlx.mlx_array_free(p.g);
+            _ = mlx.mlx_array_free(p.beta);
+        }
         const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
         const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(ivec);
@@ -4211,12 +4412,39 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg_pipe, "Hv", g.hv));
     {
         const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-            .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-            .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-            .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-            .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+            .qkv = qkv_g,
+            .qkv_off = 0,
+            .qkv_stride = conv_dim,
+            .b = b_g,
+            .b_off = 0,
+            .b_stride = g.hv,
+            .a = a_g,
+            .a_off = 0,
+            .a_stride = g.hv,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .conv_state = conv_st,
+            .conv_w = conv_w,
+            .q_scale = gsc.q_scale,
+            .k_scale = gsc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .hk = g.hk,
+            .hv = g.hv,
+            .dk = g.dk,
+            .dv = g.dv,
+            .seq = m,
+            .batch = 1,
+            .gate = true,
+            .g_dtype = .bfloat16,
         })).?;
-        defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+        defer {
+            _ = mlx.mlx_array_free(p.q);
+            _ = mlx.mlx_array_free(p.k);
+            _ = mlx.mlx_array_free(p.v);
+            _ = mlx.mlx_array_free(p.conv_state);
+            _ = mlx.mlx_array_free(p.g);
+            _ = mlx.mlx_array_free(p.beta);
+        }
         const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
         const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(ivec);
@@ -4233,12 +4461,39 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     const tgp0 = nowNs();
     for (0..iters) |i| {
         const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-            .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-            .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-            .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-            .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+            .qkv = qkv_g,
+            .qkv_off = 0,
+            .qkv_stride = conv_dim,
+            .b = b_g,
+            .b_off = 0,
+            .b_stride = g.hv,
+            .a = a_g,
+            .a_off = 0,
+            .a_stride = g.hv,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .conv_state = conv_st,
+            .conv_w = conv_w,
+            .q_scale = gsc.q_scale,
+            .k_scale = gsc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .hk = g.hk,
+            .hv = g.hv,
+            .dk = g.dk,
+            .dv = g.dv,
+            .seq = m,
+            .batch = 1,
+            .gate = true,
+            .g_dtype = .bfloat16,
         })).?;
-        defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+        defer {
+            _ = mlx.mlx_array_free(p.q);
+            _ = mlx.mlx_array_free(p.k);
+            _ = mlx.mlx_array_free(p.v);
+            _ = mlx.mlx_array_free(p.conv_state);
+            _ = mlx.mlx_array_free(p.g);
+            _ = mlx.mlx_array_free(p.beta);
+        }
         const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
         const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(ivec);
@@ -4394,11 +4649,19 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
     try evalAll(&[_]mlx.mlx_array{ gu_i8, dn_i8 });
 
     const h4_w: @FieldType(h8m.RoutedExperts, "hint4l") = .{
-        .gate_up_q = gu_q, .gate_up_m = gu_m, .gate_up_s = gu_s,
-        .down_q = dn_q, .down_m = dn_m, .down_s = dn_s, .group_size = g_size,
+        .gate_up_q = gu_q,
+        .gate_up_m = gu_m,
+        .gate_up_s = gu_s,
+        .down_q = dn_q,
+        .down_m = dn_m,
+        .down_s = dn_s,
+        .group_size = g_size,
     };
     const h8_w: @FieldType(h8m.RoutedExperts, "hint8") = .{
-        .gate_up_q = gu_i8, .gate_up_s = gu_s, .down_q = dn_i8, .down_s = dn_s,
+        .gate_up_q = gu_i8,
+        .gate_up_s = gu_s,
+        .down_q = dn_i8,
+        .down_s = dn_s,
     };
     const ibuf = try alloc.alloc(u32, @intCast(total_pairs));
     defer alloc.free(ibuf);
@@ -4430,7 +4693,10 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
         defer ac4.deinit();
         const o8 = try h8m.forwardRoutedHint8(x_2k_2d, inds_arr, sc_bf, &h8_w, &ac8, e, topk, k_dim, inter, .bfloat16, s);
         const o4 = try h8m.forwardRoutedHint4l(x_2k_2d, inds_arr, sc_bf, &h4_w, &ac4, e, topk, k_dim, inter, .bfloat16, s);
-        defer { _ = mlx.mlx_array_free(o8); _ = mlx.mlx_array_free(o4); }
+        defer {
+            _ = mlx.mlx_array_free(o8);
+            _ = mlx.mlx_array_free(o4);
+        }
         try evalAll(&[_]mlx.mlx_array{ o8, o4 });
     }
     const tm8 = nowNs();
@@ -4565,13 +4831,17 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
         \\  Router BF16 (x40)  : {d:.3}ms/call -> {d:.1}ms (H8 reuse={d:.3}ms -> {d:.1}ms)
         \\
     , .{
-        ms_qkvz, ms_qkvz * 30.0,
-        ms_ab_bf, ms_ab_bf * 30.0, ms_ab_h8_reuse, ms_ab_h8_reuse * 30.0,
-        ms_out, ms_out * 30.0,
-        ms_qkvi, ms_qkvi * 10.0,
-        ms_out, ms_out * 10.0,
-        ms_sgu + ms_sdn, (ms_sgu + ms_sdn) * 40.0, ms_sgu, ms_sdn, ms_sdn_swq_gemm,
-        ms_rtr_bf, ms_rtr_bf * 40.0, ms_rtr_h8_reuse, ms_rtr_h8_reuse * 40.0,
+        ms_qkvz,                ms_qkvz * 30.0,
+        ms_ab_bf,               ms_ab_bf * 30.0,
+        ms_ab_h8_reuse,         ms_ab_h8_reuse * 30.0,
+        ms_out,                 ms_out * 30.0,
+        ms_qkvi,                ms_qkvi * 10.0,
+        ms_out,                 ms_out * 10.0,
+        ms_sgu + ms_sdn,        (ms_sgu + ms_sdn) * 40.0,
+        ms_sgu,                 ms_sdn,
+        ms_sdn_swq_gemm,        ms_rtr_bf,
+        ms_rtr_bf * 40.0,       ms_rtr_h8_reuse,
+        ms_rtr_h8_reuse * 40.0,
     });
     std.debug.print(
         \\  quantizeI8(8k,2k)  : {d:.3}ms/call
@@ -4581,10 +4851,23 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
         \\
     , .{
         ms_quant_2k,
-        @tagName(route), ms_gdn, ms_gdn * 30.0, ms_gdn_pipe, ms_gdn_pipe * 30.0,
-        ms_qscore + ms_qsel + ms_qsdpa, ms_qscore, ms_qsel, ms_qsdpa,
-        ms_qscore_i8 + ms_qsel + ms_qsdpa_i8, ms_qscore_i8, ms_qsdpa_i8, (ms_qscore_i8 + ms_qsel + ms_qsdpa_i8) * 10.0,
-        ms_sdpa_bf, ms_sdpa_bf * 10.0, ms_sdpa_i8, ms_sdpa_i8 * 10.0,
+        @tagName(route),
+        ms_gdn,
+        ms_gdn * 30.0,
+        ms_gdn_pipe,
+        ms_gdn_pipe * 30.0,
+        ms_qscore + ms_qsel + ms_qsdpa,
+        ms_qscore,
+        ms_qsel,
+        ms_qsdpa,
+        ms_qscore_i8 + ms_qsel + ms_qsdpa_i8,
+        ms_qscore_i8,
+        ms_qsdpa_i8,
+        (ms_qscore_i8 + ms_qsel + ms_qsdpa_i8) * 10.0,
+        ms_sdpa_bf,
+        ms_sdpa_bf * 10.0,
+        ms_sdpa_i8,
+        ms_sdpa_i8 * 10.0,
     });
     std.debug.print(
         \\  MoE HINT8 (x40)    : {d:.3}ms/call -> {d:.1}ms (route={d:.3} S1+swq={d:.3} S2sc={d:.3})
@@ -4592,9 +4875,9 @@ test "gpu-q4h8: real-shape S=8192 prefill component breakdown (QWEN4_BENCH_PROFI
         \\  PROJ CHUNK TOTAL   : HINT8={d:.1}ms ({d:.0} tok/s) | HINT4L={d:.1}ms ({d:.0} tok/s)
         \\
     , .{
-        ms_moe8, ms_moe8 * 40.0, ms_route, ms_s1_8, ms_s2_8,
-        ms_moe4, ms_moe4 * 40.0, ms_s1_4, ms_swq4, ms_s1_4_fus, ms_s2_4,
-        tot_h8, 8192000.0 / tot_h8, tot_h4, 8192000.0 / tot_h4,
+        ms_moe8, ms_moe8 * 40.0, ms_route,           ms_s1_8, ms_s2_8,
+        ms_moe4, ms_moe4 * 40.0, ms_s1_4,            ms_swq4, ms_s1_4_fus,
+        ms_s2_4, tot_h8,         8192000.0 / tot_h8, tot_h4,  8192000.0 / tot_h4,
     });
 
     // HINT4L-M8 (n_lut=256, uint8 mscales) S=8192 inline vs unpack+HINT8-NAX parity & benchmark
@@ -5190,7 +5473,7 @@ test "gpu-q4h8: tree verify primitives (PLE tree, GDN recurTree+replay, row_attn
 
         var t_tbl: [6 * 8]i32 = undefined;
         gdn_dec.treeTable(&tree_parents, &t_tbl);
-        const tbl_arr = mlx.mlx_array_new_data(&t_tbl, &[_]c_int{ 6 * 8 }, 1, .int32);
+        const tbl_arr = mlx.mlx_array_new_data(&t_tbl, &[_]c_int{6 * 8}, 1, .int32);
         defer _ = mlx.mlx_array_free(tbl_arr);
 
         const rec = (try gdn_dec.recurTree(g_geom, 8, .{
@@ -6107,7 +6390,7 @@ test "gpu-q4h8: Wave 32 mega-fusion parity (moeRotRouterGate, 5-dispatch HINT4L-
             {
                 var flat_idx = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(flat_idx);
-                try mlx.check(mlx.mlx_reshape(&flat_idx, rt_fus.inds, &[_]c_int{ m_w32 * topk_w32 }, 1, s));
+                try mlx.check(mlx.mlx_reshape(&flat_idx, rt_fus.inds, &[_]c_int{m_w32 * topk_w32}, 1, s));
                 try mlx.check(mlx.mlx_astype(&inds_u32, flat_idx, .uint32, s));
             }
             const y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, gu_q, gu_m, gu_s, inds_u32, q_sgu.q, q_sgu.s, m_w32, 2 * inter_w32, k_w32, topk_w32, 16, .bfloat16, s);
@@ -6132,7 +6415,7 @@ test "gpu-q4h8: Wave 32 mega-fusion parity (moeRotRouterGate, 5-dispatch HINT4L-
             {
                 var flat_ref = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(flat_ref);
-                try mlx.check(mlx.mlx_reshape(&flat_ref, rt_ref.inds, &[_]c_int{ m_w32 * topk_w32 }, 1, s));
+                try mlx.check(mlx.mlx_reshape(&flat_ref, rt_ref.inds, &[_]c_int{m_w32 * topk_w32}, 1, s));
                 try mlx.check(mlx.mlx_astype(&inds_ref, flat_ref, .uint32, s));
             }
             const sgu_y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr_ref, q_sgu.q, q_sgu.s, .bfloat16, null, 4, s);
@@ -6293,10 +6576,34 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
         \\
     , .{
         mach,
-        cfg_qkvz.mode, cfg_qkvz.bm, cfg_qkvz.bn, cfg_qkvz.nsg, cfg_qkvz.swz, cfg_qkvz.two, cfg_qkvz.split,
-        cfg_qkvi.mode, cfg_qkvi.bm, cfg_qkvi.bn, cfg_qkvi.nsg, cfg_qkvi.swz, cfg_qkvi.two, cfg_qkvi.split,
-        cfg_out.mode, cfg_out.bm, cfg_out.bn, cfg_out.nsg, cfg_out.swz, cfg_out.two, cfg_out.split,
-        cfg_hcdn.mode, cfg_hcdn.bm, cfg_hcdn.bn, cfg_hcdn.nsg, cfg_hcdn.swz, cfg_hcdn.two, cfg_hcdn.split,
+        cfg_qkvz.mode,
+        cfg_qkvz.bm,
+        cfg_qkvz.bn,
+        cfg_qkvz.nsg,
+        cfg_qkvz.swz,
+        cfg_qkvz.two,
+        cfg_qkvz.split,
+        cfg_qkvi.mode,
+        cfg_qkvi.bm,
+        cfg_qkvi.bn,
+        cfg_qkvi.nsg,
+        cfg_qkvi.swz,
+        cfg_qkvi.two,
+        cfg_qkvi.split,
+        cfg_out.mode,
+        cfg_out.bm,
+        cfg_out.bn,
+        cfg_out.nsg,
+        cfg_out.swz,
+        cfg_out.two,
+        cfg_out.split,
+        cfg_hcdn.mode,
+        cfg_hcdn.bm,
+        cfg_hcdn.bn,
+        cfg_hcdn.nsg,
+        cfg_hcdn.swz,
+        cfg_hcdn.two,
+        cfg_hcdn.split,
     });
 
     // ── PHASE 1: PREFILL (S = 8192 chunk, 40 layers) ──
@@ -6525,12 +6832,39 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg_pipe, "Hv", g.hv));
         {
             const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-                .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-                .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-                .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-                .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+                .qkv = qkv_g,
+                .qkv_off = 0,
+                .qkv_stride = conv_dim,
+                .b = b_g,
+                .b_off = 0,
+                .b_stride = g.hv,
+                .a = a_g,
+                .a_off = 0,
+                .a_stride = g.hv,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .conv_state = conv_st,
+                .conv_w = conv_w,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .qk_eps = c.rms_norm_eps,
+                .hk = g.hk,
+                .hv = g.hv,
+                .dk = g.dk,
+                .dv = g.dv,
+                .seq = m,
+                .batch = 1,
+                .gate = true,
+                .g_dtype = .bfloat16,
             })).?;
-            defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+            defer {
+                _ = mlx.mlx_array_free(p.q);
+                _ = mlx.mlx_array_free(p.k);
+                _ = mlx.mlx_array_free(p.v);
+                _ = mlx.mlx_array_free(p.conv_state);
+                _ = mlx.mlx_array_free(p.g);
+                _ = mlx.mlx_array_free(p.beta);
+            }
             const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
             const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
             defer _ = mlx.mlx_vector_array_free(ivec);
@@ -6546,12 +6880,39 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
         }
         for (0..iters) |idx| {
             const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-                .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-                .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-                .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-                .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+                .qkv = qkv_g,
+                .qkv_off = 0,
+                .qkv_stride = conv_dim,
+                .b = b_g,
+                .b_off = 0,
+                .b_stride = g.hv,
+                .a = a_g,
+                .a_off = 0,
+                .a_stride = g.hv,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .conv_state = conv_st,
+                .conv_w = conv_w,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .qk_eps = c.rms_norm_eps,
+                .hk = g.hk,
+                .hv = g.hv,
+                .dk = g.dk,
+                .dv = g.dv,
+                .seq = m,
+                .batch = 1,
+                .gate = true,
+                .g_dtype = .bfloat16,
             })).?;
-            defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+            defer {
+                _ = mlx.mlx_array_free(p.q);
+                _ = mlx.mlx_array_free(p.k);
+                _ = mlx.mlx_array_free(p.v);
+                _ = mlx.mlx_array_free(p.conv_state);
+                _ = mlx.mlx_array_free(p.g);
+                _ = mlx.mlx_array_free(p.beta);
+            }
             const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
             const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
             defer _ = mlx.mlx_vector_array_free(ivec);
@@ -6568,12 +6929,39 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
         var clk_gdn = RooflineClock.begin();
         for (0..iters) |idx| {
             const p = (try kit.blocks.gdn.decode_fused.gdnPreworkFused(s, .{
-                .qkv = qkv_g, .qkv_off = 0, .qkv_stride = conv_dim, .b = b_g, .b_off = 0, .b_stride = g.hv,
-                .a = a_g, .a_off = 0, .a_stride = g.hv, .A_log = a_log, .dt_bias = dt_bias, .conv_state = conv_st,
-                .conv_w = conv_w, .q_scale = gsc.q_scale, .k_scale = gsc.k_scale, .qk_eps = c.rms_norm_eps,
-                .hk = g.hk, .hv = g.hv, .dk = g.dk, .dv = g.dv, .seq = m, .batch = 1, .gate = true, .g_dtype = .bfloat16,
+                .qkv = qkv_g,
+                .qkv_off = 0,
+                .qkv_stride = conv_dim,
+                .b = b_g,
+                .b_off = 0,
+                .b_stride = g.hv,
+                .a = a_g,
+                .a_off = 0,
+                .a_stride = g.hv,
+                .A_log = a_log,
+                .dt_bias = dt_bias,
+                .conv_state = conv_st,
+                .conv_w = conv_w,
+                .q_scale = gsc.q_scale,
+                .k_scale = gsc.k_scale,
+                .qk_eps = c.rms_norm_eps,
+                .hk = g.hk,
+                .hv = g.hv,
+                .dk = g.dk,
+                .dv = g.dv,
+                .seq = m,
+                .batch = 1,
+                .gate = true,
+                .g_dtype = .bfloat16,
             })).?;
-            defer { _ = mlx.mlx_array_free(p.q); _ = mlx.mlx_array_free(p.k); _ = mlx.mlx_array_free(p.v); _ = mlx.mlx_array_free(p.conv_state); _ = mlx.mlx_array_free(p.g); _ = mlx.mlx_array_free(p.beta); }
+            defer {
+                _ = mlx.mlx_array_free(p.q);
+                _ = mlx.mlx_array_free(p.k);
+                _ = mlx.mlx_array_free(p.v);
+                _ = mlx.mlx_array_free(p.conv_state);
+                _ = mlx.mlx_array_free(p.g);
+                _ = mlx.mlx_array_free(p.beta);
+            }
             const ins = [_]mlx.mlx_array{ p.q, p.k, p.v, p.g, p.beta, ssm_st, T_sc };
             const ivec = mlx.mlx_vector_array_new_data(&ins, ins.len);
             defer _ = mlx.mlx_vector_array_free(ivec);
@@ -6865,10 +7253,9 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
         std.debug.print(
             "| **PHASE 1 TOTAL (S=8192)** | 40 | {d:.3} | {d:.2} | {d:.2} | - | {d:.2} | {d:.1}% | {d:.1} | {d:.1}% | {d:.1} | {d:.0} tok/s |\n",
             .{
-                pf_wall_ms, pf_wall_ms, pf_enc_ms,
-                pf_gflops / pf_wall_ms, 100.0 * (pf_gflops / pf_wall_ms) / 236.0,
-                pf_bytes_mb / pf_wall_ms, 100.0 * (pf_bytes_mb / pf_wall_ms) / 819.0,
-                (pf_gflops * 1000.0) / pf_bytes_mb, 8192000.0 / pf_wall_ms,
+                pf_wall_ms,                                 pf_wall_ms,                               pf_enc_ms,
+                pf_gflops / pf_wall_ms,                     100.0 * (pf_gflops / pf_wall_ms) / 236.0, pf_bytes_mb / pf_wall_ms,
+                100.0 * (pf_bytes_mb / pf_wall_ms) / 819.0, (pf_gflops * 1000.0) / pf_bytes_mb,       8192000.0 / pf_wall_ms,
             },
         );
     }
@@ -6893,12 +7280,18 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 const hc_inj = try alloc.alloc(mlx.mlx_array, n_hc);
                 const hc_nw = try alloc.alloc(mlx.mlx_array, n_hc);
                 defer {
-                    freeSlice(hc_dn_q); alloc.free(hc_dn_q);
-                    freeSlice(hc_dn_s); alloc.free(hc_dn_s);
-                    freeSlice(hc_up_q); alloc.free(hc_up_q);
-                    freeSlice(hc_up_s); alloc.free(hc_up_s);
-                    freeSlice(hc_inj); alloc.free(hc_inj);
-                    freeSlice(hc_nw); alloc.free(hc_nw);
+                    freeSlice(hc_dn_q);
+                    alloc.free(hc_dn_q);
+                    freeSlice(hc_dn_s);
+                    alloc.free(hc_dn_s);
+                    freeSlice(hc_up_q);
+                    alloc.free(hc_up_q);
+                    freeSlice(hc_up_s);
+                    alloc.free(hc_up_s);
+                    freeSlice(hc_inj);
+                    alloc.free(hc_inj);
+                    freeSlice(hc_nw);
+                    alloc.free(hc_nw);
                 }
                 for (0..n_hc) |lh| {
                     hc_dn_q[lh] = mlx.mlx_array_new();
@@ -7086,7 +7479,12 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 const n_2d: usize = 30;
                 const d_q = try alloc.alloc(mlx.mlx_array, n_2d);
                 const d_s = try alloc.alloc(mlx.mlx_array, n_2d);
-                defer { freeSlice(d_q); alloc.free(d_q); freeSlice(d_s); alloc.free(d_s); }
+                defer {
+                    freeSlice(d_q);
+                    alloc.free(d_q);
+                    freeSlice(d_s);
+                    alloc.free(d_s);
+                }
                 for (0..n_2d) |li| {
                     d_q[li] = mlx.mlx_array_new();
                     d_s[li] = mlx.mlx_array_new();
@@ -7176,7 +7574,12 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 const n_out: usize = 30;
                 const oq = try alloc.alloc(mlx.mlx_array, n_out);
                 const os = try alloc.alloc(mlx.mlx_array, n_out);
-                defer { freeSlice(oq); alloc.free(oq); freeSlice(os); alloc.free(os); }
+                defer {
+                    freeSlice(oq);
+                    alloc.free(oq);
+                    freeSlice(os);
+                    alloc.free(os);
+                }
                 for (0..n_out) |li| {
                     oq[li] = mlx.mlx_array_new();
                     os[li] = mlx.mlx_array_new();
@@ -7186,15 +7589,22 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 const n_qkvi: usize = 10;
                 const qq = try alloc.alloc(mlx.mlx_array, n_qkvi);
                 const qs = try alloc.alloc(mlx.mlx_array, n_qkvi);
-                defer { freeSlice(qq); alloc.free(qq); freeSlice(qs); alloc.free(qs); }
+                defer {
+                    freeSlice(qq);
+                    alloc.free(qq);
+                    freeSlice(qs);
+                    alloc.free(qs);
+                }
                 for (0..n_qkvi) |li| {
                     qq[li] = mlx.mlx_array_new();
                     qs[li] = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_ones(&qq[li], &[_]c_int{ 9856, 2048 }, 2, .int8, s));
                     try mlx.check(mlx.mlx_ones(&qs[li], &[_]c_int{ 8, 9856 }, 2, .float32, s));
                 }
-                try evalAll(oq); try evalAll(os);
-                try evalAll(qq); try evalAll(qs);
+                try evalAll(oq);
+                try evalAll(os);
+                try evalAll(qq);
+                try evalAll(qs);
 
                 const xr4 = try makeRandBf16(6448 + @as(u64, @intCast(m_val)), &[_]c_int{ m_val, 4096 }, 0.3, s);
                 defer _ = mlx.mlx_array_free(xr4);
@@ -7202,7 +7612,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 defer _ = mlx.mlx_array_free(xr2);
                 const wo = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr4, oq[0], os[0], .bfloat16, null, 4, s);
                 const wq = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr2, qq[0], qs[0], .bfloat16, null, 4, s);
-                defer { _ = mlx.mlx_array_free(wo); _ = mlx.mlx_array_free(wq); }
+                defer {
+                    _ = mlx.mlx_array_free(wo);
+                    _ = mlx.mlx_array_free(wq);
+                }
                 try evalAll(&[_]mlx.mlx_array{ wo, wq });
 
                 var outs_o: [n_out]mlx.mlx_array = @splat(.{ .ctx = null });
@@ -7214,7 +7627,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                     clk.markEncode();
                     try evalAll(&outs_o);
                     const smp = clk.finish(n_out);
-                    if (smp.call_ms < best_o) { best_o = smp.call_ms; smp_out_c = smp; }
+                    if (smp.call_ms < best_o) {
+                        best_o = smp.call_ms;
+                        smp_out_c = smp;
+                    }
                     freeSlice(&outs_o);
                 }
 
@@ -7227,7 +7643,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                     clk.markEncode();
                     try evalAll(&outs_qk);
                     const smp = clk.finish(n_qkvi);
-                    if (smp.call_ms < best_qk) { best_qk = smp.call_ms; smp_qkvi_c = smp; }
+                    if (smp.call_ms < best_qk) {
+                        best_qk = smp.call_ms;
+                        smp_qkvi_c = smp;
+                    }
                     freeSlice(&outs_qk);
                 }
                 const mf: f64 = @floatFromInt(m_val);
@@ -7255,11 +7674,30 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 const sdnq_a = try alloc.alloc(mlx.mlx_array, n_moe);
                 const sdns_a = try alloc.alloc(mlx.mlx_array, n_moe);
                 defer {
-                    freeSlice(gq_a); alloc.free(gq_a); freeSlice(gm_a); alloc.free(gm_a); freeSlice(gs_a); alloc.free(gs_a);
-                    freeSlice(dq_a); alloc.free(dq_a); freeSlice(dm_a); alloc.free(dm_a); freeSlice(ds_a); alloc.free(ds_a);
-                    freeSlice(rtr_a); alloc.free(rtr_a); freeSlice(seg_a); alloc.free(seg_a);
-                    freeSlice(sguq_a); alloc.free(sguq_a); freeSlice(sgus_a); alloc.free(sgus_a);
-                    freeSlice(sdnq_a); alloc.free(sdnq_a); freeSlice(sdns_a); alloc.free(sdns_a);
+                    freeSlice(gq_a);
+                    alloc.free(gq_a);
+                    freeSlice(gm_a);
+                    alloc.free(gm_a);
+                    freeSlice(gs_a);
+                    alloc.free(gs_a);
+                    freeSlice(dq_a);
+                    alloc.free(dq_a);
+                    freeSlice(dm_a);
+                    alloc.free(dm_a);
+                    freeSlice(ds_a);
+                    alloc.free(ds_a);
+                    freeSlice(rtr_a);
+                    alloc.free(rtr_a);
+                    freeSlice(seg_a);
+                    alloc.free(seg_a);
+                    freeSlice(sguq_a);
+                    alloc.free(sguq_a);
+                    freeSlice(sgus_a);
+                    alloc.free(sgus_a);
+                    freeSlice(sdnq_a);
+                    alloc.free(sdnq_a);
+                    freeSlice(sdns_a);
+                    alloc.free(sdns_a);
                 }
                 for (0..n_moe) |li| {
                     gq_a[li] = mlx.mlx_array_new();
@@ -7287,11 +7725,18 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                     try mlx.check(mlx.mlx_ones(&sdnq_a[li], &[_]c_int{ 2048, 512 }, 2, .int8, s));
                     try mlx.check(mlx.mlx_ones(&sdns_a[li], &[_]c_int{ 2, 2048 }, 2, .float32, s));
                 }
-                try evalAll(gq_a); try evalAll(gm_a); try evalAll(gs_a);
-                try evalAll(dq_a); try evalAll(dm_a); try evalAll(ds_a);
-                try evalAll(rtr_a); try evalAll(seg_a);
-                try evalAll(sguq_a); try evalAll(sgus_a);
-                try evalAll(sdnq_a); try evalAll(sdns_a);
+                try evalAll(gq_a);
+                try evalAll(gm_a);
+                try evalAll(gs_a);
+                try evalAll(dq_a);
+                try evalAll(dm_a);
+                try evalAll(ds_a);
+                try evalAll(rtr_a);
+                try evalAll(seg_a);
+                try evalAll(sguq_a);
+                try evalAll(sgus_a);
+                try evalAll(sdnq_a);
+                try evalAll(sdns_a);
 
                 const xm = try makeRandBf16(6460 + @as(u64, @intCast(m_val)), &[_]c_int{ m_val, 2048 }, 0.3, s);
                 defer _ = mlx.mlx_array_free(xm);
@@ -7313,11 +7758,17 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
 
                 const w_s1 = try tnx.hint4l.moe.moeGemvHint4lB256(xr, gq_a[0], gm_a[0], gs_a[0], ind_arr, tp_m, 1024, 2048, 8, true, 16, .bfloat16, s);
                 const w_s2 = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSum(arm, dq_a[0], dm_a[0], ds_a[0], ind_arr, sc_arr, m_val, 2048, 512, 8, 16, .bfloat16, s);
-                defer { _ = mlx.mlx_array_free(w_s1); _ = mlx.mlx_array_free(w_s2); }
+                defer {
+                    _ = mlx.mlx_array_free(w_s1);
+                    _ = mlx.mlx_array_free(w_s2);
+                }
                 var wrrg = try tnx.hint8_moe_fused.moeRotRouterGate(xm, rtr_a[0], seg_a[0], .bfloat16, s);
                 defer wrrg.deinit();
                 const wrt = (try kit.blocks.moe.router_kernel.moeRouterTopK(s, wrrg.r_logits, empty_bias, 8, .softmax, true, 1.0, .bfloat16, 0, 0, null)).?;
-                defer { _ = mlx.mlx_array_free(wrt.inds); _ = mlx.mlx_array_free(wrt.norm_scores); }
+                defer {
+                    _ = mlx.mlx_array_free(wrt.inds);
+                    _ = mlx.mlx_array_free(wrt.norm_scores);
+                }
                 var w_fidx = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(w_fidx);
                 try mlx.check(mlx.mlx_reshape(&w_fidx, wrt.inds, &[_]c_int{tp_m}, 1, s));
@@ -7367,7 +7818,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                         var rrg = try tnx.hint8_moe_fused.moeRotRouterGate(xm, rtr_a[li], seg_a[li], .bfloat16, s);
                         defer rrg.deinit();
                         const rt_l = (try kit.blocks.moe.router_kernel.moeRouterTopK(s, rrg.r_logits, empty_bias, 8, .softmax, true, 1.0, .bfloat16, 0, 0, null)).?;
-                        defer { _ = mlx.mlx_array_free(rt_l.inds); _ = mlx.mlx_array_free(rt_l.norm_scores); }
+                        defer {
+                            _ = mlx.mlx_array_free(rt_l.inds);
+                            _ = mlx.mlx_array_free(rt_l.norm_scores);
+                        }
                         var f_idx = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(f_idx);
                         try mlx.check(mlx.mlx_reshape(&f_idx, rt_l.inds, &[_]c_int{tp_m}, 1, s));
@@ -7404,7 +7858,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
             {
                 var lmq: [2]mlx.mlx_array = @splat(.{ .ctx = null });
                 var lms: [2]mlx.mlx_array = @splat(.{ .ctx = null });
-                defer { freeSlice(&lmq); freeSlice(&lms); }
+                defer {
+                    freeSlice(&lmq);
+                    freeSlice(&lms);
+                }
                 for (0..2) |lj| {
                     lmq[lj] = mlx.mlx_array_new();
                     lms[lj] = mlx.mlx_array_new();
@@ -7427,7 +7884,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                     clk.markEncode();
                     try evalSync(y_lm);
                     const smp = clk.finish(1);
-                    if (smp.call_ms < best_lm) { best_lm = smp.call_ms; smp_lm_c = smp; }
+                    if (smp.call_ms < best_lm) {
+                        best_lm = smp.call_ms;
+                        smp_lm_c = smp;
+                    }
                 }
                 const mf: f64 = @floatFromInt(m_val);
                 emitRooflineRow("LM Head argmax Cold", 1, smp_lm_c, mf * 1.017, 516.5, 819.0);
@@ -7441,10 +7901,10 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
             std.debug.print(
                 "| **PHASE 2 LINEARS+HC+MOE+LM** | 40 | {d:.3} | {d:.2} | - | - | {d:.2} | - | {d:.1} | {d:.1}% | {d:.2} | M={d} Cold |\n",
                 .{
-                    dec_sum_ms, dec_sum_ms,
-                    dec_gf_sub / dec_sum_ms,
-                    dec_mb_sub / dec_sum_ms, 100.0 * (dec_mb_sub / dec_sum_ms) / 819.0,
-                    (dec_gf_sub * 1000.0) / dec_mb_sub, m_val,
+                    dec_sum_ms,                                dec_sum_ms,
+                    dec_gf_sub / dec_sum_ms,                   dec_mb_sub / dec_sum_ms,
+                    100.0 * (dec_mb_sub / dec_sum_ms) / 819.0, (dec_gf_sub * 1000.0) / dec_mb_sub,
+                    m_val,
                 },
             );
         }
@@ -7782,7 +8242,9 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
 
         // K19
         var q_idx_ref: mlx.mlx_array = .{ .ctx = null };
-        defer if (q_idx_ref.ctx != null) { _ = mlx.mlx_array_free(q_idx_ref); };
+        defer if (q_idx_ref.ctx != null) {
+            _ = mlx.mlx_array_free(q_idx_ref);
+        };
         {
             var cold_ms: f64 = 0;
             {
@@ -7807,7 +8269,9 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
 
         // K12
         var sc_ref: mlx.mlx_array = .{ .ctx = null };
-        defer if (sc_ref.ctx != null) { _ = mlx.mlx_array_free(sc_ref); };
+        defer if (sc_ref.ctx != null) {
+            _ = mlx.mlx_array_free(sc_ref);
+        };
         {
             var cold_ms: f64 = 0;
             {
@@ -7832,7 +8296,9 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
 
         // K2
         var blk_ref: mlx.mlx_array = .{ .ctx = null };
-        defer if (blk_ref.ctx != null) { _ = mlx.mlx_array_free(blk_ref); };
+        defer if (blk_ref.ctx != null) {
+            _ = mlx.mlx_array_free(blk_ref);
+        };
         {
             var cold_ms: f64 = 0;
             {
@@ -7869,12 +8335,16 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
             for ([_]c_int{ 2048, 4096 }) |ch| {
                 var best_ch_ms: f64 = 1e9;
                 var cat_ref: mlx.mlx_array = .{ .ctx = null };
-                defer if (cat_ref.ctx != null) { _ = mlx.mlx_array_free(cat_ref); };
+                defer if (cat_ref.ctx != null) {
+                    _ = mlx.mlx_array_free(cat_ref);
+                };
                 for (0..iters + 1) |ri| {
                     var clk = RooflineClock.begin();
                     var parts_c: [16]mlx.mlx_array = @splat(.{ .ctx = null });
                     var np: usize = 0;
-                    defer for (parts_c[0..np]) |pa| { if (pa.ctx != null) _ = mlx.mlx_array_free(pa); };
+                    defer for (parts_c[0..np]) |pa| {
+                        if (pa.ctx != null) _ = mlx.mlx_array_free(pa);
+                    };
                     var t0: c_int = 0;
                     while (t0 < m and np < parts_c.len) {
                         const t1: c_int = @min(m, t0 + ch);
@@ -7955,7 +8425,9 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
 
         // K14m3 (prequant)
         var ao_ref: mlx.mlx_array = .{ .ctx = null };
-        defer if (ao_ref.ctx != null) { _ = mlx.mlx_array_free(ao_ref); };
+        defer if (ao_ref.ctx != null) {
+            _ = mlx.mlx_array_free(ao_ref);
+        };
         {
             var cold_ms: f64 = 0;
             {
@@ -8299,12 +8771,18 @@ test "gpu-q4h8: S=17724 prefill & decode sub-op forensics (QWEN4_PROF_17K)" {
         const hc_inj = try alloc.alloc(mlx.mlx_array, n_hc);
         const hc_nw = try alloc.alloc(mlx.mlx_array, n_hc);
         defer {
-            freeSlice(hc_dn_q); alloc.free(hc_dn_q);
-            freeSlice(hc_dn_s); alloc.free(hc_dn_s);
-            freeSlice(hc_up_q); alloc.free(hc_up_q);
-            freeSlice(hc_up_s); alloc.free(hc_up_s);
-            freeSlice(hc_inj); alloc.free(hc_inj);
-            freeSlice(hc_nw); alloc.free(hc_nw);
+            freeSlice(hc_dn_q);
+            alloc.free(hc_dn_q);
+            freeSlice(hc_dn_s);
+            alloc.free(hc_dn_s);
+            freeSlice(hc_up_q);
+            alloc.free(hc_up_q);
+            freeSlice(hc_up_s);
+            alloc.free(hc_up_s);
+            freeSlice(hc_inj);
+            alloc.free(hc_inj);
+            freeSlice(hc_nw);
+            alloc.free(hc_nw);
         }
         for (0..n_hc) |lh| {
             hc_dn_q[lh] = mlx.mlx_array_new();
@@ -10564,10 +11042,14 @@ test "gpu-q4h8: Decode Wave 4 MoE Dedup S1/S2 & HC L2 COL_SG=4/8 parity and M=3 
         const dq_a = try alloc.alloc(mlx.mlx_array, n_moe);
         const ds_a = try alloc.alloc(mlx.mlx_array, n_moe);
         defer {
-            freeSlice(gq_a); alloc.free(gq_a);
-            freeSlice(gs_a); alloc.free(gs_a);
-            freeSlice(dq_a); alloc.free(dq_a);
-            freeSlice(ds_a); alloc.free(ds_a);
+            freeSlice(gq_a);
+            alloc.free(gq_a);
+            freeSlice(gs_a);
+            alloc.free(gs_a);
+            freeSlice(dq_a);
+            alloc.free(dq_a);
+            freeSlice(ds_a);
+            alloc.free(ds_a);
         }
         for (0..n_moe) |li| {
             gq_a[li] = mlx.mlx_array_new();
@@ -10579,8 +11061,10 @@ test "gpu-q4h8: Decode Wave 4 MoE Dedup S1/S2 & HC L2 COL_SG=4/8 parity and M=3 
             try mlx.check(mlx.mlx_ones(&dq_a[li], &[_]c_int{ e_cnt, k_dim, inter }, 3, .int8, s));
             try mlx.check(mlx.mlx_ones(&ds_a[li], &[_]c_int{ e_cnt, k_dim, @divExact(inter, 256) }, 3, .float32, s));
         }
-        try evalAll(gq_a); try evalAll(gs_a);
-        try evalAll(dq_a); try evalAll(ds_a);
+        try evalAll(gq_a);
+        try evalAll(gs_a);
+        try evalAll(dq_a);
+        try evalAll(ds_a);
 
         const xr = try makeRandBf16(9470, &[_]c_int{ m_val, k_dim }, 0.25, s);
         defer _ = mlx.mlx_array_free(xr);
@@ -10687,8 +11171,10 @@ test "gpu-q4h8: Decode Wave 4 MoE Dedup S1/S2 & HC L2 COL_SG=4/8 parity and M=3 
         const upq_a = try alloc.alloc(mlx.mlx_array, n_hc);
         const ups_a = try alloc.alloc(mlx.mlx_array, n_hc);
         defer {
-            freeSlice(upq_a); alloc.free(upq_a);
-            freeSlice(ups_a); alloc.free(ups_a);
+            freeSlice(upq_a);
+            alloc.free(upq_a);
+            freeSlice(ups_a);
+            alloc.free(ups_a);
         }
         for (0..n_hc) |lh| {
             upq_a[lh] = mlx.mlx_array_new();
@@ -10696,7 +11182,8 @@ test "gpu-q4h8: Decode Wave 4 MoE Dedup S1/S2 & HC L2 COL_SG=4/8 parity and M=3 
             try mlx.check(mlx.mlx_ones(&upq_a[lh], &[_]c_int{ 4 * k_dim, 256 }, 2, .int8, s));
             try mlx.check(mlx.mlx_ones(&ups_a[lh], &[_]c_int{4 * k_dim}, 1, .float32, s));
         }
-        try evalAll(upq_a); try evalAll(ups_a);
+        try evalAll(upq_a);
+        try evalAll(ups_a);
         const dp_c = try makeRandBf16(9480, &[_]c_int{ m_val, 8, 256 }, 0.2, s);
         defer _ = mlx.mlx_array_free(dp_c);
         const n4_c = try makeRandBf16(9481, &[_]c_int{ 1, m_val, 4, k_dim }, 0.2, s);
@@ -10895,8 +11382,10 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
         @memset(wq_g, .{ .ctx = null });
         @memset(ws_g, .{ .ctx = null });
         defer {
-            freeSlice(wq_g); alloc.free(wq_g);
-            freeSlice(ws_g); alloc.free(ws_g);
+            freeSlice(wq_g);
+            alloc.free(wq_g);
+            freeSlice(ws_g);
+            alloc.free(ws_g);
         }
         for (0..n_gdn) |lg| {
             wq_g[lg] = mlx.mlx_array_new();
@@ -10972,12 +11461,18 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
         @memset(sguq_m, .{ .ctx = null });
         @memset(sgus_m, .{ .ctx = null });
         defer {
-            freeSlice(gq_m); alloc.free(gq_m);
-            freeSlice(gs_m); alloc.free(gs_m);
-            freeSlice(wr_m); alloc.free(wr_m);
-            freeSlice(wsg_m); alloc.free(wsg_m);
-            freeSlice(sguq_m); alloc.free(sguq_m);
-            freeSlice(sgus_m); alloc.free(sgus_m);
+            freeSlice(gq_m);
+            alloc.free(gq_m);
+            freeSlice(gs_m);
+            alloc.free(gs_m);
+            freeSlice(wr_m);
+            alloc.free(wr_m);
+            freeSlice(wsg_m);
+            alloc.free(wsg_m);
+            freeSlice(sguq_m);
+            alloc.free(sguq_m);
+            freeSlice(sgus_m);
+            alloc.free(sgus_m);
         }
         for (0..n_moe) |li| {
             gq_m[li] = mlx.mlx_array_new();
@@ -11348,7 +11843,27 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
         defer _ = mlx.mlx_array_free(tab_arr);
 
         var d1 = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(
-            j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, m_val, true, .bfloat16, s,
+            j_all,
+            x_in,
+            w_ab,
+            conv_in,
+            ssm_in,
+            conv_w,
+            a_log,
+            dt_bias,
+            q_sc,
+            k_sc,
+            tab_arr,
+            norm_w,
+            1e-6,
+            hk,
+            hv,
+            dk,
+            dv,
+            m_val,
+            true,
+            .bfloat16,
+            s,
         );
         defer d1.deinit();
         const path = [_]i32{ 0, 1, 2 };
@@ -11363,7 +11878,27 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
         defer _ = mlx.mlx_array_free(rep.conv_state);
 
         var df = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatchWithFinalState(
-            j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, m_val, true, .bfloat16, s,
+            j_all,
+            x_in,
+            w_ab,
+            conv_in,
+            ssm_in,
+            conv_w,
+            a_log,
+            dt_bias,
+            q_sc,
+            k_sc,
+            tab_arr,
+            norm_w,
+            1e-6,
+            hk,
+            hv,
+            dk,
+            dv,
+            m_val,
+            true,
+            .bfloat16,
+            s,
         );
         defer df.deinit();
 
@@ -11723,9 +12258,9 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
         defer _ = mlx.mlx_array_free(pos_b);
         const gi_b = [_]i32{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4 };
         const vf_b = [_]i32{ 1, 1, 1, 0, 0, 1 };
-        const ga_b = mlx.mlx_array_new_data(&gi_b, &[_]c_int{ 2 * m_val * 4 }, 1, .int32);
+        const ga_b = mlx.mlx_array_new_data(&gi_b, &[_]c_int{2 * m_val * 4}, 1, .int32);
         defer _ = mlx.mlx_array_free(ga_b);
-        const va_b = mlx.mlx_array_new_data(&vf_b, &[_]c_int{ 2 * m_val }, 1, .int32);
+        const va_b = mlx.mlx_array_new_data(&vf_b, &[_]c_int{2 * m_val}, 1, .int32);
         defer _ = mlx.mlx_array_free(va_b);
 
         var ev_qsa: [4 * n_attn]mlx.mlx_array = undefined;
@@ -11802,10 +12337,11 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
             \\  [d6 M=3 Cold] HC Rot 40x: v1={d:.3}ms (cpu={d:.0}%) v2={d:.3}ms (cpu={d:.0}%)
             \\
         , .{
-            r_g_base.call_ms, r_g_pipe.call_ms, r_g_n2_pipe.call_ms,
-            r_qsa_split.call_ms, r_qsa_split.cpu_pct, r_qsa_fus.call_ms, r_qsa_fus.cpu_pct,
-            r_gdn_split.call_ms, r_gdn_split.cpu_pct, r_gdn_fin.call_ms, r_gdn_fin.cpu_pct,
-            r_hcv1.call_ms, r_hcv1.cpu_pct, r_hcv2.call_ms, r_hcv2.cpu_pct,
+            r_g_base.call_ms,    r_g_pipe.call_ms,    r_g_n2_pipe.call_ms,
+            r_qsa_split.call_ms, r_qsa_split.cpu_pct, r_qsa_fus.call_ms,
+            r_qsa_fus.cpu_pct,   r_gdn_split.call_ms, r_gdn_split.cpu_pct,
+            r_gdn_fin.call_ms,   r_gdn_fin.cpu_pct,   r_hcv1.call_ms,
+            r_hcv1.cpu_pct,      r_hcv2.call_ms,      r_hcv2.cpu_pct,
         });
     }
     std.debug.print("gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity & Cold M=3 microbench -> ok\n", .{});
@@ -13647,10 +14183,14 @@ test "gpu-q4h8: W12A Grouped MoE V2 M=5,8 parity and 40L cold bench" {
         const dq_a = try alloc.alloc(mlx.mlx_array, n_moe);
         const ds_a = try alloc.alloc(mlx.mlx_array, n_moe);
         defer {
-            freeSlice(gq_a); alloc.free(gq_a);
-            freeSlice(gs_a); alloc.free(gs_a);
-            freeSlice(dq_a); alloc.free(dq_a);
-            freeSlice(ds_a); alloc.free(ds_a);
+            freeSlice(gq_a);
+            alloc.free(gq_a);
+            freeSlice(gs_a);
+            alloc.free(gs_a);
+            freeSlice(dq_a);
+            alloc.free(dq_a);
+            freeSlice(ds_a);
+            alloc.free(ds_a);
         }
         for (0..n_moe) |li| {
             gq_a[li] = mlx.mlx_array_new();
@@ -13662,8 +14202,10 @@ test "gpu-q4h8: W12A Grouped MoE V2 M=5,8 parity and 40L cold bench" {
             try mlx.check(mlx.mlx_ones(&dq_a[li], &[_]c_int{ e_cold, k_dim, inter }, 3, .int8, s));
             try mlx.check(mlx.mlx_ones(&ds_a[li], &[_]c_int{ e_cold, k_dim, @divExact(inter, 256) }, 3, .float32, s));
         }
-        try evalAll(gq_a); try evalAll(gs_a);
-        try evalAll(dq_a); try evalAll(ds_a);
+        try evalAll(gq_a);
+        try evalAll(gs_a);
+        try evalAll(dq_a);
+        try evalAll(ds_a);
 
         const xr = try makeRandBf16(12500, &[_]c_int{ m_val, k_dim }, 0.25, s);
         defer _ = mlx.mlx_array_free(xr);

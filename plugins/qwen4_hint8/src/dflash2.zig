@@ -113,7 +113,7 @@ pub fn configuredPath() ?[]const u8 {
 
 pub fn tapMode() TapMode {
     const cached = g_tap_mode_flag.load(.monotonic);
-    if (cached != 0) return @enumFromInt(cached);
+    if (cached != 0) return @fromBackingInt(@intCast(cached));
     const mode: TapMode = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_TAP")) |raw| blk: {
         const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (std.ascii.eqlIgnoreCase(val, "mean")) break :blk .mean;
@@ -123,7 +123,7 @@ pub fn tapMode() TapMode {
         if (std.ascii.eqlIgnoreCase(val, "mlp_mix") or std.ascii.eqlIgnoreCase(val, "mlpmix")) break :blk .mlp_mix;
         break :blk .attn_mix;
     } else .attn_mix;
-    g_tap_mode_flag.store(@intFromEnum(mode), .monotonic);
+    g_tap_mode_flag.store(@backingInt(mode), .monotonic);
     return mode;
 }
 

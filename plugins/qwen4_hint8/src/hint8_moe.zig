@@ -45,22 +45,22 @@ pub const Hint4lI8Cache = struct {
 pub const RoutedExperts = union(enum) {
     bf16: struct {
         gate_up_nk: Array, // [E, 2*I, K]
-        down_nk: Array,    // [E, K, I]
+        down_nk: Array, // [E, K, I]
     },
     hint8: struct {
         gate_up_q: Array, // [E, 2*I, K] int8
         gate_up_s: Array, // [E, 2*I, K/256] f32
-        down_q: Array,    // [E, K, I] int8
-        down_s: Array,    // [E, K, I/256] f32
+        down_q: Array, // [E, K, I] int8
+        down_s: Array, // [E, K, I/256] f32
     },
     hint4l: struct {
         gate_up_q: Array, // [E, 2*I, K/2] uint8
         gate_up_m: Array, // [E, 2*I, K/256] uint64 (G16) or uint32 (G32)
         gate_up_s: Array, // [E, 2*I, K/256] f32
-        down_q: Array,    // [E, K, I/2] uint8
-        down_m: Array,    // [E, K, I/256] uint64 (G16) or uint32 (G32)
-        down_s: Array,    // [E, K, I/256] f32
-        group_size: u32,  // 16 or 32
+        down_q: Array, // [E, K, I/2] uint8
+        down_m: Array, // [E, K, I/256] uint64 (G16) or uint32 (G32)
+        down_s: Array, // [E, K, I/256] f32
+        group_size: u32, // 16 or 32
         cache: ?*Hint4lI8Cache = null,
     },
     q4: struct {
@@ -183,12 +183,12 @@ pub fn validateHint4lExperts(
 }
 
 pub const MoeWeights = struct {
-    router: LinearWeight,             // [256, 2048]
+    router: LinearWeight, // [256, 2048]
     routed: RoutedExperts,
-    shared_gate: LinearWeight,        // [512, 2048] (or null-ctx when joined)
-    shared_up: LinearWeight,          // [512, 2048] (or null-ctx when joined)
+    shared_gate: LinearWeight, // [512, 2048] (or null-ctx when joined)
+    shared_up: LinearWeight, // [512, 2048] (or null-ctx when joined)
     shared_gate_up: ?LinearWeight = null, // [1024, 2048] joined gate|up
-    shared_down: LinearWeight,        // [2048, 512]
+    shared_down: LinearWeight, // [2048, 512]
     shared_expert_gate: LinearWeight, // [1, 2048]
     router_q: Array = .{ .ctx = null },
     router_s: Array = .{ .ctx = null },
@@ -288,10 +288,10 @@ fn resolveH4lI8CacheMode(raw_opt: ?[]const u8, ram_bytes: u64) H4lI8CacheMode {
 
 pub fn h4lI8CacheMode() H4lI8CacheMode {
     const cached = g_h4l_i8_cache_mode.load(.monotonic);
-    if (cached != 0) return @enumFromInt(cached - 1);
+    if (cached != 0) return @fromBackingInt(@intCast(cached - 1));
     const raw_opt: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_I8_CACHE")) |raw| std.mem.span(raw) else null;
     const mode = resolveH4lI8CacheMode(raw_opt, hostRamBytes());
-    g_h4l_i8_cache_mode.store(@intFromEnum(mode) + 1, .monotonic);
+    g_h4l_i8_cache_mode.store(@backingInt(mode) + 1, .monotonic);
     return mode;
 }
 
@@ -917,7 +917,7 @@ pub const SharedFuse = struct {
 
 pub fn forwardRoutedHint8(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "hint8"),
     ac: *h8l.ActCache,
@@ -934,7 +934,7 @@ pub fn forwardRoutedHint8(
 
 fn forwardRoutedHint8WithShared(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "hint8"),
     ac: *h8l.ActCache,
@@ -1177,7 +1177,7 @@ fn forwardRoutedHint8WithShared(
 
 pub fn forwardRoutedHint4l(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "hint4l"),
     ac: *h8l.ActCache,
@@ -1194,7 +1194,7 @@ pub fn forwardRoutedHint4l(
 
 fn forwardRoutedHint4lWithShared(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "hint4l"),
     ac: *h8l.ActCache,
@@ -1429,7 +1429,7 @@ fn forwardRoutedHint4lWithShared(
 
 pub fn forwardRoutedBf16(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "bf16"),
     k: c_int,
@@ -1445,7 +1445,7 @@ pub fn forwardRoutedBf16(
 
 fn forwardRoutedBf16WithShared(
     x_2d: Array,
-    inds: Array,   // [M, topk]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "bf16"),
     k: c_int,
@@ -1544,8 +1544,8 @@ fn forwardRoutedBf16WithShared(
 }
 
 pub fn forwardRoutedQ4(
-    x_2d: Array,   // [M, K]
-    inds: Array,   // [M, topk]
+    x_2d: Array, // [M, K]
+    inds: Array, // [M, topk]
     scores: Array, // [M, topk]
     w: *const @FieldType(RoutedExperts, "q4"),
     k: c_int,
@@ -1967,7 +1967,8 @@ fn forwardAtLayer(
     // Shared expert (on prefill fuse Stage-1+SwiGLU+H256+quant -> gemmI8Block when HINT8, else swigluQuantHint8 -> gemmI8Block; on decode fuse swigluRotHint8 -> gemvHint8PreRotated).
     var s_down = if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
-        @rem(c.shared_expert_intermediate_size, 256) == 0) blk_sf: {
+        @rem(c.shared_expert_intermediate_size, 256) == 0)
+    blk_sf: {
         const dn_hw = &mw.shared_down.hint8;
         const s_inter: u32 = c.shared_expert_intermediate_size;
         var q_sact = if (sharedS1FusedEnabled() and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
@@ -1975,7 +1976,8 @@ fn forwardAtLayer(
             mw.shared_gate_up.?.hint8.fmt.scale == .block and mw.shared_gate_up.?.hint8.fmt.h == 256 and mw.shared_gate_up.?.hint8.fmt.b == 256 and
             dn_hw.fmt.h == 256 and dn_hw.fmt.b == 256 and
             mw.shared_gate_up.?.hint8.cols == @as(u32, @intCast(k)) and
-            mw.shared_gate_up.?.hint8.rows == 2 * s_inter and dn_hw.cols == s_inter) blk_fused_s1: {
+            mw.shared_gate_up.?.hint8.rows == 2 * s_inter and dn_hw.cols == s_inter)
+        blk_fused_s1: {
             const sgu_hw = &mw.shared_gate_up.?.hint8;
             const qx = try x_cache.getQuant(x_2d.ctx, x_2d, sgu_hw.fmt, s);
             break :blk_fused_s1 try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx.q, sgu_hw.q, qx.s, sgu_hw.s, s);
@@ -1989,7 +1991,8 @@ fn forwardAtLayer(
         break :blk_sf try tnx.gemmI8Block(q_sact.q, dn_hw.q, q_sact.s, dn_hw.s, blk_cfg, out_dt, s);
     } else if (m <= tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
-        @rem(c.shared_expert_intermediate_size, 256) == 0) blk_sd: {
+        @rem(c.shared_expert_intermediate_size, 256) == 0)
+    blk_sd: {
         const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
         defer _ = mlx.mlx_array_free(s_gu);
         const dn_hw = &mw.shared_down.hint8;
@@ -2229,7 +2232,7 @@ test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults true when cache enabled and 
     const prev_dec = g_h4l_i8_cache_decode_flag.load(.monotonic);
     const prev_keep = g_h4l_keep_packed_flag.load(.monotonic);
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_I8_CACHE_DECODE")) |v|
-        try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
         null;
     defer {
@@ -2244,7 +2247,7 @@ test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults true when cache enabled and 
         g_h4l_keep_packed_flag.store(prev_keep, .monotonic);
     }
 
-    g_h4l_i8_cache_mode.store(@intFromEnum(H4lI8CacheMode.eager) + 1, .monotonic);
+    g_h4l_i8_cache_mode.store(@backingInt(H4lI8CacheMode.eager) + 1, .monotonic);
 
     _ = unsetenv("MLX_SERVE_QWEN4_H4L_I8_CACHE_DECODE");
     g_h4l_i8_cache_decode_flag.store(0, .monotonic);
@@ -2266,7 +2269,7 @@ test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults true when cache enabled and 
 test "qwen4_hint8: h8MegafuseEnabled defaults false and respects =0/=1 overrides" {
     const prev_flag = g_h8_megafuse_flag.load(.monotonic);
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H8_MEGAFUSE")) |v|
-        try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
         null;
     defer {
@@ -2297,7 +2300,7 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
         fn check(env_name: [*:0]const u8, flag: *std.atomic.Value(u8), pred: *const fn () bool, default_val: bool) !void {
             const prev_flag = flag.load(.monotonic);
             const prev_env_opt: ?[:0]const u8 = if (std.c.getenv(env_name)) |v|
-                try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+                try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
             else
                 null;
             defer {
@@ -2336,7 +2339,7 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
 
 test "qwen4_hint8: hint8PrefillBm parses 32, 64, 128 and defaults to 64" {
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("TNX_MOE_BM")) |v|
-        try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
         null;
     defer {
@@ -2361,7 +2364,7 @@ test "qwen4_hint8: hint8PrefillBm parses 32, 64, 128 and defaults to 64" {
 test "qwen4_hint8: h8Megafuse5Enabled respects =0/=1 overrides" {
     const prev_flag = g_h8_megafuse5_flag.load(.monotonic);
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H8_MEGAFUSE5")) |v|
-        try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
         null;
     defer {

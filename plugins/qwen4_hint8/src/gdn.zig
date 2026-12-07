@@ -410,17 +410,17 @@ fn getDummyZeroArr(dt: mlx.mlx_dtype) Array {
 
 pub const GdnWeights = struct {
     in_proj_qkv: LinearWeight, // [8192, 2048]
-    in_proj_z: LinearWeight,   // [4096, 2048]
-    in_proj_a: LinearWeight,   // [32, 2048] BF16
-    in_proj_b: LinearWeight,   // [32, 2048] BF16
+    in_proj_z: LinearWeight, // [4096, 2048]
+    in_proj_a: LinearWeight, // [32, 2048] BF16
+    in_proj_b: LinearWeight, // [32, 2048] BF16
     joined_qkvz: ?LinearWeight = null, // [12288, 2048] joined qkv|z
-    joined_ab: ?LinearWeight = null,   // [64, 2048] joined a|b
-    out_proj: LinearWeight,    // [2048, 4096]
-    conv1d_w: Array,           // [8192, 4, 1] BF16
-    a_log: Array,              // [32] F32 (raw checkpoint precision for prefill/fallback)
+    joined_ab: ?LinearWeight = null, // [64, 2048] joined a|b
+    out_proj: LinearWeight, // [2048, 4096]
+    conv1d_w: Array, // [8192, 4, 1] BF16
+    a_log: Array, // [32] F32 (raw checkpoint precision for prefill/fallback)
     a_log_bf16: Array = .{ .ctx = null }, // [32] BF16 (for fused decode recur / recurSeqFold)
-    dt_bias: Array,            // [32] BF16
-    norm_w: Array,             // [128] BF16 (plain 1.0 convention, NO +1)
+    dt_bias: Array, // [32] BF16
+    norm_w: Array, // [128] BF16 (plain 1.0 convention, NO +1)
 
     pub fn deinit(self: *GdnWeights) void {
         self.in_proj_qkv.deinit();

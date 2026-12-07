@@ -148,9 +148,9 @@ const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
 
 pub const HcWeights = struct {
-    norm_w: Array,         // [hc, hidden] bf16
-    down: LinearWeight,    // [hc_lowrank, hc * hidden], already carries 1/hc fold
-    up: LinearWeight,      // [hc * hidden, hc_lowrank]
+    norm_w: Array, // [hc, hidden] bf16
+    down: LinearWeight, // [hc_lowrank, hc * hidden], already carries 1/hc fold
+    up: LinearWeight, // [hc * hidden, hc_lowrank]
     up_jhs_q: Array = .{ .ctx = null }, // [hidden, hc, hc_lowrank] int8 reshaped [hc * hidden, hc_lowrank]
     up_jhs_s: Array = .{ .ctx = null }, // [hidden, hc] f32 reshaped [hc * hidden]
     inject: ?LinearWeight, // [hc, hc * hidden] BF16 (or null on final mixer), already carries 1/hc fold
@@ -208,11 +208,11 @@ pub fn prepareUpJhs(w: *HcWeights, hc_count: usize, hidden: usize, s: Stream) !v
 }
 
 pub const HcRead = struct {
-    mixed: Array,     // [B, S, hidden]
-    inj: Array,       // [B, S, hc, 1] or null-ctx on final mixer
+    mixed: Array, // [B, S, hidden]
+    inj: Array, // [B, S, hc, 1] or null-ctx on final mixer
     mixed_rot: Array = .{ .ctx = null }, // [M, hidden] pre-rotated mixed when MLX_SERVE_QWEN4_HC_ROT_OUT=1
-    mixed_q: Array = .{ .ctx = null },   // [M, hidden] int8 pre-quantized mixed when MLX_SERVE_QWEN4_HC_UP_QUANT=1
-    mixed_s: Array = .{ .ctx = null },   // [hidden / 256, M] f32 pre-quantized scales when MLX_SERVE_QWEN4_HC_UP_QUANT=1
+    mixed_q: Array = .{ .ctx = null }, // [M, hidden] int8 pre-quantized mixed when MLX_SERVE_QWEN4_HC_UP_QUANT=1
+    mixed_s: Array = .{ .ctx = null }, // [hidden / 256, M] f32 pre-quantized scales when MLX_SERVE_QWEN4_HC_UP_QUANT=1
 
     pub fn deinit(self: *HcRead) void {
         cmm.freeArr(&self.mixed);

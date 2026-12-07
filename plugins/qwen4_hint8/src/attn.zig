@@ -19,17 +19,17 @@ const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
 
 pub const FullAttnWeights = struct {
-    q_proj: LinearWeight,  // [8192, 2048] -> [B, S, 16, 512] -> split (queries, gate)
-    k_proj: LinearWeight,  // [512, 2048]
-    v_proj: LinearWeight,  // [512, 2048]
-    o_proj: LinearWeight,  // [2048, 4096]
-    q_norm: Array,         // [256] BF16
-    k_norm: Array,         // [256] BF16
-    idx_qk: LinearWeight,  // [640, 2048]
-    idx_q_norm: Array,     // [128] BF16
-    idx_k_norm: Array,     // [128] BF16
+    q_proj: LinearWeight, // [8192, 2048] -> [B, S, 16, 512] -> split (queries, gate)
+    k_proj: LinearWeight, // [512, 2048]
+    v_proj: LinearWeight, // [512, 2048]
+    o_proj: LinearWeight, // [2048, 4096]
+    q_norm: Array, // [256] BF16
+    k_norm: Array, // [256] BF16
+    idx_qk: LinearWeight, // [640, 2048]
+    idx_q_norm: Array, // [128] BF16
+    idx_k_norm: Array, // [128] BF16
     joined_qkvi: ?LinearWeight = null, // [9856, 2048] joined q|k|v|idx_qk
-    joined_kvi: ?LinearWeight = null,  // [1664, 2048] joined k|v|idx_qk (MTP prefill observeTrunk)
+    joined_kvi: ?LinearWeight = null, // [1664, 2048] joined k|v|idx_qk (MTP prefill observeTrunk)
 
     pub fn deinit(self: *FullAttnWeights) void {
         self.q_proj.deinit();

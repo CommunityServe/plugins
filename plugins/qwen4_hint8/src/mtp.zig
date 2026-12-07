@@ -671,7 +671,7 @@ fn ropeAngleRowsCached(
             try mlx.check(mlx.mlx_fast_rope(&rotated, probe, rd, false, .{ .value = rope_theta, .has_value = true }, 1.0, offset, .{ .ctx = null }, s));
             var flat = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(flat);
-            try mlx.check(mlx.mlx_reshape(&flat, rotated, &[_]c_int{ rows * rd }, 1, s));
+            try mlx.check(mlx.mlx_reshape(&flat, rotated, &[_]c_int{rows * rd}, 1, s));
             return flat;
         }
     }
@@ -2584,8 +2584,8 @@ fn qsaSelectTreeBlocksImpl(
     else if (mlx.streamIsGpu(s) and n_idx == 4 and idx_hd == 128 and
         (rope_dims == 64 or rope_dims == 0) and n_q <= max_tree_nodes and
         mlx.mlx_array_dtype(qk) == .bfloat16 and
-        (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16)) blk_prep:
-    {
+        (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16))
+    blk_prep: {
         const pos_key = pos_base + qsa_hist;
         var owned_pos: Array = .{ .ctx = null };
         defer cmm.freeArr(&owned_pos);
@@ -2959,8 +2959,8 @@ fn qsaUpdateAndSelectBlocks(
     const q_rope: Array = if (batch == 1 and seq_len <= 16 and mlx.streamIsGpu(s) and
         n_idx == 4 and idx_hd == 128 and (rope_dims == 64 or rope_dims == 0) and
         mlx.mlx_array_dtype(qk) == .bfloat16 and
-        (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16)) blk_prep:
-    {
+        (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16))
+    blk_prep: {
         var pos_buf: [16]i32 = undefined;
         for (0..@intCast(seq_len)) |r_idx| {
             pos_buf[r_idx] = pos_base + cache_offset + @as(i32, @intCast(r_idx));
@@ -5992,7 +5992,7 @@ fn sliceAngleRow(angles: Array, row: usize, rd: c_int, s: Stream) !Array {
     const idx_i: c_int = @intCast(row);
     var ang_step = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(ang_step);
-    try mlx.check(mlx.mlx_slice(&ang_step, angles, &[_]c_int{ idx_i * rd }, 1, &[_]c_int{ (idx_i + 1) * rd }, 1, &st1, 1, s));
+    try mlx.check(mlx.mlx_slice(&ang_step, angles, &[_]c_int{idx_i * rd}, 1, &[_]c_int{(idx_i + 1) * rd}, 1, &st1, 1, s));
     return ang_step;
 }
 
@@ -7635,7 +7635,7 @@ const mtp_test_c = struct {
 test "qwen4_hint8: treeStaticEnabled defaults false and respects =0/=1 overrides" {
     const prev_flag = g_tree_static_flag.load(.monotonic);
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_TREE_STATIC")) |v|
-        try std.testing.allocator.dupeZ(u8, std.mem.span(v))
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
     else
         null;
     defer {
@@ -8873,15 +8873,72 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
         // Warmup + parity
         {
             var d1 = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(
-                j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, tl, tc.lin, .bfloat16, s,
+                j_all,
+                x_in,
+                w_ab,
+                conv_in,
+                ssm_in,
+                conv_w,
+                a_log,
+                dt_bias,
+                q_sc,
+                k_sc,
+                tab_arr,
+                norm_w,
+                1e-6,
+                hk,
+                hv,
+                dk,
+                dv,
+                tl,
+                tc.lin,
+                .bfloat16,
+                s,
             );
             defer d1.deinit();
             var sup = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAbNormGateRot(
-                j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, tl, tc.lin, .bfloat16, s,
+                j_all,
+                x_in,
+                w_ab,
+                conv_in,
+                ssm_in,
+                conv_w,
+                a_log,
+                dt_bias,
+                q_sc,
+                k_sc,
+                tab_arr,
+                norm_w,
+                1e-6,
+                hk,
+                hv,
+                dk,
+                dv,
+                tl,
+                tc.lin,
+                .bfloat16,
+                s,
             );
             defer sup.deinit();
             var rec = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAb(
-                j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, hk, hv, dk, dv, tl, tc.lin, s,
+                j_all,
+                x_in,
+                w_ab,
+                conv_in,
+                ssm_in,
+                conv_w,
+                a_log,
+                dt_bias,
+                q_sc,
+                k_sc,
+                tab_arr,
+                hk,
+                hv,
+                dk,
+                dv,
+                tl,
+                tc.lin,
+                s,
             );
             defer rec.deinit();
             const ref_xr = try tnx.qwen4.epilogue.gdnNormGateRot(rec.y, j_all, c_dim, qs, norm_w, 1e-6, hv, dv, tl, .bfloat16, s);
@@ -8902,7 +8959,27 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
             const td0 = mtpProfNowNs();
             for (0..30) |gi| {
                 d1s[gi] = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(
-                    j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, tl, tc.lin, .bfloat16, s,
+                    j_all,
+                    x_in,
+                    w_ab,
+                    conv_in,
+                    ssm_in,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    q_sc,
+                    k_sc,
+                    tab_arr,
+                    norm_w,
+                    1e-6,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    tl,
+                    tc.lin,
+                    .bfloat16,
+                    s,
                 );
             }
             const td1 = mtpProfNowNs();
@@ -8920,7 +8997,27 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
             const ts0 = mtpProfNowNs();
             for (0..30) |gi| {
                 sups[gi] = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAbNormGateRot(
-                    j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, norm_w, 1e-6, hk, hv, dk, dv, tl, tc.lin, .bfloat16, s,
+                    j_all,
+                    x_in,
+                    w_ab,
+                    conv_in,
+                    ssm_in,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    q_sc,
+                    k_sc,
+                    tab_arr,
+                    norm_w,
+                    1e-6,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    tl,
+                    tc.lin,
+                    .bfloat16,
+                    s,
                 );
             }
             const ts1 = mtpProfNowNs();
@@ -8938,7 +9035,24 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
             const tr0 = mtpProfNowNs();
             for (0..30) |gi| {
                 var rec = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAb(
-                    j_all, x_in, w_ab, conv_in, ssm_in, conv_w, a_log, dt_bias, q_sc, k_sc, tab_arr, hk, hv, dk, dv, tl, tc.lin, s,
+                    j_all,
+                    x_in,
+                    w_ab,
+                    conv_in,
+                    ssm_in,
+                    conv_w,
+                    a_log,
+                    dt_bias,
+                    q_sc,
+                    k_sc,
+                    tab_arr,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    tl,
+                    tc.lin,
+                    s,
                 );
                 defer rec.deinit();
                 refs[gi] = try tnx.qwen4.epilogue.gdnNormGateRot(rec.y, j_all, c_dim, qs, norm_w, 1e-6, hv, dv, tl, .bfloat16, s);
