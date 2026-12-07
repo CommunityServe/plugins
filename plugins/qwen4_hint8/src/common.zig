@@ -75,12 +75,3 @@ pub fn hcGroupNorm(x: Array, norm_w: Array, ones_hidden: Array, hc: c_int, hidde
     try mlx.check(mlx.mlx_multiply(&out, n4, norm_w, s));
     return out;
 }
-
-/// BF16 round-to-nearest-even from f32.
-pub inline fn f32ToBf16(x: f32) u16 {
-    const bits: u32 = @bitCast(x);
-    if ((bits & 0x7fffffff) > 0x7f800000) return @truncate((bits >> 16) | 0x0040);
-    const lsb = (bits >> 16) & 1;
-    const rounded = bits +% 0x7fff +% lsb;
-    return @truncate(rounded >> 16);
-}

@@ -1,10 +1,9 @@
 # HINT8 and HINT4L in `qwen4_hint8`
 
-2026-12-05. This page says which HINT8 and HINT4L forms the `qwen4_hint8` plugin loads, how a pack stores them, and
-how the plugin claims a pack. The format itself (the names, the rotation, the quantizer, the fold, the HINT4L tables
-and the M8 table's provenance) is defined once, in the HINT8 and HINT4L standard:
-`int8-paper/draft/hint8-hint4l-standard.md` (local, not in this repository). Where this page and the code disagree,
-the code wins.
+This page says which HINT8 and HINT4L forms the `qwen4_hint8` plugin loads, how a pack stores them, and how the
+plugin claims a pack. The format itself (the names, the rotation, the quantizer, the fold, the HINT4L tables and the
+M8 table's provenance) is defined once, in the HINT8 and HINT4L standard, which is not in this repository. Where this
+page and the code disagree, the code wins.
 
 ## Summary
 
@@ -57,7 +56,7 @@ The HINT8 converter (`scripts/convert_qwen4_hint8.py`) writes this block:
 "hint8_quant": { "format": "hint8", "block_size": 256, "hadamard": 256, "quantized_tensors": <count> }
 ```
 
-The HINT4L quantizer (`quantize_hint4l.py`) writes this block. `counts` holds the converted tensor counts; the other
+The HINT4L quantizer (TurboNAX `tools/quantize/quantize_hint4l.py`) writes this block. `counts` holds the converted tensor counts; the other
 fields record quantizer arguments:
 
 ```json
@@ -69,7 +68,8 @@ fields record quantizer arguments:
 ```
 
 The plugin claims a pack of `model_type` `qwen4_moe` or `qwen4_moe_text` "by marker" when either block is present, so
-it takes the pack before mlx-serve's built-in `qwen4_exp` (which claims "by type"). It requires `format` = "hint8" in
+it takes the pack before mlx-serve's built-in `qwen4_exp` (which claims "by type"). Without either block it claims "by
+type", and a built-in that claims the pack wins that tie (README "What it serves"). It requires `format` = "hint8" in
 `hint8_quant`, and `block_size` = 256 and `hadamard` = 256 in both blocks; any other value is a named error
 (`config.zig`). It does not read `expert_format` or `trunk_format`: the tensors decide the format (Section 1).
 

@@ -5,6 +5,9 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
+        // TurboNAX is pinned here by URL and hash once its Qwen4 commit is public. Until then, build with
+        // `-Dturbonax=<checkout>`: build.zig asks for the `turbonax` dependency only when that option is absent.
+        // (A placeholder hash is not used: Zig refuses a hash shorter than 44 bytes when it parses this file.)
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "NOTICE", "README.md" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "NOTICE", "README.md", "qwen4_hint8.env", "load_env.sh" },
 }

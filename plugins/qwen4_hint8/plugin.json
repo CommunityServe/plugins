@@ -1,16 +1,20 @@
 {
   "name": "qwen4_hint8",
-  "title": "Qwen4 - Uniform HINT8 TurboNAX",
+  "title": "Qwen4-35B-A3B - HINT8 TurboNAX",
   "kind": "model",
   "version": "0.1.0",
-  "summary": "Qwen4-35B-A3B (qwen4_moe / qwen4_moe_text) CommunityServe model plugin supporting both BF16 reference and uniform HINT8 (I8-H256-B256F / I8-H256-RF) 8-bit NAX GEMM and GEMV acceleration via TurboNAX.",
+  "summary": "Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) on its own runner, with HINT8 (Hadamard-rotated int8, f32 scales) trunk projections and HINT8 or HINT4L routed experts run on the M5 matrix units with TurboNAX. Serves the BF16 release, uniform HINT8 packs and HINT8-trunk + HINT4L-G16-M8-expert packs, with the in-checkpoint MTP head as the drafter. HINT8 and HINT4L packs are lossy against the BF16 release.",
   "models": [
-    "Qwen/Qwen4-35B-A3B (qwen4_moe BF16 reference and uniform HINT8 quantized packs)"
+    "Qwen/Qwen4-35B-A3B (BF16, qwen4_moe with the embedded PLE n-gram shards)",
+    "Qwen4-35B-A3B as a uniform HINT8 pack (config.json hint8_quant block)",
+    "Qwen4-35B-A3B as a HINT8-trunk, HINT4L-G16-M8-expert pack (config.json hint4l_quant block)"
   ],
   "requires_mlx_serve": ">=26.11.4",
   "fixture": "none",
-  "fixture_reason": "Qwen4-35B-A3B uses 128 embedded PLE n-gram shards.",
+  "fixture_reason": "No small Qwen4-35B-A3B fixture exists: the model needs its 128 embedded PLE n-gram shards (41 GiB), so conformance runs on the real pack.",
   "test_step": "mlx-free-test",
-  "maintainers": ["davidtai"],
+  "maintainers": [
+    "davidtai"
+  ],
   "license": "MIT"
 }

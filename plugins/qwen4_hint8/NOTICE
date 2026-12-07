@@ -1,13 +1,30 @@
-MIT License
+qwen4_hint8: CommunityServe model plugin for Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text).
+License: MIT (see the repository's LICENSE).
 
-Copyright (c) 2026 CommunityServe Contributors
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+The plugin builds against mlx-serve's plugin kit and calls the kit's blocks
+(GDN recurrence, MoE router, attention and norm kernels) through the kit's
+public API. No kit source is copied into this folder.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+--------------------------------------------------------------------------------
+TurboNAX
+https://github.com/davidtai/turbonax
+Licensed under the MIT License.
+
+The HINT8 and HINT4L GEMM, GEMV and MoE kernels, the int8 activation
+quantizer, QSA, and the Qwen4 PLE, hyper-connection and GDN kernels are
+TurboNAX's. build.zig.zon pins TurboNAX by URL and
+hash; no TurboNAX source is copied into this folder.
+
+--------------------------------------------------------------------------------
+Reference implementations (followed, not copied)
+
+- mlx-serve's in-tree Qwen4 runner (src/plugins/qwen4_exp/): the MTP head's
+  architecture (src/mtp.zig) and the PLE n-gram table layout.
+- Qwen4-35B-A3B's published model code and config (Qwen): the layer layout,
+  gated attention, GatedDeltaNet and the routed experts.

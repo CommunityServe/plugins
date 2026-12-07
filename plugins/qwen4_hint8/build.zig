@@ -5,7 +5,8 @@
 //! - `zig build gpu-test -Dmlx-lib=<dir>` / `gpu-test-build`: GPU parity & HINT8 tests against the server's MLX.
 //!
 //! Offline options:
-//! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch).
+//! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
+//!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
 //! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`.
 
 const std = @import("std");
@@ -39,18 +40,8 @@ pub fn build(b: *std.Build) void {
     tc.addIncludePath(kit_root.path(b, "include"));
     const mlx_c = tc.createModule();
 
-    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path");
-    const tnx_root: std.Build.LazyPath = if (tnx_opt) |tp|
-        .{ .cwd_relative = tp }
-    else
-        b.path("../../.turbonax");
-
-    const turbonax_mod = b.createModule(.{
-        .root_source_file = tnx_root.path(b, "src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "sdk", .module = mlx_serve }},
-    });
+    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
+    const turbonax_mod = resolveTurbonax(b, tnx_opt, mlx_serve, target, optimize) orelse return;
 
     const root = b.createModule(.{
         .root_source_file = b.path("plugin.zig"),
@@ -114,6 +105,30 @@ pub fn build(b: *std.Build) void {
     mlx_free.dependOn(&b.addRunArtifact(mlx_free_tests).step);
 
     addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod);
+}
+
+/// TurboNAX: `-Dturbonax=<path>` first, then a kit that exports it, then the URL + hash pin in `build.zig.zon`.
+fn resolveTurbonax(
+    b: *std.Build,
+    tnx_opt: ?[]const u8,
+    mlx_serve: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) ?*std.Build.Module {
+    const tnx_root: std.Build.LazyPath = if (tnx_opt) |tp|
+        .{ .cwd_relative = tp }
+    else if (mlx_serve.import_table.get("turbonax")) |kit_tnx|
+        return kit_tnx
+    else
+        (b.lazyDependency("turbonax", .{ .target = target, .optimize = optimize }) orelse return null).path("");
+
+    return b.createModule(.{
+        .root_source_file = tnx_root.path(b, "src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "sdk", .module = mlx_serve }},
+    });
 }
 
 const mlx_free_filters = [_][]const u8{

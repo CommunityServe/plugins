@@ -1,32 +1,117 @@
 # qwen4_hint8
 
-Standalone CommunityServe model plugin for **Qwen4-35B-A3B** (`qwen4_moe`, `qwen4_moe_text`), serving:
-- Raw **BF16** checkpoints (`Qwen/Qwen4-35B-A3B`) as the exact reference arm,
-- Uniform **HINT8** (`I8-H256-B256F` for `K > 256`; `I8-H256-RF` for `K == 256`) checkpoints (`Qwen4-35B-A3B-HINT8`), and
-- Canonical hybrid **HINT8 trunk + HINT4L-M8 MoE experts** (`hint4l-g16-m8`, `4.625 bpw` on experts, BF16 `mtp.*` head) checkpoints (`Qwen4-35B-A3B-HINT4L-M8`).
+This README describes plugin version 0.1.0. The plugin is in development. Its settings section, its preset table and
+its benchmark table are not final yet.
 
-When `config.json` includes a `"hint4l_quant"` or `"hint8_quant"` marker block, `qwen4_hint8` claims the checkpoint with `Claim.by_marker`, so it takes the pack before `mlx-serve`'s built-in `qwen4_exp` plugin. HINT4L loads only for stacked routed experts, in the `hint4l-g16-m8`, `hint4l-g16` and `hint4l-g32` variants. HINT4L decode runs W4A16 (bf16 rotated activations) by default; `MLX_SERVE_QWEN4_W8A8_MOE=1` switches routed-expert decode to int8 activations.
+## Summary
 
-## Documentation
+`qwen4_hint8` is a CommunityServe model plugin for Qwen4-35B-A3B (`model_type` `qwen4_moe` or `qwen4_moe_text`). It
+builds only against the public mlx-serve plugin kit and [TurboNAX](https://github.com/davidtai/turbonax). It runs the
+model's forward with its own code: the GatedDeltaNet and gated-attention layers, the hyper-connection residual
+streams, the per-layer embedding (PLE) with its n-gram table, the routed and shared experts, and the in-checkpoint MTP
+head as the drafter.
 
-- The HINT8 and HINT4L standard (`int8-paper/draft/hint8-hint4l-standard.md`, local): the names, the rotation, the quantizer, the fold, the HINT4L tables and the M8 table's provenance.
-- [docs/FORMATS.md](docs/FORMATS.md): the forms this plugin loads, the tensors on disk, the `config.json` markers and the claim.
-- [docs/QUANTIZER.md](docs/QUANTIZER.md): the CLI of `quantize_hint4l.py` and `scripts/convert_qwen4_hint8.py`, and `llm-test-infra/tools/roofline_profiler.py`.
+The plugin serves three kinds of pack. The first is the BF16 release. The second is a uniform HINT8 pack, where every
+quantized projection is Hadamard-rotated int8 with f32 scales. The third is a HINT8-trunk pack whose routed experts are
+HINT4L-G16-M8 (4-bit codes through an 8-bit table, 4.625 bits per weight). On an M5-class GPU the HINT8 and HINT4L
+projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L packs are lossy against the BF16 release.
 
-## Build
+## What it serves
 
-```bash
-zig build -Doptimize=ReleaseFast -Dmlx-serve-kit=/path/to/mlx-serve-plugin-kit -Dturbonax=/path/to/turbonax
-zig build mlx-free-test -Dmlx-serve-kit=/path/to/mlx-serve-plugin-kit -Dturbonax=/path/to/turbonax
-zig build gpu-test -Doptimize=ReleaseFast -Dmlx-serve-kit=/path/to/mlx-serve-plugin-kit -Dturbonax=/path/to/turbonax -Dmlx-lib=/path/to/mlx-lib
+| item | value |
+|---|---|
+| `model_type` | `qwen4_moe` and `qwen4_moe_text` (`config.zig` `model_types`) |
+| claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; otherwise "by type" (`config.zig` `claimsFn`) |
+| packs | the BF16 release with its 128 embedded PLE n-gram shards; uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk, HINT4L-expert packs (TurboNAX `tools/quantize/quantize_hint4l.py`) |
+| expert formats | HINT8, HINT4L-G16-M8, HINT4L-G16 and HINT4L-G32 (`docs/FORMATS.md` section 1) |
+| drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
+| inputs | text |
+| hardware | the HINT8 and HINT4L kernels need an M5-class GPU with NAX |
+
+mlx-serve's built-in `qwen4_exp` runner also claims `qwen4_moe` "by type" at this repository's kit pin. The host
+gives a pack to an outside plugin only when its claim ranks above every built-in's, and a built-in wins a tie
+(mlx-serve `src/host/plugins/loader.zig` `outsideWinner`). So on such a host the plugin serves every HINT8 and HINT4L
+pack, and the built-in serves the BF16 release (see "Open items").
+
+## How it works
+
+- **Projections.** A HINT8 projection with more than 16 rows runs TurboNAX's int8 NAX GEMM on int8 rotated activations.
+  With 16 rows or fewer it runs a GEMV on bf16 rotated activations (`src/hint8_linear.zig`). A BF16 projection runs
+  MLX's matmul.
+- **Experts.** The router is the kit's top-k kernel. The routed experts run TurboNAX's grouped int8 MoE kernels for
+  HINT8 and HINT4L banks, and MLX's `gather_mm` for BF16 banks. HINT4L decode multiplies 4-bit weights by bf16 rotated
+  activations by default (`src/hint8_moe.zig`).
+- **PLE n-gram table.** The table is 41 GiB of BF16 rows in 128 shards. The plugin reads it into memory once at load
+  when it fits, or reads rows from the files through `mmap` (`src/ple_table.zig`, `src/load.zig`).
+- **Attention.** Full-attention layers use gated GQA with QK-norm, partial RoPE and the QSA sparse indexer
+  (`src/attn.zig`). GatedDeltaNet layers use the kit's recurrence and TurboNAX's chunked kernels (`src/gdn.zig`).
+- **Drafting.** The MTP head drafts tokens for speculative decoding. The host's `--mtp-depth`, `--mtp-min-depth` and
+  `--mtp-max-depth` set the depth.
+
+The pack formats, the tensors on disk and the `config.json` markers are in [docs/FORMATS.md](docs/FORMATS.md). The
+quantizers that write the packs are in [docs/QUANTIZER.md](docs/QUANTIZER.md).
+
+## Settings
+
+<!-- PENDING: this section is rewritten when the settings registry and the presets land (one simple preset plus every
+flag; every value engages with a load-line entry or refuses the load by name). Until then it lists only the settings a
+user needs. -->
+
+Settings are environment variables. At load the plugin reads its defaults from `qwen4_hint8.env`
+(`$MLX_SERVE_QWEN4_ENV_FILE`, then `~/.mlx-serve/qwen4_hint8.env`, then `./qwen4_hint8.env`); a variable already set in
+the process wins. That file is the measured configuration, and it turns on lossy int8 paths. The settings a user needs:
+
+- `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chooses where the PLE n-gram table lives.
+  - `auto` or `1` (the default) reads the table into memory once at load, if the GPU bytes plus the table fit in 7/8
+    of physical RAM.
+  - `wired` does the same, then locks the copy with `mlock`.
+  - `0` or `off` reads rows from the shard files through `mmap`, with no copy in memory.
+- `MLX_SERVE_QWEN4_W8A8_MOE=1` runs the routed experts' decode on int8 activations instead of bf16.
+- `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads a DFlash2 drafter pack from `<dir>`.
+- `MLX_SERVE_QWEN4_COLLECT_HESSIANS=<dir>` makes the server write rotated Hessians for the quantizer
+  (`src/hessian.zig`). It is a calibration tool, not a serving setting.
+
+## Build and test
+
+Build and test on a Mac with the pinned toolchain. `scripts/setup.sh` fetches the pinned Zig and kit.
+
+```sh
+scripts/build.sh qwen4_hint8      # mlx-free-test, then a ReleaseFast dylib
 ```
 
-## Runtime Environment Variables
+`build.zig.zon` pins TurboNAX by URL and hash. To build against a local TurboNAX checkout instead:
 
-- `MLX_SERVE_QWEN4_NGRAM_RESIDENT`: controls whether the 41 GiB embedded BF16 PLE n-gram table (`shard_0..127`) is loaded once into RAM at startup (`pread` with `F_NOCACHE` across 32 threads) or read from disk per lookup via mmap:
-  - `auto` / `1` / unset (default): reads the table into an anonymous memory mapping once at load if `gpu_bytes + table_bytes <= 7/8` of physical RAM.
-  - `wired`: same as `auto`, then `mlock`s the in-memory table.
-  - `0` / `off`: keeps lookups on file-backed mmap without allocating the 41 GiB in-memory copy.
-- `MLX_SERVE_QWEN4_ROOFLINE=1`: emits live per-forward `[qwen4-roofline]` timing, CPU%, TFLOP/s, GB/s, and subsystem breakdown (`hc`, `gdn`, `attn`, `moe`, `ple`, `lm`) to the server log.
-- `QWEN4_MTP_PROFILE=1`: emits live speculative decoding phase timings (`[mtp_prof]`).
-- `QWEN4_ROOFLINE=1` (with `gpu-test`): runs Test 22 (`roofline by phase and kernel`) printing prefill (`S=8192`) and Cold-DRAM (`M=1, M=3`) roofline tables.
+```sh
+cd plugins/qwen4_hint8
+../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dturbonax=<turbonax checkout>
+../../.zig-toolchain/zig build mlx-free-test -Dturbonax=<turbonax checkout>
+../../.zig-toolchain/zig build gpu-test -Dturbonax=<turbonax checkout> -Dmlx-lib=<dir with libmlx.dylib and libmlxc.dylib>
+```
+
+| step | what it runs |
+|---|---|
+| `zig build` | the ReleaseFast dylib `zig-out/lib/libqwen4_hint8.dylib` |
+| `zig build test` | the MLX-free tests in `config.zig` |
+| `zig build mlx-free-test` | `test`, then the plugin's tests whose names start with `qwen4_hint8:` (the `test_step` of `plugin.json`) |
+| `zig build gpu-test -Dmlx-lib=<dir>` | the GPU tests whose names start with `gpu-q4h8:`; `-Dgpu-filter=<text>` runs a subset |
+| `zig build gpu-test-build -Dmlx-lib=<dir>` | compiles the GPU tests without running them |
+
+`-Dmlx-serve-kit=<dir>` builds against a staged kit instead of `../../.kit/kit`.
+
+## Benchmarks
+
+Not measured for this version. This section will give decode and prefill tok/s for each pack and preset, each with
+its machine and commit.
+
+## Open items
+
+| item | what closes it |
+|---|---|
+| The settings are about 150 environment variables read in many places, with defaults in code. No preset exists, and a value outside a switch's set is not refused. | The settings registry with one simple preset and every flag. |
+| The BF16 release is claimed "by type", the same rank as mlx-serve's built-in `qwen4_exp`, so a host with that built-in serves the release on the built-in, not on this plugin. | A decision: claim only HINT8 and HINT4L packs, or claim the release by an explicit setting, as `inkling2_hint8` does. |
+| The bill names only the SSM checkpoint bytes, and the resident-bytes hook subtracts a fixed 44 GiB. The in-memory PLE table, the drafters and the per-slot state are not billed. | A bill that is the sum of what the load allocates. |
+| No speed or accuracy number is recorded for this version. | A measured table in "Benchmarks". |
+
+## License
+
+MIT. See the repository's [LICENSE](../../LICENSE) and [NOTICE](NOTICE).
