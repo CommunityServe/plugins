@@ -86,6 +86,10 @@ EDITS = [
     # The pipeline record lives beside the in-tree runner's, never in it.
     (DST + 'plugin.zig', '"{s}/.mlx-serve/inkling2"', '"{s}/.mlx-serve/inkling2_fast"'),
     (DST + 'plugin.zig', 'else `~/.mlx-serve/inkling2`', 'else `~/.mlx-serve/inkling2_fast`'),
+    # The kit's fp4 scale header (mlx-serve #1544): `moe_fp4.SCALE`, MLX's reads, where NV_SCALE was; its e4m3 read is
+    # `mlxserve_fp4_e4m3_x2m8`, and it carries the e2m1 pair read DOT16 no longer does. The source predates #1544.
+    (DST + 'kernels.zig', 'moe_fp4.NV_SCALE ++ moe_fp4.DOT16', 'moe_fp4.SCALE ++ moe_fp4.DOT16'),
+    (DST + 'kernels/bank_header.metal', 'fmt == 0 ? mlxserve_fp4_scale(b) :', 'fmt == 0 ? mlxserve_fp4_e4m3_x2m8(b) :'),
 ]
 KIT = {
     'src/abi/plugin.zig': 'abi.plugin', 'src/abi/quant.zig': 'abi.quant', 'src/abi/common.zig': 'abi.common',
