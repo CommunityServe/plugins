@@ -42,6 +42,19 @@
       "icon": "plugins/looped_qwen38/icon.png"
     },
     {
+      "name": "nvfp4_ds41",
+      "title": "NVIDIA NVFP4 - DeepSeek 4.1 Flash",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint, converted header-only and served with DSpark on M5-class Macs: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
+      "models": [
+        "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "none",
+      "homepage": "https://github.com/ddalcu/mlx-serve/pull/1256"
+    },
+    {
       "name": "sushi_ds41",
       "title": "Sushi - DeepSeek 4.1 Flash",
       "kind": "model",

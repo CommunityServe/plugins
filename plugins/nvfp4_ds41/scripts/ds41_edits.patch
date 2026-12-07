@@ -1,0 +1,526 @@
+diff -ruN a/src/ds41/decode/engram_decode.zig b/src/ds41/decode/engram_decode.zig
+--- a/src/ds41/decode/engram_decode.zig
++++ b/src/ds41/decode/engram_decode.zig
+@@ -19,7 +19,7 @@
+ const builtin = @import("builtin");
+ 
+ /// The LRU's bytes in MiB (`NVFP4_DS41_ENGRAM_LRU_MB`), set at load.
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     lru_mb: u32 = default_mb,
+     lru: Lru = .{},
+@@ -27,9 +27,9 @@
+     pool: Pool = .{},
+     early_jobs: [max_tables]Early = @splat(.{}),
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_engram_decode", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ pub const default_mb: u32 = 256;
+ pub const max_mb: u32 = 16384;
+diff -ruN a/src/ds41/decode/fp8_codes.zig b/src/ds41/decode/fp8_codes.zig
+--- a/src/ds41/decode/fp8_codes.zig
++++ b/src/ds41/decode/fp8_codes.zig
+@@ -12,11 +12,11 @@
+ 
+ const A = mlx.mlx_array;
+ 
+-/// The levers `settle` left serving: the last load's verdict (one model loads at a time), one copy across `-Dunits`.
++/// The levers `settle` left serving: the last load's verdict (one model loads at a time).
+ const State = struct { fold: bool = true, reads: bool = true };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_fp8_codes", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ /// A code an mxfp8 linear holds that the levers read apart from MLX.
+diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
+--- a/src/ds41/deepseek_v41.zig
++++ b/src/ds41/deepseek_v41.zig
+@@ -998,19 +998,15 @@
+     try std.testing.expect(b.on and b.tail and b.engram and !b.head and !b.argmax);
+ }
+ 
+-/// The expert stream's shim's one-row-kernel launch (csrc/dsv41_row_qmv.inc), on the macOS graphs that compile the
+-/// shims (as `host/plugin_host_impl.zig`'s `shims`); elsewhere `rowQmv` declines and exact runs each row's projection
+-/// on its own.
+-const row_qmv_shim: ?type = if (builtin.os.tag == .macos) struct {
+-    extern "c" fn dsv41_row_qmv(res: *A, x: A, w: A, scales: A, biases: A, group_size: c_int, bits: c_int, mode: [*:0]const u8, s: mlx.mlx_stream) c_int;
+-    extern "c" fn dsv41_alloc_last_error() [*:0]const u8;
+-} else null;
++/// The host's one-row-kernel launch (`HostGpu.row_qmv`), on the macOS graphs that build it; elsewhere `rowQmv`
++/// declines and exact runs each row's projection on its own.
++const row_qmv_built = builtin.os.tag == .macos;
+ 
+ /// `l` over up to 16 rows `x` (`[M, K]`, or `[B, M, K]` against a grouped `[B, N, K']`) on MLX's own one-row kernel
+ /// (csrc/dsv41_row_qmv.inc): every row bit-equal to `l.apply` of that row alone. Null where it does not apply (a dense
+ /// or f32 linear, a width off the kernel's block, more rows).
+ pub fn rowQmv(sc: *Scope, l: *const Lin, x: A) !?A {
+-    const shim = row_qmv_shim orelse return null;
++    if (comptime !row_qmv_built) return null;
+     if (l.s.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
+     const mode = l.qp.mode;
+     if (!((mode == .affine and l.qp.bits == 8) or (mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32))) return null;
+@@ -1023,9 +1019,13 @@
+     const xn = mlx.mlx_array_ndim(x);
+     const wn = mlx.mlx_array_ndim(l.w);
+     if (!((xn == 2 and wn == 2) or (xn == 3 and wn == 3 and dim(x, 0) == dim(l.w, 0)))) return null;
++    const h = @import("mlx_serve").host.Host.process() catch return error.Dsv41RowQmv;
++    const row_qmv = h.rowQmv() orelse return error.Dsv41RowQmv;
++    const g = h.gpu();
+     var o = mlx.mlx_array_new();
+-    if (shim.dsv41_row_qmv(&o, x, l.w, l.s, l.b, @intCast(l.qp.group_size), @intCast(l.qp.bits), mode.cstr(), sc.s) != 0) {
+-        log.warn("deepseek_v41: dsv41_row_qmv: {s}\n", .{shim.dsv41_alloc_last_error()});
++    const mode_name = std.mem.span(mode.cstr());
++    // The host logs the shim's reason.
++    if (!row_qmv(g.ctx, .{ .ctx = x.ctx }, .{ .ctx = l.w.ctx }, .{ .ctx = l.s.ctx }, .{ .ctx = l.b.ctx }, @intCast(l.qp.group_size), @intCast(l.qp.bits), .of(mode_name), .{ .ctx = sc.s.ctx }, @ptrCast(&o)).isOk()) {
+         _ = mlx.mlx_array_free(o);
+         return error.Dsv41RowQmv;
+     }
+@@ -2491,7 +2491,7 @@
+     }
+ };
+ 
+-/// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
++/// The cluster's hooks into this plugin's copied runner.
+ const ClusterHooksState = struct {
+     /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
+     /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
+@@ -2526,9 +2526,9 @@
+ /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
+ /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
+ pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
+-pub const clusterHooks_shared = @import("mlx_serve").util.shared.Shared(ClusterHooksState, "nvfp4_ds41_cluster", .{});
++pub var cluster_hooks: ClusterHooksState = .{};
+ pub inline fn clusterHooks() *ClusterHooksState {
+-    return clusterHooks_shared.get();
++    return &cluster_hooks;
+ }
+ 
+ /// The highest set bit of `mask` at or below `l`, or -1.
+@@ -15053,28 +15053,4 @@
+     // A bucket past the vocabulary stops at every id.
+     try padIds(a, &ids, &taken, 64);
+     try std.testing.expectEqual(@as(usize, 12), ids.items.len);
+-}
+-
+-// One test's state must not reach the next. Each pair runs in every shard ("sharded:"), the leak first, in file order.
+-var world_comp_bf16_at_start: ?[]u8 = null;
+-var world_precision_at_start: lev.Precision = .lossless;
+-
+-test "sharded: dsv41 test world: a test that sets a lever and leaves it (the PF_COMP_BF16 leak), and latches precision lossy" {
+-    world_precision_at_start = lev.precision();
+-    env.set(.NVFP4_DS41_PRECISION, "lossy");
+-    lev.refresh();
+-    world_comp_bf16_at_start = if (env.get(.NVFP4_DS41_PF_COMP_BF16)) |v| try std.heap.page_allocator.dupe(u8, std.mem.span(v)) else null;
+-    env.set(.NVFP4_DS41_PF_COMP_BF16, "0");
+-    _ = cedEnabled();
+-    fusion.ps().mxfp8_qmm = true;
+-    sync_rounds.store(3, .monotonic);
+-}
+-
+-test "sharded: dsv41 test world: the next test starts from the process's levers and precision, an unlatched CED read, the fuse latch at rest and zero sync rounds" {
+-    try testing.expectEqual(world_precision_at_start, lev.precision());
+-    const now = env.get(.NVFP4_DS41_PF_COMP_BF16);
+-    if (world_comp_bf16_at_start) |w| try testing.expectEqualStrings(w, std.mem.span(now.?)) else try testing.expect(now == null);
+-    try testing.expect(ced_env == null);
+-    try testing.expect(!fusion.ps().mxfp8_qmm);
+-    try testing.expectEqual(@as(u64, 0), sync_rounds.load(.monotonic));
+ }
+diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
+--- a/src/ds41/fuse.zig
++++ b/src/ds41/fuse.zig
+@@ -34,11 +34,11 @@
+     }
+ };
+ 
+-/// What `Lin.denseAt` reads (it has no model), one copy across `-Dunits` units.
++/// What `Lin.denseAt` reads (it has no model).
+ const State = struct { mxfp8_qmm: bool = false };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_fuse", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ /// `NVFP4_DS41_WEIGHT_PATH`.
+diff -ruN a/src/ds41/levers.zig b/src/ds41/levers.zig
+--- a/src/ds41/levers.zig
++++ b/src/ds41/levers.zig
+@@ -14,7 +14,6 @@
+ 
+ const std = @import("std");
+ const env = @import("../env.zig");
+-const shared = @import("mlx_serve").util.shared;
+ const log = @import("mlx_serve").log;
+ const acceptance = @import("mlx_serve").spec.mtp_acceptance;
+ const plan = @import("decode/plan.zig");
+@@ -190,8 +189,7 @@
+     };
+ }
+ 
+-/// Listed in `src/shared_all.zig`, so the host unit exports it under `-Dunits` (the server build).
+-pub const shared_state = shared.Shared(std.atomic.Value(u8), "nvfp4_ds41_levers", .init(0));
++pub var plugin_state: std.atomic.Value(u8) = .init(0);
+ 
+ fn read() u8 {
+     var b: u8 = READY;
+@@ -210,14 +208,14 @@
+ /// Reads precision and the stack switches again (a model's load calls it, through `check`; a test that sets them,
+ /// too). Before the first load, the first read takes them: the bill and admission read the same values as the load.
+ pub fn refresh() void {
+-    shared_state.get().store(read(), .monotonic);
++    plugin_state.store(read(), .monotonic);
+ }
+ 
+ fn bits() u8 {
+-    const b = shared_state.get().load(.monotonic);
++    const b = plugin_state.load(.monotonic);
+     if (b & READY != 0) return b;
+     const r = read();
+-    shared_state.get().store(r, .monotonic);
++    plugin_state.store(r, .monotonic);
+     return r;
+ }
+ 
+diff -ruN a/src/ds41/prompt/engram_direct.zig b/src/ds41/prompt/engram_direct.zig
+--- a/src/ds41/prompt/engram_direct.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/engram_direct.zig	2026-12-04 20:30:32
+@@ -25,7 +25,7 @@
+ 
+ /// The tables' files read through their blocks (`register`): fd and block.
+ const max_files = 8;
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     files: [max_files]struct { fd: c_int, block: u64 } = @splat(.{ .fd = -1, .block = 0 }),
+     n_files: usize = 0,
+@@ -65,9 +65,9 @@
+     }
+     return false;
+ }
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_engram_direct", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ /// At a table's open: the file set F_NOCACHE and its block kept, when the block is a power of two
+diff -ruN a/src/ds41/prompt/flash_attn.zig b/src/ds41/prompt/flash_attn.zig
+--- a/src/ds41/prompt/flash_attn.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/flash_attn.zig	2026-12-04 20:30:32
+@@ -34,7 +34,7 @@
+ 
+ /// Off until the plugin's load configures it (on unless the setting says otherwise): a harness that loads the model
+ /// without the plugin's configure keeps the gather's words.
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     mode: Mode = .off,
+     explicit: bool = false,
+@@ -43,9 +43,9 @@
+     /// NVFP4_DS41_FLASH_PSUM: the kernel built with `header_psum`.
+     psum: bool = false,
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_flash_attn", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ /// The setting named on itself (`=1`), not by default: a span the kernel cannot take is refused, not the gather's.
+ 
+diff -ruN a/src/ds41/prompt/hc_v2.zig b/src/ds41/prompt/hc_v2.zig
+--- a/src/ds41/prompt/hc_v2.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/hc_v2.zig	2026-12-04 20:30:32
+@@ -105,7 +105,7 @@
+     return 40;
+ }
+ 
+-/// The kernels and the attention side handed to the next layer; one copy across `-Dunits` units.
++/// The kernels and the attention side handed to the next layer.
+ const State = struct {
+     k: [all.len]?mlx.mlx_fast_metal_kernel = @splat(null),
+     /// The combining tails reading their down rows in pair order (`MoeParts.tok`).
+@@ -114,9 +114,9 @@
+     logged: bool = false,
+     slot: Slot = .{},
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_hc_v2", .{});
++pub var plugin_state: State = .{};
+ inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ /// A wide layer's attention-side hc, made by the layer before's tail: the layer, the handle of the stream it belongs
+diff -ruN a/src/ds41/prompt/idx_nax.zig b/src/ds41/prompt/idx_nax.zig
+--- a/src/ds41/prompt/idx_nax.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/idx_nax.zig	2026-12-04 20:30:32
+@@ -45,9 +45,9 @@
+ }
+ 
+ const State = struct { k: ?mlx.mlx_fast_metal_kernel = null, logged: bool = false };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_idx_nax", .{});
++pub var plugin_state: State = .{};
+ inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ pub fn kernel() !mlx.mlx_fast_metal_kernel {
+diff -ruN a/src/ds41/prompt/keep_wide.zig b/src/ds41/prompt/keep_wide.zig
+--- a/src/ds41/prompt/keep_wide.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/keep_wide.zig	2026-12-04 20:30:32
+@@ -54,7 +54,7 @@
+     missed_bytes: usize = 0,
+ };
+ 
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     looked: bool = false,
+     reserve_fn: ?ReserveFn = null,
+@@ -74,9 +74,9 @@
+     /// The engagement line printed (the load's first pass served from the reserve).
+     engaged: bool = false,
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_keep_wide", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ fn lookUp() void {
+diff -ruN a/src/ds41/prompt/pass_async.zig b/src/ds41/prompt/pass_async.zig
+--- a/src/ds41/prompt/pass_async.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/pass_async.zig	2026-12-04 20:30:32
+@@ -10,13 +10,13 @@
+ const lev = @import("../levers.zig");
+ const log = @import("mlx_serve").log;
+ 
+-/// The passes that left their last wide layer unwaited, one count across `-Dunits` units (pass_async_test.zig reads it).
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(usize, "nvfp4_ds41_pass_async", 0);
++/// The passes that left their last wide layer unwaited, one count (pass_async_test.zig reads it).
++pub var plugin_state: usize = 0;
+ 
+ /// Whether a wide pass over `rows` rows leaves its last layer unwaited; each such pass is counted and logged.
+ pub fn on(rows: usize) bool {
+     if (!lev.onUnlessZero(.PROMPT_ASYNC_EVAL)) return false;
+-    shared_state.get().* += 1;
++    plugin_state += 1;
+     log.info(lev.line(.PROMPT_ASYNC_EVAL) ++ ": a {d}-row pass's last wide layer goes to the GPU without the host's wait\n", .{rows});
+     return true;
+ }
+diff -ruN a/src/ds41/prompt/pass_async_test.zig b/src/ds41/prompt/pass_async_test.zig
+--- a/src/ds41/prompt/pass_async_test.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/pass_async_test.zig	2026-12-04 20:30:32
+@@ -149,7 +149,7 @@
+     const m = fx.m;
+     const ae = env.override(.NVFP4_DS41_PROMPT_ASYNC_EVAL, if (async_end) "1" else "0");
+     defer ae.restore();
+-    const passes0 = pass_async.shared_state.get().*;
++    const passes0 = pass_async.plugin_state;
+     try dsv41.reset(m, gpa);
+     try dsv41.armPrompt(m, ids, null, capture);
+     const st = &m.dec_state.?;
+@@ -177,7 +177,7 @@
+         defer _ = mlx.mlx_array_free(l);
+         try out.add("logits at {d}", .{st.n}, l);
+     };
+-    return pass_async.shared_state.get().* - passes0;
++    return pass_async.plugin_state - passes0;
+ }
+ 
+ /// Every part of `got` has `want`'s words.
+diff -ruN a/src/ds41/prompt/scratch.zig b/src/ds41/prompt/scratch.zig
+--- a/src/ds41/prompt/scratch.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/scratch.zig	2026-12-04 20:30:32
+@@ -33,36 +33,38 @@
+ //! fresh path.
+ 
+ const std = @import("std");
+-/// The regions ride the host's MLX shims (`sdk/weights/streamed/csrc/`), which only the macOS graphs compile: elsewhere
+-/// every caller takes the fresh path.
++/// The regions ride the host's `HostGpu` (its MLX shims), which only the macOS graphs build: elsewhere every caller
++/// takes the fresh path.
+ const shimmed = @import("builtin").os.tag == .macos;
+ const mlx = @import("mlx_serve").mlx;
++const kit_host = @import("mlx_serve").host;
+ 
+ const A = mlx.mlx_array;
+ const none: A = .{ .ctx = null };
+ 
+-/// The host's C shims (`sdk/weights/streamed/csrc/mlx_alloc_shim.cpp`, `mlx_event_shim.cpp`): an evaluated array over one fresh buffer, bytes unspecified; the event wait.
+-extern fn dsv41_alloc_uninit(out: *A, shape: [*]const c_int, ndim: usize, dtype: mlx.mlx_dtype) c_int;
+-extern fn dsv41ev_create_metal(start: u64, object: *u64) i32;
+-extern fn dsv41ev_wait(xs: [*]const A, n: usize, event: i32, value: u64, deps: ?[*]const A, n_deps: usize, track_inputs: bool, s: mlx.mlx_stream, outs: [*]A) c_int;
++/// The process's `HostGpu` (the server's in a served load): `alloc_uninit` (an evaluated array over one fresh buffer,
++/// bytes unspecified) and the event wait.
++pub fn hostGpu() !*const kit_host.abi.HostGpu {
++    return (kit_host.Host.process() catch return error.ScratchHost).gpu();
++}
+ 
+ /// An event already at 1: `publish`'s waits pass at once (only their ordering and aliasing matter).
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     ready_event: i32 = -1,
+     held_bytes: u64 = 0,
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_scratch", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ fn readyEvent() !i32 {
+     if (comptime !shimmed) return error.ScratchEvent;
+     if (ps().ready_event < 0) {
+-        var object: u64 = 0;
+-        const id = dsv41ev_create_metal(1, &object);
+-        if (id < 0) return error.ScratchEvent;
+-        ps().ready_event = id;
++        const g = try hostGpu();
++        var ev: kit_host.abi.Event = .{};
++        if (!g.event_metal(g.ctx, 1, &ev).isOk()) return error.ScratchEvent;
++        ps().ready_event = ev.id;
+     }
+     return ps().ready_event;
+ }
+@@ -103,7 +105,8 @@
+         var out = mlx.mlx_array_new();
+         // The bank pool: the pool's array when its shape is the one asked (a reference, nothing allocated).
+         const pooled = r.pooled.ctx != null and r.pooled_shape.ndim == shape.len and std.mem.eql(c_int, r.pooled_shape.shape[0..shape.len], shape) and r.pooled_shape.dtype == dtype;
+-        if (if (pooled) mlx.mlx_array_set(&out, r.pooled) != 0 else dsv41_alloc_uninit(&out, shape.ptr, shape.len, dtype) != 0) {
++        const g = try hostGpu();
++        if (if (pooled) mlx.mlx_array_set(&out, r.pooled) != 0 else !g.alloc_uninit(g.ctx, @ptrCast(shape.ptr), shape.len, @intFromEnum(dtype), @ptrCast(&out)).isOk()) {
+             _ = mlx.mlx_array_free(out);
+             return error.ScratchAlloc;
+         }
+@@ -156,7 +159,8 @@
+         var outs = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+         defer _ = mlx.mlx_array_free(outs[1]);
+         errdefer _ = mlx.mlx_array_free(outs[0]);
+-        if (dsv41ev_wait(&gated, 2, try readyEvent(), 1, null, 0, true, s, &outs) != 0) return error.ScratchPublish;
++        const g = try hostGpu();
++        if (!g.wait(g.ctx, @ptrCast(&gated), 2, try readyEvent(), 1, null, 0, true, .{ .ctx = s.ctx }, @ptrCast(&outs)).isOk()) return error.ScratchPublish;
+         return outs[0];
+     }
+     /// The bank pool: the pool's array for the region (`ensure` takes it), a reference kept until `dropPooled`.
+diff -ruN a/src/ds41/prompt/scratch_attn.zig b/src/ds41/prompt/scratch_attn.zig
+--- a/src/ds41/prompt/scratch_attn.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/scratch_attn.zig	2026-12-04 20:30:32
+@@ -20,7 +20,7 @@
+ //! p live changes.
+ 
+ const std = @import("std");
+-/// The regions' event wait is the host's MLX shim (`sdk/weights/streamed/csrc/`), on the macOS graphs only.
++/// The regions' event wait is the host's (`HostGpu.wait`), on the macOS graphs only.
+ const shimmed = @import("builtin").os.tag == .macos;
+ const mlx = @import("mlx_serve").mlx;
+ const scratch = @import("scratch.zig");
+@@ -33,7 +33,7 @@
+ pub const slots = 2;
+ 
+ /// The ring's regions, made at a wide layer's start and kept while their shape holds; freed at the decode phase change.
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     s_region: scratch.Region = .{},
+     p_region: scratch.Region = .{},
+@@ -62,9 +62,9 @@
+     run_n: usize = 0,
+     ready_event: i32 = -1,
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_scratch_attn", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ /// Each slot's `soff` (a `[1]` uint32: the slot's first word, the same in S and P), made with the regions.
+ /// A `[1]` uint32 zeros: the `dep` of a slot's first qk (nothing read the slot yet).
+@@ -299,7 +299,8 @@
+         _ = mlx.mlx_array_free(x);
+     };
+     errdefer _ = mlx.mlx_array_free(outs[0]);
+-    if (dsv41ev_wait(&gated, n, try readyEvent(), 1, null, 0, true, s, &outs) != 0) return error.ScratchHeadsPublish;
++    const g = try scratch.hostGpu();
++    if (!g.wait(g.ctx, @ptrCast(&gated), n, try readyEvent(), 1, null, 0, true, .{ .ctx = s.ctx }, @ptrCast(&outs)).isOk()) return error.ScratchHeadsPublish;
+     return outs[0];
+ }
+ /// The run region `run`'s reader (its `wo_a` output): the region's next writers bind it.
+@@ -313,17 +314,15 @@
+     ps().span_live = false;
+ }
+ 
+-/// The host's event wait (`sdk/weights/streamed/csrc/mlx_event_shim.cpp`) over an event already at 1 (scratch.zig's `publish`, with more gated
++/// The host's event wait (`HostGpu.wait`) over an event already at 1 (scratch.zig's `publish`, with more gated
+ /// carriers).
+-extern fn dsv41ev_create_metal(start: u64, object: *u64) i32;
+-extern fn dsv41ev_wait(xs: [*]const A, n: usize, event: i32, value: u64, deps: ?[*]const A, n_deps: usize, track_inputs: bool, s: mlx.mlx_stream, outs: [*]A) c_int;
+ fn readyEvent() !i32 {
+     if (comptime !shimmed) return error.ScratchHeadsEvent;
+     if (ps().ready_event < 0) {
+-        var object: u64 = 0;
+-        const id = dsv41ev_create_metal(1, &object);
+-        if (id < 0) return error.ScratchHeadsEvent;
+-        ps().ready_event = id;
++        const g = try scratch.hostGpu();
++        var ev: @import("mlx_serve").abi.host.Event = .{};
++        if (!g.event_metal(g.ctx, 1, &ev).isOk()) return error.ScratchHeadsEvent;
++        ps().ready_event = ev.id;
+     }
+     return ps().ready_event;
+ }
+diff -ruN a/src/ds41/prompt/scratch_x1.zig b/src/ds41/prompt/scratch_x1.zig
+--- a/src/ds41/prompt/scratch_x1.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/scratch_x1.zig	2026-12-04 20:30:32
+@@ -12,13 +12,13 @@
+ const A = mlx.mlx_array;
+ 
+ /// The region.
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     x1: scratch.Region = .{},
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_scratch_x1", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ /// The decode phase change (or the model's end): the region's buffer let go.
+diff -ruN a/src/ds41/prompt/transient_keep.zig b/src/ds41/prompt/transient_keep.zig
+--- a/src/ds41/prompt/transient_keep.zig	2026-12-04 20:42:06
++++ b/src/ds41/prompt/transient_keep.zig	2026-12-04 20:30:32
+@@ -37,14 +37,14 @@
+ pub const max_kept = 4;
+ 
+ /// The references a layer keeps (`layerEnd`) until the next wide layer's `release`.
+-/// This file's process state, one copy across `-Dunits` units.
++/// This file's process state.
+ const State = struct {
+     kept: [max_kept]A = undefined,
+     n_kept: usize = 0,
+ };
+-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "nvfp4_ds41_transient_keep", .{});
++pub var plugin_state: State = .{};
+ pub inline fn ps() *State {
+-    return shared_state.get();
++    return &plugin_state;
+ }
+ 
+ fn bytesOf(x: A) u64 {

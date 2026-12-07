@@ -1,0 +1,30 @@
+nvfp4_ds41 vendors mlx-serve's DeepSeek-V4.1 runner (MIT, https://github.com/ddalcu/mlx-serve; the runner of pull
+request 1256, by David Tai), copied by scripts/sync-ds41.sh from the commit named in src/ds41/DS41_COMMIT:
+
+- src/ds41/: src/plugins/deepseek_v41/ (its in-tree harness tests and docs left out);
+- src/v4/: parts of src/plugins/deepseek_v4/ (config.zig, contract_kit.zig and fixture.zig without their tests; the
+  DSpark round types of deepseek_v4.zig and the token helpers of plugin.zig, cut);
+- src/glm5/: src/plugins/glm5_next/vision.zig (tests cut), the hyper-connection expand of glm5_next.zig (cut) and its
+  kernel kernels/expand.metal;
+- src/qwen4/ple_table.zig: src/plugins/qwen4_exp/ple_table.zig (tests cut);
+- src/kernels_common/: src/kernels/common/mpp_tensor.metal, mpp_tensor_ops.metal and fp4_scale.metal;
+- src/fp/: the fp4 / fp8 decode the runner's kernels read, which mlx-serve's main does not carry: src/sdk/quant/fp4.zig
+  (whole, with its tests) and the `HEADER` of src/sdk/blocks/qmm/mxfp8_qmv.zig (cut), with
+  src/kernels/qmm/mxfp8_qmv_header.metal in src/kernels_qmm/;
+- src/env.zig: src/env.zig's accessors and the variables the copy reads;
+- src/policy2.zig: src/engines/mlx/spec/dflash/policy2.zig, the DSpark round policy (cut, without its tests);
+- scripts/dsv41_nvfp4_pack.py, scripts/dsv41_draft_vocab.py, scripts/dsv41_draft_vocab.txt, tests/dsv41_long_kld*;
+- fixtures/: the test fixtures the copied tests embed (src/fixtures/, src/sdk/quant/gguf/fixtures/).
+
+Every edit to the copy is made by scripts/sync_ds41.py (imports to the plugin kit's exports, the levers renamed
+NVFP4_DS41_<NAME>), never by hand. The copy carries the third-party notices of the files it holds: the code ported
+from MLX (Copyright (c) 2023-2026 Apple Inc., MIT), from mlx-lm and mlx-vlm (Apple Inc., MIT) and from oMLX
+(Apache-2.0), as each file's header comment names it; mlx-serve's NOTICE lists them in full.
+
+src/nax/ (gather/, narrow/, mlx_gemm/ and w8a8/mpp_tensor_ops.metal) holds mlx-serve PR 1256's NAX gathers (the
+staged schedule, the routed and prompt gathers, NVFP4's per-expert scales), the 32-column GEMM of PF_IDX_PASS's head
+weights and the router's MLX-order GEMM, copied once, byte for byte, from where PR 1256 last served them: TurboNAX
+(https://github.com/davidtai/turbonax, MIT, Copyright (c) 2026 David Tai) at 9cebeb874b840e738ee452892f11c416c8ed2e49,
+src/gather/, src/narrow/, src/mlx_gemm/ and src/w8a8/mpp_tensor_ops.metal. The one edit: each file's consumer module
+`sdk` is src/nax/sdk.zig. The gathers are ported from oMLX (jundot/omlx, Apache-2.0) and the MLX-order GEMM is MLX's
+(Copyright (c) 2023-2026 Apple Inc., MIT), as their header comments name; TurboNAX's NOTICE lists them in full.

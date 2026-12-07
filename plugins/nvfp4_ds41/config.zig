@@ -1,0 +1,108 @@
+//! nvfp4_ds41's claim and parse, MLX-free. It claims a DeepSeek-V4.1 pack converted from NVIDIA's
+//! DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py: `model_type` deepseek_v41, ModelOpt's
+//! `quantization_config` (NVIDIA's config.json, linked: `producer.name` modelopt beside `quant_method` fp8; or
+//! `quant_method` modelopt) and the converter's side shard of
+//! row scales, `model-mxfp8-scales.safetensors`. A marker claim outranks mlx-serve's in-tree deepseek_v41 (it claims by
+//! `model_type`), and the in-tree plugin keeps every other V4.1 pack: NVIDIA's checkpoint as published, mlx-community's
+//! packs, sushi's STQ packs (sushi_ds41) and the EXL3 repacks (turboexl3_ds41). The parse is the copied runner's
+//! (`src/ds41/config.zig`); the served drafter's block holds the stages' drafts and `t1` (`native_block`).
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const ds41 = @import("src/ds41/config.zig");
+const lev = @import("src/ds41/levers.zig");
+
+pub const model_types = [_][]const u8{"deepseek_v41"};
+
+/// The converter's side shard (scripts/dsv41_nvfp4_pack.py `SIDE`): the fp8 linears' row scales.
+pub const marker_file = "model-mxfp8-scales.safetensors";
+
+pub const Config = ds41.Config;
+pub const of = ds41.of;
+pub const freeParsed = ds41.freeParsed;
+
+/// Whether `config_json` names a deepseek_v41 pack quantized by ModelOpt (the checkpoint's own config.json): its
+/// `quantization_config` says `quant_method` modelopt, or (NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4) `quant_method` fp8
+/// with `producer.name` modelopt.
+pub fn isModelOpt(model_type: []const u8, config_json: []const u8) bool {
+    if (!std.mem.eql(u8, model_type, model_types[0])) return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return false;
+    if (doc != .object) return false;
+    const qc = doc.object.get("quantization_config") orelse return false;
+    if (qc != .object) return false;
+    if (qc.object.get("quant_method")) |m| if (m == .string and std.mem.eql(u8, m.string, "modelopt")) return true;
+    const pr = qc.object.get("producer") orelse return false;
+    if (pr != .object) return false;
+    const n = pr.object.get("name") orelse return false;
+    return n == .string and std.mem.eql(u8, n.string, "modelopt");
+}
+
+pub fn claims(model_type: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
+    if (!isModelOpt(model_type.slice(), config_json.slice())) return .no;
+    return if (dir.has(marker_file)) .by_marker else .no;
+}
+
+/// The copied runner's parse; a load with DSpark stages drafts their whole block in a served round. Under
+/// `exactSolo` the pack declares no batched decode.
+pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+    const v = ds41.parse(dir, config_json, settings_json, span, stub, out);
+    if (v.isOk() and out.spec.native_stages > 0) out.spec.native_block = @intCast(of(out).dsv4_dspark_block_size + 1);
+    if (v.isOk() and exactSolo()) out.caps.batches_decode = false;
+    return v;
+}
+
+/// `NVFP4_DS41_EXACT=solo`: every request decodes alone, on any GPU. The pack declares no batched decode (the
+/// scheduler ticks each slot on its own) and the drafter no group rounds (src/drafter.zig `groupWidth`), so no
+/// request's rows share a forward with another's.
+pub fn exactSolo() bool {
+    return isSolo(lev.get(.EXACT));
+}
+
+fn isSolo(v: ?[*:0]const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v orelse return false), " "), "solo");
+}
+
+test "nvfp4_ds41 claim: a ModelOpt deepseek_v41 config, and nothing else" {
+    const t = std.testing;
+    try t.expect(isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"modelopt\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"exl3\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"expert_quant\":{\"format\":\"stq\"}}"));
+    try t.expect(!isModelOpt("deepseek_v4", "{\"quantization_config\":{\"quant_method\":\"modelopt\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "not json"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":\"modelopt\"}"));
+    try t.expect(isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":{\"name\":\"modelopt\"}}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\"}}"));
+    try t.expect(!isModelOpt("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":\"modelopt\"}}"));
+}
+
+test "nvfp4_ds41 exact solo: only NVFP4_DS41_EXACT=solo keeps every request alone" {
+    const t = std.testing;
+    try t.expect(isSolo("solo") and isSolo(" solo "));
+    for ([_]?[*:0]const u8{ null, "", "0", "1", "on", "solo2" }) |v| try t.expect(!isSolo(v));
+}
+
+test "nvfp4_ds41 claim: every pack the converter writes outranks mlx-serve's in-tree deepseek_v41; other V4.1 packs stay with it" {
+    const t = std.testing;
+    const MemDir = kit.sdk.fixture.MemDir;
+    // NVIDIA's config.json as the converter links it (both expert views: NVFP4, and MXFP4 with --experts-mxfp4).
+    const nv = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"fp8\",\"producer\":{\"name\":\"modelopt\",\"version\":\"dsv4-nvfp4-experts\"}}}";
+    const converted: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = nv }, .{ .name = marker_file, .bytes = "" } } };
+    const raw: MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = nv }} };
+    const exl3 = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"exl3\",\"bits\":2.81}}";
+    const stq = "{\"model_type\":\"deepseek_v41\",\"expert_quant\":{\"format\":\"stq\"}}";
+    const mt: abi.Str = .of("deepseek_v41");
+    const cd = converted.packDir();
+    const rd = raw.packDir();
+    // The in-tree runner claims by type; a marker claim outranks it, so an installed plugin serves the converted pack.
+    try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(nv), &cd));
+    try t.expect(@intFromEnum(claims(mt, .of(nv), &cd)) > @intFromEnum(abi.Claim.by_type));
+    // NVIDIA's checkpoint as published (no side shard: the runner reads the converted layout), the EXL3 repacks
+    // (turboexl3_ds41) and sushi's STQ packs (sushi_ds41): not claimed.
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(nv), &rd));
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(exl3), &cd));
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(stq), &cd));
+}
+
