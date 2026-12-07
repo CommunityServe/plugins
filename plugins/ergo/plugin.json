@@ -9,7 +9,7 @@
     "HawkBearPig/Ergo-EXL3-3.23bpw (424.9 GiB ergoq-1 EXL3 mul1 K2-K6, 64 layers via --dist tensor + Ergo-dspark)"
   ],
   "requires_mlx_serve": ">=26.11.3",
-  "kit_note": "--dist tensor (tensor and expert parallelism, ergoq-1 EXL3 .suh/.svh F16 scales) needs ddalcu/mlx-serve#1459 (DistHooks.supports_tensor, LoadCtx.distOps); v26.11.4 has neither, v26.12.2 has it. The plugin is built on the kit of #1481 (the Host table and testHost), also in v26.12.2; against an older server, stage a kit from main (MLX_SERVE_KIT).",
+  "kit_note": "--dist tensor (tensor and expert parallelism, ergoq-1 EXL3 .suh/.svh F16 scales) needs ddalcu/mlx-serve#1459 (DistHooks.supports_tensor, LoadCtx.distOps), first in v26.12.2; v26.11.4 has neither. The plugin is built on the kit of #1481 (the Host table and testHost), which is in no release tag yet: stage a kit from mlx-serve main with it (MLX_SERVE_KIT).",
   "fixture": "kit",
   "test_step": "test",
   "maintainers": [

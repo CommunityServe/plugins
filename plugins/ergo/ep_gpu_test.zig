@@ -450,7 +450,7 @@ test "ergo gpu: EXL3 projectRows NAX rows 9..16 matches single-row reference on 
     var g = Graph.init(a, s);
     defer g.deinit();
 
-    // 256 x 256: nsplit 2, one k slice per threadgroup, no fold (the shape this test always ran)
+    // 256 x 256: nsplit 2, one k slice per threadgroup, no fold
     try expectNaxRows(&g, s, a, &prng, 256, 256, false, false);
     // 256 x 131072 (Ergo's own LM head class, 1024 output blocks): FOLD, kph 1: the fold's store of rows 8..15
     try expectNaxRows(&g, s, a, &prng, 256, 131072, true, false);

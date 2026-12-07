@@ -1,6 +1,6 @@
-//! `tok_embeddings.weight` read straight from the pack's safetensors shard with `pread`, so the table (2 GiB at F32 on the
-//! 55B) never sits in wired GPU memory. MLX-free and std-only: the pack is untrusted, so every name, offset and size read
-//! from its files is checked here and the tests below run without the kit.
+//! `tok_embeddings.weight` read straight from the pack's safetensors shard with `pread`, so the table never sits in wired
+//! GPU memory. MLX-free and std-only: the pack is untrusted, so every name, offset and size read from its files is
+//! checked here and the tests below run without the kit.
 //!
 //! - The shard's name comes from the pack's `model.safetensors.index.json`: a plain file name in the pack's folder (no
 //!   separator, no NUL, no `.` or `..`, `.safetensors`), never a path.
@@ -197,7 +197,7 @@ const testing = std.testing;
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
-/// A safetensors file's bytes: `header` as its JSON, then `data_len` zero bytes with `marker` at the start of the data.
+/// A safetensors file's bytes: the 8-byte header length, `header` (its JSON), then `data`.
 fn shardBytes(a: std.mem.Allocator, header: []const u8, data: []const u8) ![]u8 {
     const out = try a.alloc(u8, 8 + header.len + data.len);
     std.mem.writeInt(u64, out[0..8], header.len, .little);

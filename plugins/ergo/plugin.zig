@@ -1274,7 +1274,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     if (c.isFirstRank()) {
         if (want_disk_embed) {
             const disk = try DiskEmbed.open(gpa, ctx.model_dir.slice(), c.vocab_size, c.hidden_size);
-            if (disk == null) kit.log.warn("[ergo] no usable tok_embeddings.weight shard to pread (a plain shard name, F32 or BF16 [{d}, {d}] inside the file): loading the table through the weight source\n", .{ c.vocab_size, c.hidden_size });
+            if (disk == null) kit.log.warn("[ergo] no usable tok_embeddings.weight shard to pread (a plain shard name that is a regular file, not a symlink; F32 or BF16 [{d}, {d}] inside the file): loading the table through the weight source\n", .{ c.vocab_size, c.hidden_size });
             if (disk) |de| {
                 m.disk_embed = de;
                 const raw_emb = r.src.tensor("tok_embeddings.weight");
