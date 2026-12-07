@@ -81,7 +81,30 @@ fn tell(ctx: ?*anyopaque) callconv(.c) usize {
     return @intCast(of(ctx).pos);
 }
 
-fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
+/// The io-vtable callbacks' return types as the build's kit declares them: the 26.11.x
+/// kit's mlx-c bindings have seek/read/read_at_offset/write returning void, the 26.12.2
+/// kit's return c_int/usize. The vtable below binds whichever this build's kit declares,
+/// so the reader compiles against both.
+fn VtableRet(comptime name: []const u8) type {
+    const st = @typeInfo(mlx.mlx_io_vtable).@"struct";
+    comptime var found = false;
+    comptime var done: type = void;
+    inline for (st.field_names, st.field_types) |fname, F| {
+        if (comptime std.mem.eql(u8, fname, name)) {
+            found = true;
+            done = @typeInfo(@typeInfo(F).pointer.child).@"fn".return_type orelse void;
+        }
+    }
+    if (!found) @compileError("mlx_io_vtable has no field " ++ name);
+    return done;
+}
+
+const SeekRet = VtableRet("seek");
+const ReadRet = VtableRet("read");
+const ReadAtRet = VtableRet("read_at_offset");
+const WriteRet = VtableRet("write");
+
+fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) SeekRet {
     const d = of(ctx);
     const base: i64 = switch (whence) {
         0 => 0,
@@ -90,19 +113,22 @@ fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) void {
         else => std.debug.panic("nocache reader: {s}: seek whence {d}", .{ d.label, whence }),
     };
     d.pos = @intCast(base + off);
+    if (SeekRet != void) return 0;
 }
 
-fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) void {
+fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) ReadRet {
     const d = of(ctx);
     d.readAt(data[0..n], d.pos);
     d.pos += n;
+    if (ReadRet != void) return n;
 }
 
-fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) void {
+fn readAtOffset(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) ReadAtRet {
     of(ctx).readAt(data[0..n], off);
+    if (ReadAtRet != void) return n;
 }
 
-fn write(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {
+fn write(ctx: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) WriteRet {
     std.debug.panic("nocache reader: {s}: write on a reader", .{of(ctx).label});
 }
 

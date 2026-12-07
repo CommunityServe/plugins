@@ -7,11 +7,38 @@
 /// True when compiled into a plugin unit: its root declares `mlx_serve_unit`.
 pub const in_unit = @hasDecl(@import("root"), "mlx_serve_unit");
 
+const std = @import("std");
+
+// 26.12.2 names shared-cell symbols with a layout-hash suffix (the server exports
+// the suffixed name); the hash must be computed identically here so a unit binds
+// the server's cell instead of an unsuffixed name that no longer exists.
+fn layoutHash(comptime T: type) u32 {
+    @setEvalBranchQuota(1_000_000);
+    return comptime std.hash.Fnv1a_32.hash(layout(T));
+}
+
+/// Size, alignment and every field's offset, through the structs, optionals, arrays and unions stored in place.
+fn layout(comptime T: type) []const u8 {
+    comptime var s: []const u8 = std.fmt.comptimePrint("{d}/{d}", .{ @sizeOf(T), @alignOf(T) });
+    switch (@typeInfo(T)) {
+        .@"struct" => |st| inline for (st.field_names, st.field_types, st.field_attrs) |n, F, a| {
+            if (!a.@"comptime") s = s ++ std.fmt.comptimePrint("({d}:", .{@offsetOf(T, n)}) ++ layout(F) ++ ")";
+        },
+        .@"union" => |u| inline for (u.field_types) |F| {
+            s = s ++ "|" ++ layout(F);
+        },
+        .optional => |o| s = s ++ "?" ++ layout(o.child),
+        .array => |a| s = s ++ "[" ++ layout(a.child),
+        else => {},
+    }
+    return s;
+}
+
 pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) type {
     return struct {
         var storage: T = init;
         var cached: ?*T = null;
-        const sym = "mlx_serve_shared_" ++ name;
+        const sym: [:0]const u8 = std.fmt.comptimePrint("mlx_serve_shared_{s}_{x:0>8}", .{ name, layoutHash(T) });
 
         fn addr() callconv(.c) *anyopaque {
             return &storage;
@@ -37,7 +64,7 @@ pub fn Shared(comptime T: type, comptime name: []const u8, comptime init: T) typ
 pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime init: T) type {
     return struct {
         threadlocal var storage: T = init;
-        const sym = "mlx_serve_shared_tls_" ++ name;
+        const sym: [:0]const u8 = std.fmt.comptimePrint("mlx_serve_shared_tls_{s}_{x:0>8}", .{ name, layoutHash(T) });
 
         fn addr() callconv(.c) *anyopaque {
             return @ptrCast(&storage);

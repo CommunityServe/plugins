@@ -11,6 +11,10 @@ relative paths. Copied with their tests unless noted:
   src/sdk_os_mutex.zig         src/sdk/util/os_mutex.zig
   src/sdk_pack_dir.zig         src/sdk/util/pack_dir.zig
   src/sdk_shared.zig           src/sdk/util/shared.zig
+                               (edited: the 26.12.2 server exports its shared cells under an
+                               8-hex layout-hash suffix, so the copy computes the kit's FNV-1a
+                               hash of each cell type's layout and builds the suffixed symbol
+                               names; this snapshot's bare names bind no 26.12.2 server)
   src/sdk_system.zig           src/sdk/util/system.zig
   src/sdk_media_bill.zig       src/sdk/media/bill.zig
   src/sdk_media_config_fields  src/sdk/media/config_fields.zig
@@ -35,6 +39,9 @@ relative paths. Copied with their tests unless noted:
                                plugin never fills it)
   src/sdk_shard.zig            src/sdk/weights/shard.zig
   src/sdk_nocache_reader.zig   src/sdk/weights/nocache_reader.zig
+                               (edited: the io-vtable callbacks' return types follow the build's
+                               kit — void in 26.11.x's mlx-c bindings, c_int/usize in 26.12.2's —
+                               so the reader compiles against both the pinned kit and 26.12.2)
   src/sdk_params.zig           src/sdk/quant/params.zig
   src/sdk_modelopt_pack.zig    src/sdk/quant/nvfp4/modelopt_pack.zig
   src/sdk_sushi_pack.zig       src/sdk/quant/exl3/sushi_pack.zig

@@ -10,7 +10,7 @@
       "models": [
         "breeze_tts (mlx-community/Breeze-TTS-2-mlx, non-commercial weights)"
       ],
-      "requires_mlx_serve": ">=26.11.3",
+      "requires_mlx_serve": ">=26.12.2",
       "fixture": "kit",
       "homepage": "https://huggingface.co/mlx-community/Breeze-TTS-2-mlx"
     },
