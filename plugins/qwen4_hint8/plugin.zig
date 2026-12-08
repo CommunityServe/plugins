@@ -52,6 +52,13 @@ comptime {
     _ = config;
     _ = env_file;
     _ = precision_line;
-    if (@import("builtin").is_test) _ = ple_table;
+    if (@import("builtin").is_test) {
+        _ = ple_table;
+        _ = @import("src/dflash2.zig");
+        _ = @import("src/hc.zig");
+        _ = @import("src/hint8_linear.zig");
+        _ = @import("src/hint8_moe.zig");
+        _ = @import("src/mtp.zig");
+    }
     _ = @import("src/gpu_tests.zig");
 }
