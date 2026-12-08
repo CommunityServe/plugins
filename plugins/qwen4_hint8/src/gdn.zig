@@ -443,12 +443,16 @@ pub const GdnScratch = struct {
     k_scale: Array = .{ .ctx = null },
     ones_dk: Array = .{ .ctx = null },
     eps_arr: Array = .{ .ctx = null },
+    conv_zero_init: Array = .{ .ctx = null },
+    ssm_zero_init: Array = .{ .ctx = null },
 
     pub fn deinit(self: *GdnScratch) void {
         cmm.freeArr(&self.q_scale);
         cmm.freeArr(&self.k_scale);
         cmm.freeArr(&self.ones_dk);
         cmm.freeArr(&self.eps_arr);
+        cmm.freeArr(&self.conv_zero_init);
+        cmm.freeArr(&self.ssm_zero_init);
     }
 };
 
@@ -555,6 +559,30 @@ pub fn ensureScratch(c: *const cfg_mod.Config, sc: *GdnScratch, s: Stream) !void
     errdefer _ = mlx.mlx_array_free(ones);
     try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{@intCast(c.linear_key_head_dim)}, 1, .bfloat16, s));
     sc.ones_dk = ones;
+    errdefer cmm.freeArr(&sc.ones_dk);
+
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = hk * dk * 2 + hv * dv;
+    const nkeep: c_int = @max(@as(c_int, 1), @as(c_int, @intCast(c.linear_conv_kernel_dim)) - 1);
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+
+    var cz = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cz);
+    try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(cz));
+    sc.conv_zero_init = cz;
+    errdefer cmm.freeArr(&sc.conv_zero_init);
+
+    var sz = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sz);
+    try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+    try mlx.check(mlx.mlx_array_eval(sz));
+    sc.ssm_zero_init = sz;
+    errdefer cmm.freeArr(&sc.ssm_zero_init);
+
     sc.eps_arr = mlx.mlx_array_new_float(c.rms_norm_eps);
 }
 
@@ -832,7 +860,11 @@ pub fn forwardBatchedDecode(
         try mlx.check(mlx.mlx_slice(&b_sl, b_all, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, hv }, 3, &st3, 3, s));
 
         const conv_raw = cache_ops.state(caches[bi], layer, .conv);
-        const conv_in = if (conv_raw.ctx != null) Array{ .ctx = conv_raw.ctx } else blk_zc: {
+        const conv_in = if (conv_raw.ctx != null)
+            Array{ .ctx = conv_raw.ctx }
+        else if (sc.conv_zero_init.ctx != null)
+            sc.conv_zero_init
+        else blk_zc: {
             if (zero_conv.ctx == null) {
                 zero_conv = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_zeros(&zero_conv, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
@@ -840,7 +872,11 @@ pub fn forwardBatchedDecode(
             break :blk_zc zero_conv;
         };
         const ssm_raw = cache_ops.state(caches[bi], layer, .ssm);
-        const ssm_in = if (ssm_raw.ctx != null) Array{ .ctx = ssm_raw.ctx } else blk_zs: {
+        const ssm_in = if (ssm_raw.ctx != null)
+            Array{ .ctx = ssm_raw.ctx }
+        else if (sc.ssm_zero_init.ctx != null)
+            sc.ssm_zero_init
+        else blk_zs: {
             if (zero_ssm.ctx == null) {
                 zero_ssm = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_zeros(&zero_ssm, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
@@ -958,6 +994,8 @@ pub fn forwardWithPreQuant(
     } else if (can_wy_no_zero) {
         try mlx.check(mlx.mlx_array_set(&conv_in, getDummyZeroArr(qkv_dt)));
         conv_is_dummy = true;
+    } else if (batch == 1 and sc.conv_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, sc.conv_zero_init));
     } else {
         try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ batch, nkeep, conv_dim }, 3, .bfloat16, s));
     }
@@ -971,6 +1009,8 @@ pub fn forwardWithPreQuant(
     } else if (can_wy_no_zero) {
         try mlx.check(mlx.mlx_array_set(&ssm_in, getDummyZeroArr(state_dt)));
         ssm_is_dummy = true;
+    } else if (batch == 1 and sc.ssm_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, sc.ssm_zero_init));
     } else {
         try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ batch, hv, dv, dk }, 4, state_dt, s));
     }
@@ -1142,11 +1182,19 @@ pub fn forwardWithPreQuant(
 
     if (!wy_prework_done) {
         if (conv_is_dummy) {
-            try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ batch, nkeep, conv_dim }, 3, .bfloat16, s));
+            if (batch == 1 and sc.conv_zero_init.ctx != null) {
+                try mlx.check(mlx.mlx_array_set(&conv_in, sc.conv_zero_init));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ batch, nkeep, conv_dim }, 3, .bfloat16, s));
+            }
             conv_is_dummy = false;
         }
         if (ssm_is_dummy) {
-            try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ batch, hv, dv, dk }, 4, state_dt, s));
+            if (batch == 1 and sc.ssm_zero_init.ctx != null) {
+                try mlx.check(mlx.mlx_array_set(&ssm_in, sc.ssm_zero_init));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ batch, hv, dv, dk }, 4, state_dt, s));
+            }
             ssm_is_dummy = false;
         }
         var q_scaled: Array = .{ .ctx = null };
