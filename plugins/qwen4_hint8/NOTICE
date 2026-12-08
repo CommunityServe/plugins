@@ -18,8 +18,9 @@ Licensed under the MIT License.
 
 The HINT8 and HINT4L GEMM, GEMV and MoE kernels, the int8 activation
 quantizer, QSA, and the Qwen4 PLE, hyper-connection and GDN kernels are
-TurboNAX's. build.zig.zon pins TurboNAX by URL and
-hash; no TurboNAX source is copied into this folder.
+TurboNAX's. The plugin builds against a TurboNAX checkout
+(-Dturbonax=<dir>) until build.zig.zon pins TurboNAX by URL
+and hash; no TurboNAX source is copied into this folder.
 
 --------------------------------------------------------------------------------
 Reference implementations (followed, not copied)
