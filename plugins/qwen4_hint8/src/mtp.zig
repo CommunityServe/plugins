@@ -2495,25 +2495,36 @@ const QsaTreeHostCache = struct {
         cmm.freeArr(&self.pos_arr);
         cmm.freeArr(&self.g_arr);
         cmm.freeArr(&self.v_arr);
+        self.lin_gv.deinit();
     }
 };
 
+/// The linear-tree QSA gather ids and visibility flags for one (rows, htail, extra blocks) shape. An entry of
+/// `g_lin_qsa_cache` is owned by that cache, which frees it when it replaces it; every other holder (a verify's
+/// `QsaTreeHostCache`, a caller of `getLinearQsaGv`) holds its own references and frees them with `deinit`.
 const LinQsaGvEntry = struct {
     n_extra: c_int = 0,
     g_arr: Array = .{ .ctx = null },
     v_arr: Array = .{ .ctx = null },
+
+    fn deinit(self: *LinQsaGvEntry) void {
+        cmm.freeArr(&self.g_arr);
+        cmm.freeArr(&self.v_arr);
+    }
 };
 var g_lin_qsa_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_lin_qsa_cache: [max_tree_nodes + 1][4]LinQsaGvEntry = @splat(@splat(.{}));
 
-fn getLinearQsaGv(n_qu: usize, n_htail: usize, n_extra: c_int, q_depths: []const i32, q_paths_flat: []const i32, path_stride: usize) LinQsaGvEntry {
+/// The caller's own references to the shared entry for this shape (built on a miss); the caller frees them (`deinit`).
+/// The shared entry's handles never leave this function: another slot's call can replace (and free) it at any time.
+fn getLinearQsaGv(n_qu: usize, n_htail: usize, n_extra: c_int, q_depths: []const i32, q_paths_flat: []const i32, path_stride: usize) !LinQsaGvEntry {
     const ratio_u: usize = 4;
     const ratio: c_int = 4;
     const n_ex_u: usize = @intCast(n_extra);
     _ = std.c.pthread_mutex_lock(&g_lin_qsa_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_lin_qsa_mu);
     const ent = &g_lin_qsa_cache[n_qu][n_htail];
-    if (ent.g_arr.ctx != null and ent.n_extra == n_extra) return ent.*;
+    if (ent.g_arr.ctx != null and ent.n_extra == n_extra) return ownedLinQsaGv(ent.*);
 
     var gids_buf: [8 * max_tree_nodes * 8]i32 = @splat(0);
     var vflags_buf: [8 * max_tree_nodes]i32 = @splat(0);
@@ -2549,7 +2560,14 @@ fn getLinearQsaGv(n_qu: usize, n_htail: usize, n_extra: c_int, q_depths: []const
         cmm.freeArr(&ent.v_arr);
     }
     ent.* = .{ .n_extra = n_extra, .g_arr = g_arr, .v_arr = v_arr };
-    return ent.*;
+    return ownedLinQsaGv(ent.*);
+}
+
+fn ownedLinQsaGv(e: LinQsaGvEntry) !LinQsaGvEntry {
+    var g = try cmm.cloneArr(e.g_arr);
+    errdefer cmm.freeArr(&g);
+    const v = try cmm.cloneArr(e.v_arr);
+    return .{ .n_extra = e.n_extra, .g_arr = g, .v_arr = v };
 }
 
 /// Read-only QSA block selection across tree/level queries (`n_q` rows) without mutating `qsa`.
@@ -2684,11 +2702,16 @@ fn qsaSelectTreeBlocksImpl(
                 qsa_cache.?.lin_htail == n_htail and qsa_cache.?.lin_n_extra == n_extra)
                 qsa_cache.?.lin_gv
             else blk_lgv: {
-                const ent = getLinearQsaGv(n_qu, @intCast(n_htail), n_extra, q_depths, q_paths_flat, path_stride);
+                // Our own references: the verify's cache keeps them (freeing the shape it held), or this call frees them.
+                const ent = try getLinearQsaGv(n_qu, @intCast(n_htail), n_extra, q_depths, q_paths_flat, path_stride);
                 if (qsa_cache) |qc| {
+                    qc.lin_gv.deinit();
                     qc.lin_htail = n_htail;
                     qc.lin_n_extra = n_extra;
                     qc.lin_gv = ent;
+                } else {
+                    owned_g = ent.g_arr;
+                    owned_v = ent.v_arr;
                 }
                 break :blk_lgv ent;
             };
@@ -5800,7 +5823,7 @@ fn trunkVerifyForward(
                     if (n_extra > 0 and n_extra <= 8 and n_htail >= 0 and n_htail < 4) {
                         qsa_cache.lin_htail = n_htail;
                         qsa_cache.lin_n_extra = n_extra;
-                        qsa_cache.lin_gv = getLinearQsaGv(tree.len, @intCast(n_htail), n_extra, tree.depths[0..tree.len], tree_paths_slice, maxd_stride);
+                        qsa_cache.lin_gv = try getLinearQsaGv(tree.len, @intCast(n_htail), n_extra, tree.depths[0..tree.len], tree_paths_slice, maxd_stride);
                     }
                 }
                 break;
