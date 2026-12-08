@@ -117,6 +117,7 @@ test "sushi_ds41 gpu: prefill dispatch rejects incompatible tensor layouts befor
     try std.testing.expectError(error.TensorShape, kernels.indexScoresWideNax(&sc, q, packed_keys, scales, w, 1, 0, 0, 0));
     const ids = try sc.zeros(&.{ 1, 2 }, .int32);
     try std.testing.expectError(error.TensorShape, kernels.indexScoresWideGatherNax(&sc, q, packed_keys, scales, w, 1, 0, 2, ids, 8));
+    try std.testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, w, q, q, 0, 128, codes, scales, .fp4_ue8m0, 32, ids, 1, .float32, null, true));
     try std.testing.expect(!kernels.gateLogitsNaxFits(w, q));
 }
 

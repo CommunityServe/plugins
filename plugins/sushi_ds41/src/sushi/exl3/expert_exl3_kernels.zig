@@ -1644,37 +1644,15 @@ fn windowGridYx(idim: c_int, odim: c_int, windows: c_int, win: c_int) bool {
     return windows > 1 and (odim >= idim or @as(i64, windows) * win < 32768);
 }
 
-pub const PreparedI8 = struct {
+const PreparedI8 = struct {
     q: mlx.mlx_array,
     scales: mlx.mlx_array,
 
-    pub fn deinit(self: *PreparedI8) void {
+    fn deinit(self: *PreparedI8) void {
         _ = mlx.mlx_array_free(self.q);
         _ = mlx.mlx_array_free(self.scales);
     }
 };
-
-fn getPrepareI8Kernel() !mlx.mlx_fast_metal_kernel {
-    if (prepare_i8_kernel) |k| return k;
-    const input_names = [_][*:0]const u8{ "x", "suh", "slots" };
-    const output_names = [_][*:0]const u8{ "y", "scales" };
-    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
-    defer _ = mlx.mlx_vector_string_free(in_vec);
-    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
-    defer _ = mlx.mlx_vector_string_free(out_vec);
-    const kernel = mlx.mlx_fast_metal_kernel_new(
-        "sushi_exl3_prepare_h128_i8",
-        in_vec,
-        out_vec,
-        src_i8.PREPARE_I8_SOURCE,
-        "",
-        true,
-        false,
-    );
-    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
-    prepare_i8_kernel = kernel;
-    return kernel;
-}
 
 fn gridSlotsY(rows: c_int) !c_int {
     if (rows <= 0) return error.BadExl3Shape;
@@ -1705,7 +1683,7 @@ fn prepareIndexedI8(s: mlx.mlx_stream, x: mlx.mlx_array, suh: mlx.mlx_array, slo
         prepare_i8_cfgs.put(key, c);
         break :blk c;
     };
-    const outputs_vec = try applyOuts(s, try getPrepareI8Kernel(), &.{ x, suh, slots }, cfg, 2);
+    const outputs_vec = try applyOuts(s, try getNamedKernel(&prepare_i8_kernel, "sushi_exl3_prepare_h128_i8", &.{ "x", "suh", "slots" }, &.{ "y", "scales" }, src_i8.PREPARE_I8_SOURCE, ""), &.{ x, suh, slots }, cfg, 2);
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     var q = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(q);
@@ -7452,23 +7430,23 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
 fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-        \\constexpr uint TILE = 16u;
-        \\constexpr uint N = uint(NHW);
-        \\constexpr uint PACKED_W = N / 2u;
-        \\constexpr uint IT = uint(IDIM) / TILE;
-        \\constexpr uint OT = uint(ODIM) / TILE;
-        \\constexpr uint SGS = 4u;
-        \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
-        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-        \\const uint first = uint(threadgroup_position_in_grid.y);
-        \\const uint split = uint(threadgroup_position_in_grid.z);
-        \\const uint sg = uint(simdgroup_index_in_threadgroup);
-        \\const uint lane = uint(thread_index_in_simdgroup);
-        \\const uint lid = uint(thread_index_in_threadgroup);
-        \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
-        \\const uint tk0 = split * tiles_per_split;
-        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-        \\
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint IT = uint(IDIM) / TILE;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\constexpr uint SGS = 4u;
+    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+    \\const uint first = uint(threadgroup_position_in_grid.y);
+    \\const uint split = uint(threadgroup_position_in_grid.z);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\const uint lid = uint(thread_index_in_threadgroup);
+    \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
+    \\const uint tk0 = split * tiles_per_split;
+    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+    \\
     ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
 }
 

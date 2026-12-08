@@ -27,6 +27,8 @@ pub const Def = struct {
     source: [:0]const u8,
     header: [:0]const u8 = "",
     built: ?mlx.mlx_fast_metal_kernel = null,
+    /// The fused attention kernels' `KT` template int.
+    kt: c_int = fused_kt,
 };
 
 const Grid = [3]usize;
@@ -440,7 +442,6 @@ pub const VEC_LOAD_HEADER: [:0]const u8 =
     \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const device V* p) { return *(const device metal::vec<V, 4>*)p; }
     \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const constant V* p) { return *(const constant metal::vec<V, 4>*)p; }
     \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const device V* p) { return *(const device metal::vec<V, 8>*)p; }
-    \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const constant V* p) { return *(const constant metal::vec<V, 8>*)p; }
     \\inline uint dsv41_ld_u32(const device uchar* p) { return *(const device uint*)p; }
     \\inline uint dsv41_ld_u32(const constant uchar* p) { return *(const constant uint*)p; }
     \\
@@ -500,16 +501,12 @@ pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
     \\    const int gr = l0 + r;
     \\    if (gr < L && col_ok) {
     \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = *(const device uint4*)(x + size_t(gr) * D + gc);
-    \\    } else if (gr < L && gc < D) {
-    \\      for (int i = 0; i < 8; ++i) tg.ab.a[r * BK + col_v + i] = (gc + i < D) ? x[size_t(gr) * D + gc + i] : bfloat(0.0f);
     \\    } else {
     \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = uint4(0u);
     \\    }
     \\    const int ge = e0 + r;
     \\    if (ge < E && col_ok) {
     \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = *(const device uint4*)(w + size_t(ge) * D + gc);
-    \\    } else if (ge < E && gc < D) {
-    \\      for (int i = 0; i < 8; ++i) tg.ab.b[r * BK + col_v + i] = (gc + i < D) ? w[size_t(ge) * D + gc + i] : bfloat(0.0f);
     \\    } else {
     \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = uint4(0u);
     \\    }
@@ -1587,7 +1584,26 @@ const ATTN_NAX_FP4_HELPER =
     \\  return as_type<half4>(lo | ((nib & ushort4(8u)) << ushort4(12u)));
     \\}
 ;
-pub const ATTN_NAX_FP4_PACK_HEADER: [:0]const u8 = qat_mod.PACK_HEADER ++ "\n" ++ ATTN_NAX_FP4_HELPER;
+pub const ATTN_NAX_FP4_PACK_HEADER: [:0]const u8 = qat_mod.PACK_HEADER ++ "\n" ++ ATTN_NAX_FP4_HELPER ++ "\n" ++
+    \\template <typename T, int MODE>
+    \\inline metal::vec<T, 8> dsv41_fp4_dec8(uint w, uint sb) {
+    \\  const half4 q0 = dsv41_e2m1_half4(ushort(w & 0xffffu));
+    \\  const half4 q1 = dsv41_e2m1_half4(ushort(w >> 16));
+    \\  if (MODE == 2) {
+    \\    const half sc = dsv41_e4m3_half(sb);
+    \\    const half4 h0 = q0 * sc, h1 = q1 * sc;
+    \\    return metal::vec<T, 8>(
+    \\      static_cast<T>(h0[0]), static_cast<T>(h0[1]), static_cast<T>(h0[2]), static_cast<T>(h0[3]),
+    \\      static_cast<T>(h1[0]), static_cast<T>(h1[1]), static_cast<T>(h1[2]), static_cast<T>(h1[3]));
+    \\  }
+    \\  const float sc = scale_of(sb, MODE);
+    \\  const float4 f0 = float4(q0) * sc, f1 = float4(q1) * sc;
+    \\  return metal::vec<T, 8>(
+    \\    static_cast<T>(f0[0]), static_cast<T>(f0[1]), static_cast<T>(f0[2]), static_cast<T>(f0[3]),
+    \\    static_cast<T>(f1[0]), static_cast<T>(f1[1]), static_cast<T>(f1[2]), static_cast<T>(f1[3]));
+    \\}
+    \\
+;
 pub const DEQUANT_COMP_FP4_SOURCE: [:0]const u8 =
     \\const uint gid = thread_position_in_grid.x;
     \\const uint nc = uint(ccodes_shape[0]);
@@ -1601,39 +1617,19 @@ pub const DEQUANT_COMP_FP4_SOURCE: [:0]const u8 =
     \\if (G >= 32) {
     \\  sb0 = uint(cscales[size_t(row) * (D / G) + (ch * 32) / G]);
     \\  sb1 = sb0; sb2 = sb0; sb3 = sb0;
-    \\} else if (G == 16) {
+    \\} else {
     \\  const ushort sc2 = *(const device ushort*)(cscales + size_t(row) * (D / 16) + ch * 2);
     \\  sb0 = sc2 & 255u; sb1 = sb0;
     \\  sb2 = sc2 >> 8; sb3 = sb2;
-    \\} else {
-    \\  const uint sc4 = *(const device uint*)(cscales + size_t(row) * (D / 8) + ch * 4);
-    \\  sb0 = sc4 & 255u; sb1 = (sc4 >> 8) & 255u; sb2 = (sc4 >> 16) & 255u; sb3 = sc4 >> 24;
     \\}
-    \\auto dec8 = [&](uint w, uint sb) -> metal::vec<T, 8> {
-    \\  const half4 q0 = dsv41_e2m1_half4(ushort(w & 0xffffu));
-    \\  const half4 q1 = dsv41_e2m1_half4(ushort(w >> 16));
-    \\  if (MODE == 2) {
-    \\    const half sc = dsv41_e4m3_half(sb);
-    \\    const half4 h0 = q0 * sc, h1 = q1 * sc;
-    \\    return metal::vec<T, 8>(
-    \\      static_cast<T>(h0[0]), static_cast<T>(h0[1]), static_cast<T>(h0[2]), static_cast<T>(h0[3]),
-    \\      static_cast<T>(h1[0]), static_cast<T>(h1[1]), static_cast<T>(h1[2]), static_cast<T>(h1[3]));
-    \\  } else {
-    \\    const float sc = scale_of(sb, MODE);
-    \\    const float4 f0 = float4(q0) * sc, f1 = float4(q1) * sc;
-    \\    return metal::vec<T, 8>(
-    \\      static_cast<T>(f0[0]), static_cast<T>(f0[1]), static_cast<T>(f0[2]), static_cast<T>(f0[3]),
-    \\      static_cast<T>(f1[0]), static_cast<T>(f1[1]), static_cast<T>(f1[2]), static_cast<T>(f1[3]));
-    \\  }
-    \\};
     \\device metal::vec<T, 8>* dst = (device metal::vec<T, 8>*)(out + size_t(row) * D + ch * 32);
-    \\dst[0] = dec8(pk.x, sb0);
-    \\dst[1] = dec8(pk.y, sb1);
-    \\dst[2] = dec8(pk.z, sb2);
-    \\dst[3] = dec8(pk.w, sb3);
+    \\dst[0] = dsv41_fp4_dec8<T, MODE>(pk.x, sb0);
+    \\dst[1] = dsv41_fp4_dec8<T, MODE>(pk.y, sb1);
+    \\dst[2] = dsv41_fp4_dec8<T, MODE>(pk.z, sb2);
+    \\dst[3] = dsv41_fp4_dec8<T, MODE>(pk.w, sb3);
 ;
 
-var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "ccodes", "cscales" }, .outs = &.{"out"}, .source = DEQUANT_COMP_FP4_SOURCE, .header = VEC_LOAD_HEADER ++ ATTN_NAX_FP4_PACK_HEADER };
+var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "ccodes", "cscales" }, .outs = &.{"out"}, .source = DEQUANT_COMP_FP4_SOURCE, .header = ATTN_NAX_FP4_PACK_HEADER };
 fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     return
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
@@ -1829,22 +1825,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
         \\  auto ld_fp4 = [&](int r, int kd) -> metal::vec<T, 8> {
         \\    if (r < 0) return z8;
         \\    const size_t row = size_t(r);
-        \\    const uint pk = dsv41_ld_u32(ccodes + row * (D / 2) + kd / 2);
-        \\    const half4 q0 = dsv41_e2m1_half4(ushort(pk & 0xffffu));
-        \\    const half4 q1 = dsv41_e2m1_half4(ushort(pk >> 16));
-        \\    if (MODE == 2) {
-        \\      const half sc = dsv41_e4m3_half(uint(cscales[row * (D / G) + kd / G]));
-        \\      const half4 h0 = q0 * sc, h1 = q1 * sc;
-        \\      return metal::vec<T, 8>(
-        \\        static_cast<T>(h0[0]), static_cast<T>(h0[1]), static_cast<T>(h0[2]), static_cast<T>(h0[3]),
-        \\        static_cast<T>(h1[0]), static_cast<T>(h1[1]), static_cast<T>(h1[2]), static_cast<T>(h1[3]));
-        \\    } else {
-        \\      const float sc = scale_of(uint(cscales[row * (D / G) + kd / G]), MODE);
-        \\      const float4 f0 = float4(q0) * sc, f1 = float4(q1) * sc;
-        \\      return metal::vec<T, 8>(
-        \\        static_cast<T>(f0[0]), static_cast<T>(f0[1]), static_cast<T>(f0[2]), static_cast<T>(f0[3]),
-        \\        static_cast<T>(f1[0]), static_cast<T>(f1[1]), static_cast<T>(f1[2]), static_cast<T>(f1[3]));
-        \\    }
+        \\    return dsv41_fp4_dec8<T, MODE>(dsv41_ld_u32(ccodes + row * (D / 2) + kd / 2), uint(cscales[row * (D / G) + kd / G]));
         \\  };
         \\  const auto u00 = ld_fp4(r0, kd0), u01 = ld_fp4(r1, kd0), u02 = ld_fp4(r2, kd0), u03 = ld_fp4(r3, kd0);
         \\  const auto u10 = (QS > 1) ? ld_fp4(r0, kd1) : z8;
@@ -1868,8 +1849,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
         \\}
         \\
         \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
-        \\// Precompute inverse-RoPE (cos, -sin) once across the threadgroup into dead `sp`, bit-exact with per-SG trig
-        \\// while dropping `cs_tbl`/`sn_tbl` register pressure (RD <= D <= 512, so RD/2 <= NT = 256 fits in 1 pass).
+        \\// Inverse-RoPE (cos, -sin) once per threadgroup into the dead `sp`: RD <= D <= 512, so RD/2 <= NT = 256 is one pass.
         \\if (EPI && RD > 0 && int(tid) < RD / 2) {
         \\  #pragma clang fp contract(off)
         \\  const float theta = float(meta[4] + l) * freqs[tid];
@@ -1960,8 +1940,8 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
 
 pub const ATTN_NAX_KT32_SOURCE: [:0]const u8 = attnNaxKt32Source(false);
 pub const ATTN_NAX_FP4_KT32_SOURCE: [:0]const u8 = attnNaxKt32Source(true);
-var attn_nax_kt32_def = Def{ .name = "dsv41_attn_nax_kt32", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER };
-var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER ++ ATTN_NAX_FP4_PACK_HEADER };
+var attn_nax_kt32_def = Def{ .name = "dsv41_attn_nax_kt32", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER, .kt = 32 };
+var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER ++ ATTN_NAX_FP4_PACK_HEADER, .kt = 32 };
 
 const fused_hb = 16;
 const fused_nsg = 8;
@@ -2004,8 +1984,7 @@ pub fn dequantCompFp4(sc: *Scope, codes: A, scales: A, d: usize, group: usize, m
     if (mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or
         mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
     const nc = dim(codes, 0);
-    if (nc == 0 or d == 0 or d > std.math.maxInt(c_int) or d % 32 != 0 or group == 0 or
-        (group != 8 and group != 16 and group % 32 != 0) or d % group != 0 or
+    if (nc == 0 or d == 0 or d > std.math.maxInt(c_int) or d % 32 != 0 or (group != 16 and group != 32) or
         dim(codes, 1) != d / 2 or dim(scales, 0) != nc or dim(scales, 1) != d / group) return error.TensorShape;
     const total = try std.math.mul(usize, nc, d / 32);
     if (total > std.math.maxInt(c_int)) return error.TensorShape;
@@ -2030,6 +2009,7 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const d = dim(q, 2);
     const nc = dim(codes, 0);
     const n = dim(topk, 1);
+    if (group % 8 != 0 or dim(codes, 1) * 2 != d) return error.TensorShape;
     const kt32 = nax and useKt32(q) and (group == 16 or group == 32);
     if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= 131072 and dim(q, 0) * n >= 4 * nc) {
         const table = try dequantCompFp4(sc, codes, scales, d, group, mode, .bfloat16);
@@ -2062,7 +2042,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
         .{ .name = "D", .v = ci(D) },
         .{ .name = "HB", .v = fused_hb },
         .{ .name = "NSG", .v = fused_nsg },
-        .{ .name = "KT", .v = if (def == &attn_nax_kt32_def or def == &attn_nax_fp4_kt32_def) 32 else fused_kt },
+        .{ .name = "KT", .v = def.kt },
         .{ .name = "EPI", .v = @intFromBool(epi != null) },
         .{ .name = "RD", .v = if (epi) |e| ci(e.rd) else 0 },
         .{ .name = "QAT", .v = if (epi) |e| @intFromBool(e.qat) else 0 },
@@ -2626,12 +2606,6 @@ pub const IDX_NAX_WIDE_SOURCE: [:0]const u8 =
     \\const int it_n = meta[3];
     \\const int tile0 = int(threadgroup_position_in_grid.x) * (it_n * KN);
     \\const int max_seen = (meta[0] + l_max + 1) / meta[1] - meta[2];
-    \\if (tile0 >= max_seen) {
-    \\  const int end = metal::min(nb, tile0 + it_n * KN);
-    \\  for (int rr = l0; rr <= l_max; ++rr)
-    \\    for (int n = tile0 + int(tid); n < end; n += 256) scores[size_t(rr) * nb + n] = -INFINITY;
-    \\  return;
-    \\}
     \\const short fm = dsv41_nax_r(lane, 0), fn = dsv41_nax_c(lane, 0);
     \\const float sc = wsc[0];
     \\int lr[R_PER_SG], seen[R_PER_SG];
@@ -2677,7 +2651,7 @@ pub const IDX_NAX_WIDE_SOURCE: [:0]const u8 =
     \\  dst[3] = B4(float4(dsv41_e2m1_half4(ushort(pk1 >> 16))) * kf);
     \\};
     \\uint npk0 = 0u, npk1 = 0u, nsb = 127u;
-    \\if (tile0 < nb) {
+    \\if (tile0 < nb && tile0 < max_seen) {
     \\  load_raw(tile0, npk0, npk1, nsb);
     \\  store_kt(0, npk0, npk1, nsb);
     \\}
@@ -3513,8 +3487,7 @@ const HC_EXPAND_SOURCE =
 
 var hc_expand_def = Def{ .name = "dsv41_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
 
-/// `hcExpand` of four copies in one kernel, in `x`'s dtype, one thread an output element; valid only where
-/// `hcExpandServes`.
+/// `hcExpand` in true f32 (the GPUs that fail the TF32 probe): a thread writes 8 columns of all four copies.
 pub const HC_EXPAND_V4_FP32_SOURCE: [:0]const u8 =
     \\#pragma clang fp contract(off)
     \\const int d0 = int(thread_position_in_grid.x) * 8, l = int(thread_position_in_grid.y);
@@ -3597,6 +3570,7 @@ fn fp32ExpandFits(x: A) bool {
     return dim(x, 2) % 4 == 0 and (dt == .bfloat16 or dt == .float32);
 }
 
+/// `hcExpand` of four copies in one kernel, in `x`'s dtype; valid only where `hcExpandServes`.
 pub fn hcExpandFused(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
     if (hc_expand_fp32) {
         if (fp32ExpandFits(x) and mlx.mlx_array_dtype(x) == mlx.mlx_array_dtype(y)) return hcExpandFp32(sc, x, y, post, comb);

@@ -128,29 +128,19 @@ pub const PREPARE_I8_SOURCE: [:0]const u8 =
     \\}
 ;
 
+const NAX_I8_DEQ =
+    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
+    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
+    \\}
+;
+
 pub const GEMM_NAX_I8_HEADER: [:0]const u8 = kernels.GEMM_NAX_INCLUDES ++
     \\__attribute__((always_inline)) static inline short2 nax_origin(uint lane) {
     \\  const short qid = short(lane >> 2u);
     \\  return short2(short(((qid & 2) | short(lane & 1u)) * 4), short((qid & 4) | short((lane >> 1u) & 3u)));
     \\}
-    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
-    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
-    \\}
-    \\template <typename Y>
-    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
-    \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
-    \\  const size_t o1 = o0 + 8u * (size_t)odim;
-    \\  const bool l0 = uint(origin.y) < rem;
-    \\  const bool l1 = uint(origin.y) + 8u < rem;
-    \\  using y4 = vec<Y, 4>;
-    \\  for (uint ct = 0u; ct < 2u; ct++) {
-    \\    const uint col0 = obase + ct * 16u + uint(origin.x);
-    \\    if (col0 >= odim) continue;
-    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
-    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
-    \\  }
-    \\}
-;
+    \\
+++ NAX_I8_DEQ;
 
 /// `[G, ODIM/32, IDIM/32, 32 lane, 2 half, 16 B]` (same byte count as `[G, ODIM, IDIM]`): the `32 x 32` tile one SG's
 /// `16x32x32` MMA reads as its `right` fragment is one contiguous 1 KiB (`uint4` x 2 per lane). Each SG decodes two
@@ -195,9 +185,6 @@ pub const DenseI8Tile = struct {
     }
     pub fn bn(t: DenseI8Tile) u32 {
         return t.sgn * 32;
-    }
-    pub fn threads(t: DenseI8Tile) u32 {
-        return t.sgm * t.sgn * 32;
     }
 };
 
@@ -514,10 +501,7 @@ const PACK_I8 =
 ;
 
 pub const decode_header = kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS ++ "\n" ++ PACK_I8;
-pub const routed_header = decode_header ++ "\n" ++
-    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
-    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
-    \\}
+pub const routed_header = decode_header ++ "\n" ++ NAX_I8_DEQ ++ "\n" ++
     \\template <typename Y>
     \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
     \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;

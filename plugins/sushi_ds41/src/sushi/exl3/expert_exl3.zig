@@ -118,7 +118,7 @@ pub const Window = enum(u8) {
 
     pub fn bits(self: Window) u8 {
         if (self == .w16) return 16;
-        return @backingInt(self) + min_bits - 1;
+        return @intFromEnum(self) + min_bits - 1;
     }
 
     pub fn mask(self: Window) u16 {
@@ -126,13 +126,13 @@ pub const Window = enum(u8) {
     }
 
     pub fn index(self: Window) usize {
-        return @backingInt(self);
+        return @intFromEnum(self);
     }
 
     pub fn fromBits(w: i64) ?Window {
         if (w == 16) return .w16;
         if (w < min_bits or w > 15) return null;
-        return @fromBackingInt(@intCast(w - min_bits + 1));
+        return @enumFromInt(w - min_bits + 1);
     }
 };
 

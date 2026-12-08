@@ -1098,7 +1098,18 @@ const REDUCE_EXPAND_STORE: [:0]const u8 =
     \\}
 ;
 
-const REDUCE_EXPAND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_SOURCE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));", "");
+const REDUCE_EXPAND_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(
+    REDUCE_FUSED_SOURCE,
+    "const float scv = 0.08838834764831845f;",
+    REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"),
+    "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));",
+    REDUCE_EXPAND_STORE),
+    "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));",
+    ""),
+    "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));",
+    ""),
+    "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));",
+    "");
 
 var unit_score: ?mlx.mlx_array = null;
 
@@ -1528,8 +1539,8 @@ fn preparedOn(rb: *const Ragged) bool {
 var engaged: [2]bool = @splat(false);
 
 fn logEngaged(arm: enum { decode, prefill }, rb: *const Ragged, pair: usize, down: usize) void {
-    if (engaged[@backingInt(arm)]) return;
-    engaged[@backingInt(arm)] = true;
+    if (engaged[@intFromEnum(arm)]) return;
+    engaged[@intFromEnum(arm)] = true;
     if (@import("builtin").is_test) return;
     switch (arm) {
         .decode => log.info("[exl3-groups] decode engaged groups={d} pair classes={d} down classes={d}\n", .{ rb.count, pair, down }),
@@ -1921,7 +1932,19 @@ const SHARED_MID_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalR
     kernels.MID_SOURCE,
     "const uint eid = uint(slots[slot]);",
     "",
-), "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;", "const size_t sb = base;"), "v = float4(float(iu[xb + lane]),", "g0 = float(bfloat16_t(g0)); g1 = float(bfloat16_t(g1)); g2 = float(bfloat16_t(g2)); g3 = float(bfloat16_t(g3));\nv = float4(float(iu[xb + lane]),"), "if constexpr (CLAMP_LIMIT > 0) {", "u0 = float(bfloat16_t(u0)); u1 = float(bfloat16_t(u1)); u2 = float(bfloat16_t(u2)); u3 = float(bfloat16_t(u3));\nif constexpr (CLAMP_LIMIT > 0) {"), "const float h0 = silu0 * u0;", "const float h0 = float(bfloat16_t(silu0 * u0));"), "const float h1 = silu1 * u1;", "const float h1 = float(bfloat16_t(silu1 * u1));"), "const float h2 = silu2 * u2;", "const float h2 = float(bfloat16_t(silu2 * u2));"), "const float h3 = silu3 * u3;", "const float h3 = float(bfloat16_t(silu3 * u3));");
+), "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;", "const size_t sb = base;"),
+    "v = float4(float(iu[xb + lane]),",
+    "g0 = float(bfloat16_t(g0)); g1 = float(bfloat16_t(g1)); g2 = float(bfloat16_t(g2)); g3 = float(bfloat16_t(g3));\nv = float4(float(iu[xb + lane]),"),
+    "if constexpr (CLAMP_LIMIT > 0) {",
+    "u0 = float(bfloat16_t(u0)); u1 = float(bfloat16_t(u1)); u2 = float(bfloat16_t(u2)); u3 = float(bfloat16_t(u3));\nif constexpr (CLAMP_LIMIT > 0) {"),
+    "const float h0 = silu0 * u0;",
+    "const float h0 = float(bfloat16_t(silu0 * u0));"),
+    "const float h1 = silu1 * u1;",
+    "const float h1 = float(bfloat16_t(silu1 * u1));"),
+    "const float h2 = silu2 * u2;",
+    "const float h2 = float(bfloat16_t(silu2 * u2));"),
+    "const float h3 = silu3 * u3;",
+    "const float h3 = float(bfloat16_t(silu3 * u3));");
 
 const SHARED_PREPARE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 
@@ -2096,7 +2119,7 @@ fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
     defer arena.deinit();
     const alloc = arena.allocator();
     const p = try prefillParts(alloc, stage, g);
-    const slot = &prefill_fused_kernels[@intFromBool(g.int8)][@backingInt(stage)];
+    const slot = &prefill_fused_kernels[@intFromBool(g.int8)][@intFromEnum(stage)];
     const kernel = slot.* orelse blk: {
         const src = try fuse.sourceRuntime(alloc, p.a, p.b);
         const head = try fuse.header(alloc, p.a, p.b);
