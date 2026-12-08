@@ -1,0 +1,21 @@
+tts_indextts25's reference-audio DSP (ref_dsp.zig) ports the front end of baicai-1145/WIndexTTS
+(https://github.com/baicai-1145/WIndexTTS), Apache-2.0, at commit
+eafb98c1b2ba46f6a608f29d8831208b89047681: windextts_mlx/frontend.py (SeamlessM4TFeaturizer, MelSpectrogram,
+KaldiFbank, Resample) and windextts_mlx/ops.py (frames, reflect_pad, stft_power, kaldi_mel_banks,
+kaldi_povey_window, sinc_kernel, sinc_resample).
+
+tables/ holds three arrays of that checkout's package data, byte for byte as raw little-endian files (C order),
+written by tables/gen.py and embedded by ref_dsp.zig; they are never recomputed:
+
+  mel_filters.f64  windextts/data/seamless_frontend.npz, key mel_filters, [257, 80] float64
+                  sha256 fba2b65ce2cbf44428d882cc3b67bceb5d031e95649acce3032068108c66f641
+  window.f64      windextts/data/seamless_frontend.npz, key window, [400] float64
+                  sha256 e69399a3026477d74aa59592cf843c3940cbccd23af6d2a0bd53a252758cbbeb
+  mel_basis.f32   windextts/data/mel_basis_hifigan.npz, key basis, [80, 513] float32
+                  sha256 136b5e8b96f29ff940c00ac4fef04306058bd71cb1554d9c9ae09adcbf9794aa
+
+Sync: `python tables/gen.py --checkout <WIndexTTS at that commit>` rewrites them and prints the digests.
+
+seamless_frontend.npz is the snapshot windextts/frontend/audio_utils.py builds from the fairseq-derived
+SeamlessM4T mel filterbank and Povey window; mel_basis_hifigan.npz is the HiFi-GAN [80, 513] filterbank
+windextts/frontend/mel.py snapshots from librosa's Slaney parameters.
