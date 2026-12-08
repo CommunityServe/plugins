@@ -227,7 +227,7 @@ var g_moe_gemm_calls: std.atomic.Value(u64) = .init(0);
 var g_moe_gemv_calls: std.atomic.Value(u64) = .init(0);
 var g_moe_w8a8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
 
-fn w8a8MoeDecodeEnabled() bool {
+pub fn w8a8MoeDecodeEnabled() bool {
     const cached = g_moe_w8a8_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_W8A8_MOE")) |v| v[0] == '1' else false;

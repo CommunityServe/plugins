@@ -6,6 +6,7 @@ const abi = kit.abi.plugin;
 
 pub const config = @import("config.zig");
 pub const env_file = @import("src/env_file.zig");
+pub const precision_line = @import("src/precision_line.zig");
 pub const serve = @import("src/serve.zig");
 pub const hint8_linear = @import("src/hint8_linear.zig");
 pub const hint8_moe = @import("src/hint8_moe.zig");
@@ -50,6 +51,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 comptime {
     _ = config;
     _ = env_file;
+    _ = precision_line;
     if (@import("builtin").is_test) _ = ple_table;
     _ = @import("src/gpu_tests.zig");
 }

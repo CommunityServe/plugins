@@ -202,7 +202,7 @@ fn attnEpiJoinedEnabled() bool {
 
 /// Whether INT8 NAX QSA prefill is enabled (`MLX_SERVE_QWEN4_QSA_PREFILL_I8`, default true).
 /// Set `MLX_SERVE_QWEN4_QSA_PREFILL_I8=0` to dispatch paired BF16 `qsaGatherSdpaPrefill` (`K20`).
-fn qsaPrefillI8Enabled() bool {
+pub fn qsaPrefillI8Enabled() bool {
     const cached = g_qsa_prefill_i8_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_PREFILL_I8")) |v| v[0] != '0' else true;
@@ -211,7 +211,7 @@ fn qsaPrefillI8Enabled() bool {
 }
 
 /// Whether INT8 NAX QSA block scoring is enabled for prefill (`MLX_SERVE_QWEN4_QSA_SCORE_I8`, default true).
-fn qsaScoreI8Enabled() bool {
+pub fn qsaScoreI8Enabled() bool {
     const cached = g_qsa_score_i8_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SCORE_I8")) |v| v[0] != '0' else true;
@@ -231,7 +231,7 @@ fn attnPrefillFusedQkEnabled() bool {
 
 /// Whether fused prefill K26 Q-norm+RoPE+int8-quant (`QSA_KERNEL 26`, `K26_QUANT_Q=1`) is enabled
 /// (`MLX_SERVE_QWEN4_ATTN_K26_QUANT`, default false).
-fn attnK26QuantEnabled() bool {
+pub fn attnK26QuantEnabled() bool {
     const cached = g_attn_k26_quant_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_ATTN_K26_QUANT")) |v| v[0] == '1' else false;
@@ -241,7 +241,7 @@ fn attnK26QuantEnabled() bool {
 
 /// Whether paired 2-query dense causal INT8 GQA=8 NAX prefill (`QSA_KERNEL 27`,
 /// `tnx_qsa_dense_causal_nax_i8_paired`) is enabled (`MLX_SERVE_QWEN4_ATTN_DENSE_INT8_GQA8`, default false).
-fn attnDenseInt8Gqa8Enabled() bool {
+pub fn attnDenseInt8Gqa8Enabled() bool {
     const cached = g_attn_dense_int8_gqa8_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_ATTN_DENSE_INT8_GQA8")) |v| v[0] == '1' else false;
@@ -251,7 +251,7 @@ fn attnDenseInt8Gqa8Enabled() bool {
 
 /// Whether fused QSA indexer Q prep (`QSA_KERNEL 19`, `qsaPrepIdxQOffset`) is enabled for prefill `seq_len > 16`
 /// (`MLX_SERVE_QWEN4_QSA_K19_PREFILL`, default false).
-fn qsaK19PrefillEnabled() bool {
+pub fn qsaK19PrefillEnabled() bool {
     const cached = g_qsa_k19_prefill_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_K19_PREFILL")) |v| v[0] == '1' else false;
@@ -1481,7 +1481,7 @@ pub fn forwardWithPreQuant(
                 null;
             if (dense_i8_opt) |dense_i8| {
                 attn_out = dense_i8;
-            } else if (try kit.blocks.attention.nax_attention.attention256Int8Impl(s, q_rope, full_k, full_v, attn_scale)) |nax_i8| {
+            } else if (try kit.blocks.attention.nax_attention.attention256Int8(s, q_rope, full_k, full_v, attn_scale)) |nax_i8| {
                 attn_out = nax_i8;
             } else if (try attn256.fusedSdpa256Prefill(s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
                 attn_out = fused;

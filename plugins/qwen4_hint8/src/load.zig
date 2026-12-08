@@ -17,6 +17,7 @@ const ple = @import("ple.zig");
 const ple_table = @import("ple_table.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
+const precision_line = @import("precision_line.zig");
 
 const Source = kit.abi.quant.Source;
 
@@ -1016,6 +1017,7 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
         ple_gib,
         if (table.isHeld()) "in-memory" else "mmap-disk",
     });
+    logPrecision();
 
     return .{
         .allocator = allocator,
@@ -1039,4 +1041,40 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
         .hint8_moe_count = r.hint8_moes,
         .hint4l_moe_count = r.hint4l_moes,
     };
+}
+
+fn envOrUnset(name: [*:0]const u8) []const u8 {
+    return if (std.c.getenv(name)) |v| std.mem.span(v) else "unset";
+}
+
+/// The precision load line (`src/precision_line.zig`): the resolved lossy and nondeterministic levers, then every set
+/// lever variable.
+fn logPrecision() void {
+    log.info("[qwen4_hint8] precision levers: int8_qk(--int8-qk)={} qsa_prefill_i8={} qsa_score_i8={} attn_dense_int8_gqa8={} attn_k26_quant={} qsa_k19_prefill={} moe_router_i8={} w8a8_moe_decode={} xrot_f32={} trunk_q4={} hc_up_quant={} gdn_prefill_quant_ab={} draft_lm_q2={} draft_lm_q4={} h4l_i8_cache={s} ple_fused={} moe_s2_sorted={s} moe_s2_no_atomic={s} moe_s2_fast={s} quant_v2={s}\n", .{
+        kit.blocks.attention.nax_attention.naxCli().int8_qk_cli,
+        attn.qsaPrefillI8Enabled(),
+        attn.qsaScoreI8Enabled(),
+        attn.attnDenseInt8Gqa8Enabled(),
+        attn.attnK26QuantEnabled(),
+        attn.qsaK19PrefillEnabled(),
+        h8m.moeRouterI8Enabled(),
+        h8m.w8a8MoeDecodeEnabled(),
+        h8l.xrotF32Enabled(),
+        h8l.trunkQ4Enabled(),
+        hc.hcUpQuantEnabled(),
+        gdn.gdnPrefillQuantAbEnabled(),
+        h8l.draftLmQ2Enabled(),
+        h8l.draftLmQ4Enabled(),
+        @tagName(h8m.h4lI8CacheMode()),
+        ple.pleFusedEnabled(),
+        envOrUnset("TNX_MOE_S2_SORTED"),
+        envOrUnset("TNX_MOE_S2_NO_ATOMIC"),
+        envOrUnset("TNX_MOE_S2_FAST"),
+        envOrUnset("TNX_QUANT_V2"),
+    });
+    var env_buf: [4096][]const u8 = undefined;
+    var scratch: [4096][]const u8 = undefined;
+    const env = precision_line.processEnv(&env_buf);
+    var text: [32768]u8 = undefined;
+    log.info("[qwen4_hint8] precision env: {s}\n", .{precision_line.envPart(env, &scratch, &text)});
 }
