@@ -125,6 +125,8 @@ var g_mtp_hint8_to_q4_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(d
 var g_qsa_fuse_dec_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_gdn_state_fast_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_defer_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, else mode + 1 (1=off, 2=dflash-only, 3=skip-all)
+var g_df2_async_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_verify_kick_sched_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_force_sync_draft_for_test: bool = false;
 var g_force_gdn_rotab_strided_for_test: bool = false;
 
@@ -250,6 +252,22 @@ fn dflash2DeferCommitMode() u8 {
     } else 0;
     g_df2_defer_commit_flag.store(mode + 1, .monotonic);
     return mode;
+}
+
+fn df2AsyncCtxEnabled() bool {
+    const cached = g_df2_async_ctx_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DF2_ASYNC_CTX")) |v| v[0] == '1' else false;
+    g_df2_async_ctx_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+fn verifyKickSchedEnabled() bool {
+    const cached = g_verify_kick_sched_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_VERIFY_KICK_SCHED")) |v| v[0] == '1' else false;
+    g_verify_kick_sched_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 fn profDetailEnabled() bool {
@@ -2469,6 +2487,9 @@ const QsaTreeHostCache = struct {
     g_n_extra: c_int = -1,
     g_arr: Array = .{ .ctx = null },
     v_arr: Array = .{ .ctx = null },
+    lin_htail: c_int = -1,
+    lin_n_extra: c_int = -1,
+    lin_gv: LinQsaGvEntry = .{},
 
     fn deinit(self: *QsaTreeHostCache) void {
         cmm.freeArr(&self.pos_arr);
@@ -2659,7 +2680,18 @@ fn qsaSelectTreeBlocksImpl(
         var g_arr: Array = .{ .ctx = null };
         var v_arr: Array = .{ .ctx = null };
         if (is_linear and ratio == 4 and n_htail >= 0 and n_htail < 4) {
-            const lin_gv = getLinearQsaGv(n_qu, @intCast(n_htail), n_extra, q_depths, q_paths_flat, path_stride);
+            const lin_gv = if (qsa_cache != null and qsa_cache.?.lin_gv.g_arr.ctx != null and
+                qsa_cache.?.lin_htail == n_htail and qsa_cache.?.lin_n_extra == n_extra)
+                qsa_cache.?.lin_gv
+            else blk_lgv: {
+                const ent = getLinearQsaGv(n_qu, @intCast(n_htail), n_extra, q_depths, q_paths_flat, path_stride);
+                if (qsa_cache) |qc| {
+                    qc.lin_htail = n_htail;
+                    qc.lin_n_extra = n_extra;
+                    qc.lin_gv = ent;
+                }
+                break :blk_lgv ent;
+            };
             g_arr = lin_gv.g_arr;
             v_arr = lin_gv.v_arr;
         } else if (qsa_cache != null and qsa_cache.?.g_arr.ctx != null and qsa_cache.?.g_htail == n_htail and qsa_cache.?.g_n_extra == n_extra) {
@@ -5757,6 +5789,24 @@ fn trunkVerifyForward(
     var cached_tree_mask_hist: c_int = -1;
     var qsa_cache: QsaTreeHostCache = .{};
     defer qsa_cache.deinit();
+    if (is_linear and c.indexer_compress_ratio == 4 and seq_len <= max_tree_nodes) {
+        for (m.layers, 0..) |*l, li| {
+            if (l.attn == .full) {
+                const qsa_hist = trunk_slot.qsa_layers[li].hist_len;
+                const qsa_budget_lim: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
+                if (qsa_hist + tree.max_depth + 1 > qsa_budget_lim) {
+                    const n_htail = @rem(qsa_hist, 4);
+                    const n_extra: c_int = @divTrunc(n_htail + tree.max_depth + 1, 4);
+                    if (n_extra > 0 and n_extra <= 8 and n_htail >= 0 and n_htail < 4) {
+                        qsa_cache.lin_htail = n_htail;
+                        qsa_cache.lin_n_extra = n_extra;
+                        qsa_cache.lin_gv = getLinearQsaGv(tree.len, @intCast(n_htail), n_extra, tree.depths[0..tree.len], tree_paths_slice, maxd_stride);
+                    }
+                }
+                break;
+            }
+        }
+    }
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
 
@@ -5792,6 +5842,7 @@ fn trunkVerifyForward(
     var lazy_toks_ready = false;
 
     const kick = verifyEvalKick();
+    const kick_sched = verifyKickSchedEnabled();
     const ev_every = verifyEvalEvery();
     const df2_tap_mode = if (m.dflash2 != null) dflash2_mod.tapMode() else .mean;
 
@@ -5880,7 +5931,12 @@ fn trunkVerifyForward(
             }
         }
         const next_is_ple = has_ple and li + 1 < m.layers.len and m.layers[li + 1].ple != null;
-        const do_async_eval = if (kick > 0)
+        const do_async_eval = if (kick_sched)
+            switch (li) {
+                0, 5, 11, 17, 23, 29, 35, 38, 39 => true,
+                else => false,
+            }
+        else if (kick > 0)
             li + 1 < m.layers.len and (li == 0 or (li + 1) % kick == 0)
         else
             (ev_every > 0 and li + 1 < m.layers.len and (li + 1) % ev_every == 0) or
@@ -7026,7 +7082,7 @@ fn commitRound(
             if (ds_cnt > 0) evalAsyncSlice(ds_eval[0..ds_cnt]);
             if (qsa_eval_cnt > 0) evalAsyncSlice(qsa_eval_stack[0..qsa_eval_cnt]);
         } else {
-            if (open.used_copy_drafts and ds_cnt > 0) evalAsyncSlice(ds_eval[0..ds_cnt]);
+            if ((open.used_copy_drafts or df2AsyncCtxEnabled()) and ds_cnt > 0) evalAsyncSlice(ds_eval[0..ds_cnt]);
             if (qsa_eval_cnt > 0) evalAsyncSlice(qsa_eval_stack[0..qsa_eval_cnt]);
         }
         mtp_slot.last_pos = open.p0 + accepted;
