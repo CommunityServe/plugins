@@ -23,6 +23,8 @@ const hc = @import("hc.zig");
 const Array = cmm.Array;
 const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
+const wload = kit.weights.load;
+const Weights = wload.Weights;
 
 pub const max_target_layers: usize = 16;
 pub const max_block_size: usize = 32;
@@ -638,18 +640,12 @@ pub const Dflash2Weights = struct {
         const cfg = try Dflash2Config.parseFromJson(cfg_bytes);
 
         var st_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const st_path_z = try cmm.formatZ(&st_buf, "{s}/model.safetensors", .{dir_path});
+        const st_path = try std.fmt.bufPrint(&st_buf, "{s}/model.safetensors", .{dir_path});
 
-        var arr_map = mlx.mlx_map_string_to_array_new();
-        defer _ = mlx.mlx_map_string_to_array_free(arr_map);
-        var meta_map = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta_map);
-        const cpu_s = mlx.mlx_default_cpu_stream_new();
-        defer _ = mlx.mlx_stream_free(cpu_s);
-
-        if (mlx.mlx_load_safetensors(&arr_map, &meta_map, st_path_z.ptr, cpu_s) != 0) {
-            return error.Dflash2SafetensorsLoadFailed;
-        }
+        // The kit's weight reader (the repository's rule for a pack's safetensors).
+        var weights = wload.loadWeightsSingleFile(allocator, st_path) catch return error.Dflash2SafetensorsLoadFailed;
+        defer weights.deinit();
+        const arr_map = &weights;
 
         var eval_list: std.ArrayList(Array) = .empty;
         defer eval_list.deinit(allocator);
@@ -857,11 +853,12 @@ pub const Dflash2Weights = struct {
     }
 };
 
-fn mapGet(map: mlx.mlx_map_string_to_array, key: []const u8) ?Array {
-    var kb: [320]u8 = undefined;
-    const kz = cmm.formatZ(&kb, "{s}", .{key}) catch return null;
+/// The tensor `key` of the drafter's weights as a reference of the caller's own (the caller frees it).
+fn mapGet(map: *const Weights, key: []const u8) ?Array {
+    const held = map.get(key) orelse return null;
+    if (held.ctx == null) return null;
     var val = mlx.mlx_array_new();
-    if (mlx.mlx_map_string_to_array_get(&val, map, kz.ptr) != 0 or val.ctx == null) {
+    if (mlx.mlx_array_set(&val, held) != 0) {
         _ = mlx.mlx_array_free(val);
         return null;
     }
@@ -883,7 +880,7 @@ fn ensureBf16Contiguous(raw: Array, s: Stream) !Array {
 }
 
 fn loadBf16Tensor(
-    map: mlx.mlx_map_string_to_array,
+    map: *const Weights,
     eval_list: *std.ArrayList(Array),
     allocator: std.mem.Allocator,
     key: []const u8,
@@ -901,7 +898,7 @@ fn loadBf16Tensor(
 }
 
 fn loadBf16TensorEither(
-    map: mlx.mlx_map_string_to_array,
+    map: *const Weights,
     eval_list: *std.ArrayList(Array),
     allocator: std.mem.Allocator,
     key: []const u8,
@@ -967,7 +964,7 @@ fn quantizeOrTranspose(
 }
 
 fn loadLinearWeight(
-    map: mlx.mlx_map_string_to_array,
+    map: *const Weights,
     eval_list: *std.ArrayList(Array),
     allocator: std.mem.Allocator,
     prefix: []const u8,
@@ -988,7 +985,7 @@ fn loadLinearWeight(
 }
 
 fn loadFusedLinearWeight(
-    map: mlx.mlx_map_string_to_array,
+    map: *const Weights,
     eval_list: *std.ArrayList(Array),
     allocator: std.mem.Allocator,
     prefixes: []const []const u8,
@@ -1022,7 +1019,7 @@ fn loadFusedLinearWeight(
 }
 
 fn loadDynConv(
-    map: mlx.mlx_map_string_to_array,
+    map: *const Weights,
     eval_list: *std.ArrayList(Array),
     allocator: std.mem.Allocator,
     layer_idx: usize,
