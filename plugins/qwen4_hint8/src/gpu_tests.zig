@@ -15469,3 +15469,567 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
 
     std.debug.print("gpu-q4h8: Wave 13 parity & bench -> ok\n", .{});
 }
+
+test "gpu-q4h8: w14b_wy_v6 parity repeat and bench" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    const do_bench = (std.c.getenv("QWEN4_ROOFLINE") != null);
+    const EnvWrap = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const envs = [_][*:0]const u8{
+        "TNX_GDN_PAR",
+        "TNX_GDN_SERIAL_DV",
+        "TNX_GDN_WY_FAST",
+        "TNX_GDN_WY_PREP_NAX",
+        "MLX_SERVE_QWEN4_GDN_WY_TAIL",
+        "TNX_GDN_WY_V3",
+        "TNX_GDN_WY_V4",
+        "TNX_GDN_WY_V5",
+        "TNX_GDN_WY_V6",
+    };
+    var prev: [envs.len]?[*:0]const u8 = undefined;
+    for (envs, 0..) |nm, idx| prev[idx] = std.c.getenv(nm);
+    defer {
+        for (envs, 0..) |nm, idx| {
+            if (prev[idx]) |v| _ = EnvWrap.setenv(nm, v, 1) else _ = EnvWrap.unsetenv(nm);
+        }
+    }
+    const setArm = struct {
+        fn call(v6: [:0]const u8) void {
+            _ = EnvWrap.setenv("TNX_GDN_PAR", "0", 1);
+            _ = EnvWrap.setenv("TNX_GDN_SERIAL_DV", "8", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_FAST", "1", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_PREP_NAX", "1", 1);
+            _ = EnvWrap.setenv("MLX_SERVE_QWEN4_GDN_WY_TAIL", "1", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_V3", "0", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_V4", "0", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_V5", "0", 1);
+            _ = EnvWrap.setenv("TNX_GDN_WY_V6", v6, 1);
+        }
+    }.call;
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const conv_dim: c_int = (2 * hk + hv) * dk;
+    const value_dim: c_int = hv * dv;
+    const qkv_stride: c_int = conv_dim + value_dim;
+    const ab_stride: c_int = 2 * hv;
+    const seq_cases = [_]c_int{ 1340, 17724 };
+
+    const cw = try makeRandBf16(14101, &[_]c_int{ conv_dim, 4, 1 }, 0.15, s);
+    defer _ = mlx.mlx_array_free(cw);
+    const al_buf = try alloc.alloc(f32, @intCast(hv));
+    defer alloc.free(al_buf);
+    for (al_buf, 0..) |*v, i| v.* = -0.8 - 0.05 * @as(f32, @floatFromInt(i % 8));
+    const a_log = mlx.mlx_array_new_data(al_buf.ptr, &[_]c_int{hv}, 1, .float32);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try makeRandBf16(14102, &[_]c_int{hv}, 0.2, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const q_sc = try cmm.scalarOf(1.0 / 128.0, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(q_sc);
+    const k_sc = try cmm.scalarOf(1.0 / @sqrt(128.0), .bfloat16, s);
+    defer _ = mlx.mlx_array_free(k_sc);
+    const conv_in = try makeRandBf16(14103, &[_]c_int{ 1, 3, conv_dim }, 0.1, s);
+    defer _ = mlx.mlx_array_free(conv_in);
+    const ssm_in = try makeRandBf16(14104, &[_]c_int{ 1, hv, dv, dk }, 0.05, s);
+    defer _ = mlx.mlx_array_free(ssm_in);
+    try evalAll(&[_]mlx.mlx_array{ cw, a_log, dt_bias, q_sc, k_sc, conv_in, ssm_in });
+
+    for (seq_cases) |seq_len| {
+        const qkv = try makeRandBf16(@intCast(14200 + seq_len), &[_]c_int{ 1, seq_len, qkv_stride }, 0.15, s);
+        defer _ = mlx.mlx_array_free(qkv);
+        const ab = try makeRandBf16(@intCast(14300 + seq_len), &[_]c_int{ 1, seq_len, ab_stride }, 0.4, s);
+        defer _ = mlx.mlx_array_free(ab);
+        try evalAll(&[_]mlx.mlx_array{ qkv, ab });
+
+        const args: tnx.qwen4.gdn_chunk.WyPreworkArgs = .{
+            .qkv = qkv,
+            .qkv_off = 0,
+            .qkv_stride = qkv_stride,
+            .a = ab,
+            .a_off = 0,
+            .a_stride = ab_stride,
+            .b = ab,
+            .b_off = hv,
+            .b_stride = ab_stride,
+            .A_log = a_log,
+            .dt_bias = dt_bias,
+            .conv_state = conv_in,
+            .conv_w = cw,
+            .q_scale = q_sc,
+            .k_scale = k_sc,
+            .qk_eps = 1e-6,
+            .ssm_in = ssm_in,
+            .hk = hk,
+            .hv = hv,
+            .out_dtype = .bfloat16,
+            .has_conv_init = true,
+            .has_ssm_init = true,
+        };
+
+        setArm("0");
+        var base_out = (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(args, s)).?;
+        defer base_out.deinit();
+        try evalAll(&[_]mlx.mlx_array{ base_out.y, base_out.ssm_state, base_out.conv_state });
+        const by_f = try readF32(base_out.y, s);
+        defer alloc.free(by_f);
+        const bs_f = try readF32(base_out.ssm_state, s);
+        defer alloc.free(bs_f);
+
+        setArm("1");
+        var v6_out = (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(args, s)).?;
+        defer v6_out.deinit();
+        try evalAll(&[_]mlx.mlx_array{ v6_out.y, v6_out.ssm_state, v6_out.conv_state });
+        const vy_f = try readF32(v6_out.y, s);
+        defer alloc.free(vy_f);
+        const vs_f = try readF32(v6_out.ssm_state, s);
+        defer alloc.free(vs_f);
+
+        const cos_y = cosine(by_f, vy_f);
+        const cos_s = cosine(bs_f, vs_f);
+        if (!(cos_y >= 0.9999 and cos_s >= 0.9999)) {
+            std.debug.print("FAIL w14b_wy_v6 S={d} cos_y={d:.7} cos_s={d:.7}\n", .{ seq_len, cos_y, cos_s });
+        }
+        try testing.expect(cos_y >= 0.9999);
+        try testing.expect(cos_s >= 0.9999);
+
+        if (seq_len == 1340) {
+            const n_y: usize = @intCast(seq_len * hv * dv);
+            const n_s: usize = @intCast(hv * dv * dk);
+            const ref_y = try alloc.dupe(u16, (mlx.mlx_array_data_bfloat16(v6_out.y) orelse return error.Unreadable)[0..n_y]);
+            defer alloc.free(ref_y);
+            const ref_s = try alloc.dupe(u16, (mlx.mlx_array_data_bfloat16(v6_out.ssm_state) orelse return error.Unreadable)[0..n_s]);
+            defer alloc.free(ref_s);
+            for (0..8) |_| {
+                var r_out = (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(args, s)).?;
+                defer r_out.deinit();
+                try evalAll(&[_]mlx.mlx_array{ r_out.y, r_out.ssm_state });
+                try testing.expectEqualSlices(u16, ref_y, (mlx.mlx_array_data_bfloat16(r_out.y) orelse return error.Unreadable)[0..n_y]);
+                try testing.expectEqualSlices(u16, ref_s, (mlx.mlx_array_data_bfloat16(r_out.ssm_state) orelse return error.Unreadable)[0..n_s]);
+            }
+        }
+        std.debug.print("  [w14b_wy_v6 S={d}] parity=(cos_y:{d:.7}, cos_s:{d:.7}) repeat=yes\n", .{ seq_len, cos_y, cos_s });
+
+        if (do_bench) {
+            const labels = [_][:0]const u8{ "0", "1" };
+            const names = [_][]const u8{ "wy_fast_dv8", "wy_v6_dv8" };
+            for (labels, names) |lbl, nm| {
+                setArm(lbl);
+                {
+                    var w0 = (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(args, s)).?;
+                    defer w0.deinit();
+                    try evalAll(&[_]mlx.mlx_array{ w0.y, w0.ssm_state, w0.conv_state });
+                }
+                var best_ms: f64 = 1e9;
+                for (0..4) |_| {
+                    const t0 = nowNs();
+                    var wb = (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(args, s)).?;
+                    defer wb.deinit();
+                    try evalAll(&[_]mlx.mlx_array{ wb.y, wb.ssm_state, wb.conv_state });
+                    const dt = @as(f64, @floatFromInt(nowNs() - t0)) / 1_000_000.0;
+                    if (dt < best_ms) best_ms = dt;
+                }
+                std.debug.print("  [w14b_wy_v6 bench S={d} {s:12}] 1L={d:.3}ms | 30L={d:.2}ms\n", .{ seq_len, nm, best_ms, best_ms * 30.0 });
+            }
+        }
+    }
+}
+
+test "gpu-q4h8: w14b_qsa_k32 parity repeat and bench" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    const do_bench = (std.c.getenv("QWEN4_ROOFLINE") != null);
+    const ratio: c_int = 4;
+    const topk: c_int = 512;
+
+    const Case = struct { rows: c_int, nb: c_int, off: c_int };
+    const cases = [_]Case{
+        .{ .rows = 257, .nb = 64, .off = 0 },
+        .{ .rows = 2060, .nb = 515, .off = 0 },
+        .{ .rows = 4096, .nb = 1024, .off = 0 },
+        .{ .rows = 17724, .nb = 4431, .off = 0 },
+    };
+
+    for (cases) |cs_cfg| {
+        const q_idx = try makeRandBf16(@intCast(14400 + cs_cfg.rows), &[_]c_int{ 1, 4, cs_cfg.rows, 128 }, 0.25, s);
+        defer _ = mlx.mlx_array_free(q_idx);
+        const pooled = try makeRandBf16(@intCast(14500 + cs_cfg.nb), &[_]c_int{ 1, cs_cfg.nb, 128 }, 0.25, s);
+        defer _ = mlx.mlx_array_free(pooled);
+        try evalAll(&[_]mlx.mlx_array{ q_idx, pooled });
+
+        const sc_ref = try tnx.qsa.qsaScoreFusedI8Causal(q_idx, pooled, cs_cfg.off, ratio, .float16, s);
+        defer _ = mlx.mlx_array_free(sc_ref);
+        const bl_ref = try tnx.qsa.qsaSelectTopBlocks(sc_ref, cs_cfg.off, cs_cfg.rows, cs_cfg.nb, ratio, topk, s);
+        defer _ = mlx.mlx_array_free(bl_ref);
+        const bl_k32 = try tnx.qsa.qsaScoreSelectFusedI8(q_idx, pooled, cs_cfg.off, ratio, topk, s);
+        defer _ = mlx.mlx_array_free(bl_k32);
+        try evalAll(&[_]mlx.mlx_array{ bl_ref, bl_k32 });
+
+        const kb = @min(cs_cfg.nb, topk);
+        const n_ids: usize = @intCast(cs_cfg.rows * kb);
+        const ref_ptr = (mlx.mlx_array_data_int32(bl_ref) orelse return error.Unreadable)[0..n_ids];
+        const k32_ptr = (mlx.mlx_array_data_int32(bl_k32) orelse return error.Unreadable)[0..n_ids];
+        var mismatches: usize = 0;
+        for (ref_ptr, k32_ptr, 0..) |rv, kv, idx| {
+            if (rv != kv) {
+                if (mismatches < 8) {
+                    const row = idx / @as(usize, @intCast(kb));
+                    const col = idx % @as(usize, @intCast(kb));
+                    std.debug.print("    mismatch S={d} nb={d} row={d} k={d}: ref={d} k32={d}\n", .{ cs_cfg.rows, cs_cfg.nb, row, col, rv, kv });
+                }
+                mismatches += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), mismatches);
+
+        if (cs_cfg.rows == 4096) {
+            const ref_rep = try alloc.dupe(i32, k32_ptr);
+            defer alloc.free(ref_rep);
+            for (0..8) |_| {
+                const bl_r = try tnx.qsa.qsaScoreSelectFusedI8(q_idx, pooled, cs_cfg.off, ratio, topk, s);
+                defer _ = mlx.mlx_array_free(bl_r);
+                try evalSync(bl_r);
+                try testing.expectEqualSlices(i32, ref_rep, (mlx.mlx_array_data_int32(bl_r) orelse return error.Unreadable)[0..n_ids]);
+            }
+        }
+    std.debug.print("  [w14b_qsa_k32 S={d} nb={d} kb={d}] mismatches=0/{d} repeat=yes\n", .{ cs_cfg.rows, cs_cfg.nb, kb, n_ids });
+
+        if (do_bench and cs_cfg.rows == 17724) {
+            {
+                const sc_w = try tnx.qsa.qsaScoreFusedI8Causal(q_idx, pooled, cs_cfg.off, ratio, .float16, s);
+                defer _ = mlx.mlx_array_free(sc_w);
+                const bl_w = try tnx.qsa.qsaSelectTopBlocks(sc_w, cs_cfg.off, cs_cfg.rows, cs_cfg.nb, ratio, topk, s);
+                defer _ = mlx.mlx_array_free(bl_w);
+                try evalSync(bl_w);
+            }
+            var best_unfused: f64 = 1e9;
+            for (0..4) |_| {
+                const t0 = nowNs();
+                const sc_b = try tnx.qsa.qsaScoreFusedI8Causal(q_idx, pooled, cs_cfg.off, ratio, .float16, s);
+                defer _ = mlx.mlx_array_free(sc_b);
+                const bl_b = try tnx.qsa.qsaSelectTopBlocks(sc_b, cs_cfg.off, cs_cfg.rows, cs_cfg.nb, ratio, topk, s);
+                defer _ = mlx.mlx_array_free(bl_b);
+                try evalSync(bl_b);
+                const dt = @as(f64, @floatFromInt(nowNs() - t0)) / 1_000_000.0;
+                if (dt < best_unfused) best_unfused = dt;
+            }
+            {
+                const fw = try tnx.qsa.qsaScoreSelectFusedI8(q_idx, pooled, cs_cfg.off, ratio, topk, s);
+                defer _ = mlx.mlx_array_free(fw);
+                try evalSync(fw);
+            }
+            var best_fused: f64 = 1e9;
+            for (0..4) |_| {
+                const t0 = nowNs();
+                const fb = try tnx.qsa.qsaScoreSelectFusedI8(q_idx, pooled, cs_cfg.off, ratio, topk, s);
+                defer _ = mlx.mlx_array_free(fb);
+                try evalSync(fb);
+                const dt = @as(f64, @floatFromInt(nowNs() - t0)) / 1_000_000.0;
+                if (dt < best_fused) best_fused = dt;
+            }
+            std.debug.print("  [w14b_qsa_k32 bench S=17724 nb=4431] unfused_k12_k2: 1L={d:.3}ms (10L={d:.2}ms) | k32_fused: 1L={d:.3}ms (10L={d:.2}ms)\n", .{
+                best_unfused, best_unfused * 10.0, best_fused, best_fused * 10.0,
+            });
+        }
+    }
+}
+
+test "gpu-q4h8: w14b_det_i32 parity repeat and bench" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    const do_bench = (std.c.getenv("QWEN4_ROOFLINE") != null);
+    const EnvWrap = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const s2_envs = [_][*:0]const u8{
+        "TNX_MOE_S2_DET_I32",
+        "TNX_MOE_S2_SLOT_SCATTER",
+        "TNX_MOE_S2_SLOT_F32",
+        "TNX_MOE_S2_NO_ATOMIC",
+        "TNX_MOE_S2_SORTED",
+        "TNX_MOE_S2_BM",
+        "TNX_MOE_S2_BM_MIN_PAIRS",
+        "TNX_MOE_S2_BN",
+        "TNX_MOE_S2_NSG",
+        "TNX_MOE_S2_DIRECT",
+        "TNX_MOE_S2_PAIR",
+        "TNX_MOE_S2_NREP",
+        "TNX_MOE_S2_TILEX",
+        "TNX_MOE_S2_OT_ROWS",
+        "TNX_MOE_S2_OT_F16",
+        "TNX_MOE_EXPERT_PERSIST",
+    };
+    var prev: [s2_envs.len]?[*:0]const u8 = undefined;
+    for (s2_envs, 0..) |nm, idx| prev[idx] = std.c.getenv(nm);
+    defer {
+        for (s2_envs, 0..) |nm, idx| {
+            if (prev[idx]) |v| _ = EnvWrap.setenv(nm, v, 1) else _ = EnvWrap.unsetenv(nm);
+        }
+    }
+    const Arm = struct {
+        label: []const u8,
+        det_i32: [:0]const u8 = "1",
+        slot_sc: [:0]const u8 = "0",
+        no_atom: [:0]const u8 = "0",
+        sorted: [:0]const u8 = "0",
+        bn: [:0]const u8 = "128",
+        nsg: [:0]const u8 = "8",
+        direct: [:0]const u8 = "0",
+        pair: [:0]const u8 = "0",
+        nrep: [:0]const u8 = "1",
+        tilex: [:0]const u8 = "1",
+        ot_rows: [:0]const u8 = "16",
+        ot_f16: [:0]const u8 = "0",
+    };
+    const setArm = struct {
+        fn call(c: Arm) void {
+            _ = EnvWrap.setenv("TNX_MOE_S2_DET_I32", c.det_i32, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_SLOT_SCATTER", c.slot_sc, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_SLOT_F32", "1", 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_NO_ATOMIC", c.no_atom, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_SORTED", c.sorted, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_BM", "64", 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_BM_MIN_PAIRS", "0", 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_BN", c.bn, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_NSG", c.nsg, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_DIRECT", c.direct, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_PAIR", c.pair, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_NREP", c.nrep, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_TILEX", c.tilex, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_OT_ROWS", c.ot_rows, 1);
+            _ = EnvWrap.setenv("TNX_MOE_S2_OT_F16", c.ot_f16, 1);
+            _ = EnvWrap.setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
+        }
+    }.call;
+
+    const m_p: c_int = 1340;
+    const e_m: c_int = 64;
+    const topk: c_int = 8;
+    const inter: c_int = 512;
+    const k_dim: c_int = 2048;
+    const tp = m_p * topk;
+    const ig = @divExact(inter, 256);
+
+    var prng = std.Random.DefaultPrng.init(0x14B64);
+    const rnd = prng.random();
+    const act_qb = try alloc.alloc(i8, @intCast(tp * inter));
+    defer alloc.free(act_qb);
+    for (act_qb) |*v| v.* = rnd.intRangeAtMost(i8, -96, 96);
+    const act_sb = try alloc.alloc(f32, @intCast(ig * tp));
+    defer alloc.free(act_sb);
+    for (act_sb) |*v| v.* = 0.008 + 0.004 * rnd.float(f32);
+    const dn_qb = try alloc.alloc(i8, @intCast(e_m * k_dim * inter));
+    defer alloc.free(dn_qb);
+    for (dn_qb) |*v| v.* = rnd.intRangeAtMost(i8, -96, 96);
+    const dn_sb = try alloc.alloc(f32, @intCast(e_m * k_dim * ig));
+    defer alloc.free(dn_sb);
+    for (dn_sb) |*v| v.* = 0.003 + 0.002 * rnd.float(f32);
+    const ib = try alloc.alloc(u32, @intCast(tp));
+    defer alloc.free(ib);
+    for (0..@intCast(tp)) |i| ib[i] = rnd.uintLessThan(u32, @intCast(e_m));
+
+    const act_q = mlx.mlx_array_new_data(act_qb.ptr, &[_]c_int{ tp, inter }, 2, .int8);
+    defer _ = mlx.mlx_array_free(act_q);
+    const act_s = mlx.mlx_array_new_data(act_sb.ptr, &[_]c_int{ ig, tp }, 2, .float32);
+    defer _ = mlx.mlx_array_free(act_s);
+    const dn_q = mlx.mlx_array_new_data(dn_qb.ptr, &[_]c_int{ e_m, k_dim, inter }, 3, .int8);
+    defer _ = mlx.mlx_array_free(dn_q);
+    const dn_s = mlx.mlx_array_new_data(dn_sb.ptr, &[_]c_int{ e_m, k_dim, ig }, 3, .float32);
+    defer _ = mlx.mlx_array_free(dn_s);
+    const iarr = mlx.mlx_array_new_data(ib.ptr, &[_]c_int{tp}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(iarr);
+    const sc_a = try makeRandBf16(14601, &[_]c_int{ m_p, topk }, 0.25, s);
+    defer _ = mlx.mlx_array_free(sc_a);
+    const sh_a = try makeRandBf16(14602, &[_]c_int{ m_p, k_dim }, 0.3, s);
+    defer _ = mlx.mlx_array_free(sh_a);
+    const gt_a = try makeRandBf16(14603, &[_]c_int{m_p}, 1.0, s);
+    defer _ = mlx.mlx_array_free(gt_a);
+    var rt = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(iarr, tp, e_m, topk, 64, s);
+    defer rt.deinit();
+    try evalAll(&[_]mlx.mlx_array{ act_q, act_s, dn_q, dn_s, iarr, sc_a, sh_a, gt_a, rt.tiles, rt.count, rt.order });
+
+    setArm(.{ .label = "slot_f32_ref", .det_i32 = "0", .slot_sc = "1", .pair = "1" });
+    const ref_p = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .float32, 64, s);
+    defer _ = mlx.mlx_array_free(ref_p);
+    const ref_s = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+    defer _ = mlx.mlx_array_free(ref_s);
+    try evalAll(&[_]mlx.mlx_array{ ref_p, ref_s });
+    const ref_pf = try readF32(ref_p, s);
+    defer alloc.free(ref_pf);
+    const ref_sf = try readF32(ref_s, s);
+    defer alloc.free(ref_sf);
+
+    const arms = [_]Arm{
+        .{ .label = "det_i32_s1_ot16_n1", .det_i32 = "1", .nrep = "1", .ot_rows = "16" },
+        .{ .label = "det_i32_s1_ot16_n4", .det_i32 = "1", .nrep = "4", .ot_rows = "16" },
+        .{ .label = "det_i32_s1_direct", .det_i32 = "1", .direct = "1", .nrep = "4", .ot_rows = "16" },
+        .{ .label = "det_i32_s1_pair2", .det_i32 = "1", .pair = "2", .nrep = "1", .tilex = "0", .ot_rows = "16" },
+        .{ .label = "det_i32_s1_bn64", .det_i32 = "1", .bn = "64", .nsg = "4", .nrep = "1", .ot_rows = "16" },
+        .{ .label = "det_i32_d2_ot16_n1", .det_i32 = "2", .nrep = "1", .ot_rows = "16" },
+        .{ .label = "det_i32_d2_ot16_n4", .det_i32 = "2", .nrep = "4", .ot_rows = "16" },
+        .{ .label = "det_i32_d2_direct", .det_i32 = "2", .direct = "1", .nrep = "4", .ot_rows = "16" },
+        .{ .label = "det_i32_d2_pair2", .det_i32 = "2", .pair = "2", .nrep = "1", .tilex = "0", .ot_rows = "16" },
+        .{ .label = "det_i32_d2_bn64", .det_i32 = "2", .bn = "64", .nsg = "4", .nrep = "1", .ot_rows = "16" },
+    };
+    const n_elems: usize = @intCast(m_p * k_dim);
+    for (arms) |a| {
+        setArm(a);
+        const gp = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .float32, 64, s);
+        defer _ = mlx.mlx_array_free(gp);
+        const gs = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+        defer _ = mlx.mlx_array_free(gs);
+        try evalAll(&[_]mlx.mlx_array{ gp, gs });
+        const gpf = try readF32(gp, s);
+        defer alloc.free(gpf);
+        const gsf = try readF32(gs, s);
+        defer alloc.free(gsf);
+        const cp = cosine(ref_pf, gpf);
+        const cs = cosine(ref_sf, gsf);
+        if (!(cp > 0.999999 and cs > 0.999999)) {
+            std.debug.print("FAIL {s}: cos_p={d:.7} cos_s={d:.7}\n", .{ a.label, cp, cs });
+        }
+        try testing.expect(cp > 0.999999);
+        try testing.expect(cs > 0.999999);
+
+        const r0 = try alloc.dupe(u16, (mlx.mlx_array_data_bfloat16(gs) orelse return error.Unreadable)[0..n_elems]);
+        defer alloc.free(r0);
+        for (0..16) |_| {
+            const gri = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+            defer _ = mlx.mlx_array_free(gri);
+            try evalSync(gri);
+            try testing.expectEqualSlices(u16, r0, (mlx.mlx_array_data_bfloat16(gri) orelse return error.Unreadable)[0..n_elems]);
+        }
+        std.debug.print("  [w14b_det_i32 {s:19} M={d}] parity=(p:{d:.7}, s:{d:.7}) 16-rep_bit_identical=yes\n", .{ a.label, m_p, cp, cs });
+    }
+
+    // Explicit outlier test for det_i32=2 (scales 1500x so values exceed +-500, forcing Y_OVF=1 and Y_HI active)
+    {
+        const dn_sb_hi = try alloc.alloc(f32, dn_sb.len);
+        defer alloc.free(dn_sb_hi);
+        for (dn_sb, 0..) |v, i| dn_sb_hi[i] = v * 1500.0;
+        const dn_s_hi = mlx.mlx_array_new_data(dn_sb_hi.ptr, &[_]c_int{ e_m, k_dim, ig }, 3, .float32);
+        defer _ = mlx.mlx_array_free(dn_s_hi);
+        try evalSync(dn_s_hi);
+
+        setArm(.{ .label = "slot_f32_ref_hi", .det_i32 = "0", .slot_sc = "1", .pair = "1" });
+        const ref_hp = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s_hi, rt.tiles, rt.count, rt.order, sc_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .float32, 64, s);
+        defer _ = mlx.mlx_array_free(ref_hp);
+        const ref_hs = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s_hi, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+        defer _ = mlx.mlx_array_free(ref_hs);
+        try evalAll(&[_]mlx.mlx_array{ ref_hp, ref_hs });
+        const ref_hpf = try readF32(ref_hp, s);
+        defer alloc.free(ref_hpf);
+        const ref_hsf = try readF32(ref_hs, s);
+        defer alloc.free(ref_hsf);
+
+        setArm(.{ .label = "det_i32_d2_outlier", .det_i32 = "2", .nrep = "1", .ot_rows = "16" });
+        const gp_h = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s_hi, rt.tiles, rt.count, rt.order, sc_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .float32, 64, s);
+        defer _ = mlx.mlx_array_free(gp_h);
+        const gs_h = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s_hi, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+        defer _ = mlx.mlx_array_free(gs_h);
+        try evalAll(&[_]mlx.mlx_array{ gp_h, gs_h });
+        const gpf_h = try readF32(gp_h, s);
+        defer alloc.free(gpf_h);
+        const gsf_h = try readF32(gs_h, s);
+        defer alloc.free(gsf_h);
+        var max_ref: f32 = 0.0;
+        for (ref_hpf) |v| max_ref = @max(max_ref, @abs(v));
+        const cp_h = cosine(ref_hpf, gpf_h);
+        const cs_h = cosine(ref_hsf, gsf_h);
+        try testing.expect(max_ref > 500.0);
+        try testing.expect(cp_h > 0.999999);
+        try testing.expect(cs_h > 0.999999);
+
+        const r0_h = try alloc.dupe(u16, (mlx.mlx_array_data_bfloat16(gs_h) orelse return error.Unreadable)[0..n_elems]);
+        defer alloc.free(r0_h);
+        for (0..16) |_| {
+            const gri_h = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(act_q, dn_q, act_s, dn_s_hi, rt.tiles, rt.count, rt.order, sc_a, sh_a, gt_a, tp, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s);
+            defer _ = mlx.mlx_array_free(gri_h);
+            try evalSync(gri_h);
+            try testing.expectEqualSlices(u16, r0_h, (mlx.mlx_array_data_bfloat16(gri_h) orelse return error.Unreadable)[0..n_elems]);
+        }
+        std.debug.print("  [w14b_det_i32 det_i32_d2_outlier max={d:.1}] parity=(p:{d:.7}, s:{d:.7}) 16-rep_bit_identical=yes\n", .{ max_ref, cp_h, cs_h });
+    }
+
+    if (do_bench) {
+        const mb: c_int = 17724;
+        const eb: c_int = 256;
+        const tpb: c_int = mb * topk;
+        const aq_b = try makeRandBf16(14701, &[_]c_int{ tpb, inter }, 0.25, s);
+        defer _ = mlx.mlx_array_free(aq_b);
+        var aq_q = try tnx.quantizeI8(aq_b, tnx.hint8Format(inter).?, .w, s);
+        defer aq_q.deinit();
+        var ast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ast);
+        try mlx.check(mlx.mlx_transpose(&ast, aq_q.s, s));
+        var asc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(asc);
+        try mlx.check(mlx.mlx_contiguous(&asc, ast, false, s));
+        const dn_qb2 = try alloc.alloc(i8, @intCast(eb * k_dim * inter));
+        defer alloc.free(dn_qb2);
+        for (dn_qb2, 0..) |*v, i| v.* = dn_qb[i % dn_qb.len];
+        const dn_sb2 = try alloc.alloc(f32, @intCast(eb * k_dim * ig));
+        defer alloc.free(dn_sb2);
+        for (dn_sb2, 0..) |*v, i| v.* = dn_sb[i % dn_sb.len];
+        const ib2 = try alloc.alloc(u32, @intCast(tpb));
+        defer alloc.free(ib2);
+        for (0..@intCast(tpb)) |i| ib2[i] = rnd.uintLessThan(u32, @intCast(eb));
+        const dn_q8 = mlx.mlx_array_new_data(dn_qb2.ptr, &[_]c_int{ eb, k_dim, inter }, 3, .int8);
+        defer _ = mlx.mlx_array_free(dn_q8);
+        const dn_s8 = mlx.mlx_array_new_data(dn_sb2.ptr, &[_]c_int{ eb, k_dim, ig }, 3, .float32);
+        defer _ = mlx.mlx_array_free(dn_s8);
+        const ia2 = mlx.mlx_array_new_data(ib2.ptr, &[_]c_int{tpb}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(ia2);
+        const sc_b = try makeRandBf16(14702, &[_]c_int{ mb, topk }, 0.25, s);
+        defer _ = mlx.mlx_array_free(sc_b);
+        const sh_b = try makeRandBf16(14703, &[_]c_int{ mb, k_dim }, 0.3, s);
+        defer _ = mlx.mlx_array_free(sh_b);
+        const gt_b = try makeRandBf16(14704, &[_]c_int{mb}, 1.0, s);
+        defer _ = mlx.mlx_array_free(gt_b);
+        var rt2 = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(ia2, tpb, eb, topk, 64, s);
+        defer rt2.deinit();
+        try evalAll(&[_]mlx.mlx_array{ aq_q.q, asc, dn_q8, dn_s8, ia2, sc_b, sh_b, gt_b, rt2.tiles, rt2.count, rt2.order });
+
+        const barms = [_]Arm{
+            .{ .label = "atomic_f32", .det_i32 = "0", .slot_sc = "0", .no_atom = "0", .sorted = "0", .pair = "1" },
+            .{ .label = "slot_f32_ot16_n4", .det_i32 = "0", .slot_sc = "1", .pair = "0", .nrep = "4", .ot_rows = "16" },
+            .{ .label = "det_i32_s1_ot16_n1", .det_i32 = "1", .nrep = "1", .ot_rows = "16" },
+            .{ .label = "det_i32_s1_ot16_n4", .det_i32 = "1", .nrep = "4", .ot_rows = "16" },
+            .{ .label = "det_i32_s1_direct_n4", .det_i32 = "1", .direct = "1", .nrep = "4", .ot_rows = "16" },
+            .{ .label = "det_i32_s1_pair2_tx0", .det_i32 = "1", .pair = "2", .nrep = "1", .tilex = "0", .ot_rows = "16" },
+            .{ .label = "det_i32_s1_bn64_nsg4", .det_i32 = "1", .bn = "64", .nsg = "4", .nrep = "1", .ot_rows = "16" },
+            .{ .label = "det_i32_d2_ot16_n1", .det_i32 = "2", .nrep = "1", .ot_rows = "16" },
+            .{ .label = "det_i32_d2_ot16_n4", .det_i32 = "2", .nrep = "4", .ot_rows = "16" },
+            .{ .label = "det_i32_d2_direct_n4", .det_i32 = "2", .direct = "1", .nrep = "4", .ot_rows = "16" },
+            .{ .label = "det_i32_d2_pair2_tx0", .det_i32 = "2", .pair = "2", .nrep = "1", .tilex = "0", .ot_rows = "16" },
+            .{ .label = "det_i32_d2_bn64_nsg4", .det_i32 = "2", .bn = "64", .nsg = "4", .nrep = "1", .ot_rows = "16" },
+        };
+        std.debug.print("=== W14C S2 Prefill S=17724 DET_I32 vs SLOT_F32 vs ATOMIC_F32 (40L equiv) ===\n", .{});
+        for (barms) |ba| {
+            setArm(ba);
+            {
+                const w0 = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(aq_q.q, dn_q8, asc, dn_s8, rt2.tiles, rt2.count, rt2.order, sc_b, sh_b, gt_b, tpb, rt2.max_tiles, k_dim, inter, mb, topk, .bfloat16, 64, s);
+                defer _ = mlx.mlx_array_free(w0);
+                try evalSync(w0);
+            }
+            var best_ms: f64 = 1e9;
+            for (0..4) |_| {
+                const t0 = nowNs();
+                const yb = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(aq_q.q, dn_q8, asc, dn_s8, rt2.tiles, rt2.count, rt2.order, sc_b, sh_b, gt_b, tpb, rt2.max_tiles, k_dim, inter, mb, topk, .bfloat16, 64, s);
+                defer _ = mlx.mlx_array_free(yb);
+                try evalSync(yb);
+                const dt = @as(f64, @floatFromInt(nowNs() - t0)) / 1_000_000.0;
+                if (dt < best_ms) best_ms = dt;
+            }
+            std.debug.print("  [S=17724 {s:20}] 1L={d:.3}ms | 40L={d:.1}ms\n", .{ ba.label, best_ms, best_ms * 40.0 });
+        }
+    }
+}

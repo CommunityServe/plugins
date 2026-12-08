@@ -183,6 +183,7 @@ var g_attn_prefill_fused_qk_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1
 var g_attn_k26_quant_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_attn_dense_int8_gqa8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_qsa_k19_prefill_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
+var g_qsa_score_select_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_prewarm_prefill_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_attn_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
 var g_qsa_score_chunk: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=off(default), >=256=chunked K12+K2
@@ -256,6 +257,16 @@ pub fn qsaK19PrefillEnabled() bool {
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_K19_PREFILL")) |v| v[0] == '1' else false;
     g_qsa_k19_prefill_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Whether fused K12+K2 QSA block scoring + selection (`QSA_KERNEL 32`, `qsaScoreSelectFusedI8`) is enabled
+/// (`MLX_SERVE_QWEN4_QSA_SCORE_SELECT_FUSED`, default false).
+pub fn qsaScoreSelectFusedEnabled() bool {
+    const cached = g_qsa_score_select_fused_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SCORE_SELECT_FUSED")) |v| v[0] == '1' else false;
+    g_qsa_score_select_fused_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
 
@@ -868,6 +879,9 @@ fn qsaUpdateAndSelect(
 
     var pv = try qsa.pooledView(s);
     defer cmm.freeArr(&pv);
+    if (batch == 1 and seq_len > 8 and qsaScoreI8Enabled() and qsaScoreSelectFusedEnabled()) {
+        return try tnx.qsa.qsaScoreSelectFusedI8(q_rope, pv, offset, ratio, block_topk, s);
+    }
     const chunk = qsaScoreChunkSize();
     if (chunk > 0 and seq_len > chunk and batch == 1 and qsaScoreI8Enabled()) {
         return try tnx.qsa.qsaScoreAndSelectChunkedI8(q_rope, pv, offset, ratio, block_topk, chunk, .float16, s);
