@@ -40,7 +40,8 @@ var g_gdn_wy_tail_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
 pub fn gdnWyTailEnabled() bool {
     const cached = g_gdn_wy_tail_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_GDN_WY_TAIL")) |v| (v[0] != 0 and v[0] != '0' and !std.mem.eql(u8, std.mem.span(v), "false")) else false;
+    // TurboNAX's reader decides, so the plugin never sends a tail TurboNAX refuses (`TurboNaxBadShape`).
+    const enabled = tnx.qwen4.gdn_chunk.wyTailEnabled();
     g_gdn_wy_tail_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
