@@ -61,8 +61,8 @@ pub const LoadedModel = struct {
     s: Stream,
     embed_w: Array, // [vocab, hidden] BF16
     lm_head: LinearWeight,
-    draft_lm_head_q4: ?tnx.hint8_gemv.Q4G64Weight = null,
-    draft_lm_head_q2: ?tnx.hint8_gemv.Q2G64Weight = null,
+    draft_lm_head_q4: ?tnx.hint8_decode.Q4G64Weight = null,
+    draft_lm_head_q2: ?tnx.hint8_decode.Q2G64Weight = null,
     layers: []Layer,
     mixer: hc.HcWeights,
     ones_hidden: Array,
@@ -827,8 +827,8 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     }
 
     const draft_lm_hint8_ok = (lm_head == .hint8 and lm_head.hint8.fmt.scale == .block and @rem(lm_head.hint8.cols, 256) == 0);
-    var draft_lm_head_q2: ?tnx.hint8_gemv.Q2G64Weight = if (h8l.draftLmQ2Enabled() and draft_lm_hint8_ok) blk_q2: {
-        var q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
+    var draft_lm_head_q2: ?tnx.hint8_decode.Q2G64Weight = if (h8l.draftLmQ2Enabled() and draft_lm_hint8_ok) blk_q2: {
+        var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
         errdefer q2w.deinit();
         const evq = mlx.mlx_vector_array_new_data(&[_]Array{ q2w.q, q2w.s, q2w.b }, 3);
         defer _ = mlx.mlx_vector_array_free(evq);
@@ -840,8 +840,8 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     } else null;
     errdefer if (draft_lm_head_q2) |*q2w| q2w.deinit();
 
-    var draft_lm_head_q4: ?tnx.hint8_gemv.Q4G64Weight = if (!h8l.draftLmQ2Enabled() and h8l.draftLmQ4Enabled() and draft_lm_hint8_ok) blk_q4: {
-        var qw = try tnx.hint8_gemv.quantizeHint8ToQ4G64(lm_head.hint8.q, lm_head.hint8.s, s);
+    var draft_lm_head_q4: ?tnx.hint8_decode.Q4G64Weight = if (!h8l.draftLmQ2Enabled() and h8l.draftLmQ4Enabled() and draft_lm_hint8_ok) blk_q4: {
+        var qw = try tnx.hint8_decode.quantizeHint8ToQ4G64(lm_head.hint8.q, lm_head.hint8.s, s);
         errdefer qw.deinit();
         const evq = mlx.mlx_vector_array_new_data(&[_]Array{ qw.q, qw.s }, 2);
         defer _ = mlx.mlx_vector_array_free(evq);

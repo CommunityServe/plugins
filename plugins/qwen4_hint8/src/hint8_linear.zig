@@ -662,7 +662,7 @@ fn decodeQ4Matmul(
     if (!q4MlxFallbackEnabled() and mlx.streamIsGpu(s) and m == 1 and n >= 4096 and k == 2048 and
         mlx.mlx_array_dtype(x_rot) == .bfloat16 and dq4.bits == 4 and dq4.group_size == 64)
     {
-        return try tnx.hint8_gemv.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, out_dt, s);
+        return try tnx.hint8_decode.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, out_dt, s);
     }
     return try q4MatmulTyped(x_rot, dq4, out_dt, s);
 }
@@ -766,7 +766,7 @@ fn matmulWithPreRotatedCore(
             log.info("[qwen4_hint8] engaged HINT8 GEMV (M={d}, N={d}, K={d})\n", .{ m, n, k });
         }
         const nsg: c_int = if (n <= 512) 2 else 4;
-        return try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, out_dt, null, nsg, s);
+        return try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, out_dt, nsg, s);
     }
 }
 
@@ -848,7 +848,7 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
         if (hw.fmt.scale == .row and k == 256) {
             if (w8a16DecodeMode() == .force_on) {
                 const x_rot_bf = try ac.getRotBf16(x.ctx, flat_x, s);
-                if (tnx.refusalW8a16HwPreRotated(x_rot_bf, hw.q, hw.s, out_dt) == null) {
+                if (tnx.hint8_decode.refusalW8a16HwPreRotated(x_rot_bf, hw.q, hw.s, out_dt) == null) {
                     const use_bn32 = (n <= 4096);
                     const bn_p: c_int = if (use_bn32) 32 else 64;
                     const ks_p: c_int = if (use_bn32) 4 else 2;
@@ -856,14 +856,14 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
                     if (!g_gemv_hw_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] engaged W8A16 HW NAX GEMV (K=256 RF, M={d}, N={d})\n", .{ m, n });
                     }
-                    break :blk_gemv try tnx.gemvHint8W8a16HwPreRotated(x_rot_bf, hw.q, hw.s, out_dt, bn_p, ks_p, s);
+                    break :blk_gemv try tnx.hint8_decode.gemvHint8W8a16HwPreRotated(x_rot_bf, hw.q, hw.s, out_dt, bn_p, ks_p, s);
                 }
-            } else if (tnx.refusalGemmI8NarrowFused(flat_x, hw.q, hw.s, out_dt) == null) {
+            } else if (tnx.hint8_decode.refusalGemmI8NarrowFused(flat_x, hw.q, hw.s, out_dt) == null) {
                 _ = g_gemm_narrow_calls.fetchAdd(1, .monotonic);
                 if (!g_gemm_narrow_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged NAX W8A8 narrow fused GEMM (K=256 RF, M={d}, N={d})\n", .{ m, n });
                 }
-                break :blk_gemv try tnx.gemmI8NarrowFused(flat_x, hw.q, hw.s, out_dt, s);
+                break :blk_gemv try tnx.hint8_decode.gemmI8NarrowFused(flat_x, hw.q, hw.s, out_dt, s);
             }
         }
         if (hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256) {
@@ -910,22 +910,22 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
         if (w8a8_mode != .off and m >= 3 and hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256 and tnx.refusalQuantActSmallM(flat_x) == null) {
             if (w8a8_mode == .nax and n >= 4096) {
                 const qa_sm = try ac.getQuantSmallB256(x.ctx, flat_x, s);
-                if (tnx.refusalGemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, 64, 4) == null) {
+                if (tnx.hint8_decode.refusalGemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, 64, 4) == null) {
                     _ = g_gemv_w8a8_calls.fetchAdd(1, .monotonic);
                     if (!g_gemv_w8a8_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] engaged NAX W8A8 B256F small-M GEMM (M={d}, N={d}, K={d})\n", .{ m, n, k });
                     }
-                    break :blk_gemv try tnx.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, 64, 4, s);
+                    break :blk_gemv try tnx.hint8_decode.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, 64, 4, s);
                 }
             } else if (w8a8_mode == .simd or (w8a8_mode == .simd_large and n >= 4096)) {
                 const qa_sm = try ac.getQuantSmallB256(x.ctx, flat_x, s);
-                if (tnx.refusalGemvI8B256SmallM(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt) == null) {
+                if (tnx.hint8_decode.refusalGemvI8B256SmallM(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt) == null) {
                     _ = g_gemv_w8a8_calls.fetchAdd(1, .monotonic);
                     if (!g_gemv_w8a8_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] engaged SIMD W8A8 B256F small-M GEMV (M={d}, N={d}, K={d})\n", .{ m, n, k });
                     }
                     const nsg_i8: c_int = if (n <= 512) 2 else 4;
-                    break :blk_gemv try tnx.gemvI8B256SmallM(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, nsg_i8, s);
+                    break :blk_gemv try tnx.hint8_decode.gemvI8B256SmallM(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, nsg_i8, s);
                 }
             }
         }
@@ -934,7 +934,7 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
             if (!g_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged HINT8 fused GEMV (M={d}, N={d}, K={d})\n", .{ m, n, k });
             }
-            break :blk_gemv try tnx.hint8_gemv.gemvHint8Fused(flat_x, hw.q, hw.s, out_dt, s);
+            break :blk_gemv try tnx.hint8_decode.gemvHint8Fused(flat_x, hw.q, hw.s, out_dt, s);
         }
         const x_rot = if (xrotF32Enabled())
             try ac.getRotF32(x.ctx, flat_x, s)
@@ -945,7 +945,7 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
             log.info("[qwen4_hint8] engaged HINT8 GEMV (M={d}, N={d}, K={d})\n", .{ m, n, k });
         }
         const nsg: c_int = if (n <= 512) 2 else 4;
-        break :blk_gemv try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, out_dt, null, nsg, s);
+        break :blk_gemv try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, out_dt, nsg, s);
     } else blk_gemm: {
         const qa = try ac.getQuant(x.ctx, flat_x, hw.fmt, s);
         _ = g_gemm_calls.fetchAdd(1, .monotonic);
@@ -997,13 +997,13 @@ pub fn greedyArgmaxHint8(
     defer fx.deinit();
     const flat_x = fx.arr;
 
-    if (tnx.hint8_gemv.refusalArgmax(flat_x, hw.q, hw.s, out_dt, n, 1) != null) return null;
+    if (tnx.hint8_decode.refusalArgmax(flat_x, hw.q, hw.s, out_dt, n, 1) != null) return null;
     if (suppress_mask) |sm| {
         const sm_sh = mlx.getShape(sm);
         if (mlx.mlx_array_dtype(sm) != .bool_ or sm_sh.len != 1 or sm_sh[0] < n) return null;
     }
 
-    const pmass = try tnx.hint8_gemv.gemvHint8BlockArgmax(flat_x, hw.q, hw.s, out_dt, n, 0.0, suppress_mask, 1, null, s);
+    const pmass = try tnx.hint8_decode.gemvHint8BlockArgmax(flat_x, hw.q, hw.s, out_dt, n, 0.0, suppress_mask, 1, s);
     defer _ = mlx.mlx_array_free(pmass);
 
     const out_1d = try reshapeCol3Argmax(pmass, m, s);
@@ -1070,7 +1070,7 @@ fn prepareFlatDraftInput(
 /// Fused Q4-G64 draft-only LM-head GEMV + greedy argmax (`M = 1..16`).
 pub fn greedyArgmaxQ4G64(
     x: Array,
-    qw: *const tnx.hint8_gemv.Q4G64Weight,
+    qw: *const tnx.hint8_decode.Q4G64Weight,
     vocab: c_int,
     suppress_mask: ?Array,
     s: Stream,
@@ -1081,7 +1081,7 @@ pub fn greedyArgmaxQ4G64(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    const pmass = try tnx.hint8_gemv.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
+    const pmass = try tnx.hint8_decode.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
     defer _ = mlx.mlx_array_free(pmass);
     return try reshapeCol3Argmax(pmass, prep.m, s);
 }
@@ -1089,12 +1089,12 @@ pub fn greedyArgmaxQ4G64(
 /// Fused Q4-G64 draft-only LM-head GEMV + top-K + LogSumExp (`M = 1..16`, `top_k = 1..8`).
 pub fn topKQ4G64(
     x: Array,
-    qw: *const tnx.hint8_gemv.Q4G64Weight,
+    qw: *const tnx.hint8_decode.Q4G64Weight,
     vocab: c_int,
     top_k: c_int,
     suppress_mask: ?Array,
     s: Stream,
-) !?tnx.hint8_gemv.TopKResult {
+) !?tnx.hint8_decode.TopKResult {
     if (top_k < 1 or top_k > 8 or top_k > vocab) return null;
     const qsh = mlx.getShape(qw.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
@@ -1102,19 +1102,19 @@ pub fn topKQ4G64(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_gemv.gemvQ4G64TopK(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, top_k, suppress_mask, s);
+    return try tnx.hint8_decode.gemvQ4G64TopK(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, top_k, suppress_mask, s);
 }
 
 /// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..16`, `top_k = 1..8`).
 pub fn topKQ2G64RerankHint8(
     x: Array,
-    q2w: *const tnx.hint8_gemv.Q2G64Weight,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
     lw: *const LinearWeight,
     vocab: c_int,
     top_k: c_int,
     suppress_mask: ?Array,
     s: Stream,
-) !?tnx.hint8_gemv.TopKResult {
+) !?tnx.hint8_decode.TopKResult {
     if (lw.* != .hint8) return null;
     if (top_k < 1 or top_k > 32 or top_k > vocab) return null;
     const hw = &lw.hint8;
@@ -1125,7 +1125,7 @@ pub fn topKQ2G64RerankHint8(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_gemv.gemvQ2G64Top32RerankHint8(
+    return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8(
         prep.flat_x,
         q2w.q,
         q2w.s,
@@ -1143,7 +1143,7 @@ pub fn topKQ2G64RerankHint8(
 /// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..16`, no LSE/reshape).
 pub fn greedyArgmaxQ2G64RerankHint8(
     x: Array,
-    q2w: *const tnx.hint8_gemv.Q2G64Weight,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
     lw: *const LinearWeight,
     vocab: c_int,
     suppress_mask: ?Array,
@@ -1159,7 +1159,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_gemv.greedyArgmaxQ2G64RerankHint8(
+    return try tnx.hint8_decode.greedyArgmaxQ2G64RerankHint8(
         prep.flat_x,
         q2w.q,
         q2w.s,
@@ -1176,7 +1176,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
 /// Fast no-rerank Q2-G64 draft-only greedy argmax (`M = 1..16`, 0 HINT8 reads).
 pub fn greedyArgmaxQ2G64Fast(
     x: Array,
-    q2w: *const tnx.hint8_gemv.Q2G64Weight,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
     vocab: c_int,
     suppress_mask: ?Array,
     s: Stream,
@@ -1188,7 +1188,7 @@ pub fn greedyArgmaxQ2G64Fast(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_gemv.greedyArgmaxQ2G64Fast(
+    return try tnx.hint8_decode.greedyArgmaxQ2G64Fast(
         prep.flat_x,
         q2w.q,
         q2w.s,

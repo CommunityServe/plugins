@@ -1952,7 +1952,7 @@ pub const Dflash2State = struct {
         cfg: *const Dflash2Config,
         draft_hidden: Array,
         lm_head: *const LinearWeight,
-        q2_draft_head: ?*const tnx.hint8_gemv.Q2G64Weight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         suppress_mask: ?Array,
         eff_drafts: usize,
         s: Stream,
@@ -2037,7 +2037,7 @@ pub const Dflash2State = struct {
         anchor_token: u32,
         embed_w: Array,
         lm_head: *const LinearWeight,
-        q2_draft_head: ?*const tnx.hint8_gemv.Q2G64Weight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         suppress_mask: ?Array,
         out_tokens: []u32,
     ) !usize {
@@ -2091,7 +2091,7 @@ pub const Dflash2State = struct {
         anchor_token: u32,
         embed_w: Array,
         lm_head: *const LinearWeight,
-        q2_draft_head: ?*const tnx.hint8_gemv.Q2G64Weight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         suppress_mask: ?Array,
         stops: []const u32,
         max_depth: usize,
@@ -4666,7 +4666,7 @@ fn greedyDraftNoSelector(
     draft_hidden: Array, // [1, m, hidden]
     vocab: u32,
     lm_head: *const LinearWeight,
-    q2_draft_head: ?*const tnx.hint8_gemv.Q2G64Weight,
+    q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
     suppress_mask: ?Array,
     s: Stream,
 ) !Array {

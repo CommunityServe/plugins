@@ -565,7 +565,7 @@ pub fn hcReadPendingWithOpts(
             if (!g_hc_fused_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged TurboNAX W8A8 parallel HC (M={d})\n", .{m});
             }
-            const dn = try tnx.hint8_gemv.gemvI8B256SmallM(nqd.xq, nqd.xs, w.down.hint8.q, w.down.hint8.s, .bfloat16, 2, s);
+            const dn = try tnx.hint8_decode.gemvI8B256SmallM(nqd.xq, nqd.xs, w.down.hint8.q, w.down.hint8.s, .bfloat16, 2, s);
             defer _ = mlx.mlx_array_free(dn);
 
             var mixed = Array{ .ctx = null };
@@ -620,7 +620,7 @@ pub fn hcReadPendingWithOpts(
             if (!g_hc_fused_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged TurboNAX parallel multi-row HC (M={d})\n", .{m});
             }
-            const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w.down.hint8.q, w.down.hint8.s, .bfloat16, null, 2, s);
+            const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w.down.hint8.q, w.down.hint8.s, .bfloat16, 2, s);
             defer _ = mlx.mlx_array_free(dn);
 
             var mixed = Array{ .ctx = null };
@@ -699,7 +699,7 @@ pub fn hcReadPendingWithOpts(
         if (!g_hc_fused_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged TurboNAX fused HC (M={d})\n", .{m});
         }
-        const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr.n_rot, w.down.hint8.q, w.down.hint8.s, .bfloat16, null, 2, s);
+        const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr.n_rot, w.down.hint8.q, w.down.hint8.s, .bfloat16, 2, s);
         defer _ = mlx.mlx_array_free(dn);
         var mixed = Array{ .ctx = null };
         errdefer cmm.freeArr(&mixed);

@@ -325,7 +325,7 @@ fn matmulStandardHint8PreRotated2d(x_rot: Array, lw: *const h8l.LinearWeight, ba
     if (out_dt == .bfloat16 and standardHint8DecodeEligible(lw, m, s)) {
         const hw = &lw.hint8;
         const nsg: c_int = if (hw.rows <= 512) 2 else 4;
-        return try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, null, nsg, s);
+        return try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, nsg, s);
     }
     return try h8l.matmulWithPreRotated2d(x_rot, lw, batch, seq_len, out_dt, s);
 }
@@ -4361,13 +4361,13 @@ fn gdnVerifyLayer(
                     };
                     const hw = &jq.hint8;
                     if (gemvFuseRotEnabled() and tnx.hint8_gemv.refusal(x_2d, hw.q, hw.s, .bfloat16) == null) {
-                        j_all = try tnx.hint8_gemv.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
+                        j_all = try tnx.hint8_decode.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
                     } else {
                         const rot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
                         const x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
                         defer _ = mlx.mlx_array_free(x_rot);
                         const nsg: c_int = if (hw.rows <= 512) 2 else 4;
-                        j_all = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, null, nsg, s);
+                        j_all = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, nsg, s);
                     }
                 } else {
                     const x_in_2d: Array = if (mlx.mlx_array_ndim(x) == 2) x else blk_x2: {
@@ -5326,13 +5326,13 @@ fn trunkFullAttnVerifyLayer(
             };
             const hw = &jq.hint8;
             if (gemvFuseRotEnabled() and tnx.hint8_gemv.refusal(x_2d, hw.q, hw.s, .bfloat16) == null) {
-                j_all_fast = try tnx.hint8_gemv.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
+                j_all_fast = try tnx.hint8_decode.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
             } else {
                 const rot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
                 const x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
                 defer _ = mlx.mlx_array_free(x_rot);
                 const nsg: c_int = if (hw.rows <= 512) 2 else 4;
-                j_all_fast = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, null, nsg, s);
+                j_all_fast = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, nsg, s);
             }
         } else {
             const x_in_2d: Array = if (mlx.mlx_array_ndim(x) == 2 or x_rot_opt == null) x else blk_x2: {
@@ -6478,7 +6478,7 @@ fn openRound(
             const tw = @min(dflash2_mod.treeWidth(), max_tree_nodes);
             const max_d = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), @as(usize, cap));
             const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
-            const q2_opt: ?*const tnx.hint8_gemv.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
+            const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
             const t_res = try ds.draftTreeBlock(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, dflash2_mod.treeMaxChildren());
             tree = .{ .len = t_res.len };
             @memcpy(tree.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
@@ -6523,7 +6523,7 @@ fn openRound(
                 const n_need = dflash2_mod.maxDraftTokens(dw.draftCount());
                 const kd = @min(@as(usize, k_draft), n_need);
                 const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
-                const q2_opt: ?*const tnx.hint8_gemv.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
+                const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
                 var df_buf: [dflash2_mod.max_block_size]u32 = @splat(0);
                 var produced_n = try ds.draftBlock(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, df_buf[0..n_need]);
                 produced_n = @min(produced_n, kd);
@@ -7693,7 +7693,7 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
     defer _ = mlx.mlx_array_free(embed_w);
     var lm_head = try mtp_test_c.makeHint8(0x7002, vocab, 2048, 0.05, s);
     defer lm_head.deinit();
-    var q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
+    var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
     defer q2w.deinit();
     {
         const q2ev = [_]Array{ q2w.q, q2w.s, q2w.b };
@@ -7997,7 +7997,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
     defer _ = mlx.mlx_array_free(embed_w);
     var lm_head = try mtp_test_c.makeHint8(0x8002, vocab, 2048, 0.05, s);
     defer lm_head.deinit();
-    var q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
+    var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
     defer q2w.deinit();
     {
         const q2ev = [_]Array{ q2w.q, q2w.s, q2w.b };

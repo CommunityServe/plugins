@@ -645,7 +645,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
         defer _ = mlx.mlx_array_free(s_gu);
         const s_rot = try tnx.hint8_moe_fused.swigluRotHint8(s_gu, .bfloat16, s);
         defer _ = mlx.mlx_array_free(s_rot);
-        const y_fus = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_rot, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, null, 4, s);
+        const y_fus = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_rot, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, 4, s);
         defer _ = mlx.mlx_array_free(y_fus);
 
         var g_sl = mlx.mlx_array_new();
@@ -725,7 +725,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
                 defer r_ref.deinit();
                 var nqd = try tnx.qwen4.hc.hcNormQuantDecode(h_in, w_inj.norm_w, w_inj.inject.?.bf16, null, null, hc_cnt, hidden_hc, m_hc, c_hc.rms_norm_eps, s);
                 defer nqd.deinit();
-                const dn = try tnx.hint8_gemv.gemvI8B256SmallM(nqd.xq, nqd.xs, w_inj.down.hint8.q, w_inj.down.hint8.s, .bfloat16, 2, s);
+                const dn = try tnx.hint8_decode.gemvI8B256SmallM(nqd.xq, nqd.xs, w_inj.down.hint8.q, w_inj.down.hint8.s, .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn);
                 var upm = try tnx.qwen4.hc.hcSiluRotUpMixWithInj(dn, w_inj.up.hint8.q, w_inj.up.hint8.s, nqd.n4, nqd.inj_part, hc_cnt, hidden_hc, m_hc, s);
                 defer upm.deinit();
@@ -750,7 +750,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
                 defer r_ref.deinit();
                 var nqd = try tnx.qwen4.hc.hcNormQuantDecode(h_in, w_noinj.norm_w, null, prev_out, prev_inj, hc_cnt, hidden_hc, m_hc, c_hc.rms_norm_eps, s);
                 defer nqd.deinit();
-                const dn = try tnx.hint8_gemv.gemvI8B256SmallM(nqd.xq, nqd.xs, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, 2, s);
+                const dn = try tnx.hint8_decode.gemvI8B256SmallM(nqd.xq, nqd.xs, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn);
                 const mx_got_arr = try tnx.qwen4.hc.hcSiluRotUpMix(dn, w_noinj.up.hint8.q, w_noinj.up.hint8.s, nqd.n4, hc_cnt, hidden_hc, m_hc, s);
                 defer _ = mlx.mlx_array_free(mx_got_arr);
@@ -863,7 +863,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
                 defer r_ref.deinit();
                 var nrp = try tnx.qwen4.hc.hcNormRotPar(h_in, w_inj.norm_w, w_inj.inject.?.bf16, null, null, hc_cnt, hidden_hc, m_hc, c_hc.rms_norm_eps, .bfloat16, s);
                 defer nrp.deinit();
-                const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w_inj.down.hint8.q, w_inj.down.hint8.s, .bfloat16, null, 2, s);
+                const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w_inj.down.hint8.q, w_inj.down.hint8.s, .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn);
                 var upm = try tnx.qwen4.hc.hcSiluRotUpMixWithInj(dn, w_inj.up.hint8.q, w_inj.up.hint8.s, nrp.n4, nrp.inj_part, hc_cnt, hidden_hc, m_hc, s);
                 defer upm.deinit();
@@ -890,7 +890,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
                 defer r_ref.deinit();
                 var nrp = try tnx.qwen4.hc.hcNormRotPar(h_in, w_noinj.norm_w, null, prev_out, prev_inj, hc_cnt, hidden_hc, m_hc, c_hc.rms_norm_eps, .bfloat16, s);
                 defer nrp.deinit();
-                const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, null, 2, s);
+                const dn = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn);
                 const mx_got_arr = try tnx.qwen4.hc.hcSiluRotUpMix(dn, w_noinj.up.hint8.q, w_noinj.up.hint8.s, nrp.n4, hc_cnt, hidden_hc, m_hc, s);
                 defer _ = mlx.mlx_array_free(mx_got_arr);
@@ -909,7 +909,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
                 // Dual-output HC (15C): mixed + mixed_rot (bf16 & f32) parity across 2-launch and 3-launch HC
                 var nr_3 = try tnx.qwen4.hc.hcNormRot(h_in, w_noinj.norm_w, null, prev_out, prev_inj, hc_cnt, hidden_hc, m_hc, c_hc.rms_norm_eps, .bfloat16, s);
                 defer nr_3.deinit();
-                const dn_3 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr_3.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, null, 2, s);
+                const dn_3 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr_3.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn_3);
                 var nrd_2 = try tnx.qwen4.hc.hcNormRotDown(h_in, w_inj.norm_w, w_inj.down.hint8.q, w_inj.down.hint8.s, w_inj.inject.?.bf16, null, null, hc_cnt, hidden_hc, 256, m_hc, c_hc.rms_norm_eps, s);
                 defer nrd_2.deinit();
@@ -961,7 +961,7 @@ test "gpu-q4h8: tnx.hint8_hc and swigluRotHint8 parity" {
             defer _ = mlx.mlx_array_free(h5);
             var nr5 = try tnx.qwen4.hc.hcNormRot(h5, w_noinj.norm_w, null, null, null, hc_cnt, hidden_hc, 5, c_hc.rms_norm_eps, .bfloat16, s);
             defer nr5.deinit();
-            const dn5 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr5.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, null, 2, s);
+            const dn5 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nr5.n_rot, w_noinj.down.hint8.q, w_noinj.down.hint8.s, .bfloat16, 2, s);
             defer _ = mlx.mlx_array_free(dn5);
             const mx5_ref = try tnx.qwen4.hc.hcSiluRotUpMix(dn5, w_noinj.up.hint8.q, w_noinj.up.hint8.s, nr5.n4, hc_cnt, hidden_hc, 5, s);
             defer _ = mlx.mlx_array_free(mx5_ref);
@@ -1199,7 +1199,7 @@ test "gpu-q4h8: Q4-G64 draft LM-head quantize & argmax parity (M=1,3)" {
     defer qh8.deinit();
     try evalAll(&[_]mlx.mlx_array{ qh8.q, qh8.s });
     const lw_h8 = h8l.LinearWeight{ .hint8 = .{ .q = qh8.q, .s = qh8.s, .fmt = fmt, .rows = @intCast(vocab), .cols = @intCast(k) } };
-    var qw = try tnx.hint8_gemv.quantizeHint8ToQ4G64(qh8.q, qh8.s, s);
+    var qw = try tnx.hint8_decode.quantizeHint8ToQ4G64(qh8.q, qh8.s, s);
     defer qw.deinit();
     try evalAll(&[_]mlx.mlx_array{ qw.q, qw.s });
 
@@ -3245,7 +3245,7 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
                 defer r_sec.deinit();
                 var nrp = try tnx.qwen4.hc.hcNormRotPar(h_in_c, hc_nw[layer_hc], hc_inj[layer_hc], pout_c, pinj_c, 4, 2048, m_val, c.rms_norm_eps, x_dt_hc, s);
                 defer nrp.deinit();
-                const dn_warm = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, hc_dn_q[layer_hc], hc_dn_s[layer_hc], .bfloat16, null, 2, s);
+                const dn_warm = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, hc_dn_q[layer_hc], hc_dn_s[layer_hc], .bfloat16, 2, s);
                 defer _ = mlx.mlx_array_free(dn_warm);
                 var up_warm = try tnx.qwen4.hc.hcSiluRotUpMixWithInj(dn_warm, hc_up_q[layer_hc], hc_up_s[layer_hc], nrp.n4, nrp.inj_part, 4, 2048, m_val, s);
                 defer up_warm.deinit();
@@ -3318,7 +3318,7 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
                     cmm.freeArr(&h3_loop);
                     h3_loop = nrp.h_next;
                     nrp.h_next = .{ .ctx = null };
-                    const dn_p = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, hc_dn_q[layer_hc], hc_dn_s[layer_hc], .bfloat16, null, 2, s);
+                    const dn_p = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(nrp.n_rot, hc_dn_q[layer_hc], hc_dn_s[layer_hc], .bfloat16, 2, s);
                     defer _ = mlx.mlx_array_free(dn_p);
                     var up_p = try tnx.qwen4.hc.hcSiluRotUpMixWithInj(dn_p, hc_up_q[layer_hc], hc_up_s[layer_hc], nrp.n4, nrp.inj_part, 4, 2048, m_val, s);
                     cmm.freeArr(&inj3_loop);
@@ -3372,7 +3372,7 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             for (0..n_lin) |idx_lin| {
                 const xr = try tnx.rotateHint8XWithDtype(x_lin, .bfloat16, s);
                 defer _ = mlx.mlx_array_free(xr);
-                out_lin[idx_lin] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lin_q[idx_lin], lin_s[idx_lin], .bfloat16, null, 4, s);
+                out_lin[idx_lin] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lin_q[idx_lin], lin_s[idx_lin], .bfloat16, 4, s);
             }
             try evalAll(&out_lin);
             freeSlice(&out_lin);
@@ -3383,7 +3383,7 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
                 for (0..n_lin) |idx_lin| {
                     const xr = try tnx.rotateHint8XWithDtype(x_lin, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(xr);
-                    out_lin[idx_lin] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lin_q[idx_lin], lin_s[idx_lin], .bfloat16, null, 4, s);
+                    out_lin[idx_lin] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lin_q[idx_lin], lin_s[idx_lin], .bfloat16, 4, s);
                 }
                 try evalAll(&out_lin);
                 const dt_lin = @as(f64, @floatFromInt(nowNs() - t_lin)) / 1_000_000.0;
@@ -3535,16 +3535,16 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
 
     // 4) Cold-DRAM Q4-G64 LM Head (2x 257.7 MiB alternating)
     {
-        var w_q4_a = try tnx.hint8_gemv.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
+        var w_q4_a = try tnx.hint8_decode.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
         defer w_q4_a.deinit();
-        var w_q4_b = try tnx.hint8_gemv.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
+        var w_q4_b = try tnx.hint8_decode.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
         defer w_q4_b.deinit();
         try evalAll(&[_]mlx.mlx_array{ w_q4_a.q, w_q4_a.s, w_q4_b.q, w_q4_b.s });
         const x_lm1 = try makeRandBf16(3901, &[_]c_int{ 1, 2048 }, 0.3, s);
         defer _ = mlx.mlx_array_free(x_lm1);
-        const w_a = try tnx.hint8_gemv.gemvQ4G64BlockArgmax(x_lm1, w_q4_a.q, w_q4_a.s, .bfloat16, 248320, 0.0, null, 1, s);
+        const w_a = try tnx.hint8_decode.gemvQ4G64BlockArgmax(x_lm1, w_q4_a.q, w_q4_a.s, .bfloat16, 248320, 0.0, null, 1, s);
         defer _ = mlx.mlx_array_free(w_a);
-        const w_b = try tnx.hint8_gemv.gemvQ4G64BlockArgmax(x_lm1, w_q4_b.q, w_q4_b.s, .bfloat16, 248320, 0.0, null, 1, s);
+        const w_b = try tnx.hint8_decode.gemvQ4G64BlockArgmax(x_lm1, w_q4_b.q, w_q4_b.s, .bfloat16, 248320, 0.0, null, 1, s);
         defer _ = mlx.mlx_array_free(w_b);
         try evalAll(&[_]mlx.mlx_array{ w_a, w_b });
         var best_q4: f64 = 1e9;
@@ -3554,7 +3554,7 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             const t_q4 = nowNs();
             for (0..4) |qi| {
                 const pair_qw = if ((qi & 1) == 0) w_q4_a else w_q4_b;
-                q4_outs[qi] = try tnx.hint8_gemv.gemvQ4G64BlockArgmax(x_lm1, pair_qw.q, pair_qw.s, .bfloat16, 248320, 0.0, null, 1, s);
+                q4_outs[qi] = try tnx.hint8_decode.gemvQ4G64BlockArgmax(x_lm1, pair_qw.q, pair_qw.s, .bfloat16, 248320, 0.0, null, 1, s);
             }
             try evalAll(&q4_outs);
             const dt_q4 = @as(f64, @floatFromInt(nowNs() - t_q4)) / (4.0 * 1_000_000.0);
@@ -3612,13 +3612,13 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
             for (0..n_sh) |sh_idx| {
                 const xr = try tnx.rotateHint8XWithDtype(x_sh, .bfloat16, s);
                 defer _ = mlx.mlx_array_free(xr);
-                const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, null, 4, s);
+                const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, 4, s);
                 defer _ = mlx.mlx_array_free(sgu);
                 const act = try tnx.hint8_moe_fused.swigluRotHint8(sgu, .bfloat16, s);
                 defer _ = mlx.mlx_array_free(act);
-                const y2l = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, null, 4, s);
+                const y2l = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, 4, s);
                 defer _ = mlx.mlx_array_free(y2l);
-                sh_outs[sh_idx] = try tnx.hint8_gemv.gemvHint8SwigluRotInput(sgu, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, s);
+                sh_outs[sh_idx] = try tnx.hint8_decode.gemvHint8SwigluRotInput(sgu, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, s);
             }
             try evalAll(&sh_outs);
             freeSlice(&sh_outs);
@@ -3630,11 +3630,11 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
                 for (0..n_sh) |sh_idx| {
                     const xr = try tnx.rotateHint8XWithDtype(x_sh, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(xr);
-                    const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, null, 4, s);
+                    const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, 4, s);
                     defer _ = mlx.mlx_array_free(sgu);
                     const act = try tnx.hint8_moe_fused.swigluRotHint8(sgu, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(act);
-                    sh_outs[sh_idx] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, null, 4, s);
+                    sh_outs[sh_idx] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, 4, s);
                 }
                 try evalAll(&sh_outs);
                 const dt_2l = @as(f64, @floatFromInt(nowNs() - t_2l)) / 1_000_000.0;
@@ -3645,9 +3645,9 @@ test "gpu-q4h8: real-shape component micro-profiler M=1,4,256 (QWEN4_BENCH_PROFI
                 for (0..n_sh) |sh_idx| {
                     const xr = try tnx.rotateHint8XWithDtype(x_sh, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(xr);
-                    const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, null, 4, s);
+                    const sgu = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, sh_gu_q[sh_idx], sh_gu_s[sh_idx], .bfloat16, 4, s);
                     defer _ = mlx.mlx_array_free(sgu);
-                    sh_outs[sh_idx] = try tnx.hint8_gemv.gemvHint8SwigluRotInput(sgu, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, s);
+                    sh_outs[sh_idx] = try tnx.hint8_decode.gemvHint8SwigluRotInput(sgu, sh_dn_q[sh_idx], sh_dn_s[sh_idx], .bfloat16, s);
                 }
                 try evalAll(&sh_outs);
                 const dt_sw = @as(f64, @floatFromInt(nowNs() - t_sw)) / 1_000_000.0;
@@ -3675,7 +3675,7 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
     defer w_qkvi.deinit();
     var w_lm = try makeHint8Linear(4004, 248320, 2048, s);
     defer w_lm.deinit();
-    var w_lm_q4 = try tnx.hint8_gemv.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
+    var w_lm_q4 = try tnx.hint8_decode.quantizeHint8ToQ4G64(w_lm.hint8.q, w_lm.hint8.s, s);
     defer w_lm_q4.deinit();
     try evalAll(&[_]mlx.mlx_array{ w_lm_q4.q, w_lm_q4.s });
     var w_qkvz = try makeHint8Linear(4005, 12288, 2048, s);
@@ -3685,11 +3685,11 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
     {
         const x1 = try makeRandBf16(4100, &[_]c_int{ 1, 512 }, 0.4, s);
         defer _ = mlx.mlx_array_free(x1);
-        const y_fus = try tnx.hint8_gemv.gemvHint8Fused(x1, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
+        const y_fus = try tnx.hint8_decode.gemvHint8Fused(x1, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
         defer _ = mlx.mlx_array_free(y_fus);
         const x_rot = try tnx.rotateHint8XWithDtype(x1, .float32, s);
         defer _ = mlx.mlx_array_free(x_rot);
-        const y_ref = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, null, 4, s);
+        const y_ref = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, 4, s);
         defer _ = mlx.mlx_array_free(y_ref);
         const f_v = try readF32(y_fus, s);
         defer alloc.free(f_v);
@@ -3704,9 +3704,9 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
         defer _ = mlx.mlx_array_free(xgu_p);
         const act_rot_ref = try tnx.hint8_moe_fused.swigluRotHint8(xgu_p, .bfloat16, s);
         defer _ = mlx.mlx_array_free(act_rot_ref);
-        const y_ref_s = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act_rot_ref, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, null, 2, s);
+        const y_ref_s = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(act_rot_ref, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, 2, s);
         defer _ = mlx.mlx_array_free(y_ref_s);
-        const y_fus_s = try tnx.hint8_gemv.gemvHint8SwigluRotInput(xgu_p, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
+        const y_fus_s = try tnx.hint8_decode.gemvHint8SwigluRotInput(xgu_p, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
         defer _ = mlx.mlx_array_free(y_fus_s);
         const fs_v = try readF32(y_fus_s, s);
         defer alloc.free(fs_v);
@@ -3762,7 +3762,7 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
                 {
                     const xr = try tnx.rotateHint8XWithDtype(x, .float32, st);
                     defer _ = mlx.mlx_array_free(xr);
-                    const y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lw.hint8.q, lw.hint8.s, .bfloat16, null, nsg, st);
+                    const y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lw.hint8.q, lw.hint8.s, .bfloat16, nsg, st);
                     defer _ = mlx.mlx_array_free(y);
                     try evalSync(y);
                 }
@@ -3770,7 +3770,7 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
                 for (0..n_it) |i| {
                     const xr = try tnx.rotateHint8XWithDtype(x, .float32, st);
                     defer _ = mlx.mlx_array_free(xr);
-                    arr[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lw.hint8.q, lw.hint8.s, .bfloat16, null, nsg, st);
+                    arr[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, lw.hint8.q, lw.hint8.s, .bfloat16, nsg, st);
                 }
                 try evalAll(arr[0..n_it]);
                 freeSlice(arr);
@@ -3778,13 +3778,13 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
             }
             fn oneLaunch(x: mlx.mlx_array, lw: *const h8l.LinearWeight, st: mlx.mlx_stream, arr: *[40]mlx.mlx_array, n_it: usize) !f64 {
                 {
-                    const y = try tnx.hint8_gemv.gemvHint8Fused(x, lw.hint8.q, lw.hint8.s, .bfloat16, st);
+                    const y = try tnx.hint8_decode.gemvHint8Fused(x, lw.hint8.q, lw.hint8.s, .bfloat16, st);
                     defer _ = mlx.mlx_array_free(y);
                     try evalSync(y);
                 }
                 const t0 = nowNs();
                 for (0..n_it) |i| {
-                    arr[i] = try tnx.hint8_gemv.gemvHint8Fused(x, lw.hint8.q, lw.hint8.s, .bfloat16, st);
+                    arr[i] = try tnx.hint8_decode.gemvHint8Fused(x, lw.hint8.q, lw.hint8.s, .bfloat16, st);
                 }
                 try evalAll(arr[0..n_it]);
                 freeSlice(arr);
@@ -3820,13 +3820,13 @@ test "gpu-q4h8: Wave 1 fused kernel A/B parity & benchmark (QWEN4_BENCH_PROFILE)
         const x1k = try makeRandBf16(4225 + @as(u64, @intCast(m)), &[_]c_int{ m, 1024 }, 0.4, s);
         defer _ = mlx.mlx_array_free(x1k);
         {
-            const yw = try tnx.hint8_gemv.gemvHint8SwigluRotInput(x1k, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
+            const yw = try tnx.hint8_decode.gemvHint8SwigluRotInput(x1k, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
             defer _ = mlx.mlx_array_free(yw);
             try evalSync(yw);
         }
         const tsdn_f0 = nowNs();
         for (0..iters) |i| {
-            outs[i] = try tnx.hint8_gemv.gemvHint8SwigluRotInput(x1k, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
+            outs[i] = try tnx.hint8_decode.gemvHint8SwigluRotInput(x1k, w_sdn.hint8.q, w_sdn.hint8.s, .bfloat16, s);
         }
         try evalAll(outs[0..iters]);
         freeSlice(&outs);
@@ -5925,14 +5925,14 @@ test "gpu-q4h8: W8A8 small-M (K=256 RF narrow fused, B256F SIMD/NAX, MoE W8A8) p
 
         var qa_sm = try tnx.quantizeActSmallM(x3, true, s);
         defer qa_sm.deinit();
-        const y_simd = try tnx.gemvI8B256SmallM(qa_sm.q, qa_sm.s, qw.q, qw.s, .bfloat16, 4, s);
+        const y_simd = try tnx.hint8_decode.gemvI8B256SmallM(qa_sm.q, qa_sm.s, qw.q, qw.s, .bfloat16, 4, s);
         defer _ = mlx.mlx_array_free(y_simd);
         const simd_f = try readF32(y_simd, s);
         defer alloc.free(simd_f);
         const cos_simd = cosine(simd_f, ref_f);
         try testing.expect(cos_simd > 0.9999);
 
-        const y_nax = try tnx.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, qw.q, qw.s, .bfloat16, 64, 4, s);
+        const y_nax = try tnx.hint8_decode.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, qw.q, qw.s, .bfloat16, 64, 4, s);
         defer _ = mlx.mlx_array_free(y_nax);
         const nax_f = try readF32(y_nax, s);
         defer alloc.free(nax_f);
@@ -6052,13 +6052,13 @@ test "gpu-q4h8: W8A8 small-M (K=256 RF narrow fused, B256F SIMD/NAX, MoE W8A8) p
             {
                 const xr = try tnx.rotateHint8XWithDtype(x3, .float32, s);
                 defer _ = mlx.mlx_array_free(xr);
-                const y0 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, qw.q, qw.s, .bfloat16, null, sh.nsg, s);
+                const y0 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, qw.q, qw.s, .bfloat16, sh.nsg, s);
                 defer _ = mlx.mlx_array_free(y0);
                 var qa = try tnx.quantizeActSmallM(x3, true, s);
                 defer qa.deinit();
-                const y1 = try tnx.gemvI8B256SmallM(qa.q, qa.s, qw.q, qw.s, .bfloat16, sh.nsg, s);
+                const y1 = try tnx.hint8_decode.gemvI8B256SmallM(qa.q, qa.s, qw.q, qw.s, .bfloat16, sh.nsg, s);
                 defer _ = mlx.mlx_array_free(y1);
-                const y2 = try tnx.gemmI8NarrowB256F(qa.q, qa.s, qw.q, qw.s, .bfloat16, 64, 4, s);
+                const y2 = try tnx.hint8_decode.gemmI8NarrowB256F(qa.q, qa.s, qw.q, qw.s, .bfloat16, 64, 4, s);
                 defer _ = mlx.mlx_array_free(y2);
                 try evalAll(&[_]mlx.mlx_array{ y0, y1, y2 });
             }
@@ -6067,7 +6067,7 @@ test "gpu-q4h8: W8A8 small-M (K=256 RF narrow fused, B256F SIMD/NAX, MoE W8A8) p
             for (0..iters) |it| {
                 const xr = try tnx.rotateHint8XWithDtype(x3, .float32, s);
                 defer _ = mlx.mlx_array_free(xr);
-                outs[it] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, qw.q, qw.s, .bfloat16, null, sh.nsg, s);
+                outs[it] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, qw.q, qw.s, .bfloat16, sh.nsg, s);
             }
             try evalAll(outs[0..iters]);
             freeSlice(&outs);
@@ -6077,7 +6077,7 @@ test "gpu-q4h8: W8A8 small-M (K=256 RF narrow fused, B256F SIMD/NAX, MoE W8A8) p
             for (0..iters) |it| {
                 var qa = try tnx.quantizeActSmallM(x3, true, s);
                 defer qa.deinit();
-                outs[it] = try tnx.gemvI8B256SmallM(qa.q, qa.s, qw.q, qw.s, .bfloat16, sh.nsg, s);
+                outs[it] = try tnx.hint8_decode.gemvI8B256SmallM(qa.q, qa.s, qw.q, qw.s, .bfloat16, sh.nsg, s);
             }
             try evalAll(outs[0..iters]);
             freeSlice(&outs);
@@ -6087,7 +6087,7 @@ test "gpu-q4h8: W8A8 small-M (K=256 RF narrow fused, B256F SIMD/NAX, MoE W8A8) p
             for (0..iters) |it| {
                 var qa = try tnx.quantizeActSmallM(x3, true, s);
                 defer qa.deinit();
-                outs[it] = try tnx.gemmI8NarrowB256F(qa.q, qa.s, qw.q, qw.s, .bfloat16, 64, 4, s);
+                outs[it] = try tnx.hint8_decode.gemmI8NarrowB256F(qa.q, qa.s, qw.q, qw.s, .bfloat16, 64, 4, s);
             }
             try evalAll(outs[0..iters]);
             freeSlice(&outs);
@@ -6418,11 +6418,11 @@ test "gpu-q4h8: Wave 32 mega-fusion parity (moeRotRouterGate, 5-dispatch HINT4L-
                 try mlx.check(mlx.mlx_reshape(&flat_ref, rt_ref.inds, &[_]c_int{m_w32 * topk_w32}, 1, s));
                 try mlx.check(mlx.mlx_astype(&inds_ref, flat_ref, .uint32, s));
             }
-            const sgu_y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr_ref, q_sgu.q, q_sgu.s, .bfloat16, null, 4, s);
+            const sgu_y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr_ref, q_sgu.q, q_sgu.s, .bfloat16, 4, s);
             defer _ = mlx.mlx_array_free(sgu_y);
             const sact_rot = try tnx.hint8_moe_fused.swigluRotHint8(sgu_y, .bfloat16, s);
             defer _ = mlx.mlx_array_free(sact_rot);
-            const sdn_y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(sact_rot, q_sdn.q, q_sdn.s, .bfloat16, null, 4, s);
+            const sdn_y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(sact_rot, q_sdn.q, q_sdn.s, .bfloat16, 4, s);
             defer _ = mlx.mlx_array_free(sdn_y);
 
             const y1_r = try tnx.hint4l.moe.moeGemvHint4lB256(xr_ref, gu_q, gu_m, gu_s, inds_ref, m_w32 * topk_w32, 2 * inter_w32, k_w32, topk_w32, true, 16, .bfloat16, s);
@@ -7505,12 +7505,12 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
 
                 const wv = try tnx.hint8_w8a16_b256.gemvW8a16B256PreRotatedWithOpts(xr, d_q[0], d_s[0], .bfloat16, 64, 2, s);
                 defer _ = mlx.mlx_array_free(wv);
-                const ws_m = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, d_q[0], d_s[0], .bfloat16, null, 4, s);
+                const ws_m = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, d_q[0], d_s[0], .bfloat16, 4, s);
                 defer _ = mlx.mlx_array_free(ws_m);
                 const ww_m = if (m_val == 1)
-                    try tnx.gemvI8B256SmallM(qa_sm.q, qa_sm.s, d_q[0], d_s[0], .bfloat16, 4, s)
+                    try tnx.hint8_decode.gemvI8B256SmallM(qa_sm.q, qa_sm.s, d_q[0], d_s[0], .bfloat16, 4, s)
                 else
-                    try tnx.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, d_q[0], d_s[0], .bfloat16, 64, 4, s);
+                    try tnx.hint8_decode.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, d_q[0], d_s[0], .bfloat16, 64, 4, s);
                 defer _ = mlx.mlx_array_free(ww_m);
                 try evalAll(&[_]mlx.mlx_array{ wv, ws_m, ww_m });
 
@@ -7531,7 +7531,7 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 var best_simt: f64 = 1e9;
                 for (0..cold_iters) |_| {
                     var clk = RooflineClock.begin();
-                    for (0..n_2d) |li| outs_2d[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, d_q[li], d_s[li], .bfloat16, null, 4, s);
+                    for (0..n_2d) |li| outs_2d[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, d_q[li], d_s[li], .bfloat16, 4, s);
                     clk.markEncode();
                     try evalAll(&outs_2d);
                     const smp = clk.finish(n_2d);
@@ -7547,9 +7547,9 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                     var clk = RooflineClock.begin();
                     for (0..n_2d) |li| {
                         outs_2d[li] = if (m_val == 1)
-                            try tnx.gemvI8B256SmallM(qa_sm.q, qa_sm.s, d_q[li], d_s[li], .bfloat16, 4, s)
+                            try tnx.hint8_decode.gemvI8B256SmallM(qa_sm.q, qa_sm.s, d_q[li], d_s[li], .bfloat16, 4, s)
                         else
-                            try tnx.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, d_q[li], d_s[li], .bfloat16, 64, 4, s);
+                            try tnx.hint8_decode.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, d_q[li], d_s[li], .bfloat16, 64, 4, s);
                     }
                     clk.markEncode();
                     try evalAll(&outs_2d);
@@ -7610,8 +7610,8 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 defer _ = mlx.mlx_array_free(xr4);
                 const xr2 = try makeRandBf16(6452 + @as(u64, @intCast(m_val)), &[_]c_int{ m_val, 2048 }, 0.3, s);
                 defer _ = mlx.mlx_array_free(xr2);
-                const wo = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr4, oq[0], os[0], .bfloat16, null, 4, s);
-                const wq = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr2, qq[0], qs[0], .bfloat16, null, 4, s);
+                const wo = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr4, oq[0], os[0], .bfloat16, 4, s);
+                const wq = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr2, qq[0], qs[0], .bfloat16, 4, s);
                 defer {
                     _ = mlx.mlx_array_free(wo);
                     _ = mlx.mlx_array_free(wq);
@@ -7623,7 +7623,7 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 var best_o: f64 = 1e9;
                 for (0..cold_iters) |_| {
                     var clk = RooflineClock.begin();
-                    for (0..n_out) |li| outs_o[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr4, oq[li], os[li], .bfloat16, null, 4, s);
+                    for (0..n_out) |li| outs_o[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr4, oq[li], os[li], .bfloat16, 4, s);
                     clk.markEncode();
                     try evalAll(&outs_o);
                     const smp = clk.finish(n_out);
@@ -7639,7 +7639,7 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 var best_qk: f64 = 1e9;
                 for (0..cold_iters) |_| {
                     var clk = RooflineClock.begin();
-                    for (0..n_qkvi) |li| outs_qk[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr2, qq[li], qs[li], .bfloat16, null, 4, s);
+                    for (0..n_qkvi) |li| outs_qk[li] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr2, qq[li], qs[li], .bfloat16, 4, s);
                     clk.markEncode();
                     try evalAll(&outs_qk);
                     const smp = clk.finish(n_qkvi);
@@ -7872,14 +7872,14 @@ test "gpu-q4h8: roofline by phase and kernel (QWEN4_ROOFLINE)" {
                 try evalAll(&lms);
                 const xm_lm = try makeRandBf16(6490 + @as(u64, @intCast(m_val)), &[_]c_int{ m_val, 2048 }, 0.3, s);
                 defer _ = mlx.mlx_array_free(xm_lm);
-                const lm_w = try tnx.hint8_gemv.gemvHint8BlockArgmax(xm_lm, lmq[0], lms[0], .bfloat16, 248320, 0.0, null, 1, null, s);
+                const lm_w = try tnx.hint8_decode.gemvHint8BlockArgmax(xm_lm, lmq[0], lms[0], .bfloat16, 248320, 0.0, null, 1, s);
                 defer _ = mlx.mlx_array_free(lm_w);
                 try evalSync(lm_w);
 
                 var best_lm: f64 = 1e9;
                 for (0..cold_iters) |lj| {
                     var clk = RooflineClock.begin();
-                    const y_lm = try tnx.hint8_gemv.gemvHint8BlockArgmax(xm_lm, lmq[lj & 1], lms[lj & 1], .bfloat16, 248320, 0.0, null, 1, null, s);
+                    const y_lm = try tnx.hint8_decode.gemvHint8BlockArgmax(xm_lm, lmq[lj & 1], lms[lj & 1], .bfloat16, 248320, 0.0, null, 1, s);
                     defer _ = mlx.mlx_array_free(y_lm);
                     clk.markEncode();
                     try evalSync(y_lm);
@@ -9410,7 +9410,7 @@ fn buildPlantedTopKInputs(w_raw: mlx.mlx_array, vocab: usize, k: usize, m: usize
     return x_arr;
 }
 
-fn dequantQ4G64F32ForTest(qw: *const tnx.hint8_gemv.Q4G64Weight, vocab: usize, k: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+fn dequantQ4G64F32ForTest(qw: *const tnx.hint8_decode.Q4G64Weight, vocab: usize, k: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const q_bytes = try std.heap.c_allocator.alloc(u8, vocab * (k / 2));
     defer std.heap.c_allocator.free(q_bytes);
     const s_f16 = try readF32(qw.s, s);
@@ -9444,7 +9444,7 @@ fn dequantQ4G64F32ForTest(qw: *const tnx.hint8_gemv.Q4G64Weight, vocab: usize, k
     return f_arr;
 }
 
-fn dequantQ2G64F32ForTest(q2w: *const tnx.hint8_gemv.Q2G64Weight, vocab: usize, k: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+fn dequantQ2G64F32ForTest(q2w: *const tnx.hint8_decode.Q2G64Weight, vocab: usize, k: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const q_bytes = try std.heap.c_allocator.alloc(u8, vocab * (k / 4));
     defer std.heap.c_allocator.free(q_bytes);
     const s_f16 = try readF32(q2w.s, s);
@@ -9495,9 +9495,9 @@ test "gpu-q4h8: gemvQ4G64TopK & Q2-G64 top-32 HINT8 rerank parity & timing (M=1,
         defer qh8.deinit();
         try evalAll(&[_]mlx.mlx_array{ qh8.q, qh8.s });
 
-        var qw = try tnx.hint8_gemv.quantizeHint8ToQ4G64(qh8.q, qh8.s, s);
+        var qw = try tnx.hint8_decode.quantizeHint8ToQ4G64(qh8.q, qh8.s, s);
         defer qw.deinit();
-        var q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(qh8.q, qh8.s, s);
+        var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(qh8.q, qh8.s, s);
         defer q2w.deinit();
         try evalAll(&[_]mlx.mlx_array{ qw.q, qw.s, q2w.q, q2w.s, q2w.b });
 
@@ -9554,7 +9554,7 @@ test "gpu-q4h8: gemvQ4G64TopK & Q2-G64 top-32 HINT8 rerank parity & timing (M=1,
             for ([_]c_int{ 1, 4 }) |top_k| {
                 for ([_]?mlx.mlx_array{ null, mask_arr }) |sm_opt| {
                     const sm_abi: abi.Array = if (sm_opt) |sm| .{ .ctx = sm.ctx } else .{ .ctx = null };
-                    var q4_f32 = try tnx.hint8_gemv.gemvQ4G64TopK(xm, qw.q, qw.s, .float32, vocab, top_k, sm_opt, s);
+                    var q4_f32 = try tnx.hint8_decode.gemvQ4G64TopK(xm, qw.q, qw.s, .float32, vocab, top_k, sm_opt, s);
                     defer q4_f32.deinit();
                     var q4_bf = (try h8l.topKQ4G64(xm, &qw, vocab, top_k, sm_opt, s)).?;
                     defer q4_bf.deinit();
@@ -9632,7 +9632,7 @@ test "gpu-q4h8: gemvQ4G64TopK & Q2-G64 top-32 HINT8 rerank parity & timing (M=1,
     try mlx.check(mlx.mlx_random_uniform(&ab_s, lo_s, hi_s, &[_]c_int{ @divExact(k, 256), vocab_ab }, 2, .float32, rk_s, s));
     try evalAll(&[_]mlx.mlx_array{ ab_q, ab_s });
 
-    var ab_q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(ab_q, ab_s, s);
+    var ab_q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(ab_q, ab_s, s);
     defer ab_q2w.deinit();
     try evalAll(&[_]mlx.mlx_array{ ab_q2w.q, ab_q2w.s, ab_q2w.b });
     const ab_lw = h8l.LinearWeight{ .hint8 = .{ .q = ab_q, .s = ab_s, .fmt = fmt_ab, .rows = @intCast(vocab_ab), .cols = @intCast(k) } };
@@ -9712,7 +9712,7 @@ test "gpu-q4h8: gemvQ4G64TopK & Q2-G64 top-32 HINT8 rerank parity & timing (M=1,
                 defer _ = mlx.mlx_array_free(x_rot);
                 try evalAll(&[_]mlx.mlx_array{x_rot});
 
-                const y_gemv = try tnx.hint8_gemv.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
+                const y_gemv = try tnx.hint8_decode.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
                 defer _ = mlx.mlx_array_free(y_gemv);
                 var y_mlx = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(y_mlx);
@@ -9742,11 +9742,11 @@ test "gpu-q4h8: gemvQ4G64TopK & Q2-G64 top-32 HINT8 rerank parity & timing (M=1,
                 try testing.expect(cosine(g_gemv, g_h8) > 0.985);
 
                 // Warmup + timing A/B
-                for (0..ab_iters) |i| ab_outs[i] = try tnx.hint8_gemv.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
+                for (0..ab_iters) |i| ab_outs[i] = try tnx.hint8_decode.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
                 try evalAll(ab_outs[0..ab_iters]);
                 freeSlice(&ab_outs);
                 const t_q4g0 = nowNs();
-                for (0..ab_iters) |i| ab_outs[i] = try tnx.hint8_gemv.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
+                for (0..ab_iters) |i| ab_outs[i] = try tnx.hint8_decode.gemvQ4G64PreRotated(x_rot, dq4.w, dq4.scales, dq4.biases, .bfloat16, s);
                 try evalAll(ab_outs[0..ab_iters]);
                 freeSlice(&ab_outs);
                 const ms_q4_gemv = @as(f64, @floatFromInt(nowNs() - t_q4g0)) / (@as(f64, @floatFromInt(ab_iters)) * 1_000_000.0);
@@ -11268,9 +11268,9 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
 
             const xr = try tnx.rotateHint8XWithDtype(x_in, .bfloat16, s);
             defer _ = mlx.mlx_array_free(xr);
-            const ref_arr = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, wq, ws, .bfloat16, null, 4, s);
+            const ref_arr = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, wq, ws, .bfloat16, 4, s);
             defer _ = mlx.mlx_array_free(ref_arr);
-            const got_arr = try tnx.hint8_gemv.gemvHint8Fused(x_in, wq, ws, .bfloat16, s);
+            const got_arr = try tnx.hint8_decode.gemvHint8Fused(x_in, wq, ws, .bfloat16, s);
             defer _ = mlx.mlx_array_free(got_arr);
 
             const ref_f = try readF32(ref_arr, s);
@@ -11409,8 +11409,8 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
         // Warmup
         {
             const xr_w = try tnx.rotateHint8XWithDtype(x_gdn, .bfloat16, s);
-            const y_w1 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr_w, wq_g[0], ws_g[0], .bfloat16, null, 4, s);
-            const y_w2 = try tnx.hint8_gemv.gemvHint8Fused(x_gdn, wq_g[0], ws_g[0], .bfloat16, s);
+            const y_w1 = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr_w, wq_g[0], ws_g[0], .bfloat16, 4, s);
+            const y_w2 = try tnx.hint8_decode.gemvHint8Fused(x_gdn, wq_g[0], ws_g[0], .bfloat16, s);
             try evalArrList(&[_]mlx.mlx_array{ xr_w, y_w1, y_w2 });
             _ = mlx.mlx_array_free(xr_w);
             _ = mlx.mlx_array_free(y_w1);
@@ -11424,7 +11424,7 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
                 for (0..n_gdn) |lg| {
                     const xr = try tnx.rotateHint8XWithDtype(x_gdn, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(xr);
-                    outs_g[lg] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, wq_g[lg], ws_g[lg], .bfloat16, null, 4, s);
+                    outs_g[lg] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(xr, wq_g[lg], ws_g[lg], .bfloat16, 4, s);
                 }
                 clk.markEncode();
                 try evalArrList(&outs_g);
@@ -11436,7 +11436,7 @@ test "gpu-q4h8: Decode Wave 5 gemvHint8Fused, MoE Mega5 V2 SharedM, and HC L1 K1
             {
                 var clk = RooflineClock.begin();
                 for (0..n_gdn) |lg| {
-                    outs_g[lg] = try tnx.hint8_gemv.gemvHint8Fused(x_gdn, wq_g[lg], ws_g[lg], .bfloat16, s);
+                    outs_g[lg] = try tnx.hint8_decode.gemvHint8Fused(x_gdn, wq_g[lg], ws_g[lg], .bfloat16, s);
                 }
                 clk.markEncode();
                 try evalArrList(&outs_g);
@@ -11600,7 +11600,7 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
             const ws = mlx.mlx_array_new_data(ws_buf.ptr, &[_]c_int{n_dim}, 1, .float32);
             defer _ = mlx.mlx_array_free(ws);
 
-            const y_ref = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_rot, wq, ws, .bfloat16, null, 4, false, s);
+            const y_ref = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_rot, wq, ws, .bfloat16, 4, false, s);
             defer _ = mlx.mlx_array_free(y_ref);
             const ref_f = try readF32(y_ref, s);
             defer alloc.free(ref_f);
@@ -11612,7 +11612,7 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
                 .{ .nsg = 8, .pipe = false },
                 .{ .nsg = 8, .pipe = true },
             }) |cfg| {
-                const y_got = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_rot, wq, ws, .bfloat16, null, cfg.nsg, cfg.pipe, s);
+                const y_got = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_rot, wq, ws, .bfloat16, cfg.nsg, cfg.pipe, s);
                 defer _ = mlx.mlx_array_free(y_got);
                 const got_f = try readF32(y_got, s);
                 defer alloc.free(got_f);
@@ -12053,14 +12053,14 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
         var gemv_outs: [n_cold]mlx.mlx_array = undefined;
         @memset(&gemv_outs, .{ .ctx = null });
         for (0..2) |_| {
-            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, null, 4, false, s);
+            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, 4, false, s);
             try evalAll(&gemv_outs);
             freeSlice(&gemv_outs);
         }
 
         var s_g_base = RooflineClock.begin();
         for (0..iters) |_| {
-            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, null, 4, false, s);
+            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, 4, false, s);
             s_g_base.markEncode();
             try evalAll(&gemv_outs);
             freeSlice(&gemv_outs);
@@ -12069,7 +12069,7 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
 
         var s_g_pipe = RooflineClock.begin();
         for (0..iters) |_| {
-            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, null, 4, true, s);
+            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, 4, true, s);
             s_g_pipe.markEncode();
             try evalAll(&gemv_outs);
             freeSlice(&gemv_outs);
@@ -12078,7 +12078,7 @@ test "gpu-q4h8: Decode Wave 6 D6-1..D6-4 parity and Cold M=3 microbench" {
 
         var s_g_n2_pipe = RooflineClock.begin();
         for (0..iters) |_| {
-            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_gemv.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, null, 2, true, s);
+            for (0..n_cold) |i| gemv_outs[i] = try tnx.hint8_decode.gemvHint8PreRotatedWithPipe(x_g, wqs[i], wss[i], .bfloat16, 2, true, s);
             s_g_n2_pipe.markEncode();
             try evalAll(&gemv_outs);
             freeSlice(&gemv_outs);
@@ -13154,7 +13154,7 @@ test "gpu-q4h8: DFlash2 Wave 5 NAX attention (dflashAttnNax) & HINT8-NAX linear 
                 const iters: usize = 20;
                 var c_gemv = RooflineClock.begin();
                 for (0..iters) |_| {
-                    const y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, qw.q, qw.s, .bfloat16, null, nsg, s);
+                    const y = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, qw.q, qw.s, .bfloat16, nsg, s);
                     defer _ = mlx.mlx_array_free(y);
                     c_gemv.markEncode();
                     try evalAll(&[_]mlx.mlx_array{y});
@@ -14425,7 +14425,7 @@ test "gpu-q4h8: W12B PLE repeat + Q2 STAGE_X M=4..8 + dflashAttn splits parity a
         try mlx.check(mlx.mlx_random_uniform(&h8_s, lo_s, hi_s, &[_]c_int{ @divExact(k_dim, 256), vocab }, 2, .float32, rk_s, s));
         try evalAll(&[_]mlx.mlx_array{ h8_q, h8_s });
 
-        var q2w = try tnx.hint8_gemv.quantizeHint8ToQ2G64(h8_q, h8_s, s);
+        var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(h8_q, h8_s, s);
         defer q2w.deinit();
         try evalAll(&[_]mlx.mlx_array{ q2w.q, q2w.s, q2w.b });
 
@@ -14437,9 +14437,9 @@ test "gpu-q4h8: W12B PLE repeat + Q2 STAGE_X M=4..8 + dflashAttn splits parity a
             try evalSync(x_in);
 
             // Parity check against mode=0 (need_lse=true, top_k=16)
-            var ref_p1 = try tnx.hint8_gemv.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, true, null, 0, s);
+            var ref_p1 = try tnx.hint8_decode.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, true, null, 0, s);
             defer ref_p1.deinit();
-            const ref_ov2 = try tnx.hint8_gemv.q2Top32RerankPass2(&ref_p1, h8_q, h8_s, .bfloat16, vocab, 16, true, s);
+            const ref_ov2 = try tnx.hint8_decode.q2Top32RerankPass2(&ref_p1, h8_q, h8_s, .bfloat16, vocab, 16, true, s);
             defer _ = mlx.mlx_vector_array_free(ref_ov2);
             var ref_ids = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(ref_ids);
@@ -14458,9 +14458,9 @@ test "gpu-q4h8: W12B PLE repeat + Q2 STAGE_X M=4..8 + dflashAttn splits parity a
                 for (modes) |sx_mode| {
                     // Warm + parity check on first pass
                     {
-                        var pw = try tnx.hint8_gemv.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
+                        var pw = try tnx.hint8_decode.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
                         defer pw.deinit();
-                        const ovw = try tnx.hint8_gemv.q2Top32RerankPass2(&pw, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
+                        const ovw = try tnx.hint8_decode.q2Top32RerankPass2(&pw, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
                         defer _ = mlx.mlx_vector_array_free(ovw);
                         var idw = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(idw);
@@ -14484,13 +14484,13 @@ test "gpu-q4h8: W12B PLE repeat + Q2 STAGE_X M=4..8 + dflashAttn splits parity a
                     var best_tot: f64 = 1e9;
                     for (0..bench_iters) |_| {
                         const tp1 = nowNs();
-                        var p1 = try tnx.hint8_gemv.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
+                        var p1 = try tnx.hint8_decode.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
                         defer p1.deinit();
                         try evalAll(&[_]mlx.mlx_array{ p1.out_v, p1.out_i });
                         const d_p1 = @as(f64, @floatFromInt(nowNs() - tp1)) / 1_000_000.0;
 
                         const tp2 = nowNs();
-                        const ov2 = try tnx.hint8_gemv.q2Top32RerankPass2(&p1, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
+                        const ov2 = try tnx.hint8_decode.q2Top32RerankPass2(&p1, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
                         defer _ = mlx.mlx_vector_array_free(ov2);
                         var out_i = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(out_i);
@@ -14499,9 +14499,9 @@ test "gpu-q4h8: W12B PLE repeat + Q2 STAGE_X M=4..8 + dflashAttn splits parity a
                         const d_p2 = @as(f64, @floatFromInt(nowNs() - tp2)) / 1_000_000.0;
 
                         const ttot = nowNs();
-                        var p1b = try tnx.hint8_gemv.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
+                        var p1b = try tnx.hint8_decode.q2Pass1ScanWithStageX(x_in, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, null, need_lse, null, sx_mode, s);
                         defer p1b.deinit();
-                        const ov2b = try tnx.hint8_gemv.q2Top32RerankPass2(&p1b, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
+                        const ov2b = try tnx.hint8_decode.q2Top32RerankPass2(&p1b, h8_q, h8_s, .bfloat16, vocab, topk, need_lse, s);
                         defer _ = mlx.mlx_vector_array_free(ov2b);
                         var out_ib = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(out_ib);

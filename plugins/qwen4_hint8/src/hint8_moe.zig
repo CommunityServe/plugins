@@ -1998,7 +1998,7 @@ fn forwardAtLayer(
         defer _ = mlx.mlx_array_free(s_gu);
         const dn_hw = &mw.shared_down.hint8;
         if (sharedSwfusEnabled() and m >= 1 and m <= 4 and dn_hw.cols == 512 and c.shared_expert_intermediate_size == 512) {
-            break :blk_sd try tnx.hint8_gemv.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
+            break :blk_sd try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
         }
         const use_dn_q4 = (dn_hw.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)));
         const xrot_dt: mlx.mlx_dtype = if (use_dn_q4) .bfloat16 else if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
@@ -2008,7 +2008,7 @@ fn forwardAtLayer(
             break :blk_sd try h8l.matmulWithPreRotated2d(s_act_rot, &mw.shared_down, 1, m, out_dt, s);
         }
         const nsg: c_int = if (dn_hw.rows <= 512) 2 else 4;
-        break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, null, nsg, s);
+        break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, nsg, s);
     } else blk_su: {
         const s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
             const s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
