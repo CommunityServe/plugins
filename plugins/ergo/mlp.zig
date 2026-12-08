@@ -132,6 +132,7 @@ pub const Moe = struct {
             },
             .exl3 => |eb| {
                 sushi_exl3.kernels.setDecodeParams(.mul1);
+                const tile_order: sushi_exl3.kernels.TileOrder = if (eb.tile_major) .tile_major else .pack;
                 const down_mode: sushi_exl3.kernels.DownLaneMode = if (eb.tile_major) .one_row_tile_major else .one_row;
                 const is_ep = w.ep_count > 0;
                 const ep_lim: c_int = if (is_ep) w.ep_count else 0x7fffffff;
