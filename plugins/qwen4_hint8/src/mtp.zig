@@ -873,7 +873,6 @@ const MtpReader = struct {
         try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, self.s));
         cmm.freeArr(&wt);
         try self.track(wt_c);
-        wt_c = .{ .ctx = null };
         self.bf16_linears += 1;
         return .{ .bf16 = wt_c };
     }
