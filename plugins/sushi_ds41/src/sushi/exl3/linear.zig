@@ -81,15 +81,11 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     kernels.setDecodeParams(dec);
     if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
-    const alloc = std.heap.page_allocator;
-    const ids = try alloc.alloc(u32, groups * rows);
-    defer alloc.free(ids);
-    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
-    const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
-    defer _ = mlx.mlx_array_free(slots);
     if ((force_arm orelse .gemm) == .gemm) {
-        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh, slots)) |out| return out;
+        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh)) |out| return out;
     }
+    const slots = try kernels.contiguousSlots(groups, rows);
+    defer _ = mlx.mlx_array_free(slots);
     const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
     defer _ = mlx.mlx_array_free(prepared);
     const inner = if ((force_arm orelse .gemm) == .gemm) blk: {

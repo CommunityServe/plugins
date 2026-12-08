@@ -231,9 +231,45 @@ pub const Config = struct {
         const ctx = @max(seq, 1);
         const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
         const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
-        const dequant_bytes = if (rows > narrow_rows) @min(ctx, dequant_table_max_rows) *| self.head_dim *| act_bytes else 0;
-        const dense_bytes: u64 = if (sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) sushi_exl3.kernels.decoded_weight_limit else 0;
+        const dequant_bytes = self.dequantTableRows(rows, ctx) *| self.head_dim *| act_bytes;
+        const dense_bytes: u64 = if (rows >= sushi_exl3.kernels.dense_i8_min_rows and sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) self.int8DenseTableBytes() else 0;
         return (by_rows +| growth +| dequant_bytes +| dense_bytes) *| 5 / 4 +| cap_slack_bytes;
+    }
+
+    /// Rows of the bf16 table `attnFusedPacked` decodes a compressed store into: only past `narrow_rows`, only while
+    /// some store at `ctx` still fits `dequant_table_max_rows`, and only when the picks read each row four times.
+    fn dequantTableRows(self: *const Config, rows: u64, ctx: u64) u64 {
+        if (rows <= narrow_rows) return 0;
+        const fits = for (0..self.layers) |l| {
+            if (self.isKvSource(l) and self.ratios[l] > 0 and ctx / self.ratios[l] <= dequant_table_max_rows) break true;
+        } else false;
+        return if (fits) @min(ctx, dequant_table_max_rows, rows *| self.index_topk / 4) else 0;
+    }
+
+    /// The largest INT8 table `SUSHI_EXL3_INT8_PREFILL` decodes for one STQ trunk linear: `in * out` bytes, for each
+    /// linear whose table fits `decoded_weight_limit` (a larger one keeps the FP16 GEMM).
+    fn int8DenseTableBytes(self: *const Config) u64 {
+        if (self.trunk_dec == null) return 0;
+        const d: u64 = self.dim;
+        const attn = @as(u64, self.heads) * self.head_dim;
+        const sizes = [_]u64{
+            d * self.q_lora,
+            self.q_lora * attn,
+            d * self.head_dim,
+            attn * self.o_lora,
+            @as(u64, self.o_groups) * self.o_lora * d,
+            d * self.moe_inter,
+            @as(u64, self.q_lora) * self.index_heads * self.index_head_dim,
+            d * self.index_heads,
+            d * self.index_head_dim,
+            @as(u64, self.dspark.n_targets) * d * d,
+            d * self.vocab,
+        };
+        var most: u64 = 0;
+        for (sizes) |b| if (b <= sushi_exl3.kernels.decoded_weight_limit) {
+            most = @max(most, b);
+        };
+        return most;
     }
 
     /// `forwardCap` of a prefill chunk of `chunk` rows ending at `seq`: the last chunk of a prompt absorbs a tail of
@@ -584,6 +620,17 @@ test "dsv41 forward cap: grows with the rows and the context, a chunk's tail mer
     // The extrapolation to 1M context: a decode forward under 1.1 GB, a tail-merged 2048-row chunk under 8.8 GB.
     try testing.expect(c.forwardCap(verify_rows, m) < 1_100_000_000);
     try testing.expect(c.chunkCap(2048, m) < 8_800_000_000);
+}
+
+test "dsv41 forward cap: the wide prefill's dequant table is billed only for the rows its hoist can decode" {
+    const c = try parseText(release_config);
+    try testing.expectEqual(0, c.dequantTableRows(narrow_rows, 100_000));
+    try testing.expectEqual(verify_rows * c.index_topk / 4, c.dequantTableRows(verify_rows, 100_000));
+    try testing.expectEqual(dequant_table_max_rows, c.dequantTableRows(2048, dequant_table_max_rows));
+    try testing.expectEqual(2048, c.dequantTableRows(2048, 2048));
+    // Past 2 x the table no store fits it (the release's widest ratio is 2), so attention reads the packed rows.
+    try testing.expectEqual(0, c.dequantTableRows(2048, 2 * dequant_table_max_rows + 2));
+    try testing.expectEqual(0, c.int8DenseTableBytes());
 }
 
 /// The V4.1-Flash release's `config.json`.

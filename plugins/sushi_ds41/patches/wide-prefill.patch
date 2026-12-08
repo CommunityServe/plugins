@@ -1,5 +1,5 @@
 diff --git a/src/sushi/dsv41/dsv41_config.zig b/src/sushi/dsv41/dsv41_config.zig
-index 63a080f..e78c70f 100644
+index 63a080f..7abafb5 100644
 --- a/src/sushi/dsv41/dsv41_config.zig
 +++ b/src/sushi/dsv41/dsv41_config.zig
 @@ -13,6 +13,8 @@ pub const max_block = 16;
@@ -19,18 +19,54 @@ index 63a080f..e78c70f 100644
  
      rope_theta: f64 = 10000,
      compress_rope_theta: f64 = 10000,
-@@ -228,7 +231,9 @@ pub const Config = struct {
+@@ -228,7 +231,45 @@ pub const Config = struct {
          const ctx = @max(seq, 1);
          const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
          const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
 -        return (by_rows +| growth) *| 5 / 4 +| cap_slack_bytes;
-+        const dequant_bytes = if (rows > narrow_rows) @min(ctx, dequant_table_max_rows) *| self.head_dim *| act_bytes else 0;
-+        const dense_bytes: u64 = if (sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) sushi_exl3.kernels.decoded_weight_limit else 0;
++        const dequant_bytes = self.dequantTableRows(rows, ctx) *| self.head_dim *| act_bytes;
++        const dense_bytes: u64 = if (rows >= sushi_exl3.kernels.dense_i8_min_rows and sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) self.int8DenseTableBytes() else 0;
 +        return (by_rows +| growth +| dequant_bytes +| dense_bytes) *| 5 / 4 +| cap_slack_bytes;
++    }
++
++    /// Rows of the bf16 table `attnFusedPacked` decodes a compressed store into: only past `narrow_rows`, only while
++    /// some store at `ctx` still fits `dequant_table_max_rows`, and only when the picks read each row four times.
++    fn dequantTableRows(self: *const Config, rows: u64, ctx: u64) u64 {
++        if (rows <= narrow_rows) return 0;
++        const fits = for (0..self.layers) |l| {
++            if (self.isKvSource(l) and self.ratios[l] > 0 and ctx / self.ratios[l] <= dequant_table_max_rows) break true;
++        } else false;
++        return if (fits) @min(ctx, dequant_table_max_rows, rows *| self.index_topk / 4) else 0;
++    }
++
++    /// The largest INT8 table `SUSHI_EXL3_INT8_PREFILL` decodes for one STQ trunk linear: `in * out` bytes, for each
++    /// linear whose table fits `decoded_weight_limit` (a larger one keeps the FP16 GEMM).
++    fn int8DenseTableBytes(self: *const Config) u64 {
++        if (self.trunk_dec == null) return 0;
++        const d: u64 = self.dim;
++        const attn = @as(u64, self.heads) * self.head_dim;
++        const sizes = [_]u64{
++            d * self.q_lora,
++            self.q_lora * attn,
++            d * self.head_dim,
++            attn * self.o_lora,
++            @as(u64, self.o_groups) * self.o_lora * d,
++            d * self.moe_inter,
++            @as(u64, self.q_lora) * self.index_heads * self.index_head_dim,
++            d * self.index_heads,
++            d * self.index_head_dim,
++            @as(u64, self.dspark.n_targets) * d * d,
++            d * self.vocab,
++        };
++        var most: u64 = 0;
++        for (sizes) |b| if (b <= sushi_exl3.kernels.decoded_weight_limit) {
++            most = @max(most, b);
++        };
++        return most;
      }
  
      /// `forwardCap` of a prefill chunk of `chunk` rows ending at `seq`: the last chunk of a prompt absorbs a tail of
-@@ -279,6 +284,11 @@ fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
+@@ -279,6 +320,11 @@ fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
      return if (v == .null) null else v;
  }
  
@@ -42,7 +78,7 @@ index 63a080f..e78c70f 100644
  fn uint(comptime T: type, obj: std.json.ObjectMap, key: []const u8) !T {
      const v = field(obj, key) orelse return refuse("missing {s}", .{key});
      if (v != .integer) return refuse("{s} is not an integer", .{key});
-@@ -375,6 +385,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
+@@ -375,6 +421,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
      c.swiglu_limit = @floatCast(try num(text, "swiglu_limit"));
      c.route_scale = @floatCast(try num(text, "routed_scaling_factor"));
      c.norm_topk = if (field(text, "norm_topk_prob")) |v| (v == .bool and v.bool) else true;
@@ -50,7 +86,7 @@ index 63a080f..e78c70f 100644
      c.rope_theta = try num(text, "rope_theta");
      c.compress_rope_theta = try num(text, "compress_rope_theta");
      const rs_val = field(text, "rope_scaling") orelse return refuse("missing rope_scaling", .{});
-@@ -392,6 +403,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
+@@ -392,6 +439,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
      if ((try uint(u32, text, "n_shared_experts")) != 1) return refuse("n_shared_experts is not 1", .{});
      if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
      if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
@@ -58,8 +94,26 @@ index 63a080f..e78c70f 100644
  
      if (c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
          c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
+@@ -574,6 +622,17 @@ test "dsv41 forward cap: grows with the rows and the context, a chunk's tail mer
+     try testing.expect(c.chunkCap(2048, m) < 8_800_000_000);
+ }
+ 
++test "dsv41 forward cap: the wide prefill's dequant table is billed only for the rows its hoist can decode" {
++    const c = try parseText(release_config);
++    try testing.expectEqual(0, c.dequantTableRows(narrow_rows, 100_000));
++    try testing.expectEqual(verify_rows * c.index_topk / 4, c.dequantTableRows(verify_rows, 100_000));
++    try testing.expectEqual(dequant_table_max_rows, c.dequantTableRows(2048, dequant_table_max_rows));
++    try testing.expectEqual(2048, c.dequantTableRows(2048, 2048));
++    // Past 2 x the table no store fits it (the release's widest ratio is 2), so attention reads the packed rows.
++    try testing.expectEqual(0, c.dequantTableRows(2048, 2 * dequant_table_max_rows + 2));
++    try testing.expectEqual(0, c.int8DenseTableBytes());
++}
++
+ /// The V4.1-Flash release's `config.json`.
+ pub const release_config =
+     \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "dtype": "bfloat16",
 diff --git a/src/sushi/dsv41/dsv41_kernels.zig b/src/sushi/dsv41/dsv41_kernels.zig
-index db425d6..0b076be 100644
+index db425d6..d885345 100644
 --- a/src/sushi/dsv41/dsv41_kernels.zig
 +++ b/src/sushi/dsv41/dsv41_kernels.zig
 @@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
@@ -594,7 +648,7 @@ index db425d6..0b076be 100644
  const fused_hb = 16;
  const fused_nsg = 8;
  const fused_kt = 16;
-@@ -1481,17 +1978,47 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
+@@ -1481,17 +1978,59 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
      const keys = try sc.astype(keys_w, dt);
      const comp = if (K > 0) try sc.astype(comp_rows, dt) else keys;
      const picks = if (K > 0) try sc.astype(topk, .int32) else sc_mod.none;
@@ -629,10 +683,10 @@ index db425d6..0b076be 100644
  /// `qat_mod.unpackFp4` does, so the heads are the bytes `attnFused` gives for the unpacked rows.
  pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, scale: f32, out_dt: mlx.mlx_dtype, epi: ?Epilogue, nax: bool) !A {
 -    std.debug.assert(group % 8 == 0 and dim(codes, 1) * 2 == dim(q, 2));
++    try checkPackedAttn(q, codes, scales, mode, group, topk, epi);
 +    const d = dim(q, 2);
 +    const nc = dim(codes, 0);
 +    const n = dim(topk, 1);
-+    if (group % 8 != 0 or dim(codes, 1) * 2 != d) return error.TensorShape;
 +    const kt32 = nax and useKt32(q) and (group == 16 or group == 32);
 +    if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= dequant_table_max_rows and dim(q, 0) * n >= 4 * nc) {
 +        const table = try dequantCompFp4(sc, codes, scales, d, group, mode, .bfloat16);
@@ -642,10 +696,22 @@ index db425d6..0b076be 100644
      const extra = [_]Tmpl{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = qat_mod.packMode(mode) } };
 -    return attnFusedLaunch(sc, if (nax) &attn_nax_fp4_def else &attn_fused_fp4_def, sink, q, keys, &.{ codes, scales }, wp, window, dim(topk, 1), dim(codes, 0), try sc.astype(topk, .int32), scale, out_dt, &extra, epi);
 +    return attnFusedLaunch(sc, if (kt32) &attn_nax_fp4_kt32_def else if (nax) &attn_nax_fp4_def else &attn_fused_fp4_def, sink, q, keys, &.{ codes, scales }, wp, window, dim(topk, 1), dim(codes, 0), try sc.astype(topk, .int32), scale, out_dt, &extra, epi);
++}
++
++/// `attnFusedPacked`'s operands as both its arms read them: an FP4 store of `uint8` codes `[nc, D / 2]` and scales
++/// `[nc, D / group]`, and at least one `topk` row for each query row.
++fn checkPackedAttn(q: A, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, epi: ?Epilogue) !void {
++    if (mlx.getShape(q).len != 3 or mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or mlx.getShape(topk).len != 2 or
++        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
++    const d = dim(q, 2);
++    const nc = dim(codes, 0);
++    if (d == 0 or group == 0 or group % 8 != 0 or d % group != 0 or dim(codes, 1) * 2 != d or
++        dim(scales, 0) != nc or dim(scales, 1) != d / group or dim(topk, 0) < dim(q, 0)) return error.TensorShape;
++    if (epi) |e| if (e.og == 0 or (dim(q, 1) * d) % e.og != 0 or e.rd > d) return error.TensorShape;
  }
  
  /// `comp`: the picked rows' arrays, as `def` takes them; `picks`: `topk` as int32, none without picks.
-@@ -1516,7 +2043,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const
+@@ -1516,7 +2055,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const
          .{ .name = "D", .v = ci(D) },
          .{ .name = "HB", .v = fused_hb },
          .{ .name = "NSG", .v = fused_nsg },
@@ -654,7 +720,32 @@ index db425d6..0b076be 100644
          .{ .name = "EPI", .v = @intFromBool(epi != null) },
          .{ .name = "RD", .v = if (epi) |e| ci(e.rd) else 0 },
          .{ .name = "QAT", .v = if (epi) |e| @intFromBool(e.qat) else 0 },
-@@ -2069,6 +2596,342 @@ const IDX_NAX_GATHER_SOURCE: [:0]const u8 =
+@@ -1586,12 +2125,19 @@ fn attnNaxTrial(a: std.mem.Allocator, h: usize, d: usize, rd: usize, og: usize,
+     qat_mod.invFreqs(f[0 .. rd / 2], rd, 65536, 160000, 16, 32, 1);
+     const freqs = try sc.floats(f[0 .. rd / 2], &.{ci(rd / 2)});
+     const epi: Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 30720, .qat = true, .og = og };
+-    var packed_heads: [2][]const f32 = undefined;
+-    for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
+-        const y = try attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, nax);
+-        out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
++    // All L rows take the hoisted table; the first `inline_rows` decode the store inside the kernel.
++    const inline_rows = 4;
++    for ([_]usize{ L, inline_rows }) |rows| {
++        const qr = try sc.slice(q, 0, 0, rows);
++        const tr = try sc.slice(topk, 0, 0, rows);
++        var packed_heads: [2][]const f32 = undefined;
++        for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
++            const y = try attnFusedPacked(&sc, sink, qr, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, tr, scale, .bfloat16, epi, nax);
++            out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
++        }
++        if (!(maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000)) return false;
+     }
+-    return maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000;
++    return true;
+ }
+ 
+ // ── indexer ──────────────────────────────────────────────────────────────
+@@ -2069,6 +2615,342 @@ const IDX_NAX_GATHER_SOURCE: [:0]const u8 =
  ++ IDX_NAX_COMMON;
  
  var idx_nax_prep_def = Def{ .name = "dsv41_index_qprep", .ins = &.{ "q", "w", "wsc" }, .outs = &.{ "qa", "pq", "sqr" }, .source = IDX_NAX_PREP_SOURCE };
@@ -997,14 +1088,19 @@ index db425d6..0b076be 100644
  var idx_nax_def = Def{ .name = "dsv41_index_scores_nax", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
  var idx_nax_gather_def = Def{ .name = "dsv41_index_scores_nax_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_GATHER_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
  
-@@ -2592,13 +3455,14 @@ pub fn hcNorm(sc: *Scope, z: A, x: A, cpre: A, norm_w: A, iters: usize, eps: A)
+@@ -2592,13 +3474,17 @@ pub fn hcNorm(sc: *Scope, z: A, x: A, cpre: A, norm_w: A, iters: usize, eps: A)
  
  /// Whether `hcExpandFused` reproduces this GPU's `hcExpandOps` byte for byte; set by `probeHc`.
  var hc_expand_tf32 = false;
 +var hc_expand_fp32 = false;
  
- pub fn hcExpandProbed() bool {
-     return hc_expand_tf32;
+-pub fn hcExpandProbed() bool {
+-    return hc_expand_tf32;
++/// The arm `hcExpandFused` serves with, null while the op chain serves every expand.
++pub fn hcExpandArm() ?[]const u8 {
++    if (hc_expand_tf32) return "tf32";
++    if (hc_expand_fp32) return "fp32";
++    return null;
  }
  
  pub fn hcExpandServes(x: A) bool {
@@ -1013,7 +1109,7 @@ index db425d6..0b076be 100644
  }
  
  /// `hcExpand`'s op chain as one pass: `out[k] = post[k] * y + sum_j comb[j, k] * x[j]`. The chain's f32 matmul is
-@@ -2624,12 +3488,106 @@ const HC_EXPAND_SOURCE =
+@@ -2624,12 +3510,106 @@ const HC_EXPAND_SOURCE =
  
  var hc_expand_def = Def{ .name = "dsv41_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
  
@@ -1122,7 +1218,7 @@ index db425d6..0b076be 100644
  /// The same bytes with a thread a column writing all four copies: the previous grid, kept for the microbench.
  pub fn hcExpandPerColumn(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
      return hcExpandLaunch(sc, x, y, post, comb, false);
-@@ -2677,21 +3635,22 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
+@@ -2677,21 +3657,22 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
          };
          break;
      }
@@ -1149,7 +1245,7 @@ index db425d6..0b076be 100644
      for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| for ([_]c_int{ 5, 48 }) |L| {
          const d: c_int = ci(D);
          const x = try sc.astype(try randn(sc, &.{ L, 4, d }, .float32, 171, 1.5), dt);
-@@ -2699,7 +3658,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
+@@ -2699,7 +3680,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
          const post = try randn(sc, &.{ L, 4 }, .float32, 173, 0.7);
          const comb = try randn(sc, &.{ L, 4, 4 }, .float32, 174, 0.5);
          const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
@@ -1158,7 +1254,7 @@ index db425d6..0b076be 100644
          if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
      };
      return true;
-@@ -2741,73 +3700,127 @@ fn mlxRowReduceThreads(n: usize) usize {
+@@ -2741,73 +3722,127 @@ fn mlxRowReduceThreads(n: usize) usize {
  /// three row sums in MLX's order (`mlxRowReduceThreads`: each thread its 4-wide blocks then its tail, simd sums, then
  /// the simdgroup partials), then every op of the chain in its order, uncontracted, so the bits are the chain's.
  /// cst = {1 / D, eps, 1 / sqrt(D)}.
@@ -1340,8 +1436,17 @@ index db425d6..0b076be 100644
      return o[0];
  }
  
+@@ -3973,7 +5008,7 @@ test "dsv41 hc expand: a thread an element writes the bytes of a thread a column
+             const post = try randn(&cs, &.{ L, 4 }, .float32, 193, 0.7);
+             const comb = try randn(&cs, &.{ L, 4, 4 }, .float32, 194, 0.5);
+             const want = try hostOf(&cs, try hcExpandPerColumn(&cs, x, y, post, comb));
+-            const got = try hostOf(&cs, try hcExpandFused(&cs, x, y, post, comb));
++            const got = try hostOf(&cs, try hcExpandLaunch(&cs, x, y, post, comb, true));
+             try expectBitEqual("hc expand grid", got, want);
+         }
+     };
 diff --git a/src/sushi/dsv41/dsv41_model.zig b/src/sushi/dsv41/dsv41_model.zig
-index 2e7e816..6bf40ac 100644
+index 2e7e816..9b98cd4 100644
 --- a/src/sushi/dsv41/dsv41_model.zig
 +++ b/src/sushi/dsv41/dsv41_model.zig
 @@ -1711,18 +1711,26 @@ const Running = struct {
@@ -1529,11 +1634,20 @@ index 2e7e816..6bf40ac 100644
  /// `ablateWith` of the columns of `kv` past `split` (the value), the rest as they are.
  pub fn ablateValueWith(sc: *Scope, ab: Ablation, kv: A, split: usize) !A {
      const value = try ablateWith(sc, ab, try sc.slice(kv, -1, split, dim(kv, -1)));
+@@ -3126,7 +3148,7 @@ pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot)
+ /// Sets the kernels off (the diagnostic `SUSHI_DSV41_COMPOSED`, the KLD A/B's teacher arm) or on, and says which.
+ pub fn setFused(m: *Model, composed: bool) void {
+     m.fused = !composed;
+-    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused and kernels.hcExpandProbed()) "on" else "off" });
++    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused) kernels.hcExpandArm() orelse "off" else "off" });
+ }
+ 
+ /// Keeps the matrix-unit attention arm only if its trial against the SIMD kernel at this model's head shape is within
 diff --git a/src/sushi/exl3/expert_exl3.zig b/src/sushi/exl3/expert_exl3.zig
-index 26632c5..86a72b7 100644
+index 26632c5..8576d86 100644
 --- a/src/sushi/exl3/expert_exl3.zig
 +++ b/src/sushi/exl3/expert_exl3.zig
-@@ -356,6 +356,64 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
+@@ -356,6 +356,66 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
      }
  }
  
@@ -1553,7 +1667,7 @@ index 26632c5..86a72b7 100644
 +        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
 +        .spec1, .std1 => blk: {
 +            const tid = dec.table orelse return null;
-+            if (tid >= codebook_tables.tables.len) return null;
++            if (tid >= codebook_tables.tables.len or codebook_tables.tables[tid].codebook != dec.codebook) return null;
 +            break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
 +        },
 +    };
@@ -1588,18 +1702,47 @@ index 26632c5..86a72b7 100644
 +    return safe_mx;
 +}
 +
-+/// FP16 bits of the weight multiplier used by the INT8 Metal kernels.
++/// FP16 bits of the weight multiplier used by the INT8 Metal kernels: null when `127 / max |w|` is no finite
++/// positive half, so the bank keeps the FP16 kernels.
 +pub fn int8WeightScale(dec: Decode, rate: Rate) ?u16 {
 +    const mx = maxAbsWeight(dec, rate) orelse return null;
 +    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
++    if (!std.math.isFinite(inv_h) or inv_h <= 0) return null;
 +    return @bitCast(inv_h);
 +}
 +
  /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's
  /// half bits low and weight 2j+1's high. The first codeword whose pair differs, or 0 for a rate with no row.
  pub fn firstPair1PairMismatch(rate: Rate, got: []const u32) ?usize {
+@@ -636,6 +696,26 @@ fn asU16(view: TensorView) []const u16 {
+     return @alignCast(std.mem.bytesAsSlice(u16, view.bytes));
+ }
+ 
++test "exl3 int8 weight scale maps every shipped table's largest weight inside 127, and refuses a foreign table" {
++    for (codebook_tables.tables, 0..) |t, tid| {
++        const dec: Decode = .{ .codebook = t.codebook, .window = t.window, .table = @intCast(tid) };
++        var n: u32 = 24;
++        while (n <= 64) : (n += 8) {
++            const rate: Rate = .{ .n = n };
++            const mx = maxAbsWeight(dec, rate) orelse continue;
++            const bits = int8WeightScale(dec, rate) orelse continue;
++            const inv: f32 = @as(f16, @bitCast(bits));
++            try std.testing.expect(std.math.isFinite(inv) and inv > 0);
++            try std.testing.expect(mx * inv <= 127.5);
++        }
++    }
++    const pair1_table = codebook_tables.indexOf("pair1-w16-v1");
++    const foreign: Decode = .{ .codebook = .spec1, .window = .w16, .table = pair1_table };
++    try std.testing.expectEqual(null, maxAbsWeight(foreign, .{ .n = 24 }));
++    try std.testing.expectEqual(null, int8WeightScale(foreign, .{ .n = 24 }));
++    try std.testing.expect(int8WeightScale(Decode.mul1, .{ .n = 32 }) != null);
++}
++
+ test "exl3 packed dim is an even halfword count from K1 to K8 and prints as a rate" {
+     const t = std.testing;
+     var buf: [8]u8 = undefined;
 diff --git a/src/sushi/exl3/expert_exl3_kernels.zig b/src/sushi/exl3/expert_exl3_kernels.zig
-index feb8ff4..f2bb78f 100644
+index feb8ff4..f68e321 100644
 --- a/src/sushi/exl3/expert_exl3_kernels.zig
 +++ b/src/sushi/exl3/expert_exl3_kernels.zig
 @@ -693,7 +693,8 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
@@ -1793,7 +1936,7 @@ index feb8ff4..f2bb78f 100644
              const ninputs = [_]mlx.mlx_array{ x, trellis, eids, tab.starts, tab.nlives };
              const ninputs_vec = mlx.mlx_vector_array_new_data(&ninputs, ninputs.len);
              defer _ = mlx.mlx_vector_array_free(ninputs_vec);
-@@ -1528,6 +1546,154 @@ pub fn innerGemmSortedTableOrdered(
+@@ -1528,6 +1546,207 @@ pub fn innerGemmSortedTableOrdered(
      return applySortedGemm(s, try getGemmSortedKernel(order), cfg, x, trellis, eids, tab);
  }
  
@@ -1810,6 +1953,54 @@ index feb8ff4..f2bb78f 100644
 +}
 +
 +pub const decoded_weight_limit: u64 = 128 << 20;
++/// Rows a bank needs before `denseI8` decodes its weight table: one tile of the dense kernel. A decode or verify
++/// forward keeps the FP16 path.
++pub const dense_i8_min_rows: u64 = src_i8.dense_i8_fused_tile.bm();
++
++var i8_nax_cached: ?bool = null;
++
++/// The INT8 kernels' gate: the FP16 NAX arm is on and one int8 MMA (`NAX_I8_PROBE_SOURCE`) compiled and summed right
++/// on this GPU, checked once.
++pub fn int8NaxOn() bool {
++    if (!gemmNaxOn()) return false;
++    if (i8_nax_cached) |v| return v;
++    const had_error = mlx.errorPending();
++    const ok = probeNaxI8() catch false;
++    mlx.dropLatchedErrorUnless(had_error);
++    if (!ok) log.info("[exl3-gemm] INT8 NAX declined (probe failed); the FP16 kernels serve prefill\n", .{});
++    i8_nax_cached = ok;
++    return ok;
++}
++
++fn probeNaxI8() !bool {
++    var slot: ?mlx.mlx_fast_metal_kernel = null;
++    const kernel = try getNamedKernel(&slot, "sushi_ds41_i8_nax_probe", &.{"x"}, &.{"y"}, src_i8.NAX_I8_PROBE_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
++    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
++    const cfg = mlx.mlx_fast_metal_kernel_config_new();
++    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{32}, 1, .int32));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
++    const ones: [8]u32 = @splat(0x01010101);
++    const x = mlx.mlx_array_new_data(&ones, &[_]c_int{ones.len}, 1, .uint32);
++    defer _ = mlx.mlx_array_free(x);
++    const y = try applyUnary(mlx.gpuStream(), kernel, &.{x}, cfg);
++    defer _ = mlx.mlx_array_free(y);
++    try mlx.check(mlx.mlx_array_eval(y));
++    if (mlx.errorPending()) return false;
++    const got = mlx.mlx_array_data_int32(y) orelse return false;
++    for (got[0..32]) |v| if (v != 32) return false;
++    return true;
++}
++
++/// `[groups * rows]` bank ids, row r in bank `r / rows`: the order a dense projection's rows come in.
++pub fn contiguousSlots(groups: usize, rows: usize) !mlx.mlx_array {
++    const alloc = std.heap.page_allocator;
++    const ids = try alloc.alloc(u32, groups * rows);
++    defer alloc.free(ids);
++    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
++    return mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
++}
 +
 +fn i8TrellisDims(trellis: mlx.mlx_array) !struct { idim: c_int, odim: c_int } {
 +    const ts = mlx.getShape(trellis);
@@ -1824,22 +2015,27 @@ index feb8ff4..f2bb78f 100644
 +    return mlx.mlx_array_dtype(arr) == dtype and std.mem.eql(c_int, mlx.getShape(arr), shape);
 +}
 +
-+pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array) !?mlx.mlx_array {
-+    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL") or !gemmNaxOn()) return null;
++/// `x` `[groups * rows, in]`, bank g's rows contiguous, through the bank's weights decoded once to INT8: null when the
++/// INT8 path is off or declines the shape, so the caller runs the FP16 GEMM.
++pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array) !?mlx.mlx_array {
++    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL")) return null;
 +    const dims = try i8TrellisDims(trellis);
 +    const ts = mlx.getShape(trellis);
 +    const sh = mlx.getShape(x);
 +    const idim = dims.idim;
 +    const odim = dims.odim;
-+    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim or
-+        !i8ArrayFits(slots, &.{sh[0]}, .uint32)) return error.BadExl3Shape;
++    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim) return error.BadExl3Shape;
++    const rows = @divExact(sh[0], ts[0]);
 +    const dt = mlx.mlx_array_dtype(x);
-+    if ((dt != .float16 and dt != .bfloat16 and dt != .float32) or
++    if (rows < @as(c_int, @intCast(dense_i8_min_rows)) or (dt != .float16 and dt != .bfloat16 and dt != .float32) or
 +        !i8ArrayFits(suh, &.{ ts[0], idim }, .float16) or !i8ArrayFits(svh, &.{ ts[0], odim }, .float16) or
 +        @rem(idim, 128) != 0 or @rem(odim, 128) != 0) return null;
 +    if (@as(u64, @intCast(ts[0])) *| @as(u64, @intCast(idim)) *| @as(u64, @intCast(odim)) > decoded_weight_limit) return null;
 +    const rate = try packedRate(ts[3]);
 +    const inv_sw_h_bits = exl3.int8WeightScale(active_decode, rate) orelse return null;
++    if (!int8NaxOn()) return null;
++    const slots = try contiguousSlots(@intCast(ts[0]), @intCast(rows));
++    defer _ = mlx.mlx_array_free(slots);
 +    var prepared = try prepareIndexedI8(s, x, suh, slots);
 +    defer prepared.deinit();
 +
@@ -1860,7 +2056,7 @@ index feb8ff4..f2bb78f 100644
 +    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fc, "OutT", dt));
 +    inline for (.{ "IDIM", "ODIM", "INV_SW_H" }, .{ idim, odim, inv_sw_h_bits }) |key, v|
 +        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fc, key, v));
-+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(@divExact(sh[0], ts[0])), ts[0]));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(rows), ts[0]));
 +    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fc, 128, 1, 1));
 +    return try applyUnary(s, fused, &.{ prepared.q, prepared.scales, w, svh }, fc);
 +}
@@ -1948,7 +2144,7 @@ index feb8ff4..f2bb78f 100644
  fn getPrepareKernel() !mlx.mlx_fast_metal_kernel {
      if (prepare_kernel) |k| return k;
      const input_names = [_][*:0]const u8{ "x", "suh", "slots" };
-@@ -1593,6 +1759,7 @@ fn applyUnary(
+@@ -1593,6 +1812,7 @@ fn applyUnary(
  pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
      const topk = mlx.getShape(slots)[0];
      const xsh = mlx.getShape(x_in);
@@ -1956,7 +2152,7 @@ index feb8ff4..f2bb78f 100644
      const in_dim = xsh[xsh.len - 1];
      // The kernel reads `topk` rows of x, so a rank-2 x must already carry them.
      if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
-@@ -1615,8 +1782,8 @@ pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array
+@@ -1615,8 +1835,8 @@ pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array
          errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
          const out_shape = [_]c_int{ topk, in_dim };
          try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float16));
@@ -1967,7 +2163,7 @@ index feb8ff4..f2bb78f 100644
          try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
          prepare_cfgs.put(key, c);
          break :blk c;
-@@ -1641,8 +1808,8 @@ pub fn finishIndexedAs(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_arr
+@@ -1641,8 +1861,8 @@ pub fn finishIndexedAs(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_arr
          const out_shape = [_]c_int{ topk, out_dim };
          try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, out_dt));
          try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
@@ -1993,10 +2189,10 @@ index 3aee611..8e4c019 100644
  var build_attempts: usize = 0;
 diff --git a/src/sushi/exl3/kernels_source_i8.zig b/src/sushi/exl3/kernels_source_i8.zig
 new file mode 100644
-index 0000000..b21aed0
+index 0000000..6390862
 --- /dev/null
 +++ b/src/sushi/exl3/kernels_source_i8.zig
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,535 @@
 +const std = @import("std");
 +const kernels = @import("expert_exl3_kernels.zig");
 +
@@ -2337,6 +2533,22 @@ index 0000000..b21aed0
 +        \\}
 +    );
 +}
++/// One `16x32x32` int8 MMA in one SIMD group, every input byte 1 (`x` holds `0x01010101` words): each lane's first
++/// accumulator must come back 32. The INT8 kernels run only after it compiles and does.
++pub const NAX_I8_PROBE_SOURCE: [:0]const u8 =
++    \\const uint lane = uint(thread_index_in_simdgroup);
++    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++    \\matmul2d<desc, execution_simdgroup> op;
++    \\auto left = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\auto right = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\auto cT = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
++    \\thread uint *ap = (thread uint *)&left;
++    \\thread uint *bp = (thread uint *)&right;
++    \\for (uint i = 0u; i < 4u; i++) ap[i] = x[i];
++    \\for (uint i = 0u; i < 8u; i++) bp[i] = x[i];
++    \\op.run(left, right, cT);
++    \\y[lane] = cT[0];
++;
 +pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
 +pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
 +pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
@@ -2517,21 +2729,27 @@ index 0000000..b21aed0
 +    \\}
 +;
 diff --git a/src/sushi/exl3/linear.zig b/src/sushi/exl3/linear.zig
-index 6ca4a8e..1252aa5 100644
+index 6ca4a8e..853d79d 100644
 --- a/src/sushi/exl3/linear.zig
 +++ b/src/sushi/exl3/linear.zig
-@@ -87,6 +87,9 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
-     for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
-     const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
-     defer _ = mlx.mlx_array_free(slots);
+@@ -81,11 +81,10 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
+     kernels.setDecodeParams(dec);
+     if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
+         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
+-    const alloc = std.heap.page_allocator;
+-    const ids = try alloc.alloc(u32, groups * rows);
+-    defer alloc.free(ids);
+-    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
+-    const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
 +    if ((force_arm orelse .gemm) == .gemm) {
-+        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh, slots)) |out| return out;
++        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh)) |out| return out;
 +    }
++    const slots = try kernels.contiguousSlots(groups, rows);
+     defer _ = mlx.mlx_array_free(slots);
      const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
      defer _ = mlx.mlx_array_free(prepared);
-     const inner = if ((force_arm orelse .gemm) == .gemm) blk: {
 diff --git a/src/sushi/exl3/rate_groups.zig b/src/sushi/exl3/rate_groups.zig
-index dd49294..ff07b87 100644
+index dd49294..f76ec02 100644
 --- a/src/sushi/exl3/rate_groups.zig
 +++ b/src/sushi/exl3/rate_groups.zig
 @@ -811,7 +811,7 @@ const FuseKey = struct {
@@ -2774,7 +2992,7 @@ index dd49294..ff07b87 100644
      defer _ = mlx.mlx_array_free(zeros);
 -    const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
 +    const int8 = useRoutedI8: {
-+        if (!rb.tile_major or !kernels.int8Requested("SUSHI_EXL3_INT8_MOE") or !kernels.gemmNaxOn() or kernels.gemmWindowRows() > 64) break :useRoutedI8 false;
++        if (!rb.tile_major or !kernels.int8Requested("SUSHI_EXL3_INT8_MOE") or !kernels.int8NaxOn() or kernels.gemmWindowRows() > 64) break :useRoutedI8 false;
 +        for (rb.rates[0..rb.count]) |rates| {
 +            for (rates) |nwords| {
 +                if (exl3.int8WeightScale(routed_dec, try kernels.packedRate(@intCast(nwords))) == null) break :useRoutedI8 false;

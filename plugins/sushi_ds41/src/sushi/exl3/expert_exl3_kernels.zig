@@ -1559,6 +1559,54 @@ pub fn int8Requested(comptime name: [:0]const u8) bool {
 }
 
 pub const decoded_weight_limit: u64 = 128 << 20;
+/// Rows a bank needs before `denseI8` decodes its weight table: one tile of the dense kernel. A decode or verify
+/// forward keeps the FP16 path.
+pub const dense_i8_min_rows: u64 = src_i8.dense_i8_fused_tile.bm();
+
+var i8_nax_cached: ?bool = null;
+
+/// The INT8 kernels' gate: the FP16 NAX arm is on and one int8 MMA (`NAX_I8_PROBE_SOURCE`) compiled and summed right
+/// on this GPU, checked once.
+pub fn int8NaxOn() bool {
+    if (!gemmNaxOn()) return false;
+    if (i8_nax_cached) |v| return v;
+    const had_error = mlx.errorPending();
+    const ok = probeNaxI8() catch false;
+    mlx.dropLatchedErrorUnless(had_error);
+    if (!ok) log.info("[exl3-gemm] INT8 NAX declined (probe failed); the FP16 kernels serve prefill\n", .{});
+    i8_nax_cached = ok;
+    return ok;
+}
+
+fn probeNaxI8() !bool {
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const kernel = try getNamedKernel(&slot, "sushi_ds41_i8_nax_probe", &.{"x"}, &.{"y"}, src_i8.NAX_I8_PROBE_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{32}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
+    const ones: [8]u32 = @splat(0x01010101);
+    const x = mlx.mlx_array_new_data(&ones, &[_]c_int{ones.len}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(x);
+    const y = try applyUnary(mlx.gpuStream(), kernel, &.{x}, cfg);
+    defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_array_eval(y));
+    if (mlx.errorPending()) return false;
+    const got = mlx.mlx_array_data_int32(y) orelse return false;
+    for (got[0..32]) |v| if (v != 32) return false;
+    return true;
+}
+
+/// `[groups * rows]` bank ids, row r in bank `r / rows`: the order a dense projection's rows come in.
+pub fn contiguousSlots(groups: usize, rows: usize) !mlx.mlx_array {
+    const alloc = std.heap.page_allocator;
+    const ids = try alloc.alloc(u32, groups * rows);
+    defer alloc.free(ids);
+    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
+    return mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
+}
 
 fn i8TrellisDims(trellis: mlx.mlx_array) !struct { idim: c_int, odim: c_int } {
     const ts = mlx.getShape(trellis);
@@ -1573,22 +1621,27 @@ fn i8ArrayFits(arr: mlx.mlx_array, shape: []const c_int, dtype: mlx.mlx_dtype) b
     return mlx.mlx_array_dtype(arr) == dtype and std.mem.eql(c_int, mlx.getShape(arr), shape);
 }
 
-pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array) !?mlx.mlx_array {
-    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL") or !gemmNaxOn()) return null;
+/// `x` `[groups * rows, in]`, bank g's rows contiguous, through the bank's weights decoded once to INT8: null when the
+/// INT8 path is off or declines the shape, so the caller runs the FP16 GEMM.
+pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array) !?mlx.mlx_array {
+    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL")) return null;
     const dims = try i8TrellisDims(trellis);
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
     const idim = dims.idim;
     const odim = dims.odim;
-    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim or
-        !i8ArrayFits(slots, &.{sh[0]}, .uint32)) return error.BadExl3Shape;
+    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim) return error.BadExl3Shape;
+    const rows = @divExact(sh[0], ts[0]);
     const dt = mlx.mlx_array_dtype(x);
-    if ((dt != .float16 and dt != .bfloat16 and dt != .float32) or
+    if (rows < @as(c_int, @intCast(dense_i8_min_rows)) or (dt != .float16 and dt != .bfloat16 and dt != .float32) or
         !i8ArrayFits(suh, &.{ ts[0], idim }, .float16) or !i8ArrayFits(svh, &.{ ts[0], odim }, .float16) or
         @rem(idim, 128) != 0 or @rem(odim, 128) != 0) return null;
     if (@as(u64, @intCast(ts[0])) *| @as(u64, @intCast(idim)) *| @as(u64, @intCast(odim)) > decoded_weight_limit) return null;
     const rate = try packedRate(ts[3]);
     const inv_sw_h_bits = exl3.int8WeightScale(active_decode, rate) orelse return null;
+    if (!int8NaxOn()) return null;
+    const slots = try contiguousSlots(@intCast(ts[0]), @intCast(rows));
+    defer _ = mlx.mlx_array_free(slots);
     var prepared = try prepareIndexedI8(s, x, suh, slots);
     defer prepared.deinit();
 
@@ -1609,7 +1662,7 @@ pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh:
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fc, "OutT", dt));
     inline for (.{ "IDIM", "ODIM", "INV_SW_H" }, .{ idim, odim, inv_sw_h_bits }) |key, v|
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fc, key, v));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(@divExact(sh[0], ts[0])), ts[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(rows), ts[0]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fc, 128, 1, 1));
     return try applyUnary(s, fused, &.{ prepared.q, prepared.scales, w, svh }, fc);
 }

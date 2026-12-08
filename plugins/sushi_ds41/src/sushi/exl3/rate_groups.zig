@@ -2202,7 +2202,7 @@ pub fn moePrefillSharedFusedTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const R
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
     const int8 = useRoutedI8: {
-        if (!rb.tile_major or !kernels.int8Requested("SUSHI_EXL3_INT8_MOE") or !kernels.gemmNaxOn() or kernels.gemmWindowRows() > 64) break :useRoutedI8 false;
+        if (!rb.tile_major or !kernels.int8Requested("SUSHI_EXL3_INT8_MOE") or !kernels.int8NaxOn() or kernels.gemmWindowRows() > 64) break :useRoutedI8 false;
         for (rb.rates[0..rb.count]) |rates| {
             for (rates) |nwords| {
                 if (exl3.int8WeightScale(routed_dec, try kernels.packedRate(@intCast(nwords))) == null) break :useRoutedI8 false;

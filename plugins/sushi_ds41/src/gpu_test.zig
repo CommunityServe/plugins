@@ -207,3 +207,143 @@ test "sushi_ds41 gpu: KT32 attention with inline and hoisted FP4 matches unpacke
         try expectNearPeak(try sc_mod.hostF32(want), try sc_mod.hostF32(got), @floatCast(kernels.attn_nax_bar));
     }
 }
+
+test "sushi_ds41 gpu: packed attention refuses a malformed store, query or pick list before either arm launches" {
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const q = try sc.zeros(&.{ 2, 16, 256 }, .bfloat16);
+    const keys = try sc.zeros(&.{ 2, 256 }, .bfloat16);
+    const sink = try sc.zeros(&.{ 16, 1 }, .bfloat16);
+    const codes = try sc.zeros(&.{ 4, 128 }, .uint8);
+    const scales = try sc.zeros(&.{ 4, 16 }, .uint8);
+    const picks = try sc.zeros(&.{ 2, 8 }, .int32);
+    const Case = struct { q: A, codes: A, scales: A, mode: @import("sushi/dsv41/dsv41_qat.zig").Qat = .fp4_e4m3, picks: A };
+    const cases = [_]Case{
+        .{ .q = q, .codes = codes, .scales = try sc.zeros(&.{ 4, 4 }, .uint8), .picks = picks },
+        .{ .q = q, .codes = codes, .scales = try sc.zeros(&.{ 4, 16 }, .float32), .picks = picks },
+        .{ .q = q, .codes = try sc.zeros(&.{ 4, 128 }, .bfloat16), .scales = scales, .picks = picks },
+        .{ .q = q, .codes = codes, .scales = scales, .mode = .fp8_ue8m0, .picks = picks },
+        .{ .q = try sc.zeros(&.{ 2, 256 }, .bfloat16), .codes = codes, .scales = scales, .picks = picks },
+        .{ .q = q, .codes = try sc.zeros(&.{512}, .uint8), .scales = scales, .picks = picks },
+        .{ .q = q, .codes = codes, .scales = scales, .picks = try sc.zeros(&.{16}, .int32) },
+        .{ .q = q, .codes = codes, .scales = scales, .picks = try sc.zeros(&.{ 1, 8 }, .int32) },
+    };
+    for (cases) |c| for ([_]bool{ false, true }) |nax| {
+        try std.testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, c.q, keys, 0, 128, c.codes, c.scales, c.mode, 16, c.picks, 1, .float32, null, nax));
+    };
+}
+
+test "sushi_ds41 gpu: KT32 attention at the release head (D 512, E4M3 groups of 16, epilogue) matches the SIMD arm inline and hoisted" {
+    const h = 64;
+    const d = 512;
+    const rd = 64;
+    const og = 8;
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null or !kernels.attnNaxFits(h, d) or !kernels.attnEpilogueFits(h, d, og)) return error.SkipZigTest;
+    const qat = @import("sushi/dsv41/dsv41_qat.zig");
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const rows = 32;
+    const wp = 40;
+    const nc = 40;
+    const K = 48;
+    const q = try randn(&sc, &.{ rows, h, d }, 91, .bfloat16);
+    const keys = try randn(&sc, &.{ wp + rows, d }, 92, .bfloat16);
+    const sink = try randn(&sc, &.{ h, 1 }, 93, .bfloat16);
+    const pk = try qat.packFp4(&sc, try randn(&sc, &.{ nc, d }, 94, .bfloat16), .fp4_e4m3, 16);
+    var f: [rd / 2]f32 = undefined;
+    qat.invFreqs(&f, rd, 65536, 160000, 16, 32, 1);
+    const epi: kernels.Epilogue = .{ .freqs = try sc.floats(&f, &.{rd / 2}), .rd = rd, .pos0 = 30720, .qat = true, .og = og };
+    var ids: [rows * K]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = if (i % 5 == 3) -1 else @intCast((i * 7) % nc);
+    const scale: f32 = 1.0 / @sqrt(@as(f32, d));
+    // 32 rows read the hoisted table (32 x 48 picks >= 4 x 40 rows); 4 decode the store inside the kernel.
+    for ([_]usize{ rows, 4 }) |n| {
+        const qn = try sc.slice(q, 0, 0, n);
+        const picks = try sc.ints(ids[0 .. n * K], &.{ ci(n), K });
+        const want = try kernels.attnFusedPacked(&sc, sink, qn, keys, wp, 128, pk.codes, pk.scales, .fp4_e4m3, 16, picks, scale, .bfloat16, epi, false);
+        const got = try kernels.attnFusedPacked(&sc, sink, qn, keys, wp, 128, pk.codes, pk.scales, .fp4_e4m3, 16, picks, scale, .bfloat16, epi, true);
+        try expectNearPeak(try sc_mod.hostF32(try sc.astype(want, .float32)), try sc_mod.hostF32(try sc.astype(got, .float32)), @floatCast(kernels.attn_nax_bar * 5000));
+    }
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn randomTrellis(sc: *Scope, shape: [4]c_int, seed: u64) !A {
+    const words = try std.testing.allocator.alloc(u16, @intCast(shape[0] * shape[1] * shape[2] * shape[3]));
+    defer std.testing.allocator.free(words);
+    var prng = std.Random.DefaultPrng.init(seed);
+    for (words) |*w| w.* = prng.random().int(u16);
+    return sc.keep(mlx.mlx_array_new_data(words.ptr, &shape, 4, .uint16));
+}
+
+test "sushi_ds41 gpu: INT8 dense prefill matches the FP16 GEMM on a grouped projection" {
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
+    const exl3 = @import("sushi_exl3");
+    if (!exl3.kernels.int8NaxOn()) return error.SkipZigTest;
+    exl3.kernels.setDecodeParams(.mul1);
+    defer exl3.kernels.setDecodeParams(.mul1);
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const groups = 2;
+    const rows = 48;
+    const in = 256;
+    const out = 384;
+    const p: exl3.Proj = .{
+        .trellis = try randomTrellis(&sc, .{ groups, in / 16, out / 16, 32 }, 0xd1),
+        .suh = try sc.astype(try randn(&sc, &.{ groups, in }, 0xd2, .float32), .float16),
+        .svh = try sc.astype(try randn(&sc, &.{ groups, out }, 0xd3, .float32), .float16),
+    };
+    const x = try randn(&sc, &.{ groups * rows, in }, 0xd4, .bfloat16);
+    _ = unsetenv("SUSHI_EXL3_INT8_PREFILL");
+    const want = try sc.keep(try exl3.linear.linearGrouped(sc.s, try sc.reshape(x, &.{ groups, rows, in }), p, .mul1));
+    _ = setenv("SUSHI_EXL3_INT8_PREFILL", "1", 1);
+    defer _ = unsetenv("SUSHI_EXL3_INT8_PREFILL");
+    const got = try sc.keep((try exl3.kernels.denseI8(sc.s, x, p.trellis, p.suh, p.svh)) orelse return error.TestUnexpectedResult);
+    try expectNearPeak(try sc_mod.hostF32(try sc.astype(want, .float32)), try sc_mod.hostF32(try sc.astype(got, .float32)), 0.05);
+}
+
+test "sushi_ds41 gpu: INT8 routed prefill matches the FP16 sorted GEMM on the same quantized rows" {
+    if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
+    const exl3 = @import("sushi_exl3");
+    if (!exl3.kernels.int8NaxOn()) return error.SkipZigTest;
+    exl3.kernels.setDecodeParams(.mul1);
+    defer exl3.kernels.setDecodeParams(.mul1);
+    var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const experts = 3;
+    const per = 40;
+    const rows = experts * per;
+    const in = 256;
+    const out = 128;
+    const win = 32;
+    const t = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xe1);
+    const r = prng.random();
+    const xq = try t.alloc(i8, rows * in);
+    defer t.free(xq);
+    const xs = try t.alloc(f32, rows * in / 128);
+    defer t.free(xs);
+    const xf = try t.alloc(f32, rows * in);
+    defer t.free(xf);
+    const eids = try t.alloc(u32, rows);
+    defer t.free(eids);
+    for (xs) |*v| v.* = 0.01 + 0.01 * r.float(f32);
+    for (xq, xf, 0..) |*q, *v, i| {
+        q.* = r.intRangeAtMost(i8, -127, 127);
+        v.* = @as(f32, @floatFromInt(q.*)) * xs[i / 128];
+    }
+    for (eids, 0..) |*e, i| e.* = @intCast(i / per);
+    const trellis = try randomTrellis(&sc, .{ experts, in / 16, out / 16, 32 }, 0xe2);
+    const tab = try exl3.linear.windowTable(experts, per, win);
+    _ = try sc.keep(tab.starts);
+    _ = try sc.keep(tab.nlives);
+    const ids = try sc.keep(mlx.mlx_array_new_data(eids.ptr, &[_]c_int{rows}, 1, .uint32));
+    const x16 = try sc.astype(try sc.floats(xf, &.{ rows, in }), .float16);
+    const want = try sc.keep(try exl3.kernels.innerGemmSortedTableOrdered(sc.s, x16, trellis, ids, win, true, tab, .tile_major));
+    const x8 = try sc.keep(mlx.mlx_array_new_data(xq.ptr, &[_]c_int{ rows, in }, 2, .int8));
+    const scl = try sc.floats(xs, &.{ rows, in / 128 });
+    const got = try sc.keep(try exl3.kernels.routedI8(sc.s, x8, scl, trellis, ids, win, tab));
+    try expectNearPeak(try sc_mod.hostF32(try sc.astype(want, .float32)), try sc_mod.hostF32(try sc.astype(got, .float32)), 0.05);
+}

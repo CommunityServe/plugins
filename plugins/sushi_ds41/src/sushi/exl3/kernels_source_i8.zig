@@ -338,6 +338,22 @@ pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
         \\}
     );
 }
+/// One `16x32x32` int8 MMA in one SIMD group, every input byte 1 (`x` holds `0x01010101` words): each lane's first
+/// accumulator must come back 32. The INT8 kernels run only after it compiles and does.
+pub const NAX_I8_PROBE_SOURCE: [:0]const u8 =
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\matmul2d<desc, execution_simdgroup> op;
+    \\auto left = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\auto right = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\auto cT = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\thread uint *ap = (thread uint *)&left;
+    \\thread uint *bp = (thread uint *)&right;
+    \\for (uint i = 0u; i < 4u; i++) ap[i] = x[i];
+    \\for (uint i = 0u; i < 8u; i++) bp[i] = x[i];
+    \\op.run(left, right, cT);
+    \\y[lane] = cT[0];
+;
 pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
 pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
 pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =

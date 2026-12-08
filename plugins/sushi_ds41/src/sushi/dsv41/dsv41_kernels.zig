@@ -2007,10 +2007,10 @@ fn useKt32(q: A) bool {
 /// `scales` `[rows, D / group]` (`qat_mod.packFp4`'s form), `topk` the ids into them. Each row is decoded as
 /// `qat_mod.unpackFp4` does, so the heads are the bytes `attnFused` gives for the unpacked rows.
 pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, scale: f32, out_dt: mlx.mlx_dtype, epi: ?Epilogue, nax: bool) !A {
+    try checkPackedAttn(q, codes, scales, mode, group, topk, epi);
     const d = dim(q, 2);
     const nc = dim(codes, 0);
     const n = dim(topk, 1);
-    if (group % 8 != 0 or dim(codes, 1) * 2 != d) return error.TensorShape;
     const kt32 = nax and useKt32(q) and (group == 16 or group == 32);
     if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= dequant_table_max_rows and dim(q, 0) * n >= 4 * nc) {
         const table = try dequantCompFp4(sc, codes, scales, d, group, mode, .bfloat16);
@@ -2019,6 +2019,18 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const keys = try sc.astype(keys_w, mlx.mlx_array_dtype(q));
     const extra = [_]Tmpl{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = qat_mod.packMode(mode) } };
     return attnFusedLaunch(sc, if (kt32) &attn_nax_fp4_kt32_def else if (nax) &attn_nax_fp4_def else &attn_fused_fp4_def, sink, q, keys, &.{ codes, scales }, wp, window, dim(topk, 1), dim(codes, 0), try sc.astype(topk, .int32), scale, out_dt, &extra, epi);
+}
+
+/// `attnFusedPacked`'s operands as both its arms read them: an FP4 store of `uint8` codes `[nc, D / 2]` and scales
+/// `[nc, D / group]`, and at least one `topk` row for each query row.
+fn checkPackedAttn(q: A, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, epi: ?Epilogue) !void {
+    if (mlx.getShape(q).len != 3 or mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or mlx.getShape(topk).len != 2 or
+        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
+    const d = dim(q, 2);
+    const nc = dim(codes, 0);
+    if (d == 0 or group == 0 or group % 8 != 0 or d % group != 0 or dim(codes, 1) * 2 != d or
+        dim(scales, 0) != nc or dim(scales, 1) != d / group or dim(topk, 0) < dim(q, 0)) return error.TensorShape;
+    if (epi) |e| if (e.og == 0 or (dim(q, 1) * d) % e.og != 0 or e.rd > d) return error.TensorShape;
 }
 
 /// `comp`: the picked rows' arrays, as `def` takes them; `picks`: `topk` as int32, none without picks.
@@ -2113,12 +2125,19 @@ fn attnNaxTrial(a: std.mem.Allocator, h: usize, d: usize, rd: usize, og: usize, 
     qat_mod.invFreqs(f[0 .. rd / 2], rd, 65536, 160000, 16, 32, 1);
     const freqs = try sc.floats(f[0 .. rd / 2], &.{ci(rd / 2)});
     const epi: Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 30720, .qat = true, .og = og };
-    var packed_heads: [2][]const f32 = undefined;
-    for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
-        const y = try attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, nax);
-        out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
+    // All L rows take the hoisted table; the first `inline_rows` decode the store inside the kernel.
+    const inline_rows = 4;
+    for ([_]usize{ L, inline_rows }) |rows| {
+        const qr = try sc.slice(q, 0, 0, rows);
+        const tr = try sc.slice(topk, 0, 0, rows);
+        var packed_heads: [2][]const f32 = undefined;
+        for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
+            const y = try attnFusedPacked(&sc, sink, qr, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, tr, scale, .bfloat16, epi, nax);
+            out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
+        }
+        if (!(maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000)) return false;
     }
-    return maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000;
+    return true;
 }
 
 // ── indexer ──────────────────────────────────────────────────────────────
@@ -3457,8 +3476,11 @@ pub fn hcNorm(sc: *Scope, z: A, x: A, cpre: A, norm_w: A, iters: usize, eps: A) 
 var hc_expand_tf32 = false;
 var hc_expand_fp32 = false;
 
-pub fn hcExpandProbed() bool {
-    return hc_expand_tf32;
+/// The arm `hcExpandFused` serves with, null while the op chain serves every expand.
+pub fn hcExpandArm() ?[]const u8 {
+    if (hc_expand_tf32) return "tf32";
+    if (hc_expand_fp32) return "fp32";
+    return null;
 }
 
 pub fn hcExpandServes(x: A) bool {
@@ -4986,7 +5008,7 @@ test "dsv41 hc expand: a thread an element writes the bytes of a thread a column
             const post = try randn(&cs, &.{ L, 4 }, .float32, 193, 0.7);
             const comb = try randn(&cs, &.{ L, 4, 4 }, .float32, 194, 0.5);
             const want = try hostOf(&cs, try hcExpandPerColumn(&cs, x, y, post, comb));
-            const got = try hostOf(&cs, try hcExpandFused(&cs, x, y, post, comb));
+            const got = try hostOf(&cs, try hcExpandLaunch(&cs, x, y, post, comb, true));
             try expectBitEqual("hc expand grid", got, want);
         }
     };
