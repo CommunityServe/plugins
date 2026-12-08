@@ -292,29 +292,8 @@ const ERGO_QKV_PREP_SOURCE: [:0]const u8 =
 
 const QkvPrepKey = struct { hq: c_int, hkv: c_int, s: c_int, rope: bool, gscale: bool };
 
-const QkvPrepCfgCache = struct {
-    const cap = 32;
-    keys: [cap]?QkvPrepKey = @splat(null),
-    cfgs: [cap]mlx.mlx_fast_metal_kernel_config = undefined,
-    next: usize = 0,
-
-    fn get(self: *const QkvPrepCfgCache, key: QkvPrepKey) ?mlx.mlx_fast_metal_kernel_config {
-        for (self.keys, 0..) |k, i| {
-            if (k) |v| if (std.meta.eql(v, key)) return self.cfgs[i];
-        }
-        return null;
-    }
-
-    fn put(self: *QkvPrepCfgCache, key: QkvPrepKey, cfg: mlx.mlx_fast_metal_kernel_config) void {
-        if (self.keys[self.next] != null) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfgs[self.next]);
-        self.keys[self.next] = key;
-        self.cfgs[self.next] = cfg;
-        self.next = (self.next + 1) % cap;
-    }
-};
-
 var qkv_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var qkv_prep_cfgs: QkvPrepCfgCache = .{};
+var qkv_prep_cfgs: sushi_exl3.kernels.CfgCache(QkvPrepKey, 32) = .{};
 
 fn ergoQkvPrepFused(
     g: *Graph,

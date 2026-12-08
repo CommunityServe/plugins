@@ -1844,7 +1844,7 @@ fn t1Step(c: T1Ctx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!mlx.
     const mid = try kernels.downLanePrepare(s, gu[0], gu[1], a[4], a[4], a[5], slots, T1_INTER, T1_TOPK, 10);
     if (c.upto == 3) return mid;
     defer _ = mlx.mlx_array_free(mid);
-    const down = try kernels.downLaneCoopWith(s, mid, a[2], slots, !kernels.one_row_coop_off);
+    const down = try kernels.downLaneCoopOrdered(s, mid, a[2], slots, if (kernels.one_row_coop_off) .lane_coop else .one_row);
     if (c.upto == 4) return down;
     defer _ = mlx.mlx_array_free(down);
     return kernels.downFinishReduceWithShared(s, down, a[6], slots, a[9], T1_HIDDEN, 1, T1_TOPK, .bfloat16, c.shared, null, true);
@@ -1882,7 +1882,7 @@ fn t1SameBytes(run: *report.Run, s: mlx.mlx_stream, f: *const kernels.MimoMoeFix
         defer _ = mlx.mlx_array_free(gu[1]);
         const mid = try kernels.downLanePrepare(s, gu[0], gu[1], a[4], a[4], a[5], slots, T1_INTER, T1_TOPK, 10);
         defer _ = mlx.mlx_array_free(mid);
-        const down = try kernels.downLaneCoopWith(s, mid, a[2], slots, !off);
+        const down = try kernels.downLaneCoopOrdered(s, mid, a[2], slots, if (off) .lane_coop else .one_row);
         defer _ = mlx.mlx_array_free(down);
         const got = [3]mlx.mlx_array{ gu[0], gu[1], down };
         for (got, 0..) |g, k| {

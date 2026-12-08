@@ -5,6 +5,7 @@ const io_util = @import("mlx_host").io_util;
 const exl3 = @import("expert_exl3.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernel_src = @import("kernel_source.zig");
+pub const CfgCache = kernel_src.CfgCache;
 const project_rows = @import("project_rows.zig");
 const sorted_windows = @import("sorted_windows.zig");
 
