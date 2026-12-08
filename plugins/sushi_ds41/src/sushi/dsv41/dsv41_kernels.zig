@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const nax_gate = @import("../nax_gate.zig");
+const dequant_table_max_rows = @import("dsv41_config.zig").dequant_table_max_rows;
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -2011,7 +2012,7 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const n = dim(topk, 1);
     if (group % 8 != 0 or dim(codes, 1) * 2 != d) return error.TensorShape;
     const kt32 = nax and useKt32(q) and (group == 16 or group == 32);
-    if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= 131072 and dim(q, 0) * n >= 4 * nc) {
+    if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= dequant_table_max_rows and dim(q, 0) * n >= 4 * nc) {
         const table = try dequantCompFp4(sc, codes, scales, d, group, mode, .bfloat16);
         return attnFused(sc, sink, q, keys_w, wp, window, table, topk, scale, out_dt, epi, true);
     }

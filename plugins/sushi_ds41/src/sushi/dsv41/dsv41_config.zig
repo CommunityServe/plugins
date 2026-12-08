@@ -13,6 +13,8 @@ pub const max_block = 16;
 /// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
 /// still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
+/// Most compressed rows the wide prefill dequantizes into one bf16 table before attention; the cap bills it.
+pub const dequant_table_max_rows = 131072;
 
 pub const Engram = struct {
     n: u32 = 0,
@@ -229,7 +231,7 @@ pub const Config = struct {
         const ctx = @max(seq, 1);
         const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
         const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
-        const dequant_bytes = if (rows > narrow_rows) @min(ctx, 131072) *| self.head_dim *| act_bytes else 0;
+        const dequant_bytes = if (rows > narrow_rows) @min(ctx, dequant_table_max_rows) *| self.head_dim *| act_bytes else 0;
         const dense_bytes: u64 = if (sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) sushi_exl3.kernels.decoded_weight_limit else 0;
         return (by_rows +| growth +| dequant_bytes +| dense_bytes) *| 5 / 4 +| cap_slack_bytes;
     }
