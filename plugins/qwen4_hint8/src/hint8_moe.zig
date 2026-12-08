@@ -1361,9 +1361,10 @@ fn forwardRoutedHint4lWithShared(
 
                 var ind_sl = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(ind_sl);
-                try mlx.check(mlx.mlx_slice(&ind_sl, inds, &[_]c_int{ tok_off, 0 }, 2, &[_]c_int{ tok_off + c_len, topk }, 2, &st2, 2, s));
-                const inds_c = try flattenIndsU32(ind_sl, c_pairs, s);
+                try mlx.check(mlx.mlx_slice(&ind_sl, inds_u32, &[_]c_int{tok_off * topk}, 1, &[_]c_int{(tok_off + c_len) * topk}, 1, &[_]c_int{1}, 1, s));
+                var inds_c = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(inds_c);
+                try mlx.check(mlx.mlx_contiguous(&inds_c, ind_sl, false, s));
 
                 var sc_sl = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(sc_sl);

@@ -9235,10 +9235,6 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
     defer cmm.freeArr(&hist_k_pw);
     var hist_v_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{ .ctx = null };
     defer cmm.freeArr(&hist_v_pw);
-    var g_arr_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{2 * ratio}, .int32, s) else .{ .ctx = null };
-    defer cmm.freeArr(&g_arr_pw);
-    var v_arr_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{2 * ratio}, .int32, s) else .{ .ctx = null };
-    defer cmm.freeArr(&v_arr_pw);
 
     const fuse_qsa = qsaFuseDecEnabled();
     const fast_gdn = gdnStateFastCommitEnabled();
@@ -9423,9 +9419,15 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             ev_buf[ev_n] = top_blk;
             ev_n += 1;
 
-            if (fuse_qsa) {
+            if (fuse_qsa and m_w <= 8) {
                 const cand_raw = try zeroArrMtp(&[_]c_int{ 1, 2 * ratio, idx_hd }, .bfloat16, s);
                 owned_buf[owned_n] = cand_raw;
+                owned_n += 1;
+                const g_arr_pw = try zeroArrMtp(&[_]c_int{2 * m_w * ratio}, .int32, s);
+                owned_buf[owned_n] = g_arr_pw;
+                owned_n += 1;
+                const v_arr_pw = try zeroArrMtp(&[_]c_int{2 * m_w}, .int32, s);
+                owned_buf[owned_n] = v_arr_pw;
                 owned_n += 1;
                 const sc_ex = try tnx.qsa.qsaScoreDecodeWithExtra(q_idx_pw, pv_hist_pw, null, cand_raw, aw.idx_k_norm, g_arr_pw, v_arr_pw, m_w, 64, 2, ratio, 0, rope_dims, 64 * ratio, c.rope_theta, c.rms_norm_eps, s);
                 owned_buf[owned_n] = sc_ex;

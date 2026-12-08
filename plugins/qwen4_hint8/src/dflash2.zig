@@ -1958,7 +1958,7 @@ pub const Dflash2State = struct {
         s: Stream,
     ) !struct { ids: Array, logprobs: Array, k: usize } {
         const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
-        if (q2HeadEnabled() and q2_draft_head != null and cfg.output_multiplier == 1.0 and cfg.logit_softcap == 0.0 and cfg.selector_top_k > 0 and cfg.selector_top_k <= 8) {
+        if (q2HeadEnabled() and q2_draft_head != null and cfg.output_multiplier == 1.0 and cfg.logit_softcap == 0.0 and cfg.selector_top_k > 0 and cfg.selector_top_k <= 32) {
             if (h8l.topKQ2G64RerankHint8(
                 draft_hidden,
                 q2_draft_head.?,
@@ -1978,23 +1978,23 @@ pub const Dflash2State = struct {
         const raw_logits = try h8l.matmul(draft_hidden, lm_head, null, s);
         defer _ = mlx.mlx_array_free(raw_logits);
 
-        var masked_logits = raw_logits;
-        var masked_owned = false;
-        defer if (masked_owned) {
-            _ = mlx.mlx_array_free(masked_logits);
+        var xformed_logits = raw_logits;
+        var xformed_owned = false;
+        defer if (xformed_owned) {
+            _ = mlx.mlx_array_free(xformed_logits);
         };
-        if (sm_opt) |sm| {
-            masked_logits = try applySuppressMask(raw_logits, sm, cfg.vocab_size, s);
-            masked_owned = true;
+        if (cfg.output_multiplier != 1.0 or cfg.logit_softcap > 0.0) {
+            xformed_logits = try applyLogitTransforms(raw_logits, cfg.output_multiplier, cfg.logit_softcap, s);
+            xformed_owned = true;
         }
 
-        var draft_logits = masked_logits;
+        var draft_logits = xformed_logits;
         var draft_logits_owned = false;
         defer if (draft_logits_owned) {
             _ = mlx.mlx_array_free(draft_logits);
         };
-        if (cfg.output_multiplier != 1.0 or cfg.logit_softcap > 0.0) {
-            draft_logits = try applyLogitTransforms(masked_logits, cfg.output_multiplier, cfg.logit_softcap, s);
+        if (sm_opt) |sm| {
+            draft_logits = try applySuppressMask(xformed_logits, sm, cfg.vocab_size, s);
             draft_logits_owned = true;
         }
 
@@ -3525,10 +3525,11 @@ const DFLASH_GREEDY_SELECT_SOURCE: [*:0]const u8 =
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (tid == 0) {
     \\    int best_j = 0;
-    \\    float best_sc = scores[0];
-    \\    for (int j = 1; j < K; ++j) {
-    \\      if (scores[j] > best_sc) {
-    \\        best_sc = scores[j];
+    \\    float best_sc = -INFINITY;
+    \\    for (int j = 0; j < K; ++j) {
+    \\      const float sc = scores[j];
+    \\      if (metal::isfinite(sc) && sc > best_sc) {
+    \\        best_sc = sc;
     \\        best_j = j;
     \\      }
     \\    }
@@ -4051,21 +4052,28 @@ const DFLASH_EDGES_PROBS_SOURCE: [*:0]const u8 =
     \\  if (lane == 0) sc[j] = unary[t * K + j] + edge;
     \\}
     \\if (lane == 0) {
-    \\  float m_val = sc[0];
-    \\  for (int j = 1; j < K; ++j) m_val = max(m_val, sc[j]);
+    \\  float m_val = -INFINITY;
+    \\  for (int j = 0; j < K; ++j) {
+    \\    const float c = sc[j];
+    \\    if (metal::isfinite(c) && c > m_val) m_val = c;
+    \\  }
     \\  if (!metal::isfinite(m_val) || m_val <= -1e30f) {
     \\    for (int j = 0; j < K; ++j) probs[out_base + j] = 0.0f;
     \\  } else {
     \\    float sum_e = 0.0f;
     \\    for (int j = 0; j < K; ++j) {
-    \\      const float e = metal::exp(sc[j] - m_val);
+    \\      const float c = sc[j];
+    \\      const float e = metal::isfinite(c) ? metal::exp(c - m_val) : 0.0f;
     \\      sc[j] = e;
     \\      sum_e += e;
     \\    }
     \\    float mass = 1.0f;
     \\    if (TRUE_MASS != 0) {
     \\      float um = 0.0f;
-    \\      for (int j = 0; j < K; ++j) um += metal::exp(unary[t * K + j]);
+    \\      for (int j = 0; j < K; ++j) {
+    \\        const float u = unary[t * K + j];
+    \\        if (metal::isfinite(u)) um += metal::exp(u);
+    \\      }
     \\      mass = min(1.0f, um);
     \\    }
     \\    const float inv_s = (sum_e > 0.0f && metal::isfinite(sum_e)) ? (mass / sum_e) : 0.0f;
@@ -4663,9 +4671,11 @@ fn greedyDraftNoSelector(
     s: Stream,
 ) !Array {
     const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
-    if (q2_draft_head) |q2w| {
-        if (try h8l.greedyArgmaxQ2G64RerankHint8(draft_hidden, q2w, lm_head, @intCast(vocab), sm_opt, s)) |picks| {
-            return picks;
+    if (q2HeadEnabled()) {
+        if (q2_draft_head) |q2w| {
+            if (try h8l.greedyArgmaxQ2G64RerankHint8(draft_hidden, q2w, lm_head, @intCast(vocab), sm_opt, s)) |picks| {
+                return picks;
+            }
         }
     }
     if (try h8l.greedyArgmaxHint8(draft_hidden, lm_head, sm_opt, s)) |picks| {
@@ -4989,7 +4999,7 @@ pub fn decodeSelectorLattice(
             for (0..k) |j| {
                 const edge_v = if (t == 0) e0[j] else edges[(t - 1) * k * k + prev_idx * k + j];
                 const sc = unary[t * k + j] + edge_v;
-                if (j == 0 or sc > best_sc) {
+                if (std.math.isFinite(sc) and sc > best_sc) {
                     best_sc = sc;
                     best_j = j;
                 }
@@ -5010,10 +5020,10 @@ pub fn decodeSelectorLattice(
         const edge_base = (t - 1) * k * k;
         for (0..k) |j| {
             var best_prev: usize = 0;
-            var best_val: f32 = dp[t - 1][0] + edges[edge_base + j];
-            for (1..k) |i| {
+            var best_val: f32 = -std.math.inf(f32);
+            for (0..k) |i| {
                 const v = dp[t - 1][i] + edges[edge_base + i * k + j];
-                if (v > best_val) {
+                if (std.math.isFinite(v) and v > best_val) {
                     best_val = v;
                     best_prev = i;
                 }
@@ -5024,8 +5034,13 @@ pub fn decodeSelectorLattice(
     }
 
     var cur_j: usize = 0;
-    for (1..k) |j| {
-        if (dp[m - 1][j] > dp[m - 1][cur_j]) cur_j = j;
+    var best_end: f32 = -std.math.inf(f32);
+    for (0..k) |j| {
+        const sc = dp[m - 1][j];
+        if (std.math.isFinite(sc) and sc > best_end) {
+            best_end = sc;
+            cur_j = j;
+        }
     }
     var rev_t: usize = m;
     while (rev_t > 0) {
