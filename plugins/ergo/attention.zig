@@ -11,6 +11,7 @@ const ops = kit.mlx_ops;
 const sdpa = kit.blocks.attention.sdpa;
 const kvq = kit.blocks.attention.kv_quant_attn;
 const sup = @import("support.zig");
+const untrusted = @import("untrusted.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -59,7 +60,7 @@ pub const Attention = struct {
         var q: Array = undefined;
         var k: Array = undefined;
         var v: Array = undefined;
-        if (sup.fusedGlueEnabled() and w.head_dim == 128 and dt == .bfloat16 and mlx.streamIsGpu(g.s)) {
+        if (sup.fusedGlueEnabled() and w.head_dim == 128 and dt == .bfloat16 and ops.dtype(qkv_raw) == .bfloat16 and mlx.streamIsGpu(g.s)) {
             const use_rope = !w.global;
             const use_gscale = w.global and w.global_qk_scale != 1.0;
             const angles = if (use_rope)
@@ -168,13 +169,7 @@ pub const Attention = struct {
 /// Precomputes correctly-rounded f32 `inv_freq[k] = f32(1.0 / f32(pow(rope_base, 2*k / head_dim)))` widened to f64
 /// (`k in 0..head_dim/2`), matching `modeling_ergo.py`'s float32 `inv_freq` widened to float64 before `position_ids * inv_freq`.
 pub fn fillInvFreq(out: []f64, head_dim: u32, rope_base: f64) void {
-    const d_f: f64 = @floatFromInt(head_dim);
-    for (out, 0..) |*slot, k| {
-        const exp: f64 = @as(f64, @floatFromInt(2 * k)) / d_f;
-        const p32: f32 = @floatCast(std.math.pow(f64, rope_base, exp));
-        const inv32: f32 = 1.0 / p32;
-        slot.* = @as(f64, inv32);
-    }
+    for (out, 0..) |*slot, k| slot.* = untrusted.invFreq(head_dim, rope_base, k);
 }
 
 /// Builds `[1, 1, rows, head_dim/2]` FP32 `cos`/`sin` tables from FP64 angles (`f64 -> f32`, matching

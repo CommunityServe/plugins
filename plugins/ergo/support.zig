@@ -272,6 +272,22 @@ pub const Owned = struct {
     }
 };
 
+/// A floating dtype: the raw Metal kernels read these tensors as BF16, F16 or F32, so any other dtype would be read as
+/// garbage.
+pub fn expectFloatDtype(dt: mlx.mlx_dtype) !void {
+    switch (dt) {
+        .bfloat16, .float16, .float32 => {},
+        else => return error.InvalidTensorDtype,
+    }
+}
+
+/// `sh` is exactly `want` and `dt` is floating: the kernels index by the model's dimensions, so a tensor of another
+/// shape would be read out of bounds.
+pub fn expectFloat(sh: []const c_int, dt: mlx.mlx_dtype, want: []const c_int) !void {
+    if (!std.mem.eql(c_int, sh, want)) return error.InvalidTensorShape;
+    try expectFloatDtype(dt);
+}
+
 /// Minimal weight reader for Ergo's dense BF16/F32 tensors (`wqkv`, `wo`, `up`, `down`, norms, embed, head).
 pub const Reader = struct {
     src: *const quant_abi.Source,
@@ -307,12 +323,7 @@ pub const Reader = struct {
     fn denseRaw(r: *const Reader, key: []const u8, rows: u32, cols: u32) !Array {
         const raw = try r.need(key);
         errdefer _ = mlx.mlx_array_free(raw);
-        const sh = ops.shape(raw);
-        if (sh.len != 2 or sh[0] != @as(c_int, @intCast(rows)) or sh[1] != @as(c_int, @intCast(cols))) return error.InvalidTensorShape;
-        switch (ops.dtype(raw)) {
-            .bfloat16, .float16, .float32 => {},
-            else => return error.InvalidTensorDtype,
-        }
+        try expectFloat(ops.shape(raw), ops.dtype(raw), &.{ @intCast(rows), @intCast(cols) });
         return raw;
     }
 
@@ -550,3 +561,24 @@ pub const Reader = struct {
         return .{ .exl3 = try o.takeExl3Proj(g.escape(tr), g.escape(su), g.escape(sv)) };
     }
 };
+
+const testing = std.testing;
+
+test "ergo support: a residual scale is exactly [hidden] and floating" {
+    const hidden: c_int = 64;
+    try expectFloat(&.{hidden}, .bfloat16, &.{hidden});
+    try expectFloat(&.{hidden}, .float16, &.{hidden});
+    try expectFloat(&.{hidden}, .float32, &.{hidden});
+    // as many elements as hidden, in another shape
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ hidden, 1 }, .float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ hidden, 1, 1 }, .float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ 1, 1, 1, hidden }, .float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ 1, hidden }, .float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{hidden + 1}, .float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{}, .float32, &.{hidden}));
+    // the right shape, not a float
+    try testing.expectError(error.InvalidTensorDtype, expectFloat(&.{hidden}, .uint8, &.{hidden}));
+    try testing.expectError(error.InvalidTensorDtype, expectFloat(&.{hidden}, .uint16, &.{hidden}));
+    try testing.expectError(error.InvalidTensorDtype, expectFloatDtype(.int16));
+    try expectFloatDtype(.bfloat16);
+}

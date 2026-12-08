@@ -3,7 +3,9 @@
 //! checked here and the tests below run without the kit.
 //!
 //! - The shard's name comes from the pack's `model.safetensors.index.json`: a plain file name in the pack's folder (no
-//!   separator, no NUL, no `.` or `..`, `.safetensors`), never a path.
+//!   separator, no NUL, no `.` or `..`, `.safetensors`), never a path. When the index exists it decides alone: a bad
+//!   name, an unusable shard or no entry gives `null`, and `top.safetensors` / `model.safetensors` are tried only for a
+//!   pack with no index.
 //! - Every file opens relative to the pack's folder with `O_NOFOLLOW | O_NONBLOCK` and must be a regular file
 //!   (`fstat`), so a symlink does not leave the folder and a FIFO does not block the load.
 //! - The tensor must be F32 or BF16 of exactly `[vocab, hidden]`, and its bytes must lie inside the file.
@@ -12,6 +14,8 @@ const std = @import("std");
 
 const max_json_bytes: u64 = 64 * 1024 * 1024;
 const tensor_name = "tok_embeddings.weight";
+const index_name = "model.safetensors.index.json";
+const unindexed_shards = [_][]const u8{ "top.safetensors", "model.safetensors" };
 
 pub const DiskEmbed = struct {
     fd: std.c.fd_t = -1,
@@ -31,6 +35,7 @@ pub const DiskEmbed = struct {
     /// weight source instead). An error only for an allocation or a read that failed after the file opened.
     pub fn open(a: std.mem.Allocator, model_dir: []const u8, vocab: u32, hidden: u32) !?DiskEmbed {
         if (model_dir.len == 0 or vocab == 0 or hidden == 0) return null;
+        if (std.mem.indexOfScalar(u8, model_dir, 0) != null) return null;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const al = arena.allocator();
@@ -40,27 +45,24 @@ pub const DiskEmbed = struct {
         if (dir_fd < 0) return null;
         defer _ = std.c.close(dir_fd);
 
-        var indexed_shard: ?[]const u8 = null;
-        if (try readSmallFile(al, dir_fd, "model.safetensors.index.json")) |buf| {
-            indexed_shard = indexedShard(al, buf);
-        }
-
-        const candidates = [_]?[]const u8{ indexed_shard, "top.safetensors", "model.safetensors" };
-        for (candidates) |cand_opt| {
-            const cname = cand_opt orelse continue;
-            if (!isPlainShardName(cname)) continue;
-            const fd = openRegular(al, dir_fd, cname) orelse continue;
-            var keep = false;
-            defer if (!keep) {
-                _ = std.c.close(fd.fd);
-            };
-            const got = try layoutOfShard(al, fd.fd, fd.size, vocab, hidden);
-            if (got) |l| {
-                keep = true;
-                return .{ .fd = fd.fd, .base_off = l.base_off, .vocab = vocab, .hidden = hidden, .is_bf16 = l.is_bf16 };
-            }
+        switch (try readIndex(al, dir_fd)) {
+            .unusable => return null,
+            .shard => |name| return openShard(al, dir_fd, name, vocab, hidden),
+            .absent => for (unindexed_shards) |name| {
+                if (try openShard(al, dir_fd, name, vocab, hidden)) |d| return d;
+            },
         }
         return null;
+    }
+
+    fn openShard(al: std.mem.Allocator, dir_fd: std.c.fd_t, name: []const u8, vocab: u32, hidden: u32) !?DiskEmbed {
+        if (!isPlainShardName(name)) return null;
+        const f = openRegular(al, dir_fd, name) catch return null;
+        const l = (try layoutOfShard(al, f.fd, f.size, vocab, hidden)) orelse {
+            _ = std.c.close(f.fd);
+            return null;
+        };
+        return .{ .fd = f.fd, .base_off = l.base_off, .vocab = vocab, .hidden = hidden, .is_bf16 = l.is_bf16 };
     }
 
     pub fn readRowF32(d: *const DiskEmbed, tok: u32, dst: []f32) !void {
@@ -102,28 +104,34 @@ fn indexedShard(a: std.mem.Allocator, buf: []const u8) ?[]const u8 {
 
 const Opened = struct { fd: std.c.fd_t, size: u64 };
 
+const OpenError = error{ NotFound, Refused };
+
 /// `name` under `dir_fd` as a regular file: refuses a symlink (`O_NOFOLLOW`), never blocks on a FIFO (`O_NONBLOCK`).
 /// Closes what it opened when the file is no regular file.
-fn openRegular(a: std.mem.Allocator, dir_fd: std.c.fd_t, name: []const u8) ?Opened {
-    const z = a.dupeSentinel(u8, name, 0) catch return null;
+fn openRegular(a: std.mem.Allocator, dir_fd: std.c.fd_t, name: []const u8) OpenError!Opened {
+    const z = a.dupeSentinel(u8, name, 0) catch return error.Refused;
     const fd = std.c.openat(dir_fd, z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
+    if (fd < 0) return if (std.c._errno().* == @backingInt(std.posix.E.NOENT)) error.NotFound else error.Refused;
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0 or !std.c.S.ISREG(st.mode) or st.size < 0) {
         _ = std.c.close(fd);
-        return null;
+        return error.Refused;
     }
     return .{ .fd = fd, .size = @intCast(st.size) };
 }
 
-/// A small regular file's bytes (at most 64 MiB), or null when it is absent, no regular file or too large.
-fn readSmallFile(a: std.mem.Allocator, dir_fd: std.c.fd_t, name: []const u8) !?[]u8 {
-    const f = openRegular(a, dir_fd, name) orelse return null;
+/// What the pack's `model.safetensors.index.json` says. Once the file exists the index decides: a hostile, unreadable
+/// or silent index is `unusable`, and the unindexed shard names are never tried.
+const Index = union(enum) { absent, unusable, shard: []const u8 };
+
+fn readIndex(a: std.mem.Allocator, dir_fd: std.c.fd_t) !Index {
+    const f = openRegular(a, dir_fd, index_name) catch |e| return if (e == error.NotFound) .absent else .unusable;
     defer _ = std.c.close(f.fd);
-    if (f.size == 0 or f.size > max_json_bytes) return null;
+    if (f.size == 0 or f.size > max_json_bytes) return .unusable;
     const buf = try a.alloc(u8, @intCast(f.size));
-    preadAll(f.fd, buf, 0) catch return null;
-    return buf;
+    preadAll(f.fd, buf, 0) catch return .unusable;
+    const shard = indexedShard(a, buf) orelse return .unusable;
+    return .{ .shard = shard };
 }
 
 pub const Layout = struct { base_off: u64, is_bf16: bool };
@@ -160,7 +168,8 @@ pub fn layoutOf(a: std.mem.Allocator, hdr: []const u8, file_size: u64, vocab: u3
     const s_off = jsonU64(offs.array.items[0]) orelse return null;
     const e_off = jsonU64(offs.array.items[1]) orelse return null;
     const elem_b: u64 = if (is_bf16) 2 else 4;
-    const expected = @as(u64, vocab) * @as(u64, hidden) * elem_b;
+    const cells = std.math.mul(u64, vocab, hidden) catch return null;
+    const expected = std.math.mul(u64, cells, elem_b) catch return null;
     if (e_off <= s_off or e_off - s_off != expected) return null;
 
     const hdr_end = std.math.add(u64, 8, hdr.len) catch return null;
@@ -401,4 +410,87 @@ test "disk embed: a rejected shard closes its descriptor" {
     const before = openFds();
     for (0..8) |_| try testing.expect(try DiskEmbed.open(a, path, 4, 8) == null);
     try testing.expectEqual(before, openFds());
+}
+
+test "disk embed: an index that names the table decides alone, an unrelated top.safetensors is never read" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dirPath(a, &t);
+
+    const f32_hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]}}";
+    const f16_hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[0,4]}}";
+    try writeFile(t.dir, "top.safetensors", try shardBytes(a, f32_hdr, &std.mem.zeroes([8]u8)));
+    try writeFile(t.dir, "model.safetensors", try shardBytes(a, f32_hdr, &std.mem.zeroes([8]u8)));
+    try writeFile(t.dir, "shard-1.safetensors", try shardBytes(a, f16_hdr, &std.mem.zeroes([4]u8)));
+
+    // the index picks an F16 table the disk reader cannot use: null, not the F32 file beside it
+    try writeFile(t.dir, "model.safetensors.index.json", "{\"weight_map\":{\"tok_embeddings.weight\":\"shard-1.safetensors\"}}");
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+
+    // the index names a shard that is not there
+    try writeFile(t.dir, "model.safetensors.index.json", "{\"weight_map\":{\"tok_embeddings.weight\":\"gone.safetensors\"}}");
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+
+    // an index with no entry for the table, or no JSON, or no weight_map
+    try writeFile(t.dir, "model.safetensors.index.json", "{\"weight_map\":{\"lm_head.weight\":\"top.safetensors\"}}");
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+    try writeFile(t.dir, "model.safetensors.index.json", "not json");
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+    try writeFile(t.dir, "model.safetensors.index.json", "{}");
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+
+    // no index: the unindexed files are the single-file layout
+    try t.dir.deleteFile(testing.io, "model.safetensors.index.json");
+    var d = (try DiskEmbed.open(a, path, 1, 2)).?;
+    d.close();
+}
+
+test "disk embed: a hostile index path does not fall through to the unindexed shards" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try dirPath(a, &t);
+    const hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]}}";
+    try writeFile(t.dir, "top.safetensors", try shardBytes(a, hdr, &std.mem.zeroes([8]u8)));
+    try writeFile(t.dir, "model.safetensors", try shardBytes(a, hdr, &std.mem.zeroes([8]u8)));
+
+    const hostile = [_][]const u8{ "../other.safetensors", "/etc/hosts", "sub/top.safetensors", "..", "top.bin", "a\\u0000b.safetensors" };
+    for (hostile) |name| {
+        const index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"tok_embeddings.weight\":\"{s}\"}}}}", .{name});
+        try writeFile(t.dir, "model.safetensors.index.json", index);
+        try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+    }
+
+    // the index itself a symlink: refused, and the unindexed shards stay unread
+    try t.dir.deleteFile(testing.io, "model.safetensors.index.json");
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/top.safetensors", .{path}, 0);
+    const link = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors.index.json", .{path}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink(target, link));
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+}
+
+test "disk embed: a table whose byte count overflows u64 is refused, not wrapped" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 2^31 * 2^31 * 4 wraps to 0 in u64
+    const hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[2147483648,2147483648],\"data_offsets\":[0,4]}}";
+    try testing.expect(layoutOf(a, hdr, std.math.maxInt(u64), 1 << 31, 1 << 31) == null);
+}
+
+test "disk embed: a model dir with an embedded NUL is refused" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]}}";
+    try writeFile(t.dir, "top.safetensors", try shardBytes(a, hdr, &std.mem.zeroes([8]u8)));
+    const path = try std.fmt.allocPrint(a, "{s}\x00/ignored", .{try dirPath(a, &t)});
+    try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
 }

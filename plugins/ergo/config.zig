@@ -251,6 +251,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         }
     }
 
+    if (has_local_sliding and !untrusted.invFreqsUsable(c.head_dim, c.rope_theta)) return unsupported("rope_theta");
+
     var p: abi.Parsed = .{
         .caps = .{
             .batches_decode = batches_decode,
@@ -598,6 +600,10 @@ test "ergo config: a malformed quantization_config, flag, float or token id fail
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"moe_routed_scaling_factor\":1e308" }), .failed);
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"global_attention_scale\":1e308" }), .failed);
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rms_norm_eps\":1e-12,\"global_attention_scale\":2.0" }), .ok);
+    // a rope_theta whose inverse frequencies leave f32: the cos table would be nan
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rope_theta\":1e-100" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rope_theta\":1e300" }), .unsupported);
+    try expectParse(a, try tinyConfig(a, .{ .extra = ",\"rope_theta\":10000.0" }), .ok);
     // a flag of another type is no default
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"tie_word_embeddings\":\"false\"" }), .failed);
     try expectParse(a, try tinyConfig(a, .{ .extra = ",\"moe_expert_output_rms_norm\":0" }), .failed);

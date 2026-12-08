@@ -82,6 +82,7 @@ pub const Moe = struct {
         const g = &t;
 
         const xs = ops.shape(x);
+        if (xs.len != 3) return error.InvalidHiddenShape;
         const B = xs[0];
         const S = xs[1];
         const H = xs[2];

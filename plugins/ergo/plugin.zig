@@ -83,6 +83,7 @@ pub const Model = struct {
     pub const Embed = struct {
         table: Linear = .{},
         disk: ?*const DiskEmbed = null,
+        vocab: u32,
         hidden: c_int,
 
         pub fn isLoaded(e: *const Embed) bool {
@@ -338,7 +339,7 @@ fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, want: []const 
 fn loadSpherical(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32) ![2]Array {
     const scale = try r.need(full);
     defer _ = mlx.mlx_array_free(scale);
-    if (mlx.mlx_array_size(scale) != hidden) return error.InvalidTensorShape;
+    try sup.expectFloat(ops.shape(scale), ops.dtype(scale), &.{ci(hidden)});
     const pair = try sphericalGates(scale, r.s);
     var b_owned = false;
     var r_owned = false;
@@ -375,12 +376,16 @@ fn loadRouter(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32, expe
 
 fn loadRawInOut(r: *sup.Reader, o: *sup.Owned, full: []const u8, in_dim: u32, out_dim: u32, slice_axis: ?usize, slice_start: c_int, slice_end: c_int) !Linear {
     const raw = try r.need(full);
-    const sh = ops.shape(raw);
-    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim))) {
+    var raw_live = true;
+    errdefer if (raw_live) {
         _ = mlx.mlx_array_free(raw);
-        return error.InvalidSharedExpertShape;
-    }
+    };
+    const sh = ops.shape(raw);
+    if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim))) return error.InvalidSharedExpertShape;
+    try sup.expectFloatDtype(ops.dtype(raw));
     if (slice_axis) |ax| {
+        if (ax >= sh.len or slice_start < 0 or slice_end <= slice_start or slice_end > sh[ax]) return error.InvalidSlice;
+        raw_live = false;
         defer _ = mlx.mlx_array_free(raw);
         var g = Graph.init(gpa, r.s);
         defer g.deinit();
@@ -391,12 +396,8 @@ fn loadRawInOut(r: *sup.Reader, o: *sup.Owned, full: []const u8, in_dim: u32, ou
         try o.own(owned);
         return .{ .w = owned };
     }
-    var owned = false;
-    errdefer if (!owned) {
-        _ = mlx.mlx_array_free(raw);
-    };
     try o.own(raw);
-    owned = true;
+    raw_live = false;
     return .{ .w = raw };
 }
 
@@ -405,27 +406,26 @@ fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, 
     const raw_w = try r.need(base);
     defer _ = mlx.mlx_array_free(raw_w);
     const raw_s = try r.need(try std.fmt.bufPrint(&nb, "{s}_scale", .{base}));
+    var raw_s_live = true;
+    errdefer if (raw_s_live) {
+        _ = mlx.mlx_array_free(raw_s);
+    };
 
     const wsh = ops.shape(raw_w);
     const ssh = ops.shape(raw_s);
     if (wsh.len != 3 or ssh.len != 3) {
-        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
     }
     if (ops.dtype(raw_w) != .uint8 or ops.dtype(raw_s) != .uint8) {
-        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertDtype;
     }
     if (in_dim % 32 != 0) {
-        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
     }
     if (wsh[0] != @as(c_int, @intCast(experts)) or wsh[1] != @as(c_int, @intCast(out_dim)) or wsh[2] != @as(c_int, @intCast(in_dim / 2))) {
-        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
     }
     if (ssh[0] != wsh[0] or ssh[1] != wsh[1] or ssh[2] != @as(c_int, @intCast(in_dim / 32))) {
-        _ = mlx.mlx_array_free(raw_s);
         return error.InvalidExpertShape;
     }
 
@@ -444,7 +444,6 @@ fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, 
         } else if (ax == 2) {
             const in_local = in_dim / tp_size;
             if (in_local % 32 != 0) {
-                _ = mlx.mlx_array_free(raw_s);
                 return error.InvalidExpertShape;
             }
             const w_step: c_int = @intCast(in_local / 2);
@@ -453,7 +452,6 @@ fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, 
             w_part = try g.sliceAxis(raw_w, 2, rk * w_step, (rk + 1) * w_step);
             s_part = try g.sliceAxis(raw_s, 2, rk * s_step, (rk + 1) * s_step);
         } else {
-            _ = mlx.mlx_array_free(raw_s);
             return error.InvalidExpertShape;
         }
     }
@@ -462,12 +460,14 @@ fn loadExpertBank(r: *sup.Reader, o: *sup.Owned, base: []const u8, in_dim: u32, 
     const s_out = if (sliced) try g.contiguous(s_part) else raw_s;
     if (sliced) {
         try ops.evalMany(&.{ w_u32, s_out });
+        raw_s_live = false;
         _ = mlx.mlx_array_free(raw_s);
     } else {
         try ops.eval(w_u32);
     }
     const owned_w = g.escape(w_u32);
     const owned_s = if (sliced) g.escape(s_out) else raw_s;
+    raw_s_live = false;
     var w_owned = false;
     var s_owned = false;
     errdefer {
@@ -867,11 +867,12 @@ fn envBool(name: [*:0]const u8) ?bool {
     return null;
 }
 
-fn envU64(name: [*:0]const u8) ?u64 {
+fn envU64(name: [*:0]const u8) !?u64 {
     const raw = std.c.getenv(name) orelse return null;
-    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    if (s.len == 0) return null;
-    return std.fmt.parseInt(u64, s, 10) catch null;
+    return untrusted.parseEnvU64(std.mem.span(raw)) catch |e| {
+        kit.log.err("[ergo] {s} must be a non-negative integer that fits u64: {s}\n", .{ name, @errorName(e) });
+        return e;
+    };
 }
 
 /// Builds a compact 4-bit or 8-bit affine `gs=64` `[V, H]` embedding table on rank 0 directly from `DiskEmbed`
@@ -968,7 +969,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     if (c.is_exl3 and !mlx.streamIsGpu(r.s)) return error.MetalOnly;
 
     // Bound MLX's Metal buffer pool BEFORE loading layers so TP2 never hoards GiB of freed staging buffers.
-    const cache_limit_mb: ?u64 = envU64("ERGO_CACHE_LIMIT_MB") orelse if (tp and tp_size == 2 and c.is_exl3) @as(u64, 256) else null;
+    const cache_limit_mb: ?u64 = (try envU64("ERGO_CACHE_LIMIT_MB")) orelse if (tp and tp_size == 2 and c.is_exl3) @as(u64, 256) else null;
     if (cache_limit_mb) |mb| {
         var old_cap: usize = 0;
         _ = mlx.mlx_set_cache_limit(&old_cap, try untrusted.cacheLimitBytes(mb));
@@ -1170,7 +1171,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const sh_s: c_int = blk_sh: {
                 if (!tp) break :blk_sh 0;
                 if (tp_size == 2) {
-                    if (envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
+                    if (try envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
                         if (r0_u >= 128 and r0_u < c.shared_intermediate_size and r0_u % 128 == 0) {
                             break :blk_sh if (tp_rank == 0) 0 else @intCast(r0_u);
                         }
@@ -1182,7 +1183,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
             const sh_e: c_int = blk_she: {
                 if (!tp) break :blk_she @intCast(c.shared_intermediate_size);
                 if (tp_size == 2) {
-                    if (envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
+                    if (try envU64("ERGO_TP_SHARED_R0_COLS")) |r0_u| {
                         if (r0_u >= 128 and r0_u < c.shared_intermediate_size and r0_u % 128 == 0) {
                             break :blk_she if (tp_rank == 0) @intCast(r0_u) else @intCast(c.shared_intermediate_size);
                         }
@@ -1271,7 +1272,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                 if (raw_emb.ctx != null) _ = r.src.releaseTensor(raw_emb);
                 kit.log.info("[ergo] tok_embeddings.weight backed by disk pread (0 GiB wired GPU)\n", .{});
                 if (tp_rank == 0 and !skip_draft_head) {
-                    const emb_bits: c_int = try untrusted.draftEmbedBits(envU64("ERGO_DRAFT_EMBED_BITS"));
+                    const emb_bits: c_int = try untrusted.draftEmbedBits(try envU64("ERGO_DRAFT_EMBED_BITS"));
                     m.draft_embed = try buildDiskDraftEmbedQuant(r.s, o, &m.disk_embed.?, emb_bits);
                     kit.log.info("[ergo] rank 0 built compact Q{d} g64 draft_embed for DSpark\n", .{emb_bits});
                 }
@@ -1320,6 +1321,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         .embed = .{
             .table = embed,
             .disk = if (m.disk_embed != null) &m.disk_embed.? else null,
+            .vocab = c.vocab_size,
             .hidden = @intCast(c.hidden_size),
         },
         .layers = m.layers,
@@ -1350,7 +1352,7 @@ fn idCount(ids: abi.Array) usize {
     return n;
 }
 
-fn tokenIds(g: *Graph, a: std.mem.Allocator, f: *const abi.Forward) !Array {
+fn tokenIds(g: *Graph, a: std.mem.Allocator, f: *const abi.Forward, vocab: u32) !Array {
     var t = g.scope();
     defer t.deinit();
     const n_ids: usize = if (f.ids.ctx != null) idCount(f.ids) else f.tokens.len;
@@ -1360,13 +1362,14 @@ fn tokenIds(g: *Graph, a: std.mem.Allocator, f: *const abi.Forward) !Array {
     const tokens = f.tokens.slice();
     const buf = try a.alloc(i32, tokens.len);
     defer a.free(buf);
-    for (tokens, buf) |tok, *i| i.* = @intCast(tok);
+    for (tokens, buf) |tok, *i| i.* = try untrusted.tokenToI32(tok, vocab);
     return g.keep(try t.fromSlice(i32, buf, &sh));
 }
 
 pub fn distServe(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     if (f.mode == .batched_rows) return Verdict.refuse(.unsupported, "forward mode not declared");
     if (f.rows == 0) return Verdict.refuse(.failed, "rows must be > 0");
+    if (!untrusted.rowsFit(f.rows)) return Verdict.refuse(.failed, "ergo: rows past c_int");
     if (f.mode == .decode and f.rows != 1) return Verdict.refuse(.failed, "a decode step is one row");
     if (f.embeds.ctx != null and f.hidden_in.ctx != null)
         return Verdict.refuse(.failed, "ergo: dist.serve takes embeds or hidden_in, not both");
@@ -1429,6 +1432,7 @@ fn distServeRun(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     c.memo = &memo;
 
     const h_init: Array = if (f.embeds.ctx != null) blk: {
+        if (!untrusted.isRowsHidden(ops.shape(.{ .ctx = f.embeds.ctx }), f.rows, m.base.weights.embed.hidden)) return error.InvalidEmbedsShape;
         var own = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&own, .{ .ctx = f.embeds.ctx }));
         const adopted = try g.adopt(own);
@@ -1438,7 +1442,7 @@ fn distServeRun(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         break :blk f32_h;
     } else blk: {
         if (!m.base.weights.embed.isLoaded()) return error.MissingRank0Embed;
-        const ids = try tokenIds(&g, m.base.a, f);
+        const ids = try tokenIds(&g, m.base.a, f, m.base.weights.embed.vocab);
         break :blk try embedF32(&m.base.weights.embed, &g, ids);
     };
 
@@ -1620,4 +1624,5 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 test {
     _ = config;
     _ = dist;
+    _ = sup;
 }

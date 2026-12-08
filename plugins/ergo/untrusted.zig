@@ -33,6 +33,25 @@ pub fn finiteF32(f: f64) ?f32 {
     return if (std.math.isFinite(x)) x else null;
 }
 
+/// `inv_freq[k] = f32(1.0 / f32(pow(rope_base, 2k / head_dim)))` widened to f64, correctly rounded like
+/// `modeling_ergo.py`'s float32 `inv_freq`.
+pub fn invFreq(head_dim: u32, rope_base: f64, k: usize) f64 {
+    const exp: f64 = @as(f64, @floatFromInt(2 * k)) / @as(f64, @floatFromInt(head_dim));
+    const p32: f32 = @floatCast(std.math.pow(f64, rope_base, exp));
+    const inv32: f32 = 1.0 / p32;
+    return @as(f64, inv32);
+}
+
+/// Every `invFreq` of a `head_dim` is finite and positive: a tiny `rope_theta` underflows `pow` in f32 to 0 and `1 / 0`
+/// is `inf`, a huge one overflows it to `inf` and `1 / inf` is 0, and `cos(position * inf)` is `nan`.
+pub fn invFreqsUsable(head_dim: u32, rope_base: f64) bool {
+    for (0..head_dim / 2) |k| {
+        const inv = invFreq(head_dim, rope_base, k);
+        if (!std.math.isFinite(inv) or inv <= 0) return false;
+    }
+    return true;
+}
+
 pub const QuantKind = enum { none, mxfp4, exl3 };
 
 pub const QuantError = error{
@@ -98,6 +117,30 @@ pub fn quantGeometry(wsh: []const c_int, ssh: []const c_int, bsh: ?[]const c_int
         else => return error.InvalidQuantShape,
     }
     return .{ .bits = @intCast(bits), .group_size = group_size };
+}
+
+/// A token id the embedding can look up and the `i32` id tensor can hold.
+pub fn tokenToI32(tok: u32, vocab: u32) error{InvalidTokenId}!i32 {
+    if (tok >= vocab or tok > std.math.maxInt(i32)) return error.InvalidTokenId;
+    return @intCast(tok);
+}
+
+/// A forward's row count fits a `c_int`.
+pub fn rowsFit(rows: usize) bool {
+    return rows <= std.math.maxInt(c_int);
+}
+
+/// `sh` is exactly `[1, rows, hidden]`: the layers read `rows * hidden` values of the embeddings.
+pub fn isRowsHidden(sh: []const c_int, rows: usize, hidden: c_int) bool {
+    return sh.len == 3 and sh[0] == 1 and sh[1] >= 0 and @as(usize, @intCast(sh[1])) == rows and sh[2] == hidden;
+}
+
+/// An environment variable's value as a `u64`: null when it is empty, an error when it is anything but a plain
+/// non-negative integer that fits. A typo must refuse the load, not switch the setting off.
+pub fn parseEnvU64(raw: []const u8) error{InvalidEnvValue}!?u64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return null;
+    return std.fmt.parseInt(u64, s, 10) catch error.InvalidEnvValue;
 }
 
 /// `ERGO_DRAFT_EMBED_BITS`: the draft embedding's quantization, 4 or 8 bits.
@@ -214,4 +257,55 @@ test "untrusted: the draft embedding's bits and the cache limit are bounded" {
     try testing.expectEqual(@as(usize, 256 * 1024 * 1024), try cacheLimitBytes(256));
     try testing.expectError(error.InvalidCacheLimit, cacheLimitBytes(std.math.maxInt(u64)));
     try testing.expectError(error.InvalidCacheLimit, cacheLimitBytes(1 << 50));
+}
+
+test "untrusted: an environment u64 that is set but invalid, negative or too large is an error, not unset" {
+    try testing.expectEqual(@as(?u64, null), try parseEnvU64(""));
+    try testing.expectEqual(@as(?u64, null), try parseEnvU64(" \t\n"));
+    try testing.expectEqual(@as(?u64, 256), try parseEnvU64("256"));
+    try testing.expectEqual(@as(?u64, 4), try parseEnvU64(" 4\n"));
+    try testing.expectEqual(@as(?u64, std.math.maxInt(u64)), try parseEnvU64("18446744073709551615"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("18446744073709551616"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("-4"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("abc"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("4MB"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("0x10"));
+    try testing.expectError(error.InvalidEnvValue, parseEnvU64("1e3"));
+    try testing.expectError(error.InvalidCacheLimit, cacheLimitBytes((try parseEnvU64("18446744073709551615")).?));
+}
+
+test "untrusted: a rope_theta whose inverse frequencies leave f32 is not usable" {
+    try testing.expect(invFreqsUsable(128, 1_000_000.0));
+    try testing.expect(invFreqsUsable(128, 10_000.0));
+    try testing.expect(invFreqsUsable(16, 1.0));
+    // pow underflows f32 to 0 and 1 / 0 is inf
+    try testing.expect(!std.math.isFinite(invFreq(128, 1e-100, 63)));
+    try testing.expect(!invFreqsUsable(128, 1e-100));
+    try testing.expect(!invFreqsUsable(16, 1e-100));
+    // pow overflows f32 to inf and 1 / inf is 0
+    try testing.expect(!invFreqsUsable(128, 1e300));
+    try testing.expectEqual(@as(f64, 1.0), invFreq(128, 1_000_000.0, 0));
+}
+
+test "untrusted: a token past the vocabulary or the i32 range, an oversized row count or a wrong embeds shape is refused" {
+    try testing.expectEqual(@as(i32, 0), try tokenToI32(0, 64));
+    try testing.expectEqual(@as(i32, 63), try tokenToI32(63, 64));
+    try testing.expectError(error.InvalidTokenId, tokenToI32(64, 64));
+    try testing.expectError(error.InvalidTokenId, tokenToI32(0x80000000, std.math.maxInt(u32)));
+    try testing.expectError(error.InvalidTokenId, tokenToI32(std.math.maxInt(u32), std.math.maxInt(u32)));
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), try tokenToI32(std.math.maxInt(i32), std.math.maxInt(u32)));
+
+    try testing.expect(rowsFit(1));
+    try testing.expect(rowsFit(std.math.maxInt(c_int)));
+    try testing.expect(!rowsFit(@as(usize, std.math.maxInt(c_int)) + 1));
+    try testing.expect(!rowsFit(std.math.maxInt(u32)));
+
+    try testing.expect(isRowsHidden(&.{ 1, 9, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 1, 1, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 1, 9, 32 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 2, 9, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 9, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 1, 1, 9, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 1, -1, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{}, 9, 64));
 }
