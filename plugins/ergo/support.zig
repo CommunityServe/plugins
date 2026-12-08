@@ -89,17 +89,9 @@ pub fn trunkWeight(l: *const Linear, out: *quant_abi.Weight) void {
 
 /// Sliding view helper matching `sdk/bases/blocks/sliding.zig`.
 pub const sliding = struct {
-    pub const View = struct {
-        span: u32,
-        kv_len: c_int,
-        band_in_kernel: bool,
-    };
-
-    pub fn view(window: u32, head_dim: c_int, total_kv: c_int, q_len: c_int) View {
+    pub fn span(window: u32, head_dim: c_int, q_len: c_int) u32 {
         const band = attn256.fused256Enabled() and head_dim == 256 and q_len >= attn256.FUSED256_MIN_Q_LEN;
-        const span: u32 = if (window == 0 or q_len <= 0 or (band and q_len > 1)) 0 else window + @as(u32, @intCast(q_len)) - 1;
-        const kv_len: c_int = if (span > 0) @min(total_kv, @as(c_int, @intCast(span))) else total_kv;
-        return .{ .span = span, .kv_len = kv_len, .band_in_kernel = band };
+        return if (window == 0 or q_len <= 0 or (band and q_len > 1)) 0 else window + @as(u32, @intCast(q_len)) - 1;
     }
 
     fn negInf(g: *Graph) !Array {
@@ -218,141 +210,6 @@ pub fn exl3OneRowEnabled() bool {
     }
     return exl3_one_row_on;
 }
-var prof_checked = false;
-var prof_target: u32 = 0;
-
-extern "c" fn clock_gettime_nsec_np(clock_id: c_int) u64;
-
-pub fn nowNs() u64 {
-    return clock_gettime_nsec_np(8); // CLOCK_UPTIME_RAW on macOS
-}
-
-pub const Prof = struct {
-    pub const Stage = enum(usize) {
-        embed = 0,
-        prenorm,
-        wqkv,
-        qkv_prep,
-        kv_sdpa,
-        wo,
-        attn_allsum,
-        attn_res,
-        router,
-        routed_prep,
-        routed_up,
-        routed_brg,
-        routed_dn,
-        routed_fin,
-        shared_up,
-        shared_dn,
-        moe_allsum,
-        moe_epil,
-        ffn_res,
-        lm_head,
-        count,
-    };
-
-    pub const names = [_][]const u8{
-        "embed",
-        "prenorm",
-        "wqkv",
-        "qkv_prep",
-        "kv_sdpa",
-        "wo",
-        "attn_allsum",
-        "attn_res",
-        "router",
-        "routed_prep",
-        "routed_up",
-        "routed_brg",
-        "routed_dn",
-        "routed_fin",
-        "shared_up",
-        "shared_dn",
-        "moe_allsum",
-        "moe_epil",
-        "ffn_res",
-        "lm_head",
-    };
-
-    pub var active: bool = false;
-    pub var decode_step: u32 = 0;
-    pub var ns: [@intFromEnum(Stage.count)]u64 = @splat(0);
-    pub var calls: [@intFromEnum(Stage.count)]u32 = @splat(0);
-    pub var t_mark: u64 = 0;
-
-    pub fn targetStep() u32 {
-        if (!prof_checked) {
-            prof_checked = true;
-            if (std.c.getenv("ERGO_PROFILE_STEP")) |v| {
-                const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
-                prof_target = std.fmt.parseInt(u32, s, 10) catch 0;
-            }
-        }
-        return prof_target;
-    }
-
-    pub fn beginStep(rows: c_int) void {
-        const tgt = targetStep();
-        if (tgt == 0 or rows != 1) {
-            active = false;
-            return;
-        }
-        decode_step += 1;
-        if (decode_step == tgt) {
-            active = true;
-            @memset(&ns, 0);
-            @memset(&calls, 0);
-            t_mark = nowNs();
-        } else {
-            active = false;
-        }
-    }
-
-    pub fn mark(stage: Stage, arr: Array) void {
-        if (!active) return;
-        if (arr.ctx != null) _ = mlx.mlx_array_eval(arr);
-        const now = nowNs();
-        const idx = @intFromEnum(stage);
-        ns[idx] += now -| t_mark;
-        calls[idx] += 1;
-        t_mark = now;
-    }
-
-    pub fn markPair(stage: Stage, a: Array, b: Array) void {
-        if (!active) return;
-        const arrs = [_]Array{ a, b };
-        ops.evalMany(&arrs) catch {};
-        const now = nowNs();
-        const idx = @intFromEnum(stage);
-        ns[idx] += now -| t_mark;
-        calls[idx] += 1;
-        t_mark = now;
-    }
-
-    pub fn endStep() void {
-        if (!active) return;
-        active = false;
-        var total_ns: u64 = 0;
-        for (ns) |v| total_ns += v;
-        kit.log.info("[ergo-prof] decode step {d} synced stage breakdown (total={d:.2} ms):\n", .{
-            decode_step,
-            @as(f64, @floatFromInt(total_ns)) / 1e6,
-        });
-        for (0..@intFromEnum(Stage.count)) |i| {
-            if (calls[i] == 0) continue;
-            const ms = @as(f64, @floatFromInt(ns[i])) / 1e6;
-            const pct = if (total_ns > 0) 100.0 * @as(f64, @floatFromInt(ns[i])) / @as(f64, @floatFromInt(total_ns)) else 0.0;
-            kit.log.info("  {s:<12} {d:>6.2} ms ({d:>5.1}%, {d} calls, {d:.1} us/call)\n", .{
-                names[i],
-                ms,
-                pct,
-                calls[i],
-                @as(f64, @floatFromInt(ns[i])) / (1e3 * @as(f64, @floatFromInt(calls[i]))),
-            });
-        }
-    }
-};
 
 pub fn fusedGlueEnabled() bool {
     if (!fused_glue_checked) {

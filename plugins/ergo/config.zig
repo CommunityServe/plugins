@@ -53,7 +53,6 @@ pub const Config = struct {
     num_experts_per_tok: u32 = 0,
     moe_routed_scaling_factor: f32 = 1.0,
     is_exl3: bool = false,
-    quant: abi.Quant = .{},
 
     pub fn localLayers(c: *const Config) u32 {
         return c.span_end - c.span_start;
@@ -85,10 +84,6 @@ fn invalid(comptime why: []const u8) abi.Verdict {
 
 const Object = std.json.ObjectMap;
 
-fn field(obj: Object, name: []const u8) ?std.json.Value {
-    return obj.get(name);
-}
-
 fn asString(val: ?std.json.Value) ?[]const u8 {
     const v = val orelse return null;
     return if (v == .string) v.string else null;
@@ -118,7 +113,7 @@ fn floatField(obj: Object, name: []const u8) !?f64 {
 }
 
 fn parseEos(root: Object, s: *abi.Shell) !void {
-    const v = field(root, "eos_token_id") orelse return;
+    const v = root.get("eos_token_id") orelse return;
     switch (v) {
         .null => {},
         .integer => |i| {
@@ -150,7 +145,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     if (parsed_json.value != .object) return invalid("config.json is not a JSON object");
     const root = parsed_json.value.object;
 
-    const mt = asString(field(root, "model_type")) orelse return unsupported("no model_type");
+    const mt = asString(root.get("model_type")) orelse return unsupported("no model_type");
     if (!std.mem.eql(u8, mt, "ergo")) return unsupported("another model_type");
     const quant_kind = untrusted.quantKind(root) catch |e| return switch (e) {
         error.MalformedQuantConfig => invalid("quantization_config is not an object with a string quant_method"),
@@ -165,7 +160,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     if ((intField(root, "moe_latent_size") catch return invalid("moe_latent_size")) orelse 0 != 0)
         return unsupported("moe_latent_size != 0");
-    if (field(root, "moe_routing_method")) |rm| {
+    if (root.get("moe_routing_method")) |rm| {
         const s = asString(rm) orelse return invalid("moe_routing_method");
         if (!std.mem.eql(u8, s, "sigmoid_topk")) return unsupported("moe_routing_method other than sigmoid_topk");
     }
@@ -247,14 +242,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             return unsupported("exl3 dimensions must be multiples of 128");
     }
 
-    var has_any_sliding = false;
-    for (0..total_layers) |i| {
-        if (!c.isGlobalLayer(i)) {
-            has_any_sliding = true;
-            break;
-        }
-    }
-    if (has_any_sliding and c.local_attention_window == 0) return unsupported("local_attention_window");
+    if (c.global_attention_every_n_layers != 1 and c.local_attention_window == 0) return unsupported("local_attention_window");
     var has_local_sliding = false;
     for (span_start..span_end) |i| {
         if (!c.isGlobalLayer(i)) {
@@ -296,11 +284,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .moe_intermediate_size = c.moe_intermediate_size,
         .max_position_embeddings = c.max_position_embeddings,
         .context_cap = c.max_position_embeddings,
-        .quant = c.quant,
         .act_dtype = .bf16,
         .model_type = abi.Str.of("ergo"),
     };
-    if (field(root, "bos_token_id")) |v| switch (v) {
+    if (root.get("bos_token_id")) |v| switch (v) {
         .null => {},
         else => s.bos = asU32(v) orelse return invalid("bos_token_id"),
     };

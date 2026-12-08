@@ -56,7 +56,6 @@ pub const Attention = struct {
         const dt = ops.dtype(x);
 
         const qkv_raw = try w.wqkv.forward(g, x);
-        sup.Prof.mark(.wqkv, qkv_raw);
         var q: Array = undefined;
         var k: Array = undefined;
         var v: Array = undefined;
@@ -109,11 +108,10 @@ pub const Attention = struct {
                 k = try g.mulScalar(k, w.global_qk_scale);
             }
         }
-        sup.Prof.markPair(.qkv_prep, q, k);
 
         const total_kv = offset + s;
-        const sv = sliding.view(w.window, w.head_dim, total_kv, s);
-        var view = try kv.appendSliding(c, c.cache(), k, v, if (w.window > 0) sv.span else 0, w.window, w.ring);
+        const span = sliding.span(w.window, w.head_dim, s);
+        var view = try kv.appendSliding(c, c.cache(), k, v, span, w.window, w.ring);
         defer kv.release(c, &view);
         const dv = kv.dense(view);
         const kv_len: c_int = ops.shape(dv.k)[2];
@@ -159,13 +157,9 @@ pub const Attention = struct {
                 out = try sup.sdpaRaw(g, q, dv.k, dv.v, w.scale, "", .{}, false);
             }
         }
-        sup.Prof.mark(.kv_sdpa, out.?);
         const proj = try w.wo.forward(g, try g.mergeHeads(out.?));
-        sup.Prof.mark(.wo, proj);
         if (w.dist) |d| {
-            const summed = try sup.allSum(g, d, proj);
-            sup.Prof.mark(.attn_allsum, summed);
-            return summed;
+            return sup.allSum(g, d, proj);
         }
         return proj;
     }
@@ -185,34 +179,27 @@ pub fn fillInvFreq(out: []f64, head_dim: u32, rope_base: f64) void {
 
 /// Builds `[1, 1, rows, head_dim/2]` FP32 `cos`/`sin` tables from FP64 angles (`f64 -> f32`, matching
 /// `modeling_ergo.py:118` where `x` is the FP32 `embed_tokens` residual), memoized once per forward across sliding layers.
-pub fn ropeAngles(c: *Ctx, head_dim: c_int, rope_base: f64, inv_freq_opt: []const f64, offset: u32, rows: c_int) ![2]Array {
+pub fn ropeAngles(c: *Ctx, head_dim: c_int, rope_base: f64, inv_freq: []const f64, offset: u32, rows: c_int) ![2]Array {
     const theta_bits: i64 = @bitCast(rope_base);
     const cos_key: Memo.Key = .{ .what = .angles, .n = .{ 0, offset, rows, head_dim, 0, theta_bits, 0 } };
     const sin_key: Memo.Key = .{ .what = .angles, .n = .{ 1, offset, rows, head_dim, 0, theta_bits, 0 } };
     if (c.recall(cos_key)) |cos_arr| if (c.recall(sin_key)) |sin_arr| return .{ cos_arr, sin_arr };
 
     const half: usize = @intCast(@divExact(head_dim, 2));
-    var inv_stack: [256]f64 = undefined;
-    const inv: []const f64 = if (inv_freq_opt.len == half) inv_freq_opt else blk: {
-        fillInvFreq(inv_stack[0..half], @intCast(head_dim), rope_base);
-        break :blk inv_stack[0..half];
-    };
+    std.debug.assert(inv_freq.len == half);
 
     const s_len: usize = @intCast(rows);
     const n_elems = s_len * half;
-    var cos_stack: [512]f32 = undefined;
-    var sin_stack: [512]f32 = undefined;
-    const use_heap = n_elems > cos_stack.len;
-    const cos_buf: []f32 = if (use_heap) try c.g.a.alloc(f32, n_elems) else cos_stack[0..n_elems];
-    defer if (use_heap) c.g.a.free(cos_buf);
-    const sin_buf: []f32 = if (use_heap) try c.g.a.alloc(f32, n_elems) else sin_stack[0..n_elems];
-    defer if (use_heap) c.g.a.free(sin_buf);
+    const cos_buf = try c.g.a.alloc(f32, n_elems);
+    defer c.g.a.free(cos_buf);
+    const sin_buf = try c.g.a.alloc(f32, n_elems);
+    defer c.g.a.free(sin_buf);
 
     for (0..s_len) |row| {
         const pos: f64 = @floatFromInt(@as(u64, offset) + row);
         const base_idx = row * half;
         for (0..half) |k| {
-            const theta = pos * inv[k];
+            const theta = pos * inv_freq[k];
             cos_buf[base_idx + k] = @floatCast(@cos(theta));
             sin_buf[base_idx + k] = @floatCast(@sin(theta));
         }
@@ -313,7 +300,7 @@ const QkvPrepCfgCache = struct {
 
     fn get(self: *const QkvPrepCfgCache, key: QkvPrepKey) ?mlx.mlx_fast_metal_kernel_config {
         for (self.keys, 0..) |k, i| {
-            if (k) |v| if (v.hq == key.hq and v.hkv == key.hkv and v.s == key.s and v.rope == key.rope and v.gscale == key.gscale) return self.cfgs[i];
+            if (k) |v| if (std.meta.eql(v, key)) return self.cfgs[i];
         }
         return null;
     }

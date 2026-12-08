@@ -256,38 +256,25 @@ const ROWS_NAX_BODY: [:0]const u8 =
     \\      right[8 + s] = w1[s];
     \\    }
     \\    const half4 v0 = *((const threadgroup half4 *)(pl0 + (tk - c0) * TILE));
-    \\    if constexpr (uint(ROWS) > 8u) {
-    \\      const half4 v1 = *((const threadgroup half4 *)(pl1 + (tk - c0) * TILE));
-    \\      for (uint c = 0u; c < 4u; c++) {
-    \\        left[c] = v0[c];
-    \\        left[4 + c] = v1[c];
-    \\      }
-    \\    } else {
-    \\      for (uint c = 0u; c < 4u; c++) {
-    \\        left[c] = v0[c];
-    \\        left[4 + c] = half(0.0h);
-    \\      }
+    \\    half4 v1 = half4(0.0h);
+    \\    if constexpr (uint(ROWS) > 8u) v1 = *((const threadgroup half4 *)(pl1 + (tk - c0) * TILE));
+    \\    for (uint c = 0u; c < 4u; c++) {
+    \\      left[c] = v0[c];
+    \\      left[4 + c] = v1[c];
     \\    }
     \\    op.run(left, right, destination);
     \\  }
     \\}
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (uint(origin.y) < uint(ROWS)) {
-    \\  for (uint ct = 0u; ct < 2u; ct++) {
-    \\    for (uint c = 0u; c < 4u; c++) {
-    \\      const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\      if constexpr (FOLD || KPARTS > 1u) tgm[(uint(origin.y) * KPARTS + kslice) * 128u + col] = destination[ct * 8u + c];
-    \\      else exl3_store(y + (size_t)(uint(origin.y) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, float(destination[ct * 8u + c]));
-    \\    }
-    \\  }
-    \\}
-    \\if constexpr (uint(ROWS) > 8u) {
-    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\for (uint hr = 0u; hr < (uint(ROWS) > 8u ? 2u : 1u); hr++) {
+    \\  const uint ry = uint(origin.y) + hr * 8u;
+    \\  if (ry < uint(ROWS)) {
     \\    for (uint ct = 0u; ct < 2u; ct++) {
     \\      for (uint c = 0u; c < 4u; c++) {
     \\        const uint col = col0 * 32u + ct * 16u + uint(origin.x) + c;
-    \\        if constexpr (FOLD || KPARTS > 1u) tgm[((uint(origin.y) + 8u) * KPARTS + kslice) * 128u + col] = destination[ct * 8u + 4u + c];
-    \\        else exl3_store(y + (size_t)((uint(origin.y) + 8u) * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, float(destination[ct * 8u + 4u + c]));
+    \\        const float val = float(destination[ct * 8u + hr * 4u + c]);
+    \\        if constexpr (FOLD || KPARTS > 1u) tgm[(ry * KPARTS + kslice) * 128u + col] = val;
+    \\        else exl3_store(y + (size_t)(ry * uint(NSPLIT) + split) * uint(ODIM) + ot0 * TILE + col, val);
     \\      }
     \\    }
     \\  }

@@ -22,9 +22,8 @@ pub const max_positions: u32 = 1 << 30;
 
 /// Whether `heads * head_dim` and `(heads + 2 * kv_heads) * head_dim` fit a `c_int` for the bounds above.
 pub fn attentionDimsFit(heads: u32, kv_heads: u32, head_dim: u32) bool {
-    if (heads == 0 or heads > max_heads or kv_heads == 0 or kv_heads > max_heads or head_dim == 0 or head_dim > max_head_dim) return false;
-    const qkv = (@as(u64, heads) + 2 * @as(u64, kv_heads)) * head_dim;
-    return qkv <= std.math.maxInt(c_int);
+    comptime std.debug.assert((@as(u64, max_heads) + 2 * @as(u64, max_heads)) * max_head_dim <= std.math.maxInt(c_int));
+    return heads > 0 and heads <= max_heads and kv_heads > 0 and kv_heads <= max_heads and head_dim > 0 and head_dim <= max_head_dim;
 }
 
 /// `f` as an `f32` that is finite, or null: `1e308` is a finite `f64` and `+inf` as an `f32`.

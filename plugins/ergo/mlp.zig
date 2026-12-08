@@ -97,7 +97,6 @@ pub const Moe = struct {
         const r = try route(w, g, logits, dt);
         const inds = r[0];
         const scores = r[1];
-        sup.Prof.markPair(.router, inds, scores);
         const K = w.top_k;
         const bs = B * S;
         const total = bs * K;
@@ -133,7 +132,7 @@ pub const Moe = struct {
             },
             .exl3 => |eb| {
                 sushi_exl3.kernels.setDecodeParams(.mul1);
-                const tile_order: sushi_exl3.kernels.TileOrder = if (eb.tile_major) .tile_major else .pack;
+                const down_mode: sushi_exl3.kernels.DownLaneMode = if (eb.tile_major) .one_row_tile_major else .one_row;
                 const is_ep = w.ep_count > 0;
                 const ep_lim: c_int = if (is_ep) w.ep_count else 0x7fffffff;
                 if (bs == 1) {
@@ -151,24 +150,19 @@ pub const Moe = struct {
                         try ergoPrepareLane(g.s, x_in, eb.up.suh, slots_use, H, total, ep_lim)
                     else
                         try sushi_exl3.kernels.prepareIndexed(g.s, x_in, eb.up.suh, slots_use));
-                    sup.Prof.mark(.routed_prep, prep_up);
                     const up_inner = try g.adopt(if (use_one_row)
-                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_up, eb.up.trellis, slots_use, true, tile_order)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_up, eb.up.trellis, slots_use, down_mode)
                     else
                         try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_up, eb.up.trellis, slots_use));
-                    sup.Prof.mark(.routed_up, up_inner);
                     const prep_down = try g.adopt(try ergoExl3Relu2Bridge(g.s, up_inner, eb.up.svh, eb.down.suh, slots_use, w.inter, total, use_one_row, ep_lim));
-                    sup.Prof.mark(.routed_brg, prep_down);
                     const down_inner = try g.adopt(if (use_one_row)
-                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_down, eb.down.trellis, slots_use, true, tile_order)
+                        try sushi_exl3.kernels.downLaneCoopOrdered(g.s, prep_down, eb.down.trellis, slots_use, down_mode)
                     else
                         try sushi_exl3.kernels.indexedGemvCoopF16(g.s, prep_down, eb.down.trellis, slots_use));
-                    sup.Prof.mark(.routed_dn, down_inner);
                     down_raw = try g.adopt(if (is_ep)
                         try ergoFinishEp(g.s, down_inner, eb.down.svh, slots_use, H, total, ep_lim)
                     else
                         try sushi_exl3.kernels.finishIndexedAs(g.s, down_inner, eb.down.svh, slots_use, dt));
-                    sup.Prof.mark(.routed_fin, down_raw);
                     if (is_ep) norm_sel = slots_use;
                 } else {
                     const flat_u32 = if (ops.dtype(flat) == .uint32) flat else try g.astype(flat, .uint32);
@@ -232,9 +226,7 @@ pub const Moe = struct {
 
         const sh_up = try w.shared_up.forward(g, x);
         const sh_act = try relu2(g, sh_up);
-        sup.Prof.mark(.shared_up, sh_act);
         var sh_raw = try w.shared_down.forward(g, sh_act);
-        sup.Prof.mark(.shared_dn, sh_raw);
 
         if (w.ep_count > 0) {
             // Expert-parallel path: each rank reduces its local full-width experts BEFORE all_sum,
@@ -258,12 +250,10 @@ pub const Moe = struct {
                 inv_opt != null,
                 c.shared.eps,
             );
-            sup.Prof.mark(.moe_epil, routed_local);
             if (w.dist) |d| {
                 const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
                 const packed_in = try g.concat(&.{ routed_local, sh_2d }, 0);
                 const summed = try sup.allSum(g, d, packed_in);
-                sup.Prof.mark(.moe_allsum, summed);
                 routed_local = try g.sliceAxis(summed, 0, 0, bs);
                 sh_raw = try g.reshape(try g.sliceAxis(summed, 0, bs, 2 * bs), &.{ B, S, H });
             }
@@ -276,7 +266,6 @@ pub const Moe = struct {
             const sh_2d = try g.reshape(sh_raw, &.{ bs, H });
             const packed_in = try g.concat(&.{ down_raw, sh_2d }, 0);
             const summed = try sup.allSum(g, d, packed_in);
-            sup.Prof.mark(.moe_allsum, summed);
             down_raw = try g.sliceAxis(summed, 0, 0, total);
             sh_raw = try g.reshape(try g.sliceAxis(summed, 0, total, total + bs), &.{ B, S, H });
         }
@@ -302,7 +291,6 @@ pub const Moe = struct {
                 inv_opt != null,
                 c.shared.eps,
             );
-            sup.Prof.mark(.moe_epil, out_fused);
             return parent.keep(out_fused);
         }
 

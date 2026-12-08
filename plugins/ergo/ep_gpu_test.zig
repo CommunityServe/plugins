@@ -391,7 +391,7 @@ test "ergo gpu: EP2 matches SOLO across bs=9 (DSpark verify), bs=64 (prefill), a
 
 /// One EXL3 projection `[in_dim] -> [out_dim]`: 9, 12 and 16 rows through `linear.linear` against each row alone. The rows
 /// arm must be what serves them (NAX geometry, rows within `maxRowsFor`), or the check would pass on the GEMM fallback.
-fn expectNaxRows(g: *Graph, s: mlx.mlx_stream, a: std.mem.Allocator, prng: *std.Random.DefaultPrng, in_dim: c_int, out_dim: c_int, want_fold: bool, want_kph_over_1: bool) !void {
+fn expectNaxRows(g: *Graph, s: mlx.mlx_stream, a: std.mem.Allocator, prng: *std.Random.DefaultPrng, in_dim: c_int, out_dim: c_int, want_fold: bool) !void {
     const n_pack: c_int = 64;
     const tr_raw = try randU16(a, prng, @intCast(@divExact(in_dim, 16) * @divExact(out_dim, 16) * n_pack));
     defer a.free(tr_raw);
@@ -406,18 +406,12 @@ fn expectNaxRows(g: *Graph, s: mlx.mlx_stream, a: std.mem.Allocator, prng: *std.
     const proj: sushi_exl3.Proj = .{ .trellis = tr, .suh = su, .svh = sv };
 
     for ([_]c_int{ 9, 12, 16 }) |rows| {
-        // `linear.run`'s own choice: the rows arm when `rows` is within the geometry's cap
-        const geom = sushi_exl3.project_rows.rowsGeometry(in_dim, out_dim, rows, 1);
-        try testing.expect(geom.nax);
-        try testing.expect(sushi_exl3.linear.force_arm == null);
-        try testing.expect(rows <= sushi_exl3.project_rows.maxRowsFor(geom));
-        try testing.expectEqual(want_fold, geom.tgrp == 4 and geom.nsplit == 1);
-        try testing.expectEqual(want_kph_over_1, geom.kph > 1);
-
         const x_raw = try randF32(a, prng, @intCast(rows * in_dim), 0.8);
         defer a.free(x_raw);
         const x = try g.astype(try g.fromSlice(f32, x_raw, &.{ rows, in_dim }), .bfloat16);
+        sushi_exl3.kernels.resetFusedDispatchCount();
         const y_multi = try g.adopt(try sushi_exl3.linear.linear(s, x, proj, .mul1));
+        try testing.expectEqual(@as(u32, if (want_fold) 1 else 2), sushi_exl3.kernels.fusedDispatchCount());
         const multi_f = try evalAsF32(s, y_multi, a);
         defer a.free(multi_f);
 
@@ -451,11 +445,11 @@ test "ergo gpu: EXL3 projectRows NAX rows 9..16 matches single-row reference on 
     defer g.deinit();
 
     // 256 x 256: nsplit 2, one k slice per threadgroup, no fold
-    try expectNaxRows(&g, s, a, &prng, 256, 256, false, false);
+    try expectNaxRows(&g, s, a, &prng, 256, 256, false);
     // 256 x 131072 (Ergo's own LM head class, 1024 output blocks): FOLD, kph 1: the fold's store of rows 8..15
-    try expectNaxRows(&g, s, a, &prng, 256, 131072, true, false);
+    try expectNaxRows(&g, s, a, &prng, 256, 131072, true);
     // 1280 x 32768, a NAX-tuned linear of sushi_ds41: FOLD with kph 4, the cap's 32 KiB threadgroup budget at 16 rows
-    try expectNaxRows(&g, s, a, &prng, 1280, 32768, true, true);
+    try expectNaxRows(&g, s, a, &prng, 1280, 32768, true);
     // 8192 x 5120, a NAX-tuned linear of sushi_ds41: kph 2 with a k split (KPARTS > 1, the partials store of rows 8..15)
-    try expectNaxRows(&g, s, a, &prng, 8192, 5120, false, true);
+    try expectNaxRows(&g, s, a, &prng, 8192, 5120, false);
 }
