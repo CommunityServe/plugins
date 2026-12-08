@@ -1050,7 +1050,8 @@ fn envOrUnset(name: [*:0]const u8) []const u8 {
 /// The precision load line (`src/precision_line.zig`): the resolved lossy and nondeterministic levers, then every set
 /// lever variable.
 fn logPrecision() void {
-    log.info("[qwen4_hint8] precision levers: int8_qk(--int8-qk)={} qsa_prefill_i8={} qsa_score_i8={} attn_dense_int8_gqa8={} attn_k26_quant={} qsa_k19_prefill={} moe_router_i8={} w8a8_moe_decode={} xrot_f32={} trunk_q4={} hc_up_quant={} gdn_prefill_quant_ab={} draft_lm_q2={} draft_lm_q4={} h4l_i8_cache={s} ple_fused={} moe_s2_sorted={s} moe_s2_no_atomic={s} moe_s2_fast={s} quant_v2={s}\n", .{
+    log.info("[qwen4_hint8] precision levers: claim_all={} int8_qk(--int8-qk)={} qsa_prefill_i8={} qsa_score_i8={} attn_dense_int8_gqa8={} attn_k26_quant={} qsa_k19_prefill={} moe_router_i8={} w8a8_moe_decode={} xrot_f32={} trunk_q4={} hc_up_quant={} gdn_prefill_quant_ab={} draft_lm_q2={} draft_lm_q4={} h4l_i8_cache={s} ple_fused={} moe_s2_sorted={s} moe_s2_no_atomic={s} moe_s2_fast={s} quant_v2={s}\n", .{
+        cfg_mod.claimAll(),
         kit.blocks.attention.nax_attention.naxCli().int8_qk_cli,
         attn.qsaPrefillI8Enabled(),
         attn.qsaScoreI8Enabled(),

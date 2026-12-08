@@ -21,17 +21,17 @@ projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L pac
 | item | value |
 |---|---|
 | `model_type` | `qwen4_moe` and `qwen4_moe_text` (`config.zig` `model_types`) |
-| claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; otherwise "by type" (`config.zig` `claimsFn`) |
+| claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; an unmarked pack only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (`config.zig` `claimsFn`) |
 | packs | the BF16 release with its 128 embedded PLE n-gram shards; uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk, HINT4L-expert packs (TurboNAX `tools/quantize/quantize_hint4l.py`) |
 | expert formats | HINT8, HINT4L-G16-M8, HINT4L-G16 and HINT4L-G32 (`docs/FORMATS.md` section 1) |
 | drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
 | inputs | text |
 | hardware | the HINT8 and HINT4L kernels need an M5-class GPU with NAX |
 
-mlx-serve's built-in `qwen4_exp` runner also claims `qwen4_moe` "by type" at this repository's kit pin. The host
-gives a pack to an outside plugin only when its claim ranks above every built-in's, and a built-in wins a tie
-(mlx-serve `src/host/plugins/loader.zig` `outsideWinner`). So on such a host the plugin serves every HINT8 and HINT4L
-pack, and the built-in serves the BF16 release (see "Open items").
+mlx-serve's built-in `qwen4_exp` runner claims `qwen4_moe` "by type" at this repository's kit pin, so a host with that
+built-in serves the BF16 release itself. The plugin serves every HINT8 and HINT4L pack. With `MLX_SERVE_QWEN4_CLAIM=all`
+it claims the BF16 release too, by marker, which ranks above the built-in: a KLD reference on the plugin's exact path
+uses it.
 
 ## How it works
 
@@ -108,7 +108,6 @@ its machine and commit.
 | item | what closes it |
 |---|---|
 | The settings are about 150 environment variables read in many places, with defaults in code. No preset exists, and a value outside a switch's set is not refused. | The settings registry with one simple preset and every flag. |
-| The BF16 release is claimed "by type", the same rank as mlx-serve's built-in `qwen4_exp`, so a host with that built-in serves the release on the built-in, not on this plugin. | A decision: claim only HINT8 and HINT4L packs, or claim the release by an explicit setting, as `inkling2_hint8` does. |
 | The bill names only the SSM checkpoint bytes, and the resident-bytes hook subtracts a fixed 44 GiB. The in-memory PLE table, the drafters and the per-slot state are not billed. | A bill that is the sum of what the load allocates. |
 | No speed or accuracy number is recorded for this version. | A measured table in "Benchmarks". |
 

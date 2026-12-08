@@ -11,6 +11,15 @@ const env_file = @import("src/env_file.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_moe", "qwen4_moe_text" };
 
+/// `MLX_SERVE_QWEN4_CLAIM=all` (from the process environment; the host claims before the env file loads) claims every
+/// qwen4_moe pack, the BF16 release included, by marker, so the plugin serves a pack that the host's built-in
+/// `qwen4_exp` also claims. A KLD reference on the plugin's exact path sets it. Without it the plugin claims only
+/// HINT8 and HINT4L packs, and the built-in keeps the release.
+pub fn claimAll() bool {
+    const v = std.c.getenv("MLX_SERVE_QWEN4_CLAIM") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "all");
+}
+
 fn claimsFn(model_type: abi.Str, config_json: abi.Str, _: *const abi.PackDir) callconv(.c) abi.Claim {
     const mt = model_type.slice();
     var matched = false;
@@ -27,7 +36,7 @@ fn claimsFn(model_type: abi.Str, config_json: abi.Str, _: *const abi.PackDir) ca
     {
         return .by_marker;
     }
-    return .by_type;
+    return if (claimAll()) .by_marker else .no;
 }
 
 pub const claims: *const fn (abi.Str, abi.Str, *const abi.PackDir) callconv(.c) abi.Claim = &claimsFn;
@@ -574,13 +583,24 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
     p.private = null;
 }
 
-test "qwen4_hint8: claims qwen4_moe and qwen4_moe_text only (by_marker when quantized)" {
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "qwen4_hint8: claims HINT-marked qwen4_moe packs only; CLAIM=all claims every qwen4_moe pack by marker" {
     var d: abi.PackDir = undefined;
-    try std.testing.expectEqual(abi.Claim.by_type, claims(.of("qwen4_moe"), .of("{}"), &d));
+    _ = unsetenv("MLX_SERVE_QWEN4_CLAIM");
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), .of("{}"), &d));
     try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{\"hint4l_quant\":{}}"), &d));
     try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{\"hint8_quant\":{}}"), &d));
-    try std.testing.expectEqual(abi.Claim.by_type, claims(.of("qwen4_moe_text"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe_text"), .of("{}"), &d));
     try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_exp"), .of("{\"hint4l_quant\":{}}"), &d));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_CLAIM", "all", 1));
+    defer _ = unsetenv("MLX_SERVE_QWEN4_CLAIM");
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe_text"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_exp"), .of("{}"), &d));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_CLAIM", "1", 1));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), .of("{}"), &d));
 }
 
 test "qwen4_hint8: parses Qwen4-35B-A3B BF16 and HINT8 configs" {
