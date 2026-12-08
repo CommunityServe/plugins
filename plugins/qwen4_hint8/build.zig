@@ -133,6 +133,7 @@ fn resolveTurbonax(
 
 const mlx_free_filters = [_][]const u8{
     "qwen4_hint8:",
+    "mtp:",
 };
 
 const gpu_filters = [_][]const u8{
