@@ -311,10 +311,28 @@ pub const ParseError = error{
     InvalidConfigField,
     Unsupported,
     UnsupportedHint8Config,
+    UnsupportedHint4lFormat,
     InvalidNormConvention,
     InvalidPleLayer,
     OutOfMemory,
 };
+
+/// The `hint4l_quant` formats this loader decodes (docs/FORMATS.md section 1). The tensors' dtypes pick the decoder, and
+/// a `hint4l-g16-m6` or `hint4l-g16b` expert bank passes that check yet decodes wrongly (m6's U8 selectors through the
+/// M8 table; g16b's biases never read), as would a HINT4L trunk (cast to bf16). So the marker refuses every other format.
+/// `emit_as_hint8: true` packs store every quantized tensor as HINT8 and load whatever format the quantizer rounded.
+const hint4l_expert_formats = [_][]const u8{ "hint4l-g16", "hint4l-g16-m8", "hint4l-g32", "hint8", "raw" };
+const hint4l_trunk_formats = [_][]const u8{ "hint8", "raw" };
+
+fn checkHint4lFormat(obj: std.json.ObjectMap, key: []const u8, allowed: []const []const u8) ParseError!void {
+    const v = field(obj, key) orelse return;
+    if (v != .string) return error.InvalidConfigField;
+    for (allowed) |a| {
+        if (std.mem.eql(u8, v.string, a)) return;
+    }
+    kit.log.err("qwen4_hint8: hint4l_quant.{s} \"{s}\" is not a format this plugin decodes (docs/FORMATS.md section 1)\n", .{ key, v.string });
+    return error.UnsupportedHint4lFormat;
+}
 
 fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     const v = obj.get(key) orelse return null;
@@ -467,6 +485,11 @@ pub fn parseJson(c: *Config, root: std.json.ObjectMap) ParseError!void {
 
     if (field(root, "hint4l_quant")) |h4q| {
         if (h4q != .object) return error.UnsupportedHint8Config;
+        const emit_as_hint8 = if (field(h4q.object, "emit_as_hint8")) |v| (if (v == .bool) v.bool else return error.InvalidConfigField) else false;
+        if (!emit_as_hint8) {
+            try checkHint4lFormat(h4q.object, "expert_format", &hint4l_expert_formats);
+            try checkHint4lFormat(h4q.object, "trunk_format", &hint4l_trunk_formats);
+        }
         c.hint8.enabled = true;
         try readU32(h4q.object, "block_size", &c.hint8.block_size);
         try readU32(h4q.object, "hadamard", &c.hint8.hadamard);
@@ -647,4 +670,43 @@ test "qwen4_hint8: parses hint4l_quant metadata block" {
     try std.testing.expectEqual(@as(u32, 256), c.hint8.block_size);
     try std.testing.expectEqual(@as(u32, 256), c.hint8.hadamard);
     try std.testing.expect(facts(&c).caps.batches_decode);
+}
+
+test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the loader would decode wrongly" {
+    const head =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},"hint4l_quant":
+    ;
+    const Case = struct { quant: []const u8, err: ?ParseError };
+    const cases = [_]Case{
+        // The shipped pack's marker (HINT4L-GPTQ-RP), and the other forms the loader decodes.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\",\"emit_as_hint8\":false,\"hadamard\":256,\"block_size\":256}}", .err = null },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m8\",\"hadamard\":256,\"block_size\":256}}", .err = null },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g32\"}}", .err = null },
+        // Selectors the shape check accepts but the loader decodes another way, and a HINT4L trunk.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m6\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16b\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint4l-g16\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":7}}", .err = error.InvalidConfigField },
+        // Everything stored as HINT8: the rounded format does not matter.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m6\",\"emit_as_hint8\":true}}", .err = null },
+    };
+    for (cases) |k| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.quant });
+        defer std.testing.allocator.free(json);
+        var c: Config = .{};
+        if (k.err) |want| {
+            try std.testing.expectError(want, parseInto(&c, null, json, true));
+        } else {
+            try parseInto(&c, null, json, true);
+            try std.testing.expect(c.hint8.enabled);
+        }
+    }
 }
