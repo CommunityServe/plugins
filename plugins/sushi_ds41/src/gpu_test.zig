@@ -281,7 +281,8 @@ fn randomTrellis(sc: *Scope, shape: [4]c_int, seed: u64) !A {
 test "sushi_ds41 gpu: INT8 dense prefill matches the FP16 GEMM on a grouped projection" {
     if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
     const exl3 = @import("sushi_exl3");
-    if (!exl3.kernels.int8NaxOn()) return error.SkipZigTest;
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    try std.testing.expect(exl3.kernels.int8NaxOn());
     exl3.kernels.setDecodeParams(.mul1);
     defer exl3.kernels.setDecodeParams(.mul1);
     var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
@@ -307,7 +308,8 @@ test "sushi_ds41 gpu: INT8 dense prefill matches the FP16 GEMM on a grouped proj
 test "sushi_ds41 gpu: INT8 routed prefill matches the FP16 sorted GEMM on the same quantized rows" {
     if (std.c.getenv("SUSHI_DS41_GPU_TEST") == null) return error.SkipZigTest;
     const exl3 = @import("sushi_exl3");
-    if (!exl3.kernels.int8NaxOn()) return error.SkipZigTest;
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    try std.testing.expect(exl3.kernels.int8NaxOn());
     exl3.kernels.setDecodeParams(.mul1);
     defer exl3.kernels.setDecodeParams(.mul1);
     var sc = Scope.init(std.testing.allocator, mlx.gpuStream());
