@@ -19,6 +19,7 @@ pub const load = @import("src/load.zig");
 pub const model = @import("src/model.zig");
 pub const mtp = @import("src/mtp.zig");
 pub const dflash2 = @import("src/dflash2.zig");
+pub const passes = @import("src/passes.zig");
 
 pub const version = "0.1.0";
 pub const plugin = config.plugin;
@@ -41,6 +42,7 @@ pub const table = abi.ModelTable{
         .active = &serve.draftActive,
     } },
     .weights = &.{ .keep_key = &serve.keepKey, .resident_bytes = &serve.residentBytes },
+    .passes = &passes.hooks,
 };
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
@@ -52,6 +54,7 @@ comptime {
     _ = config;
     _ = env_file;
     _ = precision_line;
+    _ = passes;
     if (@import("builtin").is_test) {
         _ = ple_table;
         _ = @import("src/dflash2.zig");
