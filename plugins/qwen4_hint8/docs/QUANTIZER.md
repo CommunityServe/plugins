@@ -9,11 +9,11 @@ runs it.
 
 | Pack | Tool | Where |
 |---|---|---|
-| Qwen4-35B-A3B-HINT4L-GPTQ-RP, the shipped pack (HINT8 trunk, HINT4L-G16 experts) | `yaqa_sketch.py` with GPTQ rounding | TurboNAX `tools/quantize/`, in the later pull request |
-| HINT8 trunk with HINT4L-G16-M8 experts (a format the plugin loads; no pack ships) | `quantize_hint4l.py` | the same |
-| Uniform HINT8 (a format the plugin loads; no pack ships) | `convert_qwen4_hint8.py` | this folder, `scripts/` |
+| Qwen4-35B-A3B-HINT4L-GPTQ-RP, a shipped pack and the default (HINT8 trunk, HINT4L-G16 experts) | `yaqa_sketch.py` with GPTQ rounding | TurboNAX `tools/quantize/`, in the later pull request |
+| Qwen4-35B-A3B-HINT8, a shipped pack (uniform HINT8) | `convert_qwen4_hint8.py` | this folder, `scripts/` |
+| HINT8 trunk with HINT4L-G16-M8 experts (a format the plugin loads; no pack ships) | `quantize_hint4l.py` | TurboNAX `tools/quantize/`, in the later pull request |
 
-## 1. The shipped pack
+## 1. The RP pack
 
 TurboNAX `tools/quantize/yaqa_sketch.py`, at TurboNAX commit `4655a34e`, made Qwen4-35B-A3B-HINT4L-GPTQ-RP from the
 BF16 release. The pack's `config.json` records the settings in its `hint4l_quant` block (FORMATS.md section 3).
@@ -22,11 +22,19 @@ BF16 release. The pack's `config.json` records the settings in its `hint4l_quant
 - The routed experts are HINT4L-G16, rounded with GPTQ.
 - The calibration set is 2,048 RedPajama sequences of 2,048 tokens.
 
-## 2. `scripts/convert_qwen4_hint8.py` (uniform HINT8)
+## 2. `scripts/convert_qwen4_hint8.py` (the HINT8 pack)
 
-The script reads the BF16 Qwen4-35B-A3B safetensors one shard at a time. It writes every quantizable projection as
-HINT8: `I8-H256-B256F` when K is above 256, `I8-H256-RF` when K is 256. It keeps the vision tower, norms, router gates,
-convolutions, embeddings, the PLE n-gram shards and the `mtp.*` head in BF16. It runs on the CPU with NumPy.
+`scripts/convert_qwen4_hint8.py` made Qwen4-35B-A3B-HINT8 from the BF16 release (FORMATS.md section 5.2 lists what the
+pack stores).
+
+The script reads the BF16 Qwen4-35B-A3B safetensors one shard at a time. It writes each projection on its list of
+names as HINT8: `I8-H256-B256F` when K is above 256, `I8-H256-RF` when K is 256. The routed experts become stacked
+HINT8. The name rules also match the `mtp.*` head, so the script quantizes the head's projections and routed experts
+too. The scale rule is `s = max(a / 127, f32(1e-20))`, where `a` is the largest absolute value in a block of 256
+rotated weights. The script rounds each code to the nearest integer, ties to
+even, and clips it to ±127. It keeps every other tensor as the release stores it: the vision tower, norms, router
+gates, GDN `in_proj_a` and `in_proj_b`, convolutions and embeddings. It hard-links each shard file that holds only PLE
+n-gram tensors, so `--dst` must be on the same file system as `--src`. It runs on the CPU with NumPy.
 
 | Flag | Default | Description |
 |---|---:|---|
@@ -54,7 +62,7 @@ python3 quantize_hint4l.py \
 - `--expert-format hint4l-g16-m8` is needed because the tool's default is `hint4l-g16`.
 - `--lut-npy` names the file that holds the M8 table.
 - `--exclude '^mtp\.'` keeps the MTP head in BF16. Without it, the tool quantizes the MTP head by the same name rules
-  as the trunk, as in the shipped pack.
+  as the trunk, as in the RP pack.
 - The plugin does not load HINT4L trunk projections, `hint4l-g8`, `hint4l-g16b` or `hint4l-g16-m6` experts
   (FORMATS.md section 1).
 

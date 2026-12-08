@@ -11,13 +11,21 @@ model's forward with its own code: the GatedDeltaNet and gated-attention layers,
 streams, the per-layer embedding (PLE) with its n-gram table, the routed and shared experts, and the in-checkpoint MTP
 head as the drafter.
 
-The shipped pack is Qwen4-35B-A3B-HINT4L-GPTQ-RP. Its trunk is HINT8, where every quantized projection is
-Hadamard-rotated int8 with f32 scales. Its routed experts are HINT4L-G16, which stores 4-bit codes and, for each group
-of 16 weights, a 4-bit selector that picks one of 16 int8 tables. GPTQ rounded the experts on a RedPajama calibration
-set. The BF16 release is the reference for that pack. The plugin can also load a uniform HINT8 pack and a HINT8-trunk
-pack with HINT4L-G16-M8 or HINT4L-G32 experts, but no pack in those formats ships with this version. On an M5-class
-GPU the HINT8 and HINT4L projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L packs are lossy
-against the BF16 release.
+Two packs ship with this version. Both have a HINT8 trunk, where every quantized projection is Hadamard-rotated
+int8 with f32 scales.
+
+- Qwen4-35B-A3B-HINT4L-GPTQ-RP (the RP pack, 63.4 GB on disk) is the default pack and the smaller one. Use it unless
+  you need the HINT8 pack's accuracy. Its routed experts are HINT4L-G16, which stores 4-bit codes and, for each group
+  of 16 weights, a 4-bit selector that picks one of 16 int8 tables. GPTQ rounded the experts on a RedPajama
+  calibration set.
+- Qwen4-35B-A3B-HINT8 (the HINT8 pack, 78.8 GB on disk) is uniform HINT8: every quantized tensor is HINT8, and the other
+  tensors stay as the release stores them. Its routed experts, in the trunk and in the MTP head, are HINT8 too. It is
+  the larger pack and the more accurate one.
+
+No setting selects the model pack: the plugin serves the pack that the host loads. The BF16 release is the reference
+for both packs. The plugin can also load a HINT8-trunk pack with HINT4L-G16-M8 or HINT4L-G32 experts, but no pack in
+those formats ships with this version. On an M5-class GPU the HINT8 and HINT4L projections run on the matrix units
+(NAX) through TurboNAX. Both shipped packs, and every HINT8 or HINT4L pack, are lossy against the BF16 release.
 
 ## What it serves
 
@@ -25,9 +33,9 @@ against the BF16 release.
 |---|---|
 | `model_type` | `qwen4_moe` and `qwen4_moe_text` (`config.zig` `model_types`) |
 | claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; an unmarked pack only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (`config.zig` `claimsFn`) |
-| shipped pack | Qwen4-35B-A3B-HINT4L-GPTQ-RP: HINT8 trunk, HINT4L-G16 routed experts (`docs/FORMATS.md` section 5) |
+| shipped packs | Qwen4-35B-A3B-HINT4L-GPTQ-RP, the default: HINT8 trunk, HINT4L-G16 routed experts. Qwen4-35B-A3B-HINT8: uniform HINT8 (`scripts/convert_qwen4_hint8.py`). Both in `docs/FORMATS.md` section 5 |
 | reference | the BF16 release with its 128 embedded PLE n-gram shards, claimed only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (the host claims before the env file loads) |
-| other formats it loads | uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk packs with HINT4L-G16-M8 or HINT4L-G32 experts (`docs/FORMATS.md` section 1) |
+| other formats it loads | HINT8-trunk packs with HINT4L-G16-M8 or HINT4L-G32 experts (`docs/FORMATS.md` section 1) |
 | drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
 | inputs | text |
 | hardware | the HINT8 and HINT4L kernels need an M5-class GPU with NAX |

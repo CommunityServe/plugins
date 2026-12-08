@@ -7,18 +7,19 @@ page and the code disagree, the code wins.
 
 ## Summary
 
-The shipped pack, Qwen4-35B-A3B-HINT4L-GPTQ-RP, has a HINT8 trunk and HINT4L-G16 routed experts (section 5). HINT8 is
+Two packs ship with this version (section 5). Qwen4-35B-A3B-HINT4L-GPTQ-RP (the RP pack), the default and smaller pack,
+has a HINT8 trunk and HINT4L-G16 routed experts. Qwen4-35B-A3B-HINT8 (the HINT8 pack), the larger and more accurate
+pack, is uniform HINT8: every quantized tensor is HINT8, and the other tensors stay as the release stores them. HINT8 is
 `I8-H256-B256F` when K > 256 and `I8-H256-RF` when K = 256. The loader also accepts raw BF16 (the release, which is the
-reference), uniform HINT8 packs, and the HINT4L-G16-M8 (`L4G16M8-H256-B256F`, 4.625 bits per weight) and HINT4L-G32
-expert variants. No pack in those other forms ships with this version. The loader reads HINT4L only for stacked
-experts.
+reference), and the HINT4L-G16-M8 (`L4G16M8-H256-B256F`, 4.625 bits per weight) and HINT4L-G32 expert variants. No pack
+in those other forms ships with this version. The loader reads HINT4L only for stacked experts.
 
 ## 1. What the loader accepts
 
 | Form | Where | Loaded | Source |
 |---|---|---|---|
-| HINT8 (`I8-H256-B256F`, `I8-H256-RF` at K = 256) | Any linear and stacked experts | Yes | `src/load.zig` `loadLinear`; `src/hint8_moe.zig` |
-| HINT4L-G16 (`hint4l-g16`), the shipped pack's expert format | Stacked experts | Yes (U64 selectors) | `src/hint8_moe.zig` `validateHint4lExperts` |
+| HINT8 (`I8-H256-B256F`, `I8-H256-RF` at K = 256), the trunk format of both shipped packs and the HINT8 pack's expert format | Any linear and stacked experts | Yes | `src/load.zig` `loadLinear`; `src/hint8_moe.zig` |
+| HINT4L-G16 (`hint4l-g16`), the RP pack's expert format | Stacked experts | Yes (U64 selectors) | `src/hint8_moe.zig` `validateHint4lExperts` |
 | HINT4L-G16-M8 (`hint4l-g16-m8`) | Stacked experts | Yes (U8 selectors) | same |
 | HINT4L-G32 (`hint4l-g32`) | Stacked experts | Yes (U32 selectors) | same |
 | HINT4L-G8 | Any | No: its selectors fail the shape check | same |
@@ -58,7 +59,9 @@ The HINT8 converter (`scripts/convert_qwen4_hint8.py`) writes this block:
 "hint8_quant": { "format": "hint8", "block_size": 256, "hadamard": 256, "quantized_tensors": <count> }
 ```
 
-The HINT4L quantizer (TurboNAX `tools/quantize`, QUANTIZER.md) writes this block. This is the shipped pack's block,
+`quantized_tensors` counts the source tensors that the converter quantized. In the HINT8 pack it is 523.
+
+The HINT4L quantizer (TurboNAX `tools/quantize`, QUANTIZER.md) writes this block. This is the RP pack's block,
 shortened. `counts` holds the converted tensor counts, and the other fields record the quantizer's arguments:
 
 ```json
@@ -85,10 +88,15 @@ quantizes the input once. In decode (16 rows or fewer), the GEMVs multiply the w
 (f32 with `MLX_SERVE_QWEN4_XROT_F32=1`), so HINT4L decode runs W4A16 by default. `MLX_SERVE_QWEN4_W8A8_MOE=1` switches
 the routed experts' decode to int8 activations (`src/hint8_moe.zig`).
 
-## 5. The shipped pack
+## 5. The shipped packs
 
-Qwen4-35B-A3B-HINT4L-GPTQ-RP is the one pack that ships with this version. The quantizer sends each tensor to a class by
-its name. The shipped pack stores these formats (read from its safetensors headers):
+Two packs ship with this version. Qwen4-35B-A3B-HINT4L-GPTQ-RP is the default pack and the smaller one (63.4 GB on
+disk). Qwen4-35B-A3B-HINT8 is the larger pack and the more accurate one (78.8 GB on disk). The tool that made each pack
+chose each tensor's format by the tensor's name. The tables below come from each pack's safetensors headers.
+
+### 5.1 Qwen4-35B-A3B-HINT4L-GPTQ-RP
+
+The RP pack stores these formats. Its `config.json` has a `hint4l_quant` block (section 3).
 
 | Tensor family | Format |
 |---|---|
@@ -99,3 +107,27 @@ its name. The shipped pack stores these formats (read from its safetensors heade
 | Routed experts (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`) | HINT4L-G16 (`.weight` U8, `.mscales` U64, `.scales` F32) |
 | The `mtp.*` head | `fc_embedding`, `fc_hidden`, attention and shared expert in HINT8; routed experts in HINT4L-G16; router and gates in BF16 |
 | Norms, routers (`mlp.gate`, `shared_expert_gate`), `block_inject_weight`, convolutions, embeddings, `ngram_embedding`, the vision tower | Raw BF16 |
+
+### 5.2 Qwen4-35B-A3B-HINT8
+
+The HINT8 pack stores these formats. Its `config.json` has this `hint8_quant` block and no `hint4l_quant` block:
+
+```json
+"hint8_quant": { "format": "hint8", "block_size": 256, "hadamard": 256, "quantized_tensors": 523 }
+```
+
+| Tensor family | Format |
+|---|---|
+| Attention (`q/k/v/o_proj`, `indexer.index_qk_proj`) | HINT8 |
+| GDN (`in_proj_qkv`, `in_proj_z`, `out_proj`) | HINT8; `in_proj_a` and `in_proj_b` stay BF16 |
+| Hyper-connections (`input_mix_weight_down/up`) | HINT8 |
+| Shared expert (`gate/up/down_proj`), PLE (`key/value_proj`), `lm_head` | HINT8 |
+| Routed experts (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`) | HINT8, stacked: `gate_up_proj` I8 [256, 1024, 2048] with F32 [256, 1024, 8] scales, `down_proj` I8 [256, 2048, 512] with F32 [256, 2048, 2] scales (E = 256 experts) |
+| The `mtp.*` head | `fc_embedding`, `fc_hidden`, hyper-connections, attention, shared expert and routed experts in HINT8; router and gates in BF16 |
+| Norms, routers (`mlp.gate`, `shared_expert_gate`), `block_inject_weight`, GDN `A_log` and `dt_bias`, convolutions, embeddings, `ngram_embedding`, the vision tower | Raw BF16 |
+| PLE index tensors (`layer_multipliers`, `ngram_heads_offsets`, `ngram_heads_vocab_sizes`) | I64, as in the release |
+
+The hyper-connection rows cover each layer's attention and MLP hyper-connections and `hyper_connection_mixer`. The
+`input_mix_weight_up` projections have K = 256, so they are `I8-H256-RF` with F32 [N] scales. Every other HINT8 single
+matrix is `I8-H256-B256F`. Of the 523 quantized tensors, 505 are outside the `mtp.*` head (425 single matrices and 80
+stacked expert tensors), and 18 are in it.
