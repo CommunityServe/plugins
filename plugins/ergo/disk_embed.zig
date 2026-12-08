@@ -58,6 +58,7 @@ pub const DiskEmbed = struct {
     fn openShard(al: std.mem.Allocator, dir_fd: std.c.fd_t, name: []const u8, vocab: u32, hidden: u32) !?DiskEmbed {
         if (!isPlainShardName(name)) return null;
         const f = openRegular(al, dir_fd, name) catch return null;
+        errdefer _ = std.c.close(f.fd);
         const l = (try layoutOfShard(al, f.fd, f.size, vocab, hidden)) orelse {
             _ = std.c.close(f.fd);
             return null;
@@ -478,9 +479,12 @@ test "disk embed: a table whose byte count overflows u64 is refused, not wrapped
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // 2^31 * 2^31 * 4 wraps to 0 in u64
-    const hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[2147483648,2147483648],\"data_offsets\":[0,4]}}";
-    try testing.expect(layoutOf(a, hdr, std.math.maxInt(u64), 1 << 31, 1 << 31) == null);
+    // (2^31 + 1) * 2^31 * 4 wraps u64 to 2^33, exactly the span these offsets claim
+    const hdr = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[2147483649,2147483648],\"data_offsets\":[0,8589934592]}}";
+    try testing.expect(layoutOf(a, hdr, std.math.maxInt(u64), (1 << 31) + 1, 1 << 31) == null);
+    // 2^31 * 2^31 * 4 wraps to 0, which the span check already refuses
+    const zero = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[2147483648,2147483648],\"data_offsets\":[0,4]}}";
+    try testing.expect(layoutOf(a, zero, std.math.maxInt(u64), 1 << 31, 1 << 31) == null);
 }
 
 test "disk embed: a model dir with an embedded NUL is refused" {
@@ -493,4 +497,30 @@ test "disk embed: a model dir with an embedded NUL is refused" {
     try writeFile(t.dir, "top.safetensors", try shardBytes(a, hdr, &std.mem.zeroes([8]u8)));
     const path = try std.fmt.allocPrint(a, "{s}\x00/ignored", .{try dirPath(a, &t)});
     try testing.expect(try DiskEmbed.open(a, path, 1, 2) == null);
+}
+
+test "disk embed: an allocation that fails after the shard opened closes its descriptor" {
+    var t = testing.tmpDir(.{});
+    defer t.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json = "{\"tok_embeddings.weight\":{\"dtype\":\"F32\",\"shape\":[1,2],\"data_offsets\":[0,8]}}";
+    const hdr = try a.alloc(u8, 8192);
+    @memset(hdr, ' ');
+    @memcpy(hdr[0..json.len], json);
+    try writeFile(t.dir, "top.safetensors", try shardBytes(a, hdr, &std.mem.zeroes([8]u8)));
+    const path = try dirPath(a, &t);
+
+    const before = openFds();
+    var fail_at: usize = 0;
+    while (fail_at < 24) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        const opened = DiskEmbed.open(failing.allocator(), path, 1, 2) catch null;
+        if (opened) |d| {
+            var owned = d;
+            owned.close();
+        }
+        try testing.expectEqual(before, openFds());
+    }
 }

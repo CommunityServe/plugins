@@ -119,6 +119,22 @@ pub fn quantGeometry(wsh: []const c_int, ssh: []const c_int, bsh: ?[]const c_int
     return .{ .bits = @intCast(bits), .group_size = group_size };
 }
 
+/// A floating dtype: the raw Metal kernels read these tensors as BF16, F16 or F32, so any other dtype would be read as
+/// garbage. `dt` is the kit's dtype enum; only its tag names matter here.
+pub fn expectFloatDtype(dt: anytype) error{InvalidTensorDtype}!void {
+    switch (dt) {
+        .bfloat16, .float16, .float32 => {},
+        else => return error.InvalidTensorDtype,
+    }
+}
+
+/// `sh` is exactly `want` and `dt` is floating: the kernels index by the model's dimensions, so a tensor of another
+/// shape would be read out of bounds.
+pub fn expectFloat(sh: []const c_int, dt: anytype, want: []const c_int) error{ InvalidTensorShape, InvalidTensorDtype }!void {
+    if (!std.mem.eql(c_int, sh, want)) return error.InvalidTensorShape;
+    try expectFloatDtype(dt);
+}
+
 /// A token id the embedding can look up and the `i32` id tensor can hold.
 pub fn tokenToI32(tok: u32, vocab: u32) error{InvalidTokenId}!i32 {
     if (tok >= vocab or tok > std.math.maxInt(i32)) return error.InvalidTokenId;
@@ -306,6 +322,27 @@ test "untrusted: a token past the vocabulary or the i32 range, an oversized row 
     try testing.expect(!isRowsHidden(&.{ 2, 9, 64 }, 9, 64));
     try testing.expect(!isRowsHidden(&.{ 9, 64 }, 9, 64));
     try testing.expect(!isRowsHidden(&.{ 1, 1, 9, 64 }, 9, 64));
+    try testing.expect(!isRowsHidden(&.{ 1, 9, 64, 1 }, 9, 64));
     try testing.expect(!isRowsHidden(&.{ 1, -1, 64 }, 9, 64));
     try testing.expect(!isRowsHidden(&.{}, 9, 64));
+}
+
+test "untrusted: a residual scale is exactly [hidden] and floating" {
+    const Dtype = enum { bfloat16, float16, float32, uint8, uint16, int16 };
+    const hidden: c_int = 64;
+    try expectFloat(&.{hidden}, Dtype.bfloat16, &.{hidden});
+    try expectFloat(&.{hidden}, Dtype.float16, &.{hidden});
+    try expectFloat(&.{hidden}, Dtype.float32, &.{hidden});
+    // as many elements as hidden, in another shape
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ hidden, 1 }, Dtype.float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ hidden, 1, 1 }, Dtype.float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ 1, 1, 1, hidden }, Dtype.float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{ 1, hidden }, Dtype.float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{hidden + 1}, Dtype.float32, &.{hidden}));
+    try testing.expectError(error.InvalidTensorShape, expectFloat(&.{}, Dtype.float32, &.{hidden}));
+    // the right shape, not a float
+    try testing.expectError(error.InvalidTensorDtype, expectFloat(&.{hidden}, Dtype.uint8, &.{hidden}));
+    try testing.expectError(error.InvalidTensorDtype, expectFloat(&.{hidden}, Dtype.uint16, &.{hidden}));
+    try testing.expectError(error.InvalidTensorDtype, expectFloatDtype(Dtype.int16));
+    try expectFloatDtype(Dtype.bfloat16);
 }

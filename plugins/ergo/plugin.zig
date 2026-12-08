@@ -196,7 +196,6 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
     return .ok;
 }
 
-
 fn embedF32(w: *const Model.Embed, parent: *Graph, ids: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
@@ -339,7 +338,7 @@ fn loadF32Slice0(r: *sup.Reader, o: *sup.Owned, full: []const u8, want: []const 
 fn loadSpherical(r: *sup.Reader, o: *sup.Owned, full: []const u8, hidden: u32) ![2]Array {
     const scale = try r.need(full);
     defer _ = mlx.mlx_array_free(scale);
-    try sup.expectFloat(ops.shape(scale), ops.dtype(scale), &.{ci(hidden)});
+    try untrusted.expectFloat(ops.shape(scale), ops.dtype(scale), &.{ci(hidden)});
     const pair = try sphericalGates(scale, r.s);
     var b_owned = false;
     var r_owned = false;
@@ -382,7 +381,7 @@ fn loadRawInOut(r: *sup.Reader, o: *sup.Owned, full: []const u8, in_dim: u32, ou
     };
     const sh = ops.shape(raw);
     if (sh.len != 2 or sh[0] != @as(c_int, @intCast(in_dim)) or sh[1] != @as(c_int, @intCast(out_dim))) return error.InvalidSharedExpertShape;
-    try sup.expectFloatDtype(ops.dtype(raw));
+    try untrusted.expectFloatDtype(ops.dtype(raw));
     if (slice_axis) |ax| {
         if (ax >= sh.len or slice_start < 0 or slice_end <= slice_start or slice_end > sh[ax]) return error.InvalidSlice;
         raw_live = false;
@@ -511,8 +510,12 @@ fn loadHeadF32(r: *sup.Reader, o: *sup.Owned, vocab: u32, hidden: u32, vocab_sta
     const f32_w = if (ops.dtype(src_w) == .float32) try g.contiguous(src_w) else try g.contiguous(try g.astype(src_w, .float32));
     try ops.eval(f32_w);
     const owned = g.escape(f32_w);
-    errdefer _ = mlx.mlx_array_free(owned);
+    var owned_saved = false;
+    errdefer if (!owned_saved) {
+        _ = mlx.mlx_array_free(owned);
+    };
     try o.own(owned);
+    owned_saved = true;
     if (is_slice) {
         if (keep_full_bf16) |dst| {
             try ops.eval(head.w);
@@ -1385,6 +1388,7 @@ fn distServeRun(m: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     if (f.hidden_in.ctx != null) {
         if (m.base.weights.final_norm.ctx == null or !m.base.weights.head.linear.isLoaded())
             return error.MissingRank0Head;
+        if (!untrusted.isRowsHidden(ops.shape(.{ .ctx = f.hidden_in.ctx }), f.rows, m.base.weights.embed.hidden)) return error.InvalidHiddenShape;
         const pos: []const u32 = if (f.positions.len > 0) f.positions.slice()[0..1] else &[_]u32{0};
         const r: run_mod.Run = .{
             .mode = f.mode,
@@ -1624,5 +1628,4 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 test {
     _ = config;
     _ = dist;
-    _ = sup;
 }
