@@ -15241,7 +15241,7 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
                 _ = EnvWrap.setenv("TNX_MOE_EXPERT_PERSIST", cfg.persist, 1);
                 _ = EnvWrap.setenv("TNX_MOE_S2_PAIR", cfg.pair, 1);
                 _ = EnvWrap.setenv("TNX_MOE_S2_BM", cfg.bm, 1);
-                _ = EnvWrap.setenv("TNX_MOE_S2_BM_MIN_PAIRS", "32768", 1);
+                _ = EnvWrap.setenv("TNX_MOE_S2_BM_MIN_PAIRS", "0", 1);
                 _ = EnvWrap.setenv("TNX_MOE_S2_BN", cfg.bn, 1);
                 _ = EnvWrap.setenv("TNX_MOE_S2_NSG", cfg.nsg, 1);
                 _ = EnvWrap.setenv("TNX_MOE_S2_DIRECT", cfg.direct, 1);
@@ -15318,6 +15318,10 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
         // Lossless SLOT_SCATTER parity + 8-repeat bit-identity across full f32, stripped bf16 & DIRECT/NREP/PAIR/BN256/PERSIST
         const p_cfgs = [_]SlotArmCfg{
             .{ .label = "slot_f32", .slot_f32 = "1", .strip = "0", .direct = "0", .pair = "1" },
+            .{ .label = "slot_f32_ot16_nrep1", .slot_f32 = "1", .direct = "0", .pair = "0", .nrep = "1", .ot_rows = "16", .ot_f16 = "0" },
+            .{ .label = "slot_f32_ot16_nrep2", .slot_f32 = "1", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "16", .ot_f16 = "0" },
+            .{ .label = "slot_f32_pair2_ot16", .slot_f32 = "1", .direct = "0", .pair = "2", .nrep = "1", .ot_rows = "16", .ot_f16 = "0", .tilex = "0" },
+            .{ .label = "slot_f32_strip512", .slot_f32 = "1", .strip = "512", .direct = "0", .pair = "0", .nrep = "4", .ot_rows = "16", .ot_f16 = "0" },
             .{ .label = "strip256_bf16", .slot_f32 = "0", .strip = "256", .direct = "0", .pair = "1" },
             .{ .label = "slot_bf16_dir_nrep2", .slot_f32 = "0", .direct = "1", .pair = "0", .nrep = "2" },
             .{ .label = "slot_bf16_dir_nrep4", .slot_f32 = "0", .direct = "1", .pair = "0", .nrep = "4" },
@@ -15326,6 +15330,7 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
             .{ .label = "slot_bf16_dir_persist", .slot_f32 = "0", .direct = "1", .pair = "0", .persist = "1" },
             .{ .label = "slot_ot16_nrep2", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "16", .ot_f16 = "0" },
             .{ .label = "slot_ot32f16_nrep2", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "32", .ot_f16 = "1" },
+            .{ .label = "slot_bf16_pair2_ot32f16", .slot_f32 = "0", .direct = "0", .pair = "2", .nrep = "1", .ot_rows = "32", .ot_f16 = "1" },
             .{ .label = "slot_pair1_ot64f16", .slot_f32 = "0", .direct = "0", .pair = "1", .nrep = "1", .ot_rows = "64", .ot_f16 = "1" },
         };
         const n_elems: usize = @intCast(m_p * k_dim);
@@ -15367,6 +15372,26 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
                 try testing.expectEqualSlices(u16, rep0_copy, ri_ptr[0..n_elems]);
             }
             std.debug.print("  [W13 SLOT_SCATTER {s:21} M={d}] parity=(plain:{d:.7}, shared:{d:.7}) 8-repeat_bit_identical=yes\n", .{ pc.label, m_p, c_plain, c_shared });
+        }
+
+        // Explicit refusal-by-name guards for SLOT_SCATTER (no silent fallback or precision downgrade).
+        {
+            setSlotArm(.{ .label = "refuse_otf16_ot64", .slot_f32 = "1", .direct = "0", .ot_rows = "64", .bn = "128", .ot_f16 = "0" });
+            try testing.expectError(
+                error.TurboNaxSlotScatterRefused,
+                tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, total_pairs, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s),
+            );
+            setSlotArm(.{ .label = "refuse_bad_pairs", .slot_f32 = "1", .direct = "0", .ot_rows = "16", .ot_f16 = "0" });
+            try testing.expectError(
+                error.TurboNaxSlotScatterRefused,
+                tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, total_pairs - 1, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s),
+            );
+            setSlotArm(.{ .label = "refuse_bad_slot_f32", .slot_f32 = "2", .direct = "0", .ot_rows = "16", .ot_f16 = "0" });
+            try testing.expectError(
+                error.TurboNaxSlotScatterRefused,
+                tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(act_q, dn_q, act_s, dn_s, rt.tiles, rt.count, rt.order, sc_a, total_pairs, rt.max_tiles, k_dim, inter, m_p, topk, .bfloat16, 64, s),
+            );
+            std.debug.print("  [W13 SLOT_SCATTER refusals] ot64_f32=Refused pairs_mismatch=Refused bad_slot_f32=Refused -> ok\n", .{});
         }
 
         if (do_bench) {
@@ -15411,16 +15436,14 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
             const b_arms = [_]SlotArmCfg{
                 .{ .label = "atomic_f32", .no_atom = "0", .sorted = "0", .slot_sc = "0", .direct = "0", .pair = "1" },
                 .{ .label = "sorted_noatom", .no_atom = "1", .sorted = "1", .slot_sc = "0", .direct = "0", .pair = "1" },
-                .{ .label = "slot_bf16_nrep2", .slot_f32 = "0", .direct = "1", .pair = "0", .nrep = "2" },
-                .{ .label = "slot_bf16_nrep4", .slot_f32 = "0", .direct = "1", .pair = "0", .nrep = "4" },
-                .{ .label = "slot_bf16_pair1_tx0", .slot_f32 = "0", .direct = "1", .pair = "1", .nrep = "1", .tilex = "0" },
-                .{ .label = "slot_ot16_nrep2", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "16", .ot_f16 = "0" },
-                .{ .label = "slot_ot16_nrep4", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "4", .ot_rows = "16", .ot_f16 = "0" },
-                .{ .label = "slot_ot32f16_nrep2", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "32", .ot_f16 = "1" },
-                .{ .label = "slot_ot32f16_nrep4", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "4", .ot_rows = "32", .ot_f16 = "1" },
-                .{ .label = "slot_pair1_ot64f16", .slot_f32 = "0", .direct = "0", .pair = "1", .nrep = "1", .ot_rows = "64", .ot_f16 = "1", .tilex = "1" },
-                .{ .label = "slot_pair1_ot32", .slot_f32 = "0", .direct = "0", .pair = "1", .nrep = "1", .ot_rows = "32", .ot_f16 = "0", .tilex = "1" },
-                .{ .label = "slot_pair1_ot32_tx0", .slot_f32 = "0", .direct = "0", .pair = "1", .nrep = "1", .ot_rows = "32", .ot_f16 = "0", .tilex = "0" },
+                .{ .label = "slot_f32_ot16_nrep1", .slot_f32 = "1", .direct = "0", .pair = "0", .nrep = "1", .ot_rows = "16", .ot_f16 = "0" },
+                .{ .label = "slot_f32_ot16_nrep2", .slot_f32 = "1", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "16", .ot_f16 = "0" },
+                .{ .label = "slot_f32_ot16_nrep4", .slot_f32 = "1", .direct = "0", .pair = "0", .nrep = "4", .ot_rows = "16", .ot_f16 = "0" },
+                .{ .label = "slot_f32_pair2_ot16_tx0", .slot_f32 = "1", .direct = "0", .pair = "2", .nrep = "1", .ot_rows = "16", .ot_f16 = "0", .tilex = "0" },
+                .{ .label = "slot_f32_pair2_ot16_tx1", .slot_f32 = "1", .direct = "0", .pair = "2", .nrep = "1", .ot_rows = "16", .ot_f16 = "0", .tilex = "1" },
+                .{ .label = "slot_f32_strip512_nrep4", .slot_f32 = "1", .strip = "512", .direct = "0", .pair = "0", .nrep = "4", .ot_rows = "16", .ot_f16 = "0" },
+                .{ .label = "slot_bf16_ot32f16_nrep2", .slot_f32 = "0", .direct = "0", .pair = "0", .nrep = "2", .ot_rows = "32", .ot_f16 = "1" },
+                .{ .label = "slot_bf16_pair2_ot32f16_tx0", .slot_f32 = "0", .direct = "0", .pair = "2", .nrep = "1", .ot_rows = "32", .ot_f16 = "1", .tilex = "0" },
             };
             std.debug.print("=== W13 S2 Prefill S=17724 (40L equiv) ===\n", .{});
             for (b_arms) |ba| {
