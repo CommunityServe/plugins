@@ -5107,7 +5107,7 @@ test "qwen4_hint8: dflash2 greedy vs Viterbi selector lattice decode" {
     // Greedy picks tok 10 at t=0 (1.0 + 0.5 = 1.5 > 1.0 + 0.0), then tok 20/21 from 10 (max 1.5 + 0.1 = 1.6 -> total 3.1).
     // Viterbi sees tok 11 -> tok 21 has edge +10.0 (total 1.0 + 0.0 + 10.0 + 1.0 = 12.0).
     const cands = [_]i32{ 10, 11, 20, 21 };
-    const unary = [_]f32{ 1.0, 1.0, 0.5, 1.0 };
+    const unary = [_]f32{ 1.0, 1.0, 1.5, 1.0 };
     const e0 = [_]f32{ 0.5, 0.0 };
     const edges = [_]f32{
         0.1, 0.0,

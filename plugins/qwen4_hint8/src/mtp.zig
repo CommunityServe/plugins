@@ -7364,11 +7364,14 @@ test "mtp: EV controller plans optimal depth from acceptance EMAs and measured l
     try std.testing.expect(d_deep >= 4);
 
     // Steep cost cliff past d=2 + low tail acceptance -> drops to d=2
+    // The cost EMA moves a quarter of the way per round, so the cliff is observed for 8 rounds.
     evObserveAccept(&acc, 6, 1, 0.6);
-    evObserveCost(&cost_ms, &cost_n, 3, 24.0);
-    evObserveCost(&cost_ms, &cost_n, 4, 29.0);
-    evObserveCost(&cost_ms, &cost_n, 5, 34.0);
-    evObserveCost(&cost_ms, &cost_n, 6, 39.0);
+    for (0..8) |_| {
+        evObserveCost(&cost_ms, &cost_n, 3, 24.0);
+        evObserveCost(&cost_ms, &cost_n, 4, 29.0);
+        evObserveCost(&cost_ms, &cost_n, 5, 34.0);
+        evObserveCost(&cost_ms, &cost_n, 6, 39.0);
+    }
     const d_low = evPlanDepth(&acc, &cost_ms, &cost_n, 1, 6, 4, 2);
     try std.testing.expect(d_low <= 3);
 }
