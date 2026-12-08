@@ -21,8 +21,9 @@ experts.
 | HINT4L-G16 (`hint4l-g16`), the shipped pack's expert format | Stacked experts | Yes (U64 selectors) | `src/hint8_moe.zig` `validateHint4lExperts` |
 | HINT4L-G16-M8 (`hint4l-g16-m8`) | Stacked experts | Yes (U8 selectors) | same |
 | HINT4L-G32 (`hint4l-g32`) | Stacked experts | Yes (U32 selectors) | same |
-| HINT4L-G8, HINT4L-G16B | Any | No: G8 selectors fail the shape check, and no `.biases` tensor is read | same |
-| `hint4l-g16-m6` | Any | No: its U8 selectors would decode through the 256-row M8 table, which is the wrong table | same |
+| HINT4L-G8 | Any | No: its selectors fail the shape check | same |
+| HINT4L-G16B | Any | Not supported: the shape check accepts its U64 selectors, but no `.biases` tensor is read, so it would decode wrongly | same |
+| `hint4l-g16-m6` | Any | Not supported: the shape check accepts its U8 selectors, which would then decode through the 256-row M8 table, the wrong table | same |
 | Any HINT4L form | Single matrix (trunk) | No: `loadLinear` reads only I8 as quantized and casts any other dtype to bf16 | `src/load.zig` `loadLinear` |
 | Raw BF16 | Anywhere | Yes | `src/load.zig` |
 
@@ -70,9 +71,10 @@ shortened. `counts` holds the converted tensor counts, and the other fields reco
 
 The plugin claims a pack of `model_type` `qwen4_moe` or `qwen4_moe_text` "by marker" when either block is present, so
 it takes the pack before mlx-serve's built-in `qwen4_exp` (which claims "by type"). Without either block it does not
-claim the pack, unless `MLX_SERVE_QWEN4_CLAIM=all` is set; then it claims it by marker (README "What it serves"). It requires `format` = "hint8" in
-`hint8_quant`, and `block_size` = 256 and `hadamard` = 256 in both blocks; any other value is a named error
-(`config.zig`). It does not read `expert_format` or `trunk_format`: the tensors decide the format (Section 1).
+claim the pack, unless `MLX_SERVE_QWEN4_CLAIM=all` is set; then it claims it by marker (README "What it serves"). It
+requires `format` = "hint8" in `hint8_quant`, and, in both blocks, `block_size` = 256 and `hadamard` = 256 where
+present (a missing field counts as 256); any other value is a named error (`config.zig`). It does not read
+`expert_format` or `trunk_format`: the tensors decide the format (Section 1).
 
 ## 4. Activations
 

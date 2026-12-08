@@ -26,7 +26,7 @@ against the BF16 release.
 | `model_type` | `qwen4_moe` and `qwen4_moe_text` (`config.zig` `model_types`) |
 | claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; an unmarked pack only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (`config.zig` `claimsFn`) |
 | shipped pack | Qwen4-35B-A3B-HINT4L-GPTQ-RP: HINT8 trunk, HINT4L-G16 routed experts (`docs/FORMATS.md` section 5) |
-| reference | the BF16 release with its 128 embedded PLE n-gram shards, claimed only with `MLX_SERVE_QWEN4_CLAIM=all` |
+| reference | the BF16 release with its 128 embedded PLE n-gram shards, claimed only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (the host claims before the env file loads) |
 | other formats it loads | uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk packs with HINT4L-G16-M8 or HINT4L-G32 experts (`docs/FORMATS.md` section 1) |
 | drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
 | inputs | text |
@@ -83,7 +83,8 @@ Build and test on a Mac with the pinned toolchain. `scripts/setup.sh` fetches th
 scripts/build.sh qwen4_hint8      # mlx-free-test, then a ReleaseFast dylib
 ```
 
-`build.zig.zon` pins TurboNAX by URL and hash. To build against a local TurboNAX checkout instead:
+`build.zig.zon` does not pin TurboNAX yet: it will pin it by URL and hash once the TurboNAX Qwen4 commit is public.
+Until then, build against a local TurboNAX checkout:
 
 ```sh
 cd plugins/qwen4_hint8

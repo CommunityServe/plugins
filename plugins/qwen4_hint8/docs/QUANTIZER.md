@@ -3,9 +3,9 @@
 This page says which tool makes each pack that `qwen4_hint8` loads. [FORMATS.md](FORMATS.md) says what the plugin
 loads. The formats themselves are defined in the HINT8 and HINT4L standard, which is not in this repository.
 
-The HINT4L quantizer is TurboNAX's `tools/quantize`. It ships in a later TurboNAX pull request. The TurboNAX revision
-that `build.zig.zon` pins does not contain it, so this version of the plugin documents that tool but does not depend
-on it.
+The HINT4L quantizer is TurboNAX's `tools/quantize`. It ships in a later TurboNAX pull request, and the TurboNAX
+revision this plugin builds against does not contain it. This page documents the tool; the plugin neither builds nor
+runs it.
 
 | Pack | Tool | Where |
 |---|---|---|
@@ -53,7 +53,8 @@ python3 quantize_hint4l.py \
 
 - `--expert-format hint4l-g16-m8` is needed because the tool's default is `hint4l-g16`.
 - `--lut-npy` names the file that holds the M8 table.
-- `--exclude '^mtp\.'` keeps the MTP head in BF16. The tool has no rule for `mtp.` names.
+- `--exclude '^mtp\.'` keeps the MTP head in BF16. Without it, the tool quantizes the MTP head by the same name rules
+  as the trunk, as in the shipped pack.
 - The plugin does not load HINT4L trunk projections, `hint4l-g8`, `hint4l-g16b` or `hint4l-g16-m6` experts
   (FORMATS.md section 1).
 
