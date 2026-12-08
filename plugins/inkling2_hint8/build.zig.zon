@@ -1,0 +1,15 @@
+.{
+    .name = .inkling2_hint8,
+    .version = "0.2.0",
+    .fingerprint = 0x6b06a78d4a7b2c19,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
+        .turbonax = .{
+            .url = "https://github.com/davidtai/turbonax/archive/48f8e17ba4915475c0f84c73e54d5b36af55ae6b.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxII-EwAixA_k8UswZqiRVBjQjW7IToE2pnp-jFCv",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "LICENSE-APACHE", "README.md" },
+}

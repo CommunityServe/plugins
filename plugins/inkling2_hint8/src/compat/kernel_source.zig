@@ -1,0 +1,96 @@
+//! Maps `relcombined` `kernelSource(...)` calls to `@embedFile` over plugin-local `kernels/` and `kit_metal`.
+
+const kit_metal = @import("kit_metal");
+
+const Entry = struct {
+    key: []const u8,
+    src: [:0]const u8,
+};
+
+const k_prefix = "plugins/inkling2/kernels/";
+
+const table = [_]Entry{
+    .{ .key = "kernels/attention/nax_tiles.metal", .src = kit_metal.nax_tiles },
+    .{ .key = "kernels/attention/nax_attention.metal", .src = kit_metal.nax_attention },
+    .{ .key = "kernels/norms/add_norm.fmt.metal", .src = kit_metal.add_norm_fmt },
+    .{ .key = "kernels/common/mpp_tensor_ops.metal", .src = kit_metal.mpp_tensor_ops },
+    .{ .key = "kernels/moe/gather_qmm_nax_mapped_header.metal", .src = kit_metal.gqmm_mapped_header },
+    .{ .key = k_prefix ++ "moe_nax_up.metal", .src = @embedFile("../../kernels/moe_nax_up.metal") },
+    .{ .key = k_prefix ++ "accept_tree.metal", .src = @embedFile("../../kernels/accept_tree.metal") },
+    .{ .key = k_prefix ++ "act.metal", .src = @embedFile("../../kernels/act.metal") },
+    .{ .key = k_prefix ++ "bank_header.metal", .src = @embedFile("../../kernels/bank_header.metal") },
+    .{ .key = k_prefix ++ "dflash_attn.metal", .src = @embedFile("../../kernels/dflash_attn.metal") },
+    .{ .key = k_prefix ++ "dflash_conv.metal", .src = @embedFile("../../kernels/dflash_conv.metal") },
+    .{ .key = k_prefix ++ "dflash_conv_norm_delta.metal", .src = @embedFile("../../kernels/dflash_conv_norm_delta.metal") },
+    .{ .key = k_prefix ++ "dflash_edges.metal", .src = @embedFile("../../kernels/dflash_edges.metal") },
+    .{ .key = k_prefix ++ "dflash_heads.metal", .src = @embedFile("../../kernels/dflash_heads.metal") },
+    .{ .key = k_prefix ++ "dflash_top16_merge.metal", .src = @embedFile("../../kernels/dflash_top16_merge.metal") },
+    .{ .key = k_prefix ++ "dflash_top16_shard.metal", .src = @embedFile("../../kernels/dflash_top16_shard.metal") },
+    .{ .key = k_prefix ++ "dflash_top16_shard_fast.metal", .src = @embedFile("../../kernels/dflash_top16_shard_fast.metal") },
+    .{ .key = k_prefix ++ "dflash_tree.metal", .src = @embedFile("../../kernels/dflash_tree.metal") },
+    .{ .key = k_prefix ++ "downs.metal", .src = @embedFile("../../kernels/downs.metal") },
+    .{ .key = k_prefix ++ "downs_grp.metal", .src = @embedFile("../../kernels/downs_grp.metal") },
+    .{ .key = k_prefix ++ "few_tail.metal", .src = @embedFile("../../kernels/few_tail.metal") },
+    .{ .key = k_prefix ++ "gate.metal", .src = @embedFile("../../kernels/gate.metal") },
+    .{ .key = k_prefix ++ "gate_mm.metal", .src = @embedFile("../../kernels/gate_mm.metal") },
+    .{ .key = k_prefix ++ "gated.metal", .src = @embedFile("../../kernels/gated.metal") },
+    .{ .key = k_prefix ++ "gated_rq.metal", .src = @embedFile("../../kernels/gated_rq.metal") },
+    .{ .key = k_prefix ++ "group.metal", .src = @embedFile("../../kernels/group.metal") },
+    .{ .key = k_prefix ++ "markov_fold.metal", .src = @embedFile("../../kernels/markov_fold.metal") },
+    .{ .key = k_prefix ++ "markov_fold_batch.metal", .src = @embedFile("../../kernels/markov_fold_batch.metal") },
+    .{ .key = k_prefix ++ "markov_fold_q8.metal", .src = @embedFile("../../kernels/markov_fold_q8.metal") },
+    .{ .key = k_prefix ++ "markov_fold_q8_row.metal", .src = @embedFile("../../kernels/markov_fold_q8_row.metal") },
+    .{ .key = k_prefix ++ "markov_header.metal", .src = @embedFile("../../kernels/markov_header.metal") },
+    .{ .key = k_prefix ++ "markov_pick.metal", .src = @embedFile("../../kernels/markov_pick.metal") },
+    .{ .key = k_prefix ++ "markov_pick_batch.metal", .src = @embedFile("../../kernels/markov_pick_batch.metal") },
+    .{ .key = k_prefix ++ "markov_pick_rnn.metal", .src = @embedFile("../../kernels/markov_pick_rnn.metal") },
+    .{ .key = k_prefix ++ "markov_pick_sample.metal", .src = @embedFile("../../kernels/markov_pick_sample.metal") },
+    .{ .key = k_prefix ++ "markov_rnn.metal", .src = @embedFile("../../kernels/markov_rnn.metal") },
+    .{ .key = k_prefix ++ "markov_step_rnn.metal", .src = @embedFile("../../kernels/markov_step_rnn.metal") },
+    .{ .key = k_prefix ++ "mid.metal", .src = @embedFile("../../kernels/mid.metal") },
+    .{ .key = k_prefix ++ "mid_rq.metal", .src = @embedFile("../../kernels/mid_rq.metal") },
+    .{ .key = k_prefix ++ "moe_wide.metal", .src = @embedFile("../../kernels/moe_wide.metal") },
+    .{ .key = k_prefix ++ "norm.metal", .src = @embedFile("../../kernels/norm.metal") },
+    .{ .key = k_prefix ++ "norm_rq.metal", .src = @embedFile("../../kernels/norm_rq.metal") },
+    .{ .key = k_prefix ++ "norm_step.metal", .src = @embedFile("../../kernels/norm_step.metal") },
+    .{ .key = k_prefix ++ "norm_step_rot.metal", .src = @embedFile("../../kernels/norm_step_rot.metal") },
+    .{ .key = k_prefix ++ "oproj.metal", .src = @embedFile("../../kernels/oproj.metal") },
+    .{ .key = k_prefix ++ "pre.metal", .src = @embedFile("../../kernels/pre.metal") },
+    .{ .key = k_prefix ++ "pre_rot.metal", .src = @embedFile("../../kernels/pre_rot.metal") },
+    .{ .key = k_prefix ++ "pre_rq.metal", .src = @embedFile("../../kernels/pre_rq.metal") },
+    .{ .key = k_prefix ++ "prep.metal", .src = @embedFile("../../kernels/prep.metal") },
+    .{ .key = k_prefix ++ "prep_step.metal", .src = @embedFile("../../kernels/prep_step.metal") },
+    .{ .key = k_prefix ++ "relative_attention_nax.metal", .src = @embedFile("../../kernels/relative_attention_nax.metal") },
+    .{ .key = k_prefix ++ "relattn.metal", .src = @embedFile("../../kernels/relattn.metal") },
+    .{ .key = k_prefix ++ "relattn_nax.metal", .src = @embedFile("../../kernels/relattn_nax.metal") },
+    .{ .key = k_prefix ++ "relcomb.metal", .src = @embedFile("../../kernels/relcomb.metal") },
+    .{ .key = k_prefix ++ "relmask.metal", .src = @embedFile("../../kernels/relmask.metal") },
+    .{ .key = k_prefix ++ "relslots.metal", .src = @embedFile("../../kernels/relslots.metal") },
+    .{ .key = k_prefix ++ "relsplit.metal", .src = @embedFile("../../kernels/relsplit.metal") },
+    .{ .key = k_prefix ++ "relsplit_lanes.metal", .src = @embedFile("../../kernels/relsplit_lanes.metal") },
+    .{ .key = k_prefix ++ "relsplit_nax.metal", .src = @embedFile("../../kernels/relsplit_nax.metal") },
+    .{ .key = k_prefix ++ "router.metal", .src = @embedFile("../../kernels/router.metal") },
+    .{ .key = k_prefix ++ "rot_rows.metal", .src = @embedFile("../../kernels/rot_rows.metal") },
+    .{ .key = k_prefix ++ "rq_rows.metal", .src = @embedFile("../../kernels/rq_rows.metal") },
+    .{ .key = k_prefix ++ "sample_tree_draw.metal", .src = @embedFile("../../kernels/sample_tree_draw.metal") },
+    .{ .key = k_prefix ++ "sample_tree_mass.metal", .src = @embedFile("../../kernels/sample_tree_mass.metal") },
+    .{ .key = k_prefix ++ "sample_tree_search.metal", .src = @embedFile("../../kernels/sample_tree_search.metal") },
+    .{ .key = k_prefix ++ "state.metal", .src = @embedFile("../../kernels/state.metal") },
+    .{ .key = k_prefix ++ "sum.metal", .src = @embedFile("../../kernels/sum.metal") },
+    .{ .key = k_prefix ++ "tile_scan.metal", .src = @embedFile("../../kernels/tile_scan.metal") },
+    .{ .key = k_prefix ++ "topk.metal", .src = @embedFile("../../kernels/topk.metal") },
+    .{ .key = k_prefix ++ "topk_group.metal", .src = @embedFile("../../kernels/topk_group.metal") },
+    .{ .key = k_prefix ++ "ups.metal", .src = @embedFile("../../kernels/ups.metal") },
+    .{ .key = k_prefix ++ "ups_grp.metal", .src = @embedFile("../../kernels/ups_grp.metal") },
+    .{ .key = k_prefix ++ "vision_attn_nax.metal", .src = @embedFile("../../kernels/vision_attn_nax.metal") },
+    .{ .key = k_prefix ++ "vision_bias_gelu.metal", .src = @embedFile("../../kernels/vision_bias_gelu.metal") },
+    .{ .key = k_prefix ++ "vision_qkv_rope.metal", .src = @embedFile("../../kernels/vision_qkv_rope.metal") },
+    .{ .key = k_prefix ++ "vision_res_norm.metal", .src = @embedFile("../../kernels/vision_res_norm.metal") },
+};
+
+pub fn source(comptime rel: []const u8) [:0]const u8 {
+    inline for (table) |e| {
+        if (comptime @import("std").mem.eql(u8, e.key, rel)) return e.src;
+    }
+    @compileError("compat/kernel_source.zig: unknown kernel source path: " ++ rel);
+}
