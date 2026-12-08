@@ -7,18 +7,19 @@ page and the code disagree, the code wins.
 
 ## Summary
 
-The plugin serves Qwen4-35B-A3B in three forms: raw BF16, HINT8 for every quantized linear, and a HINT8 trunk with
-HINT4L-G16-M8 routed experts. HINT8 is `I8-H256-B256F` when K > 256 and `I8-H256-RF` when K = 256. HINT4L-G16-M8
-(`L4G16M8-H256-B256F`, 4.625 bits per weight) is the canonical expert format. The loader also accepts the HINT4L-G16
-and HINT4L-G32 expert variants. It loads HINT4L only for stacked experts.
+The shipped pack, Qwen4-35B-A3B-HINT4L-GPTQ-RP, has a HINT8 trunk and HINT4L-G16 routed experts (section 5). HINT8 is
+`I8-H256-B256F` when K > 256 and `I8-H256-RF` when K = 256. The loader also accepts raw BF16 (the release, which is the
+reference), uniform HINT8 packs, and the HINT4L-G16-M8 (`L4G16M8-H256-B256F`, 4.625 bits per weight) and HINT4L-G32
+expert variants. No pack in those other forms ships with this version. The loader reads HINT4L only for stacked
+experts.
 
 ## 1. What the loader accepts
 
 | Form | Where | Loaded | Source |
 |---|---|---|---|
 | HINT8 (`I8-H256-B256F`, `I8-H256-RF` at K = 256) | Any linear and stacked experts | Yes | `src/load.zig` `loadLinear`; `src/hint8_moe.zig` |
-| HINT4L-G16-M8 (`hint4l-g16-m8`), canonical | Stacked experts | Yes (U8 selectors) | `src/hint8_moe.zig` `validateHint4lExperts` |
-| HINT4L-G16 (`hint4l-g16`) | Stacked experts | Yes (U64 selectors) | same |
+| HINT4L-G16 (`hint4l-g16`), the shipped pack's expert format | Stacked experts | Yes (U64 selectors) | `src/hint8_moe.zig` `validateHint4lExperts` |
+| HINT4L-G16-M8 (`hint4l-g16-m8`) | Stacked experts | Yes (U8 selectors) | same |
 | HINT4L-G32 (`hint4l-g32`) | Stacked experts | Yes (U32 selectors) | same |
 | HINT4L-G8, HINT4L-G16B | Any | No: G8 selectors fail the shape check, and no `.biases` tensor is read | same |
 | `hint4l-g16-m6` | Any | No: its U8 selectors would decode through the 256-row M8 table, which is the wrong table | same |
@@ -56,20 +57,20 @@ The HINT8 converter (`scripts/convert_qwen4_hint8.py`) writes this block:
 "hint8_quant": { "format": "hint8", "block_size": 256, "hadamard": 256, "quantized_tensors": <count> }
 ```
 
-The HINT4L quantizer (TurboNAX `tools/quantize/quantize_hint4l.py`) writes this block. `counts` holds the converted tensor counts; the other
-fields record quantizer arguments:
+The HINT4L quantizer (TurboNAX `tools/quantize`, QUANTIZER.md) writes this block. This is the shipped pack's block,
+shortened. `counts` holds the converted tensor counts, and the other fields record the quantizer's arguments:
 
 ```json
 "hint4l_quant": {
-  "trunk_format": "hint8", "expert_format": "hint4l-g16-m8", "emit_as_hint8": false,
+  "trunk_format": "hint8", "expert_format": "hint4l-g16", "emit_as_hint8": false,
   "hadamard": 256, "block_size": 256, "passes": 2, "alphas": [0.9, 1.0, 1.1],
-  "bf16_scales": false, "gpu": true, "counts": { ... }
+  "bf16_scales": false, "gpu": true, "rounding": "gptq", "counts": { ... }, ...
 }
 ```
 
 The plugin claims a pack of `model_type` `qwen4_moe` or `qwen4_moe_text` "by marker" when either block is present, so
-it takes the pack before mlx-serve's built-in `qwen4_exp` (which claims "by type"). Without either block it claims "by
-type", and a built-in that claims the pack wins that tie (README "What it serves"). It requires `format` = "hint8" in
+it takes the pack before mlx-serve's built-in `qwen4_exp` (which claims "by type"). Without either block it does not
+claim the pack, unless `MLX_SERVE_QWEN4_CLAIM=all` is set; then it claims it by marker (README "What it serves"). It requires `format` = "hint8" in
 `hint8_quant`, and `block_size` = 256 and `hadamard` = 256 in both blocks; any other value is a named error
 (`config.zig`). It does not read `expert_format` or `trunk_format`: the tensors decide the format (Section 1).
 
@@ -80,18 +81,17 @@ quantizes the input once. In decode (16 rows or fewer), the GEMVs multiply the w
 (f32 with `MLX_SERVE_QWEN4_XROT_F32=1`), so HINT4L decode runs W4A16 by default. `MLX_SERVE_QWEN4_W8A8_MOE=1` switches
 the routed experts' decode to int8 activations (`src/hint8_moe.zig`).
 
-## 5. The Qwen4-35B-A3B packs
+## 5. The shipped pack
 
-The HINT4L quantizer sends each tensor to a class by its name (`quantize_hint4l.py`, `TRUNK_2D_SUFFIXES` and
-`classify_tensor`). In the canonical `Qwen4-35B-A3B-HINT4L-M8` pack:
+Qwen4-35B-A3B-HINT4L-GPTQ-RP is the one pack that ships with this version. The quantizer sends each tensor to a class by
+its name. The shipped pack stores these formats (read from its safetensors headers):
 
 | Tensor family | Format |
 |---|---|
-| Attention (`q/k/v/o_proj`, `indexer.index_qk_proj`, `indexer.wk`) | HINT8 |
-| GDN (`in_proj_qkv`, `in_proj_z`, `out_proj`) | HINT8; `in_proj_a` and `in_proj_b` stay BF16 (not in `TRUNK_2D_SUFFIXES`) |
+| Attention (`q/k/v/o_proj`, `indexer.index_qk_proj`) | HINT8 |
+| GDN (`in_proj_qkv`, `in_proj_z`, `out_proj`) | HINT8; `in_proj_a` and `in_proj_b` stay BF16 |
 | Hyper-connections (`input_mix_weight_down/up`) | HINT8 |
-| Shared expert (`gate/up/down`), PLE (`key/value_proj`, `fc_embedding`, `fc_hidden`) | HINT8 |
-| `lm_head` | HINT8 |
-| Routed experts (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`) | HINT4L-G16-M8 |
-| Norms, router (`mlp.gate`), embeddings, `ngram_embedding`, biases | Raw BF16 (skipped by `classify_tensor`) |
-| The `mtp.*` head | Raw BF16 in the canonical pack; `classify_tensor` has no rule for `mtp.` names, so a run must exclude them |
+| Shared expert (`gate/up/down_proj`), PLE (`key/value_proj`), `lm_head` | HINT8 |
+| Routed experts (`mlp.experts.gate_up_proj`, `mlp.experts.down_proj`) | HINT4L-G16 (`.weight` U8, `.mscales` U64, `.scales` F32) |
+| The `mtp.*` head | `fc_embedding`, `fc_hidden`, attention and shared expert in HINT8; routed experts in HINT4L-G16; router and gates in BF16 |
+| Norms, routers (`mlp.gate`, `shared_expert_gate`), `block_inject_weight`, convolutions, embeddings, `ngram_embedding`, the vision tower | Raw BF16 |

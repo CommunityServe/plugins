@@ -11,10 +11,13 @@ model's forward with its own code: the GatedDeltaNet and gated-attention layers,
 streams, the per-layer embedding (PLE) with its n-gram table, the routed and shared experts, and the in-checkpoint MTP
 head as the drafter.
 
-The plugin serves three kinds of pack. The first is the BF16 release. The second is a uniform HINT8 pack, where every
-quantized projection is Hadamard-rotated int8 with f32 scales. The third is a HINT8-trunk pack whose routed experts are
-HINT4L-G16-M8 (4-bit codes through an 8-bit table, 4.625 bits per weight). On an M5-class GPU the HINT8 and HINT4L
-projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L packs are lossy against the BF16 release.
+The shipped pack is Qwen4-35B-A3B-HINT4L-GPTQ-RP. Its trunk is HINT8, where every quantized projection is
+Hadamard-rotated int8 with f32 scales. Its routed experts are HINT4L-G16, which stores 4-bit codes and, for each group
+of 16 weights, a 4-bit selector that picks one of 16 int8 tables. GPTQ rounded the experts on a RedPajama calibration
+set. The BF16 release is the reference for that pack. The plugin can also load a uniform HINT8 pack and a HINT8-trunk
+pack with HINT4L-G16-M8 or HINT4L-G32 experts, but no pack in those formats ships with this version. On an M5-class
+GPU the HINT8 and HINT4L projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L packs are lossy
+against the BF16 release.
 
 ## What it serves
 
@@ -22,16 +25,17 @@ projections run on the matrix units (NAX) through TurboNAX. HINT8 and HINT4L pac
 |---|---|
 | `model_type` | `qwen4_moe` and `qwen4_moe_text` (`config.zig` `model_types`) |
 | claim | "by marker" when `config.json` has a `hint8_quant` or `hint4l_quant` block; an unmarked pack only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (`config.zig` `claimsFn`) |
-| packs | the BF16 release with its 128 embedded PLE n-gram shards; uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk, HINT4L-expert packs (TurboNAX `tools/quantize/quantize_hint4l.py`) |
-| expert formats | HINT8, HINT4L-G16-M8, HINT4L-G16 and HINT4L-G32 (`docs/FORMATS.md` section 1) |
+| shipped pack | Qwen4-35B-A3B-HINT4L-GPTQ-RP: HINT8 trunk, HINT4L-G16 routed experts (`docs/FORMATS.md` section 5) |
+| reference | the BF16 release with its 128 embedded PLE n-gram shards, claimed only with `MLX_SERVE_QWEN4_CLAIM=all` |
+| other formats it loads | uniform HINT8 packs (`scripts/convert_qwen4_hint8.py`); HINT8-trunk packs with HINT4L-G16-M8 or HINT4L-G32 experts (`docs/FORMATS.md` section 1) |
 | drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
 | inputs | text |
 | hardware | the HINT8 and HINT4L kernels need an M5-class GPU with NAX |
 
 mlx-serve's built-in `qwen4_exp` runner claims `qwen4_moe` "by type" at this repository's kit pin, so a host with that
 built-in serves the BF16 release itself. The plugin serves every HINT8 and HINT4L pack. With `MLX_SERVE_QWEN4_CLAIM=all`
-it claims the BF16 release too, by marker, which ranks above the built-in: a KLD reference on the plugin's exact path
-uses it.
+it claims the BF16 release too, by marker, which ranks above the built-in. A KLD reference run uses this setting, so
+that the plugin computes the reference logits.
 
 ## How it works
 
