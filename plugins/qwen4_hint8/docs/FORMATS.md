@@ -131,3 +131,12 @@ The hyper-connection rows cover each layer's attention and MLP hyper-connections
 `input_mix_weight_up` projections have K = 256, so they are `I8-H256-RF` with F32 [N] scales. Every other HINT8 single
 matrix is `I8-H256-B256F`. Of the 523 quantized tensors, 505 are outside the `mtp.*` head (425 single matrices and 80
 stacked expert tensors), and 18 are in it.
+
+## 6. The DFlash2 drafter pack
+
+The served drafter is a separate pack, Qwen4-35B-A3B-Dflash2, that `MLX_SERVE_QWEN4_DFLASH2_PATH` names. It holds one
+`model.safetensors` of BF16 tensors (a 5-layer sliding-window drafter, hidden size 2048, block size 8, which reads the
+trunk's hidden states at layers 19, 23, 27, 31 and 35) and a `config.json` with a `dflash_config` block. The plugin
+quantizes `fc` and the layers' linears to 4 bits at load (`MLX_SERVE_QWEN4_DFLASH2_BITS=4`) and reads it through the kit's weight reader
+(`src/dflash2.zig`). The drafter changes only which tokens are proposed; the trunk verifies every token, so the output
+is the trunk's.

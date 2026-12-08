@@ -14,6 +14,7 @@ var g_hc_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_bf16_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_prefill_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_up_quant_logged: std.atomic.Value(bool) = .init(false);
+var g_hc_up_quant_nomix_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_full_fuse_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_w8a8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_2l_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
@@ -25,8 +26,10 @@ var g_hc_prefill_no_n4_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enab
 var g_hc_down_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_mega_down_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled(default), 2=disabled('0')
 var g_hc_up_quant_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_hc_up_quant_nomix_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_full_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_moe_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_moe_det5_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
 
 fn prefillPrewarmEnabled() bool {
@@ -51,6 +54,38 @@ pub fn moeHcFuseEnabled() bool {
     return enabled;
 }
 
+pub fn moeDet5HcFuseEnabled() bool {
+    const cached = g_moe_det5_hc_fuse_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_DET5_HC_FUSE")) |raw|
+        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1")
+    else
+        false;
+    g_moe_det5_hc_fuse_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_moe_det5_hc_fuse_flag` (`0`=unset, `1`=enabled, `2`=disabled); returns previous raw state.
+pub fn setMoeDet5HcFuseOverrideForTest(val: u8) u8 {
+    return g_moe_det5_hc_fuse_flag.swap(val, .monotonic);
+}
+
+pub fn canFuseDet5Prefill(c: *const cfg_mod.Config, next_w: *const HcWeights, seq_len: c_int) bool {
+    return moeDet5HcFuseEnabled() and
+        tnx.hint8_moe_fused.isDet5Active() and
+        seq_len >= 64 and
+        isMegaDownEligible(c, next_w) and
+        next_w.up == .hint8 and
+        next_w.up.hint8.cols == 256 and
+        next_w.up.hint8.rows == c.hc_count * c.hidden_size and
+        next_w.up.hint8.fmt.scale == .row and
+        next_w.up.hint8.fmt.h == 256 and
+        !hcFullFuseEnabled() and
+        tnx.qwen4.hc.hcMegaFastEnabled() and
+        tnx.qwen4.hc.hcMega1PassEnabled() and
+        tnx.qwen4.hc.hcMegaSplitK(@intCast(c.hc_count), seq_len, true) > 1;
+}
+
 pub fn hcFullFuseEnabled() bool {
     const cached = g_hc_full_fuse_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
@@ -64,6 +99,14 @@ pub fn hcUpQuantEnabled() bool {
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_HC_UP_QUANT")) |v| v[0] == '1' else false;
     g_hc_up_quant_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+pub fn hcUpQuantNomixEnabled() bool {
+    const cached = g_hc_up_quant_nomix_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_HC_UP_QUANT_NOMIX")) |v| v[0] == '1' else false;
+    g_hc_up_quant_nomix_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
 
@@ -228,16 +271,63 @@ pub const HcPending = struct {
     inj: Array,
     moe_shared: Array = .{ .ctx = null },
     moe_sg: Array = .{ .ctx = null },
+    det5_yacc: Array = .{ .ctx = null },
+    det5_htk: Array = .{ .ctx = null },
+    det5_htv: Array = .{ .ctx = null },
+    det5_bloom: Array = .{ .ctx = null },
+    det5_stat: Array = .{ .ctx = null },
+
+    pub fn hasDet5Pending(self: HcPending) bool {
+        return self.det5_yacc.ctx != null;
+    }
+
+    pub fn hasDeferredMoe(self: HcPending) bool {
+        return self.moe_shared.ctx != null or self.det5_yacc.ctx != null;
+    }
 
     pub fn deinit(self: *HcPending) void {
         cmm.freeArr(&self.out);
         cmm.freeArr(&self.inj);
         cmm.freeArr(&self.moe_shared);
         cmm.freeArr(&self.moe_sg);
+        cmm.freeArr(&self.det5_yacc);
+        cmm.freeArr(&self.det5_htk);
+        cmm.freeArr(&self.det5_htv);
+        cmm.freeArr(&self.det5_bloom);
+        cmm.freeArr(&self.det5_stat);
     }
 };
 
 fn materializeMoePending(pd: *HcPending, batch: c_int, seq_len: c_int, hidden: c_int, out_dt: mlx.mlx_dtype, s: Stream) !void {
+    if (pd.det5_yacc.ctx != null) {
+        const merged_2d = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(
+            pd.det5_yacc,
+            pd.det5_htk,
+            pd.det5_htv,
+            pd.det5_bloom,
+            pd.det5_stat,
+            pd.moe_shared,
+            pd.moe_sg,
+            batch * seq_len,
+            hidden,
+            out_dt,
+            s,
+        );
+        defer _ = mlx.mlx_array_free(merged_2d);
+        var merged_3d = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(merged_3d);
+        try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden }, 3, s));
+        cmm.freeArr(&pd.out);
+        cmm.freeArr(&pd.det5_yacc);
+        cmm.freeArr(&pd.det5_htk);
+        cmm.freeArr(&pd.det5_htv);
+        cmm.freeArr(&pd.det5_bloom);
+        cmm.freeArr(&pd.det5_stat);
+        cmm.freeArr(&pd.moe_shared);
+        cmm.freeArr(&pd.moe_sg);
+        pd.out = merged_3d;
+        return;
+    }
     if (pd.moe_shared.ctx == null) return;
     const merged_2d = try tnx.hint8_moe_fused.moeAddSharedGate(pd.out, pd.moe_shared, pd.moe_sg, batch * seq_len, hidden, out_dt, s);
     defer _ = mlx.mlx_array_free(merged_2d);
@@ -269,7 +359,22 @@ pub fn hcFlush(
     if (pending.*) |*pd| {
         var merged = Array{ .ctx = null };
         defer cmm.freeArr(&merged);
-        const out_for_write = if (pd.moe_shared.ctx != null) blk_m: {
+        const out_for_write = if (pd.hasDet5Pending()) blk_det5: {
+            merged = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(
+                pd.det5_yacc,
+                pd.det5_htk,
+                pd.det5_htv,
+                pd.det5_bloom,
+                pd.det5_stat,
+                pd.moe_shared,
+                pd.moe_sg,
+                batch * seq_len,
+                @intCast(c.hidden_size),
+                .bfloat16,
+                s,
+            );
+            break :blk_det5 merged;
+        } else if (pd.moe_shared.ctx != null) blk_m: {
             merged = try tnx.hint8_moe_fused.moeAddSharedGate(pd.out, pd.moe_shared, pd.moe_sg, batch * seq_len, @intCast(c.hidden_size), .bfloat16, s);
             break :blk_m merged;
         } else pd.out;
@@ -355,13 +460,28 @@ pub fn hcReadPendingWithOpts(
     want_quant: bool,
     s: Stream,
 ) !HcRead {
+    return hcReadPendingWithQuantOpts(c, h, w, ones_hidden, batch, seq_len, pending, want_quant, false, s);
+}
+
+pub fn hcReadPendingWithQuantOpts(
+    c: *const cfg_mod.Config,
+    h: *Array,
+    w: *const HcWeights,
+    ones_hidden: Array,
+    batch: c_int,
+    seq_len: c_int,
+    pending: *?HcPending,
+    want_quant: bool,
+    skip_mixed: bool,
+    s: Stream,
+) !HcRead {
     const hc: c_int = @intCast(c.hc_count);
     const hidden: c_int = @intCast(c.hidden_size);
     const m = batch * seq_len;
 
     if (mlx.streamIsGpu(s) and hint8HcEligible(c, h.*, w, batch, seq_len)) {
         if (pending.*) |*pd| {
-            if (pd.moe_shared.ctx != null or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
+            if (pd.hasDeferredMoe() or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
                 try hcFlush(c, h, batch, seq_len, pending, s);
             }
         }
@@ -737,7 +857,7 @@ pub fn hcReadPendingWithOpts(
 
     if (mlx.streamIsGpu(s) and bf16HcEligible(c, h.*, w, batch, seq_len)) {
         if (pending.*) |*pd| {
-            if (pd.moe_shared.ctx != null or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
+            if (pd.hasDeferredMoe() or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
                 try hcFlush(c, h, batch, seq_len, pending, s);
             }
         }
@@ -800,10 +920,10 @@ pub fn hcReadPendingWithOpts(
             tnx.qwen4.hc.hcMegaFastEnabled() and tnx.qwen4.hc.hcMega1PassEnabled() and
             tnx.qwen4.hc.hcMegaSplitK(hc, m, true) > 1;
         if (pending.*) |*pd| {
-            if (pd.moe_shared.ctx != null and !can_fuse_moe_pending) {
+            if (pd.hasDeferredMoe() and !can_fuse_moe_pending) {
                 try materializeMoePending(pd, batch, seq_len, hidden, .bfloat16, s);
             }
-            if (pd.moe_shared.ctx == null and (mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16)) {
+            if (!pd.hasDeferredMoe() and (mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16)) {
                 try hcFlush(c, h, batch, seq_len, pending, s);
             }
         }
@@ -874,7 +994,9 @@ pub fn hcReadPendingWithOpts(
 
         if (use_mega_down) {
             const md = if (pending.*) |pd|
-                (if (pd.moe_shared.ctx != null)
+                (if (pd.hasDet5Pending())
+                    try tnx.qwen4.hc.hcNormWriteDownSiluQuantRfPrefillDet5Fused(h.*, w.norm_w, dw.q, dw.s, inj_w_opt, pd.det5_yacc, pd.det5_htk, pd.det5_htv, pd.det5_bloom, pd.det5_stat, pd.moe_shared, pd.moe_sg, pd.inj, hc, hidden, m, c.rms_norm_eps, s)
+                else if (pd.moe_shared.ctx != null)
                     try tnx.qwen4.hc.hcNormWriteDownSiluQuantRfPrefillMoeFused(h.*, w.norm_w, dw.q, dw.s, inj_w_opt, pd.out, pd.moe_shared, pd.moe_sg, pd.inj, hc, hidden, m, c.rms_norm_eps, s)
                 else
                     try tnx.qwen4.hc.hcNormWriteDownSiluQuantRfPrefill(h.*, w.norm_w, dw.q, dw.s, inj_w_opt, pout, pinj, hc, hidden, m, c.rms_norm_eps, s))
@@ -928,7 +1050,8 @@ pub fn hcReadPendingWithOpts(
             };
         }
 
-        const use_up_quant = want_quant and use_no_n4 and hcUpQuantEnabled() and m >= 256 and @rem(hidden, 256) == 0 and hc <= 10;
+        const use_up_quant_nomix = skip_mixed and want_quant and use_no_n4 and hcUpQuantNomixEnabled() and batch == 1 and m >= 256 and @rem(hidden, 256) == 0 and hc <= 10;
+        const use_up_quant = !use_up_quant_nomix and want_quant and use_no_n4 and hcUpQuantEnabled() and m >= 256 and @rem(hidden, 256) == 0 and hc <= 10;
 
         var mixed = Array{ .ctx = null };
         errdefer cmm.freeArr(&mixed);
@@ -937,7 +1060,17 @@ pub fn hcReadPendingWithOpts(
         var mixed_s = Array{ .ctx = null };
         errdefer cmm.freeArr(&mixed_s);
 
-        if (use_up_quant) {
+        if (use_up_quant_nomix) {
+            if (!g_hc_up_quant_nomix_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged HC prefill up-mix+quant-only (WRITE_MIXED=0) fusion (M={d}, H={d})\n", .{ m, hidden });
+            }
+            var upm_qo = try tnx.qwen4.hc.hcUpMixQuantOnlyPrefillFromH(sq.act_q, sq.act_s, w.up.hint8.q, w.up.hint8.s, h.*, w.norm_w, inv_rms_opt, hc, hidden, m, s);
+            defer upm_qo.deinit();
+            mixed_q = upm_qo.xq;
+            upm_qo.xq = .{ .ctx = null };
+            mixed_s = upm_qo.xs;
+            upm_qo.xs = .{ .ctx = null };
+        } else if (use_up_quant) {
             if (!g_hc_up_quant_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged HC prefill up-mix+quant fusion (M={d}, H={d})\n", .{ m, hidden });
             }
@@ -1012,7 +1145,7 @@ pub fn hcReadPendingWithOpts(
     if (w.inject) |*inj_w| {
         if (inj_w.* == .bf16 and hc_prefill.eligible(batch, seq_len, c.hc_count, c.hidden_size, inj_w.bf16, mlx.mlx_array_dtype(h.*))) {
             if (pending.*) |*pd| {
-                if (pd.moe_shared.ctx != null) {
+                if (pd.hasDeferredMoe()) {
                     try materializeMoePending(pd, batch, seq_len, hidden, .bfloat16, s);
                 }
             }
@@ -1194,6 +1327,80 @@ pub fn hcWriteOrDeferMoe(
     const hidden: c_int = @intCast(c.hidden_size);
     const out_dt: mlx.mlx_dtype = if (mlx.mlx_array_dtype(h.*) == .float16) .float16 else .bfloat16;
     const merged_2d = try tnx.hint8_moe_fused.moeAddSharedGate(routed_f32, s_down, sg_logit, m, hidden, out_dt, s);
+    defer _ = mlx.mlx_array_free(merged_2d);
+    var merged_3d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(merged_3d);
+    try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden }, 3, s));
+    try hcWriteOrDefer(c, h, merged_3d, inj, batch, seq_len, next_w, pending, s);
+}
+
+/// Defers `DET_I32=5` finalization + shared gate + HC write when the next HC site can fuse it
+/// directly into `HC_MODE == 15` (`HC_WITH_WRITE == 3`); otherwise materializes `finalizeDetI32Det5Prepared`
+/// and delegates to `hcWriteOrDefer`.
+pub fn hcWriteOrDeferDet5(
+    c: *const cfg_mod.Config,
+    h: *Array,
+    det5: tnx.hint8_moe_fused.Det5Deferred,
+    s_down: Array,
+    sg_logit: Array,
+    inj: Array,
+    batch: c_int,
+    seq_len: c_int,
+    next_w: *const HcWeights,
+    pending: *?HcPending,
+    s: Stream,
+) !void {
+    const can_defer_det5 = batch == 1 and
+        pending.* == null and
+        canFuseDet5Prefill(c, next_w, seq_len) and
+        mlx.mlx_array_dtype(h.*) == .bfloat16 and
+        mlx.mlx_array_dtype(s_down) == .bfloat16 and
+        mlx.mlx_array_dtype(inj) == .bfloat16;
+    if (can_defer_det5) {
+        var ya_cl = try cmm.cloneArr(det5.y_acc);
+        errdefer cmm.freeArr(&ya_cl);
+        var hk_cl = try cmm.cloneArr(det5.ht_key);
+        errdefer cmm.freeArr(&hk_cl);
+        var hv_cl = try cmm.cloneArr(det5.ht_val);
+        errdefer cmm.freeArr(&hv_cl);
+        var bl_cl = try cmm.cloneArr(det5.ovf_bloom);
+        errdefer cmm.freeArr(&bl_cl);
+        var st_cl = try cmm.cloneArr(det5.ht_stat);
+        errdefer cmm.freeArr(&st_cl);
+        var s_cl = try cmm.cloneArr(s_down);
+        errdefer cmm.freeArr(&s_cl);
+        var g_cl = try cmm.cloneArr(sg_logit);
+        errdefer cmm.freeArr(&g_cl);
+        const i_cl = try cmm.cloneArr(inj);
+        pending.* = .{
+            .out = .{ .ctx = null },
+            .inj = i_cl,
+            .moe_shared = s_cl,
+            .moe_sg = g_cl,
+            .det5_yacc = ya_cl,
+            .det5_htk = hk_cl,
+            .det5_htv = hv_cl,
+            .det5_bloom = bl_cl,
+            .det5_stat = st_cl,
+        };
+        return;
+    }
+    const m = batch * seq_len;
+    const hidden: c_int = @intCast(c.hidden_size);
+    const out_dt: mlx.mlx_dtype = if (mlx.mlx_array_dtype(h.*) == .float16) .float16 else .bfloat16;
+    const merged_2d = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(
+        det5.y_acc,
+        det5.ht_key,
+        det5.ht_val,
+        det5.ovf_bloom,
+        det5.ht_stat,
+        s_down,
+        sg_logit,
+        m,
+        hidden,
+        out_dt,
+        s,
+    );
     defer _ = mlx.mlx_array_free(merged_2d);
     var merged_3d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(merged_3d);
@@ -1398,6 +1605,35 @@ fn prewarmHcPrefill(s: Stream) !void {
             md_moe.act_q = .{ .ctx = null };
         }
 
+        if (moeDet5HcFuseEnabled() and tnx.qwen4.hc.hcMegaFastEnabled() and tnx.qwen4.hc.hcMega1PassEnabled() and
+            tnx.qwen4.hc.hcMegaSplitK(hc, seq_len, true) > 1)
+        {
+            const d5_ya = try zeroArr(&[_]c_int{ seq_len, hidden }, .int32, s);
+            defer _ = mlx.mlx_array_free(d5_ya);
+            const d5_hk = try zeroArr(&[_]c_int{131072}, .uint32, s);
+            defer _ = mlx.mlx_array_free(d5_hk);
+            const d5_hv = try zeroArr(&[_]c_int{131072}, .int32, s);
+            defer _ = mlx.mlx_array_free(d5_hv);
+            const d5_bl = try zeroArr(&[_]c_int{4096}, .uint32, s);
+            defer _ = mlx.mlx_array_free(d5_bl);
+            const d5_st = try zeroArr(&[_]c_int{1}, .uint32, s);
+            defer _ = mlx.mlx_array_free(d5_st);
+            const prev_s = try zeroArr(&[_]c_int{ seq_len, hidden }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(prev_s);
+            const prev_g = try zeroArr(&[_]c_int{seq_len}, .float32, s);
+            defer _ = mlx.mlx_array_free(prev_g);
+            var md_d5 = try tnx.qwen4.hc.hcNormWriteDownSiluQuantRfPrefillDet5Fused(h, norm_w, down_q, down_s, inj_w, d5_ya, d5_hk, d5_hv, d5_bl, d5_st, prev_s, prev_g, prev_inj, hc, hidden, seq_len, eps, s);
+            defer md_d5.deinit();
+            if (md_d5.h_next.ctx != null) {
+                ev_buf[ev_n] = md_d5.h_next;
+                ev_n += 1;
+                md_d5.h_next = .{ .ctx = null };
+            }
+            ev_buf[ev_n] = md_d5.act_q;
+            ev_n += 1;
+            md_d5.act_q = .{ .ctx = null };
+        }
+
         if (hcUpQuantEnabled()) {
             const upq_m: c_int = 1024;
             const h_uq = try zeroArr(&[_]c_int{ 1, upq_m, k_w }, .bfloat16, s);
@@ -1416,6 +1652,25 @@ fn prewarmHcPrefill(s: Stream) !void {
             ev_buf[ev_n] = uq.xq;
             ev_n += 1;
             uq.xq = .{ .ctx = null };
+        }
+        if (hcUpQuantNomixEnabled()) {
+            const upq_m: c_int = 1024;
+            const h_uq = try zeroArr(&[_]c_int{ 1, upq_m, k_w }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(h_uq);
+            const aq_uq = try zeroArr(&[_]c_int{ upq_m, 256 }, .int8, s);
+            defer _ = mlx.mlx_array_free(aq_uq);
+            const as_uq = try zeroArr(&[_]c_int{upq_m}, .float32, s);
+            defer _ = mlx.mlx_array_free(as_uq);
+            const ir_uq = try zeroArr(&[_]c_int{ upq_m, hc }, .float32, s);
+            defer _ = mlx.mlx_array_free(ir_uq);
+            var uq = try tnx.qwen4.hc.hcUpMixQuantOnlyPrefillFromH(aq_uq, as_uq, up_q, up_s, h_uq, norm_w, ir_uq, hc, hidden, upq_m, s);
+            defer uq.deinit();
+            ev_buf[ev_n] = uq.xq;
+            ev_n += 1;
+            uq.xq = .{ .ctx = null };
+            ev_buf[ev_n] = uq.xs;
+            ev_n += 1;
+            uq.xs = .{ .ctx = null };
         }
     } else if (use_no_n4) {
         var nq0 = try tnx.qwen4.hc.hcNormQuantPrefillNoN4(h, norm_w, inj_w, null, null, hc, hidden, seq_len, eps, s);
@@ -1485,6 +1740,10 @@ test "qwen4_hint8: HcRead defaults mixed_q/mixed_s to null and deinit handles nu
         try std.testing.expect(!hcUpQuantEnabled());
         g_hc_up_quant_flag.store(0, .monotonic);
     }
+    if (std.c.getenv("MLX_SERVE_QWEN4_HC_UP_QUANT_NOMIX") == null) {
+        try std.testing.expect(!hcUpQuantNomixEnabled());
+        g_hc_up_quant_nomix_flag.store(0, .monotonic);
+    }
     if (std.c.getenv("MLX_SERVE_QWEN4_HC_DOWN_FUSED") == null) {
         try std.testing.expect(hcDownFusedEnabled());
         g_hc_down_fused_flag.store(0, .monotonic);
@@ -1504,11 +1763,18 @@ test "qwen4_hint8: HcRead defaults mixed_q/mixed_s to null and deinit handles nu
         try std.testing.expect(!moeHcFuseEnabled());
         g_moe_hc_fuse_flag.store(0, .monotonic);
     }
+    if (std.c.getenv("MLX_SERVE_QWEN4_MOE_DET5_HC_FUSE") == null) {
+        try std.testing.expect(!moeDet5HcFuseEnabled());
+        g_moe_det5_hc_fuse_flag.store(0, .monotonic);
+    }
     var pend: HcPending = .{
         .out = .{ .ctx = null },
         .inj = .{ .ctx = null },
     };
     try std.testing.expect(pend.moe_shared.ctx == null);
     try std.testing.expect(pend.moe_sg.ctx == null);
+    try std.testing.expect(pend.det5_yacc.ctx == null);
+    try std.testing.expect(!pend.hasDet5Pending());
+    try std.testing.expect(!pend.hasDeferredMoe());
     pend.deinit();
 }

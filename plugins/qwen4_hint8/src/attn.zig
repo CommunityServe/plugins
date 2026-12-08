@@ -12,6 +12,7 @@ const qk_norm_rope = kit.blocks.rope.qk_norm_rope;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
+const hessian = @import("hessian.zig");
 const cfg_mod = @import("../config.zig");
 
 const Array = cmm.Array;
@@ -980,6 +981,16 @@ const AttnProjOut = struct {
     }
 };
 
+pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, aw: *const FullAttnWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
+    _ = c;
+    if (batch != 1 or seq_len < 256 or !mlx.streamIsGpu(s) or hessian.isActive() or h8l.trunkQ4AllEnabled()) return false;
+    const jq = aw.joined_qkvi orelse return false;
+    if (jq != .hint8) return false;
+    const hw = jq.hint8;
+    if (hw.fmt.scale != .block or hw.fmt.h != 256 or hw.fmt.b != 256 or hw.fmt.wrow) return false;
+    return tnx.blockConfigFor(hw.fmt, seq_len, @intCast(hw.rows), @intCast(hw.cols)) != null;
+}
+
 fn projectAttnInputs(
     c: *const cfg_mod.Config,
     aw: *const FullAttnWeights,
@@ -994,18 +1005,31 @@ fn projectAttnInputs(
     hd: c_int,
     s: Stream,
 ) !AttnProjOut {
+    const x_key: ?*anyopaque = if (x.ctx != null) x.ctx else if (x_q_opt) |xq| xq.ctx else null;
     var ac: h8l.ActCache = .{};
     defer ac.deinit();
-    if (x_rot_opt) |xr| try ac.seedRot(x.ctx, batch * seq_len, @intCast(c.hidden_size), xr);
+    if (x_rot_opt) |xr| try ac.seedRot(x_key, batch * seq_len, @intCast(c.hidden_size), xr);
     if (x_q_opt) |xq| {
-        if (x_s_opt) |xs| try ac.seedQuantB256(x.ctx, @intCast(c.hidden_size), xq, xs);
+        if (x_s_opt) |xs| try ac.seedQuantB256(x_key, @intCast(c.hidden_size), xq, xs);
     }
 
     var out: AttnProjOut = .{};
     errdefer out.deinit();
     const st3 = [_]c_int{ 1, 1, 1 };
     if (aw.joined_qkvi) |*jq| {
-        const j_all = try h8l.matmul(x, jq, &ac, s);
+        const j_all = if (x.ctx == null) blk_jq: {
+            const xq = x_q_opt orelse return error.MissingPreQuantizedInput;
+            const xs = x_s_opt orelse return error.MissingPreQuantizedInput;
+            if (jq.* != .hint8) return error.MissingPreQuantizedInput;
+            const hw = &jq.hint8;
+            const blk_cfg = tnx.blockConfigFor(hw.fmt, batch * seq_len, @intCast(hw.rows), @intCast(hw.cols)) orelse return error.Hint8BlockConfigMissing;
+            const j_2d = try tnx.gemmI8Block(xq, hw.q, xs, hw.s, blk_cfg, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(j_2d);
+            var j_3d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(j_3d);
+            try mlx.check(mlx.mlx_reshape(&j_3d, j_2d, &[_]c_int{ batch, seq_len, @intCast(hw.rows) }, 3, s));
+            break :blk_jq j_3d;
+        } else try h8l.matmul(x, jq, &ac, s);
         var keep_j_all = false;
         defer if (!keep_j_all) {
             _ = mlx.mlx_array_free(j_all);
@@ -1027,6 +1051,7 @@ fn projectAttnInputs(
             keep_j_all = true;
         }
     } else {
+        if (x.ctx == null) return error.MissingPreQuantizedInput;
         out.q_proj = try h8l.matmul(x, &aw.q_proj, &ac, s);
         out.k_proj = try h8l.matmul(x, &aw.k_proj, &ac, s);
         out.v_proj = try h8l.matmul(x, &aw.v_proj, &ac, s);

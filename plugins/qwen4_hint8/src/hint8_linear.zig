@@ -521,6 +521,13 @@ pub const ActCache = struct {
     }
 
     pub fn prepareFor(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array) void {
+        if (x_2d.ctx == null) {
+            if (self.x_ctx != key_ctx or self.qa_b256 == null) {
+                self.deinit();
+                self.x_ctx = key_ctx;
+            }
+            return;
+        }
         const sh = mlx.getShape(x_2d);
         if (self.x_ctx != key_ctx or self.m != sh[0] or self.k != sh[1]) {
             self.deinit();
@@ -576,6 +583,10 @@ pub const ActCache = struct {
     }
 
     pub fn getRotF32(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !Array {
+        if (x_2d.ctx == null) {
+            if (self.rot_f32.ctx != null and self.x_ctx == key_ctx) return self.rot_f32;
+            return error.MissingPreQuantizedInput;
+        }
         self.prepareFor(key_ctx, x_2d);
         if (self.rot_f32.ctx == null) {
             self.rot_f32 = if (self.m <= tnx.hint8_gemv.max_m)
@@ -587,6 +598,10 @@ pub const ActCache = struct {
     }
 
     pub fn getRotBf16(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !Array {
+        if (x_2d.ctx == null) {
+            if (self.rot_bf16.ctx != null and self.x_ctx == key_ctx) return self.rot_bf16;
+            return error.MissingPreQuantizedInput;
+        }
         self.prepareFor(key_ctx, x_2d);
         if (self.rot_bf16.ctx == null) {
             self.rot_bf16 = if (self.m <= tnx.hint8_gemv.max_m)
@@ -598,6 +613,12 @@ pub const ActCache = struct {
     }
 
     pub fn getQuant(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, fmt: Format, s: Stream) !tnx.QuantI8 {
+        if (x_2d.ctx == null) {
+            if (self.qa_b256) |qa| {
+                if (self.x_ctx == key_ctx and fmt.scale != .row) return qa;
+            }
+            return error.MissingPreQuantizedInput;
+        }
         self.prepareFor(key_ctx, x_2d);
         if (fmt.scale == .row) {
             if (self.qa_rf == null) self.qa_rf = try tnx.quantizeI8(x_2d, fmt, .x, s);
@@ -608,6 +629,7 @@ pub const ActCache = struct {
     }
 
     pub fn getQuantSmallB256(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !tnx.QuantI8 {
+        if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
         self.prepareFor(key_ctx, x_2d);
         if (self.qa_small_b256 == null) self.qa_small_b256 = try tnx.quantizeActSmallM(x_2d, true, s);
         return self.qa_small_b256.?;

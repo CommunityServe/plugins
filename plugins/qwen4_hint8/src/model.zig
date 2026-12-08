@@ -90,6 +90,8 @@ var roofline_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(1), 2=off(d
 var g_ple_async_kick_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_ple_timing_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_mtp_observe_after_lm_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_df2_async_prefill_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_df2_no_flush_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_prefill_eval_every: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=use host f.eval_every, 0=off, >0=override
 var g_batch_eval_every: std.atomic.Value(i32) = .init(-1);
 
@@ -143,6 +145,44 @@ fn mtpObserveAfterLmEnabled() bool {
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MTP_OBSERVE_AFTER_LM")) |v| v[0] == '1' else false;
     g_mtp_observe_after_lm_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
+}
+
+fn df2AsyncPrefillEnabled() bool {
+    const cached = g_df2_async_prefill_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_DF2_ASYNC_PREFILL")) |v| v[0] == '1' else false;
+    g_df2_async_prefill_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+fn df2NoFlushEnabled() bool {
+    if (!df2AsyncPrefillEnabled()) return false;
+    const cached = g_df2_no_flush_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_DF2_NO_FLUSH")) |v| v[0] == '1' else false;
+    g_df2_no_flush_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+fn appendDflash2Async(
+    m: *load_mod.LoadedModel,
+    ms: *mtp_mod.MtpSlotState,
+    caps: []const Array,
+    pos_off: c_int,
+    pos_len: c_int,
+) !void {
+    const dw = &m.dflash2.?;
+    const n_caps = dw.targetLayers().len;
+    const ds = try ms.ensureDflash2(m.allocator, dw);
+    try ds.appendContextWithFullLen(dw, caps[0..n_caps], @intCast(pos_off), @intCast(pos_len));
+    const ev_df = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev_df);
+    ds.appendEvalArrays(ev_df);
+    if (mlx.mlx_vector_array_size(ev_df) > 0) try mlx.check(mlx.mlx_async_eval(ev_df));
+    if (pos_off + pos_len > 0) {
+        ms.last_pos = @intCast(pos_off + pos_len - 1);
+        ms.has_last_stream = true;
+    }
 }
 
 fn prefillEvalEvery(host_eval_every: u32) u32 {
@@ -349,7 +389,7 @@ pub fn forward(
             defer if (ple_write_pend) |*pd| pd.deinit();
             if (pending) |pd| {
                 if (ple.pleGpuV2Enabled() and batch == 1 and seq_len >= 64 and pw.joined_kv != null and c.ple_conv_kernel >= 2 and
-                    pd.moe_shared.ctx == null and
+                    !pd.hasDeferredMoe() and
                     mlx.mlx_array_dtype(pd.out) == .bfloat16 and mlx.mlx_array_dtype(pd.inj) == .bfloat16)
                 {
                     ple_write_pend = pd;
@@ -477,7 +517,12 @@ pub fn forward(
 
         // Attention/GDN block under HC read/write (deferred write fused into next hc_mlp read when eligible).
         const thc_a0 = if (do_rl) monoNs() else 0;
-        var pre_a = try hc.hcReadPendingWithOpts(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, true, s);
+        const is_df2_attn_tap = df2_active and df2_tap_mode == .attn_mix and m.dflash2.?.capturesLayer(layer_u32) != null;
+        const skip_attn_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_attn_tap and switch (l.attn) {
+            .linear => false,
+            .full => |*aw| attn.canSkipBf16Mixed(c, aw, batch, seq_len, s),
+        };
+        var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, true, skip_attn_mixed, s);
         defer pre_a.deinit();
         if (df2_active and df2_tap_mode == .attn_mix) {
             if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
@@ -485,7 +530,7 @@ pub fn forward(
             }
         }
         if (do_rl) {
-            syncArr(pre_a.mixed);
+            syncArr(if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q);
             ns_hc += monoNs() - thc_a0;
         }
         const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
@@ -516,7 +561,9 @@ pub fn forward(
 
         // MoE block under HC read/write
         const thc_m0 = if (do_rl) monoNs() else 0;
-        var pre_m = try hc.hcReadPendingWithOpts(c, &h, &l.hc_mlp, m.ones_hidden, batch, seq_len, &pending, true, s);
+        const is_df2_mlp_tap = df2_active and df2_tap_mode == .mlp_mix and m.dflash2.?.capturesLayer(layer_u32) != null;
+        const skip_moe_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_mlp_tap and h8m.canSkipBf16Mixed(c, &l.moe, batch, seq_len, s);
+        var pre_m = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_mlp, m.ones_hidden, batch, seq_len, &pending, true, skip_moe_mixed, s);
         defer pre_m.deinit();
         if (df2_active and df2_tap_mode == .mlp_mix) {
             if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
@@ -524,7 +571,7 @@ pub fn forward(
             }
         }
         if (do_rl) {
-            syncArr(pre_m.mixed);
+            syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
             ns_hc += monoNs() - thc_m0;
         }
         const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
@@ -535,14 +582,23 @@ pub fn forward(
             m.dflash2.?.capturesLayer(layer_u32)
         else
             null;
-        const allow_moe_defer = next_no_ple and (df2_post_cap_idx == null) and hc.moeHcFuseEnabled() and batch == 1 and seq_len >= 64;
+        const defer_mode: h8m.MoeDeferMode = if (next_no_ple and (df2_post_cap_idx == null) and batch == 1 and seq_len >= 64)
+            (if (hc.canFuseDet5Prefill(c, &m.layers[li + 1].hc_attn, seq_len))
+                .det5
+            else if (hc.moeHcFuseEnabled())
+                .moe_f32
+            else
+                .none)
+        else
+            .none;
         const tmoe0 = if (do_rl) monoNs() else 0;
-        var moe_out = try h8m.forwardLayerWithPreQuantDeferred(c, &l.moe, pre_m.mixed, m_rot_opt, m_q_opt, m_s_opt, @intCast(li), allow_moe_defer, s);
+        var moe_out = try h8m.forwardLayerWithPreQuantDeferred(c, &l.moe, pre_m.mixed, m_rot_opt, m_q_opt, m_s_opt, @intCast(li), defer_mode, s);
         defer moe_out.deinit();
         if (do_rl) {
             switch (moe_out) {
                 .merged => |arr| syncArr(arr),
                 .deferred => |d| syncArrs(&[_]Array{ d.routed_f32, d.s_down, d.sg_logit }),
+                .deferred_det5 => |d| syncArrs(&[_]Array{ d.det5.y_acc, d.det5.ht_key, d.det5.ht_val, d.det5.ovf_bloom, d.det5.ht_stat, d.s_down, d.sg_logit }),
             }
             ns_moe += monoNs() - tmoe0;
         }
@@ -551,6 +607,34 @@ pub fn forward(
         const has_eval = eff_ev > 0 and ((li + 1) % eff_ev == 0 or li + 1 == m.layers.len);
         const thcw0 = if (do_rl) monoNs() else 0;
         switch (moe_out) {
+            .deferred_det5 => |d| {
+                if (next_no_ple) {
+                    try hc.hcWriteOrDeferDet5(c, &h, d.det5, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+                } else {
+                    const m_tot = batch * seq_len;
+                    const hidden_i: c_int = @intCast(c.hidden_size);
+                    const merged_2d = try @import("turbonax").hint8_moe_fused.finalizeDetI32Det5Prepared(
+                        d.det5.y_acc,
+                        d.det5.ht_key,
+                        d.det5.ht_val,
+                        d.det5.ovf_bloom,
+                        d.det5.ht_stat,
+                        d.s_down,
+                        d.sg_logit,
+                        m_tot,
+                        hidden_i,
+                        .bfloat16,
+                        s,
+                    );
+                    defer _ = mlx.mlx_array_free(merged_2d);
+                    var merged_3d = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(merged_3d);
+                    try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
+                    const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
+                    cmm.freeArr(&h);
+                    h = next_h;
+                }
+            },
             .deferred => |d| {
                 if (next_no_ple) {
                     try hc.hcWriteOrDeferMoe(c, &h, d.routed_f32, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
@@ -596,16 +680,60 @@ pub fn forward(
         }
         if (do_rl) ns_hc += monoNs() - thcw0;
         if (df2_post_cap_idx) |cap_idx| {
-            if (pending != null) try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
-            df2_caps[cap_idx] = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, df2_tap_mode, c, s);
+            const win_c: c_int = if (df2_active) @intCast(m.dflash2.?.config.sliding_window) else 0;
+            if (df2AsyncPrefillEnabled() and seq_len > win_c) {
+                const t_lo: c_int = seq_len - win_c;
+                const h_w: c_int = hc_cnt * @as(c_int, @intCast(c.hidden_size));
+                const no_flush = df2NoFlushEnabled() and (pending == null or !pending.?.hasDeferredMoe());
+                if (!no_flush and pending != null) {
+                    try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+                }
+                var h_tail = mlx.mlx_array_new();
+                defer cmm.freeArr(&h_tail);
+                try mlx.check(mlx.mlx_slice(&h_tail, h, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ batch, seq_len, h_w }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                if (no_flush) {
+                    if (pending) |pd| {
+                        const osh = mlx.getShape(pd.out);
+                        var out_tail = mlx.mlx_array_new();
+                        errdefer cmm.freeArr(&out_tail);
+                        try mlx.check(mlx.mlx_slice(&out_tail, pd.out, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ osh[0], seq_len, osh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+                        const ish = mlx.getShape(pd.inj);
+                        var inj_tail = mlx.mlx_array_new();
+                        errdefer cmm.freeArr(&inj_tail);
+                        try mlx.check(mlx.mlx_slice(&inj_tail, pd.inj, &[_]c_int{ 0, t_lo, 0, 0 }, 4, &[_]c_int{ ish[0], seq_len, ish[2], ish[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+
+                        var tmp_pend: ?hc.HcPending = .{
+                            .out = out_tail,
+                            .inj = inj_tail,
+                            .moe_shared = .{ .ctx = null },
+                            .moe_sg = .{ .ctx = null },
+                        };
+                        out_tail = .{ .ctx = null };
+                        inj_tail = .{ .ctx = null };
+                        defer if (tmp_pend) |*tpd| tpd.deinit();
+
+                        try hc.hcFlush(c, &h_tail, batch, win_c, &tmp_pend, s);
+                    }
+                }
+                df2_caps[cap_idx] = try dflash2_mod.tapHidden(h_tail, &m.mixer, m.ones_hidden, df2_tap_mode, c, s);
+            } else {
+                if (pending != null) try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+                df2_caps[cap_idx] = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, df2_tap_mode, c, s);
+            }
         }
 
         const ple_kick = !do_rl and ple_thr != null and li + 1 < m.layers.len and m.layers[li + 1].ple != null and pleAsyncKickEnabled();
         if (has_eval or ple_kick) {
             const tev0 = if (do_rl) monoNs() else 0;
             if (pending) |pd| {
-                var eval_buf: [5]Array = .{ h, pd.out, pd.inj, pd.moe_shared, pd.moe_sg };
-                const eval_n: usize = if (pd.moe_shared.ctx != null) 5 else 3;
+                var eval_buf: [9]Array = if (pd.hasDet5Pending())
+                    .{ h, pd.inj, pd.moe_shared, pd.moe_sg, pd.det5_yacc, pd.det5_htk, pd.det5_htv, pd.det5_bloom, pd.det5_stat }
+                else if (pd.moe_shared.ctx != null)
+                    .{ h, pd.out, pd.inj, pd.moe_shared, pd.moe_sg, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } }
+                else
+                    .{ h, pd.out, pd.inj, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
+                const eval_n: usize = if (pd.hasDet5Pending()) 9 else if (pd.moe_shared.ctx != null) 5 else 3;
                 const ev = mlx.mlx_vector_array_new_data(&eval_buf, eval_n);
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (asyncPrefillEnabled()) {
@@ -627,7 +755,8 @@ pub fn forward(
     }
 
     try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
-    if (df2_active) {
+    const df2_async = df2_active and df2AsyncPrefillEnabled();
+    if (df2_active and !df2_async) {
         const dw = &m.dflash2.?;
         const n_caps = dw.targetLayers().len;
         const ds = try mtp_slot.?.ensureDflash2(m.allocator, dw);
@@ -678,6 +807,9 @@ pub fn forward(
         out.hidden = .{ .ctx = null };
     };
     if (f.logits == .none) {
+        if (df2_async) {
+            try appendDflash2Async(m, mtp_slot.?, &df2_caps, offset, seq_len);
+        }
         if (do_rl) {
             const wall_ns = @max(1, monoNs() - t_fwd_start);
             const wall_ms = @as(f64, @floatFromInt(wall_ns)) / 1e6;
@@ -725,6 +857,15 @@ pub fn forward(
         if (m.mtp) |*mw| {
             try mtp_mod.observeTrunk(m, mw, mtp_slot.?, deferred_h, resolved.arr, offset, seq_len);
         }
+    }
+    if (df2_async) {
+        if (!do_rl) {
+            var ev_lm = [_]Array{logits2};
+            const ev_vec = mlx.mlx_vector_array_new_data(&ev_lm, 1);
+            defer _ = mlx.mlx_vector_array_free(ev_vec);
+            try mlx.check(mlx.mlx_async_eval(ev_vec));
+        }
+        try appendDflash2Async(m, mtp_slot.?, &df2_caps, offset, seq_len);
     }
     if (do_rl) {
         const wall_ns = @max(1, monoNs() - t_fwd_start);

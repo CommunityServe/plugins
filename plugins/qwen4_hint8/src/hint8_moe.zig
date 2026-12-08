@@ -688,6 +688,40 @@ fn sharedS1FusedEnabled() bool {
     return enabled;
 }
 
+/// Test-only override for `g_shared_s1_fused_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
+pub fn setSharedS1FusedOverrideForTest(val: u8) u8 {
+    return g_shared_s1_fused_flag.swap(val, .monotonic);
+}
+
+var g_moe_shared_stream_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_shared_stream_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_shared_stream: Stream = .{ .ctx = null };
+
+/// Opt-in 2nd Metal GPU stream for parallel MoE shared expert execution (`MLX_SERVE_QWEN4_MOE_SHARED_STREAM=1`).
+pub fn moeSharedStreamEnabled() bool {
+    const cached = g_moe_shared_stream_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_SHARED_STREAM")) |v| v[0] == '1' else false;
+    g_moe_shared_stream_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_moe_shared_stream_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setSharedStreamOverrideForTest(val: u8) u8 {
+    return g_moe_shared_stream_flag.swap(val, .monotonic);
+}
+
+fn sharedGpuStream() Stream {
+    _ = std.c.pthread_mutex_lock(&g_shared_stream_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_shared_stream_mu);
+    if (g_shared_stream.ctx == null) {
+        const dev = mlx.mlx_device_new_type(.gpu, 0);
+        defer _ = mlx.mlx_device_free(dev);
+        g_shared_stream = mlx.mlx_stream_new_device(dev);
+    }
+    return g_shared_stream;
+}
+
 var g_moe_fused_router_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_fused_router_logged: std.atomic.Value(bool) = .init(false);
 pub fn moeFusedRouterEnabled() bool {
@@ -809,7 +843,7 @@ fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
     return swigluUnclamped(gate, up, s);
 }
 
-fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
+pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
     if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
         return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
     }
@@ -953,7 +987,7 @@ pub fn forwardRoutedHint8(
     s: Stream,
 ) !Array {
     var fused_unused = false;
-    return forwardRoutedHint8WithShared(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, null, &fused_unused, s);
+    return forwardRoutedHint8WithSharedDeferred(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, null, &fused_unused, null, s);
 }
 
 fn forwardRoutedHint8WithShared(
@@ -971,7 +1005,26 @@ fn forwardRoutedHint8WithShared(
     shared_fused_out: *bool,
     s: Stream,
 ) !Array {
-    const m = mlx.getShape(x_2d)[0];
+    return forwardRoutedHint8WithSharedDeferred(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, null, s);
+}
+
+fn forwardRoutedHint8WithSharedDeferred(
+    x_2d: Array,
+    inds: Array, // [M, topk]
+    scores: Array, // [M, topk]
+    w: *const @FieldType(RoutedExperts, "hint8"),
+    ac: *h8l.ActCache,
+    e: c_int,
+    topk: c_int,
+    k: c_int,
+    inter: c_int,
+    out_dt: mlx.mlx_dtype,
+    shared_fuse: ?SharedFuse,
+    shared_fused_out: *bool,
+    det5_defer_opt: ?*tnx.hint8_moe_fused.Det5Deferred,
+    s: Stream,
+) !Array {
+    const m = if (x_2d.ctx != null) mlx.getShape(x_2d)[0] else ac.m;
     const total_pairs = m * topk;
 
     const inds_u32 = try flattenIndsU32(inds, total_pairs, s);
@@ -1021,7 +1074,7 @@ fn forwardRoutedHint8WithShared(
 
     const gmode = groupedMoeMode();
     const min_grouped_m: c_int = groupedMinM();
-    if (gmode != 0 and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and gmode != 0 and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
@@ -1072,7 +1125,7 @@ fn forwardRoutedHint8WithShared(
         }
     }
 
-    if (m <= tnx.hint8_gemv.max_m and @rem(k, 512) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and @rem(k, 512) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (w8a8MoeDecodeEnabled() and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_gemv_logged.swap(true, .monotonic)) {
@@ -1120,7 +1173,7 @@ fn forwardRoutedHint8WithShared(
     }
 
     var y_pairs: Array = undefined;
-    if (m <= tnx.hint8_gemv.max_m) {
+    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT8 MoE decode gather-GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
@@ -1140,7 +1193,8 @@ fn forwardRoutedHint8WithShared(
         }
         const fmt_k = tnx.hint8Format(@intCast(k)) orelse return error.InvalidHint8Shape;
         const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
-        const qx = try ac.getQuant(x_2d.ctx, x_2d, fmt_k, s);
+        const x_key: ?*anyopaque = if (x_2d.ctx != null) x_2d.ctx else ac.x_ctx;
+        const qx = try ac.getQuant(x_key, x_2d, fmt_k, s);
 
         if (@rem(inter, 256) == 0 and @rem(k, 256) == 0) {
             const bm_tile = hint8PrefillBm();
@@ -1148,6 +1202,10 @@ fn forwardRoutedHint8WithShared(
             defer pr.deinit();
             var q_act = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256Bm(qx.q, w.gate_up_q, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, bm_tile, s);
             defer q_act.deinit();
+            if (det5_defer_opt) |d5| {
+                d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act.q, w.down_q, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, bm_tile, s);
+                return .{ .ctx = null };
+            }
             if (shared_fuse) |sf| {
                 if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
                     shared_fused_out.* = true;
@@ -1231,11 +1289,30 @@ fn forwardRoutedHint4lWithShared(
     shared_fused_out: *bool,
     s: Stream,
 ) !Array {
-    const m = mlx.getShape(x_2d)[0];
+    return forwardRoutedHint4lWithSharedDeferred(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, null, s);
+}
+
+fn forwardRoutedHint4lWithSharedDeferred(
+    x_2d: Array,
+    inds: Array, // [M, topk]
+    scores: Array, // [M, topk]
+    w: *const @FieldType(RoutedExperts, "hint4l"),
+    ac: *h8l.ActCache,
+    e: c_int,
+    topk: c_int,
+    k: c_int,
+    inter: c_int,
+    out_dt: mlx.mlx_dtype,
+    shared_fuse: ?SharedFuse,
+    shared_fused_out: *bool,
+    det5_defer_opt: ?*tnx.hint8_moe_fused.Det5Deferred,
+    s: Stream,
+) !Array {
+    const m = if (x_2d.ctx != null) mlx.getShape(x_2d)[0] else ac.m;
     const total_pairs = m * topk;
     shared_fused_out.* = false;
 
-    if (m <= tnx.hint8_gemv.max_m and w.cache != null and h4lI8CacheDecodeEnabled() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
+    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and w.cache != null and h4lI8CacheDecodeEnabled() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
         const cp = try ensureHint4lI8Cache(w, e, inter, k, s);
         if (!g_h4l_i8_cache_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
@@ -1259,7 +1336,7 @@ fn forwardRoutedHint4lWithShared(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    if (groupedMoeEnabled() and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
@@ -1276,7 +1353,7 @@ fn forwardRoutedHint4lWithShared(
         return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
     }
 
-    if (m <= tnx.hint8_gemv.max_m) {
+    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (w8a8MoeDecodeEnabled() and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
@@ -1324,7 +1401,8 @@ fn forwardRoutedHint4lWithShared(
     _ = g_moe_gemm_calls.fetchAdd(1, .monotonic);
     const fmt_k = tnx.hint8Format(@intCast(k)) orelse return error.InvalidHint8Shape;
     const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
-    const qx = try ac.getQuant(x_2d.ctx, x_2d, fmt_k, s);
+    const x_key: ?*anyopaque = if (x_2d.ctx != null) x_2d.ctx else ac.x_ctx;
+    const qx = try ac.getQuant(x_key, x_2d, fmt_k, s);
 
     if (w.cache != null and @rem(inter, 256) == 0 and @rem(k, 256) == 0 and m >= h4lI8CacheMinM()) {
         const cp = try ensureHint4lI8Cache(w, e, inter, k, s);
@@ -1340,6 +1418,10 @@ fn forwardRoutedHint4lWithShared(
         defer pr_cache.deinit();
         var q_act_cache = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, cp.gu_i8, qx.s, w.gate_up_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.rmap, total_pairs, pr_cache.tiles.max_tiles, inter, k, true, s);
         defer q_act_cache.deinit();
+        if (det5_defer_opt) |d5| {
+            d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, 64, s);
+            return .{ .ctx = null };
+        }
         return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, out_dt, s);
     }
 
@@ -1654,10 +1736,21 @@ pub fn forwardRoutedQ4(
     return sum;
 }
 
+pub const MoeDeferMode = enum {
+    none,
+    moe_f32,
+    det5,
+};
+
 pub const MoeForwardOut = union(enum) {
     merged: Array,
     deferred: struct {
         routed_f32: Array,
+        s_down: Array,
+        sg_logit: Array,
+    },
+    deferred_det5: struct {
+        det5: tnx.hint8_moe_fused.Det5Deferred,
         s_down: Array,
         sg_logit: Array,
     },
@@ -1670,24 +1763,29 @@ pub const MoeForwardOut = union(enum) {
                 cmm.freeArr(&d.s_down);
                 cmm.freeArr(&d.sg_logit);
             },
+            .deferred_det5 => |*d| {
+                d.det5.deinit();
+                cmm.freeArr(&d.s_down);
+                cmm.freeArr(&d.sg_logit);
+            },
         }
     }
 };
 
 pub fn forward(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, null, null, null, null, false, s)).merged;
+    return (try forwardAtLayer(c, mw, x, null, null, null, null, .none, s)).merged;
 }
 
 pub fn forwardWithRot(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, x_rot_opt: ?Array, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, null, false, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, null, .none, s)).merged;
 }
 
 pub fn forwardLayer(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, layer_idx: u32, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, null, null, null, layer_idx, false, s)).merged;
+    return (try forwardAtLayer(c, mw, x, null, null, null, layer_idx, .none, s)).merged;
 }
 
 pub fn forwardLayerWithRot(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, x_rot_opt: ?Array, layer_idx: u32, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, layer_idx, false, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, layer_idx, .none, s)).merged;
 }
 
 pub fn forwardLayerWithPreQuant(
@@ -1700,7 +1798,7 @@ pub fn forwardLayerWithPreQuant(
     layer_idx: u32,
     s: Stream,
 ) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, false, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, .none, s)).merged;
 }
 
 pub fn forwardLayerWithPreQuantDeferred(
@@ -1711,10 +1809,31 @@ pub fn forwardLayerWithPreQuantDeferred(
     x_q_opt: ?Array,
     x_s_opt: ?Array,
     layer_idx: u32,
-    allow_defer: bool,
+    defer_mode: MoeDeferMode,
     s: Stream,
 ) !MoeForwardOut {
-    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, allow_defer, s);
+    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, defer_mode, s);
+}
+
+pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
+    if (batch != 1 or seq_len < 256 or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable() or hessian.isActive() or h8l.trunkQ4AllEnabled()) return false;
+    if (c.hidden_size < 256 or @rem(c.hidden_size, 256) != 0) return false;
+    if (!sharedS1FusedEnabled() or c.shared_expert_intermediate_size == 0 or @rem(c.shared_expert_intermediate_size, 256) != 0) return false;
+    const sgu = mw.shared_gate_up orelse return false;
+    if (sgu != .hint8 or mw.shared_down != .hint8) return false;
+    const sgu_hw = sgu.hint8;
+    const sdn_hw = mw.shared_down.hint8;
+    if (sgu_hw.fmt.scale != .block or sgu_hw.fmt.h != 256 or sgu_hw.fmt.b != 256 or sgu_hw.fmt.wrow) return false;
+    if (sdn_hw.fmt.scale != .block or sdn_hw.fmt.h != 256 or sdn_hw.fmt.b != 256) return false;
+    if (sgu_hw.cols != c.hidden_size or sgu_hw.rows != 2 * c.shared_expert_intermediate_size or sdn_hw.cols != c.shared_expert_intermediate_size) return false;
+    if (tnx.blockConfigFor(sdn_hw.fmt, seq_len, @intCast(sdn_hw.rows), @intCast(sdn_hw.cols)) == null) return false;
+    if (!moeRouterI8Enabled() or mw.router_q.ctx == null or mw.router_s.ctx == null or mw.sg_rot_f32.ctx == null) return false;
+    if (c.num_experts > 256 or c.num_experts_per_tok < 1 or c.num_experts_per_tok > 16 or c.num_experts < c.num_experts_per_tok) return false;
+    return switch (mw.routed) {
+        .hint8 => true,
+        .hint4l => |*h4| h4.cache != null and seq_len >= h4lI8CacheMinM() and c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0,
+        else => false,
+    };
 }
 
 fn forwardAtLayer(
@@ -1725,23 +1844,27 @@ fn forwardAtLayer(
     x_q_opt: ?Array,
     x_s_opt: ?Array,
     layer_idx_opt: ?u32,
-    allow_defer: bool,
+    defer_mode: MoeDeferMode,
     s: Stream,
 ) !MoeForwardOut {
-    const sh = mlx.getShape(x);
-    const b = sh[0];
-    const seq = sh[1];
     const k: c_int = @intCast(c.hidden_size);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const e: c_int = @intCast(c.num_experts);
     const topk: c_int = @intCast(c.num_experts_per_tok);
+    const b: c_int = if (x.ctx != null) mlx.getShape(x)[0] else 1;
+    const seq: c_int = if (x.ctx != null) mlx.getShape(x)[1] else blk_seq: {
+        const xq = x_q_opt orelse return error.MissingPreQuantizedInput;
+        break :blk_seq mlx.getShape(xq)[0];
+    };
     const m = b * seq;
-    const x_dt = mlx.mlx_array_dtype(x);
+    const x_dt: mlx.mlx_dtype = if (x.ctx != null) mlx.mlx_array_dtype(x) else .bfloat16;
     const out_dt: mlx.mlx_dtype = if (x_dt == .float32) .bfloat16 else x_dt;
 
     var x_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_2d);
-    try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ m, k }, 2, s));
+    defer cmm.freeArr(&x_2d);
+    if (x.ctx != null) {
+        try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ m, k }, 2, s));
+    }
 
     // 5-dispatch decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT4L routed + HINT8 shared + BF16 router/gate):
     //   1. moeRotRouterGate (rotates X + router GEMV + shared_expert_gate dot)
@@ -1750,6 +1873,7 @@ fn forwardAtLayer(
     //   4. swigluRotHint8   (routed + shared SwiGLU + FWHT256 -> [M*topk + M, inter])
     //   5. moeGemvHint4lStage2WeightedSumInlineShared (routed Stage-2 wsum + shared down * sigmoid(gate))
     if (moeMegafuseEnabled() and mlx.streamIsGpu(s) and !hessian.isActive() and
+        x.ctx != null and
         m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
         !w8a8MoeDecodeEnabled() and !moeM2FusEnabled() and
         x_rot_opt == null and x_dt == .bfloat16 and
@@ -1810,6 +1934,7 @@ fn forwardAtLayer(
     const h8_mega5_v2 = !h8_mega4 and h8Megafuse5V2Enabled();
     const h8_mega5 = !h8_mega4 and !h8_mega5_v2 and h8Megafuse5Enabled();
     if ((h8_mega4 or h8_mega5 or h8_mega5_v2) and mlx.streamIsGpu(s) and !hessian.isActive() and
+        x.ctx != null and
         m >= 1 and m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
         !w8a8MoeDecodeEnabled() and
         x_dt == .bfloat16 and
@@ -1982,11 +2107,12 @@ fn forwardAtLayer(
         return .{ .merged = out };
     }
 
+    const x_key: ?*anyopaque = if (x_2d.ctx != null) x_2d.ctx else if (x_q_opt) |xq| xq.ctx else null;
     var x_cache: h8l.ActCache = .{};
     defer x_cache.deinit();
-    if (x_rot_opt) |xr| try x_cache.seedRot(x_2d.ctx, m, k, xr);
+    if (x_rot_opt) |xr| try x_cache.seedRot(x_key, m, k, xr);
     if (x_q_opt) |xq| {
-        if (x_s_opt) |xs| try x_cache.seedQuantB256(x_2d.ctx, k, xq, xs);
+        if (x_s_opt) |xs| try x_cache.seedQuantB256(x_key, k, xq, xs);
     }
 
     // Shared expert (on prefill fuse Stage-1+SwiGLU+H256+quant -> gemmI8Block when HINT8, else swigluQuantHint8 -> gemmI8Block; on decode fuse swigluRotHint8 -> gemvHint8PreRotated).
@@ -1996,6 +2122,7 @@ fn forwardAtLayer(
     blk_sf: {
         const dn_hw = &mw.shared_down.hint8;
         const s_inter: u32 = c.shared_expert_intermediate_size;
+        const sh_s: Stream = if (moeSharedStreamEnabled() and m > tnx.hint8_gemv.max_m and mlx.streamIsGpu(s)) sharedGpuStream() else s;
         var q_sact = if (sharedS1FusedEnabled() and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
             mw.shared_gate_up.? == .hint8 and
             mw.shared_gate_up.?.hint8.fmt.scale == .block and mw.shared_gate_up.?.hint8.fmt.h == 256 and mw.shared_gate_up.?.hint8.fmt.b == 256 and
@@ -2004,17 +2131,18 @@ fn forwardAtLayer(
             mw.shared_gate_up.?.hint8.rows == 2 * s_inter and dn_hw.cols == s_inter)
         blk_fused_s1: {
             const sgu_hw = &mw.shared_gate_up.?.hint8;
-            const qx = try x_cache.getQuant(x_2d.ctx, x_2d, sgu_hw.fmt, s);
-            break :blk_fused_s1 try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx.q, sgu_hw.q, qx.s, sgu_hw.s, s);
+            const qx = try x_cache.getQuant(x_key, x_2d, sgu_hw.fmt, s);
+            break :blk_fused_s1 try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx.q, sgu_hw.q, qx.s, sgu_hw.s, sh_s);
         } else blk_unfused_s1: {
+            if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
             const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
-            break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, s);
+            break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, sh_s);
         };
         defer q_sact.deinit();
         const blk_cfg = tnx.blockConfigFor(dn_hw.fmt, m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)) orelse return error.Hint8BlockConfigMissing;
-        break :blk_sf try tnx.gemmI8Block(q_sact.q, dn_hw.q, q_sact.s, dn_hw.s, blk_cfg, out_dt, s);
-    } else if (m <= tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
+        break :blk_sf try tnx.gemmI8Block(q_sact.q, dn_hw.q, q_sact.s, dn_hw.s, blk_cfg, out_dt, sh_s);
+    } else if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
     blk_sd: {
@@ -2034,6 +2162,7 @@ fn forwardAtLayer(
         const nsg: c_int = if (dn_hw.rows <= 512) 2 else 4;
         break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, nsg, s);
     } else blk_su: {
+        if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
         const s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
             const s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
@@ -2060,6 +2189,7 @@ fn forwardAtLayer(
     defer cmm.freeArr(&sg_raw);
 
     const can_fused_router = moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+        x_2d.ctx != null and
         m >= 1 and m <= tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
         mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
@@ -2071,7 +2201,7 @@ fn forwardAtLayer(
         k >= 256 and @rem(k, 256) == 0 and e >= topk and e <= 256 and topk >= 1 and topk <= 16;
 
     const can_prefill_fused_router = moeRouterPrefillFusedEnabled() and mlx.streamIsGpu(s) and
-        kit.mlx_device.naxAvailable() and m > tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
+        kit.mlx_device.naxAvailable() and x_2d.ctx != null and m > tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
         mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         topk >= 1 and topk <= 16 and e >= topk and e <= 256 and @rem(k, 64) == 0 and
         (mw.routed == .hint8 or mw.routed == .hint4l);
@@ -2092,7 +2222,7 @@ fn forwardAtLayer(
             mw.shared_gate_up.?.hint8.fmt
         else
             .{ .h = 256, .scale = .block, .b = 256 };
-        const qx = try x_cache.getQuant(x_2d.ctx, x_2d, fmt_r, s);
+        const qx = try x_cache.getQuant(x_key, x_2d, fmt_r, s);
         if (!g_moe_router_i8_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT8 NAX fused moeRouterTopKGatePrefillI8 (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
         }
@@ -2109,6 +2239,7 @@ fn forwardAtLayer(
         scores_use = rt_pf.scores;
         sg_raw = rt_pf.sg_logit;
     } else {
+        if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
         const r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
         defer _ = mlx.mlx_array_free(r_logits);
         const rgate: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
@@ -2130,7 +2261,15 @@ fn forwardAtLayer(
         mlx.mlx_array_dtype(mw.routed.bf16.gate_up_nk) == .bfloat16 and mlx.mlx_array_dtype(mw.routed.bf16.down_nk) == .bfloat16 and
         @rem(k, 256) == 0 and @rem(inter, 256) == 0);
     const use_fused_add_shared = mlx.streamIsGpu(s) and @rem(k, 4) == 0 and (mw.routed == .hint8 or mw.routed == .hint4l or mw.routed == .q4 or use_fused_bf16_shared);
-    const s2_fuse_shared = moeS2FuseSharedEnabled() and mw.routed == .hint8;
+    const can_det5_routed = switch (mw.routed) {
+        .hint8 => true,
+        .hint4l => |*h4| h4.cache != null and m >= h4lI8CacheMinM(),
+        else => false,
+    };
+    const want_det5_defer = defer_mode == .det5 and can_det5_routed and tnx.hint8_moe_fused.isDet5Active() and
+        use_fused_add_shared and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16 and
+        m > tnx.hint8_gemv.max_m and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
+    const s2_fuse_shared = !want_det5_defer and moeS2FuseSharedEnabled() and mw.routed == .hint8;
     const routed_dt: mlx.mlx_dtype = if (!s2_fuse_shared and use_fused_add_shared and mw.routed != .bf16 and mw.routed != .q4 and m > tnx.hint8_gemv.max_m and @rem(inter, 256) == 0 and @rem(k, 256) == 0)
         .float32
     else
@@ -2151,12 +2290,19 @@ fn forwardAtLayer(
 
     const shared_fuse: ?SharedFuse = if (use_fused_add_shared and routed_dt == out_dt) .{ .s_down = s_down, .gate = sg_for_fuse } else null;
     var shared_fused = false;
+    var det5_defer: tnx.hint8_moe_fused.Det5Deferred = .{};
+    errdefer det5_defer.deinit();
+    const det5_defer_ptr: ?*tnx.hint8_moe_fused.Det5Deferred = if (want_det5_defer) &det5_defer else null;
 
     var routed_out = switch (mw.routed) {
-        .bf16 => |*bw| try forwardRoutedBf16WithShared(x_2d, inds_use, scores_use, bw, k, inter, e, layer_idx_opt, @intCast(c.num_hidden_layers), shared_fuse, &shared_fused, s),
-        .hint8 => |*hw| try forwardRoutedHint8WithShared(x_2d, inds_use, scores_use, hw, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, s),
-        .hint4l => |*h4| try forwardRoutedHint4lWithShared(x_2d, inds_use, scores_use, h4, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, s),
+        .bf16 => |*bw| blk_bf16: {
+            if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
+            break :blk_bf16 try forwardRoutedBf16WithShared(x_2d, inds_use, scores_use, bw, k, inter, e, layer_idx_opt, @intCast(c.num_hidden_layers), shared_fuse, &shared_fused, s);
+        },
+        .hint8 => |*hw| try forwardRoutedHint8WithSharedDeferred(x_2d, inds_use, scores_use, hw, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, det5_defer_ptr, s),
+        .hint4l => |*h4| try forwardRoutedHint4lWithSharedDeferred(x_2d, inds_use, scores_use, h4, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, det5_defer_ptr, s),
         .q4 => |*qw| blk_q4: {
+            if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
             if (!g_moe_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged Q4-G{d} MoE gather_qmm (M={d}, E={d}, topk={d}, I={d})\n", .{ qw.group_size, m, e, topk, inter });
             }
@@ -2165,7 +2311,28 @@ fn forwardAtLayer(
     };
     defer cmm.freeArr(&routed_out);
 
-    if (allow_defer and !shared_fused and use_fused_add_shared and routed_dt == .float32 and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16) {
+    if (det5_defer.y_acc.ctx != null) {
+        const d5_out = det5_defer;
+        det5_defer = .{};
+        const s_out = s_down;
+        s_down = .{ .ctx = null };
+        const g_out = if (mlx.mlx_array_ndim(sg_raw) == 1) blk_sg_1d_d5: {
+            const g = sg_raw;
+            sg_raw = .{ .ctx = null };
+            break :blk_sg_1d_d5 g;
+        } else blk_sg_2d_d5: {
+            const g = sg_logit_2d;
+            sg_logit_2d = .{ .ctx = null };
+            break :blk_sg_2d_d5 g;
+        };
+        return .{ .deferred_det5 = .{
+            .det5 = d5_out,
+            .s_down = s_out,
+            .sg_logit = g_out,
+        } };
+    }
+
+    if (defer_mode == .moe_f32 and !shared_fused and use_fused_add_shared and routed_dt == .float32 and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16) {
         const r_out = routed_out;
         routed_out = .{ .ctx = null };
         const s_out = s_down;
@@ -2360,6 +2527,7 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S1", &g_moe_dedup_s1_flag, &moeDedupS1Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S2", &g_moe_dedup_s2_flag, &moeDedupS2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_H8_MEGAFUSE5_V2", &g_h8_megafuse5_v2_flag, &h8Megafuse5V2Enabled, false);
+    try testEnvBool("MLX_SERVE_QWEN4_MOE_SHARED_STREAM", &g_moe_shared_stream_flag, &moeSharedStreamEnabled, false);
 }
 
 test "qwen4_hint8: hint8PrefillBm parses 32, 64, 128 and defaults to 64" {

@@ -1244,6 +1244,25 @@ pub const Dflash2State = struct {
         captures: []const Array,
         first_pos: usize,
     ) !void {
+        const cfg = &w.config;
+        if (captures.len != cfg.num_target_layers or captures.len > max_target_layers or captures.len == 0) {
+            return error.InvalidDflash2CaptureCount;
+        }
+        if (captures[0].ctx == null) return error.MissingDflash2Capture;
+        const csh = mlx.getShape(captures[0]);
+        if (csh.len != 3 or csh[1] <= 0) return error.InvalidDflash2CaptureShape;
+        return self.appendContextWithFullLen(w, captures, first_pos, @intCast(csh[1]));
+    }
+
+    /// Same as `appendContext`, but `full_add_n` specifies the full trunk chunk length when `captures`
+    /// were pre-trimmed to the trailing `min(full_add_n, sliding_window)` rows prior to `tapHidden`.
+    pub fn appendContextWithFullLen(
+        self: *Dflash2State,
+        w: *const Dflash2Weights,
+        captures: []const Array,
+        first_pos: usize,
+        full_add_n: usize,
+    ) !void {
         const s = w.s;
         const cfg = &w.config;
         if (captures.len != cfg.num_target_layers) return error.InvalidDflash2CaptureCount;
@@ -1261,14 +1280,24 @@ pub const Dflash2State = struct {
         }
 
         const csh = mlx.getShape(captures[0]);
-        if (csh.len != 3 or csh[0] != 1 or csh[1] <= 0 or csh[2] != @as(c_int, @intCast(cfg.hidden_size))) {
+        if (csh.len != 3 or csh[0] != 1 or csh[1] <= 0 or csh[2] != @as(c_int, @intCast(cfg.hidden_size)) or full_add_n == 0) {
             return error.InvalidDflash2CaptureShape;
         }
-        const add_n: usize = @intCast(csh[1]);
+        const cap_n: usize = @intCast(csh[1]);
         const win = self.sliding_window;
-        const trim_off: usize = if (add_n > win) add_n - win else 0;
-        const write_n: usize = add_n - trim_off;
-        const rope_first_pos: usize = first_pos + trim_off;
+        const full_trim_off: usize = if (full_add_n > win) full_add_n - win else 0;
+        const write_n: usize = full_add_n - full_trim_off;
+        if (cap_n != full_add_n and cap_n != write_n) {
+            return error.InvalidDflash2CaptureShape;
+        }
+        for (captures) |cap_arr| {
+            const sh = mlx.getShape(cap_arr);
+            if (sh.len != 3 or sh[0] != 1 or sh[1] != csh[1] or sh[2] != csh[2]) {
+                return error.InvalidDflash2CaptureShape;
+            }
+        }
+        const trim_off: usize = if (cap_n == write_n) 0 else full_trim_off;
+        const rope_first_pos: usize = first_pos + full_trim_off;
 
         var trimmed_caps: [max_target_layers]Array = @splat(.{ .ctx = null });
         defer for (trimmed_caps[0..captures.len]) |ta| {
@@ -1277,15 +1306,11 @@ pub const Dflash2State = struct {
         if (trim_off > 0) {
             const st3 = [_]c_int{ 1, 1, 1 };
             const t_lo: c_int = @intCast(trim_off);
-            const t_hi: c_int = @intCast(add_n);
+            const t_hi: c_int = @intCast(cap_n);
             for (captures, 0..) |cap_arr, ci| {
-                const sh = mlx.getShape(cap_arr);
-                if (sh.len != 3 or sh[0] != 1 or sh[1] != csh[1] or sh[2] != csh[2]) {
-                    return error.InvalidDflash2CaptureShape;
-                }
                 var sl = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(sl);
-                try mlx.check(mlx.mlx_slice(&sl, cap_arr, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ 1, t_hi, sh[2] }, 3, &st3, 3, s));
+                try mlx.check(mlx.mlx_slice(&sl, cap_arr, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ 1, t_hi, csh[2] }, 3, &st3, 3, s));
                 trimmed_caps[ci] = sl;
             }
         }

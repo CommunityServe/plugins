@@ -8,8 +8,8 @@ its benchmark table are not final yet.
 `qwen4_hint8` is a CommunityServe model plugin for Qwen4-35B-A3B (`model_type` `qwen4_moe` or `qwen4_moe_text`). It
 builds only against the public mlx-serve plugin kit and [TurboNAX](https://github.com/davidtai/turbonax). It runs the
 model's forward with its own code: the GatedDeltaNet and gated-attention layers, the hyper-connection residual
-streams, the per-layer embedding (PLE) with its n-gram table, the routed and shared experts, and the in-checkpoint MTP
-head as the drafter.
+streams, the per-layer embedding (PLE) with its n-gram table, the routed and shared experts, and speculative decoding
+with a DFlash2 block drafter (the served drafter, from its own pack) or the in-checkpoint MTP head.
 
 Two packs ship with this version. Both have a HINT8 trunk, where every quantized projection is Hadamard-rotated
 int8 with f32 scales.
@@ -36,7 +36,7 @@ those formats ships with this version. On an M5-class GPU the HINT8 and HINT4L p
 | shipped packs | Qwen4-35B-A3B-HINT4L-GPTQ-RP, the default: HINT8 trunk, HINT4L-G16 routed experts. Qwen4-35B-A3B-HINT8: uniform HINT8 (`scripts/convert_qwen4_hint8.py`). Both in `docs/FORMATS.md` section 5 |
 | reference | the BF16 release with its 128 embedded PLE n-gram shards, claimed only with `MLX_SERVE_QWEN4_CLAIM=all` in the process environment (the host claims before the env file loads) |
 | other formats it loads | HINT8-trunk packs with HINT4L-G16-M8 or HINT4L-G32 experts (`docs/FORMATS.md` section 1) |
-| drafters | the pack's `mtp.*` head (`src/mtp.zig`); a DFlash2 block drafter from a separate pack, opt-in (`src/dflash2.zig`) |
+| drafters | the served drafter: a DFlash2 block drafter from its own pack, Qwen4-35B-A3B-Dflash2, quantized to 4 bits at load (`MLX_SERVE_QWEN4_DFLASH2_PATH`, `src/dflash2.zig`, `docs/FORMATS.md` section 6); without that pack, the pack's `mtp.*` head (`src/mtp.zig`) |
 | inputs | text |
 | hardware | the HINT8 and HINT4L kernels need an M5-class GPU with NAX |
 
@@ -52,13 +52,18 @@ that the plugin computes the reference logits.
   MLX's matmul.
 - **Experts.** The router is the kit's top-k kernel. The routed experts run TurboNAX's grouped int8 MoE kernels for
   HINT8 and HINT4L banks, and MLX's `gather_mm` for BF16 banks. HINT4L decode multiplies 4-bit weights by bf16 rotated
-  activations by default (`src/hint8_moe.zig`).
+  activations by default (`src/hint8_moe.zig`). With the served settings, the HINT4L experts are converted to int8 at
+  load and serve as HINT8. The down projection's weighted scatter adds in int32 fixed point, so its sum does not depend
+  on the order the GPU adds in (`TNX_MOE_S2_DET_I32=2`).
 - **PLE n-gram table.** The table is 41 GiB of BF16 rows in 128 shards. The plugin reads it into memory once at load
   when it fits, or reads rows from the files through `mmap` (`src/ple_table.zig`, `src/load.zig`).
 - **Attention.** Full-attention layers use gated GQA with QK-norm, partial RoPE and the QSA sparse indexer
   (`src/attn.zig`). GatedDeltaNet layers use the kit's recurrence and TurboNAX's chunked kernels (`src/gdn.zig`).
-- **Drafting.** The MTP head drafts tokens for speculative decoding. The host's `--mtp-depth`, `--mtp-min-depth` and
-  `--mtp-max-depth` set the depth.
+- **Prompt passes.** The plugin sizes its own prompt passes (`src/passes.zig`, the engine's `ModelTable.passes`): with
+  `--prefill-chunk 18432`, a prompt of up to 18,432 tokens prefills in one pass.
+- **Drafting.** With `MLX_SERVE_QWEN4_DFLASH2_PATH` set, the DFlash2 drafter drafts a tree of up to 8 tokens a round
+  from the trunk's hidden states, and the trunk verifies it; acceptance is exact. Without it, the MTP head drafts, and
+  the host's `--mtp-depth`, `--mtp-min-depth` and `--mtp-max-depth` set the depth.
 
 The pack formats, the tensors on disk and the `config.json` markers are in [docs/FORMATS.md](docs/FORMATS.md). The
 quantizers that write the packs are in [docs/QUANTIZER.md](docs/QUANTIZER.md).
@@ -71,7 +76,10 @@ user needs. -->
 
 Settings are environment variables. At load the plugin reads its defaults from `qwen4_hint8.env`
 (`$MLX_SERVE_QWEN4_ENV_FILE`, then `~/.mlx-serve/qwen4_hint8.env`, then `./qwen4_hint8.env`); a variable already set in
-the process wins. That file is the measured configuration, and it turns on lossy int8 paths. The settings a user needs:
+the process wins. That file is the measured configuration, and it turns on lossy int8 paths. Every kernel it serves is
+deterministic: the same request gives the same bytes on every run. Its server flags are in `MLX_SERVE_FLAGS`
+(`--ctx-size 32768 --wired-margin-gib 2 --no-pld --prefix-cache-entries 0 --prefill-chunk 18432`). The settings a user
+needs:
 
 - `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chooses where the PLE n-gram table lives.
   - `auto` or `1` (the default) reads the table into memory once at load, if the GPU bytes plus the table fit in 7/8
@@ -79,7 +87,8 @@ the process wins. That file is the measured configuration, and it turns on lossy
   - `wired` does the same, then locks the copy with `mlock`.
   - `0` or `off` reads rows from the shard files through `mmap`, with no copy in memory.
 - `MLX_SERVE_QWEN4_W8A8_MOE=1` runs the routed experts' decode on int8 activations instead of bf16.
-- `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads a DFlash2 drafter pack from `<dir>`.
+- `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads the DFlash2 drafter pack from `<dir>` (Qwen4-35B-A3B-Dflash2). The served
+  configuration sets it; the env file sets the drafter's other settings (4-bit weights, a tree 8 wide).
 - `MLX_SERVE_QWEN4_COLLECT_HESSIANS=<dir>` makes the server write rotated Hessians for the quantizer
   (`src/hessian.zig`). It is a calibration tool, not a serving setting.
 
