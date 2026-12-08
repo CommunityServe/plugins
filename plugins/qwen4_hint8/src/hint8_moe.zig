@@ -444,7 +444,31 @@ fn flushHint4lI8WarmBatch(
     }
 }
 
-pub fn warmHint4lI8Cache(layers: anytype, c: *const cfg_mod.Config, s: Stream) !void {
+/// The one constructor of a served HINT4L MoE (`RoutedExperts.hint4l`): the trunk's and the MTP head's loaders both call
+/// it, so every HINT4L MoE gets the int8 expert cache that `h4lI8CacheMode` asks for, and `warmHint4lI8Cache` then warms
+/// (and in eager mode converts to `.hint8`) each one. A HINT4L MoE without the cache would serve the HINT4L kernels and
+/// their float-atomic Stage-2 scatter. Takes ownership of the six arrays.
+pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array, dn_s: Array, group_size: u32) !RoutedExperts {
+    const cache_ptr: ?*Hint4lI8Cache = if (h4lI8CacheMode() != .off) blk_c: {
+        const cp = try std.heap.c_allocator.create(Hint4lI8Cache);
+        cp.* = .{};
+        break :blk_c cp;
+    } else null;
+    return .{ .hint4l = .{
+        .gate_up_q = gu,
+        .gate_up_m = gu_m,
+        .gate_up_s = gu_s,
+        .down_q = dn,
+        .down_m = dn_m,
+        .down_s = dn_s,
+        .group_size = group_size,
+        .cache = cache_ptr,
+    } };
+}
+
+/// Warms the int8 expert cache of every HINT4L MoE in `routed` (the trunk's layers and the MTP head), converting each to
+/// `.hint8` when `shouldReclaimHint4lPacked`.
+pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Config, s: Stream) !void {
     const e: c_int = @intCast(c.num_experts);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const k: c_int = @intCast(c.hidden_size);
@@ -474,9 +498,9 @@ pub fn warmHint4lI8Cache(layers: anytype, c: *const cfg_mod.Config, s: Stream) !
     var total_bytes: u64 = 0;
     var reclaimed_bytes: u64 = 0;
 
-    for (layers) |*layer| {
-        if (layer.moe.routed != .hint4l) continue;
-        const w = &layer.moe.routed.hint4l;
+    for (routed) |re| {
+        if (re.* != .hint4l) continue;
+        const w = &re.hint4l;
         const cp = w.cache orelse continue;
         if (cp.ready.load(.acquire)) continue;
 
@@ -484,7 +508,7 @@ pub fn warmHint4lI8Cache(layers: anytype, c: *const cfg_mod.Config, s: Stream) !
         errdefer _ = mlx.mlx_array_free(gu);
         const dn = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
 
-        batch[batch_len] = .{ .routed = &layer.moe.routed, .cp = cp, .gu = gu, .dn = dn };
+        batch[batch_len] = .{ .routed = re, .cp = cp, .gu = gu, .dn = dn };
         batch_len += 1;
 
         if (batch_len == batch_max) {

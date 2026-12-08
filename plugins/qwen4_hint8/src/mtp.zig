@@ -987,16 +987,9 @@ const MtpReader = struct {
             try self.track(dn);
             try self.track(dn_m);
             try self.track(dn_s);
+            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size);
             self.hint4l_moes += 1;
-            return .{ .hint4l = .{
-                .gate_up_q = gu,
-                .gate_up_m = gu_m,
-                .gate_up_s = gu_s,
-                .down_q = dn,
-                .down_m = dn_m,
-                .down_s = dn_s,
-                .group_size = group_size,
-            } };
+            return routed;
         }
 
         if (mlx.mlx_array_dtype(gu) == .int8) {

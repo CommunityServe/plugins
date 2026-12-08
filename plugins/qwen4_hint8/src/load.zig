@@ -368,15 +368,6 @@ const Reader = struct {
             errdefer _ = mlx.mlx_array_free(dn_s);
 
             const group_size = try h8m.validateHint4lExperts(gu, gu_m, gu_s, dn, dn_m, dn_s, c.num_experts, c.hidden_size, c.moe_intermediate_size);
-            const cache_ptr: ?*h8m.Hint4lI8Cache = if (h8m.h4lI8CacheMode() != .off) blk_c: {
-                const cp = try std.heap.c_allocator.create(h8m.Hint4lI8Cache);
-                cp.* = .{};
-                break :blk_c cp;
-            } else null;
-            errdefer if (cache_ptr) |cp| {
-                cp.deinit();
-                std.heap.c_allocator.destroy(cp);
-            };
             try self.track(gu);
             try self.track(gu_m);
             try self.track(gu_s);
@@ -386,17 +377,9 @@ const Reader = struct {
             if (self.hint4l_packed_src) |list| {
                 try list.appendSlice(self.allocator, &.{ gu_b.src_arr, gu_m_b.src_arr, dn_b.src_arr, dn_m_b.src_arr });
             }
+            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size);
             self.hint4l_moes += 1;
-            return .{ .hint4l = .{
-                .gate_up_q = gu,
-                .gate_up_m = gu_m,
-                .gate_up_s = gu_s,
-                .down_q = dn,
-                .down_m = dn_m,
-                .down_s = dn_s,
-                .group_size = group_size,
-                .cache = cache_ptr,
-            } };
+            return routed;
         }
 
         if (mlx.mlx_array_dtype(gu) == .int8) {
@@ -939,7 +922,8 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
         }
     }
 
-    if (r.hint4l_moes > 0 and h8m.h4lI8CacheMode() == .eager) {
+    const mtp_hint4l_moes: u32 = if (mtp_w) |mw| mw.hint4l_moes else 0;
+    if ((r.hint4l_moes > 0 or mtp_hint4l_moes > 0) and h8m.h4lI8CacheMode() == .eager) {
         // Release the Source's handles to packed 4-bit expert arrays so batch-by-batch freeing
         // inside warmHint4lI8Cache drops refcounts to 0 immediately instead of pinning ~17.3 GiB.
         if (h8m.shouldReclaimHint4lPacked()) {
@@ -948,7 +932,11 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
             }
             hint4l_packed_src.clearAndFree(allocator);
         }
-        try h8m.warmHint4lI8Cache(layers, config, s);
+        var routed: std.ArrayList(*h8m.RoutedExperts) = .empty;
+        defer routed.deinit(allocator);
+        for (layers) |*layer| try routed.append(allocator, &layer.moe.routed);
+        if (mtp_w) |*mw| try routed.append(allocator, &mw.moe.routed);
+        try h8m.warmHint4lI8Cache(routed.items, config, s);
     }
 
     var hash = try ple_table.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
