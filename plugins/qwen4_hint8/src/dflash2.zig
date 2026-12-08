@@ -2303,13 +2303,12 @@ pub fn normAndRopeHeads(
 
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var transposed = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(transposed);
+    errdefer cmm.freeArr(&transposed);
     try mlx.check(mlx.mlx_transpose_axes(&transposed, maybe_normed, &perm, 4, s));
     if (!apply_rope) return transposed;
-    defer _ = mlx.mlx_array_free(transposed);
 
     var roped = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(roped);
+    errdefer cmm.freeArr(&roped);
     try mlx.check(mlx.mlx_fast_rope(
         &roped,
         transposed,
@@ -2321,6 +2320,7 @@ pub fn normAndRopeHeads(
         .{ .ctx = null },
         s,
     ));
+    cmm.freeArr(&transposed);
     return roped;
 }
 

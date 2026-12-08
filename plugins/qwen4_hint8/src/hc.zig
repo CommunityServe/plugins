@@ -1076,6 +1076,32 @@ pub fn hcReadPendingWithOpts(
     return hcRead(c, w, h.*, ones_hidden, batch, seq_len, s);
 }
 
+fn canDeferWrite(
+    c: *const cfg_mod.Config,
+    h: Array,
+    out_block: Array,
+    inj: Array,
+    batch: c_int,
+    seq_len: c_int,
+    w_next: *const HcWeights,
+    s: Stream,
+) bool {
+    const can_defer_prefill = if (w_next.inject) |*inj_w|
+        inj_w.* == .bf16 and
+            hc_prefill.eligible(batch, seq_len, c.hc_count, c.hidden_size, inj_w.bf16, mlx.mlx_array_dtype(h)) and
+            mlx.mlx_array_dtype(inj) == .bfloat16 and
+            mlx.mlx_array_dtype(h) == mlx.mlx_array_dtype(out_block)
+    else
+        false;
+    const can_defer_hint8 = mlx.streamIsGpu(s) and
+        (hint8HcEligible(c, h, w_next, batch, seq_len) or
+            bf16HcEligible(c, h, w_next, batch, seq_len) or
+            hint8HcPrefillEligible(c, h, w_next, batch, seq_len)) and
+        mlx.mlx_array_dtype(inj) == .bfloat16 and
+        mlx.mlx_array_dtype(h) == mlx.mlx_array_dtype(out_block);
+    return can_defer_prefill or can_defer_hint8;
+}
+
 pub fn hcWriteOrDefer(
     c: *const cfg_mod.Config,
     h: *Array,

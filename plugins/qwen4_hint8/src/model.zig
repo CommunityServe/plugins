@@ -583,10 +583,10 @@ pub fn forward(
                     mlx.mlx_array_dtype(pre_m.inj) == .bfloat16)
                 {
                     std.debug.assert(pending == null);
-                    pending = .{
-                        .out = try cmm.cloneArr(mlp_out),
-                        .inj = try cmm.cloneArr(pre_m.inj),
-                    };
+                    var p_out = try cmm.cloneArr(mlp_out);
+                    errdefer cmm.freeArr(&p_out);
+                    const p_inj = try cmm.cloneArr(pre_m.inj);
+                    pending = .{ .out = p_out, .inj = p_inj };
                 } else {
                     const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
                     cmm.freeArr(&h);
