@@ -74,6 +74,7 @@ var g_native_group_width_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w2_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w4_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w8_cache: std.atomic.Value(i32) = .init(-1);
+var g_group_w16_cache: std.atomic.Value(i32) = .init(-1);
 
 pub fn configuredGroupWidth() u32 {
     const cached = g_native_group_width_cache.load(.monotonic);
@@ -103,7 +104,8 @@ pub fn groupBlockWidth(n_lanes: usize) usize {
     if (n_lanes <= 1) return 8;
     if (n_lanes <= 2) return cachedGroupBlockEnv(&g_group_w2_cache, "MLX_SERVE_QWEN4_GROUP_W2", 4);
     if (n_lanes <= 4) return cachedGroupBlockEnv(&g_group_w4_cache, "MLX_SERVE_QWEN4_GROUP_W4", 3);
-    return cachedGroupBlockEnv(&g_group_w8_cache, "MLX_SERVE_QWEN4_GROUP_W8", 2);
+    if (n_lanes <= 8) return cachedGroupBlockEnv(&g_group_w8_cache, "MLX_SERVE_QWEN4_GROUP_W8", 2);
+    return cachedGroupBlockEnv(&g_group_w16_cache, "MLX_SERVE_QWEN4_GROUP_W16", 2);
 }
 
 pub fn configuredDraftDepth() u32 {
@@ -3895,7 +3897,7 @@ fn headForwardImpl(
     if (headNormRotEnabled() and batch == 1 and !mw.fc_hid_flat and
         mw.fc_emb == .hint8 and mw.fc_hid == .hint8 and
         h8l.preRotatedEligible(&mw.fc_emb, seq_len, s) and
-        h8l.preRotatedEligible(&mw.fc_hid, hc_cnt * seq_len, s) and
+        h8l.preRotatedEligibleOpts(&mw.fc_hid, hc_cnt * seq_len, false, s) and
         @rem(hidden, 256) == 0 and hc_cnt * hidden <= 8192 and
         mlx.mlx_array_dtype(stream_prev) == .bfloat16 and mlx.mlx_array_dtype(emb2) == .bfloat16 and
         mlx.streamIsGpu(s))
@@ -7637,6 +7639,9 @@ fn matmulPreRotatedChunked2d(
     out_dt: mlx.mlx_dtype,
     s: Stream,
 ) !Array {
+    if (m_tot <= h8l.w8a16PreRotatedMaxM() and h8l.w8a16PreRotatedBatchEligible(lw, m_tot, out_dt, s)) {
+        return h8l.matmulWithPreRotated2d(x_rot, lw, 1, m_tot, out_dt, s);
+    }
     const max_m = tnx.hint8_gemv.max_m;
     if (m_tot <= max_m) {
         return matmulStandardHint8PreRotated2d(x_rot, lw, 1, m_tot, out_dt, s);
@@ -8470,7 +8475,7 @@ pub fn trunkVerifyForwardGroup(
                     const min_chunk_m: c_int = @min(m_c, tnx.hint8_gemv.max_m);
                     const use_fused_epi = h8l.preRotatedEligible(&aw.o_proj, min_chunk_m, s) and
                         (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&aw.o_proj, min_chunk_m) == .bfloat16);
-                    const use_batched_epi = use_fused_epi and m_c <= 16;
+                    const use_batched_epi = use_fused_epi and m_c <= 32;
                     const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, min_chunk_m);
 
                     var attn_parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
@@ -8618,9 +8623,32 @@ pub fn trunkVerifyForwardGroup(
                             }
 
                             const t_qs0 = if (do_rl) model_mod.monoNs() else 0;
-                            const tot_scores_bat = try tnx.qsa.qsaScoreDecodeWithExtraBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[0..n_lanes], ratio, rope_dims, c.rope_theta, c.rms_norm_eps, s);
-                            defer _ = mlx.mlx_array_free(tot_scores_bat);
-                            const blocks_all = try tnx.qsa.qsaSelectTopBlocksBatch(tot_scores_bat, sel_lanes[0..n_lanes], ratio, block_topk, m_c, s);
+                            const blocks_all = if (n_lanes <= 8) blk_qsa_8: {
+                                const tot_scores_bat = try tnx.qsa.qsaScoreDecodeWithExtraBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[0..n_lanes], ratio, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+                                defer _ = mlx.mlx_array_free(tot_scores_bat);
+                                break :blk_qsa_8 try tnx.qsa.qsaSelectTopBlocksBatch(tot_scores_bat, sel_lanes[0..n_lanes], ratio, block_topk, m_c, s);
+                            } else blk_qsa_16: {
+                                var blk_chunks: [2]Array = @splat(.{ .ctx = null });
+                                var n_blk_chunks: usize = 0;
+                                defer for (0..n_blk_chunks) |bi| cmm.freeArr(&blk_chunks[bi]);
+                                var c_start: usize = 0;
+                                while (c_start < n_lanes) : (c_start += 8) {
+                                    const c_end = @min(c_start + 8, n_lanes);
+                                    const chunk_row0 = sel_lanes[c_start].row_off;
+                                    var sel_sub: [8]tnx.qsa.QsaSelectBatchLane = undefined;
+                                    var chunk_m: c_int = 0;
+                                    for (0..c_end - c_start) |bi| {
+                                        sel_sub[bi] = sel_lanes[c_start + bi];
+                                        sel_sub[bi].row_off -= chunk_row0;
+                                        chunk_m += sel_sub[bi].n_q;
+                                    }
+                                    const sc_sub = try tnx.qsa.qsaScoreDecodeWithExtraBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[c_start..c_end], ratio, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+                                    defer _ = mlx.mlx_array_free(sc_sub);
+                                    blk_chunks[n_blk_chunks] = try tnx.qsa.qsaSelectTopBlocksBatch(sc_sub, sel_sub[0 .. c_end - c_start], ratio, block_topk, chunk_m, s);
+                                    n_blk_chunks += 1;
+                                }
+                                break :blk_qsa_16 try concatList(blk_chunks[0..n_blk_chunks], 1, s);
+                            };
                             defer _ = mlx.mlx_array_free(blocks_all);
                             if (do_rl) {
                                 model_mod.syncArr(blocks_all);

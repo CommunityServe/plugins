@@ -1003,6 +1003,18 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
             log.warn("[qwen4_hint8] PLE n-gram table hold failed ({s}); reading from disk per lookup\n", .{@errorName(err)});
         }
     }
+    if (!table.isHeld() and ple_table.offloadFastEnabled()) {
+        if (table.enableOffload()) |_| {
+            const info = table.offloadInfo();
+            log.info("[qwen4_hint8] PLE offload cache: {d} MiB LRU ({d} rows), {d} IO threads, MADV_RANDOM+F_RDAHEAD=0\n", .{
+                info.cache_mb,
+                info.lru_cap,
+                info.io_threads,
+            });
+        } else |err| {
+            log.warn("[qwen4_hint8] PLE offload cache init failed ({s}); using legacy mmap\n", .{@errorName(err)});
+        }
+    }
 
     log.info("[qwen4_hint8] loaded {s}: {d} layers ({d} linear, {d} full), HINT8 linears={d}, BF16 linears={d}, HINT8 MoEs={d}, HINT4L MoEs={d}, GPU={d:.2} GiB, PLE={d:.2} GiB ({s})\n", .{
         if (r.hint4l_moes > 0) "HINT4L" else if (config.hint8.enabled) "HINT8" else "BF16",

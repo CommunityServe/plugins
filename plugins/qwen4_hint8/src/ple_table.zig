@@ -9,9 +9,12 @@ const c = struct {
     extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
     extern "c" fn close(fd: c_int) c_int;
     extern "c" fn lseek(fd: c_int, offset: i64, whence: c_int) i64;
+    extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 };
 const O_RDONLY: c_int = 0;
 const SEEK_END: c_int = 2;
+const F_RDAHEAD_DARWIN: c_int = 45;
+const MADV_RANDOM_DARWIN: c_int = 1;
 
 const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15;
 const SPLITMIX_M1: u64 = 0xBF58476D1CE4E5B9;
@@ -23,6 +26,11 @@ pub const MAX_NGRAM_SIZE: usize = 8;
 
 var g_ple_workers: std.atomic.Value(u8) = .init(0); // 0=unset
 var g_ple_superpage_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_ngram_offload_fast: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off('0')
+var g_ngram_cache_mb: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset
+var g_ngram_io_threads: std.atomic.Value(u8) = .init(0); // 0=unset
+var g_ngram_nocache: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_offload_init_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 
 pub fn pleGatherWorkers() usize {
     const cached = g_ple_workers.load(.monotonic);
@@ -41,6 +49,46 @@ fn pleSuperpageEnabled() bool {
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("TNX_PLE_SUPERPAGE")) |v| v[0] == '1' else false;
     g_ple_superpage_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+pub fn offloadFastEnabled() bool {
+    const cached = g_ngram_offload_fast.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const disabled = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST")) |v| v[0] == '0' else false;
+    g_ngram_offload_fast.store(if (disabled) 2 else 1, .monotonic);
+    return !disabled;
+}
+
+pub fn ngramCacheMb() u32 {
+    const cached = g_ngram_cache_mb.load(.monotonic);
+    if (cached != std.math.maxInt(u32)) return cached;
+    const val: u32 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_CACHE_MB")) |raw| blk: {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(u32, trimmed, 10) catch 256;
+        break :blk @min(parsed, 4096);
+    } else 256;
+    g_ngram_cache_mb.store(val, .monotonic);
+    return val;
+}
+
+pub fn ngramIoThreads() usize {
+    const cached = g_ngram_io_threads.load(.monotonic);
+    if (cached != 0) return @intCast(cached);
+    const val: usize = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_IO_THREADS")) |raw| blk: {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch 32;
+        break :blk std.math.clamp(parsed, 1, 64);
+    } else 32;
+    g_ngram_io_threads.store(@intCast(val), .monotonic);
+    return val;
+}
+
+pub fn ngramNoCacheEnabled() bool {
+    const cached = g_ngram_nocache.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_NOCACHE")) |v| v[0] == '1' else false;
+    g_ngram_nocache.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
 
@@ -173,6 +221,433 @@ const ShardSlice = struct {
     data_off: usize,
 };
 
+const LocatedSlice = struct { slice: *const ShardSlice, local: u64 };
+
+fn locateSlice(shards: []const ShardSlice, rows_total: u64, row: u64) LocatedSlice {
+    std.debug.assert(row < rows_total);
+    var lo: usize = 0;
+    var hi: usize = shards.len;
+    while (lo + 1 < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (shards[mid].first_row <= row) lo = mid else hi = mid;
+    }
+    return .{ .slice = &shards[lo], .local = row - shards[lo].first_row };
+}
+
+const RowPosPair = struct {
+    row_id: u64,
+    pos: u32,
+};
+
+const ReadItem = struct {
+    row_id: u64,
+    fd: c_int,
+    file_off: u64,
+    run_start: u32,
+    run_end: u32,
+};
+
+/// Bounded in-RAM hot-row LRU cache keyed by `u64` row id. Not thread-safe on its own;
+/// callers hold `OffloadState.lru_mu` around batch lookups and batch inserts.
+pub const OffloadLru = struct {
+    const NIL: u32 = std.math.maxInt(u32);
+    pub const OVERHEAD: usize = 28;
+
+    allocator: std.mem.Allocator,
+    row_bytes: usize,
+    cap: u32,
+    used: u32 = 0,
+    keys: []u64,
+    data: []u8,
+    hnext: []u32,
+    prev: []u32,
+    next: []u32,
+    buckets: []u32,
+    shift: u6,
+    head: u32 = NIL,
+    tail: u32 = NIL,
+
+    pub fn init(allocator: std.mem.Allocator, budget: u64, row_bytes: usize) !?OffloadLru {
+        if (row_bytes == 0) return null;
+        const n64 = budget / (row_bytes + OVERHEAD);
+        if (n64 < 2) return null;
+        const n: u32 = @intCast(@min(n64, NIL - 1));
+        var nb: u64 = 2;
+        var bits: u6 = 1;
+        while (nb < n) {
+            nb <<= 1;
+            bits += 1;
+        }
+        const keys = try allocator.alloc(u64, n);
+        errdefer allocator.free(keys);
+        const data = try allocator.alloc(u8, @as(usize, n) * row_bytes);
+        errdefer allocator.free(data);
+        const hnext = try allocator.alloc(u32, n);
+        errdefer allocator.free(hnext);
+        const prev = try allocator.alloc(u32, n);
+        errdefer allocator.free(prev);
+        const next = try allocator.alloc(u32, n);
+        errdefer allocator.free(next);
+        const buckets = try allocator.alloc(u32, @intCast(nb));
+        @memset(buckets, NIL);
+        return .{
+            .allocator = allocator,
+            .row_bytes = row_bytes,
+            .cap = n,
+            .keys = keys,
+            .data = data,
+            .hnext = hnext,
+            .prev = prev,
+            .next = next,
+            .buckets = buckets,
+            .shift = @intCast(64 - @as(u7, bits)),
+        };
+    }
+
+    pub fn deinit(self: *OffloadLru) void {
+        self.allocator.free(self.buckets);
+        self.allocator.free(self.next);
+        self.allocator.free(self.prev);
+        self.allocator.free(self.hnext);
+        self.allocator.free(self.data);
+        self.allocator.free(self.keys);
+    }
+
+    fn bucketOf(self: *const OffloadLru, key: u64) usize {
+        return @intCast((key *% SPLITMIX_GAMMA) >> self.shift);
+    }
+
+    fn find(self: *const OffloadLru, key: u64) ?u32 {
+        var slot = self.buckets[self.bucketOf(key)];
+        while (slot != NIL) : (slot = self.hnext[slot]) {
+            if (self.keys[slot] == key) return slot;
+        }
+        return null;
+    }
+
+    fn unlinkList(self: *OffloadLru, slot: u32) void {
+        const p = self.prev[slot];
+        const n = self.next[slot];
+        if (p != NIL) self.next[p] = n else self.head = n;
+        if (n != NIL) self.prev[n] = p else self.tail = p;
+    }
+
+    fn pushFront(self: *OffloadLru, slot: u32) void {
+        self.prev[slot] = NIL;
+        self.next[slot] = self.head;
+        if (self.head != NIL) self.prev[self.head] = slot;
+        self.head = slot;
+        if (self.tail == NIL) self.tail = slot;
+    }
+
+    fn touch(self: *OffloadLru, slot: u32) void {
+        if (self.head == slot) return;
+        self.unlinkList(slot);
+        self.pushFront(slot);
+    }
+
+    fn unlinkHash(self: *OffloadLru, slot: u32) void {
+        const bk = self.bucketOf(self.keys[slot]);
+        var p: u32 = NIL;
+        var x = self.buckets[bk];
+        while (x != NIL and x != slot) : (x = self.hnext[x]) p = x;
+        if (x == NIL) return;
+        if (p == NIL) self.buckets[bk] = self.hnext[slot] else self.hnext[p] = self.hnext[slot];
+    }
+
+    pub fn put(self: *OffloadLru, key: u64, src: []const u8) bool {
+        std.debug.assert(src.len == self.row_bytes);
+        if (self.find(key)) |slot| {
+            self.touch(slot);
+            return false;
+        }
+        var slot: u32 = undefined;
+        var evicted = false;
+        if (self.used < self.cap) {
+            slot = self.used;
+            self.used += 1;
+        } else {
+            slot = self.tail;
+            self.unlinkList(slot);
+            self.unlinkHash(slot);
+            evicted = true;
+        }
+        self.keys[slot] = key;
+        const bk = self.bucketOf(key);
+        self.hnext[slot] = self.buckets[bk];
+        self.buckets[bk] = slot;
+        self.pushFront(slot);
+        @memcpy(self.data[@as(usize, slot) * self.row_bytes ..][0..self.row_bytes], src);
+        return evicted;
+    }
+
+    pub fn get(self: *OffloadLru, key: u64, dst: []u8) bool {
+        std.debug.assert(dst.len == self.row_bytes);
+        const slot = self.find(key) orelse return false;
+        self.touch(slot);
+        @memcpy(dst, self.data[@as(usize, slot) * self.row_bytes ..][0..self.row_bytes]);
+        return true;
+    }
+
+    /// Valid only while caller holds `OffloadState.lru_mu`.
+    pub fn getPtr(self: *OffloadLru, key: u64) ?[]const u8 {
+        const slot = self.find(key) orelse return null;
+        self.touch(slot);
+        return self.data[@as(usize, slot) * self.row_bytes ..][0..self.row_bytes];
+    }
+
+    pub fn contains(self: *const OffloadLru, key: u64) bool {
+        return self.find(key) != null;
+    }
+};
+
+const OffloadPool = struct {
+    const Job = struct {
+        items: []const ReadItem,
+        files: []const MappedFile,
+        shards: []const ShardSlice,
+        rows_total: u64,
+        dim: usize,
+        row_bytes: usize,
+        pairs: []const RowPosPair,
+        miss_buf: []u8,
+        out_u16: []u16,
+        chunk_size: usize,
+        next_idx: std.atomic.Value(usize),
+    };
+
+    threads: []std.Thread = &.{},
+    n_threads_active: usize = 0,
+    exec_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    work_cond: std.c.pthread_cond_t = .{},
+    done_cond: std.c.pthread_cond_t = .{},
+    shutdown: bool = false,
+    job_gen: u64 = 0,
+    workers_pending: usize = 0,
+    active_job: ?*Job = null,
+
+    fn initInPlace(self: *OffloadPool, allocator: std.mem.Allocator, io_threads: usize) !void {
+        const count = std.math.clamp(io_threads, 1, 64);
+        self.threads = try allocator.alloc(std.Thread, count);
+        var made: usize = 0;
+        errdefer {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.shutdown = true;
+            _ = std.c.pthread_cond_broadcast(&self.work_cond);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            for (self.threads[0..made]) |th| th.join();
+            allocator.free(self.threads);
+            self.threads = &.{};
+            self.n_threads_active = 0;
+        }
+        for (self.threads) |*th| {
+            th.* = std.Thread.spawn(.{}, workerMain, .{self}) catch break;
+            made += 1;
+        }
+        self.n_threads_active = made;
+    }
+
+    fn deinit(self: *OffloadPool, allocator: std.mem.Allocator) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.shutdown = true;
+        _ = std.c.pthread_cond_broadcast(&self.work_cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (self.threads[0..self.n_threads_active]) |th| th.join();
+        if (self.threads.len > 0) allocator.free(self.threads);
+        self.threads = &.{};
+        self.n_threads_active = 0;
+        _ = std.c.pthread_cond_destroy(&self.work_cond);
+        _ = std.c.pthread_cond_destroy(&self.done_cond);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        _ = std.c.pthread_mutex_destroy(&self.exec_mu);
+    }
+
+    fn processJob(job: *Job) void {
+        while (true) {
+            const start = job.next_idx.fetchAdd(job.chunk_size, .acq_rel);
+            if (start >= job.items.len) return;
+            const end = @min(start + job.chunk_size, job.items.len);
+            for (start..end) |item_idx| {
+                const item = job.items[item_idx];
+                const dst_row = job.miss_buf[item_idx * job.row_bytes ..][0..job.row_bytes];
+                var got: usize = 0;
+                var read_ok = true;
+                while (got < job.row_bytes) {
+                    const rc = std.c.pread(item.fd, dst_row[got..].ptr, job.row_bytes - got, @intCast(item.file_off + got));
+                    if (rc < 0) {
+                        if (std.posix.errno(rc) == .INTR) continue;
+                        read_ok = false;
+                        break;
+                    }
+                    if (rc == 0) {
+                        read_ok = false;
+                        break;
+                    }
+                    got += @intCast(rc);
+                }
+                if (!read_ok) {
+                    const where = locateSlice(job.shards, job.rows_total, item.row_id);
+                    const src_off = where.slice.data_off + @as(usize, @intCast(where.local)) * job.row_bytes;
+                    const src = job.files[where.slice.file_idx].map[src_off .. src_off + job.row_bytes];
+                    @memcpy(dst_row, src);
+                }
+                for (job.pairs[item.run_start..item.run_end]) |pr| {
+                    const dst_bytes = std.mem.sliceAsBytes(job.out_u16[@as(usize, pr.pos) * job.dim ..][0..job.dim]);
+                    @memcpy(dst_bytes, dst_row);
+                }
+            }
+        }
+    }
+
+    fn workerMain(self: *OffloadPool) void {
+        var seen_gen: u64 = 0;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (true) {
+            while (!self.shutdown and (self.active_job == null or self.job_gen == seen_gen)) {
+                _ = std.c.pthread_cond_wait(&self.work_cond, &self.mu);
+            }
+            if (self.shutdown and self.active_job == null) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            }
+            const job = self.active_job.?;
+            seen_gen = self.job_gen;
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+
+            processJob(job);
+
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.workers_pending -= 1;
+            if (self.workers_pending == 0) {
+                self.active_job = null;
+                _ = std.c.pthread_cond_signal(&self.done_cond);
+            }
+            if (self.shutdown and self.active_job == null) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            }
+        }
+    }
+
+    fn exec(
+        self: *OffloadPool,
+        items: []const ReadItem,
+        files: []const MappedFile,
+        shards: []const ShardSlice,
+        rows_total: u64,
+        dim: usize,
+        row_bytes: usize,
+        pairs: []const RowPosPair,
+        miss_buf: []u8,
+        out_u16: []u16,
+    ) void {
+        if (items.len == 0) return;
+        const n_workers = if (self.n_threads_active == 0) 1 else self.n_threads_active + 1;
+        const chunk_size = @max(@as(usize, 1), @min(@as(usize, 16), items.len / (n_workers * 4)));
+        var job = Job{
+            .items = items,
+            .files = files,
+            .shards = shards,
+            .rows_total = rows_total,
+            .dim = dim,
+            .row_bytes = row_bytes,
+            .pairs = pairs,
+            .miss_buf = miss_buf,
+            .out_u16 = out_u16,
+            .chunk_size = chunk_size,
+            .next_idx = .init(0),
+        };
+        if (items.len == 1 or self.n_threads_active == 0) {
+            processJob(&job);
+            return;
+        }
+
+        _ = std.c.pthread_mutex_lock(&self.exec_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.active_job = &job;
+        self.job_gen +%= 1;
+        self.workers_pending = self.n_threads_active;
+        _ = std.c.pthread_cond_broadcast(&self.work_cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        processJob(&job);
+
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (self.workers_pending > 0) {
+            _ = std.c.pthread_cond_wait(&self.done_cond, &self.mu);
+        }
+        self.active_job = null;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+};
+
+pub const OffloadInfo = struct {
+    cache_mb: u32,
+    lru_cap: u32,
+    io_threads: usize,
+    lookups: u64,
+    lru_hits: u64,
+    coalesced: u64,
+    disk_reads: u64,
+};
+
+const OffloadState = struct {
+    allocator: std.mem.Allocator,
+    cache_mb: u32,
+    io_threads: usize,
+    lru_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    lru: ?OffloadLru = null,
+    pool: OffloadPool = .{},
+    lookups: std.atomic.Value(u64) = .init(0),
+    lru_hits: std.atomic.Value(u64) = .init(0),
+    coalesced: std.atomic.Value(u64) = .init(0),
+    disk_reads: std.atomic.Value(u64) = .init(0),
+
+    fn init(allocator: std.mem.Allocator, rows_total: u64, dim: u32, cache_mb: u32, io_threads: usize) !*OffloadState {
+        const st = try allocator.create(OffloadState);
+        errdefer allocator.destroy(st);
+        const row_bytes: usize = @as(usize, dim) * 2;
+        const req_budget: u64 = @as(u64, cache_mb) * 1024 * 1024;
+        const max_useful_budget: u64 = rows_total *| (@as(u64, row_bytes) + OffloadLru.OVERHEAD);
+        const budget: u64 = @min(req_budget, max_useful_budget);
+        var lru = try OffloadLru.init(allocator, budget, row_bytes);
+        errdefer if (lru) |*l| l.deinit();
+        st.* = .{
+            .allocator = allocator,
+            .cache_mb = cache_mb,
+            .io_threads = std.math.clamp(io_threads, 1, 64),
+            .lru = lru,
+        };
+        errdefer _ = std.c.pthread_mutex_destroy(&st.lru_mu);
+        try st.pool.initInPlace(allocator, st.io_threads);
+        return st;
+    }
+
+    fn deinit(self: *OffloadState) void {
+        self.pool.deinit(self.allocator);
+        if (self.lru) |*l| l.deinit();
+        _ = std.c.pthread_mutex_destroy(&self.lru_mu);
+        self.allocator.destroy(self);
+    }
+};
+
+fn applyOffloadFileHints(files: []const MappedFile) void {
+    if (comptime !builtin.os.tag.isDarwin()) return;
+    const nocache = ngramNoCacheEnabled();
+    for (files) |mf| {
+        _ = std.c.fcntl(mf.fd, F_RDAHEAD_DARWIN, @as(c_int, 0));
+        if (mf.map.len > 0) {
+            _ = c.madvise(@ptrCast(@constCast(mf.map.ptr)), mf.map.len, MADV_RANDOM_DARWIN);
+        }
+        if (nocache) {
+            _ = std.c.fcntl(mf.fd, std.c.F.NOCACHE, @as(c_int, 1));
+        }
+    }
+}
+
 pub const ResidentMode = enum { off, auto, wired };
 
 pub fn parseResidentMode(raw: ?[]const u8) !ResidentMode {
@@ -207,6 +682,7 @@ pub const EmbeddedBf16Table = struct {
     held: []align(std.heap.page_size_min) u8 = &.{},
     held_wired: bool = false,
     held_superpage: bool = false,
+    offload: std.atomic.Value(?*OffloadState) = .init(null),
 
     pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, layer_idx: u32, num_shards: u32) !EmbeddedBf16Table {
         if (num_shards == 0 or num_shards > 1024) return error.InvalidEmbeddedPleShards;
@@ -332,6 +808,7 @@ pub const EmbeddedBf16Table = struct {
     }
 
     pub fn close(self: *EmbeddedBf16Table) void {
+        self.disableOffload();
         self.unhold();
         for (self.files) |mf| {
             std.posix.munmap(mf.map);
@@ -339,6 +816,54 @@ pub const EmbeddedBf16Table = struct {
         }
         self.allocator.free(self.files);
         self.allocator.free(self.shards);
+    }
+
+    pub fn enableOffload(self: *EmbeddedBf16Table) !void {
+        try self.enableOffloadWithCacheMb(ngramCacheMb());
+    }
+
+    pub fn enableOffloadWithCacheMb(self: *EmbeddedBf16Table, cache_mb: u32) !void {
+        if (self.isHeld() or self.dim == 0 or self.files.len == 0) return;
+        _ = std.c.pthread_mutex_lock(&g_offload_init_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_offload_init_mu);
+        if (self.offload.swap(null, .acq_rel)) |old_st| old_st.deinit();
+        applyOffloadFileHints(self.files);
+        const st = try OffloadState.init(self.allocator, self.rows, self.dim, cache_mb, ngramIoThreads());
+        self.offload.store(st, .release);
+    }
+
+    pub fn disableOffload(self: *EmbeddedBf16Table) void {
+        _ = std.c.pthread_mutex_lock(&g_offload_init_mu);
+        const old_st = self.offload.swap(null, .acq_rel);
+        _ = std.c.pthread_mutex_unlock(&g_offload_init_mu);
+        if (old_st) |st| st.deinit();
+    }
+
+    fn ensureOffload(self: *EmbeddedBf16Table, cache_mb: u32) !*OffloadState {
+        if (self.offload.load(.acquire)) |st| return st;
+        _ = std.c.pthread_mutex_lock(&g_offload_init_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_offload_init_mu);
+        if (self.offload.load(.monotonic)) |st| return st;
+        if (self.isHeld() or self.dim == 0 or self.files.len == 0) return error.OffloadNotAvailable;
+        applyOffloadFileHints(self.files);
+        const st = try OffloadState.init(self.allocator, self.rows, self.dim, cache_mb, ngramIoThreads());
+        self.offload.store(st, .release);
+        return st;
+    }
+
+    pub fn offloadInfo(self: *const EmbeddedBf16Table) OffloadInfo {
+        if (self.offload.load(.acquire)) |st| {
+            return .{
+                .cache_mb = st.cache_mb,
+                .lru_cap = if (st.lru) |l| l.cap else 0,
+                .io_threads = st.io_threads,
+                .lookups = st.lookups.load(.monotonic),
+                .lru_hits = st.lru_hits.load(.monotonic),
+                .coalesced = st.coalesced.load(.monotonic),
+                .disk_reads = st.disk_reads.load(.monotonic),
+            };
+        }
+        return .{ .cache_mb = 0, .lru_cap = 0, .io_threads = 0, .lookups = 0, .lru_hits = 0, .coalesced = 0, .disk_reads = 0 };
     }
 
     pub fn isHeld(self: *const EmbeddedBf16Table) bool {
@@ -475,17 +1000,134 @@ pub const EmbeddedBf16Table = struct {
         self.held = mem;
         self.held_wired = wire;
         self.held_superpage = used_superpage;
+        self.disableOffload();
     }
 
-    fn locate(self: *const EmbeddedBf16Table, row: u64) struct { slice: *const ShardSlice, local: u64 } {
-        std.debug.assert(row < self.rows);
-        var lo: usize = 0;
-        var hi: usize = self.shards.len;
-        while (lo + 1 < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (self.shards[mid].first_row <= row) lo = mid else hi = mid;
+    fn locate(self: *const EmbeddedBf16Table, row: u64) LocatedSlice {
+        return locateSlice(self.shards, self.rows, row);
+    }
+
+    fn gatherOffloadFast(self: *const EmbeddedBf16Table, row_ids: []const i64, out_u16: []u16) !void {
+        if (self.files.len == 0 or self.shards.len == 0) return error.OffloadNotAvailable;
+        const st = self.offload.load(.acquire) orelse try @constCast(self).ensureOffload(ngramCacheMb());
+        const d: usize = self.dim;
+        const row_bytes: usize = d * 2;
+
+        var stack_pairs: [256]RowPosPair = undefined;
+        const pairs: []RowPosPair = if (row_ids.len <= stack_pairs.len)
+            stack_pairs[0..row_ids.len]
+        else
+            try self.allocator.alloc(RowPosPair, row_ids.len);
+        defer if (row_ids.len > stack_pairs.len) self.allocator.free(pairs);
+
+        for (row_ids, 0..) |r, idx| {
+            pairs[idx] = .{ .row_id = @intCast(r), .pos = @intCast(idx) };
         }
-        return .{ .slice = &self.shards[lo], .local = row - self.shards[lo].first_row };
+        std.mem.sortUnstable(RowPosPair, pairs, {}, struct {
+            fn less(_: void, a: RowPosPair, b: RowPosPair) bool {
+                if (a.row_id != b.row_id) return a.row_id < b.row_id;
+                return a.pos < b.pos;
+            }
+        }.less);
+
+        var stack_misses: [256]ReadItem = undefined;
+        const misses_buf: []ReadItem = if (row_ids.len <= stack_misses.len)
+            stack_misses[0..row_ids.len]
+        else
+            try self.allocator.alloc(ReadItem, row_ids.len);
+        defer if (row_ids.len > stack_misses.len) self.allocator.free(misses_buf);
+
+        var n_misses: usize = 0;
+        var n_hits: u64 = 0;
+        var n_coalesced: u64 = 0;
+
+        if (st.lru != null) {
+            _ = std.c.pthread_mutex_lock(&st.lru_mu);
+            defer _ = std.c.pthread_mutex_unlock(&st.lru_mu);
+            const lru = &st.lru.?;
+            var rs: usize = 0;
+            while (rs < pairs.len) {
+                const rid = pairs[rs].row_id;
+                var re = rs + 1;
+                while (re < pairs.len and pairs[re].row_id == rid) : (re += 1) {}
+                n_coalesced += @intCast(re - rs - 1);
+                if (lru.getPtr(rid)) |cached_bytes| {
+                    for (pairs[rs..re]) |pr| {
+                        const dst_bytes = std.mem.sliceAsBytes(out_u16[@as(usize, pr.pos) * d ..][0..d]);
+                        @memcpy(dst_bytes, cached_bytes);
+                    }
+                    n_hits += @intCast(re - rs);
+                } else {
+                    const where = self.locate(rid);
+                    const file_off: u64 = @as(u64, where.slice.data_off) + where.local * @as(u64, row_bytes);
+                    misses_buf[n_misses] = .{
+                        .row_id = rid,
+                        .fd = self.files[where.slice.file_idx].fd,
+                        .file_off = file_off,
+                        .run_start = @intCast(rs),
+                        .run_end = @intCast(re),
+                    };
+                    n_misses += 1;
+                }
+                rs = re;
+            }
+        } else {
+            var rs: usize = 0;
+            while (rs < pairs.len) {
+                const rid = pairs[rs].row_id;
+                var re = rs + 1;
+                while (re < pairs.len and pairs[re].row_id == rid) : (re += 1) {}
+                n_coalesced += @intCast(re - rs - 1);
+                const where = self.locate(rid);
+                const file_off: u64 = @as(u64, where.slice.data_off) + where.local * @as(u64, row_bytes);
+                misses_buf[n_misses] = .{
+                    .row_id = rid,
+                    .fd = self.files[where.slice.file_idx].fd,
+                    .file_off = file_off,
+                    .run_start = @intCast(rs),
+                    .run_end = @intCast(re),
+                };
+                n_misses += 1;
+                rs = re;
+            }
+        }
+
+        if (n_misses > 0) {
+            var stack_miss_bytes: [8192]u8 = undefined;
+            const need_miss_bytes = n_misses * row_bytes;
+            const miss_buf: []u8 = if (need_miss_bytes <= stack_miss_bytes.len)
+                stack_miss_bytes[0..need_miss_bytes]
+            else
+                try self.allocator.alloc(u8, need_miss_bytes);
+            defer if (need_miss_bytes > stack_miss_bytes.len) self.allocator.free(miss_buf);
+
+            st.pool.exec(
+                misses_buf[0..n_misses],
+                self.files,
+                self.shards,
+                self.rows,
+                d,
+                row_bytes,
+                pairs,
+                miss_buf,
+                out_u16,
+            );
+
+            if (st.lru != null) {
+                _ = std.c.pthread_mutex_lock(&st.lru_mu);
+                defer _ = std.c.pthread_mutex_unlock(&st.lru_mu);
+                const lru = &st.lru.?;
+                const start_idx: usize = if (n_misses > lru.cap) n_misses - lru.cap else 0;
+                for (start_idx..n_misses) |mi| {
+                    _ = lru.put(misses_buf[mi].row_id, miss_buf[mi * row_bytes ..][0..row_bytes]);
+                }
+            }
+        }
+
+        _ = st.lookups.fetchAdd(@intCast(row_ids.len), .monotonic);
+        if (n_hits > 0) _ = st.lru_hits.fetchAdd(n_hits, .monotonic);
+        if (n_coalesced > 0) _ = st.coalesced.fetchAdd(n_coalesced, .monotonic);
+        if (n_misses > 0) _ = st.disk_reads.fetchAdd(@intCast(n_misses), .monotonic);
     }
 
     /// Copy raw little-endian u16 BF16 row values for each requested row id.
@@ -493,6 +1135,7 @@ pub const EmbeddedBf16Table = struct {
         const d: usize = self.dim;
         const row_bytes = d * 2;
         std.debug.assert(out_u16.len == row_ids.len * d);
+        if (row_ids.len == 0 or d == 0) return;
         if (self.held.len > 0) {
             const max_workers: usize = pleGatherWorkers();
             if (row_ids.len >= 2048 and max_workers > 1) {
@@ -553,6 +1196,11 @@ pub const EmbeddedBf16Table = struct {
             }
             return;
         }
+        if (offloadFastEnabled()) {
+            if (self.gatherOffloadFast(row_ids, out_u16)) |_| {
+                return;
+            } else |_| {}
+        }
         for (row_ids, 0..) |r, idx| {
             const where = self.locate(@intCast(r));
             const src_off = where.slice.data_off + @as(usize, @intCast(where.local)) * row_bytes;
@@ -576,7 +1224,7 @@ pub const EmbeddedBf16Table = struct {
         const nh: usize = hash.n_heads;
         std.debug.assert(prev.len == ctx_len and out_u16.len == ids.len * nh * d);
 
-        if (self.held.len == 0 or ids.len < 256) {
+        if (ids.len < 256 or (self.held.len == 0 and !offloadFastEnabled())) {
             const rows = try allocator.alloc(i64, ids.len * nh);
             defer allocator.free(rows);
             hash.rowIds(prev, ids, rows);
@@ -596,6 +1244,98 @@ pub const EmbeddedBf16Table = struct {
             const seg_pos: i64 = t_val - (last_eos + 1);
             eos_dist[ii] = @intCast(@min(seg_pos, @as(i64, @intCast(hash.ngram_size))));
             if (tok == hash.eos) last_eos = t_val;
+        }
+
+        if (self.held.len == 0) {
+            const rows = try allocator.alloc(i64, ids.len * nh);
+            defer allocator.free(rows);
+            const HashCtx = struct {
+                hash: *const NgramHash,
+                prev: []const u32,
+                ids: []const u32,
+                eos_dist: []const u8,
+                rows: []i64,
+                ctx_len: usize,
+                worker_count: usize,
+
+                fn runWorker(ctx: *const @This(), wid: usize) void {
+                    const n_toks = ctx.ids.len;
+                    const lo = (n_toks * wid) / ctx.worker_count;
+                    const hi = (n_toks * (wid + 1)) / ctx.worker_count;
+                    const h = ctx.hash;
+                    const ctx_l = ctx.ctx_len;
+                    const nh_u: usize = h.n_heads;
+                    for (lo..hi) |tok_i| {
+                        const t = ctx_l + tok_i;
+                        const tok = ctx.ids[tok_i];
+                        const dist: usize = ctx.eos_dist[tok_i];
+                        const row = ctx.rows[tok_i * nh_u ..][0..nh_u];
+                        var mixed: i64 = @as(i64, tok) *% h.multipliers[0];
+                        var n: usize = 2;
+                        var pos: usize = 1;
+                        while (n <= h.ngram_size) : (n += 1) {
+                            while (pos < n) : (pos += 1) {
+                                const shifted: u32 = if (dist >= pos and t >= pos)
+                                    (if (t - pos < ctx_l) ctx.prev[t - pos] else ctx.ids[(t - pos) - ctx_l])
+                                else
+                                    h.eos;
+                                mixed ^= @as(i64, shifted) *% h.multipliers[pos];
+                            }
+                            const h0 = (n - 2) * h.heads_per_ngram;
+                            for (h0..h0 + h.heads_per_ngram) |hh| {
+                                row[hh] = @mod(mixed, h.vocab[hh]) + h.offsets[hh];
+                            }
+                        }
+                    }
+                }
+            };
+            const nw_hash: usize = pleGatherWorkers();
+            if (nw_hash > 1) {
+                const hctx = HashCtx{
+                    .hash = hash,
+                    .prev = prev,
+                    .ids = ids,
+                    .eos_dist = eos_dist,
+                    .rows = rows,
+                    .ctx_len = ctx_len,
+                    .worker_count = nw_hash,
+                };
+                var spawned: [31]std.Thread = undefined;
+                var n_spawned: usize = 0;
+                while (n_spawned + 1 < nw_hash) {
+                    spawned[n_spawned] = std.Thread.spawn(.{}, HashCtx.runWorker, .{ &hctx, n_spawned + 1 }) catch break;
+                    n_spawned += 1;
+                }
+                if (n_spawned + 1 == nw_hash) {
+                    hctx.runWorker(0);
+                    for (spawned[0..n_spawned]) |th| th.join();
+                } else {
+                    for (spawned[0..n_spawned]) |th| th.join();
+                    const single_hctx = HashCtx{
+                        .hash = hash,
+                        .prev = prev,
+                        .ids = ids,
+                        .eos_dist = eos_dist,
+                        .rows = rows,
+                        .ctx_len = ctx_len,
+                        .worker_count = 1,
+                    };
+                    single_hctx.runWorker(0);
+                }
+            } else {
+                const single_hctx = HashCtx{
+                    .hash = hash,
+                    .prev = prev,
+                    .ids = ids,
+                    .eos_dist = eos_dist,
+                    .rows = rows,
+                    .ctx_len = ctx_len,
+                    .worker_count = 1,
+                };
+                single_hctx.runWorker(0);
+            }
+            self.gatherBf16(rows, out_u16);
+            return;
         }
 
         const row_bytes = d * 2;
@@ -884,4 +1624,168 @@ test "qwen4_hint8: gatherHashedBf16Parallel matches rowIds + gatherBf16 bit-for-
         try table.gatherHashedBf16Parallel(alloc, &hash, &prev_case, &ids, fast_out);
         try std.testing.expectEqualSlices(u16, ref_out, fast_out);
     }
+}
+
+test "qwen4_hint8: OffloadLru hit, touch, and LRU eviction order" {
+    const alloc = std.testing.allocator;
+    const row_b: usize = 8;
+    const budget: u64 = 3 * (row_b + OffloadLru.OVERHEAD);
+    var lru = (try OffloadLru.init(alloc, budget, row_b)).?;
+    defer lru.deinit();
+    try std.testing.expectEqual(@as(u32, 3), lru.cap);
+
+    const v1 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const v2 = [_]u8{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    const v3 = [_]u8{ 21, 22, 23, 24, 25, 26, 27, 28 };
+    const v4 = [_]u8{ 31, 32, 33, 34, 35, 36, 37, 38 };
+    const v5 = [_]u8{ 41, 42, 43, 44, 45, 46, 47, 48 };
+    var out: [row_b]u8 = undefined;
+
+    try std.testing.expect(!lru.put(10, &v1));
+    try std.testing.expect(!lru.put(20, &v2));
+    try std.testing.expect(!lru.put(30, &v3));
+
+    // Touch 10 -> order becomes [10, 30, 20]; next put evicts 20.
+    try std.testing.expect(lru.get(10, &out));
+    try std.testing.expectEqualSlices(u8, &v1, &out);
+    try std.testing.expect(!lru.get(999, &out));
+
+    try std.testing.expect(lru.put(40, &v4));
+    try std.testing.expect(!lru.contains(20));
+    try std.testing.expect(lru.contains(10) and lru.contains(30) and lru.contains(40));
+
+    // Re-putting existing 30 touches it without eviction -> order [30, 40, 10]; next put evicts 10.
+    try std.testing.expect(!lru.put(30, &v3));
+    try std.testing.expect(lru.put(50, &v5));
+    try std.testing.expect(!lru.contains(10));
+    try std.testing.expect(lru.contains(30) and lru.contains(40) and lru.contains(50));
+
+    try std.testing.expect((try OffloadLru.init(alloc, row_b + OffloadLru.OVERHEAD, row_b)) == null);
+}
+
+test "qwen4_hint8: EmbeddedBf16Table unheld fast offload matches held and ref bit-for-bit" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+
+    const dim_u: usize = 128;
+    const rows0: usize = 2200;
+    const rows1: usize = 2300;
+    const total_rows = rows0 + rows1; // 4500 rows (~1.15 MiB > 1 MiB LRU cap)
+
+    const raw0 = try alloc.alloc(u16, rows0 * dim_u);
+    defer alloc.free(raw0);
+    for (raw0, 0..) |*slot, idx| slot.* = @intCast((idx * 73 + 19) & 0xFFFF);
+
+    const raw1 = try alloc.alloc(u16, rows1 * dim_u);
+    defer alloc.free(raw1);
+    for (raw1, 0..) |*slot, idx| slot.* = @intCast((idx * 139 + 53) & 0xFFFF);
+
+    const hdr0 = try std.fmt.allocPrint(
+        alloc,
+        "{{\"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ rows0, dim_u, rows0 * dim_u * 2 },
+    );
+    defer alloc.free(hdr0);
+    const hdr1 = try std.fmt.allocPrint(
+        alloc,
+        "{{\"model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_1.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}",
+        .{ rows1, dim_u, rows1 * dim_u * 2 },
+    );
+    defer alloc.free(hdr1);
+
+    const st0 = try alloc.alloc(u8, 8 + hdr0.len + raw0.len * 2);
+    defer alloc.free(st0);
+    std.mem.writeInt(u64, st0[0..8], hdr0.len, .little);
+    @memcpy(st0[8..][0..hdr0.len], hdr0);
+    @memcpy(st0[8 + hdr0.len ..], std.mem.sliceAsBytes(raw0));
+    try td.dir.writeFile(io, .{ .sub_path = "s0.safetensors", .data = st0 });
+
+    const st1 = try alloc.alloc(u8, 8 + hdr1.len + raw1.len * 2);
+    defer alloc.free(st1);
+    std.mem.writeInt(u64, st1[0..8], hdr1.len, .little);
+    @memcpy(st1[8..][0..hdr1.len], hdr1);
+    @memcpy(st1[8 + hdr1.len ..], std.mem.sliceAsBytes(raw1));
+    try td.dir.writeFile(io, .{ .sub_path = "s1.safetensors", .data = st1 });
+
+    const idx_json =
+        \\{"weight_map":{
+        \\  "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight":"s0.safetensors",
+        \\  "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_1.weight":"s1.safetensors"
+        \\}}
+    ;
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2);
+    defer table.close();
+
+    // Small decode batch with duplicate rows across both shards.
+    const small_rows = [_]i64{ 5, 2200, 5, 4499, 12, 2200, 0, 4499, 5, 2199, 2201, 12 };
+    var ref_small: [small_rows.len * dim_u]u16 = undefined;
+    var fast_small: [small_rows.len * dim_u]u16 = undefined;
+
+    // 4096-row multi-shard batch with duplicates.
+    const large_rows = try alloc.alloc(i64, 4096);
+    defer alloc.free(large_rows);
+    for (large_rows, 0..) |*slot, idx| {
+        slot.* = @intCast((idx * 37 + (idx % 5) * 13) % total_rows);
+    }
+    const ref_large = try alloc.alloc(u16, large_rows.len * dim_u);
+    defer alloc.free(ref_large);
+    const fast_large = try alloc.alloc(u16, large_rows.len * dim_u);
+    defer alloc.free(fast_large);
+
+    // Gather ground-truth reference while held in memory.
+    try table.hold(4, false);
+    try std.testing.expect(table.isHeld());
+    table.gatherBf16(&small_rows, &ref_small);
+    table.gatherBf16(large_rows, ref_large);
+
+    // Also capture hashed parallel ground-truth while held.
+    const hash = try NgramHash.init(1000, 3, 8, 17, 16, 42, 0, 999);
+    var ids: [320]u32 = undefined;
+    for (&ids, 0..) |*tok, idx| {
+        tok.* = if (idx == 0 or idx == 63 or idx == 200 or idx == 319) 999 else @intCast((idx * 29 + 3) % 950);
+    }
+    const prev_case = [_]u32{ 999, 12 };
+    const ref_hashed = try alloc.alloc(u16, ids.len * hash.n_heads * dim_u);
+    defer alloc.free(ref_hashed);
+    const fast_hashed = try alloc.alloc(u16, ids.len * hash.n_heads * dim_u);
+    defer alloc.free(fast_hashed);
+    try table.gatherHashedBf16Parallel(alloc, &hash, &prev_case, &ids, ref_hashed);
+
+    // Transition to unheld + 1 MiB offload LRU cache.
+    table.unhold();
+    try std.testing.expect(!table.isHeld());
+    try table.enableOffloadWithCacheMb(1);
+
+    // Cold small decode batch + warm repeat (hits LRU).
+    @memset(&fast_small, 0);
+    table.gatherBf16(&small_rows, &fast_small);
+    try std.testing.expectEqualSlices(u16, &ref_small, &fast_small);
+    @memset(&fast_small, 0);
+    table.gatherBf16(&small_rows, &fast_small);
+    try std.testing.expectEqualSlices(u16, &ref_small, &fast_small);
+
+    // 4096-row multi-shard batch (misses + evictions + duplicates) + warm repeat.
+    @memset(fast_large, 0);
+    table.gatherBf16(large_rows, fast_large);
+    try std.testing.expectEqualSlices(u16, ref_large, fast_large);
+    @memset(fast_large, 0);
+    table.gatherBf16(large_rows, fast_large);
+    try std.testing.expectEqualSlices(u16, ref_large, fast_large);
+
+    // Parallel hash + offloaded gather path.
+    @memset(fast_hashed, 0);
+    try table.gatherHashedBf16Parallel(alloc, &hash, &prev_case, &ids, fast_hashed);
+    try std.testing.expectEqualSlices(u16, ref_hashed, fast_hashed);
+
+    const info = table.offloadInfo();
+    try std.testing.expect(info.lookups > 0);
+    try std.testing.expect(info.lru_hits > 0);
+    try std.testing.expect(info.coalesced > 0);
+    try std.testing.expect(info.disk_reads > 0);
 }
