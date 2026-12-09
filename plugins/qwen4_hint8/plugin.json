@@ -1,0 +1,21 @@
+{
+  "name": "qwen4_hint8",
+  "title": "Qwen4-35B-A3B - HINT8 TurboNAX",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) on its own runner, with HINT8 (Hadamard-rotated int8, f32 scales) trunk projections and HINT8 or HINT4L routed experts run on the M5 matrix units with TurboNAX. Two packs ship: Qwen4-35B-A3B-HINT4L-GPTQ-RP (HINT8 trunk, HINT4L-G16 GPTQ experts), the default and smaller pack, and Qwen4-35B-A3B-HINT8 (uniform HINT8), the larger and more accurate pack. It also loads the BF16 release (the reference) and packs with HINT4L-G16-M8 or HINT4L-G32 experts, with a DFlash2 block drafter from its own pack (Qwen4-35B-A3B-Dflash2), or the in-checkpoint MTP head, as the drafter. Both shipped packs, and every HINT8 or HINT4L pack, are lossy against the BF16 release.",
+  "models": [
+    "Qwen/Qwen4-35B-A3B (BF16, qwen4_moe with the embedded PLE n-gram shards)",
+    "Qwen4-35B-A3B-HINT4L-GPTQ-RP (HINT8 trunk, HINT4L-G16 GPTQ experts; config.json hint4l_quant block, expert_format hint4l-g16)",
+    "Qwen4-35B-A3B-HINT8 (uniform HINT8; config.json hint8_quant block)",
+    "Qwen4-35B-A3B as a HINT8-trunk pack with HINT4L-G16-M8 or HINT4L-G32 experts (config.json hint4l_quant block, expert_format hint4l-g16-m8 or hint4l-g32)"
+  ],
+  "requires_mlx_serve": ">=26.11.4",
+  "fixture": "none",
+  "fixture_reason": "No small Qwen4-35B-A3B fixture exists: the model needs its 128 embedded PLE n-gram shards (41 GiB), so conformance runs on the real pack.",
+  "test_step": "mlx-free-test",
+  "maintainers": [
+    "davidtai"
+  ],
+  "license": "MIT"
+}
