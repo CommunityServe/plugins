@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const mlx = kit.mlx;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
@@ -129,38 +130,38 @@ pub fn isActive() bool {
 
 fn evalContigF32(arr: Array, s: Stream) !Array {
     var c_arr = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(c_arr);
+    defer own.drop(&c_arr);
     try mlx.check(mlx.mlx_contiguous(&c_arr, arr, false, s));
     try mlx.check(mlx.mlx_array_eval(c_arr));
-    return c_arr;
+    return own.take(&c_arr).unwrap();
 }
 
 /// Compute either exact `[n_blk, 256, 256]` block Gramians or full `[cols, cols]` Gramian in float32.
 fn gramianFromRotF32(x_rot: Array, rows: c_int, cols: c_int, full_k: bool, s: Stream) !Array {
     if (full_k) {
         var xt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xt);
+        defer own.drop(&xt);
         try mlx.check(mlx.mlx_transpose(&xt, x_rot, s));
         var gram = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(gram);
+        defer own.drop(&gram);
         try mlx.check(mlx.mlx_matmul(&gram, xt, x_rot, s));
         return try evalContigF32(gram, s);
     }
     const n_blk: c_int = @divExact(cols, block_size_c);
     var r3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r3);
+    defer own.drop(&r3);
     try mlx.check(mlx.mlx_reshape(&r3, x_rot, &[_]c_int{ rows, n_blk, block_size_c }, 3, s));
 
     var bt = mlx.mlx_array_new(); // [n_blk, rows, 256]
-    defer _ = mlx.mlx_array_free(bt);
+    defer own.drop(&bt);
     try mlx.check(mlx.mlx_transpose_axes(&bt, r3, &[_]c_int{ 1, 0, 2 }, 3, s));
 
     var btt = mlx.mlx_array_new(); // [n_blk, 256, rows]
-    defer _ = mlx.mlx_array_free(btt);
+    defer own.drop(&btt);
     try mlx.check(mlx.mlx_transpose_axes(&btt, r3, &[_]c_int{ 1, 2, 0 }, 3, s));
 
     var gram = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(gram);
+    defer own.drop(&gram);
     try mlx.check(mlx.mlx_matmul(&gram, btt, bt, s));
     return try evalContigF32(gram, s);
 }
@@ -234,40 +235,37 @@ pub fn recordMoE(
     const total_pairs: c_int = m * topk;
 
     // 1. Rotate & compute GPU Gramians outside mutex so GPU work proceeds freely.
-    const gu_rot = try tnx.hint8_gemv.rotateHint8(x_2d, bs_c, .float32, s);
-    defer _ = mlx.mlx_array_free(gu_rot);
-    const gu_gram = try gramianFromRotF32(gu_rot, m, k, full_k, s);
-    defer _ = mlx.mlx_array_free(gu_gram);
+    var gu_rot = try tnx.hint8_gemv.rotateHint8(x_2d, bs_c, .float32, s);
+    defer own.drop(&gu_rot);
+    var gu_gram = try gramianFromRotF32(gu_rot, m, k, full_k, s);
+    defer own.drop(&gu_gram);
     const gu_ptr = mlx.mlx_array_data_float32(gu_gram) orelse return error.HessianUnreadable;
 
     var act_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(act_2d);
+    defer own.drop(&act_2d);
     try mlx.check(mlx.mlx_reshape(&act_2d, act_3d, &[_]c_int{ total_pairs, inter }, 2, s));
 
-    const dn_rot = try tnx.hint8_gemv.rotateHint8(act_2d, bs_c, .float32, s);
-    defer _ = mlx.mlx_array_free(dn_rot);
-    const dn_gram = try gramianFromRotF32(dn_rot, total_pairs, inter, full_k, s);
-    defer _ = mlx.mlx_array_free(dn_gram);
+    var dn_rot = try tnx.hint8_gemv.rotateHint8(act_2d, bs_c, .float32, s);
+    defer own.drop(&dn_rot);
+    var dn_gram = try gramianFromRotF32(dn_rot, total_pairs, inter, full_k, s);
+    defer own.drop(&dn_gram);
     const dn_ptr = mlx.mlx_array_data_float32(dn_gram) orelse return error.HessianUnreadable;
 
     const per_exp = if (std.c.getenv("MLX_SERVE_QWEN4_HESSIAN_PER_EXPERT")) |v| (v[0] != 0 and v[0] != '0') else false;
-    var dn_rot_eval: Array = .{ .ctx = null };
-    var inds_eval: Array = .{ .ctx = null };
-    defer cmm.freeArr(&dn_rot_eval);
-    defer cmm.freeArr(&inds_eval);
+    var dn_rot_eval: Array = .{};
+    var inds_eval: Array = .{};
+    defer own.drop(&dn_rot_eval);
+    defer own.drop(&inds_eval);
     if (per_exp) {
         dn_rot_eval = try evalContigF32(dn_rot, s);
         var flat_i = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat_i);
+        defer own.drop(&flat_i);
         try mlx.check(mlx.mlx_reshape(&flat_i, inds, &[_]c_int{total_pairs}, 1, s));
         var i32_a = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(i32_a);
+        defer own.drop(&i32_a);
         try mlx.check(mlx.mlx_astype(&i32_a, flat_i, .int32, s));
-        var ci32 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(ci32);
-        try mlx.check(mlx.mlx_contiguous(&ci32, i32_a, false, s));
-        try mlx.check(mlx.mlx_array_eval(ci32));
-        inds_eval = ci32;
+        try mlx.check(mlx.mlx_contiguous(&inds_eval, i32_a, false, s));
+        try mlx.check(mlx.mlx_array_eval(inds_eval));
     }
 
     var should_flush = false;

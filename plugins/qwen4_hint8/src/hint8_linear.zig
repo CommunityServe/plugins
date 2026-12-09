@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const mlx = kit.mlx;
 const log = kit.log;
 const tnx = @import("turbonax");
@@ -24,36 +25,35 @@ const Flat2d = struct {
     owned: bool,
 
     fn deinit(self: Flat2d) void {
-        if (self.owned) _ = mlx.mlx_array_free(self.arr);
+        var a = self.arr;
+        if (self.owned) own.drop(&a);
     }
 };
 
 fn flatContiguous2d(x: Array, ndim: usize, m: c_int, k: c_int, s: Stream) !Flat2d {
     if (ndim == 2 and isRowContiguous(x)) return .{ .arr = x, .owned = false };
     var flat = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(flat);
+    defer own.drop(&flat);
     if (ndim == 2) {
         try mlx.check(mlx.mlx_contiguous(&flat, x, false, s));
     } else {
         try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ m, k }, 2, s));
     }
-    return .{ .arr = flat, .owned = true };
+    return .{ .arr = own.take(&flat).unwrap(), .owned = true };
 }
 
 pub const Hint8Weight = struct {
-    q: Array = .{ .ctx = null },
-    s: Array = .{ .ctx = null },
+    q: Array = .{},
+    s: Array = .{},
     decode_q4: ?Q4AffineWeight = null,
     fmt: Format,
     rows: u32 = 0, // N
     cols: u32 = 0, // K
 
     pub fn deinit(self: *Hint8Weight) void {
-        if (self.q.ctx != null) _ = mlx.mlx_array_free(self.q);
-        if (self.s.ctx != null) _ = mlx.mlx_array_free(self.s);
+        own.drop(&self.q);
+        own.drop(&self.s);
         if (self.decode_q4) |*dq| dq.deinit();
-        self.q = .{ .ctx = null };
-        self.s = .{ .ctx = null };
         self.decode_q4 = null;
     }
 
@@ -64,21 +64,18 @@ pub const Hint8Weight = struct {
 };
 
 pub const Q4AffineWeight = struct {
-    w: Array = .{ .ctx = null },
-    scales: Array = .{ .ctx = null },
-    biases: Array = .{ .ctx = null },
+    w: Array = .{},
+    scales: Array = .{},
+    biases: Array = .{},
     rows: u32 = 0, // N
     cols: u32 = 0, // K
     bits: u32 = 4,
     group_size: u32 = 64,
 
     pub fn deinit(self: *Q4AffineWeight) void {
-        if (self.w.ctx != null) _ = mlx.mlx_array_free(self.w);
-        if (self.scales.ctx != null) _ = mlx.mlx_array_free(self.scales);
-        if (self.biases.ctx != null) _ = mlx.mlx_array_free(self.biases);
-        self.w = .{ .ctx = null };
-        self.scales = .{ .ctx = null };
-        self.biases = .{ .ctx = null };
+        own.drop(&self.w);
+        own.drop(&self.scales);
+        own.drop(&self.biases);
     }
 
     pub fn residentBytes(self: *const Q4AffineWeight) u64 {
@@ -97,8 +94,7 @@ pub const LinearWeight = union(enum) {
     pub fn deinit(self: *LinearWeight) void {
         switch (self.*) {
             .bf16 => |*a| if (a.ctx != null) {
-                _ = mlx.mlx_array_free(a.*);
-                a.* = .{ .ctx = null };
+                own.drop(&a.*);
             },
             .hint8 => |*hw| hw.deinit(),
             .q4 => |*qw| qw.deinit(),
@@ -132,7 +128,7 @@ pub fn quantizeBf16ToQ4(raw_nk: Array, bits: u32, group_size: u32, s: Stream) !Q
         mlx.mlx_optional_int.some(@intCast(group_size)),
         mlx.mlx_optional_int.some(@intCast(bits)),
         "affine",
-        .{ .ctx = null },
+        .{},
         s,
     ));
     if (mlx.mlx_vector_array_size(triple) != 3) return error.UnexpectedQuantizeOutput;
@@ -159,51 +155,47 @@ pub fn buildDecodeQ4(hw: *Hint8Weight, s: Stream) !void {
     const k: c_int = @intCast(hw.cols);
 
     var q_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_f32);
+    defer own.drop(&q_f32);
     try mlx.check(mlx.mlx_astype(&q_f32, hw.q, .float32, s));
 
-    var s_f32 = hw.s;
-    var s_f32_owned = false;
-    defer if (s_f32_owned) {
-        _ = mlx.mlx_array_free(s_f32);
-    };
+    var s_cast = mlx.mlx_array_new();
+    defer own.drop(&s_cast);
     if (mlx.mlx_array_dtype(hw.s) != .float32) {
-        s_f32 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&s_f32, hw.s, .float32, s));
-        s_f32_owned = true;
+        try mlx.check(mlx.mlx_astype(&s_cast, hw.s, .float32, s));
     }
+    const s_f32 = if (s_cast.ctx != null) s_cast else hw.s;
 
     var w_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(w_f32);
+    defer own.drop(&w_f32);
     if (hw.fmt.scale == .block) {
         const b_sz: c_int = @intCast(hw.fmt.b);
         const n_blk: c_int = @divExact(k, b_sz);
 
         var q_3d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_3d);
+        defer own.drop(&q_3d);
         try mlx.check(mlx.mlx_reshape(&q_3d, q_f32, &[_]c_int{ n, n_blk, b_sz }, 3, s));
 
         var s_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(s_t);
+        defer own.drop(&s_t);
         try mlx.check(mlx.mlx_transpose(&s_t, s_f32, s));
 
         var s_3d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(s_3d);
+        defer own.drop(&s_3d);
         try mlx.check(mlx.mlx_reshape(&s_3d, s_t, &[_]c_int{ n, n_blk, 1 }, 3, s));
 
         var w_3d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(w_3d);
+        defer own.drop(&w_3d);
         try mlx.check(mlx.mlx_multiply(&w_3d, q_3d, s_3d, s));
         try mlx.check(mlx.mlx_reshape(&w_f32, w_3d, &[_]c_int{ n, k }, 2, s));
     } else {
         var s_2d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(s_2d);
+        defer own.drop(&s_2d);
         try mlx.check(mlx.mlx_reshape(&s_2d, s_f32, &[_]c_int{ n, 1 }, 2, s));
         try mlx.check(mlx.mlx_multiply(&w_f32, q_f32, s_2d, s));
     }
 
     var w_bf16 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(w_bf16);
+    defer own.drop(&w_bf16);
     try mlx.check(mlx.mlx_astype(&w_bf16, w_f32, .bfloat16, s));
 
     hw.decode_q4 = try quantizeBf16ToQ4(w_bf16, 4, 64, s);
@@ -364,25 +356,39 @@ pub fn stats() struct { gemm: u64, gemm_narrow: u64, gemv_w8a8: u64, gemv: u64, 
 pub fn joinWeights(allocator: std.mem.Allocator, parts: []const LinearWeight, s: Stream) !LinearWeight {
     std.debug.assert(parts.len > 0);
     if (parts.len == 1) {
-        return switch (parts[0]) {
-            .bf16 => |w| .{ .bf16 = try cmm.cloneArr(w) },
-            .hint8 => |hw| .{ .hint8 = .{
-                .q = try cmm.cloneArr(hw.q),
-                .s = try cmm.cloneArr(hw.s),
-                .fmt = hw.fmt,
-                .rows = hw.rows,
-                .cols = hw.cols,
-            } },
-            .q4 => |qw| .{ .q4 = .{
-                .w = try cmm.cloneArr(qw.w),
-                .scales = try cmm.cloneArr(qw.scales),
-                .biases = try cmm.cloneArr(qw.biases),
-                .rows = qw.rows,
-                .cols = qw.cols,
-                .bits = qw.bits,
-                .group_size = qw.group_size,
-            } },
-        };
+        switch (parts[0]) {
+            .bf16 => |w| return .{ .bf16 = try cmm.cloneArr(w) },
+            .hint8 => |hw| {
+                var q = try cmm.cloneArr(hw.q);
+                defer own.drop(&q);
+                var sc = try cmm.cloneArr(hw.s);
+                defer own.drop(&sc);
+                return .{ .hint8 = .{
+                    .q = own.take(&q).unwrap(),
+                    .s = own.take(&sc).unwrap(),
+                    .fmt = hw.fmt,
+                    .rows = hw.rows,
+                    .cols = hw.cols,
+                } };
+            },
+            .q4 => |qw| {
+                var w4 = try cmm.cloneArr(qw.w);
+                defer own.drop(&w4);
+                var sc = try cmm.cloneArr(qw.scales);
+                defer own.drop(&sc);
+                var bi = try cmm.cloneArr(qw.biases);
+                defer own.drop(&bi);
+                return .{ .q4 = .{
+                    .w = own.take(&w4).unwrap(),
+                    .scales = own.take(&sc).unwrap(),
+                    .biases = own.take(&bi).unwrap(),
+                    .rows = qw.rows,
+                    .cols = qw.cols,
+                    .bits = qw.bits,
+                    .group_size = qw.group_size,
+                } };
+            },
+        }
     }
 
     const first = parts[0];
@@ -397,13 +403,13 @@ pub fn joinWeights(allocator: std.mem.Allocator, parts: []const LinearWeight, s:
             const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
             defer _ = mlx.mlx_vector_array_free(vec);
             var cat = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(cat);
+            defer own.drop(&cat);
             try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
             var cat_c = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(cat_c);
+            defer own.drop(&cat_c);
             try mlx.check(mlx.mlx_contiguous(&cat_c, cat, true, s));
-            _ = mlx.mlx_array_free(cat);
-            return .{ .bf16 = cat_c };
+            own.drop(&cat);
+            return .{ .bf16 = own.take(&cat_c).unwrap() };
         },
         .hint8 => |h0| {
             const qs = try allocator.alloc(Array, parts.len);
@@ -422,27 +428,27 @@ pub fn joinWeights(allocator: std.mem.Allocator, parts: []const LinearWeight, s:
             const q_vec = mlx.mlx_vector_array_new_data(qs.ptr, qs.len);
             defer _ = mlx.mlx_vector_array_free(q_vec);
             var q_cat = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q_cat);
+            defer own.drop(&q_cat);
             try mlx.check(mlx.mlx_concatenate_axis(&q_cat, q_vec, 0, s));
             var q_c = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q_c);
+            defer own.drop(&q_c);
             try mlx.check(mlx.mlx_contiguous(&q_c, q_cat, true, s));
-            _ = mlx.mlx_array_free(q_cat);
+            own.drop(&q_cat);
 
             const s_vec = mlx.mlx_vector_array_new_data(ss.ptr, ss.len);
             defer _ = mlx.mlx_vector_array_free(s_vec);
             const sc_axis: c_int = if (h0.fmt.scale == .row) 0 else 1;
             var s_cat = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(s_cat);
+            defer own.drop(&s_cat);
             try mlx.check(mlx.mlx_concatenate_axis(&s_cat, s_vec, sc_axis, s));
             var s_c = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(s_c);
+            defer own.drop(&s_c);
             try mlx.check(mlx.mlx_contiguous(&s_c, s_cat, true, s));
-            _ = mlx.mlx_array_free(s_cat);
+            own.drop(&s_cat);
 
             return .{ .hint8 = .{
-                .q = q_c,
-                .s = s_c,
+                .q = own.take(&q_c).unwrap(),
+                .s = own.take(&s_c).unwrap(),
                 .fmt = h0.fmt,
                 .rows = total_rows,
                 .cols = h0.cols,
@@ -470,26 +476,26 @@ pub fn joinWeights(allocator: std.mem.Allocator, parts: []const LinearWeight, s:
                     const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
                     defer _ = mlx.mlx_vector_array_free(vec);
                     var cat = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(cat);
+                    defer own.drop(&cat);
                     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, st));
                     var c_arr = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(c_arr);
+                    defer own.drop(&c_arr);
                     try mlx.check(mlx.mlx_contiguous(&c_arr, cat, true, st));
-                    return c_arr;
+                    return own.take(&c_arr).unwrap();
                 }
             }.run;
 
-            const w_c = try catContigAxis0(ws, s);
-            errdefer _ = mlx.mlx_array_free(w_c);
-            const s_c = try catContigAxis0(ss, s);
-            errdefer _ = mlx.mlx_array_free(s_c);
-            const b_c = try catContigAxis0(bs, s);
-            errdefer _ = mlx.mlx_array_free(b_c);
+            var w_c = try catContigAxis0(ws, s);
+            defer own.drop(&w_c);
+            var s_c = try catContigAxis0(ss, s);
+            defer own.drop(&s_c);
+            var b_c = try catContigAxis0(bs, s);
+            defer own.drop(&b_c);
 
             return .{ .q4 = .{
-                .w = w_c,
-                .scales = s_c,
-                .biases = b_c,
+                .w = own.take(&w_c).unwrap(),
+                .scales = own.take(&s_c).unwrap(),
+                .biases = own.take(&b_c).unwrap(),
                 .rows = total_rows,
                 .cols = q0.cols,
                 .bits = q0.bits,
@@ -505,15 +511,15 @@ pub const ActCache = struct {
     x_ctx: ?*anyopaque = null,
     m: c_int = 0,
     k: c_int = 0,
-    rot_f32: Array = .{ .ctx = null },
-    rot_bf16: Array = .{ .ctx = null },
+    rot_f32: own.Slot = .{},
+    rot_bf16: own.Slot = .{},
     qa_b256: ?tnx.QuantI8 = null,
     qa_rf: ?tnx.QuantI8 = null,
     qa_small_b256: ?tnx.QuantI8 = null,
 
     pub fn deinit(self: *ActCache) void {
-        if (self.rot_f32.ctx != null) _ = mlx.mlx_array_free(self.rot_f32);
-        if (self.rot_bf16.ctx != null) _ = mlx.mlx_array_free(self.rot_bf16);
+        self.rot_f32.deinit();
+        self.rot_bf16.deinit();
         if (self.qa_b256) |*q| q.deinit();
         if (self.qa_rf) |*q| q.deinit();
         if (self.qa_small_b256) |*q| q.deinit();
@@ -549,13 +555,12 @@ pub const ActCache = struct {
             self.m = m;
             self.k = k;
         }
-        const cloned = try cmm.cloneArr(rot);
+        var cloned = try cmm.cloneArr(rot);
+        defer own.drop(&cloned);
         if (r_dt == .float32) {
-            if (self.rot_f32.ctx != null) _ = mlx.mlx_array_free(self.rot_f32);
-            self.rot_f32 = cloned;
+            self.rot_f32.set(own.take(&cloned));
         } else {
-            if (self.rot_bf16.ctx != null) _ = mlx.mlx_array_free(self.rot_bf16);
-            self.rot_bf16 = cloned;
+            self.rot_bf16.set(own.take(&cloned));
         }
     }
 
@@ -575,41 +580,46 @@ pub const ActCache = struct {
             self.m = m;
             self.k = k;
         }
-        const q_cloned = try cmm.cloneArr(xq);
-        errdefer _ = mlx.mlx_array_free(q_cloned);
-        const s_cloned = try cmm.cloneArr(xs);
+        var q_cloned = try cmm.cloneArr(xq);
+        defer own.drop(&q_cloned);
+        var s_cloned = try cmm.cloneArr(xs);
+        defer own.drop(&s_cloned);
         if (self.qa_b256) |*old| old.deinit();
-        self.qa_b256 = .{ .q = q_cloned, .s = s_cloned };
+        self.qa_b256 = .{ .q = own.take(&q_cloned).unwrap(), .s = own.take(&s_cloned).unwrap() };
     }
 
     pub fn getRotF32(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !Array {
         if (x_2d.ctx == null) {
-            if (self.rot_f32.ctx != null and self.x_ctx == key_ctx) return self.rot_f32;
+            if (self.rot_f32.get().ctx != null and self.x_ctx == key_ctx) return self.rot_f32.get();
             return error.MissingPreQuantizedInput;
         }
         self.prepareFor(key_ctx, x_2d);
-        if (self.rot_f32.ctx == null) {
-            self.rot_f32 = if (self.m <= tnx.hint8_gemv.max_m)
+        if (self.rot_f32.get().ctx == null) {
+            var r = if (self.m <= tnx.hint8_gemv.max_m)
                 try tnx.rotateHint8XWithDtype(x_2d, .float32, s)
             else
                 try tnx.rotateHint8(x_2d, 256, .float32, s);
+            defer own.drop(&r);
+            self.rot_f32.set(own.take(&r));
         }
-        return self.rot_f32;
+        return self.rot_f32.get();
     }
 
     pub fn getRotBf16(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !Array {
         if (x_2d.ctx == null) {
-            if (self.rot_bf16.ctx != null and self.x_ctx == key_ctx) return self.rot_bf16;
+            if (self.rot_bf16.get().ctx != null and self.x_ctx == key_ctx) return self.rot_bf16.get();
             return error.MissingPreQuantizedInput;
         }
         self.prepareFor(key_ctx, x_2d);
-        if (self.rot_bf16.ctx == null) {
-            self.rot_bf16 = if (self.m <= tnx.hint8_gemv.max_m)
+        if (self.rot_bf16.get().ctx == null) {
+            var r = if (self.m <= tnx.hint8_gemv.max_m)
                 try tnx.rotateHint8XWithDtype(x_2d, .bfloat16, s)
             else
                 try tnx.rotateHint8(x_2d, 256, .bfloat16, s);
+            defer own.drop(&r);
+            self.rot_bf16.set(own.take(&r));
         }
-        return self.rot_bf16;
+        return self.rot_bf16.get();
     }
 
     pub fn getQuant(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, fmt: Format, s: Stream) !tnx.QuantI8 {
@@ -638,7 +648,7 @@ pub const ActCache = struct {
 
 fn q4Matmul(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
     var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
+    defer own.drop(&y);
     try mlx.check(mlx.mlx_quantized_matmul(
         &y,
         x,
@@ -651,17 +661,17 @@ fn q4Matmul(x: Array, qw: *const Q4AffineWeight, s: Stream) !Array {
         "affine",
         s,
     ));
-    return y;
+    return own.take(&y).unwrap();
 }
 
 fn q4MatmulTyped(x: Array, qw: *const Q4AffineWeight, out_dt: mlx.mlx_dtype, s: Stream) !Array {
-    const y = try q4Matmul(x, qw, s);
+    var y = try q4Matmul(x, qw, s);
     if (mlx.mlx_array_dtype(y) == out_dt) return y;
-    defer _ = mlx.mlx_array_free(y);
+    defer own.drop(&y);
     var y_cast = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y_cast);
+    defer own.drop(&y_cast);
     try mlx.check(mlx.mlx_astype(&y_cast, y, out_dt, s));
-    return y_cast;
+    return own.take(&y_cast).unwrap();
 }
 
 pub fn decodeQ4Eligible(m: c_int, n: c_int, k: c_int) bool {
@@ -748,13 +758,13 @@ pub fn matmulWithPreRotatedOpts(
     allow_w32: bool,
     s: Stream,
 ) !Array {
-    const y_2d = try matmulWithPreRotatedCore(x_rot, lw, batch, seq_len, out_dt, allow_w32, s);
-    defer _ = mlx.mlx_array_free(y_2d);
+    var y_2d = try matmulWithPreRotatedCore(x_rot, lw, batch, seq_len, out_dt, allow_w32, s);
+    defer own.drop(&y_2d);
     const n: c_int = @intCast(lw.hint8.rows);
     var out3 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out3);
+    defer own.drop(&out3);
     try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ batch, seq_len, n }, 3, s));
-    return out3;
+    return own.take(&out3).unwrap();
 }
 
 fn matmulWithPreRotatedCore(
@@ -809,9 +819,9 @@ pub fn matmul(x: Array, lw: *const LinearWeight, cache: ?*ActCache, s: Stream) !
     switch (lw.*) {
         .bf16 => |w_t| {
             var y = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(y);
+            defer own.drop(&y);
             try mlx.check(mlx.mlx_matmul(&y, x, w_t, s));
-            return y;
+            return own.take(&y).unwrap();
         },
         .hint8 => |*hw| return matmulHint8Impl(x, hw, cache, false, s),
         .q4 => |*qw| return q4Matmul(x, qw, s),
@@ -823,17 +833,17 @@ pub fn matmulTo2d(x: Array, lw: *const LinearWeight, cache: ?*ActCache, s: Strea
     switch (lw.*) {
         .hint8 => |*hw| return matmulHint8Impl(x, hw, cache, true, s),
         .bf16, .q4 => {
-            const y = try matmul(x, lw, cache, s);
+            var y = try matmul(x, lw, cache, s);
             const ndim = mlx.mlx_array_ndim(y);
             if (ndim == 2) return y;
-            defer _ = mlx.mlx_array_free(y);
+            defer own.drop(&y);
             const ysh = mlx.getShape(y);
             var m_tot: c_int = 1;
             for (ysh[0 .. ndim - 1]) |d| m_tot *= d;
             var y2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(y2);
+            defer own.drop(&y2);
             try mlx.check(mlx.mlx_reshape(&y2, y, &[_]c_int{ m_tot, ysh[ndim - 1] }, 2, s));
-            return y2;
+            return own.take(&y2).unwrap();
         },
     }
 }
@@ -863,7 +873,7 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
     defer local_cache.deinit();
     const ac = cache orelse &local_cache;
 
-    const y_2d = if (hw.decode_q4 != null and ((decodeQ4Eligible(m, n, k) and m <= tnx.hint8_gemv.max_m) or trunkQ4AllEnabled())) blk_q4: {
+    var y_2d = if (hw.decode_q4 != null and ((decodeQ4Eligible(m, n, k) and m <= tnx.hint8_gemv.max_m) or trunkQ4AllEnabled())) blk_q4: {
         const x_rot_bf = try ac.getRotBf16(x.ctx, flat_x, s);
         break :blk_q4 try decodeQ4Matmul(x_rot_bf, &hw.decode_q4.?, m, n, k, out_dt, s);
     } else if (m <= tnx.hint8_gemv.max_m) blk_gemv: {
@@ -891,14 +901,14 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
         if (hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256) {
             if (decW32Active(m, n, k)) {
                 const cfg = w8a16CfgForShape(n, k);
-                if (ac.x_ctx == x.ctx and ac.m == m and ac.k == k and ac.rot_bf16.ctx != null and
-                    tnx.hint8_w8a16_b256.refusalPreRotated(ac.rot_bf16, hw.q, hw.s, out_dt) == null)
+                if (ac.x_ctx == x.ctx and ac.m == m and ac.k == k and ac.rot_bf16.get().ctx != null and
+                    tnx.hint8_w8a16_b256.refusalPreRotated(ac.rot_bf16.get(), hw.q, hw.s, out_dt) == null)
                 {
                     _ = g_gemv_hw_b256_calls.fetchAdd(1, .monotonic);
                     if (!g_gemv_hw_b256_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] engaged DEC_W32 cached-rot W8A16 B256F GEMV (M={d}, N={d}, K={d}, bn={d}, ks={d})\n", .{ m, n, k, cfg.bn, cfg.ks });
                     }
-                    break :blk_gemv try tnx.hint8_w8a16_b256.gemvW8a16B256PreRotatedWithOpts(ac.rot_bf16, hw.q, hw.s, out_dt, cfg.bn, cfg.ks, s);
+                    break :blk_gemv try tnx.hint8_w8a16_b256.gemvW8a16B256PreRotatedWithOpts(ac.rot_bf16.get(), hw.q, hw.s, out_dt, cfg.bn, cfg.ks, s);
                 }
                 if (tnx.hint8_w8a16_b256.refusal(flat_x, hw.q, hw.s, out_dt) == null) {
                     _ = g_gemv_hw_b256_calls.fetchAdd(1, .monotonic);
@@ -982,12 +992,12 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
     };
 
     if (return_2d or ndim == 2) return y_2d;
-    defer _ = mlx.mlx_array_free(y_2d);
+    defer own.drop(&y_2d);
     const y_3d = blk: {
         var out3 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out3);
+        defer own.drop(&out3);
         try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ x_sh[0], x_sh[1], n }, 3, s));
-        break :blk out3;
+        break :blk own.take(&out3).unwrap();
     };
     return y_3d;
 }
@@ -1025,8 +1035,8 @@ pub fn greedyArgmaxHint8(
         if (mlx.mlx_array_dtype(sm) != .bool_ or sm_sh.len != 1 or sm_sh[0] < n) return null;
     }
 
-    const pmass = try tnx.hint8_decode.gemvHint8BlockArgmax(flat_x, hw.q, hw.s, out_dt, n, 0.0, suppress_mask, 1, s);
-    defer _ = mlx.mlx_array_free(pmass);
+    var pmass = try tnx.hint8_decode.gemvHint8BlockArgmax(flat_x, hw.q, hw.s, out_dt, n, 0.0, suppress_mask, 1, s);
+    defer own.drop(&pmass);
 
     const out_1d = try reshapeCol3Argmax(pmass, m, s);
     return out_1d;
@@ -1034,21 +1044,21 @@ pub fn greedyArgmaxHint8(
 
 fn reshapeCol3Argmax(pmass: Array, m: c_int, s: Stream) !Array {
     var pmass_i32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pmass_i32);
+    defer own.drop(&pmass_i32);
     try mlx.check(mlx.mlx_view(&pmass_i32, pmass, .int32, s));
 
     var col3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(col3);
+    defer own.drop(&col3);
     try mlx.check(mlx.mlx_slice(&col3, pmass_i32, &[_]c_int{ 0, 0, 3 }, 3, &[_]c_int{ m, 1, 4 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
     var col3_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(col3_c);
+    defer own.drop(&col3_c);
     try mlx.check(mlx.mlx_contiguous(&col3_c, col3, false, s));
 
     var out_1d = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out_1d);
+    defer own.drop(&out_1d);
     try mlx.check(mlx.mlx_reshape(&out_1d, col3_c, &[_]c_int{m}, 1, s));
-    return out_1d;
+    return own.take(&out_1d).unwrap();
 }
 
 const FlatDraftInput = struct {
@@ -1058,7 +1068,8 @@ const FlatDraftInput = struct {
     out_dt: mlx.mlx_dtype,
 
     fn deinit(self: FlatDraftInput) void {
-        if (self.owned) _ = mlx.mlx_array_free(self.flat_x);
+        var a = self.flat_x;
+        if (self.owned) own.drop(&a);
     }
 };
 
@@ -1103,8 +1114,8 @@ pub fn greedyArgmaxQ4G64(
     const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    const pmass = try tnx.hint8_decode.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
-    defer _ = mlx.mlx_array_free(pmass);
+    var pmass = try tnx.hint8_decode.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
+    defer own.drop(&pmass);
     return try reshapeCol3Argmax(pmass, prep.m, s);
 }
 
@@ -1225,7 +1236,7 @@ pub fn greedyArgmaxQ2G64Fast(
 test "qwen4_hint8: ActCache.seedQuantB256 ignores null or unaligned k safely" {
     var ac: ActCache = .{};
     defer ac.deinit();
-    const null_arr = Array{ .ctx = null };
+    const null_arr = Array{};
     try ac.seedQuantB256(null, 2048, null_arr, null_arr);
     try std.testing.expect(ac.qa_b256 == null);
     var dummy_q: u8 = 0;

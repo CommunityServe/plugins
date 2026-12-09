@@ -64,4 +64,5 @@ comptime {
         _ = @import("src/mtp.zig");
     }
     _ = @import("src/gpu_tests.zig");
+    _ = @import("src/mtp_load_test.zig");
 }

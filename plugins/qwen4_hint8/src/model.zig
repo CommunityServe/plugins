@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const qk_norm_rope = kit.blocks.rope.qk_norm_rope;
@@ -49,37 +50,37 @@ pub fn resolveIds(allocator: std.mem.Allocator, f: *const abi.Forward, s: cmm.St
         errdefer allocator.free(host);
         @memcpy(host, tok_slice);
         const arr = if (f.ids.ctx != null) blk_ids: {
-            const ids_arr = try cmm.cloneArr(.{ .ctx = f.ids.ctx });
-            defer _ = mlx.mlx_array_free(ids_arr);
+            var ids_arr = try cmm.cloneArr(.{ .ctx = f.ids.ctx });
+            defer own.drop(&ids_arr);
             var ids_2d = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ids_2d);
+            defer own.drop(&ids_2d);
             try mlx.check(mlx.mlx_reshape(&ids_2d, ids_arr, &[_]c_int{ 1, @intCast(n) }, 2, s));
             var ids_i32 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(ids_i32);
+            defer own.drop(&ids_i32);
             try mlx.check(mlx.mlx_astype(&ids_i32, ids_2d, .int32, s));
-            break :blk_ids ids_i32;
+            break :blk_ids own.take(&ids_i32).unwrap();
         } else mlx.mlx_array_new_data(tok_slice.ptr, &[_]c_int{ 1, @intCast(n) }, 2, .uint32);
         return .{ .arr = arr, .host = host };
     }
 
     if (f.ids.ctx != null) {
-        const ids_arr = try cmm.cloneArr(.{ .ctx = f.ids.ctx });
-        errdefer _ = mlx.mlx_array_free(ids_arr);
+        var ids_arr = try cmm.cloneArr(.{ .ctx = f.ids.ctx });
+        defer own.drop(&ids_arr);
         var ids_2d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ids_2d);
+        defer own.drop(&ids_2d);
         try mlx.check(mlx.mlx_reshape(&ids_2d, ids_arr, &[_]c_int{ 1, @intCast(n) }, 2, s));
         var ids_i32 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(ids_i32);
+        defer own.drop(&ids_i32);
         try mlx.check(mlx.mlx_astype(&ids_i32, ids_2d, .int32, s));
         var ids_c = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ids_c);
+        defer own.drop(&ids_c);
         try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i32, false, s));
         try mlx.check(mlx.mlx_array_eval(ids_c));
         const src = mlx.mlx_array_data_int32(ids_c) orelse return error.TokenIdsUnreadable;
         const host = try allocator.alloc(u32, n);
         for (0..n) |i| host[i] = @intCast(src[i]);
-        _ = mlx.mlx_array_free(ids_arr);
-        return .{ .arr = ids_i32, .host = host };
+        own.drop(&ids_arr);
+        return .{ .arr = own.take(&ids_i32).unwrap(), .host = host };
     }
 
     return error.InvalidTokenCount;
@@ -252,20 +253,20 @@ pub fn forward(
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
-    const resolved = try resolveIds(m.allocator, f, s);
-    defer _ = mlx.mlx_array_free(resolved.arr);
+    var resolved = try resolveIds(m.allocator, f, s);
+    defer own.drop(&resolved.arr);
     defer m.allocator.free(resolved.host);
 
     const batch: c_int = 1;
     const seq_len: c_int = @intCast(f.rows);
     const hc_cnt: c_int = @intCast(c.hc_count);
 
-    const angles_opt: ?Array = if (c.head_dim == 256 and seq_len >= 1 and seq_len <= 32)
+    var angles_opt: ?Array = if (c.head_dim == 256 and seq_len >= 1 and seq_len <= 32)
         try qk_norm_rope.ropeAngleRows(
             s,
             @intCast(c.rotaryDims()),
             .{ .value = c.rope_theta, .has_value = true },
-            .{ .ctx = null },
+            .{},
             offset,
             seq_len,
             m.allocator,
@@ -274,28 +275,28 @@ pub fn forward(
         )
     else
         null;
-    defer if (angles_opt) |ang| {
-        _ = mlx.mlx_array_free(ang);
+    defer if (angles_opt) |*ang| {
+        own.drop(ang);
     };
-    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
+    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.get().ctx != null) m.gdn_scratch.eps_arr.get() else null;
 
     // Embed token ids and tile across hc residual streams: [1, S, hc * hidden]
     var h = blk: {
         var flat_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat_ids);
+        defer own.drop(&flat_ids);
         try mlx.check(mlx.mlx_reshape(&flat_ids, resolved.arr, &[_]c_int{seq_len}, 1, s));
         var emb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb);
+        defer own.drop(&emb);
         try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, flat_ids, 0, s));
         var emb3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb3);
+        defer own.drop(&emb3);
         try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ batch, seq_len, @intCast(c.hidden_size) }, 3, s));
         var tiled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(tiled);
+        defer own.drop(&tiled);
         try mlx.check(mlx.mlx_tile(&tiled, emb3, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
-        break :blk tiled;
+        break :blk own.take(&tiled).unwrap();
     };
-    defer cmm.freeArr(&h);
+    defer own.drop(&h);
 
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
@@ -311,7 +312,7 @@ pub fn forward(
         fast_gather: bool,
         do_timing: bool,
         out_u16: ?[]u16 = null,
-        emb: Array = .{ .ctx = null },
+        emb: Array = .{},
         hash_ns: i64 = 0,
         gather_ns: i64 = 0,
         upload_ns: i64 = 0,
@@ -362,7 +363,7 @@ pub fn forward(
     defer {
         if (ple_thr) |thr| thr.join();
         if (ple_prefetch.out_u16) |buf| m.allocator.free(buf);
-        cmm.freeArr(&ple_prefetch.emb);
+        own.drop(&ple_prefetch.emb);
     }
 
     const do_rl = rooflineEnabled();
@@ -376,8 +377,8 @@ pub fn forward(
     var ns_lm: i64 = 0;
     var ns_eval: i64 = 0;
 
-    var df2_caps: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
-    defer for (&df2_caps) |*ca| cmm.freeArr(ca);
+    var df2_caps: [dflash2_mod.max_target_layers]Array = @splat(.{});
+    defer for (&df2_caps) |*ca| own.drop(ca);
     const df2_active = (m.dflash2 != null and mtp_slot != null);
     const df2_tap_mode = if (df2_active) dflash2_mod.tapMode() else .mean;
 
@@ -390,17 +391,17 @@ pub fn forward(
             if (pending) |pd| {
                 if (ple.pleGpuV2Enabled() and batch == 1 and seq_len >= 64 and pw.joined_kv != null and c.ple_conv_kernel >= 2 and
                     !pd.hasDeferredMoe() and
-                    mlx.mlx_array_dtype(pd.out) == .bfloat16 and mlx.mlx_array_dtype(pd.inj) == .bfloat16)
+                    mlx.mlx_array_dtype(pd.out.get()) == .bfloat16 and mlx.mlx_array_dtype(pd.inj.get()) == .bfloat16)
                 {
-                    ple_write_pend = pd;
+                    ple_write_pend = cmm.moveOut(&pending);
                     pending = null;
                 }
             }
             if (pending != null) {
                 try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
             }
-            const ple_po_opt: ?Array = if (ple_write_pend) |pd| pd.out else null;
-            const ple_pi_opt: ?Array = if (ple_write_pend) |pd| pd.inj else null;
+            const ple_po_opt: ?Array = if (ple_write_pend) |pd| pd.out.get() else null;
+            const ple_pi_opt: ?Array = if (ple_write_pend) |pd| pd.inj.get() else null;
             const tp0 = if (do_rl) monoNs() else 0;
             var ple_hash_ns: i64 = 0;
             var ple_gather_ns: i64 = 0;
@@ -419,9 +420,8 @@ pub fn forward(
                 ple_upload_ns = ple_prefetch.upload_ns;
                 ple_thr_tot_ns = ple_prefetch.thr_tot_ns;
                 if (ple_prefetch.emb.ctx != null) {
-                    const emb_arr = ple_prefetch.emb;
-                    ple_prefetch.emb = .{ .ctx = null };
-                    defer _ = mlx.mlx_array_free(emb_arr);
+                    var emb_arr = own.take(&ple_prefetch.emb).unwrap();
+                    defer own.drop(&emb_arr);
                     const tg0 = if (do_ple_timing) monoNs() else 0;
                     const res_h = try ple.forwardWithEmbArrayPending(c, pw, &slot.ple_state, h, emb_arr, ple_po_opt, ple_pi_opt, m.ones_hidden, batch, seq_len, s);
                     if (do_ple_timing) {
@@ -434,8 +434,8 @@ pub fn forward(
                 ple_prefetch.out_u16 = null;
                 defer m.allocator.free(host_u16);
                 const tu0 = if (do_ple_timing) monoNs() else 0;
-                const emb_arr = ple.prebuildEmbArray(host_u16, m.ple_hash.n_heads, m.ple_table.dim, batch, seq_len);
-                defer _ = mlx.mlx_array_free(emb_arr);
+                var emb_arr = ple.prebuildEmbArray(host_u16, m.ple_hash.n_heads, m.ple_table.dim, batch, seq_len);
+                defer own.drop(&emb_arr);
                 if (do_ple_timing) ple_upload_ns = monoNs() - tu0;
                 const tg0 = if (do_ple_timing) monoNs() else 0;
                 const res_h = try ple.forwardWithEmbArrayPending(c, pw, &slot.ple_state, h, emb_arr, ple_po_opt, ple_pi_opt, m.ones_hidden, batch, seq_len, s);
@@ -459,8 +459,8 @@ pub fn forward(
                 ple_hash_ns = gt.hash_ns;
                 ple_gather_ns = gt.gather_ns;
                 const tu0 = if (do_ple_timing) monoNs() else 0;
-                const emb_arr = ple.prebuildEmbArray(host_u16, m.ple_hash.n_heads, m.ple_table.dim, batch, seq_len);
-                defer _ = mlx.mlx_array_free(emb_arr);
+                var emb_arr = ple.prebuildEmbArray(host_u16, m.ple_hash.n_heads, m.ple_table.dim, batch, seq_len);
+                defer own.drop(&emb_arr);
                 if (do_ple_timing) ple_upload_ns = monoNs() - tu0;
                 const tg0 = if (do_ple_timing) monoNs() else 0;
                 const res_h = try ple.forwardWithEmbArrayPending(c, pw, &slot.ple_state, h, emb_arr, ple_po_opt, ple_pi_opt, m.ones_hidden, batch, seq_len, s);
@@ -511,7 +511,7 @@ pub fn forward(
                     );
                 }
             }
-            cmm.freeArr(&h);
+            own.drop(&h);
             h = next_h;
         }
 
@@ -537,7 +537,7 @@ pub fn forward(
         const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
         const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
         const tat0 = if (do_rl) monoNs() else 0;
-        const attn_out = switch (l.attn) {
+        var attn_out = switch (l.attn) {
             .linear => |*gw| blk_gd: {
                 const go = try gdn.forwardWithPreQuant(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, layer_u32, batch, seq_len, s);
                 if (do_rl) {
@@ -556,7 +556,7 @@ pub fn forward(
                 break :blk_full ao;
             },
         };
-        defer _ = mlx.mlx_array_free(attn_out);
+        defer own.drop(&attn_out);
         try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, batch, seq_len, &l.hc_mlp, &pending, s);
 
         // MoE block under HC read/write
@@ -613,7 +613,7 @@ pub fn forward(
                 } else {
                     const m_tot = batch * seq_len;
                     const hidden_i: c_int = @intCast(c.hidden_size);
-                    const merged_2d = try @import("turbonax").hint8_moe_fused.finalizeDetI32Det5Prepared(
+                    var merged_2d = try @import("turbonax").hint8_moe_fused.finalizeDetI32Det5Prepared(
                         d.det5.y_acc,
                         d.det5.ht_key,
                         d.det5.ht_val,
@@ -626,12 +626,12 @@ pub fn forward(
                         .bfloat16,
                         s,
                     );
-                    defer _ = mlx.mlx_array_free(merged_2d);
+                    defer own.drop(&merged_2d);
                     var merged_3d = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(merged_3d);
+                    defer own.drop(&merged_3d);
                     try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
                     const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
+                    own.drop(&h);
                     h = next_h;
                 }
             },
@@ -642,13 +642,13 @@ pub fn forward(
                     // Fallback if allow_moe_defer were ever true without next_no_ple
                     const m_tot = batch * seq_len;
                     const hidden_i: c_int = @intCast(c.hidden_size);
-                    const merged_2d = try @import("turbonax").hint8_moe_fused.moeAddSharedGate(d.routed_f32, d.s_down, d.sg_logit, m_tot, hidden_i, .bfloat16, s);
-                    defer _ = mlx.mlx_array_free(merged_2d);
+                    var merged_2d = try @import("turbonax").hint8_moe_fused.moeAddSharedGate(d.routed_f32, d.s_down, d.sg_logit, m_tot, hidden_i, .bfloat16, s);
+                    defer own.drop(&merged_2d);
                     var merged_3d = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(merged_3d);
+                    defer own.drop(&merged_3d);
                     try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
                     const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
+                    own.drop(&h);
                     h = next_h;
                 }
             },
@@ -668,12 +668,15 @@ pub fn forward(
                 {
                     std.debug.assert(pending == null);
                     var p_out = try cmm.cloneArr(mlp_out);
-                    errdefer cmm.freeArr(&p_out);
-                    const p_inj = try cmm.cloneArr(pre_m.inj);
-                    pending = .{ .out = p_out, .inj = p_inj };
+                    defer own.drop(&p_out);
+                    var p_inj = try cmm.cloneArr(pre_m.inj);
+                    defer own.drop(&p_inj);
+                    pending = .{};
+                    pending.?.out.set(own.take(&p_out));
+                    pending.?.inj.set(own.take(&p_inj));
                 } else {
                     const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
+                    own.drop(&h);
                     h = next_h;
                 }
             },
@@ -689,29 +692,24 @@ pub fn forward(
                     try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
                 }
                 var h_tail = mlx.mlx_array_new();
-                defer cmm.freeArr(&h_tail);
+                defer own.drop(&h_tail);
                 try mlx.check(mlx.mlx_slice(&h_tail, h, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ batch, seq_len, h_w }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 if (no_flush) {
                     if (pending) |pd| {
-                        const osh = mlx.getShape(pd.out);
+                        const osh = mlx.getShape(pd.out.get());
                         var out_tail = mlx.mlx_array_new();
-                        errdefer cmm.freeArr(&out_tail);
-                        try mlx.check(mlx.mlx_slice(&out_tail, pd.out, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ osh[0], seq_len, osh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                        defer own.drop(&out_tail);
+                        try mlx.check(mlx.mlx_slice(&out_tail, pd.out.get(), &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ osh[0], seq_len, osh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-                        const ish = mlx.getShape(pd.inj);
+                        const ish = mlx.getShape(pd.inj.get());
                         var inj_tail = mlx.mlx_array_new();
-                        errdefer cmm.freeArr(&inj_tail);
-                        try mlx.check(mlx.mlx_slice(&inj_tail, pd.inj, &[_]c_int{ 0, t_lo, 0, 0 }, 4, &[_]c_int{ ish[0], seq_len, ish[2], ish[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+                        defer own.drop(&inj_tail);
+                        try mlx.check(mlx.mlx_slice(&inj_tail, pd.inj.get(), &[_]c_int{ 0, t_lo, 0, 0 }, 4, &[_]c_int{ ish[0], seq_len, ish[2], ish[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
 
-                        var tmp_pend: ?hc.HcPending = .{
-                            .out = out_tail,
-                            .inj = inj_tail,
-                            .moe_shared = .{ .ctx = null },
-                            .moe_sg = .{ .ctx = null },
-                        };
-                        out_tail = .{ .ctx = null };
-                        inj_tail = .{ .ctx = null };
+                        var tmp_pend: ?hc.HcPending = .{};
                         defer if (tmp_pend) |*tpd| tpd.deinit();
+                        tmp_pend.?.out.set(own.take(&out_tail));
+                        tmp_pend.?.inj.set(own.take(&inj_tail));
 
                         try hc.hcFlush(c, &h_tail, batch, win_c, &tmp_pend, s);
                     }
@@ -728,12 +726,12 @@ pub fn forward(
             const tev0 = if (do_rl) monoNs() else 0;
             if (pending) |pd| {
                 var eval_buf: [9]Array = if (pd.hasDet5Pending())
-                    .{ h, pd.inj, pd.moe_shared, pd.moe_sg, pd.det5_yacc, pd.det5_htk, pd.det5_htv, pd.det5_bloom, pd.det5_stat }
-                else if (pd.moe_shared.ctx != null)
-                    .{ h, pd.out, pd.inj, pd.moe_shared, pd.moe_sg, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } }
+                    .{ h, pd.inj.get(), pd.moe_shared.get(), pd.moe_sg.get(), pd.det5_yacc.get(), pd.det5_htk.get(), pd.det5_htv.get(), pd.det5_bloom.get(), pd.det5_stat.get() }
+                else if (pd.moe_shared.get().ctx != null)
+                    .{ h, pd.out.get(), pd.inj.get(), pd.moe_shared.get(), pd.moe_sg.get(), .{}, .{}, .{}, .{} }
                 else
-                    .{ h, pd.out, pd.inj, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } };
-                const eval_n: usize = if (pd.hasDet5Pending()) 9 else if (pd.moe_shared.ctx != null) 5 else 3;
+                    .{ h, pd.out.get(), pd.inj.get(), .{}, .{}, .{}, .{}, .{}, .{} };
+                const eval_n: usize = if (pd.hasDet5Pending()) 9 else if (pd.moe_shared.get().ctx != null) 5 else 3;
                 const ev = mlx.mlx_vector_array_new_data(&eval_buf, eval_n);
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (asyncPrefillEnabled()) {
@@ -770,8 +768,8 @@ pub fn forward(
             mtp_slot.?.has_last_stream = true;
         }
     }
-    var deferred_h: Array = .{ .ctx = null };
-    defer cmm.freeArr(&deferred_h);
+    var deferred_h: Array = .{};
+    defer own.drop(&deferred_h);
     const mtp_active = (!df2_active and m.mtp != null and mtp_slot != null and mtp_mod.configuredDraftDepth() > 0);
     const can_defer_mtp = mtp_active and mtpObserveAfterLmEnabled() and f.logits == .last_row and !f.want_hidden and seq_len > 1;
     if (mtp_active and !can_defer_mtp) {
@@ -783,14 +781,14 @@ pub fn forward(
     var mixer_seq: c_int = seq_len;
     if (f.logits == .last_row and !f.want_hidden and seq_len > 1) {
         var last_h = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(last_h);
+        defer own.drop(&last_h);
         try mlx.check(mlx.mlx_slice(&last_h, h, &[_]c_int{ 0, seq_len - 1, 0 }, 3, &[_]c_int{ batch, seq_len, hc_cnt * @as(c_int, @intCast(c.hidden_size)) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
         if (can_defer_mtp) {
-            deferred_h = h;
+            deferred_h = own.take(&h).unwrap();
         } else {
-            cmm.freeArr(&h);
+            own.drop(&h);
         }
-        h = last_h;
+        h = own.take(&last_h).unwrap();
         mixer_seq = 1;
     }
 
@@ -798,18 +796,15 @@ pub fn forward(
     defer mix.deinit();
     const final_h = mix.mixed; // [1, mixer_seq, hidden]
 
-    if (f.want_hidden) {
-        out.hidden = .{ .ctx = (try cmm.cloneArr(final_h)).ctx };
-    }
-    errdefer if (f.want_hidden) {
-        var h_free: Array = .{ .ctx = out.hidden.ctx };
-        cmm.freeArr(&h_free);
-        out.hidden = .{ .ctx = null };
-    };
+    // The hidden rows go to `out` only when the forward succeeds.
+    var hid_out: Array = .{};
+    defer own.drop(&hid_out);
+    if (f.want_hidden) hid_out = try cmm.cloneArr(final_h);
     if (f.logits == .none) {
         if (df2_async) {
             try appendDflash2Async(m, mtp_slot.?, &df2_caps, offset, seq_len);
         }
+        if (f.want_hidden) out.hidden = .{ .ctx = own.take(&hid_out).unwrap().ctx };
         if (do_rl) {
             const wall_ns = @max(1, monoNs() - t_fwd_start);
             const wall_ms = @as(f64, @floatFromInt(wall_ns)) / 1e6;
@@ -827,21 +822,21 @@ pub fn forward(
         return;
     }
 
-    const head_in = if (f.logits == .last_row and mixer_seq > 1) blk: {
+    var head_in = if (f.logits == .last_row and mixer_seq > 1) blk: {
         var last = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(last);
+        defer own.drop(&last);
         try mlx.check(mlx.mlx_slice(&last, final_h, &[_]c_int{ 0, mixer_seq - 1, 0 }, 3, &[_]c_int{ batch, mixer_seq, @intCast(c.hidden_size) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        break :blk last;
+        break :blk own.take(&last).unwrap();
     } else try cmm.cloneArr(final_h);
-    defer _ = mlx.mlx_array_free(head_in);
+    defer own.drop(&head_in);
 
     const tlm0 = if (do_rl) monoNs() else 0;
-    const logits3 = try h8l.matmul(head_in, &m.lm_head, null, s);
-    defer _ = mlx.mlx_array_free(logits3);
+    var logits3 = try h8l.matmul(head_in, &m.lm_head, null, s);
+    defer own.drop(&logits3);
 
     const lsh = mlx.getShape(logits3);
     var logits2 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(logits2);
+    defer own.drop(&logits2);
     try mlx.check(mlx.mlx_reshape(&logits2, logits3, &[_]c_int{ lsh[0] * lsh[1], lsh[2] }, 2, s));
     if (do_rl) {
         syncArr(logits2);
@@ -881,7 +876,8 @@ pub fn forward(
             @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6, @as(f64, @floatFromInt(ns_moe)) / 1e6,  @as(f64, @floatFromInt(ns_ple)) / 1e6, @as(f64, @floatFromInt(ns_lm)) / 1e6,
         });
     }
-    out.logits = .{ .ctx = logits2.ctx };
+    if (f.want_hidden) out.hidden = .{ .ctx = own.take(&hid_out).unwrap().ctx };
+    out.logits = .{ .ctx = own.take(&logits2).unwrap().ctx };
 }
 
 /// Batched single-token decode forward over `B` concurrent slots (`f.mode == .batched_rows`, `f.rows == 1`).
@@ -922,26 +918,26 @@ pub fn forwardBatched(
         ple_buf[bi] = &slots[bi].ple_state;
     }
 
-    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
-    const ids_arr = mlx.mlx_array_new_data(tok_slice.ptr, &[_]c_int{ 1, b_c }, 2, .uint32);
-    defer _ = mlx.mlx_array_free(ids_arr);
+    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.get().ctx != null) m.gdn_scratch.eps_arr.get() else null;
+    var ids_arr = mlx.mlx_array_new_data(tok_slice.ptr, &[_]c_int{ 1, b_c }, 2, .uint32);
+    defer own.drop(&ids_arr);
 
     var h = blk: {
         var flat_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat_ids);
+        defer own.drop(&flat_ids);
         try mlx.check(mlx.mlx_reshape(&flat_ids, ids_arr, &[_]c_int{b_c}, 1, s));
         var emb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb);
+        defer own.drop(&emb);
         try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, flat_ids, 0, s));
         var emb3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb3);
+        defer own.drop(&emb3);
         try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, b_c, @intCast(c.hidden_size) }, 3, s));
         var tiled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(tiled);
+        defer own.drop(&tiled);
         try mlx.check(mlx.mlx_tile(&tiled, emb3, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
-        break :blk tiled;
+        break :blk own.take(&tiled).unwrap();
     };
-    defer cmm.freeArr(&h);
+    defer own.drop(&h);
 
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
@@ -955,7 +951,7 @@ pub fn forwardBatched(
         if (l.ple) |*pw| {
             try hc.hcFlush(c, &h, 1, b_c, &pending, s);
             const next_h = try ple.forwardBatched(m.allocator, c, &m.ple_hash, &m.ple_table, pw, ple_buf[0..b_cnt], h, tok_slice, m.ones_hidden, s);
-            cmm.freeArr(&h);
+            own.drop(&h);
             h = next_h;
         }
 
@@ -963,7 +959,7 @@ pub fn forwardBatched(
         defer pre_a.deinit();
         const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
 
-        const attn_out = switch (l.attn) {
+        var attn_out = switch (l.attn) {
             .linear => |*gw| try gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s),
             .full => |*aw| blk_full: {
                 for (0..b_cnt) |bi| qsa_buf[bi] = &slots[bi].qsa_layers[li];
@@ -972,26 +968,26 @@ pub fn forwardBatched(
                 break :blk_full ao;
             },
         };
-        defer _ = mlx.mlx_array_free(attn_out);
+        defer own.drop(&attn_out);
         try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, 1, b_c, &l.hc_mlp, &pending, s);
 
         var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, 1, b_c, &pending, s);
         defer pre_m.deinit();
         const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
-        const mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, @intCast(li), s);
-        defer _ = mlx.mlx_array_free(mlp_out);
+        var mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, @intCast(li), s);
+        defer own.drop(&mlp_out);
 
         if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
             try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, b_c, &m.layers[li + 1].hc_attn, &pending, s);
         } else {
             const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, 1, b_c, s);
-            cmm.freeArr(&h);
+            own.drop(&h);
             h = next_h;
         }
 
         if (ev_every > 0 and li + 1 < m.layers.len and (li + 1) % ev_every == 0) {
             if (pending) |pd| {
-                const eval_arr = [_]Array{ h, pd.out, pd.inj };
+                const eval_arr = [_]Array{ h, pd.out.get(), pd.inj.get() };
                 const ev = mlx.mlx_vector_array_new_data(&eval_arr, eval_arr.len);
                 defer _ = mlx.mlx_vector_array_free(ev);
                 try mlx.check(mlx.mlx_async_eval(ev));
@@ -1008,24 +1004,23 @@ pub fn forwardBatched(
     defer mix.deinit();
     const final_h = mix.mixed; // [1, B, hidden]
 
+    // The hidden rows go to `out` only when the forward succeeds.
+    var hid_out = mlx.mlx_array_new();
+    defer own.drop(&hid_out);
     if (f.want_hidden) {
-        var hid_out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(hid_out);
         try mlx.check(mlx.mlx_reshape(&hid_out, final_h, &[_]c_int{ b_c, 1, @intCast(c.hidden_size) }, 3, s));
-        out.hidden = .{ .ctx = hid_out.ctx };
     }
-    errdefer if (f.want_hidden) {
-        var h_free: Array = .{ .ctx = out.hidden.ctx };
-        cmm.freeArr(&h_free);
-        out.hidden = .{ .ctx = null };
-    };
-    if (f.logits == .none) return;
+    if (f.logits == .none) {
+        if (f.want_hidden) out.hidden = .{ .ctx = own.take(&hid_out).unwrap().ctx };
+        return;
+    }
 
-    const logits3 = try h8l.matmul(final_h, &m.lm_head, null, s);
-    defer _ = mlx.mlx_array_free(logits3);
+    var logits3 = try h8l.matmul(final_h, &m.lm_head, null, s);
+    defer own.drop(&logits3);
     const lsh = mlx.getShape(logits3);
     var logits2 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(logits2);
+    defer own.drop(&logits2);
     try mlx.check(mlx.mlx_reshape(&logits2, logits3, &[_]c_int{ lsh[1], lsh[2] }, 2, s));
-    out.logits = .{ .ctx = logits2.ctx };
+    if (f.want_hidden) out.hidden = .{ .ctx = own.take(&hid_out).unwrap().ctx };
+    out.logits = .{ .ctx = own.take(&logits2).unwrap().ctx };
 }

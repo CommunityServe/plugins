@@ -150,12 +150,12 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     };
     sv.* = .{ .loaded = loaded, .caps = ctx.parsed.caps };
     @import("gdn.zig").ensureScratch(c, &sv.loaded.gdn_scratch, s) catch {};
-    if (sv.loaded.gdn_scratch.q_scale.ctx != null) {
+    if (sv.loaded.gdn_scratch.q_scale.get().ctx != null) {
         const sc_buf = [_]mlx.mlx_array{
-            sv.loaded.gdn_scratch.q_scale,
-            sv.loaded.gdn_scratch.k_scale,
-            sv.loaded.gdn_scratch.ones_dk,
-            sv.loaded.gdn_scratch.eps_arr,
+            sv.loaded.gdn_scratch.q_scale.get(),
+            sv.loaded.gdn_scratch.k_scale.get(),
+            sv.loaded.gdn_scratch.ones_dk.get(),
+            sv.loaded.gdn_scratch.eps_arr.get(),
         };
         const sc_ev = mlx.mlx_vector_array_new_data(&sc_buf, sc_buf.len);
         defer _ = mlx.mlx_vector_array_free(sc_ev);

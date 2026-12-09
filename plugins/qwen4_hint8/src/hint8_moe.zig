@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const mlx = kit.mlx;
 const log = kit.log;
 const router_kernel = kit.blocks.moe.router_kernel;
@@ -32,12 +33,12 @@ const LinearWeight = h8l.LinearWeight;
 pub const Hint4lI8Cache = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     ready: std.atomic.Value(bool) = .init(false),
-    gu_i8: Array = .{ .ctx = null },
-    dn_i8: Array = .{ .ctx = null },
+    gu_i8: own.Slot = .{},
+    dn_i8: own.Slot = .{},
 
     pub fn deinit(self: *Hint4lI8Cache) void {
-        cmm.freeArr(&self.gu_i8);
-        cmm.freeArr(&self.dn_i8);
+        self.gu_i8.deinit();
+        self.dn_i8.deinit();
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };
@@ -77,22 +78,22 @@ pub const RoutedExperts = union(enum) {
     pub fn deinit(self: *RoutedExperts) void {
         switch (self.*) {
             .bf16 => |*b| {
-                cmm.freeArr(&b.gate_up_nk);
-                cmm.freeArr(&b.down_nk);
+                own.drop(&b.gate_up_nk);
+                own.drop(&b.down_nk);
             },
             .hint8 => |*h| {
-                cmm.freeArr(&h.gate_up_q);
-                cmm.freeArr(&h.gate_up_s);
-                cmm.freeArr(&h.down_q);
-                cmm.freeArr(&h.down_s);
+                own.drop(&h.gate_up_q);
+                own.drop(&h.gate_up_s);
+                own.drop(&h.down_q);
+                own.drop(&h.down_s);
             },
             .hint4l => |*h| {
-                cmm.freeArr(&h.gate_up_q);
-                cmm.freeArr(&h.gate_up_m);
-                cmm.freeArr(&h.gate_up_s);
-                cmm.freeArr(&h.down_q);
-                cmm.freeArr(&h.down_m);
-                cmm.freeArr(&h.down_s);
+                own.drop(&h.gate_up_q);
+                own.drop(&h.gate_up_m);
+                own.drop(&h.gate_up_s);
+                own.drop(&h.down_q);
+                own.drop(&h.down_m);
+                own.drop(&h.down_s);
                 if (h.cache) |c_ptr| {
                     c_ptr.deinit();
                     std.heap.c_allocator.destroy(c_ptr);
@@ -100,12 +101,12 @@ pub const RoutedExperts = union(enum) {
                 }
             },
             .q4 => |*q| {
-                cmm.freeArr(&q.gate_up_w);
-                cmm.freeArr(&q.gate_up_s);
-                cmm.freeArr(&q.gate_up_b);
-                cmm.freeArr(&q.down_w);
-                cmm.freeArr(&q.down_s);
-                cmm.freeArr(&q.down_b);
+                own.drop(&q.gate_up_w);
+                own.drop(&q.gate_up_s);
+                own.drop(&q.gate_up_b);
+                own.drop(&q.down_w);
+                own.drop(&q.down_s);
+                own.drop(&q.down_b);
             },
         }
     }
@@ -123,7 +124,7 @@ pub const RoutedExperts = union(enum) {
                 cmm.arrayNbytes(h.down_q) +
                 cmm.arrayNbytes(h.down_m) +
                 cmm.arrayNbytes(h.down_s) +
-                (if (h.cache) |cp| (if (cp.ready.load(.acquire)) cmm.arrayNbytes(cp.gu_i8) + cmm.arrayNbytes(cp.dn_i8) else 0) else 0),
+                (if (h.cache) |cp| (if (cp.ready.load(.acquire)) cmm.arrayNbytes(cp.gu_i8.get()) + cmm.arrayNbytes(cp.dn_i8.get()) else 0) else 0),
             .q4 => |q| cmm.arrayNbytes(q.gate_up_w) +
                 cmm.arrayNbytes(q.gate_up_s) +
                 cmm.arrayNbytes(q.gate_up_b) +
@@ -190,9 +191,9 @@ pub const MoeWeights = struct {
     shared_gate_up: ?LinearWeight = null, // [1024, 2048] joined gate|up
     shared_down: LinearWeight, // [2048, 512]
     shared_expert_gate: LinearWeight, // [1, 2048]
-    router_q: Array = .{ .ctx = null },
-    router_s: Array = .{ .ctx = null },
-    sg_rot_f32: Array = .{ .ctx = null },
+    router_q: Array = .{},
+    router_s: Array = .{},
+    sg_rot_f32: Array = .{},
 
     pub fn deinit(self: *MoeWeights) void {
         self.router.deinit();
@@ -202,9 +203,9 @@ pub const MoeWeights = struct {
         if (self.shared_gate_up) |*sgu| sgu.deinit();
         self.shared_down.deinit();
         self.shared_expert_gate.deinit();
-        cmm.freeArr(&self.router_q);
-        cmm.freeArr(&self.router_s);
-        cmm.freeArr(&self.sg_rot_f32);
+        own.drop(&self.router_q);
+        own.drop(&self.router_s);
+        own.drop(&self.sg_rot_f32);
     }
 
     pub fn residentBytes(self: *const MoeWeights) u64 {
@@ -360,16 +361,16 @@ fn ensureHint4lI8Cache(
     defer _ = std.c.pthread_mutex_unlock(&cp.mu);
     if (cp.ready.load(.acquire)) return cp;
 
-    const gu = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
-    errdefer _ = mlx.mlx_array_free(gu);
-    const dn = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
-    errdefer _ = mlx.mlx_array_free(dn);
+    var gu = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
+    defer own.drop(&gu);
+    var dn = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
+    defer own.drop(&dn);
 
     try mlx.check(mlx.mlx_array_eval(gu));
     try mlx.check(mlx.mlx_array_eval(dn));
 
-    cp.gu_i8 = gu;
-    cp.dn_i8 = dn;
+    cp.gu_i8.set(own.take(&gu));
+    cp.dn_i8.set(own.take(&dn));
     cp.ready.store(true, .release);
     return cp;
 }
@@ -385,14 +386,14 @@ fn flushHint4lI8WarmBatch(
 ) !void {
     const ev = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev);
-    for (batch) |item| {
-        _ = mlx.mlx_vector_array_append_value(ev, item.gu);
-        _ = mlx.mlx_vector_array_append_value(ev, item.dn);
+    for (batch) |*item| {
+        _ = mlx.mlx_vector_array_append_value(ev, item.gu.get());
+        _ = mlx.mlx_vector_array_append_value(ev, item.dn.get());
     }
     try mlx.check(mlx.mlx_eval(ev));
     try mlx.check(mlx.mlx_synchronize(s));
 
-    for (batch) |item| {
+    for (batch) |*item| {
         var ready_already = false;
         {
             _ = std.c.pthread_mutex_lock(&item.cp.mu);
@@ -400,44 +401,44 @@ fn flushHint4lI8WarmBatch(
             if (item.cp.ready.load(.acquire)) {
                 ready_already = true;
             } else {
-                item.cp.gu_i8 = item.gu;
-                item.cp.dn_i8 = item.dn;
+                item.cp.gu_i8.set(item.gu.take());
+                item.cp.dn_i8.set(item.dn.take());
                 item.cp.ready.store(true, .release);
-                total_bytes.* += cmm.arrayNbytes(item.gu) + cmm.arrayNbytes(item.dn);
+                total_bytes.* += cmm.arrayNbytes(item.cp.gu_i8.get()) + cmm.arrayNbytes(item.cp.dn_i8.get());
                 warmed_layers.* += 1;
             }
         }
         if (ready_already) {
-            _ = mlx.mlx_array_free(item.gu);
-            _ = mlx.mlx_array_free(item.dn);
+            item.gu.deinit();
+            item.dn.deinit();
             continue;
         }
         if (convert_to_hint8 and item.routed.* == .hint4l) {
             var h4 = &item.routed.hint4l;
-            const gu_s = h4.gate_up_s;
-            const dn_s = h4.down_s;
-            const gu_q = item.cp.gu_i8;
-            const dn_q = item.cp.dn_i8;
+            var gu_s = own.take(&h4.gate_up_s).unwrap();
+            defer own.drop(&gu_s);
+            var dn_s = own.take(&h4.down_s).unwrap();
+            defer own.drop(&dn_s);
+            var gu_q = item.cp.gu_i8.take().unwrap();
+            defer own.drop(&gu_q);
+            var dn_q = item.cp.dn_i8.take().unwrap();
+            defer own.drop(&dn_q);
             reclaimed_bytes.* += cmm.arrayNbytes(h4.gate_up_q) +
                 cmm.arrayNbytes(h4.gate_up_m) +
                 cmm.arrayNbytes(h4.down_q) +
                 cmm.arrayNbytes(h4.down_m);
-            cmm.freeArr(&h4.gate_up_q);
-            cmm.freeArr(&h4.gate_up_m);
-            cmm.freeArr(&h4.down_q);
-            cmm.freeArr(&h4.down_m);
-            h4.gate_up_s = .{ .ctx = null };
-            h4.down_s = .{ .ctx = null };
-            item.cp.gu_i8 = .{ .ctx = null };
-            item.cp.dn_i8 = .{ .ctx = null };
+            own.drop(&h4.gate_up_q);
+            own.drop(&h4.gate_up_m);
+            own.drop(&h4.down_q);
+            own.drop(&h4.down_m);
             item.cp.deinit();
             std.heap.c_allocator.destroy(item.cp);
             h4.cache = null;
             item.routed.* = .{ .hint8 = .{
-                .gate_up_q = gu_q,
-                .gate_up_s = gu_s,
-                .down_q = dn_q,
-                .down_s = dn_s,
+                .gate_up_q = own.take(&gu_q).unwrap(),
+                .gate_up_s = own.take(&gu_s).unwrap(),
+                .down_q = own.take(&dn_q).unwrap(),
+                .down_s = own.take(&dn_s).unwrap(),
             } };
             converted_layers.* += 1;
         }
@@ -448,19 +449,21 @@ fn flushHint4lI8WarmBatch(
 /// it, so every HINT4L MoE gets the int8 expert cache that `h4lI8CacheMode` asks for, and `warmHint4lI8Cache` then warms
 /// (and in eager mode converts to `.hint8`) each one. A HINT4L MoE without the cache would serve the HINT4L kernels and
 /// their float-atomic Stage-2 scatter. Takes ownership of the six arrays.
-pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array, dn_s: Array, group_size: u32) !RoutedExperts {
+pub fn hint4lRouted(gu: own.Moved, gu_m: own.Moved, gu_s: own.Moved, dn: own.Moved, dn_m: own.Moved, dn_s: own.Moved, group_size: u32) !RoutedExperts {
+    var h = [_]Array{ gu.unwrap(), gu_m.unwrap(), gu_s.unwrap(), dn.unwrap(), dn_m.unwrap(), dn_s.unwrap() };
+    defer for (&h) |*x| own.drop(x);
     const cache_ptr: ?*Hint4lI8Cache = if (h4lI8CacheMode() != .off) blk_c: {
         const cp = try std.heap.c_allocator.create(Hint4lI8Cache);
         cp.* = .{};
         break :blk_c cp;
     } else null;
     return .{ .hint4l = .{
-        .gate_up_q = gu,
-        .gate_up_m = gu_m,
-        .gate_up_s = gu_s,
-        .down_q = dn,
-        .down_m = dn_m,
-        .down_s = dn_s,
+        .gate_up_q = own.take(&h[0]).unwrap(),
+        .gate_up_m = own.take(&h[1]).unwrap(),
+        .gate_up_s = own.take(&h[2]).unwrap(),
+        .down_q = own.take(&h[3]).unwrap(),
+        .down_m = own.take(&h[4]).unwrap(),
+        .down_s = own.take(&h[5]).unwrap(),
         .group_size = group_size,
         .cache = cache_ptr,
     } };
@@ -483,14 +486,15 @@ pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Confi
     const Pending = struct {
         routed: *RoutedExperts,
         cp: *Hint4lI8Cache,
-        gu: Array,
-        dn: Array,
+        gu: own.Slot = .{},
+        dn: own.Slot = .{},
     };
+    // The batch owns its handles until a flush hands them to their caches (a flush empties the batch).
     var batch: [batch_max]Pending = undefined;
     var batch_len: usize = 0;
-    errdefer for (batch[0..batch_len]) |item| {
-        _ = mlx.mlx_array_free(item.gu);
-        _ = mlx.mlx_array_free(item.dn);
+    defer for (batch[0..batch_len]) |*item| {
+        item.gu.deinit();
+        item.dn.deinit();
     };
 
     var warmed_layers: u32 = 0;
@@ -504,11 +508,14 @@ pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Confi
         const cp = w.cache orelse continue;
         if (cp.ready.load(.acquire)) continue;
 
-        const gu = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
-        errdefer _ = mlx.mlx_array_free(gu);
-        const dn = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
+        var gu = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
+        defer own.drop(&gu);
+        var dn = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
+        defer own.drop(&dn);
 
-        batch[batch_len] = .{ .routed = re, .cp = cp, .gu = gu, .dn = dn };
+        batch[batch_len] = .{ .routed = re, .cp = cp };
+        batch[batch_len].gu.set(own.take(&gu));
+        batch[batch_len].dn.set(own.take(&dn));
         batch_len += 1;
 
         if (batch_len == batch_max) {
@@ -695,7 +702,7 @@ pub fn setSharedS1FusedOverrideForTest(val: u8) u8 {
 
 var g_moe_shared_stream_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_shared_stream_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_shared_stream: Stream = .{ .ctx = null };
+var g_shared_stream: Stream = .{};
 
 /// Opt-in 2nd Metal GPU stream for parallel MoE shared expert execution (`MLX_SERVE_QWEN4_MOE_SHARED_STREAM=1`).
 pub fn moeSharedStreamEnabled() bool {
@@ -823,44 +830,44 @@ pub fn stats() struct { gemm: u64, gemv: u64 } {
 
 pub fn swigluUnclamped(gate: Array, up: Array, s: Stream) !Array {
     if (try fused_act.fusedSwiGLU(s, gate, up)) |fast| return fast;
-    const act = try cmm.silu(gate, s);
-    defer _ = mlx.mlx_array_free(act);
+    var act = try cmm.silu(gate, s);
+    defer own.drop(&act);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_multiply(&out, act, up, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
     if (try fused_act.swigluJoined(s, gate_up)) |fast| return fast;
     const st = [_]c_int{ 1, 1 };
     var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
+    defer own.drop(&gate);
     try mlx.check(mlx.mlx_slice(&gate, gate_up, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ m, inter }, 2, &st, 2, s));
     var up = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(up);
+    defer own.drop(&up);
     try mlx.check(mlx.mlx_slice(&up, gate_up, &[_]c_int{ 0, inter }, 2, &[_]c_int{ m, inter * 2 }, 2, &st, 2, s));
     return swigluUnclamped(gate, up, s);
 }
 
 pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
-    if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
+    if (try router_kernel.moeRouterTopK(s, logits, .{}, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
         return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
     }
 
     // Chain fallback: softmax(f32) -> argpartition top-k -> take_along_axis -> normalize
     var l32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(l32);
+    defer own.drop(&l32);
     try mlx.check(mlx.mlx_astype(&l32, logits, .float32, s));
     var probs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(probs);
+    defer own.drop(&probs);
     try mlx.check(mlx.mlx_softmax_axis(&probs, l32, -1, false, s));
 
     var neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg);
+    defer own.drop(&neg);
     try mlx.check(mlx.mlx_negative(&neg, probs, s));
     var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
+    defer own.drop(&part);
     try mlx.check(mlx.mlx_argpartition_axis(&part, neg, k - 1, -1, s));
 
     const psh = mlx.getShape(probs);
@@ -871,24 +878,24 @@ pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kerne
     stop[psh.len - 1] = k;
 
     var inds = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(inds);
+    defer own.drop(&inds);
     try mlx.check(mlx.mlx_slice(&inds, part, &start, psh.len, &stop, psh.len, &st, psh.len, s));
 
     var top_vals = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_vals);
+    defer own.drop(&top_vals);
     try mlx.check(mlx.mlx_take_along_axis(&top_vals, probs, inds, -1, s));
 
     var denom = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(denom);
+    defer own.drop(&denom);
     try mlx.check(mlx.mlx_sum_axis(&denom, top_vals, -1, true, s));
     var norm32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(norm32);
+    defer own.drop(&norm32);
     try mlx.check(mlx.mlx_divide(&norm32, top_vals, denom, s));
 
     var scores = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(scores);
+    defer own.drop(&scores);
     try mlx.check(mlx.mlx_astype(&scores, norm32, dt, s));
-    return .{ .inds = inds, .scores = scores, .gate_logit = .{ .ctx = null } };
+    return .{ .inds = own.take(&inds).unwrap(), .scores = own.take(&scores).unwrap(), .gate_logit = .{} };
 }
 
 fn flattenIndsU32(inds: Array, total_pairs: c_int, s: Stream) !Array {
@@ -897,17 +904,17 @@ fn flattenIndsU32(inds: Array, total_pairs: c_int, s: Stream) !Array {
             return try cmm.cloneArr(inds);
         }
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_reshape(&out, inds, &[_]c_int{total_pairs}, 1, s));
-        return out;
+        return own.take(&out).unwrap();
     }
     var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
+    defer own.drop(&flat);
     try mlx.check(mlx.mlx_reshape(&flat, inds, &[_]c_int{total_pairs}, 1, s));
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_astype(&out, flat, .uint32, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 const PrefillRouting = struct {
@@ -916,8 +923,8 @@ const PrefillRouting = struct {
     tiles: gather_qmm_nax.Tiles,
 
     fn deinit(self: *PrefillRouting) void {
-        _ = mlx.mlx_array_free(self.order);
-        _ = mlx.mlx_array_free(self.rmap);
+        own.drop(&self.order);
+        own.drop(&self.rmap);
         self.tiles.deinit();
     }
 };
@@ -942,26 +949,26 @@ fn preparePrefillRoutingHint8(inds_u32: Array, total_pairs: c_int, e: c_int, top
         };
     }
     var order = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(order);
+    defer own.drop(&order);
     try mlx.check(mlx.mlx_argsort_axis(&order, inds_u32, 0, s));
 
     var sorted_inds = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sorted_inds);
+    defer own.drop(&sorted_inds);
     try mlx.check(mlx.mlx_take_axis(&sorted_inds, inds_u32, order, 0, s));
 
     var rmap = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(rmap);
+    defer own.drop(&rmap);
     {
-        const ktop_s = mlx.mlx_array_new_int(topk);
-        defer _ = mlx.mlx_array_free(ktop_s);
+        var ktop_s = mlx.mlx_array_new_int(topk);
+        defer own.drop(&ktop_s);
         var quo = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(quo);
+        defer own.drop(&quo);
         try mlx.check(mlx.mlx_floor_divide(&quo, order, ktop_s, s));
         try mlx.check(mlx.mlx_astype(&rmap, quo, .uint32, s));
     }
 
     const tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_pairs, e, bm_tile, s);
-    return .{ .order = order, .rmap = rmap, .tiles = tiles };
+    return .{ .order = own.take(&order).unwrap(), .rmap = own.take(&rmap).unwrap(), .tiles = tiles };
 }
 
 fn preparePrefillRouting(inds_u32: Array, total_pairs: c_int, e: c_int, topk: c_int, s: Stream) !PrefillRouting {
@@ -1027,8 +1034,8 @@ fn forwardRoutedHint8WithSharedDeferred(
     const m = if (x_2d.ctx != null) mlx.getShape(x_2d)[0] else ac.m;
     const total_pairs = m * topk;
 
-    const inds_u32 = try flattenIndsU32(inds, total_pairs, s);
-    defer _ = mlx.mlx_array_free(inds_u32);
+    var inds_u32 = try flattenIndsU32(inds, total_pairs, s);
+    defer own.drop(&inds_u32);
 
     if (moeUstatsEnabled() and m >= 4 and e <= 256) {
         const call_i = g_moe_ustats_calls.fetchAdd(1, .monotonic);
@@ -1084,25 +1091,25 @@ fn forwardRoutedHint8WithSharedDeferred(
             if (!g_moe_grouped_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged expert-grouped HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
-            const y1 = try tnx.hint8_moe_fused.moeGroupedGemvB256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
-            defer _ = mlx.mlx_array_free(y1);
-            const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
-            defer _ = mlx.mlx_array_free(act_rot);
-            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvB256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
-            defer _ = mlx.mlx_array_free(y2_p);
+            var y1 = try tnx.hint8_moe_fused.moeGroupedGemvB256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
+            defer own.drop(&y1);
+            var act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
+            defer own.drop(&act_rot);
+            var y2_p = try tnx.hint8_moe_fused.moeGroupedGemvB256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
+            defer own.drop(&y2_p);
             return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
         }
-        const y1 = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1);
-        const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(act_rot);
+        var y1 = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
+        defer own.drop(&y1);
+        var act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
+        defer own.drop(&act_rot);
         if (gmode == 2) {
             const fuse_sh = (shared_fuse != null and @rem(k, 4) == 0);
             if (!g_moe_grouped_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged expert-grouped V2-Full HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d}, shared_fuse={any})\n", .{ m, e, topk, inter, fuse_sh });
             }
-            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
-            defer _ = mlx.mlx_array_free(y2_p);
+            var y2_p = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
+            defer own.drop(&y2_p);
             if (shared_fuse) |sf| {
                 if (@rem(k, 4) == 0) {
                     shared_fused_out.* = true;
@@ -1132,8 +1139,8 @@ fn forwardRoutedHint8WithSharedDeferred(
                 log.info("[qwen4_hint8] engaged W8A8 HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
             const qx = try ac.getQuantSmallB256(x_2d.ctx, x_2d, s);
-            const y1 = try tnx.hint8_moe_fused.moeGemvB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
-            defer _ = mlx.mlx_array_free(y1);
+            var y1 = try tnx.hint8_moe_fused.moeGemvB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
+            defer own.drop(&y1);
             const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
             var q_act = try tnx.hint8_moe_fused.swigluQuantHint8(y1, fmt_i, s);
             defer q_act.deinit();
@@ -1150,15 +1157,15 @@ fn forwardRoutedHint8WithSharedDeferred(
         const use_s1_b16 = moeS1ReuseRotEnabled() and mlx.streamIsGpu(s) and !h8l.xrotF32Enabled();
         const x_rot = if (use_s1_b16) try ac.getRotBf16(x_2d.ctx, x_2d, s) else try ac.getRotF32(x_2d.ctx, x_2d, s);
         const dedup_ok = mlx.streamIsGpu(s) and m >= 2 and m <= 8 and total_pairs <= 64;
-        const y1 = if (dedup_ok and moeDedupS1Enabled())
+        var y1 = if (dedup_ok and moeDedupS1Enabled())
             try tnx.hint8_moe_fused.moeGemvStage1DedupB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, m, k, inter * 2, topk, out_dt, s)
         else if (mlx.streamIsGpu(s))
             try tnx.hint8_moe_fused.moeGemvStage1B256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, m, k, inter * 2, topk, out_dt, s)
         else
             try tnx.hint8_moe.moeGemvB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1);
-        const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, if (use_s1_b16) xrot_dt else .float32, s);
-        defer _ = mlx.mlx_array_free(act_rot);
+        defer own.drop(&y1);
+        var act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, if (use_s1_b16) xrot_dt else .float32, s);
+        defer own.drop(&act_rot);
         if (shared_fuse) |sf| {
             shared_fused_out.* = true;
             if (dedup_ok and moeDedupS2Enabled()) {
@@ -1172,19 +1179,20 @@ fn forwardRoutedHint8WithSharedDeferred(
         return try tnx.hint8_moe_fused.moeGemvStage2WeightedSum(act_rot, w.down_q, w.down_s, inds_u32, scores, m, k, inter, topk, out_dt, s);
     }
 
-    var y_pairs: Array = undefined;
+    var y_pairs = mlx.mlx_array_new();
+    defer own.drop(&y_pairs);
     if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT8 MoE decode gather-GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
         }
         const x_rot = try ac.getRotF32(x_2d.ctx, x_2d, s);
-        const y1 = try tnx.hint8_moe.moeGemvB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1);
-        const act = try splitAndSwiglu2D(y1, total_pairs, inter, s);
-        defer _ = mlx.mlx_array_free(act);
-        const act_rot = try tnx.rotateHint8(act, 256, .float32, s);
-        defer _ = mlx.mlx_array_free(act_rot);
+        var y1 = try tnx.hint8_moe.moeGemvB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
+        defer own.drop(&y1);
+        var act = try splitAndSwiglu2D(y1, total_pairs, inter, s);
+        defer own.drop(&act);
+        var act_rot = try tnx.rotateHint8(act, 256, .float32, s);
+        defer own.drop(&act_rot);
         y_pairs = try tnx.hint8_moe.moeGemvB256(act_rot, w.down_q, w.down_s, inds_u32, total_pairs, k, inter, topk, false, out_dt, s);
     } else {
         _ = g_moe_gemm_calls.fetchAdd(1, .monotonic);
@@ -1204,7 +1212,7 @@ fn forwardRoutedHint8WithSharedDeferred(
             defer q_act.deinit();
             if (det5_defer_opt) |d5| {
                 d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act.q, w.down_q, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, bm_tile, s);
-                return .{ .ctx = null };
+                return .{};
             }
             if (shared_fuse) |sf| {
                 if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
@@ -1218,43 +1226,40 @@ fn forwardRoutedHint8WithSharedDeferred(
         var pr = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
         defer pr.deinit();
 
-        const y1_sorted = try tnx.hint8_moe.coopGemmB256(qx.q, w.gate_up_q, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter * 2, k, true, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1_sorted);
+        var y1_sorted = try tnx.hint8_moe.coopGemmB256(qx.q, w.gate_up_q, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter * 2, k, true, out_dt, s);
+        defer own.drop(&y1_sorted);
 
-        const act_sorted = try splitAndSwiglu2D(y1_sorted, total_pairs, inter, s);
-        defer _ = mlx.mlx_array_free(act_sorted);
+        var act_sorted = try splitAndSwiglu2D(y1_sorted, total_pairs, inter, s);
+        defer own.drop(&act_sorted);
 
         var q_act = try tnx.quantizeI8(act_sorted, fmt_i, .x, s);
         defer q_act.deinit();
 
-        const y2_sorted = try tnx.hint8_moe.coopGemmB256(q_act.q, w.down_q, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, k, inter, false, out_dt, s);
-        defer _ = mlx.mlx_array_free(y2_sorted);
+        var y2_sorted = try tnx.hint8_moe.coopGemmB256(q_act.q, w.down_q, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, k, inter, false, out_dt, s);
+        defer own.drop(&y2_sorted);
 
         var inv_order = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(inv_order);
+        defer own.drop(&inv_order);
         try mlx.check(mlx.mlx_argsort_axis(&inv_order, pr.order, 0, s));
-        y_pairs = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(y_pairs);
         try mlx.check(mlx.mlx_take_axis(&y_pairs, y2_sorted, inv_order, 0, s));
     }
-    defer _ = mlx.mlx_array_free(y_pairs);
 
     var y3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y3);
+    defer own.drop(&y3);
     try mlx.check(mlx.mlx_reshape(&y3, y_pairs, &[_]c_int{ m, topk, k }, 3, s));
 
     var w3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(w3);
+    defer own.drop(&w3);
     try mlx.check(mlx.mlx_reshape(&w3, scores, &[_]c_int{ m, topk, 1 }, 3, s));
 
     var weighted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weighted);
+    defer own.drop(&weighted);
     try mlx.check(mlx.mlx_multiply(&weighted, y3, w3, s));
 
     var sum = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(sum);
+    defer own.drop(&sum);
     try mlx.check(mlx.mlx_sum_axis(&sum, weighted, 1, false, s));
-    return sum;
+    return own.take(&sum).unwrap();
 }
 
 pub fn forwardRoutedHint4l(
@@ -1323,16 +1328,16 @@ fn forwardRoutedHint4lWithSharedDeferred(
             });
         }
         const h8: @FieldType(RoutedExperts, "hint8") = .{
-            .gate_up_q = cp.gu_i8,
+            .gate_up_q = cp.gu_i8.get(),
             .gate_up_s = w.gate_up_s,
-            .down_q = cp.dn_i8,
+            .down_q = cp.dn_i8.get(),
             .down_s = w.down_s,
         };
         return forwardRoutedHint8WithShared(x_2d, inds, scores, &h8, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, s);
     }
 
-    const inds_u32 = try flattenIndsU32(inds, total_pairs, s);
-    defer _ = mlx.mlx_array_free(inds_u32);
+    var inds_u32 = try flattenIndsU32(inds, total_pairs, s);
+    defer own.drop(&inds_u32);
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
@@ -1344,12 +1349,12 @@ fn forwardRoutedHint4lWithSharedDeferred(
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         var grp = try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e, s);
         defer grp.deinit();
-        const y1 = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1);
-        const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(act_rot);
-        const y2_p = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(act_rot, w.down_q, w.down_m, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, w.group_size, out_dt, s);
-        defer _ = mlx.mlx_array_free(y2_p);
+        var y1 = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+        defer own.drop(&y1);
+        var act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
+        defer own.drop(&act_rot);
+        var y2_p = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(act_rot, w.down_q, w.down_m, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, w.group_size, out_dt, s);
+        defer own.drop(&y2_p);
         return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
     }
 
@@ -1360,8 +1365,8 @@ fn forwardRoutedHint4lWithSharedDeferred(
                 log.info("[qwen4_hint8] engaged W8A8 HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
             }
             const qx = try ac.getQuantSmallB256(x_2d.ctx, x_2d, s);
-            const y1 = try tnx.hint4l.moe.moeGemvHint4lB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
-            defer _ = mlx.mlx_array_free(y1);
+            var y1 = try tnx.hint4l.moe.moeGemvHint4lB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+            defer own.drop(&y1);
             const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
             var q_act = try tnx.hint8_moe_fused.swigluQuantHint8(y1, fmt_i, s);
             defer q_act.deinit();
@@ -1376,8 +1381,8 @@ fn forwardRoutedHint4lWithSharedDeferred(
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged fused 2-launch m2fus HINT4L-M8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
-            const y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
-            defer _ = mlx.mlx_array_free(y1_gu);
+            var y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+            defer own.drop(&y1_gu);
             if (shared_fuse) |sf| {
                 shared_fused_out.* = true;
                 return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsumShared(y1_gu, w.down_q, w.down_m, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
@@ -1387,10 +1392,10 @@ fn forwardRoutedHint4lWithSharedDeferred(
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
-        const y1 = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1);
-        const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(act_rot);
+        var y1 = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+        defer own.drop(&y1);
+        var act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
+        defer own.drop(&act_rot);
         if (shared_fuse) |sf| {
             shared_fused_out.* = true;
             return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumShared(act_rot, w.down_q, w.down_m, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
@@ -1416,13 +1421,13 @@ fn forwardRoutedHint4lWithSharedDeferred(
         }
         var pr_cache = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
         defer pr_cache.deinit();
-        var q_act_cache = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, cp.gu_i8, qx.s, w.gate_up_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.rmap, total_pairs, pr_cache.tiles.max_tiles, inter, k, true, s);
+        var q_act_cache = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, cp.gu_i8.get(), qx.s, w.gate_up_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.rmap, total_pairs, pr_cache.tiles.max_tiles, inter, k, true, s);
         defer q_act_cache.deinit();
         if (det5_defer_opt) |d5| {
-            d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, 64, s);
-            return .{ .ctx = null };
+            d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act_cache.q, cp.dn_i8.get(), q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, 64, s);
+            return .{};
         }
-        return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, out_dt, s);
+        return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act_cache.q, cp.dn_i8.get(), q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, out_dt, s);
     }
 
     if (!g_moe_hint4l_gemm_logged.swap(true, .monotonic)) {
@@ -1438,11 +1443,11 @@ fn forwardRoutedHint4lWithSharedDeferred(
         }
         if (prefill_chunk > 0 and m > prefill_chunk) {
             const n_chunks: usize = @intCast(@divTrunc(m + prefill_chunk - 1, prefill_chunk));
-            const out_chunks = try std.heap.c_allocator.alloc(Array, n_chunks);
+            var out_chunks = try std.heap.c_allocator.alloc(Array, n_chunks);
             defer std.heap.c_allocator.free(out_chunks);
             var n_built: usize = 0;
-            errdefer for (out_chunks[0..n_built]) |arr| {
-                _ = mlx.mlx_array_free(arr);
+            errdefer for (out_chunks[0..n_built]) |*arr| {
+                own.drop(arr);
             };
             const nb_k = @divExact(k, 256);
             const st2 = [_]c_int{ 1, 1 };
@@ -1452,31 +1457,31 @@ fn forwardRoutedHint4lWithSharedDeferred(
                 const c_pairs = c_len * topk;
 
                 var q_sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(q_sl);
+                defer own.drop(&q_sl);
                 try mlx.check(mlx.mlx_slice(&q_sl, qx.q, &[_]c_int{ tok_off, 0 }, 2, &[_]c_int{ tok_off + c_len, k }, 2, &st2, 2, s));
                 var q_c = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(q_c);
+                defer own.drop(&q_c);
                 try mlx.check(mlx.mlx_contiguous(&q_c, q_sl, false, s));
 
                 var xs_sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(xs_sl);
+                defer own.drop(&xs_sl);
                 try mlx.check(mlx.mlx_slice(&xs_sl, qx.s, &[_]c_int{ 0, tok_off }, 2, &[_]c_int{ nb_k, tok_off + c_len }, 2, &st2, 2, s));
                 var xs_c = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(xs_c);
+                defer own.drop(&xs_c);
                 try mlx.check(mlx.mlx_contiguous(&xs_c, xs_sl, false, s));
 
                 var ind_sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(ind_sl);
+                defer own.drop(&ind_sl);
                 try mlx.check(mlx.mlx_slice(&ind_sl, inds_u32, &[_]c_int{tok_off * topk}, 1, &[_]c_int{(tok_off + c_len) * topk}, 1, &[_]c_int{1}, 1, s));
                 var inds_c = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(inds_c);
+                defer own.drop(&inds_c);
                 try mlx.check(mlx.mlx_contiguous(&inds_c, ind_sl, false, s));
 
                 var sc_sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(sc_sl);
+                defer own.drop(&sc_sl);
                 try mlx.check(mlx.mlx_slice(&sc_sl, scores, &[_]c_int{ tok_off, 0 }, 2, &[_]c_int{ tok_off + c_len, topk }, 2, &st2, 2, s));
                 var sc_c = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(sc_c);
+                defer own.drop(&sc_c);
                 try mlx.check(mlx.mlx_contiguous(&sc_c, sc_sl, false, s));
 
                 var pr_c = try preparePrefillRouting(inds_c, c_pairs, e, topk, s);
@@ -1490,12 +1495,12 @@ fn forwardRoutedHint4lWithSharedDeferred(
             }
             const out_vec = mlx.mlx_vector_array_new_data(out_chunks.ptr, n_built);
             defer _ = mlx.mlx_vector_array_free(out_vec);
-            for (out_chunks[0..n_built]) |arr| _ = mlx.mlx_array_free(arr);
+            for (out_chunks[0..n_built]) |*arr| own.drop(arr);
             n_built = 0;
             var y_cat = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(y_cat);
+            defer own.drop(&y_cat);
             try mlx.check(mlx.mlx_concatenate_axis(&y_cat, out_vec, 0, s));
-            return y_cat;
+            return own.take(&y_cat).unwrap();
         }
 
         var pr_d = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
@@ -1512,23 +1517,19 @@ fn forwardRoutedHint4lWithSharedDeferred(
         if (!g_h4l_unpack_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L-G{d} unpack+HINT8 fused NAX prefill (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
-        const gu_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
-        var gu_freed = false;
-        defer if (!gu_freed) {
-            _ = mlx.mlx_array_free(gu_i8);
-        };
+        var gu_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
+        defer own.drop(&gu_i8);
         var q_act = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, gu_i8, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, s);
         defer q_act.deinit();
-        _ = mlx.mlx_array_free(gu_i8);
-        gu_freed = true;
+        own.drop(&gu_i8); // freed before the down unpack, to keep one unpacked expert set alive at a time
 
-        const dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
-        defer _ = mlx.mlx_array_free(dn_i8);
+        var dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
+        defer own.drop(&dn_i8);
         return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act.q, dn_i8, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, s);
     }
 
-    const y1_sorted = try tnx.hint4l.moe.coopGemmHint4lB256(qx.q, w.gate_up_q, w.gate_up_m, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter * 2, k, true, w.group_size, .float32, s);
-    defer _ = mlx.mlx_array_free(y1_sorted);
+    var y1_sorted = try tnx.hint4l.moe.coopGemmHint4lB256(qx.q, w.gate_up_q, w.gate_up_m, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter * 2, k, true, w.group_size, .float32, s);
+    defer own.drop(&y1_sorted);
     var q_act = try tnx.hint8_moe_fused.swigluQuantHint8(y1_sorted, fmt_i, s);
     defer q_act.deinit();
     return try tnx.hint4l.moe.coopGemmHint4lStage2ScatterB256(q_act.q, w.down_q, w.down_m, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, w.group_size, out_dt, s);
@@ -1573,10 +1574,10 @@ fn forwardRoutedBf16WithShared(
         @rem(k, 256) == 0 and @rem(inter, 256) == 0)
     {
         const total_pairs = m * topk;
-        const inds_u32 = try flattenIndsU32(inds, total_pairs, s);
-        defer _ = mlx.mlx_array_free(inds_u32);
-        const act = try tnx.bf16_moe.moeGemvBf16Stage1Swiglu(x_2d, w.gate_up_nk, inds_u32, total_pairs, inter, k, topk, s);
-        defer _ = mlx.mlx_array_free(act);
+        var inds_u32 = try flattenIndsU32(inds, total_pairs, s);
+        defer own.drop(&inds_u32);
+        var act = try tnx.bf16_moe.moeGemvBf16Stage1Swiglu(x_2d, w.gate_up_nk, inds_u32, total_pairs, inter, k, topk, s);
+        defer own.drop(&act);
         if (shared_fuse) |sf| {
             if (mlx.mlx_array_dtype(sf.s_down) == .bfloat16) {
                 shared_fused_out.* = true;
@@ -1587,37 +1588,37 @@ fn forwardRoutedBf16WithShared(
     }
 
     var gu_t = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gu_t);
+    defer own.drop(&gu_t);
     try mlx.check(mlx.mlx_transpose_axes(&gu_t, w.gate_up_nk, &[_]c_int{ 0, 2, 1 }, 3, s));
     var dn_t = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dn_t);
+    defer own.drop(&dn_t);
     try mlx.check(mlx.mlx_transpose_axes(&dn_t, w.down_nk, &[_]c_int{ 0, 2, 1 }, 3, s));
 
     var x_4d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_4d);
+    defer own.drop(&x_4d);
     try mlx.check(mlx.mlx_reshape(&x_4d, x_2d, &[_]c_int{ m, 1, 1, k }, 4, s));
 
-    const empty = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(empty);
+    var empty = mlx.mlx_array_new();
+    defer own.drop(&empty);
     var gu = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gu);
+    defer own.drop(&gu);
     // CRITICAL: Always pass sorted_indices = false!
     try mlx.check(mlx.mlx_gather_mm(&gu, x_4d, gu_t, empty, inds, false, s));
 
     var gu3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gu3);
+    defer own.drop(&gu3);
     try mlx.check(mlx.mlx_reshape(&gu3, gu, &[_]c_int{ m, topk, inter * 2 }, 3, s));
 
     const st3 = [_]c_int{ 1, 1, 1 };
     var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
+    defer own.drop(&gate);
     try mlx.check(mlx.mlx_slice(&gate, gu3, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ m, topk, inter }, 3, &st3, 3, s));
     var up = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(up);
+    defer own.drop(&up);
     try mlx.check(mlx.mlx_slice(&up, gu3, &[_]c_int{ 0, 0, inter }, 3, &[_]c_int{ m, topk, inter * 2 }, 3, &st3, 3, s));
 
-    const act = try swigluUnclamped(gate, up, s);
-    defer _ = mlx.mlx_array_free(act);
+    var act = try swigluUnclamped(gate, up, s);
+    defer own.drop(&act);
     if (layer_idx_opt) |li| {
         if (hessian.isActive()) {
             try hessian.recordMoE(li, num_layers, x_2d, act, inds, m, k, inter, topk, e, s);
@@ -1625,29 +1626,29 @@ fn forwardRoutedBf16WithShared(
     }
 
     var act4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(act4);
+    defer own.drop(&act4);
     try mlx.check(mlx.mlx_reshape(&act4, act, &[_]c_int{ m, topk, 1, inter }, 4, s));
 
     var down = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(down);
+    defer own.drop(&down);
     try mlx.check(mlx.mlx_gather_mm(&down, act4, dn_t, empty, inds, false, s));
 
     var down3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(down3);
+    defer own.drop(&down3);
     try mlx.check(mlx.mlx_reshape(&down3, down, &[_]c_int{ m, topk, k }, 3, s));
 
     var w3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(w3);
+    defer own.drop(&w3);
     try mlx.check(mlx.mlx_reshape(&w3, scores, &[_]c_int{ m, topk, 1 }, 3, s));
 
     var weighted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weighted);
+    defer own.drop(&weighted);
     try mlx.check(mlx.mlx_multiply(&weighted, down3, w3, s));
 
     var sum = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(sum);
+    defer own.drop(&sum);
     try mlx.check(mlx.mlx_sum_axis(&sum, weighted, 1, false, s));
-    return sum;
+    return own.take(&sum).unwrap();
 }
 
 pub fn forwardRoutedQ4(
@@ -1663,13 +1664,13 @@ pub fn forwardRoutedQ4(
     const topk = mlx.getShape(inds)[1];
 
     var x_4d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x_4d);
+    defer own.drop(&x_4d);
     try mlx.check(mlx.mlx_reshape(&x_4d, x_2d, &[_]c_int{ m, 1, 1, k }, 4, s));
 
-    const empty = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(empty);
+    var empty = mlx.mlx_array_new();
+    defer own.drop(&empty);
     var gu = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gu);
+    defer own.drop(&gu);
     // CRITICAL: Always pass sorted_indices = false and transpose_w = true!
     try mlx.check(mlx.mlx_gather_qmm(
         &gu,
@@ -1683,24 +1684,24 @@ pub fn forwardRoutedQ4(
         mlx.mlx_optional_int.some(@intCast(w.group_size)),
         mlx.mlx_optional_int.some(@intCast(w.bits)),
         "affine",
-        .{ .ctx = null },
+        .{},
         false,
         s,
     ));
 
     var gu2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gu2);
+    defer own.drop(&gu2);
     try mlx.check(mlx.mlx_reshape(&gu2, gu, &[_]c_int{ m * topk, inter * 2 }, 2, s));
 
-    const act = try splitAndSwiglu2D(gu2, m * topk, inter, s);
-    defer _ = mlx.mlx_array_free(act);
+    var act = try splitAndSwiglu2D(gu2, m * topk, inter, s);
+    defer own.drop(&act);
 
     var act4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(act4);
+    defer own.drop(&act4);
     try mlx.check(mlx.mlx_reshape(&act4, act, &[_]c_int{ m, topk, 1, inter }, 4, s));
 
     var down = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(down);
+    defer own.drop(&down);
     try mlx.check(mlx.mlx_gather_qmm(
         &down,
         act4,
@@ -1713,27 +1714,27 @@ pub fn forwardRoutedQ4(
         mlx.mlx_optional_int.some(@intCast(w.group_size)),
         mlx.mlx_optional_int.some(@intCast(w.bits)),
         "affine",
-        .{ .ctx = null },
+        .{},
         false,
         s,
     ));
 
     var down3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(down3);
+    defer own.drop(&down3);
     try mlx.check(mlx.mlx_reshape(&down3, down, &[_]c_int{ m, topk, k }, 3, s));
 
     var w3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(w3);
+    defer own.drop(&w3);
     try mlx.check(mlx.mlx_reshape(&w3, scores, &[_]c_int{ m, topk, 1 }, 3, s));
 
     var weighted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weighted);
+    defer own.drop(&weighted);
     try mlx.check(mlx.mlx_multiply(&weighted, down3, w3, s));
 
     var sum = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(sum);
+    defer own.drop(&sum);
     try mlx.check(mlx.mlx_sum_axis(&sum, weighted, 1, false, s));
-    return sum;
+    return own.take(&sum).unwrap();
 }
 
 pub const MoeDeferMode = enum {
@@ -1757,16 +1758,16 @@ pub const MoeForwardOut = union(enum) {
 
     pub fn deinit(self: *MoeForwardOut) void {
         switch (self.*) {
-            .merged => |*arr| cmm.freeArr(arr),
+            .merged => |*arr| own.drop(arr),
             .deferred => |*d| {
-                cmm.freeArr(&d.routed_f32);
-                cmm.freeArr(&d.s_down);
-                cmm.freeArr(&d.sg_logit);
+                own.drop(&d.routed_f32);
+                own.drop(&d.s_down);
+                own.drop(&d.sg_logit);
             },
             .deferred_det5 => |*d| {
                 d.det5.deinit();
-                cmm.freeArr(&d.s_down);
-                cmm.freeArr(&d.sg_logit);
+                own.drop(&d.s_down);
+                own.drop(&d.sg_logit);
             },
         }
     }
@@ -1861,7 +1862,7 @@ fn forwardAtLayer(
     const out_dt: mlx.mlx_dtype = if (x_dt == .float32) .bfloat16 else x_dt;
 
     var x_2d = mlx.mlx_array_new();
-    defer cmm.freeArr(&x_2d);
+    defer own.drop(&x_2d);
     if (x.ctx != null) {
         try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ m, k }, 2, s));
     }
@@ -1896,29 +1897,29 @@ fn forwardAtLayer(
         var rrg = try tnx.hint8_moe_fused.moeRotRouterGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, xrot_dt, s);
         defer rrg.deinit();
 
-        const routed = try routeTopK(rrg.r_logits, topk, out_dt, null, s);
-        defer _ = mlx.mlx_array_free(routed.inds);
-        defer _ = mlx.mlx_array_free(routed.scores);
+        var routed = try routeTopK(rrg.r_logits, topk, out_dt, null, s);
+        defer own.drop(&routed.inds);
+        defer own.drop(&routed.scores);
         defer if (routed.gate_logit.ctx != null) {
-            _ = mlx.mlx_array_free(routed.gate_logit);
+            own.drop(&routed.gate_logit);
         };
 
-        const inds_u32 = try flattenIndsU32(routed.inds, m * topk, s);
-        defer _ = mlx.mlx_array_free(inds_u32);
+        var inds_u32 = try flattenIndsU32(routed.inds, m * topk, s);
+        defer own.drop(&inds_u32);
 
-        const y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, h4.gate_up_q, h4.gate_up_m, h4.gate_up_s, inds_u32, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
-        defer _ = mlx.mlx_array_free(y1_all);
+        var y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, h4.gate_up_q, h4.gate_up_m, h4.gate_up_s, inds_u32, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
+        defer own.drop(&y1_all);
 
-        const act_rot_all = try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(act_rot_all);
+        var act_rot_all = try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
+        defer own.drop(&act_rot_all);
 
-        const tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumInlineShared(act_rot_all, h4.down_q, h4.down_m, h4.down_s, inds_u32, routed.scores, sdn.q, sdn.s, rrg.sg_logit, m, k, inter, topk, h4.group_size, out_dt, s);
-        defer _ = mlx.mlx_array_free(tot_2d);
+        var tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumInlineShared(act_rot_all, h4.down_q, h4.down_m, h4.down_s, inds_u32, routed.scores, sdn.q, sdn.s, rrg.sg_logit, m, k, inter, topk, h4.group_size, out_dt, s);
+        defer own.drop(&tot_2d);
 
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
-        return .{ .merged = out };
+        return .{ .merged = own.take(&out).unwrap() };
     }
 
     // 4/5-dispatch HINT8 decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT8 routed + HINT8 shared + BF16 router/gate):
@@ -1976,15 +1977,15 @@ fn forwardAtLayer(
             });
         }
 
-        var x_rot_owned: Array = .{ .ctx = null };
-        defer cmm.freeArr(&x_rot_owned);
+        var x_rot_owned: Array = .{};
+        defer own.drop(&x_rot_owned);
         var x_rot: Array = undefined;
-        var inds_u32: Array = .{ .ctx = null };
-        defer cmm.freeArr(&inds_u32);
-        var scores: Array = .{ .ctx = null };
-        defer cmm.freeArr(&scores);
-        var sg_logit: Array = .{ .ctx = null };
-        defer cmm.freeArr(&sg_logit);
+        var inds_u32: Array = .{};
+        defer own.drop(&inds_u32);
+        var scores: Array = .{};
+        defer own.drop(&scores);
+        var sg_logit: Array = .{};
+        defer own.drop(&sg_logit);
 
         if (x_rot_opt) |xr_in| {
             x_rot = xr_in;
@@ -1997,44 +1998,41 @@ fn forwardAtLayer(
                 scores = rt_fus.scores;
                 sg_logit = rt_fus.sg_logit;
             } else {
-                const r_logits = try h8l.matmul(x_2d, &mw.router, null, s);
-                defer _ = mlx.mlx_array_free(r_logits);
-                const routed = try routeTopK(r_logits, topk, out_dt, .{ .x = x_2d, .w = mw.shared_expert_gate.bf16 }, s);
-                errdefer _ = mlx.mlx_array_free(routed.inds);
-                scores = routed.scores;
+                var r_logits = try h8l.matmul(x_2d, &mw.router, null, s);
+                defer own.drop(&r_logits);
+                var routed = try routeTopK(r_logits, topk, out_dt, .{ .x = x_2d, .w = mw.shared_expert_gate.bf16 }, s);
+                defer own.drop(&routed.inds);
+                defer own.drop(&routed.scores);
+                defer own.drop(&routed.gate_logit);
+                scores = own.take(&routed.scores).unwrap();
                 if (routed.gate_logit.ctx != null) {
-                    sg_logit = routed.gate_logit;
+                    sg_logit = own.take(&routed.gate_logit).unwrap();
                 } else {
                     sg_logit = try h8l.matmul(x_2d, &mw.shared_expert_gate, null, s);
                 }
                 inds_u32 = try flattenIndsU32(routed.inds, m * topk, s);
-                _ = mlx.mlx_array_free(routed.inds);
+                own.drop(&routed.inds);
             }
         } else {
             var rrg = if (h8_mega5_v2)
                 try tnx.hint8_moe_fused.moeRotRouterGateSharedM(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, xrot_dt, s)
             else
                 try tnx.hint8_moe_fused.moeRotRouterGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, xrot_dt, s);
-            var rrg_freed = false;
-            errdefer if (!rrg_freed) rrg.deinit();
+            defer rrg.deinit();
             var routed = try routeTopK(rrg.r_logits, topk, out_dt, null, s);
-            defer cmm.freeArr(&routed.inds);
-            defer cmm.freeArr(&routed.scores);
-            defer cmm.freeArr(&routed.gate_logit);
-            x_rot_owned = rrg.x_rot;
-            rrg.x_rot = .{ .ctx = null };
-            sg_logit = rrg.sg_logit;
-            rrg.sg_logit = .{ .ctx = null };
-            rrg.deinit();
-            rrg_freed = true;
+            defer own.drop(&routed.inds);
+            defer own.drop(&routed.scores);
+            defer own.drop(&routed.gate_logit);
+            x_rot_owned = own.take(&rrg.x_rot).unwrap();
+            sg_logit = own.take(&rrg.sg_logit).unwrap();
+            rrg.deinit(); // freed here, before the expert GEMVs, as before
             x_rot = x_rot_owned;
             inds_u32 = try flattenIndsU32(routed.inds, m * topk, s);
-            scores = routed.scores;
-            routed.scores = .{ .ctx = null };
+            scores = own.take(&routed.scores).unwrap();
         }
 
-        const act_rot_all = if (h8_mega5_v2) blk_s1_5v2: {
-            const y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithSharedM(
+        var act_rot_all = if (h8_mega5_v2) blk_s1_5v2: {
+            var y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithSharedM(
                 x_rot,
                 hw.gate_up_q,
                 hw.gate_up_s,
@@ -2048,10 +2046,10 @@ fn forwardAtLayer(
                 out_dt,
                 s,
             );
-            defer _ = mlx.mlx_array_free(y1_all);
+            defer own.drop(&y1_all);
             break :blk_s1_5v2 try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
         } else if (h8_mega5) blk_s1_5: {
-            const y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithShared(
+            var y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithShared(
                 x_rot,
                 hw.gate_up_q,
                 hw.gate_up_s,
@@ -2065,7 +2063,7 @@ fn forwardAtLayer(
                 out_dt,
                 s,
             );
-            defer _ = mlx.mlx_array_free(y1_all);
+            defer own.drop(&y1_all);
             break :blk_s1_5 try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
         } else try tnx.hint8_moe_fused.moeGemvStage1SwigluRotWithShared(
             x_rot,
@@ -2081,9 +2079,9 @@ fn forwardAtLayer(
             xrot_dt,
             s,
         );
-        defer _ = mlx.mlx_array_free(act_rot_all);
+        defer own.drop(&act_rot_all);
 
-        const tot_2d = try tnx.hint8_moe_fused.moeGemvStage2WeightedSumInlineShared(
+        var tot_2d = try tnx.hint8_moe_fused.moeGemvStage2WeightedSumInlineShared(
             act_rot_all,
             hw.down_q,
             hw.down_s,
@@ -2099,12 +2097,12 @@ fn forwardAtLayer(
             out_dt,
             s,
         );
-        defer _ = mlx.mlx_array_free(tot_2d);
+        defer own.drop(&tot_2d);
 
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
-        return .{ .merged = out };
+        return .{ .merged = own.take(&out).unwrap() };
     }
 
     const x_key: ?*anyopaque = if (x_2d.ctx != null) x_2d.ctx else if (x_q_opt) |xq| xq.ctx else null;
@@ -2135,8 +2133,8 @@ fn forwardAtLayer(
             break :blk_fused_s1 try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx.q, sgu_hw.q, qx.s, sgu_hw.s, sh_s);
         } else blk_unfused_s1: {
             if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
-            const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
-            defer _ = mlx.mlx_array_free(s_gu);
+            var s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
+            defer own.drop(&s_gu);
             break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, sh_s);
         };
         defer q_sact.deinit();
@@ -2146,16 +2144,16 @@ fn forwardAtLayer(
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
     blk_sd: {
-        const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
-        defer _ = mlx.mlx_array_free(s_gu);
+        var s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
+        defer own.drop(&s_gu);
         const dn_hw = &mw.shared_down.hint8;
         if (sharedSwfusEnabled() and m >= 1 and m <= 4 and dn_hw.cols == 512 and c.shared_expert_intermediate_size == 512) {
             break :blk_sd try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
         }
         const use_dn_q4 = (dn_hw.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)));
         const xrot_dt: mlx.mlx_dtype = if (use_dn_q4) .bfloat16 else if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-        const s_act_rot = try tnx.hint8_moe_fused.swigluRotHint8(s_gu, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(s_act_rot);
+        var s_act_rot = try tnx.hint8_moe_fused.swigluRotHint8(s_gu, xrot_dt, s);
+        defer own.drop(&s_act_rot);
         if (use_dn_q4) {
             break :blk_sd try h8l.matmulWithPreRotated2d(s_act_rot, &mw.shared_down, 1, m, out_dt, s);
         }
@@ -2163,30 +2161,30 @@ fn forwardAtLayer(
         break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, nsg, s);
     } else blk_su: {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
-        const s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
-            const s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
-            defer _ = mlx.mlx_array_free(s_gu);
+        var s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
+            var s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
+            defer own.drop(&s_gu);
             const s_inter: c_int = @intCast(c.shared_expert_intermediate_size);
             break :blk_sgu try splitAndSwiglu2D(s_gu, m, s_inter, s);
         } else blk_sep: {
-            const s_gate = try h8l.matmul(x_2d, &mw.shared_gate, &x_cache, s);
-            defer _ = mlx.mlx_array_free(s_gate);
-            const s_up = try h8l.matmul(x_2d, &mw.shared_up, &x_cache, s);
-            defer _ = mlx.mlx_array_free(s_up);
+            var s_gate = try h8l.matmul(x_2d, &mw.shared_gate, &x_cache, s);
+            defer own.drop(&s_gate);
+            var s_up = try h8l.matmul(x_2d, &mw.shared_up, &x_cache, s);
+            defer own.drop(&s_up);
             break :blk_sep try swigluUnclamped(s_gate, s_up, s);
         };
-        defer _ = mlx.mlx_array_free(s_act);
+        defer own.drop(&s_act);
         break :blk_su try h8l.matmul(s_act, &mw.shared_down, null, s);
     };
-    defer cmm.freeArr(&s_down);
+    defer own.drop(&s_down);
 
     // Router (1-dispatch moeRouterTopKGate when BF16 router+gate & small M, else matmul + routeTopK)
-    var inds_use: Array = .{ .ctx = null };
-    defer cmm.freeArr(&inds_use);
-    var scores_use: Array = .{ .ctx = null };
-    defer cmm.freeArr(&scores_use);
-    var sg_raw: Array = .{ .ctx = null };
-    defer cmm.freeArr(&sg_raw);
+    var inds_use: Array = .{};
+    defer own.drop(&inds_use);
+    var scores_use: Array = .{};
+    defer own.drop(&scores_use);
+    var sg_raw: Array = .{};
+    defer own.drop(&sg_raw);
 
     const can_fused_router = moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
         x_2d.ctx != null and
@@ -2240,8 +2238,8 @@ fn forwardAtLayer(
         sg_raw = rt_pf.sg_logit;
     } else {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
-        const r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
-        defer _ = mlx.mlx_array_free(r_logits);
+        var r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+        defer own.drop(&r_logits);
         const rgate: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
             .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
             .hint8, .q4 => null,
@@ -2276,7 +2274,7 @@ fn forwardAtLayer(
         out_dt;
 
     var sg_logit_2d = mlx.mlx_array_new();
-    defer cmm.freeArr(&sg_logit_2d);
+    defer own.drop(&sg_logit_2d);
     const sg_for_fuse: Array = if (use_fused_add_shared and mlx.mlx_array_ndim(sg_raw) == 1)
         sg_raw
     else blk_sg2: {
@@ -2309,20 +2307,20 @@ fn forwardAtLayer(
             break :blk_q4 try forwardRoutedQ4(x_2d, inds_use, scores_use, qw, k, inter, s);
         },
     };
-    defer cmm.freeArr(&routed_out);
+    defer own.drop(&routed_out);
 
     if (det5_defer.y_acc.ctx != null) {
         const d5_out = det5_defer;
         det5_defer = .{};
         const s_out = s_down;
-        s_down = .{ .ctx = null };
+        s_down = .{};
         const g_out = if (mlx.mlx_array_ndim(sg_raw) == 1) blk_sg_1d_d5: {
             const g = sg_raw;
-            sg_raw = .{ .ctx = null };
+            sg_raw = .{};
             break :blk_sg_1d_d5 g;
         } else blk_sg_2d_d5: {
             const g = sg_logit_2d;
-            sg_logit_2d = .{ .ctx = null };
+            sg_logit_2d = .{};
             break :blk_sg_2d_d5 g;
         };
         return .{ .deferred_det5 = .{
@@ -2334,16 +2332,16 @@ fn forwardAtLayer(
 
     if (defer_mode == .moe_f32 and !shared_fused and use_fused_add_shared and routed_dt == .float32 and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16) {
         const r_out = routed_out;
-        routed_out = .{ .ctx = null };
+        routed_out = .{};
         const s_out = s_down;
-        s_down = .{ .ctx = null };
+        s_down = .{};
         const g_out = if (mlx.mlx_array_ndim(sg_raw) == 1) blk_sg_1d: {
             const g = sg_raw;
-            sg_raw = .{ .ctx = null };
+            sg_raw = .{};
             break :blk_sg_1d g;
         } else blk_sg_2d: {
             const g = sg_logit_2d;
-            sg_logit_2d = .{ .ctx = null };
+            sg_logit_2d = .{};
             break :blk_sg_2d g;
         };
         return .{ .deferred = .{
@@ -2353,36 +2351,36 @@ fn forwardAtLayer(
         } };
     }
 
-    const tot_2d = if (shared_fused) blk_done: {
+    var tot_2d = if (shared_fused) blk_done: {
         var pass = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(pass);
+        defer own.drop(&pass);
         try mlx.check(mlx.mlx_array_set(&pass, routed_out));
-        break :blk_done pass;
+        break :blk_done own.take(&pass).unwrap();
     } else if (use_fused_add_shared)
         try tnx.hint8_moe_fused.moeAddSharedGate(routed_out, s_down, sg_for_fuse, m, k, out_dt, s)
     else blk_fb: {
-        var shared_out: Array = .{ .ctx = null };
-        defer cmm.freeArr(&shared_out);
+        var shared_out: Array = .{};
+        defer own.drop(&shared_out);
         if (try gates.fusedSigmoidGateMul(s, s_down, sg_for_fuse, 1)) |fast_sh| {
             shared_out = fast_sh;
         } else {
             var sg_sig = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sg_sig);
+            defer own.drop(&sg_sig);
             try mlx.check(mlx.mlx_sigmoid(&sg_sig, sg_for_fuse, s));
             shared_out = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_multiply(&shared_out, s_down, sg_sig, s));
         }
         var sum_2d = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(sum_2d);
+        defer own.drop(&sum_2d);
         try mlx.check(mlx.mlx_add(&sum_2d, routed_out, shared_out, s));
-        break :blk_fb sum_2d;
+        break :blk_fb own.take(&sum_2d).unwrap();
     };
-    defer _ = mlx.mlx_array_free(tot_2d);
+    defer own.drop(&tot_2d);
 
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
-    return .{ .merged = out };
+    return .{ .merged = own.take(&out).unwrap() };
 }
 
 test "qwen4_hint8: resolveH4lI8CacheMode respects env overrides and RAM budget thresholds" {
@@ -2590,59 +2588,59 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
     const mkBf = struct {
         fn run(seed: u64, sh: []const c_int, sc: f32, st: Stream) !Array {
             var rk = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(rk);
+            defer own.drop(&rk);
             try mlx.check(mlx.mlx_random_key(&rk, seed));
-            const lo = mlx.mlx_array_new_float(-sc);
-            defer _ = mlx.mlx_array_free(lo);
-            const hi = mlx.mlx_array_new_float(sc);
-            defer _ = mlx.mlx_array_free(hi);
+            var lo = mlx.mlx_array_new_float(-sc);
+            defer own.drop(&lo);
+            var hi = mlx.mlx_array_new_float(sc);
+            defer own.drop(&hi);
             var f = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f);
+            defer own.drop(&f);
             try mlx.check(mlx.mlx_random_uniform(&f, lo, hi, sh.ptr, sh.len, .float32, rk, st));
             var bf = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(bf);
+            defer own.drop(&bf);
             try mlx.check(mlx.mlx_astype(&bf, f, .bfloat16, st));
             try mlx.check(mlx.mlx_array_eval(bf));
-            return bf;
+            return own.take(&bf).unwrap();
         }
     }.run;
 
     for ([_]c_int{ 16, 256 }) |e_cnt| {
-        const wr_w = try mkBf(0x6301 + @as(u64, @intCast(e_cnt)), &[_]c_int{ 2048, e_cnt }, 0.2, s);
-        defer _ = mlx.mlx_array_free(wr_w);
-        const wsg_w = try mkBf(0x6302 + @as(u64, @intCast(e_cnt)), &[_]c_int{ 2048, 1 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(wsg_w);
+        var wr_w = try mkBf(0x6301 + @as(u64, @intCast(e_cnt)), &[_]c_int{ 2048, e_cnt }, 0.2, s);
+        defer own.drop(&wr_w);
+        var wsg_w = try mkBf(0x6302 + @as(u64, @intCast(e_cnt)), &[_]c_int{ 2048, 1 }, 0.2, s);
+        defer own.drop(&wsg_w);
         for ([_]c_int{ 1, 3, 5 }) |m_rows| {
-            const x_in = try mkBf(0x6310 + @as(u64, @intCast(m_rows * 100 + e_cnt)), &[_]c_int{ m_rows, 2048 }, 0.5, s);
-            defer _ = mlx.mlx_array_free(x_in);
+            var x_in = try mkBf(0x6310 + @as(u64, @intCast(m_rows * 100 + e_cnt)), &[_]c_int{ m_rows, 2048 }, 0.5, s);
+            defer own.drop(&x_in);
 
             const fus = try tnx.hint8_moe_fused.moeRouterTopKGate(x_in, wr_w, wsg_w, 8, .bfloat16, s);
             defer @constCast(&fus).deinit();
 
             var rl_ref = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(rl_ref);
+            defer own.drop(&rl_ref);
             try mlx.check(mlx.mlx_matmul(&rl_ref, x_in, wr_w, s));
-            const rt_ref = try routeTopK(rl_ref, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
-            defer _ = mlx.mlx_array_free(rt_ref.inds);
-            defer _ = mlx.mlx_array_free(rt_ref.scores);
+            var rt_ref = try routeTopK(rl_ref, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
+            defer own.drop(&rt_ref.inds);
+            defer own.drop(&rt_ref.scores);
             defer if (rt_ref.gate_logit.ctx != null) {
-                _ = mlx.mlx_array_free(rt_ref.gate_logit);
+                own.drop(&rt_ref.gate_logit);
             };
             var sg_ref = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sg_ref);
+            defer own.drop(&sg_ref);
             if (rt_ref.gate_logit.ctx != null) {
                 try mlx.check(mlx.mlx_array_set(&sg_ref, rt_ref.gate_logit));
             } else {
                 try mlx.check(mlx.mlx_matmul(&sg_ref, x_in, wsg_w, s));
             }
 
-            const inds_ref = try flattenIndsU32(rt_ref.inds, m_rows * 8, s);
-            defer _ = mlx.mlx_array_free(inds_ref);
+            var inds_ref = try flattenIndsU32(rt_ref.inds, m_rows * 8, s);
+            defer own.drop(&inds_ref);
             var ig_i32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ig_i32);
+            defer own.drop(&ig_i32);
             try mlx.check(mlx.mlx_astype(&ig_i32, fus.inds_u32, .int32, s));
             var ir_i32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ir_i32);
+            defer own.drop(&ir_i32);
             try mlx.check(mlx.mlx_astype(&ir_i32, inds_ref, .int32, s));
             try mlx.check(mlx.mlx_array_eval(ig_i32));
             try mlx.check(mlx.mlx_array_eval(ir_i32));
@@ -2651,13 +2649,13 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
             try std.testing.expectEqualSlices(i32, ir_p[0..@intCast(m_rows * 8)], ig_p[0..@intCast(m_rows * 8)]);
 
             var f_sc = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f_sc);
+            defer own.drop(&f_sc);
             try mlx.check(mlx.mlx_astype(&f_sc, fus.scores, .float32, s));
             var r_sc_flat = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(r_sc_flat);
+            defer own.drop(&r_sc_flat);
             try mlx.check(mlx.mlx_reshape(&r_sc_flat, rt_ref.scores, &[_]c_int{m_rows * 8}, 1, s));
             var r_sc = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(r_sc);
+            defer own.drop(&r_sc);
             try mlx.check(mlx.mlx_astype(&r_sc, r_sc_flat, .float32, s));
             try mlx.check(mlx.mlx_array_eval(f_sc));
             try mlx.check(mlx.mlx_array_eval(r_sc));
@@ -2691,13 +2689,13 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
                 defer @constCast(&w0).deinit();
                 try mlx.check(mlx.mlx_array_eval(w0.scores));
                 var rl0 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(rl0);
+                defer own.drop(&rl0);
                 try mlx.check(mlx.mlx_matmul(&rl0, x_in, wr_w, s));
-                const rt0 = try routeTopK(rl0, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
-                defer _ = mlx.mlx_array_free(rt0.inds);
-                defer _ = mlx.mlx_array_free(rt0.scores);
+                var rt0 = try routeTopK(rl0, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
+                defer own.drop(&rt0.inds);
+                defer own.drop(&rt0.scores);
                 defer if (rt0.gate_logit.ctx != null) {
-                    _ = mlx.mlx_array_free(rt0.gate_logit);
+                    own.drop(&rt0.gate_logit);
                 };
                 try mlx.check(mlx.mlx_array_eval(rt0.scores));
             }
@@ -2736,12 +2734,12 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
                 const tr0 = nowNs();
                 for (0..40) |li| {
                     var rl_r = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(rl_r);
+                    defer own.drop(&rl_r);
                     try mlx.check(mlx.mlx_matmul(&rl_r, x_in, wr_w, s));
-                    const rt_r = try routeTopK(rl_r, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
+                    var rt_r = try routeTopK(rl_r, 8, .bfloat16, .{ .x = x_in, .w = wsg_w }, s);
                     ref_sc[li] = rt_r.scores;
                     ref_inds[li] = try flattenIndsU32(rt_r.inds, m_rows * 8, s);
-                    _ = mlx.mlx_array_free(rt_r.inds);
+                    own.drop(&rt_r.inds);
                     if (rt_r.gate_logit.ctx != null) {
                         ref_sg[li] = rt_r.gate_logit;
                     } else {
@@ -2762,9 +2760,9 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
                 }
                 const tr2 = nowNs();
                 for (0..40) |li| {
-                    _ = mlx.mlx_array_free(ref_inds[li]);
-                    _ = mlx.mlx_array_free(ref_sc[li]);
-                    _ = mlx.mlx_array_free(ref_sg[li]);
+                    own.drop(&ref_inds[li]);
+                    own.drop(&ref_sc[li]);
+                    own.drop(&ref_sg[li]);
                 }
                 t_ref_b_ns += tr1 - tr0;
                 t_ref_e_ns += tr2 - tr1;

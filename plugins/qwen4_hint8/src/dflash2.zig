@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const mlx = kit.mlx;
 const log = kit.log;
 const tnx = @import("turbonax");
@@ -543,7 +544,7 @@ pub const DynConv = struct {
     kernel_projection: LinearWeight, // [2 * ksize * groups, hidden]
 
     pub fn deinit(self: *DynConv) void {
-        cmm.freeArr(&self.base_kernel);
+        own.drop(&self.base_kernel);
         self.kernel_projection.deinit();
     }
 
@@ -559,8 +560,8 @@ pub const CandidateSelector = struct {
 
     pub fn deinit(self: *CandidateSelector) void {
         self.hidden_projection.deinit();
-        cmm.freeArr(&self.predecessor_codebook);
-        cmm.freeArr(&self.successor_codebook);
+        own.drop(&self.predecessor_codebook);
+        own.drop(&self.successor_codebook);
     }
 
     pub fn residentBytes(self: *const CandidateSelector) u64 {
@@ -584,13 +585,13 @@ pub const Dflash2Layer = struct {
     mlp_conv: ?DynConv = null,
 
     pub fn deinit(self: *Dflash2Layer) void {
-        cmm.freeArr(&self.input_layernorm);
-        cmm.freeArr(&self.post_attention_layernorm);
+        own.drop(&self.input_layernorm);
+        own.drop(&self.post_attention_layernorm);
         self.qkv_proj.deinit();
         self.kv_proj.deinit();
         self.o_proj.deinit();
-        cmm.freeArr(&self.q_norm);
-        cmm.freeArr(&self.k_norm);
+        own.drop(&self.q_norm);
+        own.drop(&self.k_norm);
         if (self.attention_conv) |*ac| ac.deinit();
         self.gate_up_proj.deinit();
         self.mlp_down.deinit();
@@ -653,10 +654,10 @@ pub const Dflash2Weights = struct {
         var fc = try loadLinearWeight(arr_map, &eval_list, allocator, "fc", quant_bits, s);
         errdefer fc.deinit();
 
-        const hidden_norm = try loadBf16Tensor(arr_map, &eval_list, allocator, "hidden_norm.weight", s);
-        errdefer _ = mlx.mlx_array_free(hidden_norm);
-        const final_norm = try loadBf16Tensor(arr_map, &eval_list, allocator, "norm.weight", s);
-        errdefer _ = mlx.mlx_array_free(final_norm);
+        var hidden_norm = try loadBf16Tensor(arr_map, &eval_list, allocator, "hidden_norm.weight", s);
+        defer own.drop(&hidden_norm);
+        var final_norm = try loadBf16Tensor(arr_map, &eval_list, allocator, "norm.weight", s);
+        defer own.drop(&final_norm);
 
         const layers = try allocator.alloc(Dflash2Layer, cfg.num_hidden_layers);
         errdefer allocator.free(layers);
@@ -669,10 +670,10 @@ pub const Dflash2Weights = struct {
         var kb2: [256]u8 = undefined;
         var kb3: [256]u8 = undefined;
         for (0..cfg.num_hidden_layers) |li| {
-            const in_ln = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.input_layernorm.weight", .{li}), s);
-            errdefer _ = mlx.mlx_array_free(in_ln);
-            const post_ln = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.post_attention_layernorm.weight", .{li}), s);
-            errdefer _ = mlx.mlx_array_free(post_ln);
+            var in_ln = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.input_layernorm.weight", .{li}), s);
+            defer own.drop(&in_ln);
+            var post_ln = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.post_attention_layernorm.weight", .{li}), s);
+            defer own.drop(&post_ln);
 
             const q_p = try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.q_proj", .{li});
             const k_p = try std.fmt.bufPrint(&kb2, "layers.{d}.self_attn.k_proj", .{li});
@@ -684,10 +685,10 @@ pub const Dflash2Weights = struct {
             var op = try loadLinearWeight(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.o_proj", .{li}), quant_bits, s);
             errdefer op.deinit();
 
-            const qn = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.q_norm.weight", .{li}), s);
-            errdefer _ = mlx.mlx_array_free(qn);
-            const kn = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.k_norm.weight", .{li}), s);
-            errdefer _ = mlx.mlx_array_free(kn);
+            var qn = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.q_norm.weight", .{li}), s);
+            defer own.drop(&qn);
+            var kn = try loadBf16Tensor(arr_map, &eval_list, allocator, try std.fmt.bufPrint(&kb, "layers.{d}.self_attn.k_norm.weight", .{li}), s);
+            defer own.drop(&kn);
 
             const gp = try std.fmt.bufPrint(&kb, "layers.{d}.mlp.gate_proj", .{li});
             const up_p = try std.fmt.bufPrint(&kb2, "layers.{d}.mlp.up_proj", .{li});
@@ -706,13 +707,13 @@ pub const Dflash2Weights = struct {
             }
 
             layers[li] = .{
-                .input_layernorm = in_ln,
-                .post_attention_layernorm = post_ln,
+                .input_layernorm = own.take(&in_ln).unwrap(),
+                .post_attention_layernorm = own.take(&post_ln).unwrap(),
                 .qkv_proj = qkv_p,
                 .kv_proj = kv_p,
                 .o_proj = op,
-                .q_norm = qn,
-                .k_norm = kn,
+                .q_norm = own.take(&qn).unwrap(),
+                .k_norm = own.take(&kn).unwrap(),
                 .attention_conv = a_conv,
                 .gate_up_proj = gu_p,
                 .mlp_down = md,
@@ -726,10 +727,10 @@ pub const Dflash2Weights = struct {
         if (cfg.selector_rank > 0) {
             var hp = try loadLinearWeight(arr_map, &eval_list, allocator, "candidate_selector.hidden_projection", 16, s);
             errdefer hp.deinit();
-            const pred = try loadBf16TensorEither(arr_map, &eval_list, allocator, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight", s);
-            errdefer _ = mlx.mlx_array_free(pred);
-            const succ = try loadBf16TensorEither(arr_map, &eval_list, allocator, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight", s);
-            errdefer _ = mlx.mlx_array_free(succ);
+            var pred = try loadBf16TensorEither(arr_map, &eval_list, allocator, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight", s);
+            defer own.drop(&pred);
+            var succ = try loadBf16TensorEither(arr_map, &eval_list, allocator, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight", s);
+            defer own.drop(&succ);
 
             const psh = mlx.getShape(pred);
             const ssh = mlx.getShape(succ);
@@ -738,8 +739,8 @@ pub const Dflash2Weights = struct {
             }
             selector = .{
                 .hidden_projection = hp,
-                .predecessor_codebook = pred,
-                .successor_codebook = succ,
+                .predecessor_codebook = own.take(&pred).unwrap(),
+                .successor_codebook = own.take(&succ).unwrap(),
             };
         }
 
@@ -756,8 +757,8 @@ pub const Dflash2Weights = struct {
             .config = cfg,
             .s = s,
             .fc = fc,
-            .hidden_norm = hidden_norm,
-            .norm = final_norm,
+            .hidden_norm = own.take(&hidden_norm).unwrap(),
+            .norm = own.take(&final_norm).unwrap(),
             .layers = layers,
             .selector = selector,
             .quant_bits = quant_bits,
@@ -811,8 +812,8 @@ pub const Dflash2Weights = struct {
 
     pub fn deinit(self: *Dflash2Weights) void {
         self.fc.deinit();
-        cmm.freeArr(&self.hidden_norm);
-        cmm.freeArr(&self.norm);
+        own.drop(&self.hidden_norm);
+        own.drop(&self.norm);
         for (self.layers) |*lw| lw.deinit();
         self.allocator.free(self.layers);
         if (self.selector) |*sel| sel.deinit();
@@ -858,25 +859,25 @@ fn mapGet(map: *const Weights, key: []const u8) ?Array {
     const held = map.get(key) orelse return null;
     if (held.ctx == null) return null;
     var val = mlx.mlx_array_new();
+    defer own.drop(&val);
     if (mlx.mlx_array_set(&val, held) != 0) {
-        _ = mlx.mlx_array_free(val);
         return null;
     }
-    return val;
+    return own.take(&val).unwrap();
 }
 
 fn ensureBf16Contiguous(raw: Array, s: Stream) !Array {
     var bf = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(bf);
+    defer own.drop(&bf);
     if (mlx.mlx_array_dtype(raw) == .bfloat16) {
         try mlx.check(mlx.mlx_contiguous(&bf, raw, false, s));
     } else {
         var cast = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cast);
+        defer own.drop(&cast);
         try mlx.check(mlx.mlx_astype(&cast, raw, .bfloat16, s));
         try mlx.check(mlx.mlx_contiguous(&bf, cast, false, s));
     }
-    return bf;
+    return own.take(&bf).unwrap();
 }
 
 fn loadBf16Tensor(
@@ -886,15 +887,15 @@ fn loadBf16Tensor(
     key: []const u8,
     s: Stream,
 ) !Array {
-    const raw = mapGet(map, key) orelse {
+    var raw = mapGet(map, key) orelse {
         log.err("[qwen4_hint8/dflash2] missing tensor: {s}\n", .{key});
         return error.MissingDflash2Weight;
     };
-    defer _ = mlx.mlx_array_free(raw);
-    const out = try ensureBf16Contiguous(raw, s);
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&raw);
+    var out = try ensureBf16Contiguous(raw, s);
+    defer own.drop(&out);
     try eval_list.append(allocator, out);
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn loadBf16TensorEither(
@@ -905,12 +906,13 @@ fn loadBf16TensorEither(
     alt: []const u8,
     s: Stream,
 ) !Array {
-    if (mapGet(map, key)) |raw| {
-        defer _ = mlx.mlx_array_free(raw);
-        const out = try ensureBf16Contiguous(raw, s);
-        errdefer _ = mlx.mlx_array_free(out);
+    if (mapGet(map, key)) |raw_res| {
+        var raw = raw_res;
+        defer own.drop(&raw);
+        var out = try ensureBf16Contiguous(raw, s);
+        defer own.drop(&out);
         try eval_list.append(allocator, out);
-        return out;
+        return own.take(&out).unwrap();
     }
     return loadBf16Tensor(map, eval_list, allocator, alt, s);
 }
@@ -954,13 +956,13 @@ fn quantizeOrTranspose(
     }
 
     var wt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wt);
+    defer own.drop(&wt);
     try mlx.check(mlx.mlx_transpose(&wt, bf, s));
     var wt_c = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(wt_c);
+    defer own.drop(&wt_c);
     try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, s));
     try eval_list.append(allocator, wt_c);
-    return .{ .bf16 = wt_c };
+    return .{ .bf16 = own.take(&wt_c).unwrap() };
 }
 
 fn loadLinearWeight(
@@ -973,14 +975,14 @@ fn loadLinearWeight(
 ) !LinearWeight {
     var kb: [320]u8 = undefined;
     const wkey = try std.fmt.bufPrint(&kb, "{s}.weight", .{prefix});
-    const raw = mapGet(map, wkey) orelse {
+    var raw = mapGet(map, wkey) orelse {
         log.err("[qwen4_hint8/dflash2] missing linear weight: {s}\n", .{wkey});
         return error.MissingDflash2Weight;
     };
-    defer _ = mlx.mlx_array_free(raw);
+    defer own.drop(&raw);
 
-    const bf = try ensureBf16Contiguous(raw, s);
-    defer _ = mlx.mlx_array_free(bf);
+    var bf = try ensureBf16Contiguous(raw, s);
+    defer own.drop(&bf);
     return try quantizeOrTranspose(bf, eval_list, allocator, quant_bits, s);
 }
 
@@ -993,27 +995,27 @@ fn loadFusedLinearWeight(
     s: Stream,
 ) !LinearWeight {
     std.debug.assert(prefixes.len >= 2 and prefixes.len <= 4);
-    var bfs: [4]Array = @splat(.{ .ctx = null });
-    defer for (bfs[0..prefixes.len]) |arr| {
-        if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+    var bfs: [4]Array = @splat(.{});
+    defer for (bfs[0..prefixes.len]) |*arr| {
+        if (arr.ctx != null) own.drop(arr);
     };
     var kb: [320]u8 = undefined;
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     for (prefixes, 0..) |prefix, idx| {
         const wkey = try std.fmt.bufPrint(&kb, "{s}.weight", .{prefix});
-        const raw = mapGet(map, wkey) orelse {
+        var raw = mapGet(map, wkey) orelse {
             log.err("[qwen4_hint8/dflash2] missing linear weight: {s}\n", .{wkey});
             return error.MissingDflash2Weight;
         };
-        defer _ = mlx.mlx_array_free(raw);
+        defer own.drop(&raw);
         bfs[idx] = try ensureBf16Contiguous(raw, s);
         const sh = mlx.getShape(bfs[idx]);
         if (sh.len != 2) return error.InvalidDflash2WeightShape;
         _ = mlx.mlx_vector_array_append_value(vec, bfs[idx]);
     }
     var cat_bf = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat_bf);
+    defer own.drop(&cat_bf);
     try mlx.check(mlx.mlx_concatenate_axis(&cat_bf, vec, 0, s));
     return try quantizeOrTranspose(cat_bf, eval_list, allocator, quant_bits, s);
 }
@@ -1031,19 +1033,20 @@ fn loadDynConv(
     var ab: [320]u8 = undefined;
     const base_k = try std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".base_kernel", .{layer_idx});
     const alt_k = try std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".weight", .{layer_idx});
-    const base = try loadBf16TensorEither(map, eval_list, allocator, base_k, alt_k, s);
-    errdefer _ = mlx.mlx_array_free(base);
+    var base = try loadBf16TensorEither(map, eval_list, allocator, base_k, alt_k, s);
+    defer own.drop(&base);
 
     const proj_k = try std.fmt.bufPrint(&kb, "layers.{d}." ++ conv_name ++ ".kernel_projection", .{layer_idx});
     var proj_wkey_buf: [320]u8 = undefined;
     const proj_wkey = try std.fmt.bufPrint(&proj_wkey_buf, "{s}.weight", .{proj_k});
     const proj_prefix = if (mapGet(map, proj_wkey)) |probe| blk: {
-        _ = mlx.mlx_array_free(probe);
+        var p = probe;
+        own.drop(&p);
         break :blk proj_k;
     } else try std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".gate_proj", .{layer_idx});
 
     const proj = try loadLinearWeight(map, eval_list, allocator, proj_prefix, quant_bits, s);
-    return .{ .base_kernel = base, .kernel_projection = proj };
+    return .{ .base_kernel = own.take(&base).unwrap(), .kernel_projection = proj };
 }
 
 // ── Trunk Residual Stream Tap ──
@@ -1073,22 +1076,22 @@ pub fn tapHidden(
     switch (mode) {
         .s0 => {
             var sl = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sl);
+            defer own.drop(&sl);
             try mlx.check(mlx.mlx_slice(&sl, h_stream, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, hidden_i }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            return sl;
+            return own.take(&sl).unwrap();
         },
         .mean, .sum, .attn_mix, .mlp_mix => {
             var h4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(h4);
+            defer own.drop(&h4);
             try mlx.check(mlx.mlx_reshape(&h4, h_stream, &[_]c_int{ batch, seq_len, hc_cnt, hidden_i }, 4, s));
             var reduced = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(reduced);
+            defer own.drop(&reduced);
             if (mode == .sum) {
                 try mlx.check(mlx.mlx_sum_axis(&reduced, h4, 2, false, s));
             } else {
                 try mlx.check(mlx.mlx_mean_axis(&reduced, h4, 2, false, s));
             }
-            return reduced;
+            return own.take(&reduced).unwrap();
         },
         .mixed => {
             if (mixer) |mx| {
@@ -1096,7 +1099,7 @@ pub fn tapHidden(
                     var read = try hc.hcRead(c, mx, h_stream, ones_h, batch, seq_len, s);
                     defer read.deinit();
                     const mixed = read.mixed;
-                    read.mixed = .{ .ctx = null };
+                    read.mixed = .{};
                     return mixed;
                 }
             }
@@ -1109,12 +1112,12 @@ pub fn tapHidden(
 // ── Per-Slot Context KV Cache & State ──
 
 pub const LayerKv = struct {
-    k_buf: Array = .{ .ctx = null },
-    v_buf: Array = .{ .ctx = null },
+    k_buf: own.Slot = .{},
+    v_buf: own.Slot = .{},
 
     pub fn reset(self: *LayerKv) void {
-        cmm.freeArr(&self.k_buf);
-        cmm.freeArr(&self.v_buf);
+        self.k_buf.deinit();
+        self.v_buf.deinit();
     }
 };
 
@@ -1166,17 +1169,17 @@ pub const Dflash2State = struct {
 
     pub fn appendEvalArrays(self: *const Dflash2State, vec: mlx.mlx_vector_array) void {
         for (self.layers) |*lkv| {
-            if (lkv.k_buf.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, lkv.k_buf);
-            if (lkv.v_buf.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, lkv.v_buf);
+            if (lkv.k_buf.get().ctx != null) _ = mlx.mlx_vector_array_append_value(vec, lkv.k_buf.get());
+            if (lkv.v_buf.get().ctx != null) _ = mlx.mlx_vector_array_append_value(vec, lkv.v_buf.get());
         }
     }
 
     fn layerView(self: *const Dflash2State, layer_idx: usize, skip: usize, s: Stream) !struct { k: Array, v: Array } {
-        if (self.ctx_len <= skip or self.layers[layer_idx].k_buf.ctx == null or self.cap == 0) {
-            return .{ .k = .{ .ctx = null }, .v = .{ .ctx = null } };
+        if (self.ctx_len <= skip or self.layers[layer_idx].k_buf.get().ctx == null or self.cap == 0) {
+            return .{ .k = .{}, .v = .{} };
         }
         const lkv = &self.layers[layer_idx];
-        const ksh = mlx.getShape(lkv.k_buf);
+        const ksh = mlx.getShape(lkv.k_buf.get());
         const start_u: usize = (self.head + skip) % self.cap;
         const len_u: usize = self.ctx_len - skip;
         const st4 = [_]c_int{ 1, 1, 1, 1 };
@@ -1188,13 +1191,13 @@ pub const Dflash2State = struct {
             const stop4 = [_]c_int{ ksh[0], ksh[1], hi, ksh[3] };
 
             var kv = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(kv);
-            try mlx.check(mlx.mlx_slice(&kv, lkv.k_buf, &start4, 4, &stop4, 4, &st4, 4, s));
+            defer own.drop(&kv);
+            try mlx.check(mlx.mlx_slice(&kv, lkv.k_buf.get(), &start4, 4, &stop4, 4, &st4, 4, s));
 
             var vv = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(vv);
-            try mlx.check(mlx.mlx_slice(&vv, lkv.v_buf, &start4, 4, &stop4, 4, &st4, 4, s));
-            return .{ .k = kv, .v = vv };
+            defer own.drop(&vv);
+            try mlx.check(mlx.mlx_slice(&vv, lkv.v_buf.get(), &start4, 4, &stop4, 4, &st4, 4, s));
+            return .{ .k = own.take(&kv).unwrap(), .v = own.take(&vv).unwrap() };
         }
 
         const first_u: usize = self.cap - start_u;
@@ -1204,13 +1207,13 @@ pub const Dflash2State = struct {
         const e_hi: c_int = @intCast(second_u);
 
         var k1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k1);
-        try mlx.check(mlx.mlx_slice(&k1, lkv.k_buf, &[_]c_int{ 0, 0, s_lo, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], s_hi, ksh[3] }, 4, &st4, 4, s));
+        defer own.drop(&k1);
+        try mlx.check(mlx.mlx_slice(&k1, lkv.k_buf.get(), &[_]c_int{ 0, 0, s_lo, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], s_hi, ksh[3] }, 4, &st4, 4, s));
         var k2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k2);
-        try mlx.check(mlx.mlx_slice(&k2, lkv.k_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], e_hi, ksh[3] }, 4, &st4, 4, s));
+        defer own.drop(&k2);
+        try mlx.check(mlx.mlx_slice(&k2, lkv.k_buf.get(), &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], e_hi, ksh[3] }, 4, &st4, 4, s));
         var kv = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(kv);
+        defer own.drop(&kv);
         {
             const k_pair = [_]Array{ k1, k2 };
             const k_vec = mlx.mlx_vector_array_new_data(&k_pair, 2);
@@ -1219,20 +1222,20 @@ pub const Dflash2State = struct {
         }
 
         var v1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v1);
-        try mlx.check(mlx.mlx_slice(&v1, lkv.v_buf, &[_]c_int{ 0, 0, s_lo, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], s_hi, ksh[3] }, 4, &st4, 4, s));
+        defer own.drop(&v1);
+        try mlx.check(mlx.mlx_slice(&v1, lkv.v_buf.get(), &[_]c_int{ 0, 0, s_lo, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], s_hi, ksh[3] }, 4, &st4, 4, s));
         var v2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v2);
-        try mlx.check(mlx.mlx_slice(&v2, lkv.v_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], e_hi, ksh[3] }, 4, &st4, 4, s));
+        defer own.drop(&v2);
+        try mlx.check(mlx.mlx_slice(&v2, lkv.v_buf.get(), &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ ksh[0], ksh[1], e_hi, ksh[3] }, 4, &st4, 4, s));
         var vv = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(vv);
+        defer own.drop(&vv);
         {
             const v_pair = [_]Array{ v1, v2 };
             const v_vec = mlx.mlx_vector_array_new_data(&v_pair, 2);
             defer _ = mlx.mlx_vector_array_free(v_vec);
             try mlx.check(mlx.mlx_concatenate_axis(&vv, v_vec, 2, s));
         }
-        return .{ .k = kv, .v = vv };
+        return .{ .k = own.take(&kv).unwrap(), .v = own.take(&vv).unwrap() };
     }
 
     /// Encode `captures` (`[1, S, hidden]` x `num_target_layers`) through `fc -> hidden_norm`,
@@ -1299,9 +1302,9 @@ pub const Dflash2State = struct {
         const trim_off: usize = if (cap_n == write_n) 0 else full_trim_off;
         const rope_first_pos: usize = first_pos + full_trim_off;
 
-        var trimmed_caps: [max_target_layers]Array = @splat(.{ .ctx = null });
-        defer for (trimmed_caps[0..captures.len]) |ta| {
-            if (ta.ctx != null) _ = mlx.mlx_array_free(ta);
+        var trimmed_caps: [max_target_layers]Array = @splat(.{});
+        defer for (trimmed_caps[0..captures.len]) |*ta| {
+            if (ta.ctx != null) own.drop(ta);
         };
         if (trim_off > 0) {
             const st3 = [_]c_int{ 1, 1, 1 };
@@ -1309,14 +1312,14 @@ pub const Dflash2State = struct {
             const t_hi: c_int = @intCast(cap_n);
             for (captures, 0..) |cap_arr, ci| {
                 var sl = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(sl);
+                defer own.drop(&sl);
                 try mlx.check(mlx.mlx_slice(&sl, cap_arr, &[_]c_int{ 0, t_lo, 0 }, 3, &[_]c_int{ 1, t_hi, csh[2] }, 3, &st3, 3, s));
-                trimmed_caps[ci] = sl;
+                trimmed_caps[ci] = own.take(&sl).unwrap();
             }
         }
 
         var cat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cat);
+        defer own.drop(&cat);
         {
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
@@ -1327,12 +1330,12 @@ pub const Dflash2State = struct {
             }
             try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
         }
-        const cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
-        defer _ = mlx.mlx_array_free(cat_bf);
-        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
-        defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(enc);
+        var cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
+        defer own.drop(&cat_bf);
+        var projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+        defer own.drop(&projected);
+        var enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        defer own.drop(&enc);
 
         const kv_h: c_int = @intCast(cfg.num_key_value_heads);
         const hd: c_int = @intCast(cfg.head_dim);
@@ -1376,13 +1379,10 @@ pub const Dflash2State = struct {
             }
         }
 
-        const staged = try self.allocator.alloc(LayerKv, w.layers.len);
+        var staged = try self.allocator.alloc(LayerKv, w.layers.len);
         @memset(staged, LayerKv{});
         defer {
-            for (staged) |*sl| {
-                cmm.freeArr(&sl.k_buf);
-                cmm.freeArr(&sl.v_buf);
-            }
+            for (staged) |*sl| sl.reset();
             self.allocator.free(staged);
         }
 
@@ -1390,12 +1390,12 @@ pub const Dflash2State = struct {
         const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
         const use_fused_ctx_kv = fusedCtxKvEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         for (w.layers, 0..) |*lw, li| {
-            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
-            defer _ = mlx.mlx_array_free(kv_proj_out);
-            var k_full: Array = .{ .ctx = null };
-            defer cmm.freeArr(&k_full);
-            var v_full: Array = .{ .ctx = null };
-            defer cmm.freeArr(&v_full);
+            var kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+            defer own.drop(&kv_proj_out);
+            var k_full: Array = .{};
+            defer own.drop(&k_full);
+            var v_full: Array = .{};
+            defer own.drop(&v_full);
             const used_fused = use_fused_ctx_kv and lw.k_norm.ctx != null;
             if (used_fused) {
                 const kv_fused = try dflashKvNormRopeFused(
@@ -1412,10 +1412,10 @@ pub const Dflash2State = struct {
                 k_full = kv_fused.k;
                 v_full = kv_fused.v;
             } else {
-                const k_raw = try sliceLastAxis(kv_proj_out, 0, kv_dim, s);
-                defer _ = mlx.mlx_array_free(k_raw);
-                const v_raw = try sliceLastAxis(kv_proj_out, kv_dim, 2 * kv_dim, s);
-                defer _ = mlx.mlx_array_free(v_raw);
+                var k_raw = try sliceLastAxis(kv_proj_out, 0, kv_dim, s);
+                defer own.drop(&k_raw);
+                var v_raw = try sliceLastAxis(kv_proj_out, kv_dim, 2 * kv_dim, s);
+                defer own.drop(&v_raw);
 
                 k_full = try normAndRopeHeads(
                     k_raw,
@@ -1446,97 +1446,87 @@ pub const Dflash2State = struct {
             const lkv = &self.layers[li];
             if (full_replace) {
                 if (used_fused) {
-                    staged[li].k_buf = k_full;
-                    staged[li].v_buf = v_full;
-                    k_full = .{ .ctx = null };
-                    v_full = .{ .ctx = null };
+                    staged[li].k_buf.set(own.take(&k_full));
+                    staged[li].v_buf.set(own.take(&v_full));
                 } else {
                     const buf_shape = [_]c_int{ 1, kv_h, @intCast(next_cap), hd };
                     var nk = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk);
+                    defer own.drop(&nk);
                     try mlx.check(mlx.mlx_zeros(&nk, &buf_shape, 4, dt, s));
                     var nv = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv);
+                    defer own.drop(&nv);
                     try mlx.check(mlx.mlx_zeros(&nv, &buf_shape, 4, dt, s));
                     const w_c: c_int = @intCast(write_n);
                     var nk_fin = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk_fin);
+                    defer own.drop(&nk_fin);
                     try mlx.check(mlx.mlx_slice_update(&nk_fin, nk, k_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, w_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nk);
+                    own.drop(&nk);
                     var nv_fin = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv_fin);
+                    defer own.drop(&nv_fin);
                     try mlx.check(mlx.mlx_slice_update(&nv_fin, nv, v_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, w_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nv);
-                    staged[li].k_buf = nk_fin;
-                    staged[li].v_buf = nv_fin;
-                    nk_fin = .{ .ctx = null };
-                    nv_fin = .{ .ctx = null };
+                    own.drop(&nv);
+                    staged[li].k_buf.set(own.take(&nk_fin));
+                    staged[li].v_buf.set(own.take(&nv_fin));
                 }
-            } else if (need_realloc or lkv.k_buf.ctx == null) {
+            } else if (need_realloc or lkv.k_buf.get().ctx == null) {
                 const buf_shape = [_]c_int{ 1, kv_h, @intCast(next_cap), hd };
                 var nk = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nk);
+                defer own.drop(&nk);
                 try mlx.check(mlx.mlx_zeros(&nk, &buf_shape, 4, dt, s));
                 var nv = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nv);
+                defer own.drop(&nv);
                 try mlx.check(mlx.mlx_zeros(&nv, &buf_shape, 4, dt, s));
 
-                if (old_keep > 0 and lkv.k_buf.ctx != null) {
-                    const prev = try self.layerView(li, drop, s);
+                if (old_keep > 0 and lkv.k_buf.get().ctx != null) {
+                    var prev = try self.layerView(li, drop, s);
                     defer if (prev.k.ctx != null) {
-                        _ = mlx.mlx_array_free(prev.k);
+                        own.drop(&prev.k);
                     };
                     defer if (prev.v.ctx != null) {
-                        _ = mlx.mlx_array_free(prev.v);
+                        own.drop(&prev.v);
                     };
                     const keep_c: c_int = @intCast(old_keep);
 
                     var nk2 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk2);
+                    defer own.drop(&nk2);
                     try mlx.check(mlx.mlx_slice_update(&nk2, nk, prev.k, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, keep_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nk);
-                    nk = nk2;
-                    nk2 = .{ .ctx = null };
+                    own.drop(&nk);
+                    nk = own.take(&nk2).unwrap();
 
                     var nv2 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv2);
+                    defer own.drop(&nv2);
                     try mlx.check(mlx.mlx_slice_update(&nv2, nv, prev.v, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, keep_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nv);
-                    nv = nv2;
-                    nv2 = .{ .ctx = null };
+                    own.drop(&nv);
+                    nv = own.take(&nv2).unwrap();
                 }
 
                 const dst_lo: c_int = @intCast(old_keep);
                 const dst_hi: c_int = @intCast(old_keep + write_n);
                 var nk_fin = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nk_fin);
+                defer own.drop(&nk_fin);
                 try mlx.check(mlx.mlx_slice_update(&nk_fin, nk, k_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-                cmm.freeArr(&nk);
+                own.drop(&nk);
 
                 var nv_fin = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nv_fin);
+                defer own.drop(&nv_fin);
                 try mlx.check(mlx.mlx_slice_update(&nv_fin, nv, v_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-                cmm.freeArr(&nv);
+                own.drop(&nv);
 
-                staged[li].k_buf = nk_fin;
-                staged[li].v_buf = nv_fin;
-                nk_fin = .{ .ctx = null };
-                nv_fin = .{ .ctx = null };
+                staged[li].k_buf.set(own.take(&nk_fin));
+                staged[li].v_buf.set(own.take(&nv_fin));
             } else {
                 const write_start: usize = (self.head + self.ctx_len) % self.cap;
                 if (write_start + write_n <= self.cap) {
                     const dst_lo: c_int = @intCast(write_start);
                     const dst_hi: c_int = @intCast(write_start + write_n);
                     var nk = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk);
-                    try mlx.check(mlx.mlx_slice_update(&nk, lkv.k_buf, k_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                    defer own.drop(&nk);
+                    try mlx.check(mlx.mlx_slice_update(&nk, lkv.k_buf.get(), k_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
                     var nv = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv);
-                    try mlx.check(mlx.mlx_slice_update(&nv, lkv.v_buf, v_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-                    staged[li].k_buf = nk;
-                    staged[li].v_buf = nv;
-                    nk = .{ .ctx = null };
-                    nv = .{ .ctx = null };
+                    defer own.drop(&nv);
+                    try mlx.check(mlx.mlx_slice_update(&nv, lkv.v_buf.get(), v_full, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 1, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                    staged[li].k_buf.set(own.take(&nk));
+                    staged[li].v_buf.set(own.take(&nv));
                 } else {
                     const first_u: usize = self.cap - write_start;
                     const first_c: c_int = @intCast(first_u);
@@ -1546,48 +1536,42 @@ pub const Dflash2State = struct {
                     const sec_c: c_int = @intCast(write_n - first_u);
 
                     var k_p1 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(k_p1);
+                    defer own.drop(&k_p1);
                     try mlx.check(mlx.mlx_slice(&k_p1, k_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, first_c, hd }, 4, &st4, 4, s));
                     var k_p2 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(k_p2);
+                    defer own.drop(&k_p2);
                     try mlx.check(mlx.mlx_slice(&k_p2, k_full, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 1, kv_h, wn_c, hd }, 4, &st4, 4, s));
                     var nk1 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk1);
-                    try mlx.check(mlx.mlx_slice_update(&nk1, lkv.k_buf, k_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
+                    defer own.drop(&nk1);
+                    try mlx.check(mlx.mlx_slice_update(&nk1, lkv.k_buf.get(), k_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
                     var nk2 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nk2);
+                    defer own.drop(&nk2);
                     try mlx.check(mlx.mlx_slice_update(&nk2, nk1, k_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, sec_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nk1);
+                    own.drop(&nk1);
 
                     var v_p1 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(v_p1);
+                    defer own.drop(&v_p1);
                     try mlx.check(mlx.mlx_slice(&v_p1, v_full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, first_c, hd }, 4, &st4, 4, s));
                     var v_p2 = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(v_p2);
+                    defer own.drop(&v_p2);
                     try mlx.check(mlx.mlx_slice(&v_p2, v_full, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 1, kv_h, wn_c, hd }, 4, &st4, 4, s));
                     var nv1 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv1);
-                    try mlx.check(mlx.mlx_slice_update(&nv1, lkv.v_buf, v_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
+                    defer own.drop(&nv1);
+                    try mlx.check(mlx.mlx_slice_update(&nv1, lkv.v_buf.get(), v_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
                     var nv2 = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&nv2);
+                    defer own.drop(&nv2);
                     try mlx.check(mlx.mlx_slice_update(&nv2, nv1, v_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, sec_c, hd }, 4, &st4, 4, s));
-                    cmm.freeArr(&nv1);
+                    own.drop(&nv1);
 
-                    staged[li].k_buf = nk2;
-                    staged[li].v_buf = nv2;
-                    nk2 = .{ .ctx = null };
-                    nv2 = .{ .ctx = null };
+                    staged[li].k_buf.set(own.take(&nk2));
+                    staged[li].v_buf.set(own.take(&nv2));
                 }
             }
         }
 
         for (w.layers, 0..) |_, li| {
-            cmm.freeArr(&self.layers[li].k_buf);
-            cmm.freeArr(&self.layers[li].v_buf);
-            self.layers[li].k_buf = staged[li].k_buf;
-            self.layers[li].v_buf = staged[li].v_buf;
-            staged[li].k_buf = .{ .ctx = null };
-            staged[li].v_buf = .{ .ctx = null };
+            self.layers[li].k_buf.set(staged[li].k_buf.take());
+            self.layers[li].v_buf.set(staged[li].v_buf.take());
         }
         self.cap = next_cap;
         self.head = next_head;
@@ -1624,8 +1608,8 @@ pub const Dflash2State = struct {
         const anchor_pos = self.absLen();
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
         const perm_back = [_]c_int{ 0, 2, 1, 3 };
-        const none_mask = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(none_mask);
+        var none_mask = mlx.mlx_array_new();
+        defer own.drop(&none_mask);
 
         // 1. Raw trunk embedding lookup for `[anchor_token, mask_token x (q_len - 1)]`.
         var blk_ids: [max_block_size]i32 = undefined;
@@ -1633,17 +1617,17 @@ pub const Dflash2State = struct {
         for (1..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
 
         var x = blk_emb: {
-            const ids_arr = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
-            defer _ = mlx.mlx_array_free(ids_arr);
+            var ids_arr = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
+            defer own.drop(&ids_arr);
             var emb = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(emb);
+            defer own.drop(&emb);
             try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
             var emb3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(emb3);
+            defer own.drop(&emb3);
             try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
             break :blk_emb try toDtypeLike(emb3, w.hidden_norm, s);
         };
-        defer cmm.freeArr(&x);
+        defer own.drop(&x);
 
         // Hoist sliding-window skip and attention mask once across all 5 draft layers.
         const use_fused_conv = fusedConvEnabled();
@@ -1668,25 +1652,25 @@ pub const Dflash2State = struct {
         else
             0;
         const eff_ctx_len = self.ctx_len - skip;
-        const hoisted_has_ctx = eff_ctx_len > 0 and self.layers[0].k_buf.ctx != null;
+        const hoisted_has_ctx = eff_ctx_len > 0 and self.layers[0].k_buf.get().ctx != null;
         const hoisted_ctx_start: usize = if (hoisted_has_ctx) (self.head + skip) % self.cap else 0;
         const hoisted_ctx_len: usize = if (hoisted_has_ctx) eff_ctx_len else 0;
         const hoisted_cap: c_int = @intCast(self.cap);
         const hoisted_hkv: c_int = @intCast(cfg.num_key_value_heads);
         const hoisted_splits_cfg: c_int = attnSplitsCfg();
-        const hoisted_attn = if (use_fused_attn)
+        var hoisted_attn = if (use_fused_attn)
             computeAttnSplitsAndMeta(hoisted_ctx_start, hoisted_ctx_len, hoisted_cap, q_len_c, hoisted_hkv, cfg.sliding_window, hoisted_splits_cfg)
         else
-            AttnMetaAndSplits{ .meta_arr = .{ .ctx = null }, .kps = 32, .splits = 1 };
+            AttnMetaAndSplits{ .meta_arr = .{}, .kps = 32, .splits = 1 };
         defer if (hoisted_attn.meta_arr.ctx != null) {
-            _ = mlx.mlx_array_free(hoisted_attn.meta_arr);
+            own.drop(&hoisted_attn.meta_arr);
         };
-        const mask_opt: ?Array = if (use_fused_attn)
+        var mask_opt: ?Array = if (use_fused_attn)
             null
         else
             try buildBlockMask(self.base_pos + skip, eff_ctx_len, anchor_pos, q_len, cfg.sliding_window, is_causal, s);
-        defer if (mask_opt) |m_arr| {
-            _ = mlx.mlx_array_free(m_arr);
+        defer if (mask_opt) |*m_arr| {
+            own.drop(m_arr);
         };
 
         // 2. 5-layer DFlash2 transformer block forward.
@@ -1697,8 +1681,8 @@ pub const Dflash2State = struct {
                 try mlx.check(mlx.mlx_array_eval(x));
                 lp_t = df2NowNs();
             }
-            const normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(normed);
+            var normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+            defer own.drop(&normed);
             if (do_lp) prof_l0.?.norm_ns += df2Mark(&[_]Array{normed}, &lp_t);
 
             var attn_prep: ?ConvPrep = if (lw.attention_conv) |*cv| blk_ap: {
@@ -1710,22 +1694,22 @@ pub const Dflash2State = struct {
                 break :blk_ap try convPrepare(cv, normed, cfg.conv_kernel_size, cfg.conv_group_size, s);
             } else null;
             defer if (attn_prep) |*cp| {
-                _ = mlx.mlx_array_free(cp.hidden);
-                _ = mlx.mlx_array_free(cp.finish_dyn);
+                own.drop(&cp.hidden);
+                own.drop(&cp.finish_dyn);
             };
             const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
             if (do_lp and attn_prep != null) prof_l0.?.conv_ns += df2Mark(&[_]Array{ attn_in, attn_prep.?.finish_dyn }, &lp_t);
 
-            const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
-            defer _ = mlx.mlx_array_free(qkv);
+            var qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+            defer own.drop(&qkv);
             if (do_lp) prof_l0.?.qkv_ns += df2Mark(&[_]Array{qkv}, &lp_t);
 
-            var q: Array = .{ .ctx = null };
-            defer cmm.freeArr(&q);
-            var bk: Array = .{ .ctx = null };
-            defer cmm.freeArr(&bk);
-            var bv: Array = .{ .ctx = null };
-            defer cmm.freeArr(&bv);
+            var q: Array = .{};
+            defer own.drop(&q);
+            var bk: Array = .{};
+            defer own.drop(&bk);
+            var bv: Array = .{};
+            defer own.drop(&bv);
 
             const can_fused_qkv = use_fused_qkv_rope and lw.q_norm.ctx != null and lw.k_norm.ctx != null;
             if (can_fused_qkv) {
@@ -1746,12 +1730,12 @@ pub const Dflash2State = struct {
                 bk = qkv_heads.k;
                 bv = qkv_heads.v;
             } else {
-                const q_raw = try sliceLastAxis(qkv, 0, q_dim, s);
-                defer _ = mlx.mlx_array_free(q_raw);
-                const k_raw = try sliceLastAxis(qkv, q_dim, q_dim + kv_dim, s);
-                defer _ = mlx.mlx_array_free(k_raw);
-                const v_raw = try sliceLastAxis(qkv, q_dim + kv_dim, q_dim + 2 * kv_dim, s);
-                defer _ = mlx.mlx_array_free(v_raw);
+                var q_raw = try sliceLastAxis(qkv, 0, q_dim, s);
+                defer own.drop(&q_raw);
+                var k_raw = try sliceLastAxis(qkv, q_dim, q_dim + kv_dim, s);
+                defer own.drop(&k_raw);
+                var v_raw = try sliceLastAxis(qkv, q_dim + kv_dim, q_dim + 2 * kv_dim, s);
+                defer own.drop(&v_raw);
 
                 q = try normAndRopeHeads(
                     q_raw,
@@ -1793,11 +1777,11 @@ pub const Dflash2State = struct {
             if (do_lp) prof_l0.?.rope_ns += df2Mark(&[_]Array{ q, bk, bv }, &lp_t);
 
             var attn_flat = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(attn_flat);
+            defer own.drop(&attn_flat);
             if (use_fused_attn) {
-                const has_ctx = eff_ctx_len > 0 and self.layers[li].k_buf.ctx != null;
-                const ctx_k = if (has_ctx) self.layers[li].k_buf else bk;
-                const ctx_v = if (has_ctx) self.layers[li].v_buf else bv;
+                const has_ctx = eff_ctx_len > 0 and self.layers[li].k_buf.get().ctx != null;
+                const ctx_k = if (has_ctx) self.layers[li].k_buf.get() else bk;
+                const ctx_v = if (has_ctx) self.layers[li].v_buf.get() else bv;
                 const use_nax_layer = use_nax_attn and mlx.mlx_array_dtype(q) == .bfloat16;
                 const fused_flat = if (has_ctx == hoisted_has_ctx and hoisted_attn.meta_arr.ctx != null)
                     try dflashAttnWithMetaSplits(
@@ -1838,20 +1822,20 @@ pub const Dflash2State = struct {
                         is_causal,
                         s,
                     );
-                _ = mlx.mlx_array_free(attn_flat);
+                own.drop(&attn_flat);
                 attn_flat = fused_flat;
             } else {
                 // Context KV (trimmed to sliding window) + ephemeral block KV.
-                const ctx_view = try self.layerView(li, skip, s);
+                var ctx_view = try self.layerView(li, skip, s);
                 defer if (ctx_view.k.ctx != null) {
-                    _ = mlx.mlx_array_free(ctx_view.k);
-                    _ = mlx.mlx_array_free(ctx_view.v);
+                    own.drop(&ctx_view.k);
+                    own.drop(&ctx_view.v);
                 };
 
-                var kv_k: Array = .{ .ctx = null };
-                defer cmm.freeArr(&kv_k);
-                var kv_v: Array = .{ .ctx = null };
-                defer cmm.freeArr(&kv_v);
+                var kv_k: Array = .{};
+                defer own.drop(&kv_k);
+                var kv_v: Array = .{};
+                defer own.drop(&kv_v);
 
                 if (eff_ctx_len == 0 or ctx_view.k.ctx == null) {
                     kv_k = try cmm.cloneArr(bk);
@@ -1871,7 +1855,7 @@ pub const Dflash2State = struct {
                 }
 
                 var attn_out = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(attn_out);
+                defer own.drop(&attn_out);
                 if (mask_opt) |m_arr| {
                     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q, kv_k, kv_v, attn_scale, "array", m_arr, none_mask, false, s));
                 } else if (is_causal) {
@@ -1881,13 +1865,13 @@ pub const Dflash2State = struct {
                 }
 
                 var attn_t = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(attn_t);
+                defer own.drop(&attn_t);
                 try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out, &perm_back, 4, s));
                 try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &[_]c_int{ 1, q_len_c, q_dim }, 3, s));
             }
             if (do_lp) prof_l0.?.attn_ns += df2Mark(&[_]Array{attn_flat}, &lp_t);
-            const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
-            defer _ = mlx.mlx_array_free(o_out);
+            var o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+            defer own.drop(&o_out);
             if (do_lp) prof_l0.?.o_ns += df2Mark(&[_]Array{o_out}, &lp_t);
 
             const h_mid = try applyFinishConvAndAdd(
@@ -1900,12 +1884,12 @@ pub const Dflash2State = struct {
                 use_fused_conv,
                 s,
             );
-            _ = mlx.mlx_array_free(x);
+            own.drop(&x);
             x = h_mid;
             if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{x}, &lp_t);
 
-            const ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(ff_normed);
+            var ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+            defer own.drop(&ff_normed);
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
                 if (use_fused_conv) {
                     if (try convPrepareV2(cv, ff_normed, cfg.conv_kernel_size, cfg.conv_group_size, s)) |cp| {
@@ -1915,8 +1899,8 @@ pub const Dflash2State = struct {
                 break :blk_mp try convPrepare(cv, ff_normed, cfg.conv_kernel_size, cfg.conv_group_size, s);
             } else null;
             defer if (mlp_prep) |*cp| {
-                _ = mlx.mlx_array_free(cp.hidden);
-                _ = mlx.mlx_array_free(cp.finish_dyn);
+                own.drop(&cp.hidden);
+                own.drop(&cp.finish_dyn);
             };
             const mlp_in = if (mlp_prep) |*cp| cp.hidden else ff_normed;
             if (do_lp) {
@@ -1927,22 +1911,22 @@ pub const Dflash2State = struct {
                 }
             }
 
-            const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
-            defer _ = mlx.mlx_array_free(gu);
+            var gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+            defer own.drop(&gu);
             if (do_lp) prof_l0.?.gu_ns += df2Mark(&[_]Array{gu}, &lp_t);
-            const act = if (use_fused_swiglu)
+            var act = if (use_fused_swiglu)
                 try dflashSwigluFused(gu, s)
             else blk_sw: {
-                const gate = try sliceLastAxis(gu, 0, inter_c, s);
-                defer _ = mlx.mlx_array_free(gate);
-                const up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
-                defer _ = mlx.mlx_array_free(up);
+                var gate = try sliceLastAxis(gu, 0, inter_c, s);
+                defer own.drop(&gate);
+                var up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
+                defer own.drop(&up);
                 break :blk_sw try swiglu(gate, up, s);
             };
-            defer _ = mlx.mlx_array_free(act);
+            defer own.drop(&act);
             if (do_lp) prof_l0.?.swi_ns += df2Mark(&[_]Array{act}, &lp_t);
-            const down = try h8l.matmul(act, &lw.mlp_down, null, s);
-            defer _ = mlx.mlx_array_free(down);
+            var down = try h8l.matmul(act, &lw.mlp_down, null, s);
+            defer own.drop(&down);
             if (do_lp) prof_l0.?.dn_ns += df2Mark(&[_]Array{down}, &lp_t);
 
             const h_next = try applyFinishConvAndAdd(
@@ -1955,19 +1939,19 @@ pub const Dflash2State = struct {
                 use_fused_conv,
                 s,
             );
-            _ = mlx.mlx_array_free(x);
+            own.drop(&x);
             x = h_next;
             if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{x}, &lp_t);
         }
 
-        const blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(blk_hidden);
+        var blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+        defer own.drop(&blk_hidden);
 
         // 3. Slice draft positions [1 .. 1 + eff_drafts) -> [1, eff_drafts, hidden].
         var draft_hidden = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(draft_hidden);
+        defer own.drop(&draft_hidden);
         try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        return draft_hidden;
+        return own.take(&draft_hidden).unwrap();
     }
 
     fn extractDraftTopK(
@@ -1997,57 +1981,45 @@ pub const Dflash2State = struct {
             }
         }
 
-        const raw_logits = try h8l.matmul(draft_hidden, lm_head, null, s);
-        defer _ = mlx.mlx_array_free(raw_logits);
+        var raw_logits = try h8l.matmul(draft_hidden, lm_head, null, s);
+        defer own.drop(&raw_logits);
 
-        var xformed_logits = raw_logits;
-        var xformed_owned = false;
-        defer if (xformed_owned) {
-            _ = mlx.mlx_array_free(xformed_logits);
-        };
+        var xformed_logits_own = mlx.mlx_array_new();
+        defer own.drop(&xformed_logits_own);
         if (cfg.output_multiplier != 1.0 or cfg.logit_softcap > 0.0) {
-            xformed_logits = try applyLogitTransforms(raw_logits, cfg.output_multiplier, cfg.logit_softcap, s);
-            xformed_owned = true;
+            xformed_logits_own = try applyLogitTransforms(raw_logits, cfg.output_multiplier, cfg.logit_softcap, s);
         }
+        const xformed_logits = if (xformed_logits_own.ctx != null) xformed_logits_own else raw_logits;
 
-        var draft_logits = xformed_logits;
-        var draft_logits_owned = false;
-        defer if (draft_logits_owned) {
-            _ = mlx.mlx_array_free(draft_logits);
-        };
+        var draft_logits_own = mlx.mlx_array_new();
+        defer own.drop(&draft_logits_own);
         if (sm_opt) |sm| {
-            draft_logits = try applySuppressMask(xformed_logits, sm, cfg.vocab_size, s);
-            draft_logits_owned = true;
+            draft_logits_own = try applySuppressMask(xformed_logits, sm, cfg.vocab_size, s);
         }
+        const draft_logits = if (draft_logits_own.ctx != null) draft_logits_own else xformed_logits;
 
         var top = try computeTopKFromLogits(draft_logits, cfg.selector_top_k, s);
+        defer {
+            own.drop(&top.ids);
+            own.drop(&top.logprobs);
+        }
         if (trueMassEnabled()) {
-            errdefer {
-                _ = mlx.mlx_array_free(top.ids);
-                _ = mlx.mlx_array_free(top.logprobs);
-            }
-            var lse_src = draft_logits;
-            var lse_src_owned = false;
-            defer if (lse_src_owned) {
-                _ = mlx.mlx_array_free(lse_src);
-            };
+            var lse_src_own = mlx.mlx_array_new();
+            defer own.drop(&lse_src_own);
             if (mlx.mlx_array_dtype(draft_logits) != .float32) {
-                var lse_cast = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(lse_cast);
-                try mlx.check(mlx.mlx_astype(&lse_cast, draft_logits, .float32, s));
-                lse_src = lse_cast;
-                lse_src_owned = true;
+                try mlx.check(mlx.mlx_astype(&lse_src_own, draft_logits, .float32, s));
             }
+            const lse_src = if (lse_src_own.ctx != null) lse_src_own else draft_logits;
             var lse = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(lse);
+            defer own.drop(&lse);
             try mlx.check(mlx.mlx_logsumexp_axis(&lse, lse_src, -1, true, s));
             var lp = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(lp);
+            defer own.drop(&lp);
             try mlx.check(mlx.mlx_subtract(&lp, top.logprobs, lse, s));
-            _ = mlx.mlx_array_free(top.logprobs);
-            top.logprobs = lp;
+            own.drop(&top.logprobs);
+            top.logprobs = own.take(&lp).unwrap();
         }
-        return .{ .ids = top.ids, .logprobs = top.logprobs, .k = top.k };
+        return .{ .ids = own.take(&top.ids).unwrap(), .logprobs = own.take(&top.logprobs).unwrap(), .k = top.k };
     }
 
     /// Run 1 block-parallel draft forward for `[anchor_token, mask_token x (q_len-1)]`
@@ -2070,13 +2042,13 @@ pub const Dflash2State = struct {
         if (out_tokens.len < eff_drafts) return error.Dflash2OutputTooSmall;
         if (eff_drafts == 0) return 0;
 
-        const draft_hidden = try self.forwardDraftHidden(w, anchor_token, embed_w, eff_drafts, null, s);
-        defer _ = mlx.mlx_array_free(draft_hidden);
+        var draft_hidden = try self.forwardDraftHidden(w, anchor_token, embed_w, eff_drafts, null, s);
+        defer own.drop(&draft_hidden);
 
         // 4. Head projection + candidate selector (or direct greedy argmax if no selector / disabled).
         if (w.selector == null or noSelectorEnabled()) {
-            const picks = try greedyDraftNoSelector(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_mask, s);
-            defer _ = mlx.mlx_array_free(picks);
+            var picks = try greedyDraftNoSelector(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_mask, s);
+            defer own.drop(&picks);
             try mlx.check(mlx.mlx_array_eval(picks));
             const ptr = mlx.mlx_array_data_int32(picks) orelse return error.MlxArrayDataNull;
             for (0..eff_drafts) |di| out_tokens[di] = @intCast(ptr[di]);
@@ -2084,10 +2056,10 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
+        var tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
         defer {
-            _ = mlx.mlx_array_free(tk.ids);
-            _ = mlx.mlx_array_free(tk.logprobs);
+            own.drop(&tk.ids);
+            own.drop(&tk.logprobs);
         }
         try selectDraftTokensFromTopK(
             w.allocator,
@@ -2136,13 +2108,13 @@ pub const Dflash2State = struct {
         var t_p: u64 = if (do_prof) df2NowNs() else 0;
         const t_tot0: u64 = t_p;
 
-        const draft_hidden = try self.forwardDraftHidden(w, anchor_token, embed_w, eff_drafts, if (do_prof) &l0_prof else null, s);
-        defer _ = mlx.mlx_array_free(draft_hidden);
+        var draft_hidden = try self.forwardDraftHidden(w, anchor_token, embed_w, eff_drafts, if (do_prof) &l0_prof else null, s);
+        defer own.drop(&draft_hidden);
         const fwd_ns: u64 = if (do_prof) df2Mark(&[_]Array{draft_hidden}, &t_p) else 0;
 
         if (w.selector == null or noSelectorEnabled()) {
-            const picks = try greedyDraftNoSelector(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_mask, s);
-            defer _ = mlx.mlx_array_free(picks);
+            var picks = try greedyDraftNoSelector(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_mask, s);
+            defer own.drop(&picks);
             try mlx.check(mlx.mlx_array_eval(picks));
             const ptr = mlx.mlx_array_data_int32(picks) orelse return error.MlxArrayDataNull;
             var res: TreeResult = .{ .len = 1 };
@@ -2161,26 +2133,26 @@ pub const Dflash2State = struct {
         }
 
         const sel = &w.selector.?;
-        const tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
+        var tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
         defer {
-            _ = mlx.mlx_array_free(tk.ids);
-            _ = mlx.mlx_array_free(tk.logprobs);
+            own.drop(&tk.ids);
+            own.drop(&tk.logprobs);
         }
         const topk_ns: u64 = if (do_prof) df2Mark(&[_]Array{ tk.ids, tk.logprobs }, &t_p) else 0;
 
-        const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
-        defer _ = mlx.mlx_array_free(hp);
+        var hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer own.drop(&hp);
         const hp_ns: u64 = if (do_prof) df2Mark(&[_]Array{hp}, &t_p) else 0;
 
         var cands_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cands_flat);
+        defer own.drop(&cands_flat);
         try mlx.check(mlx.mlx_reshape(&cands_flat, tk.ids, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
 
         var unary_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(unary_flat);
+        defer own.drop(&unary_flat);
         try mlx.check(mlx.mlx_reshape(&unary_flat, tk.logprobs, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
 
-        const probs = try dflashEdgesProbsFusedWithMass(
+        var probs = try dflashEdgesProbsFusedWithMass(
             cands_flat,
             unary_flat,
             hp,
@@ -2192,7 +2164,7 @@ pub const Dflash2State = struct {
             trueMassEnabled(),
             s,
         );
-        defer _ = mlx.mlx_array_free(probs);
+        defer own.drop(&probs);
 
         {
             const eval_vec = mlx.mlx_vector_array_new();
@@ -2267,32 +2239,32 @@ pub const Dflash2State = struct {
 
 fn toDtypeLike(x: Array, like: Array, s: Stream) !Array {
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     const dt = mlx.mlx_array_dtype(like);
     if (mlx.mlx_array_dtype(x) == dt) {
         try mlx.check(mlx.mlx_array_set(&out, x));
     } else {
         try mlx.check(mlx.mlx_astype(&out, x, dt, s));
     }
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn swiglu(gate: Array, up: Array, s: Stream) !Array {
-    const act = try cmm.silu(gate, s);
-    defer _ = mlx.mlx_array_free(act);
+    var act = try cmm.silu(gate, s);
+    defer own.drop(&act);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_multiply(&out, act, up, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 pub fn sliceLastAxis(x: Array, lo: c_int, hi: c_int, s: Stream) !Array {
     const sh = mlx.getShape(x);
     std.debug.assert(sh.len == 3);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_slice(&out, x, &[_]c_int{ 0, 0, lo }, 3, &[_]c_int{ sh[0], sh[1], hi }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 pub fn normAndRopeHeads(
@@ -2310,27 +2282,24 @@ pub fn normAndRopeHeads(
     const psh = mlx.getShape(proj);
     const hs = [_]c_int{ psh[0], psh[1], @intCast(n_heads), @intCast(head_dim) };
     var reshaped = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(reshaped);
+    defer own.drop(&reshaped);
     try mlx.check(mlx.mlx_reshape(&reshaped, proj, &hs, 4, s));
 
-    var maybe_normed = reshaped;
-    var normed_owned = false;
-    defer if (normed_owned) {
-        _ = mlx.mlx_array_free(maybe_normed);
-    };
+    var maybe_normed_own = mlx.mlx_array_new();
+    defer own.drop(&maybe_normed_own);
     if (norm_w_opt) |nw| {
-        maybe_normed = try cmm.rmsNorm(reshaped, nw, eps, s);
-        normed_owned = true;
+        maybe_normed_own = try cmm.rmsNorm(reshaped, nw, eps, s);
     }
+    const maybe_normed = if (maybe_normed_own.ctx != null) maybe_normed_own else reshaped;
 
     const perm = [_]c_int{ 0, 2, 1, 3 };
     var transposed = mlx.mlx_array_new();
-    errdefer cmm.freeArr(&transposed);
+    defer own.drop(&transposed);
     try mlx.check(mlx.mlx_transpose_axes(&transposed, maybe_normed, &perm, 4, s));
-    if (!apply_rope) return transposed;
+    if (!apply_rope) return own.take(&transposed).unwrap();
 
     var roped = mlx.mlx_array_new();
-    errdefer cmm.freeArr(&roped);
+    defer own.drop(&roped);
     try mlx.check(mlx.mlx_fast_rope(
         &roped,
         transposed,
@@ -2339,11 +2308,11 @@ pub fn normAndRopeHeads(
         .{ .value = theta, .has_value = true },
         1.0,
         @intCast(rope_offset),
-        .{ .ctx = null },
+        .{},
         s,
     ));
-    cmm.freeArr(&transposed);
-    return roped;
+    own.drop(&transposed);
+    return own.take(&roped).unwrap();
 }
 
 /// Additive attention bias `[1, 1, q_len, ctx_len + q_len]` for sliding-window GQA (causal or bidirectional in block).
@@ -2363,13 +2332,13 @@ pub fn buildBlockMask(
 
     const kv_len = ctx_len + q_len;
     var k_abs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_abs);
+    defer own.drop(&k_abs);
     if (ctx_len > 0) {
         var ctx_pos = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ctx_pos);
+        defer own.drop(&ctx_pos);
         try mlx.check(mlx.mlx_arange(&ctx_pos, @floatFromInt(base_pos), @floatFromInt(base_pos + ctx_len), 1, .float32, s));
         var blk_pos = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_pos);
+        defer own.drop(&blk_pos);
         try mlx.check(mlx.mlx_arange(&blk_pos, @floatFromInt(anchor_pos), @floatFromInt(anchor_pos + q_len), 1, .float32, s));
         const pair = [_]Array{ ctx_pos, blk_pos };
         const vec = mlx.mlx_vector_array_new_data(&pair, 2);
@@ -2380,53 +2349,53 @@ pub fn buildBlockMask(
     }
 
     var q_abs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_abs);
+    defer own.drop(&q_abs);
     try mlx.check(mlx.mlx_arange(&q_abs, @floatFromInt(anchor_pos), @floatFromInt(anchor_pos + q_len), 1, .float32, s));
     var q_col = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_col);
+    defer own.drop(&q_col);
     try mlx.check(mlx.mlx_reshape(&q_col, q_abs, &[_]c_int{ @intCast(q_len), 1 }, 2, s));
 
     var diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(diff);
+    defer own.drop(&diff);
     try mlx.check(mlx.mlx_subtract(&diff, q_col, k_abs, s));
-    const win_arr = mlx.mlx_array_new_float(@floatFromInt(window));
-    defer _ = mlx.mlx_array_free(win_arr);
+    var win_arr = mlx.mlx_array_new_float(@floatFromInt(window));
+    defer own.drop(&win_arr);
 
     var allowed = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(allowed);
+    defer own.drop(&allowed);
     if (is_causal) {
-        const zero_f = mlx.mlx_array_new_float(0.0);
-        defer _ = mlx.mlx_array_free(zero_f);
+        var zero_f = mlx.mlx_array_new_float(0.0);
+        defer own.drop(&zero_f);
         var ge_zero = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ge_zero);
+        defer own.drop(&ge_zero);
         try mlx.check(mlx.mlx_greater_equal(&ge_zero, diff, zero_f, s));
         var lt_win = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(lt_win);
+        defer own.drop(&lt_win);
         try mlx.check(mlx.mlx_less(&lt_win, diff, win_arr, s));
         try mlx.check(mlx.mlx_logical_and(&allowed, ge_zero, lt_win, s));
     } else {
         var abs_diff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(abs_diff);
+        defer own.drop(&abs_diff);
         try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
         try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
     }
 
-    const zero = mlx.mlx_array_new_float(0.0);
-    defer _ = mlx.mlx_array_free(zero);
-    const ninf = mlx.mlx_array_new_float(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(ninf);
+    var zero = mlx.mlx_array_new_float(0.0);
+    defer own.drop(&zero);
+    var ninf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    defer own.drop(&ninf);
     var bias_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bias_f32);
+    defer own.drop(&bias_f32);
     try mlx.check(mlx.mlx_where(&bias_f32, allowed, zero, ninf, s));
 
     var bias_bf16 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(bias_bf16);
+    defer own.drop(&bias_bf16);
     try mlx.check(mlx.mlx_astype(&bias_bf16, bias_f32, .bfloat16, s));
 
     var bias_4d = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(bias_4d);
+    defer own.drop(&bias_4d);
     try mlx.check(mlx.mlx_reshape(&bias_4d, bias_bf16, &[_]c_int{ 1, 1, @intCast(q_len), @intCast(kv_len) }, 4, s));
-    return bias_4d;
+    return own.take(&bias_4d).unwrap();
 }
 
 // ── Grouped Dynamic Causal Conv ──
@@ -2528,9 +2497,9 @@ fn dynConvFused(hidden: Array, dynamic: Array, base: Array, group_size: u32, s: 
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
     var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
+    defer own.drop(&y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
-    return y;
+    return own.take(&y).unwrap();
 }
 
 pub fn groupedDynConvOps(
@@ -2551,26 +2520,26 @@ pub fn groupedDynConvOps(
 
     const blk_shape = [_]c_int{ 1, len, groups, @intCast(group_size) };
     var blocks = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(blocks);
+    defer own.drop(&blocks);
     try mlx.check(mlx.mlx_reshape(&blocks, hidden, &blk_shape, 4, s));
 
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_zeros(&out, &blk_shape, 4, dtype, s));
 
     var tap: usize = 0;
     while (tap < ksize) : (tap += 1) {
         var values = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(values);
+        defer own.drop(&values);
         if (tap == 0) {
             try mlx.check(mlx.mlx_array_set(&values, blocks));
         } else {
             const pad_shape = [_]c_int{ 1, @intCast(tap), groups, @intCast(group_size) };
             var pad = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(pad);
+            defer own.drop(&pad);
             try mlx.check(mlx.mlx_zeros(&pad, &pad_shape, 4, dtype, s));
             var head_sl = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(head_sl);
+            defer own.drop(&head_sl);
             try mlx.check(mlx.mlx_slice(
                 &head_sl,
                 blocks,
@@ -2589,10 +2558,10 @@ pub fn groupedDynConvOps(
         }
 
         var kernel = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(kernel);
+        defer own.drop(&kernel);
         {
             var row = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(row);
+            defer own.drop(&row);
             try mlx.check(mlx.mlx_slice(
                 &row,
                 base,
@@ -2608,10 +2577,10 @@ pub fn groupedDynConvOps(
         }
 
         var dslice = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(dslice);
+        defer own.drop(&dslice);
         {
             var cut = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cut);
+            defer own.drop(&cut);
             try mlx.check(mlx.mlx_slice(
                 &cut,
                 dynamic,
@@ -2628,21 +2597,21 @@ pub fn groupedDynConvOps(
 
         inline for (.{ kernel, dslice }) |coeff| {
             var term = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(term);
+            defer own.drop(&term);
             try mlx.check(mlx.mlx_multiply(&term, coeff, values, s));
             var next = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(next);
+            defer own.drop(&next);
             try mlx.check(mlx.mlx_add(&next, out, term, s));
-            _ = mlx.mlx_array_free(out);
-            out = next;
+            own.drop(&out);
+            out = own.take(&next).unwrap();
         }
     }
 
     var flat = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(flat);
+    defer own.drop(&flat);
     try mlx.check(mlx.mlx_reshape(&flat, out, &[_]c_int{ 1, len, h_dim }, 3, s));
-    _ = mlx.mlx_array_free(out);
-    return flat;
+    own.drop(&out);
+    return own.take(&flat).unwrap();
 }
 
 const ConvPrep = struct {
@@ -2662,20 +2631,20 @@ fn convPrepare(
     const h_dim = nsh[2];
     const groups = @divExact(h_dim, @as(c_int, @intCast(group_size)));
 
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
-    defer _ = mlx.mlx_array_free(dyn_flat);
+    var dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    defer own.drop(&dyn_flat);
     var dyn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dyn);
+    defer own.drop(&dyn);
     try mlx.check(mlx.mlx_reshape(&dyn, dyn_flat, &[_]c_int{ 1, len, 2, @intCast(ksize), groups }, 5, s));
 
     var prep_dyn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prep_dyn);
+    defer own.drop(&prep_dyn);
     var finish_dyn = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(finish_dyn);
+    defer own.drop(&finish_dyn);
     const set_shape = [_]c_int{ 1, len, @intCast(ksize), groups };
     inline for (.{ .{ 0, &prep_dyn }, .{ 1, &finish_dyn } }) |sel_pair| {
         var cut = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cut);
+        defer own.drop(&cut);
         try mlx.check(mlx.mlx_slice(
             &cut,
             dyn,
@@ -2690,10 +2659,10 @@ fn convPrepare(
         try mlx.check(mlx.mlx_reshape(sel_pair[1], cut, &set_shape, 4, s));
     }
 
-    const base0 = try baseKernelHalf(conv.base_kernel, 0, s);
-    defer _ = mlx.mlx_array_free(base0);
+    var base0 = try baseKernelHalf(conv.base_kernel, 0, s);
+    defer own.drop(&base0);
     const hidden_out = try groupedDynConv(normed, prep_dyn, base0, group_size, s);
-    return .{ .hidden = hidden_out, .finish_dyn = finish_dyn };
+    return .{ .hidden = hidden_out, .finish_dyn = own.take(&finish_dyn).unwrap() };
 }
 
 fn convFinish(
@@ -2703,20 +2672,20 @@ fn convFinish(
     group_size: u32,
     s: Stream,
 ) !Array {
-    const base1 = try baseKernelHalf(conv.base_kernel, 1, s);
-    defer _ = mlx.mlx_array_free(base1);
+    var base1 = try baseKernelHalf(conv.base_kernel, 1, s);
+    defer own.drop(&base1);
     return groupedDynConv(sub_out, finish_dyn, base1, group_size, s);
 }
 
 fn baseKernelHalf(base_kernel: Array, half: c_int, s: Stream) !Array {
     const bsh = mlx.getShape(base_kernel);
     var cut = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cut);
+    defer own.drop(&cut);
     try mlx.check(mlx.mlx_slice(&cut, base_kernel, &[_]c_int{ half, 0, 0 }, 3, &[_]c_int{ half + 1, bsh[1], bsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_reshape(&out, cut, &[_]c_int{ bsh[1], bsh[2] }, 2, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 // ── Fused DFlash2 Wave 2 Metal Kernels (Conv V2, Split-K Attention, Greedy Selector) ──
@@ -2831,9 +2800,9 @@ pub fn dynConvV2Fused(
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
     var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
+    defer own.drop(&y);
     try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
-    return y;
+    return own.take(&y).unwrap();
 }
 
 fn convPrepareV2(
@@ -2844,13 +2813,13 @@ fn convPrepareV2(
     s: Stream,
 ) !?ConvPrep {
     if (!mlx.streamIsGpu(s)) return null;
-    const dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
-    errdefer _ = mlx.mlx_array_free(dyn_flat);
+    var dyn_flat = try h8l.matmul(normed, &conv.kernel_projection, null, s);
+    defer own.drop(&dyn_flat);
     const hidden_out = (try dynConvV2Fused(normed, dyn_flat, conv.base_kernel, normed, 0, ksize, group_size, s)) orelse {
-        _ = mlx.mlx_array_free(dyn_flat);
+        own.drop(&dyn_flat);
         return null;
     };
-    return .{ .hidden = hidden_out, .finish_dyn = dyn_flat };
+    return .{ .hidden = hidden_out, .finish_dyn = own.take(&dyn_flat).unwrap() };
 }
 
 fn convFinishAddV2(
@@ -2883,31 +2852,31 @@ fn applyFinishConvAndAdd(
                 return fused;
             }
         }
-        const fin = if (dsh.len == 3) blk_fin: {
+        var fin = if (dsh.len == 3) blk_fin: {
             var dyn = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(dyn);
+            defer own.drop(&dyn);
             const len = dsh[1];
             const h_dim = mlx.getShape(sub_out)[2];
             const groups = @divExact(h_dim, @as(c_int, @intCast(group_size)));
             try mlx.check(mlx.mlx_reshape(&dyn, f_dyn, &[_]c_int{ 1, len, 2, @intCast(ksize), groups }, 5, s));
             var cut = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cut);
+            defer own.drop(&cut);
             try mlx.check(mlx.mlx_slice(&cut, dyn, &[_]c_int{ 0, 0, 1, 0, 0 }, 5, &[_]c_int{ 1, len, 2, @intCast(ksize), groups }, 5, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, s));
             var f4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f4);
+            defer own.drop(&f4);
             try mlx.check(mlx.mlx_reshape(&f4, cut, &[_]c_int{ 1, len, @intCast(ksize), groups }, 4, s));
             break :blk_fin try convFinish(cv, sub_out, f4, group_size, s);
         } else try convFinish(cv, sub_out, f_dyn, group_size, s);
-        defer _ = mlx.mlx_array_free(fin);
+        defer own.drop(&fin);
         var sum = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(sum);
+        defer own.drop(&sum);
         try mlx.check(mlx.mlx_add(&sum, x_in, fin, s));
-        return sum;
+        return own.take(&sum).unwrap();
     }
     var sum = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(sum);
+    defer own.drop(&sum);
     try mlx.check(mlx.mlx_add(&sum, x_in, sub_out, s));
-    return sum;
+    return own.take(&sum).unwrap();
 }
 
 const DFLASH_ATTN_HEADER: [*:0]const u8 =
@@ -3364,8 +3333,9 @@ fn computeAttnSplitsAndMeta(
         @intCast(kps),
         @intCast(window),
     };
-    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{5}, 1, .int32);
-    return .{ .meta_arr = meta_arr, .kps = kps, .splits = splits };
+    var meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{5}, 1, .int32);
+    defer own.drop(&meta_arr);
+    return .{ .meta_arr = own.take(&meta_arr).unwrap(), .kps = kps, .splits = splits };
 }
 
 fn dflashAttnWithMetaSplits(
@@ -3411,9 +3381,9 @@ fn dflashAttnWithMetaSplits(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&p_outs, kcs.pkern, p_vec, kcs.pcfg, s));
 
     var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
+    defer own.drop(&part);
     var ml = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ml);
+    defer own.drop(&ml);
     try mlx.check(mlx.mlx_vector_array_get(&part, p_outs, 0));
     try mlx.check(mlx.mlx_vector_array_get(&ml, p_outs, 1));
 
@@ -3425,9 +3395,9 @@ fn dflashAttnWithMetaSplits(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_outs, kcs.mkern, m_vec, kcs.mcfg, s));
 
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_vector_array_get(&out, m_outs, 0));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn dflashAttnImpl(
@@ -3462,8 +3432,8 @@ fn dflashAttnImpl(
     if (!use_nax and b_len > 8) return error.FusedAttnUnsupported;
     if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or b_len > 16)) return error.NaxAttnUnsupported;
 
-    const ms = computeAttnSplitsAndMeta(ctx_start, ctx_len, cap, b_len, hkv, window, splits_override orelse attnSplitsCfg());
-    defer _ = mlx.mlx_array_free(ms.meta_arr);
+    var ms = computeAttnSplitsAndMeta(ctx_start, ctx_len, cap, b_len, hkv, window, splits_override orelse attnSplitsCfg());
+    defer own.drop(&ms.meta_arr);
     return dflashAttnWithMetaSplits(q, kb, vb, k_ctx, v_ctx, ms.meta_arr, ms.splits, is_causal, use_nax, s);
 }
 
@@ -3622,13 +3592,13 @@ pub fn greedySelectFused(
     s: Stream,
 ) !void {
     if (m == 0 or k == 0 or k > 64 or out_tokens.len < m) return error.InvalidDflash2SelectorTopK;
-    const hp_cast = try toDtypeLike(hp, pred_codebook, s);
-    defer _ = mlx.mlx_array_free(hp_cast);
-    const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
-    defer _ = mlx.mlx_array_free(succ_cast);
+    var hp_cast = try toDtypeLike(hp, pred_codebook, s);
+    defer own.drop(&hp_cast);
+    var succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
+    defer own.drop(&succ_cast);
     const aid: i32 = @intCast(anchor_id);
-    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(aid_arr);
+    var aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer own.drop(&aid_arr);
 
     const rank = mlx.getShape(hp_cast)[2];
     const dt = mlx.mlx_array_dtype(pred_codebook);
@@ -3646,7 +3616,7 @@ pub fn greedySelectFused(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
 
     var picks = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(picks);
+    defer own.drop(&picks);
     try mlx.check(mlx.mlx_vector_array_get(&picks, outs, 0));
     try mlx.check(mlx.mlx_array_eval(picks));
     const ptr = mlx.mlx_array_data_int32(picks) orelse return error.MlxArrayDataNull;
@@ -3778,17 +3748,17 @@ pub fn dflashQkvNormRopeFused(
     const qsh = mlx.getShape(qkv);
     const b_len = qsh[1];
     const dt = mlx.mlx_array_dtype(qkv);
-    const qn_cast = try toDtypeLike(q_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(qn_cast);
-    const kn_cast = try toDtypeLike(k_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(kn_cast);
+    var qn_cast = try toDtypeLike(q_norm, qkv, s);
+    defer own.drop(&qn_cast);
+    var kn_cast = try toDtypeLike(k_norm, qkv, s);
+    defer own.drop(&kn_cast);
 
     const pos_i32: i32 = @intCast(rope_offset);
-    const pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(pos_arr);
+    var pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+    defer own.drop(&pos_arr);
     const fmeta_vals = [_]f32{ eps, @floatCast(@log(@as(f64, rope_theta))) };
-    const fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
-    defer _ = mlx.mlx_array_free(fmeta_arr);
+    var fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+    defer own.drop(&fmeta_arr);
 
     const kc = try getQkvNormRopeKernelAndCfg(.{
         .dt = dt,
@@ -3806,15 +3776,15 @@ pub fn dflashQkvNormRopeFused(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
 
     var q_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(q_out);
+    defer own.drop(&q_out);
     var k_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k_out);
+    defer own.drop(&k_out);
     var v_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v_out);
+    defer own.drop(&v_out);
     try mlx.check(mlx.mlx_vector_array_get(&q_out, outs, 0));
     try mlx.check(mlx.mlx_vector_array_get(&k_out, outs, 1));
     try mlx.check(mlx.mlx_vector_array_get(&v_out, outs, 2));
-    return .{ .q = q_out, .k = k_out, .v = v_out };
+    return .{ .q = own.take(&q_out).unwrap(), .k = own.take(&k_out).unwrap(), .v = own.take(&v_out).unwrap() };
 }
 
 const DFLASH_KV_NORM_ROPE_SOURCE: [*:0]const u8 =
@@ -3938,15 +3908,15 @@ pub fn dflashKvNormRopeFused(
     const ksh = mlx.getShape(kv);
     const b_len = ksh[1];
     const dt = mlx.mlx_array_dtype(kv);
-    const kn_cast = try toDtypeLike(k_norm, kv, s);
-    defer _ = mlx.mlx_array_free(kn_cast);
+    var kn_cast = try toDtypeLike(k_norm, kv, s);
+    defer own.drop(&kn_cast);
 
     const pos_vals = [_]i32{ @intCast(rope_offset), b_len };
-    const pos_arr = mlx.mlx_array_new_data(&pos_vals, &[_]c_int{2}, 1, .int32);
-    defer _ = mlx.mlx_array_free(pos_arr);
+    var pos_arr = mlx.mlx_array_new_data(&pos_vals, &[_]c_int{2}, 1, .int32);
+    defer own.drop(&pos_arr);
     const fmeta_vals = [_]f32{ eps, @floatCast(@log(@as(f64, rope_theta))) };
-    const fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
-    defer _ = mlx.mlx_array_free(fmeta_arr);
+    var fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+    defer own.drop(&fmeta_arr);
 
     const key: KvNormRopeCfgKey = .{
         .dt = dt,
@@ -3969,12 +3939,12 @@ pub fn dflashKvNormRopeFused(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kern, vec, cfg, s));
 
     var k_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k_out);
+    defer own.drop(&k_out);
     var v_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v_out);
+    defer own.drop(&v_out);
     try mlx.check(mlx.mlx_vector_array_get(&k_out, outs, 0));
     try mlx.check(mlx.mlx_vector_array_get(&v_out, outs, 1));
-    return .{ .k = k_out, .v = v_out };
+    return .{ .k = own.take(&k_out).unwrap(), .v = own.take(&v_out).unwrap() };
 }
 
 const DFLASH_SWIGLU_SOURCE: [*:0]const u8 =
@@ -4044,9 +4014,9 @@ pub fn dflashSwigluFused(gu: Array, s: Stream) !Array {
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 const DFLASH_EDGES_PROBS_SOURCE: [*:0]const u8 =
@@ -4181,13 +4151,13 @@ pub fn dflashEdgesProbsFusedWithMass(
 ) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (r == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
-    const hp_cast = try toDtypeLike(hp, pred_codebook, s);
-    defer _ = mlx.mlx_array_free(hp_cast);
-    const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
-    defer _ = mlx.mlx_array_free(succ_cast);
+    var hp_cast = try toDtypeLike(hp, pred_codebook, s);
+    defer own.drop(&hp_cast);
+    var succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
+    defer own.drop(&succ_cast);
     const aid: i32 = @intCast(anchor_id);
-    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(aid_arr);
+    var aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer own.drop(&aid_arr);
 
     const rank = mlx.getShape(hp_cast)[2];
     const dt = mlx.mlx_array_dtype(pred_codebook);
@@ -4206,9 +4176,9 @@ pub fn dflashEdgesProbsFusedWithMass(
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
 
     var probs = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(probs);
+    defer own.drop(&probs);
     try mlx.check(mlx.mlx_vector_array_get(&probs, outs, 0));
-    return probs;
+    return own.take(&probs).unwrap();
 }
 
 pub fn buildBestFirstTree(
@@ -4333,9 +4303,9 @@ pub fn buildBestFirstTreeEv(
 
 fn makePrewarmZeros(shape: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_zeros(&out, shape.ptr, @intCast(shape.len), dt, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelector, s: Stream) !void {
@@ -4354,12 +4324,12 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
     const inter: c_int = @intCast(cfg.intermediate_size);
     const dt: mlx.mlx_dtype = .bfloat16;
 
-    var free_list: [40]Array = @splat(.{ .ctx = null });
+    var free_list: [40]Array = @splat(.{});
     var free_n: usize = 0;
-    defer for (free_list[0..free_n]) |arr| {
-        if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+    defer for (free_list[0..free_n]) |*arr| {
+        if (arr.ctx != null) own.drop(arr);
     };
-    var eval_list: [24]Array = @splat(.{ .ctx = null });
+    var eval_list: [24]Array = @splat(.{});
     var eval_n: usize = 0;
 
     if (fusedConvEnabled() and cfg.conv_kernel_size > 0) {
@@ -4615,48 +4585,46 @@ pub fn topKRows(logits: Array, k: usize, s: Stream) !?[2]Array {
     defer _ = mlx.mlx_vector_array_free(outs);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
 
-    var out: [2]Array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
-    errdefer for (out) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    try mlx.check(mlx.mlx_vector_array_get(&out[0], outs, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&out[1], outs, 1));
-    return out;
+    var out0 = mlx.mlx_array_new();
+    defer own.drop(&out0);
+    try mlx.check(mlx.mlx_vector_array_get(&out0, outs, 0));
+    var out1 = mlx.mlx_array_new();
+    defer own.drop(&out1);
+    try mlx.check(mlx.mlx_vector_array_get(&out1, outs, 1));
+    return .{ own.take(&out0).unwrap(), own.take(&out1).unwrap() };
 }
 
 pub fn applyLogitTransforms(logits: Array, multiplier: f32, softcap: f32, s: Stream) !Array {
     const dt = mlx.mlx_array_dtype(logits);
     var cur = try cmm.cloneArr(logits);
-    errdefer _ = mlx.mlx_array_free(cur);
+    defer own.drop(&cur);
     if (multiplier != 1.0) {
-        const mul_s = try cmm.scalarOf(multiplier, dt, s);
-        defer _ = mlx.mlx_array_free(mul_s);
+        var mul_s = try cmm.scalarOf(multiplier, dt, s);
+        defer own.drop(&mul_s);
         var scaled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(scaled);
+        defer own.drop(&scaled);
         try mlx.check(mlx.mlx_multiply(&scaled, cur, mul_s, s));
-        _ = mlx.mlx_array_free(cur);
-        cur = scaled;
-        scaled = .{ .ctx = null };
+        own.drop(&cur);
+        cur = own.take(&scaled).unwrap();
     }
     if (softcap > 0.0) {
-        const inv_s = try cmm.scalarOf(1.0 / softcap, dt, s);
-        defer _ = mlx.mlx_array_free(inv_s);
-        const cap_s = try cmm.scalarOf(softcap, dt, s);
-        defer _ = mlx.mlx_array_free(cap_s);
+        var inv_s = try cmm.scalarOf(1.0 / softcap, dt, s);
+        defer own.drop(&inv_s);
+        var cap_s = try cmm.scalarOf(softcap, dt, s);
+        defer own.drop(&cap_s);
         var normed = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(normed);
+        defer own.drop(&normed);
         try mlx.check(mlx.mlx_multiply(&normed, cur, inv_s, s));
         var squashed = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(squashed);
+        defer own.drop(&squashed);
         try mlx.check(mlx.mlx_tanh(&squashed, normed, s));
         var capped = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(capped);
+        defer own.drop(&capped);
         try mlx.check(mlx.mlx_multiply(&capped, squashed, cap_s, s));
-        _ = mlx.mlx_array_free(cur);
-        cur = capped;
-        capped = .{ .ctx = null };
+        own.drop(&cur);
+        cur = own.take(&capped).unwrap();
     }
-    return cur;
+    return own.take(&cur).unwrap();
 }
 
 fn applySuppressMask(logits: Array, mask_arr: Array, vocab: u32, s: Stream) !Array {
@@ -4665,23 +4633,18 @@ fn applySuppressMask(logits: Array, mask_arr: Array, vocab: u32, s: Stream) !Arr
     if (mlx.mlx_array_dtype(mask_arr) != .bool_ or msh.len != 1 or msh[0] < v_c) {
         return try cmm.cloneArr(logits);
     }
-    var use_mask = mask_arr;
-    var mask_owned = false;
-    defer if (mask_owned) {
-        _ = mlx.mlx_array_free(use_mask);
-    };
+    var sliced = mlx.mlx_array_new();
+    defer own.drop(&sliced);
     if (msh[0] > v_c) {
-        use_mask = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(use_mask);
-        try mlx.check(mlx.mlx_slice(&use_mask, mask_arr, &[_]c_int{0}, 1, &[_]c_int{v_c}, 1, &[_]c_int{1}, 1, s));
-        mask_owned = true;
+        try mlx.check(mlx.mlx_slice(&sliced, mask_arr, &[_]c_int{0}, 1, &[_]c_int{v_c}, 1, &[_]c_int{1}, 1, s));
     }
-    const ninf = try cmm.scalarOf(-std.math.inf(f32), mlx.mlx_array_dtype(logits), s);
-    defer _ = mlx.mlx_array_free(ninf);
+    const use_mask = if (sliced.ctx != null) sliced else mask_arr;
+    var ninf = try cmm.scalarOf(-std.math.inf(f32), mlx.mlx_array_dtype(logits), s);
+    defer own.drop(&ninf);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_where(&out, use_mask, ninf, logits, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn greedyDraftNoSelector(
@@ -4703,28 +4666,25 @@ fn greedyDraftNoSelector(
     if (try h8l.greedyArgmaxHint8(draft_hidden, lm_head, sm_opt, s)) |picks| {
         return picks;
     }
-    const logits = try h8l.matmul(draft_hidden, lm_head, null, s);
-    defer _ = mlx.mlx_array_free(logits);
-    var masked = logits;
-    var masked_owned = false;
-    defer if (masked_owned) {
-        _ = mlx.mlx_array_free(masked);
-    };
+    var logits = try h8l.matmul(draft_hidden, lm_head, null, s);
+    defer own.drop(&logits);
+    var masked_own = mlx.mlx_array_new();
+    defer own.drop(&masked_own);
     if (sm_opt) |sm| {
-        masked = try applySuppressMask(logits, sm, vocab, s);
-        masked_owned = true;
+        masked_own = try applySuppressMask(logits, sm, vocab, s);
     }
+    const masked = if (masked_own.ctx != null) masked_own else logits;
     var idx = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(idx);
+    defer own.drop(&idx);
     try mlx.check(mlx.mlx_argmax_axis(&idx, masked, -1, false, s));
     var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
+    defer own.drop(&flat);
     const m = mlx.getShape(draft_hidden)[1];
     try mlx.check(mlx.mlx_reshape(&flat, idx, &[_]c_int{m}, 1, s));
     var idx_i32 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(idx_i32);
+    defer own.drop(&idx_i32);
     try mlx.check(mlx.mlx_astype(&idx_i32, flat, .int32, s));
-    return idx_i32;
+    return own.take(&idx_i32).unwrap();
 }
 
 fn computeTopKFromLogits(
@@ -4743,14 +4703,14 @@ fn computeTopKFromLogits(
     }
 
     var cands_i32 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(cands_i32);
+    defer own.drop(&cands_i32);
     var unary_f32 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(unary_f32);
+    defer own.drop(&unary_f32);
     var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
+    defer own.drop(&part);
     try mlx.check(mlx.mlx_argpartition_axis(&part, draft_logits, vocab - @as(c_int, @intCast(k)), 2, s));
     var cands_raw = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cands_raw);
+    defer own.drop(&cands_raw);
     try mlx.check(mlx.mlx_slice(
         &cands_raw,
         part,
@@ -4764,10 +4724,10 @@ fn computeTopKFromLogits(
     ));
     try mlx.check(mlx.mlx_astype(&cands_i32, cands_raw, .int32, s));
     var unary = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(unary);
+    defer own.drop(&unary);
     try mlx.check(mlx.mlx_take_along_axis(&unary, draft_logits, cands_i32, 2, s));
     try mlx.check(mlx.mlx_astype(&unary_f32, unary, .float32, s));
-    return .{ .ids = cands_i32, .logprobs = unary_f32, .k = k };
+    return .{ .ids = own.take(&cands_i32).unwrap(), .logprobs = own.take(&unary_f32).unwrap(), .k = k };
 }
 
 fn selectDraftTokens(
@@ -4782,10 +4742,10 @@ fn selectDraftTokens(
     s: Stream,
 ) !void {
     const m: usize = @intCast(mlx.getShape(draft_logits)[1]);
-    const top = try computeTopKFromLogits(draft_logits, top_k, s);
+    var top = try computeTopKFromLogits(draft_logits, top_k, s);
     defer {
-        _ = mlx.mlx_array_free(top.ids);
-        _ = mlx.mlx_array_free(top.logprobs);
+        own.drop(&top.ids);
+        own.drop(&top.logprobs);
     }
 
     try selectDraftTokensFromTopK(
@@ -4818,15 +4778,15 @@ fn selectDraftTokensFromTopK(
 ) !void {
     if (k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
 
-    const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
-    defer _ = mlx.mlx_array_free(hp);
+    var hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+    defer own.drop(&hp);
 
     var cands_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cands_flat);
+    defer own.drop(&cands_flat);
     try mlx.check(mlx.mlx_reshape(&cands_flat, cands_in, &[_]c_int{@intCast(m * k)}, 1, s));
 
     var unary_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(unary_flat);
+    defer own.drop(&unary_flat);
     try mlx.check(mlx.mlx_reshape(&unary_flat, unary_in, &[_]c_int{@intCast(m * k)}, 1, s));
 
     if (!use_viterbi and fusedSelEnabled() and mlx.streamIsGpu(s)) {
@@ -4876,15 +4836,15 @@ pub fn selectDraftTokensFromTopKOps(
     const rank: c_int = mlx.getShape(hp)[2];
 
     var succ_rows = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(succ_rows);
+    defer own.drop(&succ_rows);
     var pred_rows = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pred_rows);
+    defer own.drop(&pred_rows);
     {
         var succ_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(succ_flat);
+        defer own.drop(&succ_flat);
         try mlx.check(mlx.mlx_take_axis(&succ_flat, sel.successor_codebook, cands_flat, 0, s));
         var pred_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pred_flat);
+        defer own.drop(&pred_flat);
         try mlx.check(mlx.mlx_take_axis(&pred_flat, sel.predecessor_codebook, cands_flat, 0, s));
         const rows_shape = [_]c_int{ @intCast(m), @intCast(k), rank };
         try mlx.check(mlx.mlx_reshape(&succ_rows, succ_flat, &rows_shape, 3, s));
@@ -4892,78 +4852,78 @@ pub fn selectDraftTokensFromTopKOps(
     }
 
     var e0_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(e0_f32);
+    defer own.drop(&e0_f32);
     {
         const aid: i32 = @intCast(anchor_id);
-        const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
-        defer _ = mlx.mlx_array_free(aid_arr);
+        var aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+        defer own.drop(&aid_arr);
         var anchor_row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(anchor_row);
+        defer own.drop(&anchor_row);
         try mlx.check(mlx.mlx_take_axis(&anchor_row, sel.predecessor_codebook, aid_arr, 0, s));
 
         var h0 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(h0);
+        defer own.drop(&h0);
         {
             var cut = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cut);
+            defer own.drop(&cut);
             try mlx.check(mlx.mlx_slice(&cut, hp, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, rank }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_reshape(&h0, cut, &[_]c_int{ 1, rank }, 2, s));
         }
 
         var ah = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ah);
+        defer own.drop(&ah);
         try mlx.check(mlx.mlx_multiply(&ah, anchor_row, h0, s));
 
         var succ0_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(succ0_t);
+        defer own.drop(&succ0_t);
         {
             var succ0 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(succ0);
+            defer own.drop(&succ0);
             try mlx.check(mlx.mlx_slice(&succ0, succ_rows, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(k), rank }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             var succ0_2d = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(succ0_2d);
+            defer own.drop(&succ0_2d);
             try mlx.check(mlx.mlx_reshape(&succ0_2d, succ0, &[_]c_int{ @intCast(k), rank }, 2, s));
             try mlx.check(mlx.mlx_transpose_axes(&succ0_t, succ0_2d, &[_]c_int{ 1, 0 }, 2, s));
         }
         var e0 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(e0);
+        defer own.drop(&e0);
         try mlx.check(mlx.mlx_matmul(&e0, ah, succ0_t, s));
         try mlx.check(mlx.mlx_astype(&e0_f32, e0, .float32, s));
     }
 
-    var e_f32: Array = .{ .ctx = null };
+    var e_f32: Array = .{};
     defer if (e_f32.ctx != null) {
-        _ = mlx.mlx_array_free(e_f32);
+        own.drop(&e_f32);
     };
     if (m > 1) {
         var pred_head = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pred_head);
+        defer own.drop(&pred_head);
         try mlx.check(mlx.mlx_slice(&pred_head, pred_rows, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(m - 1), @intCast(k), rank }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
         var h_tail = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(h_tail);
+        defer own.drop(&h_tail);
         {
             var cut = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cut);
+            defer own.drop(&cut);
             try mlx.check(mlx.mlx_slice(&cut, hp, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, @intCast(m), rank }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_reshape(&h_tail, cut, &[_]c_int{ @intCast(m - 1), 1, rank }, 3, s));
         }
 
         var a_mat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(a_mat);
+        defer own.drop(&a_mat);
         try mlx.check(mlx.mlx_multiply(&a_mat, pred_head, h_tail, s));
 
         var succ_tail_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(succ_tail_t);
+        defer own.drop(&succ_tail_t);
         {
             var succ_tail = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(succ_tail);
+            defer own.drop(&succ_tail);
             try mlx.check(mlx.mlx_slice(&succ_tail, succ_rows, &[_]c_int{ 1, 0, 0 }, 3, &[_]c_int{ @intCast(m), @intCast(k), rank }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_transpose_axes(&succ_tail_t, succ_tail, &[_]c_int{ 0, 2, 1 }, 3, s));
         }
 
         var edge_mat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(edge_mat);
+        defer own.drop(&edge_mat);
         try mlx.check(mlx.mlx_matmul(&edge_mat, a_mat, succ_tail_t, s));
         e_f32 = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&e_f32, edge_mat, .float32, s));

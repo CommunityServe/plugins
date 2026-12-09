@@ -7,7 +7,8 @@
 //! Offline options:
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
 //!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
-//! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`.
+//! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`. The plugin needs a kit with `kit.own`
+//!   (mlx-serve `src/mlx/own.zig`); until `MLX_SERVE_REF` has it, stage the kit from mlx-serve `kit/own`.
 
 const std = @import("std");
 

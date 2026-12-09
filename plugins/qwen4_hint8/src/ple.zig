@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const mlx = kit.mlx;
 const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
@@ -22,16 +23,17 @@ const ContigArr = struct {
     owned: bool,
 
     fn deinit(self: ContigArr) void {
-        if (self.owned) _ = mlx.mlx_array_free(self.arr);
+        var a = self.arr;
+        if (self.owned) own.drop(&a);
     }
 };
 
 fn ensureRowContiguous(arr: Array, s: Stream) !ContigArr {
     if (isRowContiguous(arr)) return .{ .arr = arr, .owned = false };
     var contig = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(contig);
+    defer own.drop(&contig);
     try mlx.check(mlx.mlx_contiguous(&contig, arr, false, s));
-    return .{ .arr = contig, .owned = true };
+    return .{ .arr = own.take(&contig).unwrap(), .owned = true };
 }
 
 var g_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled(default), 2=disabled('0')
@@ -45,9 +47,9 @@ fn prefillPrewarmEnabled() bool {
 
 fn zeroArr(shape_slice: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_zeros(&out, shape_slice.ptr, shape_slice.len, dt, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 pub fn pleFusedEnabled() bool {
@@ -102,20 +104,20 @@ pub const PleWeights = struct {
         self.key_proj.deinit();
         self.value_proj.deinit();
         if (self.joined_kv) |*jkv| jkv.deinit();
-        cmm.freeArr(&self.norm_key);
-        cmm.freeArr(&self.norm_query);
-        cmm.freeArr(&self.norm_conv);
-        cmm.freeArr(&self.conv_w);
+        own.drop(&self.norm_key);
+        own.drop(&self.norm_query);
+        own.drop(&self.norm_conv);
+        own.drop(&self.conv_w);
     }
 };
 
 pub const PleSlotState = struct {
     prev: [ple_table.MAX_NGRAM_SIZE]u32 = @splat(0),
     prev_valid: bool = false,
-    conv_state: Array = .{ .ctx = null },
+    conv_state: own.Slot = .{},
 
     pub fn deinit(self: *PleSlotState) void {
-        cmm.freeArr(&self.conv_state);
+        self.conv_state.deinit();
         self.prev_valid = false;
     }
 };
@@ -321,8 +323,8 @@ pub fn forwardWithHostEmb(
     seq_len: c_int,
     s: Stream,
 ) !Array {
-    const emb = prebuildEmbArray(host_u16, hash.n_heads, table.dim, batch, seq_len);
-    defer _ = mlx.mlx_array_free(emb);
+    var emb = prebuildEmbArray(host_u16, hash.n_heads, table.dim, batch, seq_len);
+    defer own.drop(&emb);
     return forwardWithEmbArray(c, pw, state, stream, emb, ones_hidden, batch, seq_len, s);
 }
 
@@ -368,33 +370,33 @@ pub fn forwardBatched(
     const hidden: c_int = @intCast(c.hidden_size);
     const b_c: c_int = @intCast(b_cnt);
 
-    const emb_rows = try allocator.alloc(Array, b_cnt);
+    var emb_rows = try allocator.alloc(Array, b_cnt);
     defer {
-        for (emb_rows) |ea| {
-            if (ea.ctx != null) _ = mlx.mlx_array_free(ea);
+        for (emb_rows) |*ea| {
+            if (ea.ctx != null) own.drop(ea);
         }
         allocator.free(emb_rows);
     }
-    @memset(emb_rows, .{ .ctx = null });
+    @memset(emb_rows, .{});
     for (0..b_cnt) |bi| {
         emb_rows[bi] = try gatherEmbedding(allocator, hash, table, states[bi], ids[bi .. bi + 1], 1, 1);
     }
     const evec = mlx.mlx_vector_array_new_data(emb_rows.ptr, emb_rows.len);
     defer _ = mlx.mlx_vector_array_free(evec);
     var emb_cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(emb_cat);
+    defer own.drop(&emb_cat);
     try mlx.check(mlx.mlx_concatenate_axis(&emb_cat, evec, 0, s)); // [B, 1, emb_dim]
 
     var stream_b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(stream_b);
+    defer own.drop(&stream_b);
     try mlx.check(mlx.mlx_reshape(&stream_b, stream, &[_]c_int{ b_c, 1, hc * hidden }, 3, s));
 
-    const out_b = try forwardWithEmb(c, pw, stream_b, emb_cat, null, null, states, ones_hidden, b_c, 1, s);
-    defer _ = mlx.mlx_array_free(out_b);
+    var out_b = try forwardWithEmb(c, pw, stream_b, emb_cat, null, null, states, ones_hidden, b_c, 1, s);
+    defer own.drop(&out_b);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_reshape(&out, out_b, &[_]c_int{ 1, b_c, hc * hidden }, 3, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn forwardWithEmb(
@@ -442,9 +444,9 @@ fn forwardWithEmb(
         const stream_rc = try ensureRowContiguous(stream, s);
         defer stream_rc.deinit();
 
-        var prev_out_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        var prev_out_rc: ContigArr = .{ .arr = .{}, .owned = false };
         defer prev_out_rc.deinit();
-        var prev_inj_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        var prev_inj_rc: ContigArr = .{ .arr = .{}, .owned = false };
         defer prev_inj_rc.deinit();
         var po_arg: ?Array = null;
         var pi_arg: ?Array = null;
@@ -455,8 +457,8 @@ fn forwardWithEmb(
             pi_arg = prev_inj_rc.arr;
         }
 
-        const j_out = try h8l.matmul(emb, &pw.joined_kv.?, &emb_cache, s);
-        defer _ = mlx.mlx_array_free(j_out);
+        var j_out = try h8l.matmul(emb, &pw.joined_kv.?, &emb_cache, s);
+        defer own.drop(&j_out);
         var gn2 = try tnx.qwen4.ple.pleGateNormJoinedV2(
             j_out,
             stream_rc.arr,
@@ -474,11 +476,11 @@ fn forwardWithEmb(
         );
         defer gn2.deinit();
 
-        var prev_state_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        var prev_state_rc: ContigArr = .{ .arr = .{}, .owned = false };
         defer prev_state_rc.deinit();
         var prev_opt_v2: ?Array = null;
-        if (states[0].conv_state.ctx != null) {
-            prev_state_rc = try ensureRowContiguous(states[0].conv_state, s);
+        if (states[0].conv_state.get().ctx != null) {
+            prev_state_rc = try ensureRowContiguous(states[0].conv_state.get(), s);
             prev_opt_v2 = prev_state_rc.arr;
         }
 
@@ -496,21 +498,17 @@ fn forwardWithEmb(
         );
         defer ca2.deinit();
 
-        cmm.freeArr(&states[0].conv_state);
-        states[0].conv_state = ca2.new_state;
-        ca2.new_state = .{ .ctx = null };
+        states[0].conv_state.set(own.take(&ca2.new_state));
 
-        const out = ca2.out;
-        ca2.out = .{ .ctx = null };
-        return out;
+        return own.take(&ca2.out).unwrap();
     }
 
-    var written_stream: Array = .{ .ctx = null };
-    defer cmm.freeArr(&written_stream);
+    var written_stream: Array = .{};
+    defer own.drop(&written_stream);
     var stream_eff = stream;
     if (has_write) {
         var inj4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(inj4);
+        defer own.drop(&inj4);
         try mlx.check(mlx.mlx_reshape(&inj4, prev_inj_opt.?, &[_]c_int{ batch, seq_len, hc_cnt, 1 }, 4, s));
         written_stream = try hc_mod.hcWrite(c, stream, prev_out_opt.?, inj4, batch, seq_len, s);
         stream_eff = written_stream;
@@ -521,40 +519,40 @@ fn forwardWithEmb(
         defer stream_rc.deinit();
 
         var gn = if (pw.joined_kv) |*jkv| blk_j: {
-            const j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(j_out);
+            var j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
+            defer own.drop(&j_out);
             break :blk_j try tnx.qwen4.ple.pleGateNormJoined(j_out, stream_rc.arr, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
         } else blk_sep: {
-            const kr = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(kr);
-            const val = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(val);
+            var kr = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
+            defer own.drop(&kr);
+            var val = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
+            defer own.drop(&val);
             break :blk_sep try tnx.qwen4.ple.pleGateNorm(kr, val, stream_rc.arr, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
         };
         defer gn.deinit();
 
         var prev_cat = mlx.mlx_array_new();
-        defer cmm.freeArr(&prev_cat);
+        defer own.drop(&prev_cat);
         var prev_opt: ?Array = null;
         if (batch == 1) {
-            if (states[0].conv_state.ctx != null) prev_opt = states[0].conv_state;
+            if (states[0].conv_state.get().ctx != null) prev_opt = states[0].conv_state.get();
         } else {
             var any_prev = false;
             const b_u: usize = @intCast(batch);
             for (0..b_u) |bi| {
-                if (states[bi].conv_state.ctx != null) {
+                if (states[bi].conv_state.get().ctx != null) {
                     any_prev = true;
                     break;
                 }
             }
             if (any_prev) {
-                var zero_slot: Array = .{ .ctx = null };
-                defer cmm.freeArr(&zero_slot);
-                var prev_buf: [16]Array = @splat(.{ .ctx = null });
+                var zero_slot: Array = .{};
+                defer own.drop(&zero_slot);
+                var prev_buf: [16]Array = @splat(.{});
                 if (b_u > prev_buf.len) return error.InvalidBatchSize;
                 for (0..b_u) |bi| {
-                    if (states[bi].conv_state.ctx != null) {
-                        prev_buf[bi] = states[bi].conv_state;
+                    if (states[bi].conv_state.get().ctx != null) {
+                        prev_buf[bi] = states[bi].conv_state.get();
                     } else {
                         if (zero_slot.ctx == null) {
                             zero_slot = mlx.mlx_array_new();
@@ -574,35 +572,30 @@ fn forwardWithEmb(
         defer ca.deinit();
 
         if (batch == 1) {
-            cmm.freeArr(&states[0].conv_state);
-            states[0].conv_state = ca.new_state;
-            ca.new_state = .{ .ctx = null };
+            states[0].conv_state.set(own.take(&ca.new_state));
         } else {
             const b_u: usize = @intCast(batch);
             for (0..b_u) |bi| {
                 const b_i: c_int = @intCast(bi);
                 var tail = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(tail);
+                defer own.drop(&tail);
                 try mlx.check(mlx.mlx_slice(&tail, ca.new_state, &[_]c_int{ b_i, 0, 0 }, 3, &[_]c_int{ b_i + 1, state_len, c_tot }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 var owned = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(owned);
+                defer own.drop(&owned);
                 try mlx.check(mlx.mlx_contiguous(&owned, tail, true, s));
-                cmm.freeArr(&states[bi].conv_state);
-                states[bi].conv_state = owned;
+                states[bi].conv_state.set(own.take(&owned));
             }
         }
-        const out = ca.out;
-        ca.out = .{ .ctx = null };
-        return out;
+        return own.take(&ca.out).unwrap();
     }
 
-    var key_raw: Array = .{ .ctx = null };
-    var value: Array = .{ .ctx = null };
-    defer _ = mlx.mlx_array_free(key_raw);
-    defer _ = mlx.mlx_array_free(value);
+    var key_raw: Array = .{};
+    var value: Array = .{};
+    defer own.drop(&key_raw);
+    defer own.drop(&value);
     if (pw.joined_kv) |*jkv| {
-        const j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
-        defer _ = mlx.mlx_array_free(j_out);
+        var j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
+        defer own.drop(&j_out);
         const st3_p = [_]c_int{ 1, 1, 1 };
         const kw = hc_cnt * hidden;
         key_raw = mlx.mlx_array_new();
@@ -613,81 +606,81 @@ fn forwardWithEmb(
         key_raw = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
         value = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
     }
-    const key4 = try cmm.hcGroupNorm(key_raw, pw.norm_key, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(key4);
-    const query4 = try cmm.hcGroupNorm(stream_eff, pw.norm_query, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(query4);
+    var key4 = try cmm.hcGroupNorm(key_raw, pw.norm_key, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&key4);
+    var query4 = try cmm.hcGroupNorm(stream_eff, pw.norm_query, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&query4);
 
     var kq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kq);
+    defer own.drop(&kq);
     try mlx.check(mlx.mlx_multiply(&kq, key4, query4, s));
     var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
+    defer own.drop(&gate);
     try mlx.check(mlx.mlx_sum_axis(&gate, kq, -1, true, s)); // [B, S, hc, 1]
 
     const gate_dt = mlx.mlx_array_dtype(gate);
-    const inv_sqrt_h = try cmm.scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), gate_dt, s);
-    defer _ = mlx.mlx_array_free(inv_sqrt_h);
+    var inv_sqrt_h = try cmm.scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), gate_dt, s);
+    defer own.drop(&inv_sqrt_h);
     var gate_sc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate_sc);
+    defer own.drop(&gate_sc);
     try mlx.check(mlx.mlx_multiply(&gate_sc, gate, inv_sqrt_h, s));
 
     // sqrt(max(|g|, 1e-6)) * sign(g) -> sigmoid
     var g_abs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_abs);
+    defer own.drop(&g_abs);
     try mlx.check(mlx.mlx_abs(&g_abs, gate_sc, s));
-    const floor = try cmm.scalarOf(1e-6, gate_dt, s);
-    defer _ = mlx.mlx_array_free(floor);
+    var floor = try cmm.scalarOf(1e-6, gate_dt, s);
+    defer own.drop(&floor);
     var g_max = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_max);
+    defer own.drop(&g_max);
     try mlx.check(mlx.mlx_maximum(&g_max, g_abs, floor, s));
     var g_sqrt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sqrt);
+    defer own.drop(&g_sqrt);
     try mlx.check(mlx.mlx_sqrt(&g_sqrt, g_max, s));
     var g_sign = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sign);
+    defer own.drop(&g_sign);
     try mlx.check(mlx.mlx_sign(&g_sign, gate_sc, s));
     var g_signed = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_signed);
+    defer own.drop(&g_signed);
     try mlx.check(mlx.mlx_multiply(&g_signed, g_sqrt, g_sign, s));
     var g_sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sig);
+    defer own.drop(&g_sig);
     try mlx.check(mlx.mlx_sigmoid(&g_sig, g_signed, s));
 
     var value4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(value4);
+    defer own.drop(&value4);
     try mlx.check(mlx.mlx_reshape(&value4, value, &[_]c_int{ batch, seq_len, 1, hidden }, 4, s));
     var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
+    defer own.drop(&gv4);
     try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, s));
     const flat_shape = [_]c_int{ batch, seq_len, c_tot };
     var gv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv);
+    defer own.drop(&gv);
     try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, s));
 
-    const gvn4 = try cmm.hcGroupNorm(gv, pw.norm_conv, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(gvn4);
+    var gvn4 = try cmm.hcGroupNorm(gv, pw.norm_conv, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&gvn4);
     var gvn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gvn);
+    defer own.drop(&gvn);
     try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, s));
 
     var prev_state = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prev_state);
+    defer own.drop(&prev_state);
     if (batch == 1) {
-        if (states[0].conv_state.ctx != null) {
-            try mlx.check(mlx.mlx_array_set(&prev_state, states[0].conv_state));
+        if (states[0].conv_state.get().ctx != null) {
+            try mlx.check(mlx.mlx_array_set(&prev_state, states[0].conv_state.get()));
         } else {
             try mlx.check(mlx.mlx_zeros(&prev_state, &[_]c_int{ 1, state_len, c_tot }, 3, .bfloat16, s));
         }
     } else {
-        var zero_slot: Array = .{ .ctx = null };
-        defer cmm.freeArr(&zero_slot);
-        var prev_buf: [16]Array = @splat(.{ .ctx = null });
+        var zero_slot: Array = .{};
+        defer own.drop(&zero_slot);
+        var prev_buf: [16]Array = @splat(.{});
         const b_u: usize = @intCast(batch);
         if (b_u > prev_buf.len) return error.InvalidBatchSize;
         for (0..b_u) |bi| {
-            if (states[bi].conv_state.ctx != null) {
-                prev_buf[bi] = states[bi].conv_state;
+            if (states[bi].conv_state.get().ctx != null) {
+                prev_buf[bi] = states[bi].conv_state.get();
             } else {
                 if (zero_slot.ctx == null) {
                     zero_slot = mlx.mlx_array_new();
@@ -705,14 +698,14 @@ fn forwardWithEmb(
     const vec = mlx.mlx_vector_array_new_data(&parts, 2);
     defer _ = mlx.mlx_vector_array_free(vec);
     var cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat);
+    defer own.drop(&cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
 
     var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
+    defer own.drop(&conv);
     try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, c_tot, s));
-    const conv_act = try cmm.silu(conv, s);
-    defer _ = mlx.mlx_array_free(conv_act);
+    var conv_act = try cmm.silu(conv, s);
+    defer own.drop(&conv_act);
 
     // Save materialized last `state_len` rows per slot so conv state does not pin the chunk buffer.
     {
@@ -721,23 +714,22 @@ fn forwardWithEmb(
         for (0..b_u) |bi| {
             const b_i: c_int = @intCast(bi);
             var tail = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tail);
+            defer own.drop(&tail);
             try mlx.check(mlx.mlx_slice(&tail, cat, &[_]c_int{ b_i, total - state_len, 0 }, 3, &[_]c_int{ b_i + 1, total, c_tot }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             var owned = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(owned);
+            defer own.drop(&owned);
             try mlx.check(mlx.mlx_contiguous(&owned, tail, true, s));
-            cmm.freeArr(&states[bi].conv_state);
-            states[bi].conv_state = owned;
+            states[bi].conv_state.set(own.take(&owned));
         }
     }
 
     var addend = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(addend);
+    defer own.drop(&addend);
     try mlx.check(mlx.mlx_add(&addend, gv, conv_act, s));
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_add(&out, stream_eff, addend, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn prewarmPlePrefill(s: Stream) !void {
@@ -750,21 +742,21 @@ fn prewarmPlePrefill(s: Stream) !void {
     const dilation: c_int = 3;
     const eps: f32 = 1e-6;
 
-    const emb = try zeroArr(&[_]c_int{ seq_len, hidden }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(emb);
+    var emb = try zeroArr(&[_]c_int{ seq_len, hidden }, .bfloat16, s);
+    defer own.drop(&emb);
     const fmt_2k = tnx.hint8Format(@intCast(hidden)) orelse return;
     var qx = try tnx.quantizeI8(emb, fmt_2k, .x, s);
     defer qx.deinit();
 
-    const w_jkv = try zeroArr(&[_]c_int{ jkv_n, hidden }, .int8, s);
-    defer _ = mlx.mlx_array_free(w_jkv);
-    const ws_jkv = try zeroArr(&[_]c_int{ @divExact(hidden, 256), jkv_n }, .float32, s);
-    defer _ = mlx.mlx_array_free(ws_jkv);
+    var w_jkv = try zeroArr(&[_]c_int{ jkv_n, hidden }, .int8, s);
+    defer own.drop(&w_jkv);
+    var ws_jkv = try zeroArr(&[_]c_int{ @divExact(hidden, 256), jkv_n }, .float32, s);
+    defer own.drop(&ws_jkv);
 
-    var j_out: Array = .{ .ctx = null };
-    defer cmm.freeArr(&j_out);
-    var j_out_tail: Array = .{ .ctx = null };
-    defer cmm.freeArr(&j_out_tail);
+    var j_out: Array = .{};
+    defer own.drop(&j_out);
+    var j_out_tail: Array = .{};
+    defer own.drop(&j_out_tail);
     const cfg_jkv_18k = tnx.blockConfigFor(fmt_2k, 18432, jkv_n, hidden);
     if (cfg_jkv_18k) |cfg_jkv| {
         j_out = try tnx.gemmI8Block(qx.q, w_jkv, qx.s, ws_jkv, cfg_jkv, .bfloat16, s);
@@ -775,43 +767,42 @@ fn prewarmPlePrefill(s: Stream) !void {
         }
     }
 
-    const j_in = if (j_out.ctx != null) j_out else try zeroArr(&[_]c_int{ seq_len, jkv_n }, .bfloat16, s);
+    var j_in = if (j_out.ctx != null) j_out else try zeroArr(&[_]c_int{ seq_len, jkv_n }, .bfloat16, s);
     defer if (j_out.ctx == null) {
-        _ = mlx.mlx_array_free(j_in);
+        own.drop(&j_in);
     };
 
-    const stream_in = try zeroArr(&[_]c_int{ 1, seq_len, c_tot }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(stream_in);
-    const norm_key = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(norm_key);
-    const norm_query = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(norm_query);
-    const norm_conv = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(norm_conv);
-    const conv_w = try zeroArr(&[_]c_int{ c_tot, k_size, 1 }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(conv_w);
+    var stream_in = try zeroArr(&[_]c_int{ 1, seq_len, c_tot }, .bfloat16, s);
+    defer own.drop(&stream_in);
+    var norm_key = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
+    defer own.drop(&norm_key);
+    var norm_query = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
+    defer own.drop(&norm_query);
+    var norm_conv = try zeroArr(&[_]c_int{ hc, hidden }, .bfloat16, s);
+    defer own.drop(&norm_conv);
+    var conv_w = try zeroArr(&[_]c_int{ c_tot, k_size, 1 }, .bfloat16, s);
+    defer own.drop(&conv_w);
 
-    var ev_buf: [14]Array = @splat(.{ .ctx = null });
-    defer for (&ev_buf) |*a| cmm.freeArr(a);
+    var ev_buf: [14]Array = @splat(.{});
+    defer for (&ev_buf) |*a| own.drop(a);
     var ev_n: usize = 0;
 
     if (j_out_tail.ctx != null) {
-        ev_buf[ev_n] = j_out_tail;
-        j_out_tail = .{ .ctx = null };
+        ev_buf[ev_n] = own.take(&j_out_tail).unwrap();
         ev_n += 1;
     }
 
     // Actual Qwen4 joined_kv weight is [10240, 1024] (emb_dim = 1024).
     const emb_k1: c_int = 1024;
     if (tnx.hint8Format(@intCast(emb_k1))) |fmt_1k| {
-        const emb_1k = try zeroArr(&[_]c_int{ seq_len, emb_k1 }, .bfloat16, s);
-        defer _ = mlx.mlx_array_free(emb_1k);
+        var emb_1k = try zeroArr(&[_]c_int{ seq_len, emb_k1 }, .bfloat16, s);
+        defer own.drop(&emb_1k);
         var qx_1k = try tnx.quantizeI8(emb_1k, fmt_1k, .x, s);
         defer qx_1k.deinit();
-        const w_jkv_1k = try zeroArr(&[_]c_int{ jkv_n, emb_k1 }, .int8, s);
-        defer _ = mlx.mlx_array_free(w_jkv_1k);
-        const ws_jkv_1k = try zeroArr(&[_]c_int{ @divExact(emb_k1, 256), jkv_n }, .float32, s);
-        defer _ = mlx.mlx_array_free(ws_jkv_1k);
+        var w_jkv_1k = try zeroArr(&[_]c_int{ jkv_n, emb_k1 }, .int8, s);
+        defer own.drop(&w_jkv_1k);
+        var ws_jkv_1k = try zeroArr(&[_]c_int{ @divExact(emb_k1, 256), jkv_n }, .float32, s);
+        defer own.drop(&ws_jkv_1k);
         const cfg_1k_18k = tnx.blockConfigFor(fmt_1k, 18432, jkv_n, emb_k1);
         if (cfg_1k_18k) |c1k| {
             ev_buf[ev_n] = try tnx.gemmI8Block(qx_1k.q, w_jkv_1k, qx_1k.s, ws_jkv_1k, c1k, .bfloat16, s);
@@ -830,30 +821,26 @@ fn prewarmPlePrefill(s: Stream) !void {
         defer gn.deinit();
         var ca = try tnx.qwen4.ple.pleDilatedConvAdd(null, gn.gvn, gn.gv, stream_in, conv_w, 1, seq_len, c_tot, k_size, dilation, s);
         defer ca.deinit();
-        ev_buf[ev_n] = ca.out;
+        ev_buf[ev_n] = own.take(&ca.out).unwrap();
         ev_n += 1;
-        ca.out = .{ .ctx = null };
-        ev_buf[ev_n] = ca.new_state;
+        ev_buf[ev_n] = own.take(&ca.new_state).unwrap();
         ev_n += 1;
-        ca.new_state = .{ .ctx = null };
     }
 
     if (pleGpuV2Enabled()) {
-        const prev_out = try zeroArr(&[_]c_int{ 1, seq_len, hidden }, .bfloat16, s);
-        defer _ = mlx.mlx_array_free(prev_out);
-        const prev_inj = try zeroArr(&[_]c_int{ 1, seq_len, hc, 1 }, .bfloat16, s);
-        defer _ = mlx.mlx_array_free(prev_inj);
+        var prev_out = try zeroArr(&[_]c_int{ 1, seq_len, hidden }, .bfloat16, s);
+        defer own.drop(&prev_out);
+        var prev_inj = try zeroArr(&[_]c_int{ 1, seq_len, hc, 1 }, .bfloat16, s);
+        defer own.drop(&prev_inj);
 
         var gn2 = try tnx.qwen4.ple.pleGateNormJoinedV2(j_in, stream_in, prev_out, prev_inj, norm_key, norm_query, norm_conv, hc, hidden, 1, seq_len, eps, s);
         defer gn2.deinit();
         var ca2 = try tnx.qwen4.ple.pleDilatedConvAddV2(null, gn2.gvn, gn2.gv, conv_w, 1, seq_len, c_tot, k_size, dilation, s);
         defer ca2.deinit();
-        ev_buf[ev_n] = ca2.out;
+        ev_buf[ev_n] = own.take(&ca2.out).unwrap();
         ev_n += 1;
-        ca2.out = .{ .ctx = null };
-        ev_buf[ev_n] = ca2.new_state;
+        ev_buf[ev_n] = own.take(&ca2.new_state).unwrap();
         ev_n += 1;
-        ca2.new_state = .{ .ctx = null };
     }
 
     if (ev_n > 0) {

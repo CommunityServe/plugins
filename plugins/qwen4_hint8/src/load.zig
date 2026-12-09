@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const log = kit.log;
@@ -79,14 +80,14 @@ pub const LoadedModel = struct {
     hint4l_moe_count: u32 = 0,
 
     pub fn deinit(self: *LoadedModel) void {
-        cmm.freeArr(&self.embed_w);
+        own.drop(&self.embed_w);
         self.lm_head.deinit();
         if (self.draft_lm_head_q4) |*qw| qw.deinit();
         if (self.draft_lm_head_q2) |*q2w| q2w.deinit();
         for (self.layers) |*l| l.deinit();
         self.allocator.free(self.layers);
         self.mixer.deinit();
-        cmm.freeArr(&self.ones_hidden);
+        own.drop(&self.ones_hidden);
         self.ple_table.close();
         self.gdn_scratch.deinit();
         if (self.mtp) |*mw| mw.deinit();
@@ -112,7 +113,7 @@ const Reader = struct {
 
     fn borrowWithSrc(self: *const Reader, name: []const u8) !Borrowed {
         const a = self.src.tensor(name);
-        if (a.ctx == null) return .{ .arr = .{ .ctx = null }, .src_arr = .{ .ctx = null } };
+        if (a.ctx == null) return .{ .arr = .{}, .src_arr = .{} };
         return .{ .arr = try cmm.cloneArr(.{ .ctx = a.ctx }), .src_arr = .{ .ctx = a.ctx } };
     }
 
@@ -140,27 +141,29 @@ const Reader = struct {
     fn loadLinear(self: *Reader, base: []const u8, scale_mul: ?f32) !LinearWeight {
         var nb: [320]u8 = undefined;
         const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const w = try self.need(w_name);
+        var w = try self.need(w_name);
+        defer own.drop(&w);
         const dt = mlx.mlx_array_dtype(w);
         if (dt == .int8) {
-            errdefer _ = mlx.mlx_array_free(w);
             var sb: [320]u8 = undefined;
             const s_name = try std.fmt.bufPrint(&sb, "{s}.scales", .{base});
             var sc = try self.need(s_name);
-            errdefer _ = mlx.mlx_array_free(sc);
+            defer own.drop(&sc);
             if (mlx.mlx_array_dtype(sc) != .float32) {
                 var sc32 = mlx.mlx_array_new();
+                defer own.drop(&sc32);
                 try mlx.check(mlx.mlx_astype(&sc32, sc, .float32, self.s));
-                _ = mlx.mlx_array_free(sc);
-                sc = sc32;
+                own.drop(&sc);
+                sc = own.take(&sc32).unwrap();
             }
             if (scale_mul) |mul| {
-                const mv = mlx.mlx_array_new_float(mul);
-                defer _ = mlx.mlx_array_free(mv);
+                var mv = mlx.mlx_array_new_float(mul);
+                defer own.drop(&mv);
                 var scaled = mlx.mlx_array_new();
+                defer own.drop(&scaled);
                 try mlx.check(mlx.mlx_multiply(&scaled, sc, mv, self.s));
-                _ = mlx.mlx_array_free(sc);
-                sc = scaled;
+                own.drop(&sc);
+                sc = own.take(&scaled).unwrap();
             }
             const wsh = mlx.getShape(w);
             if (wsh.len != 2) return error.InvalidHint8Shape;
@@ -170,57 +173,58 @@ const Reader = struct {
             try self.track(w);
             try self.track(sc);
             self.hint8_linears += 1;
-            return .{ .hint8 = .{ .q = w, .s = sc, .fmt = fmt, .rows = rows, .cols = cols } };
+            return .{ .hint8 = .{ .q = own.take(&w).unwrap(), .s = own.take(&sc).unwrap(), .fmt = fmt, .rows = rows, .cols = cols } };
         }
 
-        defer _ = mlx.mlx_array_free(w);
         var w_use = try cmm.cloneArr(w);
-        defer _ = mlx.mlx_array_free(w_use);
+        defer own.drop(&w_use);
         if (dt != .bfloat16) {
             var bf = mlx.mlx_array_new();
+            defer own.drop(&bf);
             try mlx.check(mlx.mlx_astype(&bf, w_use, .bfloat16, self.s));
-            _ = mlx.mlx_array_free(w_use);
-            w_use = bf;
+            own.drop(&w_use);
+            w_use = own.take(&bf).unwrap();
         }
         if (scale_mul) |mul| {
             var f32_w = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f32_w);
+            defer own.drop(&f32_w);
             try mlx.check(mlx.mlx_astype(&f32_w, w_use, .float32, self.s));
-            const mv = mlx.mlx_array_new_float(mul);
-            defer _ = mlx.mlx_array_free(mv);
+            var mv = mlx.mlx_array_new_float(mul);
+            defer own.drop(&mv);
             var scaled = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(scaled);
+            defer own.drop(&scaled);
             try mlx.check(mlx.mlx_multiply(&scaled, f32_w, mv, self.s));
             var scaled_bf = mlx.mlx_array_new();
+            defer own.drop(&scaled_bf);
             try mlx.check(mlx.mlx_astype(&scaled_bf, scaled, .bfloat16, self.s));
-            _ = mlx.mlx_array_free(w_use);
-            w_use = scaled_bf;
+            own.drop(&w_use);
+            w_use = own.take(&scaled_bf).unwrap();
         }
         var wt = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(wt);
+        defer own.drop(&wt);
         try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
         var wt_c = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(wt_c);
+        defer own.drop(&wt_c);
         try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, self.s));
-        _ = mlx.mlx_array_free(wt);
+        own.drop(&wt);
         try self.track(wt_c);
         self.bf16_linears += 1;
-        return .{ .bf16 = wt_c };
+        return .{ .bf16 = own.take(&wt_c).unwrap() };
     }
 
     fn loadNorm(self: *Reader, full: []const u8, add_delta: bool, reshape_2d: ?[2]c_int) !Array {
-        const raw = try self.need(full);
-        defer _ = mlx.mlx_array_free(raw);
+        var raw = try self.need(full);
+        defer own.drop(&raw);
         var cur = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(cur);
+        defer own.drop(&cur);
         if (add_delta) {
             var f32_a = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f32_a);
+            defer own.drop(&f32_a);
             try mlx.check(mlx.mlx_astype(&f32_a, raw, .float32, self.s));
-            const one = mlx.mlx_array_new_float(1.0);
-            defer _ = mlx.mlx_array_free(one);
+            var one = mlx.mlx_array_new_float(1.0);
+            defer own.drop(&one);
             var shifted = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(shifted);
+            defer own.drop(&shifted);
             try mlx.check(mlx.mlx_add(&shifted, f32_a, one, self.s));
             try mlx.check(mlx.mlx_astype(&cur, shifted, .bfloat16, self.s));
         } else if (mlx.mlx_array_dtype(raw) == .bfloat16) {
@@ -230,40 +234,41 @@ const Reader = struct {
         }
         if (reshape_2d) |sh2| {
             var r = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(r);
+            defer own.drop(&r);
             try mlx.check(mlx.mlx_reshape(&r, cur, &sh2, 2, self.s));
-            _ = mlx.mlx_array_free(cur);
-            cur = r;
+            own.drop(&cur);
+            cur = own.take(&r).unwrap();
         }
         try self.track(cur);
-        return cur;
+        return own.take(&cur).unwrap();
     }
 
     fn loadRaw(self: *Reader, full: []const u8) !Array {
-        const raw = try self.need(full);
+        var raw = try self.need(full);
+        defer own.drop(&raw);
         try self.track(raw);
-        return raw;
+        return own.take(&raw).unwrap();
     }
 
     fn loadRawBf16(self: *Reader, full: []const u8) !Array {
-        const raw = try self.need(full);
+        var raw = try self.need(full);
+        defer own.drop(&raw);
         if (mlx.mlx_array_dtype(raw) == .bfloat16) {
             try self.track(raw);
-            return raw;
+            return own.take(&raw).unwrap();
         }
-        defer _ = mlx.mlx_array_free(raw);
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_astype(&out, raw, .bfloat16, self.s));
         try self.track(out);
-        return out;
+        return own.take(&out).unwrap();
     }
 
     fn loadConv1d(self: *Reader, full: []const u8) !Array {
-        const raw = try self.need(full);
-        defer _ = mlx.mlx_array_free(raw);
+        var raw = try self.need(full);
+        defer own.drop(&raw);
         var bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bf);
+        defer own.drop(&bf);
         if (mlx.mlx_array_dtype(raw) == .bfloat16) {
             try mlx.check(mlx.mlx_array_set(&bf, raw));
         } else {
@@ -271,17 +276,17 @@ const Reader = struct {
         }
         const sh = mlx.getShape(bf);
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         if (sh.len == 3 and sh[1] == 1 and sh[2] > 1) {
             var tr = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tr);
+            defer own.drop(&tr);
             try mlx.check(mlx.mlx_transpose_axes(&tr, bf, &[_]c_int{ 0, 2, 1 }, 3, self.s));
             try mlx.check(mlx.mlx_contiguous(&out, tr, true, self.s));
         } else {
             try mlx.check(mlx.mlx_array_set(&out, bf));
         }
         try self.track(out);
-        return out;
+        return own.take(&out).unwrap();
     }
 
     fn loadHc(self: *Reader, base: []const u8, with_inject: bool, c: *const cfg_mod.Config) !hc.HcWeights {
@@ -289,26 +294,23 @@ const Reader = struct {
         const delta = c.norm_convention == .delta;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(c.hc_count));
         const hc_sh = [2]c_int{ @intCast(c.hc_count), @intCast(c.hidden_size) };
-        var out_owned = false;
-        const norm_w = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}), delta, hc_sh);
-        errdefer if (!out_owned) {
-            _ = mlx.mlx_array_free(norm_w);
-        };
+        var norm_w = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}), delta, hc_sh);
+        defer own.drop(&norm_w);
         var down = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}), inv_hc);
-        errdefer if (!out_owned) down.deinit();
+        defer down.deinit();
         var up = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}), null);
-        errdefer if (!out_owned) up.deinit();
-        const inject: ?LinearWeight = if (with_inject)
+        defer up.deinit();
+        var inject: ?LinearWeight = if (with_inject)
             try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc)
         else
             null;
-        var out = hc.HcWeights{ .norm_w = norm_w, .down = down, .up = up, .inject = inject };
-        out_owned = true;
-        errdefer out.deinit();
+        defer if (inject) |*ij| ij.deinit();
+        var out = hc.HcWeights{ .norm_w = own.take(&norm_w).unwrap(), .down = cmm.moveOut(&down), .up = cmm.moveOut(&up), .inject = cmm.moveOut(&inject) };
+        defer out.deinit();
         try hc.prepareUpJhs(&out, c.hc_count, c.hidden_size, self.s);
         try self.track(out.up_jhs_q);
         try self.track(out.up_jhs_s);
-        return out;
+        return cmm.moveOut(&out);
     }
 
     fn loadPle(self: *Reader, base: []const u8, c: *const cfg_mod.Config) !ple.PleWeights {
@@ -319,19 +321,19 @@ const Reader = struct {
         errdefer key_proj.deinit();
         var value_proj = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.ple.value_proj", .{base}), null);
         errdefer value_proj.deinit();
-        const norm_key = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}), delta, hc_sh);
-        errdefer _ = mlx.mlx_array_free(norm_key);
-        const norm_query = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}), delta, hc_sh);
-        errdefer _ = mlx.mlx_array_free(norm_query);
-        const norm_conv = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}), delta, hc_sh);
-        errdefer _ = mlx.mlx_array_free(norm_conv);
+        var norm_key = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_key.weight", .{base}), delta, hc_sh);
+        defer own.drop(&norm_key);
+        var norm_query = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_query.weight", .{base}), delta, hc_sh);
+        defer own.drop(&norm_query);
+        var norm_conv = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.ple.norm_conv.weight", .{base}), delta, hc_sh);
+        defer own.drop(&norm_conv);
         const conv_w = try self.loadConv1d(try std.fmt.bufPrint(&nb, "{s}.ple.conv1d.weight", .{base}));
         return .{
             .key_proj = key_proj,
             .value_proj = value_proj,
-            .norm_key = norm_key,
-            .norm_query = norm_query,
-            .norm_conv = norm_conv,
+            .norm_key = own.take(&norm_key).unwrap(),
+            .norm_query = own.take(&norm_query).unwrap(),
+            .norm_conv = own.take(&norm_conv).unwrap(),
             .conv_w = conv_w,
         };
     }
@@ -341,31 +343,25 @@ const Reader = struct {
         // Support both `.weight` (HINT8 pack) and unsuffixed raw HF `experts.{gate_up,down}_proj`.
         const gu_w = try self.borrowWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.weight", .{base}));
         const gu_b = if (gu_w.arr.ctx != null) gu_w else try self.needWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{base}));
-        const gu = gu_b.arr;
-        var gu_alive = true;
-        errdefer if (gu_alive) {
-            _ = mlx.mlx_array_free(gu);
-        };
+        var gu = gu_b.arr;
+        defer own.drop(&gu);
 
         const dn_w = try self.borrowWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.weight", .{base}));
         const dn_b = if (dn_w.arr.ctx != null) dn_w else try self.needWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{base}));
-        const dn = dn_b.arr;
-        var dn_alive = true;
-        errdefer if (dn_alive) {
-            _ = mlx.mlx_array_free(dn);
-        };
+        var dn = dn_b.arr;
+        defer own.drop(&dn);
 
         if (mlx.mlx_array_dtype(gu) == .uint8) {
             const gu_m_b = try self.needWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}));
-            const gu_m = gu_m_b.arr;
-            errdefer _ = mlx.mlx_array_free(gu_m);
-            const gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(gu_s);
+            var gu_m = gu_m_b.arr;
+            defer own.drop(&gu_m);
+            var gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
+            defer own.drop(&gu_s);
             const dn_m_b = try self.needWithSrc(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.mscales", .{base}));
-            const dn_m = dn_m_b.arr;
-            errdefer _ = mlx.mlx_array_free(dn_m);
-            const dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(dn_s);
+            var dn_m = dn_m_b.arr;
+            defer own.drop(&dn_m);
+            var dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
+            defer own.drop(&dn_s);
 
             const group_size = try h8m.validateHint4lExperts(gu, gu_m, gu_s, dn, dn_m, dn_s, c.num_experts, c.hidden_size, c.moe_intermediate_size);
             try self.track(gu);
@@ -377,16 +373,16 @@ const Reader = struct {
             if (self.hint4l_packed_src) |list| {
                 try list.appendSlice(self.allocator, &.{ gu_b.src_arr, gu_m_b.src_arr, dn_b.src_arr, dn_m_b.src_arr });
             }
-            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size);
+            const routed = try h8m.hint4lRouted(own.take(&gu), own.take(&gu_m), own.take(&gu_s), own.take(&dn), own.take(&dn_m), own.take(&dn_s), group_size);
             self.hint4l_moes += 1;
             return routed;
         }
 
         if (mlx.mlx_array_dtype(gu) == .int8) {
-            const gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(gu_s);
-            const dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(dn_s);
+            var gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
+            defer own.drop(&gu_s);
+            var dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
+            defer own.drop(&dn_s);
 
             const gsh = mlx.getShape(gu);
             const dsh = mlx.getShape(dn);
@@ -398,22 +394,20 @@ const Reader = struct {
             try self.track(dn);
             try self.track(dn_s);
             self.hint8_moes += 1;
-            return .{ .hint8 = .{ .gate_up_q = gu, .gate_up_s = gu_s, .down_q = dn, .down_s = dn_s } };
+            return .{ .hint8 = .{ .gate_up_q = own.take(&gu).unwrap(), .gate_up_s = own.take(&gu_s).unwrap(), .down_q = own.take(&dn).unwrap(), .down_s = own.take(&dn_s).unwrap() } };
         }
 
         var gu_nk = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(gu_nk);
+        defer own.drop(&gu_nk);
         try mlx.check(mlx.mlx_contiguous(&gu_nk, gu, false, self.s));
-        _ = mlx.mlx_array_free(gu);
-        gu_alive = false;
+        own.drop(&gu);
         var dn_nk = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(dn_nk);
+        defer own.drop(&dn_nk);
         try mlx.check(mlx.mlx_contiguous(&dn_nk, dn, false, self.s));
-        _ = mlx.mlx_array_free(dn);
-        dn_alive = false;
+        own.drop(&dn);
         try self.track(gu_nk);
         try self.track(dn_nk);
-        return .{ .bf16 = .{ .gate_up_nk = gu_nk, .down_nk = dn_nk } };
+        return .{ .bf16 = .{ .gate_up_nk = own.take(&gu_nk).unwrap(), .down_nk = own.take(&dn_nk).unwrap() } };
     }
 
     fn loadMoe(self: *Reader, base: []const u8, c: *const cfg_mod.Config) !h8m.MoeWeights {
@@ -431,12 +425,12 @@ const Reader = struct {
         var seg = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.mlp.shared_expert_gate", .{base}), null);
         errdefer seg.deinit();
 
-        var router_q: Array = .{ .ctx = null };
-        errdefer cmm.freeArr(&router_q);
-        var router_s: Array = .{ .ctx = null };
-        errdefer cmm.freeArr(&router_s);
-        var sg_rot_f32: Array = .{ .ctx = null };
-        errdefer cmm.freeArr(&sg_rot_f32);
+        var router_q: Array = .{};
+        defer own.drop(&router_q);
+        var router_s: Array = .{};
+        defer own.drop(&router_s);
+        var sg_rot_f32: Array = .{};
+        defer own.drop(&sg_rot_f32);
         if (h8m.moeRouterI8Enabled() and router == .bf16 and seg == .bf16) {
             const rsh = mlx.getShape(router.bf16);
             const sgh = mlx.getShape(seg.bf16);
@@ -445,36 +439,36 @@ const Reader = struct {
                 const e_cnt = rsh[1];
                 if (k_dim >= 256 and @rem(k_dim, 256) == 0 and e_cnt >= 1 and e_cnt <= 256) {
                     var wr_t = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wr_t);
+                    defer own.drop(&wr_t);
                     try mlx.check(mlx.mlx_transpose(&wr_t, router.bf16, self.s));
                     var wr_tc = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wr_tc);
+                    defer own.drop(&wr_tc);
                     try mlx.check(mlx.mlx_contiguous(&wr_tc, wr_t, false, self.s));
                     const fmt_r: tnx.w8a8_block_f64.Format = if (tnx.hint8Format(@intCast(k_dim))) |hf|
                         if (hf.scale == .block and hf.h == 256 and hf.b == 256) hf else .{ .h = 256, .scale = .block, .b = 256 }
                     else
                         .{ .h = 256, .scale = .block, .b = 256 };
                     var qr = try tnx.quantizeI8(wr_tc, fmt_r, .w, self.s);
-                    errdefer qr.deinit();
+                    defer qr.deinit();
 
                     var wsg_t = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wsg_t);
+                    defer own.drop(&wsg_t);
                     try mlx.check(mlx.mlx_transpose(&wsg_t, seg.bf16, self.s));
                     var wsg_tc = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wsg_tc);
+                    defer own.drop(&wsg_tc);
                     try mlx.check(mlx.mlx_contiguous(&wsg_tc, wsg_t, false, self.s));
-                    const wsg_rot_2d = try tnx.rotateHint8(wsg_tc, 256, .float32, self.s);
-                    defer _ = mlx.mlx_array_free(wsg_rot_2d);
+                    var wsg_rot_2d = try tnx.rotateHint8(wsg_tc, 256, .float32, self.s);
+                    defer own.drop(&wsg_rot_2d);
                     var wsg_rot_1d = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(wsg_rot_1d);
+                    defer own.drop(&wsg_rot_1d);
                     try mlx.check(mlx.mlx_reshape(&wsg_rot_1d, wsg_rot_2d, &[_]c_int{k_dim}, 1, self.s));
 
                     try self.track(qr.q);
                     try self.track(qr.s);
                     try self.track(wsg_rot_1d);
-                    router_q = qr.q;
-                    router_s = qr.s;
-                    sg_rot_f32 = wsg_rot_1d;
+                    router_q = own.take(&qr.q).unwrap();
+                    router_s = own.take(&qr.s).unwrap();
+                    sg_rot_f32 = own.take(&wsg_rot_1d).unwrap();
                 }
             }
         }
@@ -486,9 +480,9 @@ const Reader = struct {
             .shared_up = su,
             .shared_down = sd,
             .shared_expert_gate = seg,
-            .router_q = router_q,
-            .router_s = router_s,
-            .sg_rot_f32 = sg_rot_f32,
+            .router_q = own.take(&router_q).unwrap(),
+            .router_s = own.take(&router_s).unwrap(),
+            .sg_rot_f32 = own.take(&sg_rot_f32).unwrap(),
         };
     }
 
@@ -504,14 +498,14 @@ const Reader = struct {
         errdefer b.deinit();
         var o = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.linear_attn.out_proj", .{base}), null);
         errdefer o.deinit();
-        const cw = try self.loadConv1d(try std.fmt.bufPrint(&nb, "{s}.linear_attn.conv1d.weight", .{base}));
-        errdefer _ = mlx.mlx_array_free(cw);
-        const al = try self.loadRaw(try std.fmt.bufPrint(&nb, "{s}.linear_attn.A_log", .{base}));
-        errdefer _ = mlx.mlx_array_free(al);
-        const al_bf16 = try self.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.linear_attn.A_log", .{base}));
-        errdefer _ = mlx.mlx_array_free(al_bf16);
-        const dtb = try self.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.linear_attn.dt_bias", .{base}));
-        errdefer _ = mlx.mlx_array_free(dtb);
+        var cw = try self.loadConv1d(try std.fmt.bufPrint(&nb, "{s}.linear_attn.conv1d.weight", .{base}));
+        defer own.drop(&cw);
+        var al = try self.loadRaw(try std.fmt.bufPrint(&nb, "{s}.linear_attn.A_log", .{base}));
+        defer own.drop(&al);
+        var al_bf16 = try self.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.linear_attn.A_log", .{base}));
+        defer own.drop(&al_bf16);
+        var dtb = try self.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.linear_attn.dt_bias", .{base}));
+        defer own.drop(&dtb);
         // linear_attn.norm.weight uses plain 1.0 convention on Qwen4 (NOT delta +1).
         const nw = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.linear_attn.norm.weight", .{base}), false, null);
         return .{
@@ -520,10 +514,10 @@ const Reader = struct {
             .in_proj_a = a,
             .in_proj_b = b,
             .out_proj = o,
-            .conv1d_w = cw,
-            .a_log = al,
-            .a_log_bf16 = al_bf16,
-            .dt_bias = dtb,
+            .conv1d_w = own.take(&cw).unwrap(),
+            .a_log = own.take(&al).unwrap(),
+            .a_log_bf16 = own.take(&al_bf16).unwrap(),
+            .dt_bias = own.take(&dtb).unwrap(),
             .norm_w = nw,
         };
     }
@@ -539,24 +533,24 @@ const Reader = struct {
         errdefer v.deinit();
         var o = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.self_attn.o_proj", .{base}), null);
         errdefer o.deinit();
-        const qn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(qn);
-        const kn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(kn);
+        var qn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{base}), delta, null);
+        defer own.drop(&qn);
+        var kn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{base}), delta, null);
+        defer own.drop(&kn);
         var iqk = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj", .{base}), null);
         errdefer iqk.deinit();
-        const iqn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(iqn);
+        var iqn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), delta, null);
+        defer own.drop(&iqn);
         const ikn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), delta, null);
         return .{
             .q_proj = q,
             .k_proj = k,
             .v_proj = v,
             .o_proj = o,
-            .q_norm = qn,
-            .k_norm = kn,
+            .q_norm = own.take(&qn).unwrap(),
+            .k_norm = own.take(&kn).unwrap(),
             .idx_qk = iqk,
-            .idx_q_norm = iqn,
+            .idx_q_norm = own.take(&iqn).unwrap(),
             .idx_k_norm = ikn,
         };
     }
@@ -750,8 +744,8 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     var r: Reader = .{ .src = src, .s = s, .eval_list = &eval_list, .hint4l_packed_src = &hint4l_packed_src, .allocator = allocator };
     var nb: [320]u8 = undefined;
 
-    const emb_w = try r.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{prefix}));
-    errdefer cmm.freeArr(@constCast(&emb_w));
+    var emb_w = try r.loadRawBf16(try std.fmt.bufPrint(&nb, "{s}.embed_tokens.weight", .{prefix}));
+    defer own.drop(&emb_w);
 
     var lm_head = blk: {
         for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |hbase| {
@@ -794,10 +788,10 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     var mixer = try r.loadHc(try std.fmt.bufPrint(&nb, "{s}.hyper_connection_mixer", .{prefix}), false, config);
     errdefer mixer.deinit();
 
-    const one = try cmm.scalarOf(1.0, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(one);
+    var one = try cmm.scalarOf(1.0, .bfloat16, s);
+    defer own.drop(&one);
     var ones_hidden = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ones_hidden);
+    defer own.drop(&ones_hidden);
     try mlx.check(mlx.mlx_full(&ones_hidden, &[_]c_int{@intCast(config.hidden_size)}, 1, one, .bfloat16, s));
     try r.track(ones_hidden);
 
@@ -812,27 +806,27 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     const draft_lm_hint8_ok = (lm_head == .hint8 and lm_head.hint8.fmt.scale == .block and @rem(lm_head.hint8.cols, 256) == 0);
     var draft_lm_head_q2: ?tnx.hint8_decode.Q2G64Weight = if (h8l.draftLmQ2Enabled() and draft_lm_hint8_ok) blk_q2: {
         var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
-        errdefer q2w.deinit();
+        defer q2w.deinit();
         const evq = mlx.mlx_vector_array_new_data(&[_]Array{ q2w.q, q2w.s, q2w.b }, 3);
         defer _ = mlx.mlx_vector_array_free(evq);
         try mlx.check(mlx.mlx_eval(evq));
         log.info("[qwen4_hint8] built Q2-G64 draft lm_head ({d:.1} MB)\n", .{
             @as(f64, @floatFromInt(q2w.residentBytes())) / (1024.0 * 1024.0),
         });
-        break :blk_q2 q2w;
+        break :blk_q2 cmm.moveOut(&q2w);
     } else null;
     errdefer if (draft_lm_head_q2) |*q2w| q2w.deinit();
 
     var draft_lm_head_q4: ?tnx.hint8_decode.Q4G64Weight = if (!h8l.draftLmQ2Enabled() and h8l.draftLmQ4Enabled() and draft_lm_hint8_ok) blk_q4: {
         var qw = try tnx.hint8_decode.quantizeHint8ToQ4G64(lm_head.hint8.q, lm_head.hint8.s, s);
-        errdefer qw.deinit();
+        defer qw.deinit();
         const evq = mlx.mlx_vector_array_new_data(&[_]Array{ qw.q, qw.s }, 2);
         defer _ = mlx.mlx_vector_array_free(evq);
         try mlx.check(mlx.mlx_eval(evq));
         log.info("[qwen4_hint8] built Q4-G64 draft lm_head ({d:.1} MB)\n", .{
             @as(f64, @floatFromInt(qw.residentBytes())) / (1024.0 * 1024.0),
         });
-        break :blk_q4 qw;
+        break :blk_q4 cmm.moveOut(&qw);
     } else null;
     errdefer if (draft_lm_head_q4) |*qw| qw.deinit();
 
@@ -1023,13 +1017,13 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
         .allocator = allocator,
         .config = config,
         .s = s,
-        .embed_w = emb_w,
+        .embed_w = own.take(&emb_w).unwrap(),
         .lm_head = lm_head,
         .draft_lm_head_q4 = draft_lm_head_q4,
         .draft_lm_head_q2 = draft_lm_head_q2,
         .layers = layers,
         .mixer = mixer,
-        .ones_hidden = ones_hidden,
+        .ones_hidden = own.take(&ones_hidden).unwrap(),
         .ple_hash = hash,
         .ple_table = table,
         .mtp = mtp_w,

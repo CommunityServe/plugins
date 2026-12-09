@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const own = kit.own;
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const mlx_arr = kit.mlx_array;
@@ -601,11 +602,11 @@ pub const TreeSpec = struct {
 };
 
 const LinearTreeArrays = struct {
-    table: Array = .{ .ctx = null },
-    anc: Array = .{ .ctx = null },
-    anc1: Array = .{ .ctx = null }, // [1] uint32 mask `(1<<len)-1` for linear draft steps
-    depth: Array = .{ .ctx = null },
-    path: Array = .{ .ctx = null },
+    table: Array = .{},
+    anc: Array = .{},
+    anc1: Array = .{}, // [1] uint32 mask `(1<<len)-1` for linear draft steps
+    depth: Array = .{},
+    path: Array = .{},
     paths_host: [max_tree_nodes * max_tree_nodes]i32 = @splat(0),
 };
 
@@ -651,7 +652,7 @@ fn getLinearTreeArrays(len: usize) LinearTreeArrays {
 
 const RopeProbeEntry = struct {
     rd: c_int = 0,
-    arr: Array = .{ .ctx = null },
+    arr: Array = .{},
 };
 var g_rope_probe_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_rope_probes: [max_tree_nodes + 1]RopeProbeEntry = @splat(.{});
@@ -666,7 +667,7 @@ fn ropeAngleRowsCached(
 ) !Array {
     if (rows >= 1 and rows <= max_tree_nodes and rd > 0 and rd <= 256 and @rem(rd, 2) == 0) {
         const ru: usize = @intCast(rows);
-        var probe: Array = .{ .ctx = null };
+        var probe: Array = .{};
         {
             _ = std.c.pthread_mutex_lock(&g_rope_probe_mu);
             defer _ = std.c.pthread_mutex_unlock(&g_rope_probe_mu);
@@ -685,15 +686,15 @@ fn ropeAngleRowsCached(
         }
         if (probe.ctx != null) {
             var rotated = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(rotated);
-            try mlx.check(mlx.mlx_fast_rope(&rotated, probe, rd, false, .{ .value = rope_theta, .has_value = true }, 1.0, offset, .{ .ctx = null }, s));
+            defer own.drop(&rotated);
+            try mlx.check(mlx.mlx_fast_rope(&rotated, probe, rd, false, .{ .value = rope_theta, .has_value = true }, 1.0, offset, .{}, s));
             var flat = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(flat);
+            defer own.drop(&flat);
             try mlx.check(mlx.mlx_reshape(&flat, rotated, &[_]c_int{rows * rd}, 1, s));
-            return flat;
+            return own.take(&flat).unwrap();
         }
     }
-    return try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = rope_theta, .has_value = true }, .{ .ctx = null }, offset, rows, allocator, 1.0, 1.0);
+    return try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = rope_theta, .has_value = true }, .{}, offset, rows, allocator, 1.0, 1.0);
 }
 
 pub const MtpWeights = struct {
@@ -717,8 +718,8 @@ pub const MtpWeights = struct {
     bf16_moes: u32 = 0,
 
     pub fn deinit(self: *MtpWeights) void {
-        cmm.freeArr(&self.pre_norm_emb);
-        cmm.freeArr(&self.pre_norm_hid);
+        own.drop(&self.pre_norm_emb);
+        own.drop(&self.pre_norm_hid);
         self.fc_emb.deinit();
         self.fc_hid.deinit();
         self.hc_attn.deinit();
@@ -765,7 +766,7 @@ const MtpReader = struct {
 
     fn borrow(self: *const MtpReader, name: []const u8) !Array {
         const a = self.src.tensor(name);
-        if (a.ctx == null) return .{ .ctx = null };
+        if (a.ctx == null) return .{};
         return try cmm.cloneArr(.{ .ctx = a.ctx });
     }
 
@@ -815,27 +816,29 @@ const MtpReader = struct {
     fn loadLinearOptQ4(self: *MtpReader, base: []const u8, scale_mul: ?f32, allow_q4: bool) !LinearWeight {
         var nb: [320]u8 = undefined;
         const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
-        const w = try self.need(w_name);
+        var w = try self.need(w_name);
+        defer own.drop(&w);
         const dt = mlx.mlx_array_dtype(w);
         if (dt == .int8) {
-            errdefer _ = mlx.mlx_array_free(w);
             var sb: [320]u8 = undefined;
             const s_name = try std.fmt.bufPrint(&sb, "{s}.scales", .{base});
             var sc = try self.need(s_name);
-            errdefer _ = mlx.mlx_array_free(sc);
+            defer own.drop(&sc);
             if (mlx.mlx_array_dtype(sc) != .float32) {
                 var sc32 = mlx.mlx_array_new();
+                defer own.drop(&sc32);
                 try mlx.check(mlx.mlx_astype(&sc32, sc, .float32, self.s));
-                _ = mlx.mlx_array_free(sc);
-                sc = sc32;
+                own.drop(&sc);
+                sc = own.take(&sc32).unwrap();
             }
             if (scale_mul) |mul| {
-                const mv = mlx.mlx_array_new_float(mul);
-                defer _ = mlx.mlx_array_free(mv);
+                var mv = mlx.mlx_array_new_float(mul);
+                defer own.drop(&mv);
                 var scaled = mlx.mlx_array_new();
+                defer own.drop(&scaled);
                 try mlx.check(mlx.mlx_multiply(&scaled, sc, mv, self.s));
-                _ = mlx.mlx_array_free(sc);
-                sc = scaled;
+                own.drop(&sc);
+                sc = own.take(&scaled).unwrap();
             }
             const wsh = mlx.getShape(w);
             if (wsh.len != 2) return error.InvalidHint8Shape;
@@ -845,69 +848,70 @@ const MtpReader = struct {
             try self.track(w);
             try self.track(sc);
             self.hint8_linears += 1;
-            return .{ .hint8 = .{ .q = w, .s = sc, .fmt = fmt, .rows = rows, .cols = cols } };
+            return .{ .hint8 = .{ .q = own.take(&w).unwrap(), .s = own.take(&sc).unwrap(), .fmt = fmt, .rows = rows, .cols = cols } };
         }
 
-        defer _ = mlx.mlx_array_free(w);
         var w_use = try cmm.cloneArr(w);
-        defer _ = mlx.mlx_array_free(w_use);
+        defer own.drop(&w_use);
         if (dt != .bfloat16) {
             var bf = mlx.mlx_array_new();
+            defer own.drop(&bf);
             try mlx.check(mlx.mlx_astype(&bf, w_use, .bfloat16, self.s));
-            _ = mlx.mlx_array_free(w_use);
-            w_use = bf;
+            own.drop(&w_use);
+            w_use = own.take(&bf).unwrap();
         }
         if (scale_mul) |mul| {
             var f32_w = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f32_w);
+            defer own.drop(&f32_w);
             try mlx.check(mlx.mlx_astype(&f32_w, w_use, .float32, self.s));
-            const mv = mlx.mlx_array_new_float(mul);
-            defer _ = mlx.mlx_array_free(mv);
+            var mv = mlx.mlx_array_new_float(mul);
+            defer own.drop(&mv);
             var scaled = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(scaled);
+            defer own.drop(&scaled);
             try mlx.check(mlx.mlx_multiply(&scaled, f32_w, mv, self.s));
             var scaled_bf = mlx.mlx_array_new();
+            defer own.drop(&scaled_bf);
             try mlx.check(mlx.mlx_astype(&scaled_bf, scaled, .bfloat16, self.s));
-            _ = mlx.mlx_array_free(w_use);
-            w_use = scaled_bf;
+            own.drop(&w_use);
+            w_use = own.take(&scaled_bf).unwrap();
         }
         if (allow_q4 and mtpQ4Enabled()) {
             const wsh = mlx.getShape(w_use);
             if (wsh.len == 2 and wsh[0] >= 64 and wsh[1] >= 256 and @rem(wsh[1], 64) == 0) {
                 var q4w = try h8l.quantizeBf16ToQ4(w_use, 4, 64, self.s);
-                errdefer q4w.deinit();
+                defer q4w.deinit();
                 try self.track(q4w.w);
                 try self.track(q4w.scales);
                 try self.track(q4w.biases);
                 self.q4_linears += 1;
-                return .{ .q4 = q4w };
+                return .{ .q4 = cmm.moveOut(&q4w) };
             }
         }
         var wt = mlx.mlx_array_new();
-        errdefer cmm.freeArr(&wt);
+        defer own.drop(&wt);
         try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
         var wt_c = mlx.mlx_array_new();
-        errdefer cmm.freeArr(&wt_c);
+        defer own.drop(&wt_c);
         try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, self.s));
-        cmm.freeArr(&wt);
+        own.drop(&wt);
         try self.track(wt_c);
         self.bf16_linears += 1;
-        return .{ .bf16 = wt_c };
+        return .{ .bf16 = own.take(&wt_c).unwrap() };
     }
 
     fn loadNorm(self: *MtpReader, full: []const u8, add_delta: bool, reshape_2d: ?[2]c_int) !Array {
-        const raw = try self.need(full);
-        defer _ = mlx.mlx_array_free(raw);
+        var raw = try self.need(full);
+        defer own.drop(&raw);
         var cur = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(cur);
+        defer own.drop(&cur);
         if (add_delta) {
             var f32_a = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f32_a);
+            defer own.drop(&f32_a);
             try mlx.check(mlx.mlx_astype(&f32_a, raw, .float32, self.s));
-            const one = mlx.mlx_array_new_float(1.0);
-            defer _ = mlx.mlx_array_free(one);
+            var one = mlx.mlx_array_new_float(1.0);
+            defer own.drop(&one);
             var shifted = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(shifted);
+            defer own.drop(&shifted);
             try mlx.check(mlx.mlx_add(&shifted, f32_a, one, self.s));
             try mlx.check(mlx.mlx_astype(&cur, shifted, .bfloat16, self.s));
         } else if (mlx.mlx_array_dtype(raw) == .bfloat16) {
@@ -917,13 +921,13 @@ const MtpReader = struct {
         }
         if (reshape_2d) |sh2| {
             var r = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(r);
+            defer own.drop(&r);
             try mlx.check(mlx.mlx_reshape(&r, cur, &sh2, 2, self.s));
-            _ = mlx.mlx_array_free(cur);
-            cur = r;
+            own.drop(&cur);
+            cur = own.take(&r).unwrap();
         }
         try self.track(cur);
-        return cur;
+        return own.take(&cur).unwrap();
     }
 
     fn loadHc(self: *MtpReader, base: []const u8, with_inject: bool, c: *const cfg_mod.Config) !hc.HcWeights {
@@ -931,54 +935,45 @@ const MtpReader = struct {
         const delta = c.norm_convention == .delta;
         const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(c.hc_count));
         const hc_sh = [2]c_int{ @intCast(c.hc_count), @intCast(c.hidden_size) };
-        var out_owned = false;
-        const norm_w = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}), delta, hc_sh);
-        errdefer if (!out_owned) {
-            _ = mlx.mlx_array_free(norm_w);
-        };
+        var norm_w = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}), delta, hc_sh);
+        defer own.drop(&norm_w);
         // Keep HC down/up in BF16 (or HINT8) so bf16HcEligible / hint8HcEligible engage
         // 2-launch fused HC + deferred hcWriteOrDefer across hc_attn, hc_mlp, and mixer.
         var down = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}), inv_hc);
-        errdefer if (!out_owned) down.deinit();
+        defer down.deinit();
         var up = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}), null);
-        errdefer if (!out_owned) up.deinit();
-        const inject: ?LinearWeight = if (with_inject)
+        defer up.deinit();
+        var inject: ?LinearWeight = if (with_inject)
             try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc)
         else
             null;
-        var out = hc.HcWeights{ .norm_w = norm_w, .down = down, .up = up, .inject = inject };
-        out_owned = true;
-        errdefer out.deinit();
+        defer if (inject) |*ij| ij.deinit();
+        var out = hc.HcWeights{ .norm_w = own.take(&norm_w).unwrap(), .down = cmm.moveOut(&down), .up = cmm.moveOut(&up), .inject = cmm.moveOut(&inject) };
+        defer out.deinit();
         try hc.prepareUpJhs(&out, c.hc_count, c.hidden_size, self.s);
         try self.track(out.up_jhs_q);
         try self.track(out.up_jhs_s);
-        return out;
+        return cmm.moveOut(&out);
     }
 
     fn loadExperts(self: *MtpReader, base: []const u8, c: *const cfg_mod.Config) !h8m.RoutedExperts {
         var nb: [320]u8 = undefined;
         const gu_w = try self.borrow(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.weight", .{base}));
-        const gu = if (gu_w.ctx != null) gu_w else try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{base}));
-
-        var dn_ok = false;
-        errdefer if (!dn_ok) {
-            _ = mlx.mlx_array_free(gu);
-        };
+        var gu = if (gu_w.ctx != null) gu_w else try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj", .{base}));
+        defer own.drop(&gu);
         const dn_w = try self.borrow(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.weight", .{base}));
-        const dn = if (dn_w.ctx != null) dn_w else try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{base}));
-        dn_ok = true;
+        var dn = if (dn_w.ctx != null) dn_w else try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj", .{base}));
+        defer own.drop(&dn);
 
         if (mlx.mlx_array_dtype(gu) == .uint8) {
-            errdefer _ = mlx.mlx_array_free(gu);
-            errdefer _ = mlx.mlx_array_free(dn);
-            const gu_m = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}));
-            errdefer _ = mlx.mlx_array_free(gu_m);
-            const gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(gu_s);
-            const dn_m = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.mscales", .{base}));
-            errdefer _ = mlx.mlx_array_free(dn_m);
-            const dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(dn_s);
+            var gu_m = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.mscales", .{base}));
+            defer own.drop(&gu_m);
+            var gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
+            defer own.drop(&gu_s);
+            var dn_m = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.mscales", .{base}));
+            defer own.drop(&dn_m);
+            var dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
+            defer own.drop(&dn_s);
 
             const group_size = try h8m.validateHint4lExperts(gu, gu_m, gu_s, dn, dn_m, dn_s, c.num_experts, c.hidden_size, c.moe_intermediate_size);
             try self.track(gu);
@@ -987,18 +982,16 @@ const MtpReader = struct {
             try self.track(dn);
             try self.track(dn_m);
             try self.track(dn_s);
-            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size);
+            const routed = try h8m.hint4lRouted(own.take(&gu), own.take(&gu_m), own.take(&gu_s), own.take(&dn), own.take(&dn_m), own.take(&dn_s), group_size);
             self.hint4l_moes += 1;
             return routed;
         }
 
         if (mlx.mlx_array_dtype(gu) == .int8) {
-            errdefer _ = mlx.mlx_array_free(gu);
-            errdefer _ = mlx.mlx_array_free(dn);
-            const gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(gu_s);
-            const dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
-            errdefer _ = mlx.mlx_array_free(dn_s);
+            var gu_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.gate_up_proj.scales", .{base}));
+            defer own.drop(&gu_s);
+            var dn_s = try self.need(try std.fmt.bufPrint(&nb, "{s}.mlp.experts.down_proj.scales", .{base}));
+            defer own.drop(&dn_s);
 
             const gsh = mlx.getShape(gu);
             const dsh = mlx.getShape(dn);
@@ -1010,27 +1003,27 @@ const MtpReader = struct {
             try self.track(dn);
             try self.track(dn_s);
             self.hint8_moes += 1;
-            return .{ .hint8 = .{ .gate_up_q = gu, .gate_up_s = gu_s, .down_q = dn, .down_s = dn_s } };
+            return .{ .hint8 = .{ .gate_up_q = own.take(&gu).unwrap(), .gate_up_s = own.take(&gu_s).unwrap(), .down_q = own.take(&dn).unwrap(), .down_s = own.take(&dn_s).unwrap() } };
         }
 
         if (mtpQ4Enabled() and @rem(c.hidden_size, 64) == 0 and @rem(c.moe_intermediate_size, 64) == 0) {
-            defer _ = mlx.mlx_array_free(gu);
-            defer _ = mlx.mlx_array_free(dn);
             var gu_bf = try cmm.cloneArr(gu);
-            defer _ = mlx.mlx_array_free(gu_bf);
+            defer own.drop(&gu_bf);
             if (mlx.mlx_array_dtype(gu_bf) != .bfloat16) {
                 var bf = mlx.mlx_array_new();
+                defer own.drop(&bf);
                 try mlx.check(mlx.mlx_astype(&bf, gu_bf, .bfloat16, self.s));
-                _ = mlx.mlx_array_free(gu_bf);
-                gu_bf = bf;
+                own.drop(&gu_bf);
+                gu_bf = own.take(&bf).unwrap();
             }
             var dn_bf = try cmm.cloneArr(dn);
-            defer _ = mlx.mlx_array_free(dn_bf);
+            defer own.drop(&dn_bf);
             if (mlx.mlx_array_dtype(dn_bf) != .bfloat16) {
                 var bf = mlx.mlx_array_new();
+                defer own.drop(&bf);
                 try mlx.check(mlx.mlx_astype(&bf, dn_bf, .bfloat16, self.s));
-                _ = mlx.mlx_array_free(dn_bf);
-                dn_bf = bf;
+                own.drop(&dn_bf);
+                dn_bf = own.take(&bf).unwrap();
             }
 
             const q_gs = mlx.mlx_optional_int.some(64);
@@ -1038,28 +1031,28 @@ const MtpReader = struct {
 
             var gu_tr = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(gu_tr);
-            try mlx.check(mlx.mlx_quantize(&gu_tr, gu_bf, q_gs, q_bits, "affine", .{ .ctx = null }, self.s));
+            try mlx.check(mlx.mlx_quantize(&gu_tr, gu_bf, q_gs, q_bits, "affine", .{}, self.s));
             if (mlx.mlx_vector_array_size(gu_tr) != 3) return error.UnexpectedQuantizeOutput;
             var q4_gu_w = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_gu_w);
+            defer own.drop(&q4_gu_w);
             var q4_gu_s = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_gu_s);
+            defer own.drop(&q4_gu_s);
             var q4_gu_b = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_gu_b);
+            defer own.drop(&q4_gu_b);
             try mlx.check(mlx.mlx_vector_array_get(&q4_gu_w, gu_tr, 0));
             try mlx.check(mlx.mlx_vector_array_get(&q4_gu_s, gu_tr, 1));
             try mlx.check(mlx.mlx_vector_array_get(&q4_gu_b, gu_tr, 2));
 
             var dn_tr = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(dn_tr);
-            try mlx.check(mlx.mlx_quantize(&dn_tr, dn_bf, q_gs, q_bits, "affine", .{ .ctx = null }, self.s));
+            try mlx.check(mlx.mlx_quantize(&dn_tr, dn_bf, q_gs, q_bits, "affine", .{}, self.s));
             if (mlx.mlx_vector_array_size(dn_tr) != 3) return error.UnexpectedQuantizeOutput;
             var q4_dn_w = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_dn_w);
+            defer own.drop(&q4_dn_w);
             var q4_dn_s = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_dn_s);
+            defer own.drop(&q4_dn_s);
             var q4_dn_b = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(q4_dn_b);
+            defer own.drop(&q4_dn_b);
             try mlx.check(mlx.mlx_vector_array_get(&q4_dn_w, dn_tr, 0));
             try mlx.check(mlx.mlx_vector_array_get(&q4_dn_s, dn_tr, 1));
             try mlx.check(mlx.mlx_vector_array_get(&q4_dn_b, dn_tr, 2));
@@ -1072,40 +1065,27 @@ const MtpReader = struct {
             try self.track(q4_dn_b);
             self.q4_moes += 1;
             return .{ .q4 = .{
-                .gate_up_w = q4_gu_w,
-                .gate_up_s = q4_gu_s,
-                .gate_up_b = q4_gu_b,
-                .down_w = q4_dn_w,
-                .down_s = q4_dn_s,
-                .down_b = q4_dn_b,
+                .gate_up_w = own.take(&q4_gu_w).unwrap(),
+                .gate_up_s = own.take(&q4_gu_s).unwrap(),
+                .gate_up_b = own.take(&q4_gu_b).unwrap(),
+                .down_w = own.take(&q4_dn_w).unwrap(),
+                .down_s = own.take(&q4_dn_s).unwrap(),
+                .down_b = own.take(&q4_dn_b).unwrap(),
                 .bits = 4,
                 .group_size = 64,
             } };
         }
 
-        defer _ = mlx.mlx_array_free(gu);
-        defer _ = mlx.mlx_array_free(dn);
         var gu_nk = mlx.mlx_array_new();
-        errdefer cmm.freeArr(&gu_nk);
+        defer own.drop(&gu_nk);
         try mlx.check(mlx.mlx_contiguous(&gu_nk, gu, false, self.s));
         var dn_nk = mlx.mlx_array_new();
-        errdefer cmm.freeArr(&dn_nk);
+        defer own.drop(&dn_nk);
         try mlx.check(mlx.mlx_contiguous(&dn_nk, dn, false, self.s));
         try self.track(gu_nk);
         try self.track(dn_nk);
         self.bf16_moes += 1;
-        return .{ .bf16 = .{
-            .gate_up_nk = blk_g: {
-                const tmp = gu_nk;
-                gu_nk = .{ .ctx = null };
-                break :blk_g tmp;
-            },
-            .down_nk = blk_d: {
-                const tmp = dn_nk;
-                dn_nk = .{ .ctx = null };
-                break :blk_d tmp;
-            },
-        } };
+        return .{ .bf16 = .{ .gate_up_nk = own.take(&gu_nk).unwrap(), .down_nk = own.take(&dn_nk).unwrap() } };
     }
 
     fn loadMoe(self: *MtpReader, base: []const u8, c: *const cfg_mod.Config) !h8m.MoeWeights {
@@ -1147,16 +1127,16 @@ const MtpReader = struct {
         errdefer v.deinit();
         var o = try self.loadLinearOptQ4(try std.fmt.bufPrint(&nb, "{s}.self_attn.o_proj", .{base}), null, true);
         errdefer o.deinit();
-        const qn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(qn);
-        const kn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(kn);
+        var qn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.q_norm.weight", .{base}), delta, null);
+        defer own.drop(&qn);
+        var kn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.k_norm.weight", .{base}), delta, null);
+        defer own.drop(&kn);
         var iqk = try self.loadLinearOptQ4(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.index_qk_proj", .{base}), null, true);
         errdefer iqk.deinit();
-        const iqn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(iqn);
-        const ikn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), delta, null);
-        errdefer _ = mlx.mlx_array_free(ikn);
+        var iqn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.q_layernorm.weight", .{base}), delta, null);
+        defer own.drop(&iqn);
+        var ikn = try self.loadNorm(try std.fmt.bufPrint(&nb, "{s}.self_attn.indexer.k_layernorm.weight", .{base}), delta, null);
+        defer own.drop(&ikn);
         var joined_qkvi: ?LinearWeight = h8l.joinWeights(self.allocator, &[_]LinearWeight{ q, k, v, iqk }, self.s) catch null;
         errdefer if (joined_qkvi) |*jq| jq.deinit();
         if (joined_qkvi) |*jq| try self.trackLinear(jq);
@@ -1168,11 +1148,11 @@ const MtpReader = struct {
             .k_proj = k,
             .v_proj = v,
             .o_proj = o,
-            .q_norm = qn,
-            .k_norm = kn,
+            .q_norm = own.take(&qn).unwrap(),
+            .k_norm = own.take(&kn).unwrap(),
             .idx_qk = iqk,
-            .idx_q_norm = iqn,
-            .idx_k_norm = ikn,
+            .idx_q_norm = own.take(&iqn).unwrap(),
+            .idx_k_norm = own.take(&ikn).unwrap(),
             .joined_qkvi = joined_qkvi,
             .joined_kvi = joined_kvi,
         };
@@ -1207,10 +1187,10 @@ pub fn loadMtpWeights(allocator: std.mem.Allocator, config: *const cfg_mod.Confi
     var nb: [320]u8 = undefined;
     const delta = config.norm_convention == .delta;
 
-    const pne = try r.loadNorm(try std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_embedding.weight", .{pfx}), delta, null);
-    errdefer cmm.freeArr(@constCast(&pne));
-    const pnh = try r.loadNorm(try std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_hidden.weight", .{pfx}), delta, null);
-    errdefer cmm.freeArr(@constCast(&pnh));
+    var pne = try r.loadNorm(try std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_embedding.weight", .{pfx}), delta, null);
+    defer own.drop(&pne);
+    var pnh = try r.loadNorm(try std.fmt.bufPrint(&nb, "{s}.pre_fc_norm_hidden.weight", .{pfx}), delta, null);
+    defer own.drop(&pnh);
 
     var fe = try r.loadLinearOptQ4(try std.fmt.bufPrint(&nb, "{s}.fc_embedding", .{pfx}), null, true);
     errdefer fe.deinit();
@@ -1278,8 +1258,8 @@ pub fn loadMtpWeights(allocator: std.mem.Allocator, config: *const cfg_mod.Confi
 
     return .{
         .prefix = pfx,
-        .pre_norm_emb = pne,
-        .pre_norm_hid = pnh,
+        .pre_norm_emb = own.take(&pne).unwrap(),
+        .pre_norm_hid = own.take(&pnh).unwrap(),
         .fc_emb = fe,
         .fc_hid = fh,
         .fc_hid_flat = fc_hid_flat,
@@ -1304,14 +1284,14 @@ pub fn loadMtpWeights(allocator: std.mem.Allocator, config: *const cfg_mod.Confi
 /// `num_hidden_layers` entries (`0..39`) and `NativeDrafter`'s rows rule expects all trunk cache layers
 /// to hold at least `p0 + committed` rows (whereas the MTP head lags trunk position by 1).
 pub const HeadKvCache = struct {
-    k_buf: Array = .{ .ctx = null },
-    v_buf: Array = .{ .ctx = null },
+    k_buf: own.Slot = .{},
+    v_buf: own.Slot = .{},
     len: usize = 0,
     cap: usize = 0,
 
     pub fn reset(self: *HeadKvCache) void {
-        cmm.freeArr(&self.k_buf);
-        cmm.freeArr(&self.v_buf);
+        self.k_buf.deinit();
+        self.v_buf.deinit();
         self.len = 0;
         self.cap = 0;
     }
@@ -1332,10 +1312,10 @@ pub const HeadKvCache = struct {
         }
         const buf_shape = [_]c_int{ batch, kv_h, @intCast(new_cap), hd };
         var next_k = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(next_k);
+        defer own.drop(&next_k);
         try mlx.check(mlx.mlx_zeros(&next_k, &buf_shape, 4, dt, s));
         var next_v = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(next_v);
+        defer own.drop(&next_v);
         try mlx.check(mlx.mlx_zeros(&next_v, &buf_shape, 4, dt, s));
 
         if (self.len > 0) {
@@ -1345,45 +1325,43 @@ pub const HeadKvCache = struct {
             const st4 = [_]c_int{ 1, 1, 1, 1 };
 
             var old_k = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(old_k);
-            try mlx.check(mlx.mlx_slice(&old_k, self.k_buf, &start0, 4, &stop0, 4, &st4, 4, s));
+            defer own.drop(&old_k);
+            try mlx.check(mlx.mlx_slice(&old_k, self.k_buf.get(), &start0, 4, &stop0, 4, &st4, 4, s));
             var next_k2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(next_k2);
+            defer own.drop(&next_k2);
             try mlx.check(mlx.mlx_slice_update(&next_k2, next_k, old_k, &start0, 4, &stop0, 4, &st4, 4, s));
-            _ = mlx.mlx_array_free(next_k);
-            next_k = next_k2;
+            own.drop(&next_k);
+            next_k = own.take(&next_k2).unwrap();
 
             var old_v = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(old_v);
-            try mlx.check(mlx.mlx_slice(&old_v, self.v_buf, &start0, 4, &stop0, 4, &st4, 4, s));
+            defer own.drop(&old_v);
+            try mlx.check(mlx.mlx_slice(&old_v, self.v_buf.get(), &start0, 4, &stop0, 4, &st4, 4, s));
             var next_v2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(next_v2);
+            defer own.drop(&next_v2);
             try mlx.check(mlx.mlx_slice_update(&next_v2, next_v, old_v, &start0, 4, &stop0, 4, &st4, 4, s));
-            _ = mlx.mlx_array_free(next_v);
-            next_v = next_v2;
+            own.drop(&next_v);
+            next_v = own.take(&next_v2).unwrap();
         }
-        cmm.freeArr(&self.k_buf);
-        cmm.freeArr(&self.v_buf);
-        self.k_buf = next_k;
-        self.v_buf = next_v;
+        self.k_buf.set(own.take(&next_k));
+        self.v_buf.set(own.take(&next_v));
         self.cap = new_cap;
     }
 
     pub fn view(self: *const HeadKvCache, s: Stream) !struct { k: Array, v: Array } {
-        if (self.len == 0 or self.k_buf.ctx == null) {
-            return .{ .k = .{ .ctx = null }, .v = .{ .ctx = null } };
+        if (self.len == 0 or self.k_buf.get().ctx == null) {
+            return .{ .k = .{}, .v = .{} };
         }
-        const sh = mlx.getShape(self.k_buf);
+        const sh = mlx.getShape(self.k_buf.get());
         const start_v = [_]c_int{ 0, 0, 0, 0 };
         const stop_v = [_]c_int{ sh[0], sh[1], @intCast(self.len), sh[3] };
         const st4 = [_]c_int{ 1, 1, 1, 1 };
         var k_view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(k_view);
-        try mlx.check(mlx.mlx_slice(&k_view, self.k_buf, &start_v, 4, &stop_v, 4, &st4, 4, s));
+        defer own.drop(&k_view);
+        try mlx.check(mlx.mlx_slice(&k_view, self.k_buf.get(), &start_v, 4, &stop_v, 4, &st4, 4, s));
         var v_view = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(v_view);
-        try mlx.check(mlx.mlx_slice(&v_view, self.v_buf, &start_v, 4, &stop_v, 4, &st4, 4, s));
-        return .{ .k = k_view, .v = v_view };
+        defer own.drop(&v_view);
+        try mlx.check(mlx.mlx_slice(&v_view, self.v_buf.get(), &start_v, 4, &stop_v, 4, &st4, 4, s));
+        return .{ .k = own.take(&k_view).unwrap(), .v = own.take(&v_view).unwrap() };
     }
 
     /// Commit `k_new/v_new` without returning alias views (caller schedules `evalAsyncSlice`).
@@ -1402,16 +1380,14 @@ pub const HeadKvCache = struct {
         const st4 = [_]c_int{ 1, 1, 1, 1 };
 
         var upd_k = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_k);
-        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.k_buf);
-        self.k_buf = upd_k;
+        defer own.drop(&upd_k);
+        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf.get(), k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+        self.k_buf.set(own.take(&upd_k));
 
         var upd_v = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_v);
-        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.v_buf);
-        self.v_buf = upd_v;
+        defer own.drop(&upd_v);
+        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf.get(), v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+        self.v_buf.set(own.take(&upd_v));
 
         self.len = need;
     }
@@ -1420,7 +1396,7 @@ pub const HeadKvCache = struct {
     /// refcount stays 1 for in-place `mlx_slice_update` donation on subsequent rounds.
     pub fn appendCommit(self: *HeadKvCache, k_new: Array, v_new: Array, s: Stream) !void {
         try self.appendCommitNoEval(k_new, v_new, s);
-        evalAsyncSlice(&.{ self.k_buf, self.v_buf });
+        evalAsyncSlice(&.{ self.k_buf.get(), self.v_buf.get() });
     }
 
     pub fn append(self: *HeadKvCache, k_new: Array, v_new: Array, s: Stream) !struct { k: Array, v: Array } {
@@ -1438,16 +1414,14 @@ pub const HeadKvCache = struct {
         const st4 = [_]c_int{ 1, 1, 1, 1 };
 
         var upd_k = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_k);
-        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.k_buf);
-        self.k_buf = upd_k;
+        defer own.drop(&upd_k);
+        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf.get(), k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+        self.k_buf.set(own.take(&upd_k));
 
         var upd_v = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_v);
-        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.v_buf);
-        self.v_buf = upd_v;
+        defer own.drop(&upd_v);
+        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf.get(), v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+        self.v_buf.set(own.take(&upd_v));
 
         self.len = need;
         const kv_v = try self.view(s);
@@ -1456,31 +1430,36 @@ pub const HeadKvCache = struct {
 };
 
 pub fn captureQsaSnapshot(layer: u32, ql: *const attn.QsaSlotLayer) !QsaSnapshot {
-    const pooled_snap = if (ql.pooled_buf.ctx != null and ql.pooled_len > 0) blk: {
+    var pooled_snap = if (ql.pooled_buf.get().ctx != null and ql.pooled_len > 0) blk: {
         const gs = mlx.gpuStream();
-        const pv = try ql.pooledView(gs);
-        defer _ = mlx.mlx_array_free(pv);
-        var own = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(own);
-        try mlx.check(mlx.mlx_contiguous(&own, pv, true, gs));
-        break :blk own;
-    } else if (ql.pooled.ctx != null) try cmm.cloneArr(ql.pooled) else @as(Array, .{ .ctx = null });
-    return .{
-        .layer = layer,
-        .raw_tail = if (ql.raw_tail.ctx != null) try cmm.cloneArr(ql.raw_tail) else .{ .ctx = null },
-        .pooled = pooled_snap,
-        .hist_len = ql.hist_len,
-    };
+        var pv = try ql.pooledView(gs);
+        defer own.drop(&pv);
+        var own_h = mlx.mlx_array_new();
+        defer own.drop(&own_h);
+        try mlx.check(mlx.mlx_contiguous(&own_h, pv, true, gs));
+        break :blk own.take(&own_h).unwrap();
+    } else if (ql.pooled.get().ctx != null) try cmm.cloneArr(ql.pooled.get()) else @as(Array, .{});
+    defer own.drop(&pooled_snap);
+    var tail_snap: Array = if (ql.raw_tail.get().ctx != null) try cmm.cloneArr(ql.raw_tail.get()) else .{};
+    defer own.drop(&tail_snap);
+    var snap: QsaSnapshot = .{ .layer = layer, .hist_len = ql.hist_len };
+    snap.raw_tail.set(own.take(&tail_snap));
+    snap.pooled.set(own.take(&pooled_snap));
+    return snap;
 }
 
 pub fn restoreQsaSnapshot(ql: *attn.QsaSlotLayer, snap: *const QsaSnapshot) !void {
-    cmm.freeArr(&ql.raw_tail);
-    cmm.freeArr(&ql.pooled);
-    cmm.freeArr(&ql.pooled_buf);
+    ql.raw_tail.deinit();
+    ql.pooled.deinit();
+    ql.pooled_buf.deinit();
     ql.pooled_len = 0;
     ql.pooled_cap = 0;
-    ql.raw_tail = if (snap.raw_tail.ctx != null) try cmm.cloneArr(snap.raw_tail) else .{ .ctx = null };
-    ql.pooled = if (snap.pooled.ctx != null) try cmm.cloneArr(snap.pooled) else .{ .ctx = null };
+    var tail: Array = if (snap.raw_tail.get().ctx != null) try cmm.cloneArr(snap.raw_tail.get()) else .{};
+    defer own.drop(&tail);
+    ql.raw_tail.set(own.take(&tail));
+    var pooled: Array = if (snap.pooled.get().ctx != null) try cmm.cloneArr(snap.pooled.get()) else .{};
+    defer own.drop(&pooled);
+    ql.pooled.set(own.take(&pooled));
     ql.hist_len = snap.hist_len;
 }
 
@@ -1505,13 +1484,13 @@ pub const HeadQsaState = struct {
 
 pub const QsaSnapshot = struct {
     layer: u32,
-    raw_tail: Array = .{ .ctx = null },
-    pooled: Array = .{ .ctx = null },
+    raw_tail: own.Slot = .{},
+    pooled: own.Slot = .{},
     hist_len: c_int = 0,
 
     pub fn deinit(self: *QsaSnapshot) void {
-        cmm.freeArr(&self.raw_tail);
-        cmm.freeArr(&self.pooled);
+        self.raw_tail.deinit();
+        self.pooled.deinit();
         self.hist_len = 0;
     }
 };
@@ -1522,18 +1501,18 @@ pub const max_verify_full: usize = 16;
 pub const VerifyCapture = struct {
     n_lin: usize,
     n_full: usize,
-    gdn_conv_inputs: [max_verify_lin]Array, // indexed by linear layer ordinal, [1, 3 + W, conv_dim]
+    gdn_conv_inputs: [max_verify_lin]own.Slot, // indexed by linear layer ordinal, [1, 3 + W, conv_dim]
     gdn_preworks: [max_verify_lin]gdn_dec.Prework, // indexed by linear layer ordinal, { k, v, gb }
-    gdn_ssm_zeros: [max_verify_lin]Array, // indexed by linear layer ordinal (populated only if cache had no initial ssm state)
-    gdn_fb_ssms: [max_verify_lin]Array, // CPU fallback only: [W, 1, hv, dv, dk]
-    gdn_fb_convs: [max_verify_lin]Array, // CPU fallback only: [W, 1, nkeep, conv_dim]
-    gdn_final_ssms: [max_verify_lin]Array, // linear fast-commit only: [1, hv, dv, dk]
-    gdn_final_convs: [max_verify_lin]Array, // linear fast-commit only: [1, 3, conv_dim]
-    qsa_raw_ks: [max_verify_full]Array, // indexed by full layer ordinal, [1, W, idx_hd]
-    kv_ks: [max_verify_full]Array, // indexed by full layer ordinal, [1, hkv, W, hd]
-    kv_vs: [max_verify_full]Array, // indexed by full layer ordinal, [1, hkv, W, hd]
-    ple_conv_cat: Array = .{ .ctx = null }, // [1, state_len + W, hc * hidden]
-    dflash2_caps: [dflash2_mod.max_target_layers]Array,
+    gdn_ssm_zeros: [max_verify_lin]own.Slot, // indexed by linear layer ordinal (populated only if cache had no initial ssm state)
+    gdn_fb_ssms: [max_verify_lin]own.Slot, // CPU fallback only: [W, 1, hv, dv, dk]
+    gdn_fb_convs: [max_verify_lin]own.Slot, // CPU fallback only: [W, 1, nkeep, conv_dim]
+    gdn_final_ssms: [max_verify_lin]own.Slot, // linear fast-commit only: [1, hv, dv, dk]
+    gdn_final_convs: [max_verify_lin]own.Slot, // linear fast-commit only: [1, 3, conv_dim]
+    qsa_raw_ks: [max_verify_full]own.Slot, // indexed by full layer ordinal, [1, W, idx_hd]
+    kv_ks: [max_verify_full]own.Slot, // indexed by full layer ordinal, [1, hkv, W, hd]
+    kv_vs: [max_verify_full]own.Slot, // indexed by full layer ordinal, [1, hkv, W, hd]
+    ple_conv_cat: own.Slot = .{}, // [1, state_len + W, hc * hidden]
+    dflash2_caps: [dflash2_mod.max_target_layers]own.Slot,
     dflash2_cap_n: usize,
 
     fn init(alloc: std.mem.Allocator, n_lin: usize, n_full: usize) !VerifyCapture {
@@ -1547,38 +1526,38 @@ pub const VerifyCapture = struct {
         if (n_lin > max_verify_lin or n_full > max_verify_full) return error.OutOfMemory;
         self.n_lin = n_lin;
         self.n_full = n_full;
-        @memset(self.gdn_conv_inputs[0..n_lin], .{ .ctx = null });
+        @memset(self.gdn_conv_inputs[0..n_lin], .{});
         @memset(self.gdn_preworks[0..n_lin], .{});
-        @memset(self.gdn_ssm_zeros[0..n_lin], .{ .ctx = null });
-        @memset(self.gdn_fb_ssms[0..n_lin], .{ .ctx = null });
-        @memset(self.gdn_fb_convs[0..n_lin], .{ .ctx = null });
-        @memset(self.gdn_final_ssms[0..n_lin], .{ .ctx = null });
-        @memset(self.gdn_final_convs[0..n_lin], .{ .ctx = null });
-        @memset(self.qsa_raw_ks[0..n_full], .{ .ctx = null });
-        @memset(self.kv_ks[0..n_full], .{ .ctx = null });
-        @memset(self.kv_vs[0..n_full], .{ .ctx = null });
-        self.ple_conv_cat = .{ .ctx = null };
-        @memset(&self.dflash2_caps, .{ .ctx = null });
+        @memset(self.gdn_ssm_zeros[0..n_lin], .{});
+        @memset(self.gdn_fb_ssms[0..n_lin], .{});
+        @memset(self.gdn_fb_convs[0..n_lin], .{});
+        @memset(self.gdn_final_ssms[0..n_lin], .{});
+        @memset(self.gdn_final_convs[0..n_lin], .{});
+        @memset(self.qsa_raw_ks[0..n_full], .{});
+        @memset(self.kv_ks[0..n_full], .{});
+        @memset(self.kv_vs[0..n_full], .{});
+        self.ple_conv_cat = .{};
+        @memset(&self.dflash2_caps, .{});
         self.dflash2_cap_n = 0;
     }
 
     pub fn deinit(self: *VerifyCapture) void {
-        for (self.gdn_conv_inputs[0..self.n_lin]) |*ci| cmm.freeArr(ci);
+        for (self.gdn_conv_inputs[0..self.n_lin]) |*ci| ci.deinit();
         for (self.gdn_preworks[0..self.n_lin]) |*pw| {
-            cmm.freeArr(&pw.k);
-            cmm.freeArr(&pw.v);
-            cmm.freeArr(&pw.gb);
+            own.drop(&pw.k);
+            own.drop(&pw.v);
+            own.drop(&pw.gb);
         }
-        for (self.gdn_ssm_zeros[0..self.n_lin]) |*sz| cmm.freeArr(sz);
-        for (self.gdn_fb_ssms[0..self.n_lin]) |*fs| cmm.freeArr(fs);
-        for (self.gdn_fb_convs[0..self.n_lin]) |*fc| cmm.freeArr(fc);
-        for (self.gdn_final_ssms[0..self.n_lin]) |*fs| cmm.freeArr(fs);
-        for (self.gdn_final_convs[0..self.n_lin]) |*fc| cmm.freeArr(fc);
-        for (self.qsa_raw_ks[0..self.n_full]) |*rk| cmm.freeArr(rk);
-        for (self.kv_ks[0..self.n_full]) |*kk| cmm.freeArr(kk);
-        for (self.kv_vs[0..self.n_full]) |*vv| cmm.freeArr(vv);
-        cmm.freeArr(&self.ple_conv_cat);
-        for (&self.dflash2_caps) |*dc| cmm.freeArr(dc);
+        for (self.gdn_ssm_zeros[0..self.n_lin]) |*sz| sz.deinit();
+        for (self.gdn_fb_ssms[0..self.n_lin]) |*fs| fs.deinit();
+        for (self.gdn_fb_convs[0..self.n_lin]) |*fc| fc.deinit();
+        for (self.gdn_final_ssms[0..self.n_lin]) |*fs| fs.deinit();
+        for (self.gdn_final_convs[0..self.n_lin]) |*fc| fc.deinit();
+        for (self.qsa_raw_ks[0..self.n_full]) |*rk| rk.deinit();
+        for (self.kv_ks[0..self.n_full]) |*kk| kk.deinit();
+        for (self.kv_vs[0..self.n_full]) |*vv| vv.deinit();
+        self.ple_conv_cat.deinit();
+        for (&self.dflash2_caps) |*dc| dc.deinit();
     }
 };
 
@@ -1601,9 +1580,9 @@ fn isRowContiguous(arr: Array) bool {
 
 fn detachCopy(s: Stream, x: Array) !Array {
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_copy(&out, x, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn evalAsyncSlice(arrs: []const Array) void {
@@ -1638,20 +1617,20 @@ fn gatherRowsAxisWithIdx(arr: Array, axis: c_int, indices: []const i32, pre_idx_
         for (0..sh.len) |d| ends[d] = sh[d];
         ends[ax] = @intCast(indices.len);
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_slice(&out, arr, &starts, sh.len, &ends, sh.len, &strides, sh.len, s));
-        return out;
+        return own.take(&out).unwrap();
     }
-    var owned_idx: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_idx);
+    var owned_idx: Array = .{};
+    defer own.drop(&owned_idx);
     const idx_arr = if (pre_idx_arr) |pa| pa else blk_ix: {
         owned_idx = mlx.mlx_array_new_data(indices.ptr, &[_]c_int{@intCast(indices.len)}, 1, .int32);
         break :blk_ix owned_idx;
     };
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_take_axis(&out, arr, idx_arr, axis, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn gatherRowsAxis(arr: Array, axis: c_int, indices: []const i32, s: Stream) !Array {
@@ -1664,8 +1643,8 @@ pub const TopKCandidate = struct {
 };
 
 const TopKLazyArrays = struct {
-    idx: Array = .{ .ctx = null },
-    lps: Array = .{ .ctx = null },
+    idx: Array = .{},
+    lps: Array = .{},
 };
 
 /// Build lazy `[M, k]` `(top_idx, top_lps)` graphs from `logits [M, V]` without syncing to host.
@@ -1681,28 +1660,23 @@ fn topKLogProbsLazy(
     const k_c: c_int = @min(@as(c_int, @intCast(k)), vocab);
 
     const l_dt = mlx.mlx_array_dtype(logits);
-    var masked = logits;
-    var masked_owned = false;
-    defer if (masked_owned) {
-        _ = mlx.mlx_array_free(masked);
-    };
+    var masked_own: Array = .{};
+    defer own.drop(&masked_own);
+    var masked = logits; // a borrow: logits, or masked_own once the mask applies
     if (suppress_mask.ctx != null) {
         const mask_arr: Array = .{ .ctx = suppress_mask.ctx };
-        const neg_inf = try cmm.scalarOf(-std.math.inf(f32), l_dt, s);
-        defer _ = mlx.mlx_array_free(neg_inf);
-        var m_out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(m_out);
-        try mlx.check(mlx.mlx_where(&m_out, mask_arr, neg_inf, logits, s));
-        masked = m_out;
-        masked_owned = true;
+        var neg_inf = try cmm.scalarOf(-std.math.inf(f32), l_dt, s);
+        defer own.drop(&neg_inf);
+        try mlx.check(mlx.mlx_where(&masked_own, mask_arr, neg_inf, logits, s));
+        masked = masked_own;
     }
 
     var lse = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lse);
+    defer own.drop(&lse);
     try mlx.check(mlx.mlx_logsumexp_axis(&lse, masked, -1, true, s));
 
     var lse32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lse32);
+    defer own.drop(&lse32);
     if (mlx.mlx_array_dtype(lse) == .float32) {
         try mlx.check(mlx.mlx_array_set(&lse32, lse));
     } else {
@@ -1710,24 +1684,24 @@ fn topKLogProbsLazy(
     }
 
     var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
+    defer own.drop(&part);
     try mlx.check(mlx.mlx_argpartition_axis(&part, masked, vocab - k_c, -1, s));
 
     const st2 = [_]c_int{ 1, 1 };
     var top_sl = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_sl);
+    defer own.drop(&top_sl);
     try mlx.check(mlx.mlx_slice(&top_sl, part, &[_]c_int{ 0, vocab - k_c }, 2, &[_]c_int{ @intCast(m_rows), vocab }, 2, &st2, 2, s));
 
     var top_idx = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(top_idx);
+    defer own.drop(&top_idx);
     try mlx.check(mlx.mlx_astype(&top_idx, top_sl, .int32, s));
 
     var top_vals = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_vals);
+    defer own.drop(&top_vals);
     try mlx.check(mlx.mlx_take_along_axis(&top_vals, masked, top_idx, -1, s));
 
     var top_vals32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_vals32);
+    defer own.drop(&top_vals32);
     if (mlx.mlx_array_dtype(top_vals) == .float32) {
         try mlx.check(mlx.mlx_array_set(&top_vals32, top_vals));
     } else {
@@ -1735,9 +1709,9 @@ fn topKLogProbsLazy(
     }
 
     var top_lps = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(top_lps);
+    defer own.drop(&top_lps);
     try mlx.check(mlx.mlx_subtract(&top_lps, top_vals32, lse32, s));
-    return .{ .idx = top_idx, .lps = top_lps };
+    return .{ .idx = own.take(&top_idx).unwrap(), .lps = own.take(&top_lps).unwrap() };
 }
 
 /// Extract sorted top-`k` `(tok, log_prob)` per row from `logits [M, V]`, syncing only `M * k` floats/ints.
@@ -1750,9 +1724,9 @@ pub fn topKLogProbs(
 ) !void {
     const vocab: c_int = mlx.getShape(logits)[1];
     const k_c: c_int = @min(@as(c_int, @intCast(k)), vocab);
-    const lazy = try topKLogProbsLazy(logits, k, suppress_mask, s);
-    defer _ = mlx.mlx_array_free(lazy.idx);
-    defer _ = mlx.mlx_array_free(lazy.lps);
+    var lazy = try topKLogProbsLazy(logits, k, suppress_mask, s);
+    defer own.drop(&lazy.idx);
+    defer own.drop(&lazy.lps);
     try extractTopKCandidates(lazy.idx, lazy.lps, @intCast(k_c), out_buf, s);
 }
 
@@ -1769,15 +1743,15 @@ fn extractTopKCandidates(
     std.debug.assert(sh.len == 2 and sh[1] >= @as(c_int, @intCast(k)) and out_buf.len >= m_rows * ku);
 
     // Ensure contiguous [M, k] buffers and evaluate in a single host sync.
-    var idx_contig: Array = .{ .ctx = null };
-    defer cmm.freeArr(&idx_contig);
+    var idx_contig: Array = .{};
+    defer own.drop(&idx_contig);
     const idx_eval = if (isRowContiguous(top_idx)) top_idx else blk_ic: {
         idx_contig = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_contiguous(&idx_contig, top_idx, false, s));
         break :blk_ic idx_contig;
     };
-    var lp_contig: Array = .{ .ctx = null };
-    defer cmm.freeArr(&lp_contig);
+    var lp_contig: Array = .{};
+    defer own.drop(&lp_contig);
     const lp_eval = if (isRowContiguous(top_lps)) top_lps else blk_lc: {
         lp_contig = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_contiguous(&lp_contig, top_lps, false, s));
@@ -1823,7 +1797,7 @@ fn ropeWithTreeDepths(
     const w = sh[2];
     const d = sh[3];
     const rope_base = mlx.mlx_optional_float{ .value = rope_theta, .has_value = true };
-    const none_freqs = mlx.mlx_array{ .ctx = null };
+    const none_freqs = mlx.mlx_array{};
 
     // Fast path for consecutive linear chain: depths[i] == i.
     var is_lin = true;
@@ -1835,16 +1809,16 @@ fn ropeWithTreeDepths(
     }
     if (is_lin) {
         var roped = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(roped);
+        defer own.drop(&roped);
         try mlx.check(mlx.mlx_fast_rope(&roped, x_4d, rope_dims, false, rope_base, 1.0, offset, none_freqs, s));
-        return roped;
+        return own.take(&roped).unwrap();
     }
 
     // Group rows by depth (BFS trees have contiguous depth spans, fallback handles general depth arrays).
     const wu: usize = @intCast(w);
     const md_u: usize = @intCast(@max(@as(c_int, 0), max_depth));
-    var per_depth: [max_tree_nodes]Array = @splat(.{ .ctx = null });
-    defer for (&per_depth) |*a| cmm.freeArr(a);
+    var per_depth: [max_tree_nodes]Array = @splat(.{});
+    defer for (&per_depth) |*a| own.drop(a);
     var group_indices: [max_tree_nodes]i32 = undefined;
     var row_to_pos: [max_tree_nodes]c_int = undefined;
 
@@ -1861,27 +1835,27 @@ fn ropeWithTreeDepths(
         }
         if (cnt == 0) continue;
         emitted += cnt;
-        const g_sub = try gatherRowsAxis(x_4d, 2, group_indices[0..cnt], s);
-        defer _ = mlx.mlx_array_free(g_sub);
+        var g_sub = try gatherRowsAxis(x_4d, 2, group_indices[0..cnt], s);
+        defer own.drop(&g_sub);
         // Transpose [1, H, cnt, D] -> [cnt, H, 1, D] so `seq=1` applies `offset + dep` uniformly to all `cnt` siblings.
         const perm_b = [_]c_int{ 2, 1, 0, 3 };
         var bt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bt);
+        defer own.drop(&bt);
         try mlx.check(mlx.mlx_transpose_axes(&bt, g_sub, &perm_b, 4, s));
         var brot = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(brot);
+        defer own.drop(&brot);
         try mlx.check(mlx.mlx_fast_rope(&brot, bt, rope_dims, false, rope_base, 1.0, offset + @as(c_int, @intCast(dep)), none_freqs, s));
         var back = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(back);
+        defer own.drop(&back);
         try mlx.check(mlx.mlx_transpose_axes(&back, brot, &perm_b, 4, s));
-        per_depth[cur_g] = back;
+        per_depth[cur_g] = own.take(&back).unwrap();
         cur_g += 1;
         _ = d;
         _ = h;
     }
 
     var cat = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(cat);
+    defer own.drop(&cat);
     if (cur_g == 1) {
         try mlx.check(mlx.mlx_array_set(&cat, per_depth[0]));
     } else {
@@ -1896,8 +1870,7 @@ fn ropeWithTreeDepths(
             break;
         }
     }
-    if (!needs_reorder) return cat;
-    defer _ = mlx.mlx_array_free(cat);
+    if (!needs_reorder) return own.take(&cat).unwrap();
     return try gatherRowsAxis(cat, 2, row_to_pos[0..wu], s);
 }
 
@@ -1954,13 +1927,13 @@ fn buildDenseTreeSdpaMask(
         if (p_base_u + w_u < kv_tot) @memset(row[p_base_u + w_u ..], neg_inf);
     }
 
-    const mask_f = mlx.mlx_array_new_data(m_buf.ptr, &[_]c_int{ 1, 1, @intCast(n_q), @intCast(kv_tot) }, 4, .float32);
-    if (q_dt == .float32) return mask_f;
-    defer _ = mlx.mlx_array_free(mask_f);
+    var mask_f = mlx.mlx_array_new_data(m_buf.ptr, &[_]c_int{ 1, 1, @intCast(n_q), @intCast(kv_tot) }, 4, .float32);
+    defer own.drop(&mask_f);
+    if (q_dt == .float32) return own.take(&mask_f).unwrap();
     var mask = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(mask);
+    defer own.drop(&mask);
     try mlx.check(mlx.mlx_astype(&mask, mask_f, q_dt, s));
-    return mask;
+    return own.take(&mask).unwrap();
 }
 
 fn denseTreeSdpaWithMask(
@@ -1974,8 +1947,8 @@ fn denseTreeSdpaWithMask(
     pre_mask_opt: ?Array,
     s: Stream,
 ) !Array {
-    var owned_mask: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_mask);
+    var owned_mask: Array = .{};
+    defer own.drop(&owned_mask);
     const mask = if (pre_mask_opt) |pm| pm else blk_m: {
         const kv_tot: usize = @intCast(mlx.getShape(full_k)[2]);
         owned_mask = try buildDenseTreeSdpaMask(p_base, w_win, anc_masks, kv_tot, mlx.mlx_array_dtype(q_rope), s);
@@ -1983,9 +1956,9 @@ fn denseTreeSdpaWithMask(
     };
 
     var attn_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(attn_out);
-    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", mask, .{ .ctx = null }, false, s));
-    return attn_out;
+    defer own.drop(&attn_out);
+    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", mask, .{}, false, s));
+    return own.take(&attn_out).unwrap();
 }
 
 pub fn denseTreeSdpa(
@@ -2010,20 +1983,20 @@ pub const OpenRound = struct {
     verify_cap: VerifyCapture,
     cache: abi.Handle,
     cache_ops: *const abi.CacheOps,
-    draft_k0: Array = .{ .ctx = null },
-    draft_v0: Array = .{ .ctx = null },
-    draft_qsa_k0: Array = .{ .ctx = null },
-    lazy_draft_ids: Array = .{ .ctx = null },
+    draft_k0: Array = .{},
+    draft_v0: Array = .{},
+    draft_qsa_k0: Array = .{},
+    lazy_draft_ids: Array = .{},
     draft_ns: u64 = 0,
     build_ns: u64 = 0,
     used_copy_drafts: bool = false,
 
     pub fn deinit(self: *OpenRound) void {
-        cmm.freeArr(&self.verify_stream);
-        cmm.freeArr(&self.draft_k0);
-        cmm.freeArr(&self.draft_v0);
-        cmm.freeArr(&self.draft_qsa_k0);
-        cmm.freeArr(&self.lazy_draft_ids);
+        own.drop(&self.verify_stream);
+        own.drop(&self.draft_k0);
+        own.drop(&self.draft_v0);
+        own.drop(&self.draft_qsa_k0);
+        own.drop(&self.lazy_draft_ids);
         self.verify_cap.deinit();
     }
 };
@@ -2031,8 +2004,8 @@ pub const OpenRound = struct {
 const ev_acc_init: [12]f32 = .{ 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20 };
 
 const PendingObserve = struct {
-    h_stream: Array = .{ .ctx = null },
-    ids_arr: Array = .{ .ctx = null },
+    h_stream: Array = .{},
+    ids_arr: Array = .{},
     offset: c_int = 0,
     seq_len: c_int = 0,
 };
@@ -2042,7 +2015,7 @@ pub const MtpSlotState = struct {
     head_qsa: HeadQsaState = .{},
     head_seq_offset: usize = 0,
     head_pos_base: c_int = -1,
-    last_stream: Array = .{ .ctx = null }, // [1, 1, hc * hidden]
+    last_stream: own.Slot = .{}, // [1, 1, hc * hidden]
     last_pos: u64 = 0,
     has_last_stream: bool = false,
     open_verify: ?OpenRound = null,
@@ -2066,8 +2039,8 @@ pub const MtpSlotState = struct {
     pub fn clearPendingObserve(self: *MtpSlotState) void {
         const n: usize = self.pending_obs_len;
         for (0..n) |pi| {
-            cmm.freeArr(&self.pending_obs[pi].h_stream);
-            cmm.freeArr(&self.pending_obs[pi].ids_arr);
+            own.drop(&self.pending_obs[pi].h_stream);
+            own.drop(&self.pending_obs[pi].ids_arr);
         }
         self.pending_obs = @splat(.{});
         self.pending_obs_len = 0;
@@ -2087,7 +2060,7 @@ pub const MtpSlotState = struct {
         self.head_qsa.deinit();
         self.head_seq_offset = 0;
         self.head_pos_base = -1;
-        cmm.freeArr(&self.last_stream);
+        self.last_stream.deinit();
         self.last_pos = 0;
         self.has_last_stream = false;
         self.ev_acc = ev_acc_init;
@@ -2126,9 +2099,9 @@ fn concatList(parts: []const Array, axis: c_int, s: Stream) !Array {
     const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn concatSeq(a: Array, b: Array, axis: c_int, s: Stream) !Array {
@@ -2150,34 +2123,34 @@ fn ropePooledBlocks(
     const batch = sh[0];
     const n_new = sh[1];
     const idx_hd = sh[2];
-    const none_freqs = mlx.mlx_array{ .ctx = null };
+    const none_freqs = mlx.mlx_array{};
     const rope_base = mlx.mlx_optional_float{ .value = rope_theta, .has_value = true };
 
     if (pos_base == 0) {
         var pn4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pn4);
+        defer own.drop(&pn4);
         try mlx.check(mlx.mlx_expand_dims(&pn4, pn, 1, s));
         var roped4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(roped4);
+        defer own.drop(&roped4);
         try mlx.check(mlx.mlx_fast_rope(&roped4, pn4, rope_dims, false, rope_base, @floatFromInt(ratio), nb_cached, none_freqs, s));
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_reshape(&out, roped4, &[_]c_int{ batch, n_new, idx_hd }, 3, s));
-        return out;
+        return own.take(&out).unwrap();
     }
 
     if (n_new == 1) {
         var pn4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(pn4);
+        defer own.drop(&pn4);
         try mlx.check(mlx.mlx_expand_dims(&pn4, pn, 1, s));
         var roped4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(roped4);
+        defer own.drop(&roped4);
         const abs_blk = pos_base + nb_cached * ratio;
         try mlx.check(mlx.mlx_fast_rope(&roped4, pn4, rope_dims, false, rope_base, 1.0, abs_blk, none_freqs, s));
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_reshape(&out, roped4, &[_]c_int{ batch, 1, idx_hd }, 3, s));
-        return out;
+        return own.take(&out).unwrap();
     }
 
     // Exact non-traditional split-half partial RoPE in f32 at positions `pos_base + (nb_cached + i) * ratio`,
@@ -2188,10 +2161,10 @@ fn ropePooledBlocks(
         var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
         var dims: c_int = 0;
         var theta: f32 = 0.0;
-        var arr: Array = .{ .ctx = null };
+        var arr: Array = .{};
     };
-    var owned_inv: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_inv);
+    var owned_inv: Array = .{};
+    defer own.drop(&owned_inv);
     const inv_arr: Array = blk_inv: {
         if (half_u <= 256) {
             _ = std.c.pthread_mutex_lock(&rope_inv_cache.mu);
@@ -2226,65 +2199,65 @@ fn ropePooledBlocks(
     };
 
     var pos_i32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pos_i32);
+    defer own.drop(&pos_i32);
     const start_f: f64 = @floatFromInt(pos_base + nb_cached * ratio);
     const stop_f: f64 = @floatFromInt(pos_base + (nb_cached + n_new) * ratio);
     try mlx.check(mlx.mlx_arange(&pos_i32, start_f, stop_f, @floatFromInt(ratio), .int32, s));
     var pos_f32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pos_f32);
+    defer own.drop(&pos_f32);
     try mlx.check(mlx.mlx_astype(&pos_f32, pos_i32, .float32, s));
     var pos_3d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pos_3d);
+    defer own.drop(&pos_3d);
     try mlx.check(mlx.mlx_reshape(&pos_3d, pos_f32, &[_]c_int{ 1, n_new, 1 }, 3, s));
 
     var angles = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(angles);
+    defer own.drop(&angles);
     try mlx.check(mlx.mlx_multiply(&angles, pos_3d, inv_arr, s));
     var cos_v = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cos_v);
+    defer own.drop(&cos_v);
     try mlx.check(mlx.mlx_cos(&cos_v, angles, s));
     var sin_v = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sin_v);
+    defer own.drop(&sin_v);
     try mlx.check(mlx.mlx_sin(&sin_v, angles, s));
 
     const pn_dt = mlx.mlx_array_dtype(pn);
     var pn32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(pn32);
+    defer own.drop(&pn32);
     try mlx.check(mlx.mlx_astype(&pn32, pn, .float32, s));
 
     const st3 = [_]c_int{ 1, 1, 1 };
     var x0 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x0);
+    defer own.drop(&x0);
     try mlx.check(mlx.mlx_slice(&x0, pn32, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, n_new, half }, 3, &st3, 3, s));
     var x1 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x1);
+    defer own.drop(&x1);
     try mlx.check(mlx.mlx_slice(&x1, pn32, &[_]c_int{ 0, 0, half }, 3, &[_]c_int{ batch, n_new, rope_dims }, 3, &st3, 3, s));
 
     var x0_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x0_c);
+    defer own.drop(&x0_c);
     try mlx.check(mlx.mlx_multiply(&x0_c, x0, cos_v, s));
     var x1_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x1_s);
+    defer own.drop(&x1_s);
     try mlx.check(mlx.mlx_multiply(&x1_s, x1, sin_v, s));
     var r0 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r0);
+    defer own.drop(&r0);
     try mlx.check(mlx.mlx_subtract(&r0, x0_c, x1_s, s));
 
     var x0_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x0_s);
+    defer own.drop(&x0_s);
     try mlx.check(mlx.mlx_multiply(&x0_s, x0, sin_v, s));
     var x1_c = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x1_c);
+    defer own.drop(&x1_c);
     try mlx.check(mlx.mlx_multiply(&x1_c, x1, cos_v, s));
     var r1 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(r1);
+    defer own.drop(&r1);
     try mlx.check(mlx.mlx_add(&r1, x0_s, x1_c, s));
 
     var roped32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(roped32);
+    defer own.drop(&roped32);
     if (rope_dims < idx_hd) {
         var tail = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(tail);
+        defer own.drop(&tail);
         try mlx.check(mlx.mlx_slice(&tail, pn32, &[_]c_int{ 0, 0, rope_dims }, 3, &[_]c_int{ batch, n_new, idx_hd }, 3, &st3, 3, s));
         const parts3 = [_]Array{ r0, r1, tail };
         const vec3 = mlx.mlx_vector_array_new_data(&parts3, 3);
@@ -2299,9 +2272,9 @@ fn ropePooledBlocks(
 
     if (pn_dt == .float32) return try cmm.cloneArr(roped32);
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_astype(&out, roped32, pn_dt, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 pub const DraftHeadKv = struct {
@@ -2309,17 +2282,17 @@ pub const DraftHeadKv = struct {
     max_linear_steps: c_int = 0,
     seq_offset: usize = 0,
     level_depth: c_int = 0,
-    hist_k: Array = .{ .ctx = null },
-    hist_v: Array = .{ .ctx = null },
-    k_new: Array = .{ .ctx = null },
-    v_new: Array = .{ .ctx = null },
-    step_ks: [max_tree_nodes]Array = @splat(.{ .ctx = null }),
-    step_vs: [max_tree_nodes]Array = @splat(.{ .ctx = null }),
+    hist_k: own.Slot = .{},
+    hist_v: own.Slot = .{},
+    k_new: own.Slot = .{},
+    v_new: own.Slot = .{},
+    step_ks: [max_tree_nodes]Array = @splat(.{}),
+    step_vs: [max_tree_nodes]Array = @splat(.{}),
     step_cnt: usize = 0,
-    k0: Array = .{ .ctx = null },
-    v0: Array = .{ .ctx = null },
-    qsa_k0: Array = .{ .ctx = null },
-    tree_k_raw: Array = .{ .ctx = null },
+    k0: own.Slot = .{},
+    v0: own.Slot = .{},
+    qsa_k0: own.Slot = .{},
+    tree_k_raw: own.Slot = .{},
     tree_k_count: c_int = 0,
     step_parents: [max_tree_nodes]i32 = @splat(-1),
     win_parents: [max_tree_nodes]i32 = @splat(-1),
@@ -2327,36 +2300,44 @@ pub const DraftHeadKv = struct {
 
     pub fn init(ms: *const MtpSlotState, need_qsa: bool, s: Stream) !DraftHeadKv {
         var qsa_copy: attn.QsaSlotLayer = .{ .hist_len = ms.head_qsa.layer.hist_len };
+        defer qsa_copy.deinit();
         if (need_qsa) {
-            if (ms.head_qsa.layer.raw_tail.ctx != null) qsa_copy.raw_tail = try cmm.cloneArr(ms.head_qsa.layer.raw_tail);
-            errdefer qsa_copy.deinit();
-            qsa_copy.pooled = try ms.head_qsa.layer.pooledView(s);
+            if (ms.head_qsa.layer.raw_tail.get().ctx != null) {
+                var tail = try cmm.cloneArr(ms.head_qsa.layer.raw_tail.get());
+                defer own.drop(&tail);
+                qsa_copy.raw_tail.set(own.take(&tail));
+            }
+            var pooled = try ms.head_qsa.layer.pooledView(s);
+            defer own.drop(&pooled);
+            qsa_copy.pooled.set(own.take(&pooled));
         }
-        errdefer qsa_copy.deinit();
-        const hv_init = try ms.head_kv.view(s);
-        return .{
+        var hv_init = try ms.head_kv.view(s);
+        defer own.drop(&hv_init.k);
+        defer own.drop(&hv_init.v);
+        var out: DraftHeadKv = .{
             .hist_len = @intCast(ms.head_kv.len),
             .seq_offset = ms.head_seq_offset,
-            .hist_k = hv_init.k,
-            .hist_v = hv_init.v,
-            .qsa = qsa_copy,
+            .qsa = cmm.moveOut(&qsa_copy),
         };
+        out.hist_k.set(own.take(&hv_init.k));
+        out.hist_v.set(own.take(&hv_init.v));
+        return out;
     }
 
     pub fn deinit(self: *DraftHeadKv) void {
-        cmm.freeArr(&self.hist_k);
-        cmm.freeArr(&self.hist_v);
-        cmm.freeArr(&self.k_new);
-        cmm.freeArr(&self.v_new);
+        self.hist_k.deinit();
+        self.hist_v.deinit();
+        self.k_new.deinit();
+        self.v_new.deinit();
         for (0..self.step_cnt) |si| {
-            cmm.freeArr(&self.step_ks[si]);
-            cmm.freeArr(&self.step_vs[si]);
+            own.drop(&self.step_ks[si]);
+            own.drop(&self.step_vs[si]);
         }
         self.step_cnt = 0;
-        cmm.freeArr(&self.k0);
-        cmm.freeArr(&self.v0);
-        cmm.freeArr(&self.qsa_k0);
-        cmm.freeArr(&self.tree_k_raw);
+        self.k0.deinit();
+        self.v0.deinit();
+        self.qsa_k0.deinit();
+        self.tree_k_raw.deinit();
         self.qsa.deinit();
     }
 };
@@ -2378,8 +2359,8 @@ fn qsaCommitRawKeysImpl(
     const rope_dims: c_int = @intCast(c.rotaryDims());
     const st3 = [_]c_int{ 1, 1, 1 };
 
-    const cat_k = try concatSeq(qsa.raw_tail, k_raw, 1, s);
-    defer _ = mlx.mlx_array_free(cat_k);
+    var cat_k = try concatSeq(qsa.raw_tail.get(), k_raw, 1, s);
+    defer own.drop(&cat_k);
     const cat_len = mlx.getShape(cat_k)[1];
     const n_new = @divTrunc(cat_len, ratio);
     const rem = @rem(cat_len, ratio);
@@ -2387,34 +2368,34 @@ fn qsaCommitRawKeysImpl(
     if (n_new > 0) {
         const nb_cached: c_int = qsa.pooledCount();
         var full_k = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(full_k);
+        defer own.drop(&full_k);
         try mlx.check(mlx.mlx_slice(&full_k, cat_k, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, n_new * ratio, idx_hd }, 3, &st3, 3, s));
 
         var kb4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(kb4);
+        defer own.drop(&kb4);
         try mlx.check(mlx.mlx_reshape(&kb4, full_k, &[_]c_int{ batch, n_new, ratio, idx_hd }, 4, s));
 
         var kf32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(kf32);
+        defer own.drop(&kf32);
         try mlx.check(mlx.mlx_astype(&kf32, kb4, .float32, s));
         var mean32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mean32);
+        defer own.drop(&mean32);
         try mlx.check(mlx.mlx_mean_axis(&mean32, kf32, 2, false, s));
         var mean_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mean_bf);
+        defer own.drop(&mean_bf);
         try mlx.check(mlx.mlx_astype(&mean_bf, mean32, .bfloat16, s));
 
-        const normed = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(normed);
+        var normed = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
+        defer own.drop(&normed);
 
-        const new_pooled = try ropePooledBlocks(normed, rope_dims, c.rope_theta, pos_base, nb_cached, ratio, s);
-        defer _ = mlx.mlx_array_free(new_pooled);
+        var new_pooled = try ropePooledBlocks(normed, rope_dims, c.rope_theta, pos_base, nb_cached, ratio, s);
+        defer own.drop(&new_pooled);
 
         if (draft_only) {
             // Temporary DraftHeadKv never persists: concat avoids allocating a 1024-row pooled_buf.
-            const next_pooled = try concatSeq(qsa.pooled, new_pooled, 1, s);
-            cmm.freeArr(&qsa.pooled);
-            qsa.pooled = next_pooled;
+            var next_pooled = try concatSeq(qsa.pooled.get(), new_pooled, 1, s);
+            defer own.drop(&next_pooled);
+            qsa.pooled.set(own.take(&next_pooled));
         } else {
             try qsa.appendPooled(new_pooled, s);
         }
@@ -2422,15 +2403,15 @@ fn qsaCommitRawKeysImpl(
 
     if (rem > 0) {
         var tail = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(tail);
+        defer own.drop(&tail);
         try mlx.check(mlx.mlx_slice(&tail, cat_k, &[_]c_int{ 0, n_new * ratio, 0 }, 3, &[_]c_int{ batch, cat_len, idx_hd }, 3, &st3, 3, s));
         var owned_tail = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(owned_tail);
+        defer own.drop(&owned_tail);
         try mlx.check(mlx.mlx_contiguous(&owned_tail, tail, true, s));
-        cmm.freeArr(&qsa.raw_tail);
-        qsa.raw_tail = owned_tail;
+        qsa.raw_tail.deinit();
+        qsa.raw_tail.set(own.take(&owned_tail));
     } else {
-        cmm.freeArr(&qsa.raw_tail);
+        qsa.raw_tail.deinit();
     }
     qsa.hist_len = cache_offset + seq_len;
 }
@@ -2466,28 +2447,28 @@ fn qsaUpdatePool(
 
     const st3 = [_]c_int{ 1, 1, 1 };
     var k_raw = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k_raw);
+    defer own.drop(&k_raw);
     try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
 
     try qsaCommitRawKeysImpl(c, aw, qsa, k_raw, cache_offset, pos_base, batch, seq_len, draft_only, s);
-    return k_raw;
+    return own.take(&k_raw).unwrap();
 }
 
 const QsaTreeHostCache = struct {
     pos_key: c_int = -1,
-    pos_arr: Array = .{ .ctx = null },
+    pos_arr: own.Slot = .{},
     g_htail: c_int = -1,
     g_n_extra: c_int = -1,
-    g_arr: Array = .{ .ctx = null },
-    v_arr: Array = .{ .ctx = null },
+    g_arr: own.Slot = .{},
+    v_arr: own.Slot = .{},
     lin_htail: c_int = -1,
     lin_n_extra: c_int = -1,
     lin_gv: LinQsaGvEntry = .{},
 
     fn deinit(self: *QsaTreeHostCache) void {
-        cmm.freeArr(&self.pos_arr);
-        cmm.freeArr(&self.g_arr);
-        cmm.freeArr(&self.v_arr);
+        self.pos_arr.deinit();
+        self.g_arr.deinit();
+        self.v_arr.deinit();
         self.lin_gv.deinit();
     }
 };
@@ -2497,12 +2478,12 @@ const QsaTreeHostCache = struct {
 /// `QsaTreeHostCache`, a caller of `getLinearQsaGv`) holds its own references and frees them with `deinit`.
 const LinQsaGvEntry = struct {
     n_extra: c_int = 0,
-    g_arr: Array = .{ .ctx = null },
-    v_arr: Array = .{ .ctx = null },
+    g_arr: Array = .{},
+    v_arr: Array = .{},
 
     fn deinit(self: *LinQsaGvEntry) void {
-        cmm.freeArr(&self.g_arr);
-        cmm.freeArr(&self.v_arr);
+        own.drop(&self.g_arr);
+        own.drop(&self.v_arr);
     }
 };
 var g_lin_qsa_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -2546,21 +2527,24 @@ fn getLinearQsaGv(n_qu: usize, n_htail: usize, n_extra: c_int, q_depths: []const
             }
         }
     }
-    const g_arr = mlx.mlx_array_new_data(&gids_buf, &[_]c_int{@intCast(n_ex_u * n_qu * ratio_u)}, 1, .int32);
-    const v_arr = mlx.mlx_array_new_data(&vflags_buf, &[_]c_int{@intCast(n_ex_u * n_qu)}, 1, .int32);
+    var g_arr = mlx.mlx_array_new_data(&gids_buf, &[_]c_int{@intCast(n_ex_u * n_qu * ratio_u)}, 1, .int32);
+    defer own.drop(&g_arr);
+    var v_arr = mlx.mlx_array_new_data(&vflags_buf, &[_]c_int{@intCast(n_ex_u * n_qu)}, 1, .int32);
+    defer own.drop(&v_arr);
     if (ent.g_arr.ctx != null) {
-        cmm.freeArr(&ent.g_arr);
-        cmm.freeArr(&ent.v_arr);
+        own.drop(&ent.g_arr);
+        own.drop(&ent.v_arr);
     }
-    ent.* = .{ .n_extra = n_extra, .g_arr = g_arr, .v_arr = v_arr };
+    ent.* = .{ .n_extra = n_extra, .g_arr = own.take(&g_arr).unwrap(), .v_arr = own.take(&v_arr).unwrap() };
     return ownedLinQsaGv(ent.*);
 }
 
 fn ownedLinQsaGv(e: LinQsaGvEntry) !LinQsaGvEntry {
     var g = try cmm.cloneArr(e.g_arr);
-    errdefer cmm.freeArr(&g);
-    const v = try cmm.cloneArr(e.v_arr);
-    return .{ .n_extra = e.n_extra, .g_arr = g, .v_arr = v };
+    defer own.drop(&g);
+    var v = try cmm.cloneArr(e.v_arr);
+    defer own.drop(&v);
+    return .{ .n_extra = e.n_extra, .g_arr = own.take(&g).unwrap(), .v_arr = own.take(&v).unwrap() };
 }
 
 /// Read-only QSA block selection across tree/level queries (`n_q` rows) without mutating `qsa`.
@@ -2606,11 +2590,11 @@ fn qsaSelectTreeBlocksImpl(
     const n_q: c_int = @intCast(q_depths.len);
 
     const max_kv = qsa_hist + max_local_depth + 1;
-    if (max_kv <= budget + ratio - 1) return .{ .ctx = null };
+    if (max_kv <= budget + ratio - 1) return .{};
 
     const qnorm_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
     const free_q_rope = pre_q_idx == null;
-    const q_rope: Array = if (pre_q_idx) |pq|
+    var q_rope: Array = if (pre_q_idx) |pq|
         pq
     else if (mlx.streamIsGpu(s) and n_idx == 4 and idx_hd == 128 and
         (rope_dims == 64 or rope_dims == 0) and n_q <= max_tree_nodes and
@@ -2618,22 +2602,24 @@ fn qsaSelectTreeBlocksImpl(
         (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16))
     blk_prep: {
         const pos_key = pos_base + qsa_hist;
-        var owned_pos: Array = .{ .ctx = null };
-        defer cmm.freeArr(&owned_pos);
+        var owned_pos: Array = .{};
+        defer own.drop(&owned_pos);
         const pos_arr = if (qsa_cache) |qc| blk_pc: {
-            if (qc.pos_arr.ctx != null and qc.pos_key == pos_key) break :blk_pc qc.pos_arr;
+            if (qc.pos_arr.get().ctx != null and qc.pos_key == pos_key) break :blk_pc qc.pos_arr.get();
             var pos_buf: [max_tree_nodes]i32 = undefined;
             for (0..@intCast(n_q)) |r_idx| {
                 pos_buf[r_idx] = pos_key + q_depths[r_idx];
             }
-            const pa = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{n_q}, 1, .int32);
-            if (qc.pos_arr.ctx == null) {
+            var pa = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{n_q}, 1, .int32);
+            defer own.drop(&pa);
+            const pa_use = pa; // a borrow of whichever owner keeps it below
+            if (qc.pos_arr.get().ctx == null) {
                 qc.pos_key = pos_key;
-                qc.pos_arr = pa;
+                qc.pos_arr.set(own.take(&pa));
             } else {
-                owned_pos = pa;
+                owned_pos = own.take(&pa).unwrap();
             }
-            break :blk_pc pa;
+            break :blk_pc pa_use;
         } else blk_np: {
             var pos_buf: [max_tree_nodes]i32 = undefined;
             for (0..@intCast(n_q)) |r_idx| {
@@ -2646,21 +2632,21 @@ fn qsaSelectTreeBlocksImpl(
     } else blk_fb: {
         const st3 = [_]c_int{ 1, 1, 1 };
         var q_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_sl);
+        defer own.drop(&q_sl);
         try mlx.check(mlx.mlx_slice(&q_sl, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n_q, n_idx * idx_hd }, 3, &st3, 3, s));
         var q4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q4);
+        defer own.drop(&q4);
         try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, n_q, n_idx, idx_hd }, 4, s));
-        const qn = try cmm.rmsNorm(q4, aw.idx_q_norm, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(qn);
+        var qn = try cmm.rmsNorm(q4, aw.idx_q_norm, c.rms_norm_eps, s);
+        defer own.drop(&qn);
         const perm = [_]c_int{ 0, 2, 1, 3 };
         var qt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qt);
+        defer own.drop(&qt);
         try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
         break :blk_fb try ropeWithTreeDepths(qt, rope_dims, c.rope_theta, pos_base + qsa_hist, q_depths, max_local_depth, s);
     };
     defer if (free_q_rope) {
-        _ = mlx.mlx_array_free(q_rope);
+        own.drop(&q_rope);
     };
 
     const nb_hist = @divTrunc(qsa_hist, ratio);
@@ -2669,11 +2655,11 @@ fn qsaSelectTreeBlocksImpl(
     const n_extra: c_int = @divTrunc(n_htail + max_local_depth + 1, ratio);
 
     var pv_tree = try qsa.pooledView(s);
-    defer cmm.freeArr(&pv_tree);
+    defer own.drop(&pv_tree);
 
     if (n_extra == 0) {
-        const scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
-        defer _ = mlx.mlx_array_free(scores_hist);
+        var scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
+        defer own.drop(&scores_hist);
         return try tnx.qsa.qsaSelectTopBlocks(scores_hist, nb_hist * ratio, n_q, nb_hist, ratio, block_topk, s);
     }
 
@@ -2684,12 +2670,12 @@ fn qsaSelectTreeBlocksImpl(
     if (mlx.streamIsGpu(s) and n_idx == 4 and idx_hd == 128 and (rope_dims == 64 or rope_dims == 0) and
         n_extra <= 8 and n_qu <= max_tree_nodes and ratio_u <= 8 and mlx.mlx_array_dtype(q_rope) == .bfloat16)
     {
-        var owned_g: Array = .{ .ctx = null };
-        var owned_v: Array = .{ .ctx = null };
-        defer cmm.freeArr(&owned_g);
-        defer cmm.freeArr(&owned_v);
-        var g_arr: Array = .{ .ctx = null };
-        var v_arr: Array = .{ .ctx = null };
+        var owned_g: Array = .{};
+        var owned_v: Array = .{};
+        defer own.drop(&owned_g);
+        defer own.drop(&owned_v);
+        var g_arr: Array = .{};
+        var v_arr: Array = .{};
         if (is_linear and ratio == 4 and n_htail >= 0 and n_htail < 4) {
             const lin_gv = if (qsa_cache != null and qsa_cache.?.lin_gv.g_arr.ctx != null and
                 qsa_cache.?.lin_htail == n_htail and qsa_cache.?.lin_n_extra == n_extra)
@@ -2710,9 +2696,9 @@ fn qsaSelectTreeBlocksImpl(
             };
             g_arr = lin_gv.g_arr;
             v_arr = lin_gv.v_arr;
-        } else if (qsa_cache != null and qsa_cache.?.g_arr.ctx != null and qsa_cache.?.g_htail == n_htail and qsa_cache.?.g_n_extra == n_extra) {
-            g_arr = qsa_cache.?.g_arr;
-            v_arr = qsa_cache.?.v_arr;
+        } else if (qsa_cache != null and qsa_cache.?.g_arr.get().ctx != null and qsa_cache.?.g_htail == n_htail and qsa_cache.?.g_n_extra == n_extra) {
+            g_arr = qsa_cache.?.g_arr.get();
+            v_arr = qsa_cache.?.v_arr.get();
         } else {
             var gids_buf: [8 * max_tree_nodes * 8]i32 = @splat(0);
             var vflags_buf: [8 * max_tree_nodes]i32 = @splat(0);
@@ -2740,31 +2726,33 @@ fn qsaSelectTreeBlocksImpl(
                     }
                 }
             }
-            const ga = mlx.mlx_array_new_data(&gids_buf, &[_]c_int{@intCast(n_ex_u * n_qu * ratio_u)}, 1, .int32);
-            const va = mlx.mlx_array_new_data(&vflags_buf, &[_]c_int{@intCast(n_ex_u * n_qu)}, 1, .int32);
-            if (qsa_cache != null and qsa_cache.?.g_arr.ctx == null) {
+            var ga = mlx.mlx_array_new_data(&gids_buf, &[_]c_int{@intCast(n_ex_u * n_qu * ratio_u)}, 1, .int32);
+            defer own.drop(&ga);
+            var va = mlx.mlx_array_new_data(&vflags_buf, &[_]c_int{@intCast(n_ex_u * n_qu)}, 1, .int32);
+            defer own.drop(&va);
+            g_arr = ga; // borrows of whichever owner keeps them below
+            v_arr = va;
+            if (qsa_cache != null and qsa_cache.?.g_arr.get().ctx == null) {
                 qsa_cache.?.g_htail = n_htail;
                 qsa_cache.?.g_n_extra = n_extra;
-                qsa_cache.?.g_arr = ga;
-                qsa_cache.?.v_arr = va;
+                qsa_cache.?.g_arr.set(own.take(&ga));
+                qsa_cache.?.v_arr.set(own.take(&va));
             } else {
-                owned_g = ga;
-                owned_v = va;
+                owned_g = own.take(&ga).unwrap();
+                owned_v = own.take(&va).unwrap();
             }
-            g_arr = ga;
-            v_arr = va;
         }
-        const has_htail = (n_htail > 0 and qsa.raw_tail.ctx != null);
-        const tail_ready = (n_htail == 0 or qsa.raw_tail.ctx != null);
+        const has_htail = (n_htail > 0 and qsa.raw_tail.get().ctx != null);
+        const tail_ready = (n_htail == 0 or qsa.raw_tail.get().ctx != null);
         if (qsaFuseDecEnabled() and is_linear and n_q <= 8 and nb_hist >= 1 and
             pv_tree.ctx != null and mlx.mlx_array_dtype(pv_tree) == .bfloat16 and
             mlx.mlx_array_dtype(cand_raw_pool) == .bfloat16 and tail_ready and
-            (!has_htail or mlx.mlx_array_dtype(qsa.raw_tail) == .bfloat16))
+            (!has_htail or mlx.mlx_array_dtype(qsa.raw_tail.get()) == .bfloat16))
         {
-            const tot_scores = try tnx.qsa.qsaScoreDecodeWithExtra(
+            var tot_scores = try tnx.qsa.qsaScoreDecodeWithExtra(
                 q_rope,
                 pv_tree,
-                if (has_htail) qsa.raw_tail else null,
+                if (has_htail) qsa.raw_tail.get() else null,
                 cand_raw_pool,
                 aw.idx_k_norm,
                 g_arr,
@@ -2780,25 +2768,25 @@ fn qsaSelectTreeBlocksImpl(
                 c.rms_norm_eps,
                 s,
             );
-            defer _ = mlx.mlx_array_free(tot_scores);
+            defer own.drop(&tot_scores);
             return try tnx.qsa.qsaSelectTopBlocks(tot_scores, (nb_hist + n_extra) * ratio, n_q, nb_hist + n_extra, ratio, block_topk, s);
         }
 
-        const scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
-        defer _ = mlx.mlx_array_free(scores_hist);
-        const cat_raw = if (has_htail)
-            try concatSeq(qsa.raw_tail, cand_raw_pool, 1, s)
+        var scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
+        defer own.drop(&scores_hist);
+        var cat_raw = if (has_htail)
+            try concatSeq(qsa.raw_tail.get(), cand_raw_pool, 1, s)
         else
             cand_raw_pool;
         defer if (has_htail) {
-            _ = mlx.mlx_array_free(cat_raw);
+            own.drop(&cat_raw);
         };
         const cat_rows: c_int = mlx.getShape(cat_raw)[1];
         var cat_2d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cat_2d);
+        defer own.drop(&cat_2d);
         try mlx.check(mlx.mlx_reshape(&cat_2d, cat_raw, &[_]c_int{ cat_rows, idx_hd }, 2, s));
 
-        const extra_sc = try tnx.qsa.qsaScoreExtraBlocks(
+        var extra_sc = try tnx.qsa.qsaScoreExtraBlocks(
             q_rope,
             cat_2d,
             aw.idx_k_norm,
@@ -2813,53 +2801,53 @@ fn qsaSelectTreeBlocksImpl(
             c.rms_norm_eps,
             s,
         );
-        defer _ = mlx.mlx_array_free(extra_sc);
+        defer own.drop(&extra_sc);
         const sp = [_]Array{ scores_hist, extra_sc };
         const svec = mlx.mlx_vector_array_new_data(&sp, 2);
         defer _ = mlx.mlx_vector_array_free(svec);
         var tot_scores = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(tot_scores);
+        defer own.drop(&tot_scores);
         try mlx.check(mlx.mlx_concatenate_axis(&tot_scores, svec, 2, s));
         return try tnx.qsa.qsaSelectTopBlocks(tot_scores, (nb_hist + n_extra) * ratio, n_q, nb_hist + n_extra, ratio, block_topk, s);
     }
 
-    const scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
-    defer _ = mlx.mlx_array_free(scores_hist);
+    var scores_hist = try tnx.qsa.qsaScoreFused(q_rope, pv_tree, s);
+    defer own.drop(&scores_hist);
 
-    const has_htail = (n_htail > 0 and qsa.raw_tail.ctx != null);
-    const cat_raw = if (has_htail)
-        try concatSeq(qsa.raw_tail, cand_raw_pool, 1, s)
+    const has_htail = (n_htail > 0 and qsa.raw_tail.get().ctx != null);
+    var cat_raw = if (has_htail)
+        try concatSeq(qsa.raw_tail.get(), cand_raw_pool, 1, s)
     else
         cand_raw_pool;
     defer if (has_htail) {
-        _ = mlx.mlx_array_free(cat_raw);
+        own.drop(&cat_raw);
     };
     const cat_rows: c_int = mlx.getShape(cat_raw)[1];
     var cat_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat_2d);
+    defer own.drop(&cat_2d);
     try mlx.check(mlx.mlx_reshape(&cat_2d, cat_raw, &[_]c_int{ cat_rows, idx_hd }, 2, s));
 
     const perm_q = [_]c_int{ 2, 1, 0, 3 };
     var q_by_row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_by_row);
+    defer own.drop(&q_by_row);
     try mlx.check(mlx.mlx_transpose_axes(&q_by_row, q_rope, &perm_q, 4, s));
     var q_r3 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_r3);
+    defer own.drop(&q_r3);
     try mlx.check(mlx.mlx_reshape(&q_r3, q_by_row, &[_]c_int{ n_q, n_idx, idx_hd }, 3, s));
     var q_r3_f = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_r3_f);
+    defer own.drop(&q_r3_f);
     try mlx.check(mlx.mlx_astype(&q_r3_f, q_r3, .float32, s));
 
-    const zero_sc = mlx.mlx_array_new_float(0.0);
-    defer _ = mlx.mlx_array_free(zero_sc);
-    const neg_inf_sc = mlx.mlx_array_new_float(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf_sc);
+    var zero_sc = mlx.mlx_array_new_float(0.0);
+    defer own.drop(&zero_sc);
+    var neg_inf_sc = mlx.mlx_array_new_float(-std.math.inf(f32));
+    defer own.drop(&neg_inf_sc);
     const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
-    const none_freqs = mlx.mlx_array{ .ctx = null };
+    const none_freqs = mlx.mlx_array{};
 
-    var score_parts: [16]Array = @splat(.{ .ctx = null });
-    defer for (score_parts[1..16]) |sp| {
-        if (sp.ctx != null) _ = mlx.mlx_array_free(sp);
+    var score_parts: [16]Array = @splat(.{});
+    defer for (score_parts[1..16]) |*sp| {
+        if (sp.ctx != null) own.drop(sp);
     };
     score_parts[0] = scores_hist;
     var part_cnt: usize = 1;
@@ -2892,36 +2880,36 @@ fn qsaSelectTreeBlocksImpl(
             }
         }
 
-        const g_arr = mlx.mlx_array_new_data(&gather_ids, &[_]c_int{@intCast(n_qu * ratio_u)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(g_arr);
+        var g_arr = mlx.mlx_array_new_data(&gather_ids, &[_]c_int{@intCast(n_qu * ratio_u)}, 1, .int32);
+        defer own.drop(&g_arr);
         var blk_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_flat);
+        defer own.drop(&blk_flat);
         try mlx.check(mlx.mlx_take_axis(&blk_flat, cat_2d, g_arr, 0, s));
         var blk4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk4);
+        defer own.drop(&blk4);
         try mlx.check(mlx.mlx_reshape(&blk4, blk_flat, &[_]c_int{ 1, n_q, ratio, idx_hd }, 4, s));
         var blk_f32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_f32);
+        defer own.drop(&blk_f32);
         try mlx.check(mlx.mlx_astype(&blk_f32, blk4, .float32, s));
         var mean32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mean32);
+        defer own.drop(&mean32);
         try mlx.check(mlx.mlx_mean_axis(&mean32, blk_f32, 2, false, s));
         var mean_bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mean_bf);
+        defer own.drop(&mean_bf);
         try mlx.check(mlx.mlx_astype(&mean_bf, mean32, .bfloat16, s));
 
-        const normed = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(normed);
+        var normed = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
+        defer own.drop(&normed);
 
         var cand_k_roped = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cand_k_roped);
+        defer own.drop(&cand_k_roped);
         if (rope_dims > 0) {
             var c4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(c4);
+            defer own.drop(&c4);
             try mlx.check(mlx.mlx_reshape(&c4, normed, &[_]c_int{ n_q, 1, 1, idx_hd }, 4, s));
             const abs_blk = pos_base + (nb_hist + b_idx) * ratio;
             var cr4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cr4);
+            defer own.drop(&cr4);
             try mlx.check(mlx.mlx_fast_rope(&cr4, c4, rope_dims, false, rope_base, 1.0, abs_blk, none_freqs, s));
             try mlx.check(mlx.mlx_reshape(&cand_k_roped, cr4, &[_]c_int{ n_q, 1, idx_hd }, 3, s));
         } else {
@@ -2929,36 +2917,37 @@ fn qsaSelectTreeBlocksImpl(
         }
 
         var ck_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ck_f);
+        defer own.drop(&ck_f);
         try mlx.check(mlx.mlx_astype(&ck_f, cand_k_roped, .float32, s));
         var prod = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prod);
+        defer own.drop(&prod);
         try mlx.check(mlx.mlx_multiply(&prod, q_r3_f, ck_f, s));
         var dots = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(dots);
+        defer own.drop(&dots);
         try mlx.check(mlx.mlx_sum_axis(&dots, prod, -1, false, s));
         var relu_sc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(relu_sc);
+        defer own.drop(&relu_sc);
         try mlx.check(mlx.mlx_maximum(&relu_sc, dots, zero_sc, s));
         var cand_sc_1d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cand_sc_1d);
+        defer own.drop(&cand_sc_1d);
         try mlx.check(mlx.mlx_sum_axis(&cand_sc_1d, relu_sc, -1, false, s));
         var cand_sc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cand_sc);
+        defer own.drop(&cand_sc);
         try mlx.check(mlx.mlx_reshape(&cand_sc, cand_sc_1d, &[_]c_int{ 1, n_q, 1 }, 3, s));
 
-        const vis_arr = mlx.mlx_array_new_data(&vis_flags, &[_]c_int{ 1, n_q, 1 }, 3, .bool_);
-        defer _ = mlx.mlx_array_free(vis_arr);
+        var vis_arr = mlx.mlx_array_new_data(&vis_flags, &[_]c_int{ 1, n_q, 1 }, 3, .bool_);
+        defer own.drop(&vis_arr);
         var cand_masked = mlx.mlx_array_new();
+        defer own.drop(&cand_masked);
         try mlx.check(mlx.mlx_where(&cand_masked, vis_arr, cand_sc, neg_inf_sc, s));
-        score_parts[part_cnt] = cand_masked;
+        score_parts[part_cnt] = own.take(&cand_masked).unwrap();
         part_cnt += 1;
     }
 
     const svec = mlx.mlx_vector_array_new_data(&score_parts, part_cnt);
     defer _ = mlx.mlx_vector_array_free(svec);
     var tot_scores = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(tot_scores);
+    defer own.drop(&tot_scores);
     try mlx.check(mlx.mlx_concatenate_axis(&tot_scores, svec, 2, s));
     return try tnx.qsa.qsaSelectTopBlocks(tot_scores, (nb_hist + n_extra) * ratio, n_q, nb_hist + n_extra, ratio, block_topk, s);
 }
@@ -2983,27 +2972,27 @@ fn qsaUpdateAndSelectBlocks(
     const budget: c_int = @intCast(c.indexer_budget);
     const rope_dims: c_int = @intCast(c.rotaryDims());
     const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
-    const none_freqs = mlx.mlx_array{ .ctx = null };
+    const none_freqs = mlx.mlx_array{};
 
-    var qk_owned: Array = .{ .ctx = null };
-    defer _ = mlx.mlx_array_free(qk_owned);
+    var qk_owned: Array = .{};
+    defer own.drop(&qk_owned);
     const qk = if (idx_qk_pre) |p| p else blk: {
         qk_owned = try h8l.matmul(x, &aw.idx_qk, ac, s);
         break :blk qk_owned;
     };
 
     const st3 = [_]c_int{ 1, 1, 1 };
-    const k_raw = try qsaUpdatePool(c, aw, qsa, qk, cache_offset, pos_base, batch, seq_len, draft_only, s);
-    errdefer _ = mlx.mlx_array_free(k_raw);
+    var k_raw = try qsaUpdatePool(c, aw, qsa, qk, cache_offset, pos_base, batch, seq_len, draft_only, s);
+    defer own.drop(&k_raw);
 
     const kv = cache_offset + seq_len;
-    if (kv <= budget + ratio - 1) return .{ .blocks = .{ .ctx = null }, .k_raw = k_raw };
+    if (kv <= budget + ratio - 1) return .{ .blocks = .{}, .k_raw = own.take(&k_raw).unwrap() };
 
     const nb = @divTrunc(kv, ratio);
     const block_topk = @divTrunc(budget, ratio);
 
     const qnorm_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
-    const q_rope: Array = if (batch == 1 and seq_len <= 16 and mlx.streamIsGpu(s) and
+    var q_rope: Array = if (batch == 1 and seq_len <= 16 and mlx.streamIsGpu(s) and
         n_idx == 4 and idx_hd == 128 and (rope_dims == 64 or rope_dims == 0) and
         mlx.mlx_array_dtype(qk) == .bfloat16 and
         (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16))
@@ -3012,35 +3001,35 @@ fn qsaUpdateAndSelectBlocks(
         for (0..@intCast(seq_len)) |r_idx| {
             pos_buf[r_idx] = pos_base + cache_offset + @as(i32, @intCast(r_idx));
         }
-        const pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{seq_len}, 1, .int32);
-        defer _ = mlx.mlx_array_free(pos_arr);
+        var pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{seq_len}, 1, .int32);
+        defer own.drop(&pos_arr);
         break :blk_prep try tnx.qsa.qsaPrepIdxQ(qk, aw.idx_q_norm, pos_arr, seq_len, rope_dims, c.rope_theta, c.rms_norm_eps, s);
     } else blk_fb: {
         var q_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_sl);
+        defer own.drop(&q_sl);
         try mlx.check(mlx.mlx_slice(&q_sl, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, n_idx * idx_hd }, 3, &st3, 3, s));
         var q4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q4);
+        defer own.drop(&q4);
         try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ batch, seq_len, n_idx, idx_hd }, 4, s));
-        const qn = try cmm.rmsNorm(q4, aw.idx_q_norm, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(qn);
+        var qn = try cmm.rmsNorm(q4, aw.idx_q_norm, c.rms_norm_eps, s);
+        defer own.drop(&qn);
         const perm = [_]c_int{ 0, 2, 1, 3 };
         var qt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qt);
+        defer own.drop(&qt);
         try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
         var q_r = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(q_r);
+        defer own.drop(&q_r);
         try mlx.check(mlx.mlx_fast_rope(&q_r, qt, rope_dims, false, rope_base, 1.0, pos_base + cache_offset, none_freqs, s));
-        break :blk_fb q_r;
+        break :blk_fb own.take(&q_r).unwrap();
     };
-    defer _ = mlx.mlx_array_free(q_rope);
+    defer own.drop(&q_rope);
 
     var pv_upd = try qsa.pooledView(s);
-    defer cmm.freeArr(&pv_upd);
-    const scores = try tnx.qsa.qsaScoreFused(q_rope, pv_upd, s);
-    defer _ = mlx.mlx_array_free(scores);
+    defer own.drop(&pv_upd);
+    var scores = try tnx.qsa.qsaScoreFused(q_rope, pv_upd, s);
+    defer own.drop(&scores);
     const blocks = try tnx.qsa.qsaSelectTopBlocks(scores, cache_offset, seq_len, nb, ratio, block_topk, s);
-    return .{ .blocks = blocks, .k_raw = k_raw };
+    return .{ .blocks = blocks, .k_raw = own.take(&k_raw).unwrap() };
 }
 
 fn projectAttnInputs(
@@ -3058,8 +3047,8 @@ fn projectAttnInputs(
     const idx_hd: c_int = @intCast(c.indexer_head_dim);
     const st3 = [_]c_int{ 1, 1, 1 };
     if (aw.joined_qkvi) |*jq| {
-        const j_all = try h8l.matmul(x, jq, ac, s);
-        defer _ = mlx.mlx_array_free(j_all);
+        var j_all = try h8l.matmul(x, jq, ac, s);
+        defer own.drop(&j_all);
         const h_count: c_int = @intCast(c.num_attention_heads);
         const kv_h: c_int = @intCast(c.num_key_value_heads);
         const hd: c_int = @intCast(c.head_dim);
@@ -3068,15 +3057,15 @@ fn projectAttnInputs(
         const idx_base = q_w + 2 * k_w;
         const i_w: c_int = (n_idx + 1) * idx_hd;
         var q_proj = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(q_proj);
+        defer own.drop(&q_proj);
         var k_proj = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(k_proj);
+        defer own.drop(&k_proj);
         var v_proj = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(v_proj);
-        var idx_qk: Array = .{ .ctx = null };
-        errdefer cmm.freeArr(&idx_qk);
-        var k_raw: Array = .{ .ctx = null };
-        errdefer cmm.freeArr(&k_raw);
+        defer own.drop(&v_proj);
+        var idx_qk: Array = .{};
+        defer own.drop(&idx_qk);
+        var k_raw: Array = .{};
+        defer own.drop(&k_raw);
         try mlx.check(mlx.mlx_slice(&q_proj, j_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, q_w }, 3, &st3, 3, s));
         try mlx.check(mlx.mlx_slice(&k_proj, j_all, &[_]c_int{ 0, 0, q_w }, 3, &[_]c_int{ batch, seq_len, q_w + k_w }, 3, &st3, 3, s));
         try mlx.check(mlx.mlx_slice(&v_proj, j_all, &[_]c_int{ 0, 0, q_w + k_w }, 3, &[_]c_int{ batch, seq_len, idx_base }, 3, &st3, 3, s));
@@ -3088,23 +3077,22 @@ fn projectAttnInputs(
             k_raw = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(&k_raw, j_all, &[_]c_int{ 0, 0, idx_base + n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, idx_base + i_w }, 3, &st3, 3, s));
         }
-        return .{ .q = q_proj, .k = k_proj, .v = v_proj, .iqk = idx_qk, .k_raw = k_raw };
+        return .{ .q = own.take(&q_proj).unwrap(), .k = own.take(&k_proj).unwrap(), .v = own.take(&v_proj).unwrap(), .iqk = own.take(&idx_qk).unwrap(), .k_raw = own.take(&k_raw).unwrap() };
     }
-    const q_proj = try h8l.matmul(x, &aw.q_proj, ac, s);
-    errdefer _ = mlx.mlx_array_free(q_proj);
-    const k_proj = try h8l.matmul(x, &aw.k_proj, ac, s);
-    errdefer _ = mlx.mlx_array_free(k_proj);
-    const v_proj = try h8l.matmul(x, &aw.v_proj, ac, s);
-    errdefer _ = mlx.mlx_array_free(v_proj);
-    const idx_qk = try h8l.matmul(x, &aw.idx_qk, ac, s);
-    errdefer _ = mlx.mlx_array_free(idx_qk);
-    var k_raw: Array = .{ .ctx = null };
+    var q_proj = try h8l.matmul(x, &aw.q_proj, ac, s);
+    defer own.drop(&q_proj);
+    var k_proj = try h8l.matmul(x, &aw.k_proj, ac, s);
+    defer own.drop(&k_proj);
+    var v_proj = try h8l.matmul(x, &aw.v_proj, ac, s);
+    defer own.drop(&v_proj);
+    var idx_qk = try h8l.matmul(x, &aw.idx_qk, ac, s);
+    defer own.drop(&idx_qk);
+    var k_raw: Array = .{};
+    defer own.drop(&k_raw);
     if (need_k_raw) {
-        k_raw = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(k_raw);
         try mlx.check(mlx.mlx_slice(&k_raw, idx_qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
     }
-    return .{ .q = q_proj, .k = k_proj, .v = v_proj, .iqk = idx_qk, .k_raw = k_raw };
+    return .{ .q = own.take(&q_proj).unwrap(), .k = own.take(&k_proj).unwrap(), .v = own.take(&v_proj).unwrap(), .iqk = own.take(&idx_qk).unwrap(), .k_raw = own.take(&k_raw).unwrap() };
 }
 
 fn headAttnForward(
@@ -3138,56 +3126,56 @@ fn headAttnForward(
     const perm = [_]c_int{ 0, 2, 1, 3 };
     if (skip_attn) {
         var k_proj = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_proj);
+        defer own.drop(&k_proj);
         var v_proj = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_proj);
+        defer own.drop(&v_proj);
         var idx_qk_arr = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(idx_qk_arr);
+        defer own.drop(&idx_qk_arr);
         const k_w = kv_h * hd;
         const i_w: c_int = @intCast((c.indexer_n_heads + 1) * c.indexer_head_dim);
         const st3 = [_]c_int{ 1, 1, 1 };
         if (aw.joined_kvi) |*jkvi| {
-            const j_all = try h8l.matmul(x, jkvi, &ac, s);
-            defer _ = mlx.mlx_array_free(j_all);
+            var j_all = try h8l.matmul(x, jkvi, &ac, s);
+            defer own.drop(&j_all);
             try mlx.check(mlx.mlx_slice(&k_proj, j_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, k_w }, 3, &st3, 3, s));
             try mlx.check(mlx.mlx_slice(&v_proj, j_all, &[_]c_int{ 0, 0, k_w }, 3, &[_]c_int{ batch, seq_len, 2 * k_w }, 3, &st3, 3, s));
             try mlx.check(mlx.mlx_slice(&idx_qk_arr, j_all, &[_]c_int{ 0, 0, 2 * k_w }, 3, &[_]c_int{ batch, seq_len, 2 * k_w + i_w }, 3, &st3, 3, s));
         } else if (aw.joined_qkvi) |*jq| {
-            const j_all = try h8l.matmul(x, jq, &ac, s);
-            defer _ = mlx.mlx_array_free(j_all);
+            var j_all = try h8l.matmul(x, jq, &ac, s);
+            defer own.drop(&j_all);
             const q_w = h_count * hd * 2;
             try mlx.check(mlx.mlx_slice(&k_proj, j_all, &[_]c_int{ 0, 0, q_w }, 3, &[_]c_int{ batch, seq_len, q_w + k_w }, 3, &st3, 3, s));
             try mlx.check(mlx.mlx_slice(&v_proj, j_all, &[_]c_int{ 0, 0, q_w + k_w }, 3, &[_]c_int{ batch, seq_len, q_w + 2 * k_w }, 3, &st3, 3, s));
             try mlx.check(mlx.mlx_slice(&idx_qk_arr, j_all, &[_]c_int{ 0, 0, q_w + 2 * k_w }, 3, &[_]c_int{ batch, seq_len, q_w + 2 * k_w + i_w }, 3, &st3, 3, s));
         } else {
-            cmm.freeArr(&k_proj);
-            cmm.freeArr(&v_proj);
-            cmm.freeArr(&idx_qk_arr);
+            own.drop(&k_proj);
+            own.drop(&v_proj);
+            own.drop(&idx_qk_arr);
             k_proj = try h8l.matmul(x, &aw.k_proj, &ac, s);
             v_proj = try h8l.matmul(x, &aw.v_proj, &ac, s);
             idx_qk_arr = try h8l.matmul(x, &aw.idx_qk, &ac, s);
         }
-        const rk = try qsaUpdatePool(c, aw, qsa_layer, idx_qk_arr, cache_offset, ms.head_pos_base, batch, seq_len, false, s);
-        _ = mlx.mlx_array_free(rk);
+        var rk = try qsaUpdatePool(c, aw, qsa_layer, idx_qk_arr, cache_offset, ms.head_pos_base, batch, seq_len, false, s);
+        own.drop(&rk);
 
         var k_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_r);
+        defer own.drop(&k_r);
         try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
         var v_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_t);
+        defer own.drop(&v_t);
         if (batch == 1 and seq_len == 1) {
             try mlx.check(mlx.mlx_reshape(&v_t, v_proj, &[_]c_int{ 1, kv_h, 1, hd }, 4, s));
         } else {
             var v_r = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(v_r);
+            defer own.drop(&v_r);
             try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
             try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, s));
         }
 
-        const k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(k_normed);
+        var k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
+        defer own.drop(&k_normed);
         var k_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_t);
+        defer own.drop(&k_t);
         if (batch == 1 and seq_len == 1) {
             try mlx.check(mlx.mlx_reshape(&k_t, k_normed, &[_]c_int{ 1, kv_h, 1, hd }, 4, s));
         } else {
@@ -3195,11 +3183,11 @@ fn headAttnForward(
         }
         const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
         var k_rope = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_rope);
-        try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, 1.0, abs_offset, .{ .ctx = null }, s));
+        defer own.drop(&k_rope);
+        try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, 1.0, abs_offset, .{}, s));
 
         try ms.head_kv.appendCommitNoEval(k_rope, v_t, s);
-        return .{ .ctx = null };
+        return .{};
     }
 
     const use_fused_attn_epi = (batch == 1 and hd == 256 and h8l.preRotatedEligible(&aw.o_proj, seq_len, s));
@@ -3207,40 +3195,40 @@ fn headAttnForward(
         aw.joined_qkvi != null and mlx.streamIsGpu(s) and mlx.mlx_array_dtype(x) == .bfloat16 and
         (rope_dims == 32 or rope_dims == 64 or rope_dims == 128 or rope_dims == 256);
 
-    var j_all_fast: Array = .{ .ctx = null };
-    defer cmm.freeArr(&j_all_fast);
+    var j_all_fast: Array = .{};
+    defer own.drop(&j_all_fast);
     var j_stride_fast: c_int = 0;
 
-    var q_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&q_proj);
-    var k_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&k_proj);
-    var v_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&v_proj);
-    var idx_qk_arr: Array = .{ .ctx = null };
-    defer cmm.freeArr(&idx_qk_arr);
+    var q_proj: Array = .{};
+    defer own.drop(&q_proj);
+    var k_proj: Array = .{};
+    defer own.drop(&k_proj);
+    var v_proj: Array = .{};
+    defer own.drop(&v_proj);
+    var idx_qk_arr: Array = .{};
+    defer own.drop(&idx_qk_arr);
 
-    var qsa_blocks: Array = .{ .ctx = null };
-    defer cmm.freeArr(&qsa_blocks);
-    var k_raw_unused: Array = .{ .ctx = null };
-    defer cmm.freeArr(&k_raw_unused);
+    var qsa_blocks: Array = .{};
+    defer own.drop(&qsa_blocks);
+    var k_raw_unused: Array = .{};
+    defer own.drop(&k_raw_unused);
     const tree_level: c_int = if (draft_kv) |dkv| dkv.level_depth else 0;
 
-    var v_t: Array = .{ .ctx = null };
-    defer cmm.freeArr(&v_t);
-    var q_rope: Array = .{ .ctx = null };
-    defer cmm.freeArr(&q_rope);
-    var k_rope: Array = .{ .ctx = null };
-    defer cmm.freeArr(&k_rope);
+    var v_t: Array = .{};
+    defer own.drop(&v_t);
+    var q_rope: Array = .{};
+    defer own.drop(&q_rope);
+    var k_rope: Array = .{};
+    defer own.drop(&k_rope);
 
-    var gate: Array = .{ .ctx = null };
-    defer cmm.freeArr(&gate);
+    var gate: Array = .{};
+    defer own.drop(&gate);
 
     if (use_joined_fast) {
         const jq = &aw.joined_qkvi.?;
         const hidden: c_int = @intCast(c.hidden_size);
         var x_2d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x_2d);
+        defer own.drop(&x_2d);
         try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ seq_len, hidden }, 2, s));
         if (x_rot_opt) |xr| try ac.seedRot(x_2d.ctx, seq_len, hidden, xr);
         j_all_fast = try h8l.matmul(x_2d, jq, &ac, s);
@@ -3255,7 +3243,7 @@ fn headAttnForward(
         if (draft_kv != null and tree_level >= 1) {
             const dkv = draft_kv.?;
             const sq: usize = @intCast(seq_len);
-            const prev_win: i32 = if (dkv.k_new.ctx != null) mlx.getShape(dkv.k_new)[2] else @intCast(dkv.step_cnt);
+            const prev_win: i32 = if (dkv.k_new.get().ctx != null) mlx.getShape(dkv.k_new.get())[2] else @intCast(dkv.step_cnt);
             for (0..sq) |r| {
                 dkv.win_parents[@intCast(prev_win + @as(i32, @intCast(r)))] = dkv.step_parents[r];
             }
@@ -3267,26 +3255,20 @@ fn headAttnForward(
             draft_kv.?.hist_len + draft_kv.?.max_linear_steps <= qsa_budget_lim)
         {
             need_idx_q = false;
-            need_k_raw = (draft_kv.?.k_new.ctx == null and draft_kv.?.step_cnt == 0);
+            need_k_raw = (draft_kv.?.k_new.get().ctx == null and draft_kv.?.step_cnt == 0);
         }
 
-        var ang_owned: Array = .{ .ctx = null };
-        defer cmm.freeArr(&ang_owned);
+        var ang_owned: Array = .{};
+        defer own.drop(&ang_owned);
         const ang = if (angle_row_opt != null and seq_len == 1)
             angle_row_opt.?
         else blk_ang_own: {
             if (angle_row_opt != null and draft_kv != null and tree_level >= 1) {
-                var tiled = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(tiled);
-                try mlx.check(mlx.mlx_tile(&tiled, angle_row_opt.?, &[_]c_int{seq_len}, 1, s));
-                ang_owned = tiled;
+                try mlx.check(mlx.mlx_tile(&ang_owned, angle_row_opt.?, &[_]c_int{seq_len}, 1, s));
             } else if (draft_kv != null and tree_level >= 1) {
-                const row1 = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, 1, m.allocator);
-                defer _ = mlx.mlx_array_free(row1);
-                var tiled = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(tiled);
-                try mlx.check(mlx.mlx_tile(&tiled, row1, &[_]c_int{seq_len}, 1, s));
-                ang_owned = tiled;
+                var row1 = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, 1, m.allocator);
+                defer own.drop(&row1);
+                try mlx.check(mlx.mlx_tile(&ang_owned, row1, &[_]c_int{seq_len}, 1, s));
             } else {
                 ang_owned = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, seq_len, m.allocator);
             }
@@ -3295,24 +3277,20 @@ fn headAttnForward(
 
         var prep = try tnx.qwen4.epilogue.attnPrepFromJoined(j_all_fast, aw.q_norm, aw.k_norm, ang, h_count, kv_h, seq_len, rope_dims, n_idx, idx_hd, need_k_raw, c.rms_norm_eps, s);
         errdefer prep.deinit();
-        cmm.freeArr(&q_rope);
-        cmm.freeArr(&k_rope);
-        cmm.freeArr(&v_t);
-        q_rope = prep.q_rope;
-        k_rope = prep.k_rope;
-        v_t = prep.v_t;
-        k_raw_unused = prep.k_raw;
-        prep.q_rope = .{ .ctx = null };
-        prep.k_rope = .{ .ctx = null };
-        prep.v_t = .{ .ctx = null };
-        prep.k_raw = .{ .ctx = null };
+        own.drop(&q_rope);
+        own.drop(&k_rope);
+        own.drop(&v_t);
+        q_rope = own.take(&prep.q_rope).unwrap();
+        k_rope = own.take(&prep.k_rope).unwrap();
+        v_t = own.take(&prep.v_t).unwrap();
+        k_raw_unused = own.take(&prep.k_raw).unwrap();
 
         if (need_idx_q) {
             const idx_base = h_count * hd * 2 + 2 * kv_h * hd;
             const i_w: c_int = (n_idx + 1) * idx_hd;
             const st3 = [_]c_int{ 1, 1, 1 };
             var j3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(j3);
+            defer own.drop(&j3);
             try mlx.check(mlx.mlx_reshape(&j3, j_all_fast, &[_]c_int{ 1, seq_len, j_stride_fast }, 3, s));
             idx_qk_arr = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(&idx_qk_arr, j3, &[_]c_int{ 0, 0, idx_base }, 3, &[_]c_int{ 1, seq_len, idx_base + i_w }, 3, &st3, 3, s));
@@ -3320,14 +3298,14 @@ fn headAttnForward(
             if (draft_kv != null and tree_level >= 1) {
                 const dkv = draft_kv.?;
                 const sq: usize = @intCast(seq_len);
-                const prev_win: i32 = if (dkv.k_new.ctx != null) mlx.getShape(dkv.k_new)[2] else @intCast(dkv.step_cnt);
-                const next_pool = if (dkv.tree_k_raw.ctx != null)
-                    try concatSeq(dkv.tree_k_raw, k_raw_unused, 1, s)
+                const prev_win: i32 = if (dkv.k_new.get().ctx != null) mlx.getShape(dkv.k_new.get())[2] else @intCast(dkv.step_cnt);
+                var next_pool = if (dkv.tree_k_raw.get().ctx != null)
+                    try concatSeq(dkv.tree_k_raw.get(), k_raw_unused, 1, s)
                 else
                     try cmm.cloneArr(k_raw_unused);
-                cmm.freeArr(&k_raw_unused);
-                cmm.freeArr(&dkv.tree_k_raw);
-                dkv.tree_k_raw = next_pool;
+                own.drop(&k_raw_unused);
+                defer own.drop(&next_pool);
+                dkv.tree_k_raw.set(own.take(&next_pool));
                 dkv.tree_k_count += seq_len;
 
                 const stride: usize = @intCast(tree_level);
@@ -3342,7 +3320,7 @@ fn headAttnForward(
                         cur = dkv.win_parents[@intCast(cur)];
                     }
                 }
-                qsa_blocks = try qsaSelectTreeBlocks(c, aw, qsa_layer, idx_qk_arr, dkv.tree_k_raw, deps[0..sq], pflat[0 .. sq * stride], stride, tree_level - 1, dkv.qsa.hist_len, ms.head_pos_base, s);
+                qsa_blocks = try qsaSelectTreeBlocks(c, aw, qsa_layer, idx_qk_arr, dkv.tree_k_raw.get(), deps[0..sq], pflat[0 .. sq * stride], stride, tree_level - 1, dkv.qsa.hist_len, ms.head_pos_base, s);
             } else {
                 const qsa_res = try qsaUpdateAndSelectBlocks(c, x, aw, qsa_layer, idx_qk_arr, &ac, cache_offset, ms.head_pos_base, batch, seq_len, draft_kv != null, s);
                 qsa_blocks = qsa_res.blocks;
@@ -3360,7 +3338,7 @@ fn headAttnForward(
             // Batched tree level (`L1 .. L7`): read `qsa` without mutating it; record window parents & build candidate pool.
             const dkv = draft_kv.?;
             const sq: usize = @intCast(seq_len);
-            const prev_win: i32 = if (dkv.k_new.ctx != null) mlx.getShape(dkv.k_new)[2] else @intCast(dkv.step_cnt);
+            const prev_win: i32 = if (dkv.k_new.get().ctx != null) mlx.getShape(dkv.k_new.get())[2] else @intCast(dkv.step_cnt);
             for (0..sq) |r| {
                 dkv.win_parents[@intCast(prev_win + @as(i32, @intCast(r)))] = dkv.step_parents[r];
             }
@@ -3373,16 +3351,16 @@ fn headAttnForward(
                 const idx_hd: c_int = @intCast(c.indexer_head_dim);
                 const st3 = [_]c_int{ 1, 1, 1 };
                 var k_raw_cur = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&k_raw_cur);
+                defer own.drop(&k_raw_cur);
                 try mlx.check(mlx.mlx_slice(&k_raw_cur, idx_qk_arr, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
 
-                const next_pool = if (dkv.tree_k_raw.ctx != null)
-                    try concatSeq(dkv.tree_k_raw, k_raw_cur, 1, s)
+                var next_pool = if (dkv.tree_k_raw.get().ctx != null)
+                    try concatSeq(dkv.tree_k_raw.get(), k_raw_cur, 1, s)
                 else
                     try cmm.cloneArr(k_raw_cur);
-                cmm.freeArr(&k_raw_cur);
-                cmm.freeArr(&dkv.tree_k_raw);
-                dkv.tree_k_raw = next_pool;
+                own.drop(&k_raw_cur);
+                defer own.drop(&next_pool);
+                dkv.tree_k_raw.set(own.take(&next_pool));
                 dkv.tree_k_count += seq_len;
 
                 const stride: usize = @intCast(tree_level);
@@ -3397,12 +3375,12 @@ fn headAttnForward(
                         cur = dkv.win_parents[@intCast(cur)];
                     }
                 }
-                qsa_blocks = try qsaSelectTreeBlocks(c, aw, qsa_layer, idx_qk_arr, dkv.tree_k_raw, deps[0..sq], pflat[0 .. sq * stride], stride, tree_level - 1, dkv.qsa.hist_len, ms.head_pos_base, s);
+                qsa_blocks = try qsaSelectTreeBlocks(c, aw, qsa_layer, idx_qk_arr, dkv.tree_k_raw.get(), deps[0..sq], pflat[0 .. sq * stride], stride, tree_level - 1, dkv.qsa.hist_len, ms.head_pos_base, s);
             }
         } else if (draft_kv != null and draft_kv.?.max_linear_steps > 0 and
             draft_kv.?.hist_len + draft_kv.?.max_linear_steps <= @as(c_int, @intCast(c.indexer_budget + c.indexer_compress_ratio - 1)))
         {
-            if (draft_kv.?.k_new.ctx == null and draft_kv.?.step_cnt == 0) {
+            if (draft_kv.?.k_new.get().ctx == null and draft_kv.?.step_cnt == 0) {
                 const n_idx: c_int = @intCast(c.indexer_n_heads);
                 const idx_hd: c_int = @intCast(c.indexer_head_dim);
                 const st3 = [_]c_int{ 1, 1, 1 };
@@ -3429,10 +3407,10 @@ fn headAttnForward(
         }
 
         var queries = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(queries);
+        defer own.drop(&queries);
         {
             var qg = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qg);
+            defer own.drop(&qg);
             try mlx.check(mlx.mlx_reshape(&qg, q_proj, &[_]c_int{ batch, seq_len, h_count, hd * 2 }, 4, s));
             if (use_fused_attn_epi) {
                 // `attnGateMulRot` reads the gate half directly from `q_proj`.
@@ -3449,7 +3427,7 @@ fn headAttnForward(
         }
 
         var k_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_r);
+        defer own.drop(&k_r);
         try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
 
         if (batch == 1 and seq_len == 1) {
@@ -3457,52 +3435,46 @@ fn headAttnForward(
             try mlx.check(mlx.mlx_reshape(&v_t, v_proj, &[_]c_int{ 1, kv_h, 1, hd }, 4, s));
         } else {
             var v_r = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(v_r);
+            defer own.drop(&v_r);
             try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
             v_t = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, s));
         }
 
         var fused_qk = false;
-        if (hd == 256 and seq_len >= 1 and seq_len <= 32 and m.gdn_scratch.eps_arr.ctx != null) {
-            var ang_owned: Array = .{ .ctx = null };
-            defer cmm.freeArr(&ang_owned);
+        if (hd == 256 and seq_len >= 1 and seq_len <= 32 and m.gdn_scratch.eps_arr.get().ctx != null) {
+            var ang_owned: Array = .{};
+            defer own.drop(&ang_owned);
             const ang = if (angle_row_opt != null and seq_len == 1)
                 angle_row_opt.?
             else blk_ang_own: {
                 if (angle_row_opt != null and draft_kv != null and tree_level >= 1) {
-                    var tiled = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(tiled);
-                    try mlx.check(mlx.mlx_tile(&tiled, angle_row_opt.?, &[_]c_int{seq_len}, 1, s));
-                    ang_owned = tiled;
+                    try mlx.check(mlx.mlx_tile(&ang_owned, angle_row_opt.?, &[_]c_int{seq_len}, 1, s));
                 } else if (draft_kv != null and tree_level >= 1) {
-                    const row1 = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, 1, m.allocator);
-                    defer _ = mlx.mlx_array_free(row1);
-                    var tiled = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(tiled);
-                    try mlx.check(mlx.mlx_tile(&tiled, row1, &[_]c_int{seq_len}, 1, s));
-                    ang_owned = tiled;
+                    var row1 = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, 1, m.allocator);
+                    defer own.drop(&row1);
+                    try mlx.check(mlx.mlx_tile(&ang_owned, row1, &[_]c_int{seq_len}, 1, s));
                 } else {
                     ang_owned = try ropeAngleRowsCached(s, rope_dims, c.rope_theta, abs_offset, seq_len, m.allocator);
                 }
                 break :blk_ang_own ang_owned;
             };
-            if (try qk_norm_rope.fusedQkNormRope256(s, queries, k_r, .{ .ctx = null }, aw.q_norm, aw.k_norm, .{ .ctx = null }, ang, m.gdn_scratch.eps_arr, h_count, kv_h, seq_len, rope_dims)) |fq| {
+            if (try qk_norm_rope.fusedQkNormRope256(s, queries, k_r, .{}, aw.q_norm, aw.k_norm, .{}, ang, m.gdn_scratch.eps_arr.get(), h_count, kv_h, seq_len, rope_dims)) |fq| {
                 q_rope = fq[0];
                 k_rope = fq[1];
                 fused_qk = true;
             }
         }
         if (!fused_qk) {
-            const q_normed = try cmm.rmsNorm(queries, aw.q_norm, c.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(q_normed);
-            const k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(k_normed);
+            var q_normed = try cmm.rmsNorm(queries, aw.q_norm, c.rms_norm_eps, s);
+            defer own.drop(&q_normed);
+            var k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
+            defer own.drop(&k_normed);
 
             var q_t = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_t);
+            defer own.drop(&q_t);
             var k_t = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(k_t);
+            defer own.drop(&k_t);
             try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, s));
             try mlx.check(mlx.mlx_transpose_axes(&k_t, k_normed, &perm, 4, s));
 
@@ -3513,7 +3485,7 @@ fn headAttnForward(
                 k_rope = try ropeWithTreeDepths(k_t, rope_dims, c.rope_theta, abs_offset, deps[0..su], 0, s);
             } else {
                 const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
-                const none_freqs = mlx.mlx_array{ .ctx = null };
+                const none_freqs = mlx.mlx_array{};
                 q_rope = mlx.mlx_array_new();
                 k_rope = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, rope_dims, false, rope_base, 1.0, abs_offset, none_freqs, s));
@@ -3522,56 +3494,63 @@ fn headAttnForward(
         }
     }
 
-    var attn_out: Array = .{ .ctx = null };
-    defer cmm.freeArr(&attn_out);
-    const none_mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(none_mask);
+    var attn_out: Array = .{};
+    defer own.drop(&attn_out);
+    var none_mask = mlx.mlx_array_new();
+    defer own.drop(&none_mask);
     const ratio: c_int = @intCast(c.indexer_compress_ratio);
     const kv_len: c_int = cache_offset + seq_len;
 
     if (draft_kv) |dkv| {
         const use_step_list = dkv.max_linear_steps > 0 and qsa_blocks.ctx == null and
-            tree_level == 0 and seq_len == 1 and dkv.k_new.ctx == null and dkv.step_cnt < max_tree_nodes;
-        const prev_new: c_int = if (dkv.k_new.ctx != null) mlx.getShape(dkv.k_new)[2] else @intCast(dkv.step_cnt);
+            tree_level == 0 and seq_len == 1 and dkv.k_new.get().ctx == null and dkv.step_cnt < max_tree_nodes;
+        const prev_new: c_int = if (dkv.k_new.get().ctx != null) mlx.getShape(dkv.k_new.get())[2] else @intCast(dkv.step_cnt);
         if (use_step_list) {
-            dkv.step_ks[dkv.step_cnt] = try cmm.cloneArr(k_rope);
-            errdefer cmm.freeArr(&dkv.step_ks[dkv.step_cnt]);
-            dkv.step_vs[dkv.step_cnt] = try cmm.cloneArr(v_t);
+            var step_k = try cmm.cloneArr(k_rope);
+            defer own.drop(&step_k);
+            var step_v = try cmm.cloneArr(v_t);
+            defer own.drop(&step_v);
+            dkv.step_ks[dkv.step_cnt] = own.take(&step_k).unwrap();
+            dkv.step_vs[dkv.step_cnt] = own.take(&step_v).unwrap();
             dkv.step_cnt += 1;
         } else {
-            if (dkv.step_cnt > 0 and dkv.k_new.ctx == null) {
-                const kn = try concatList(dkv.step_ks[0..dkv.step_cnt], 2, s);
-                errdefer _ = mlx.mlx_array_free(kn);
-                const vn = try concatList(dkv.step_vs[0..dkv.step_cnt], 2, s);
+            if (dkv.step_cnt > 0 and dkv.k_new.get().ctx == null) {
+                var kn = try concatList(dkv.step_ks[0..dkv.step_cnt], 2, s);
+                defer own.drop(&kn);
+                var vn = try concatList(dkv.step_vs[0..dkv.step_cnt], 2, s);
+                defer own.drop(&vn);
                 for (0..dkv.step_cnt) |si| {
-                    cmm.freeArr(&dkv.step_ks[si]);
-                    cmm.freeArr(&dkv.step_vs[si]);
+                    own.drop(&dkv.step_ks[si]);
+                    own.drop(&dkv.step_vs[si]);
                 }
                 dkv.step_cnt = 0;
-                dkv.k_new = kn;
-                dkv.v_new = vn;
+                dkv.k_new.set(own.take(&kn));
+                dkv.v_new.set(own.take(&vn));
             }
-            const next_kn = try concatSeq(dkv.k_new, k_rope, 2, s);
-            cmm.freeArr(&dkv.k_new);
-            dkv.k_new = next_kn;
-            const next_vn = try concatSeq(dkv.v_new, v_t, 2, s);
-            cmm.freeArr(&dkv.v_new);
-            dkv.v_new = next_vn;
+            var next_kn = try concatSeq(dkv.k_new.get(), k_rope, 2, s);
+            defer own.drop(&next_kn);
+            dkv.k_new.set(own.take(&next_kn));
+            var next_vn = try concatSeq(dkv.v_new.get(), v_t, 2, s);
+            defer own.drop(&next_vn);
+            dkv.v_new.set(own.take(&next_vn));
         }
         if (prev_new == 0 and seq_len == 1 and tree_level == 0) {
-            cmm.freeArr(&dkv.k0);
-            cmm.freeArr(&dkv.v0);
-            cmm.freeArr(&dkv.qsa_k0);
-            dkv.k0 = try cmm.cloneArr(k_rope);
-            dkv.v0 = try cmm.cloneArr(v_t);
+            dkv.k0.deinit();
+            dkv.v0.deinit();
+            dkv.qsa_k0.deinit();
+            var k0 = try cmm.cloneArr(k_rope);
+            defer own.drop(&k0);
+            var v0 = try cmm.cloneArr(v_t);
+            defer own.drop(&v0);
+            dkv.k0.set(own.take(&k0));
+            dkv.v0.set(own.take(&v0));
             if (k_raw_unused.ctx != null) {
-                dkv.qsa_k0 = k_raw_unused;
-                k_raw_unused = .{ .ctx = null };
+                dkv.qsa_k0.set(own.take(&k_raw_unused));
             }
         }
 
-        const hist_k_opt: ?Array = if (dkv.hist_k.ctx != null) dkv.hist_k else null;
-        const hist_v_opt: ?Array = if (dkv.hist_v.ctx != null) dkv.hist_v else null;
+        const hist_k_opt: ?Array = if (dkv.hist_k.get().ctx != null) dkv.hist_k.get() else null;
+        const hist_v_opt: ?Array = if (dkv.hist_v.get().ctx != null) dkv.hist_v.get() else null;
         const sq: usize = @intCast(seq_len);
         const new_rows: c_int = prev_new + seq_len;
         var anc_masks: [max_tree_nodes]u32 = @splat(0);
@@ -3593,22 +3572,22 @@ fn headAttnForward(
             const nb_hist = @divTrunc(dkv.hist_len, ratio);
             const nb_tot = if (tree_level == 0) @divTrunc(dkv.hist_len + new_rows, ratio) else @divTrunc(dkv.hist_len + 1 + tree_level, ratio);
             const nb_blk_limit: c_int = if (nb_tot > nb_hist) nb_tot else 0;
-            var owned_anc: Array = .{ .ctx = null };
-            defer cmm.freeArr(&owned_anc);
+            var owned_anc: Array = .{};
+            defer own.drop(&owned_anc);
             const anc_arr = if (tree_level == 0 and seq_len == 1 and new_rows >= 1 and new_rows <= max_tree_nodes)
                 getLinearTreeArrays(@intCast(new_rows)).anc1
             else blk_anc: {
                 owned_anc = mlx.mlx_array_new_data(&anc_masks, &[_]c_int{seq_len}, 1, .uint32);
                 break :blk_anc owned_anc;
             };
-            attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, dkv.k_new, dkv.v_new, qsa_blocks, anc_arr, dkv.hist_len, ratio, attn_scale, nb_blk_limit, s);
+            attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, dkv.k_new.get(), dkv.v_new.get(), qsa_blocks, anc_arr, dkv.hist_len, ratio, attn_scale, nb_blk_limit, s);
         } else if (use_step_list) {
             var k_parts: [max_tree_nodes + 1]Array = undefined;
             var v_parts: [max_tree_nodes + 1]Array = undefined;
             var np: usize = 0;
-            if (dkv.hist_k.ctx != null) {
-                k_parts[np] = dkv.hist_k;
-                v_parts[np] = dkv.hist_v;
+            if (dkv.hist_k.get().ctx != null) {
+                k_parts[np] = dkv.hist_k.get();
+                v_parts[np] = dkv.hist_v.get();
                 np += 1;
             }
             for (0..dkv.step_cnt) |si| {
@@ -3616,43 +3595,42 @@ fn headAttnForward(
                 v_parts[np] = dkv.step_vs[si];
                 np += 1;
             }
-            const full_k = try concatList(k_parts[0..np], 2, s);
-            defer _ = mlx.mlx_array_free(full_k);
-            const full_v = try concatList(v_parts[0..np], 2, s);
-            defer _ = mlx.mlx_array_free(full_v);
+            var full_k = try concatList(k_parts[0..np], 2, s);
+            defer own.drop(&full_k);
+            var full_v = try concatList(v_parts[0..np], 2, s);
+            defer own.drop(&full_v);
             attn_out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{}, false, s));
         } else {
-            const full_k = try concatSeq(dkv.hist_k, dkv.k_new, 2, s);
-            defer _ = mlx.mlx_array_free(full_k);
-            const full_v = try concatSeq(dkv.hist_v, dkv.v_new, 2, s);
-            defer _ = mlx.mlx_array_free(full_v);
+            var full_k = try concatSeq(dkv.hist_k.get(), dkv.k_new.get(), 2, s);
+            defer own.drop(&full_k);
+            var full_v = try concatSeq(dkv.hist_v.get(), dkv.v_new.get(), 2, s);
+            defer own.drop(&full_v);
             if (tree_level == 0 and seq_len == 1) {
                 // Single-query linear draft step sees every key in `full_k`, so no mask tensor is needed.
                 attn_out = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{}, false, s));
             } else if (!(tree_level >= 1 and prev_new > 0)) {
                 var used_ra = false;
                 if (rowAttnFitsTg(h_count, kv_h, hd)) {
                     var depth_z: [max_tree_nodes]i32 = @splat(0);
                     var path_z: [max_tree_nodes]i32 = undefined;
                     for (0..sq) |r| path_z[r] = @intCast(r);
-                    const d_arr = mlx.mlx_array_new_data(&depth_z, &[_]c_int{seq_len}, 1, .int32);
-                    defer _ = mlx.mlx_array_free(d_arr);
-                    const p_arr = mlx.mlx_array_new_data(&path_z, &[_]c_int{ seq_len, 1 }, 2, .int32);
-                    defer _ = mlx.mlx_array_free(p_arr);
+                    var d_arr = mlx.mlx_array_new_data(&depth_z, &[_]c_int{seq_len}, 1, .int32);
+                    defer own.drop(&d_arr);
+                    var p_arr = mlx.mlx_array_new_data(&path_z, &[_]c_int{ seq_len, 1 }, 2, .int32);
+                    defer own.drop(&p_arr);
                     var ra_out = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&ra_out);
+                    defer own.drop(&ra_out);
                     if (try row_attn.sdpa(&ra_out, q_rope, full_k, full_v, attn_scale, .{ .depth = d_arr, .path = p_arr, .max_depth = 0 }, s)) {
-                        attn_out = ra_out;
-                        ra_out = .{ .ctx = null };
+                        attn_out = own.take(&ra_out).unwrap();
                         used_ra = true;
                     } else {
-                        cmm.freeArr(&ra_out);
+                        own.drop(&ra_out);
                     }
                 }
                 if (!used_ra) {
-                    attn_out = try denseTreeSdpa(q_rope, full_k, full_v, dkv.hist_len, mlx.getShape(dkv.k_new)[2], anc_masks[0..sq], attn_scale, s);
+                    attn_out = try denseTreeSdpa(q_rope, full_k, full_v, dkv.hist_len, mlx.getShape(dkv.k_new.get())[2], anc_masks[0..sq], attn_scale, s);
                 }
             } else {
                 // Arbitrary tree_level >= 1 (with prev_new > 0) dense fast path: pad `prev_new` dummy query rows at front so `row_attn.sdpa` covers exact tree `[0 .. w_tot)`.
@@ -3661,10 +3639,10 @@ fn headAttnForward(
                 if (rowAttnFitsTg(h_count, kv_h, hd)) {
                     const pad_rows = prev_new;
                     var q_pad_zeros = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(q_pad_zeros);
+                    defer own.drop(&q_pad_zeros);
                     try mlx.check(mlx.mlx_zeros(&q_pad_zeros, &[_]c_int{ 1, h_count, pad_rows, hd }, 4, mlx.mlx_array_dtype(q_rope), s));
-                    const q_pad = try concatSeq(q_pad_zeros, q_rope, 2, s);
-                    defer _ = mlx.mlx_array_free(q_pad);
+                    var q_pad = try concatSeq(q_pad_zeros, q_rope, 2, s);
+                    defer own.drop(&q_pad);
 
                     const stride: usize = @intCast(tree_level + 1);
                     var depth_buf: [max_tree_nodes]i32 = @splat(0);
@@ -3684,21 +3662,18 @@ fn headAttnForward(
                             cur = dkv.win_parents[@intCast(cur)];
                         }
                     }
-                    const d_arr = mlx.mlx_array_new_data(&depth_buf, &[_]c_int{@intCast(w_tot)}, 1, .int32);
-                    defer _ = mlx.mlx_array_free(d_arr);
-                    const p_arr = mlx.mlx_array_new_data(&path_buf, &[_]c_int{ @intCast(w_tot), @intCast(stride) }, 2, .int32);
-                    defer _ = mlx.mlx_array_free(p_arr);
+                    var d_arr = mlx.mlx_array_new_data(&depth_buf, &[_]c_int{@intCast(w_tot)}, 1, .int32);
+                    defer own.drop(&d_arr);
+                    var p_arr = mlx.mlx_array_new_data(&path_buf, &[_]c_int{ @intCast(w_tot), @intCast(stride) }, 2, .int32);
+                    defer own.drop(&p_arr);
                     var ra_out = mlx.mlx_array_new();
-                    errdefer cmm.freeArr(&ra_out);
+                    defer own.drop(&ra_out);
                     if (try row_attn.sdpa(&ra_out, q_pad, full_k, full_v, attn_scale, .{ .depth = d_arr, .path = p_arr, .max_depth = tree_level }, s)) {
-                        defer cmm.freeArr(&ra_out);
-                        var sl_out = mlx.mlx_array_new();
-                        errdefer _ = mlx.mlx_array_free(sl_out);
-                        try mlx.check(mlx.mlx_slice(&sl_out, ra_out, &[_]c_int{ 0, 0, pad_rows, 0 }, 4, &[_]c_int{ 1, h_count, @intCast(w_tot), hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-                        attn_out = sl_out;
+                        defer own.drop(&ra_out);
+                        try mlx.check(mlx.mlx_slice(&attn_out, ra_out, &[_]c_int{ 0, 0, pad_rows, 0 }, 4, &[_]c_int{ 1, h_count, @intCast(w_tot), hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
                         used_ra = true;
                     } else {
-                        cmm.freeArr(&ra_out);
+                        own.drop(&ra_out);
                     }
                 }
                 if (!used_ra) {
@@ -3707,9 +3682,9 @@ fn headAttnForward(
             }
         }
     } else {
-        const kv_view = try ms.head_kv.append(k_rope, v_t, s);
-        defer _ = mlx.mlx_array_free(kv_view.k);
-        defer _ = mlx.mlx_array_free(kv_view.v);
+        var kv_view = try ms.head_kv.append(k_rope, v_t, s);
+        defer own.drop(&kv_view.k);
+        defer own.drop(&kv_view.v);
 
         if (qsa_blocks.ctx != null) {
             if (seq_len <= 8) {
@@ -3724,11 +3699,11 @@ fn headAttnForward(
                 attn_out = split_out;
             } else {
                 attn_out = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpa.sdpaForceFused(q_rope, kv_view.k), s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "causal", none_mask, .{}, sdpa.sdpaForceFused(q_rope, kv_view.k), s));
             }
         } else {
             attn_out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, kv_view.k, kv_view.v, attn_scale, "", none_mask, .{}, false, s));
         }
     }
 
@@ -3736,8 +3711,8 @@ fn headAttnForward(
         const a_dt = mlx.mlx_array_dtype(attn_out);
         const out_dt: mlx.mlx_dtype = if (a_dt == .float32) .bfloat16 else a_dt;
         const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, seq_len);
-        const x_rot = try tnx.qwen4.epilogue.attnGateMulRot(attn_out, j_all_fast, h_count, seq_len, j_stride_fast, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(x_rot);
+        var x_rot = try tnx.qwen4.epilogue.attnGateMulRot(attn_out, j_all_fast, h_count, seq_len, j_stride_fast, xrot_dt, s);
+        defer own.drop(&x_rot);
         return try h8l.matmulWithPreRotated(x_rot, &aw.o_proj, batch, seq_len, out_dt, s);
     }
     return attn.finishAttnOut(aw, attn_out, q_proj, gate, h_count, hd, batch, seq_len, s);
@@ -3750,12 +3725,12 @@ pub const ProjectMode = enum { none, last_row, all_rows };
 pub const HeadOut = struct {
     logits: Array,
     stream: Array,
-    top_lps: Array = .{ .ctx = null },
+    top_lps: Array = .{},
 
     pub fn deinit(self: *HeadOut) void {
-        cmm.freeArr(&self.logits);
-        cmm.freeArr(&self.stream);
-        cmm.freeArr(&self.top_lps);
+        own.drop(&self.logits);
+        own.drop(&self.stream);
+        own.drop(&self.top_lps);
     }
 };
 
@@ -3789,19 +3764,19 @@ fn headForwardImpl(
 
     // 1. Embed token_ids -> [batch * seq_len, hidden], rmsNorm + fc_embedding.
     const m_tok: c_int = batch * seq_len;
-    var owned_flat_ids: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_flat_ids);
+    var owned_flat_ids: Array = .{};
+    defer own.drop(&owned_flat_ids);
     const flat_ids = if (mlx.mlx_array_ndim(token_ids) == 1) token_ids else blk_fi: {
         owned_flat_ids = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_reshape(&owned_flat_ids, token_ids, &[_]c_int{m_tok}, 1, s));
         break :blk_fi owned_flat_ids;
     };
     var emb2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(emb2);
+    defer own.drop(&emb2);
     try mlx.check(mlx.mlx_take_axis(&emb2, m.embed_w, flat_ids, 0, s));
 
     var h = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(h);
+    defer own.drop(&h);
     if (headNormRotEnabled() and batch == 1 and !mw.fc_hid_flat and
         mw.fc_emb == .hint8 and mw.fc_hid == .hint8 and
         h8l.preRotatedEligible(&mw.fc_emb, seq_len, s) and
@@ -3812,70 +3787,70 @@ fn headForwardImpl(
     {
         const emb_rot_dt = h8l.preRotatedDtype(&mw.fc_emb, seq_len);
         const hid_rot_dt = h8l.preRotatedDtypeOpts(&mw.fc_hid, hc_cnt * seq_len, false);
-        const en_rot = try tnx.qwen4.epilogue.rmsNormRotH256(emb2, mw.pre_norm_emb, hidden, hidden, seq_len, c.rms_norm_eps, emb_rot_dt, s);
-        defer _ = mlx.mlx_array_free(en_rot);
-        const ep = try h8l.matmulWithPreRotated(en_rot, &mw.fc_emb, 1, seq_len, .bfloat16, s);
-        defer _ = mlx.mlx_array_free(ep);
+        var en_rot = try tnx.qwen4.epilogue.rmsNormRotH256(emb2, mw.pre_norm_emb, hidden, hidden, seq_len, c.rms_norm_eps, emb_rot_dt, s);
+        defer own.drop(&en_rot);
+        var ep = try h8l.matmulWithPreRotated(en_rot, &mw.fc_emb, 1, seq_len, .bfloat16, s);
+        defer own.drop(&ep);
 
-        const hn_rot = try tnx.qwen4.epilogue.rmsNormRotH256(stream_prev, mw.pre_norm_hid, hc_cnt * hidden, hidden, seq_len, c.rms_norm_eps, hid_rot_dt, s);
-        defer _ = mlx.mlx_array_free(hn_rot);
-        const hp3 = try h8l.matmulWithPreRotatedOpts(hn_rot, &mw.fc_hid, seq_len, hc_cnt, .bfloat16, false, s);
-        defer _ = mlx.mlx_array_free(hp3);
+        var hn_rot = try tnx.qwen4.epilogue.rmsNormRotH256(stream_prev, mw.pre_norm_hid, hc_cnt * hidden, hidden, seq_len, c.rms_norm_eps, hid_rot_dt, s);
+        defer own.drop(&hn_rot);
+        var hp3 = try h8l.matmulWithPreRotatedOpts(hn_rot, &mw.fc_hid, seq_len, hc_cnt, .bfloat16, false, s);
+        defer own.drop(&hp3);
 
         var x3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x3);
+        defer own.drop(&x3);
         if (seq_len == 1) {
             try mlx.check(mlx.mlx_add(&x3, hp3, ep, s));
         } else {
             var ep3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ep3);
+            defer own.drop(&ep3);
             try mlx.check(mlx.mlx_reshape(&ep3, ep, &[_]c_int{ seq_len, 1, hidden }, 3, s));
             try mlx.check(mlx.mlx_add(&x3, hp3, ep3, s));
         }
         try mlx.check(mlx.mlx_reshape(&h, x3, &[_]c_int{ 1, seq_len, hc_cnt * hidden }, 3, s));
     } else {
-        const en = try cmm.rmsNorm(emb2, mw.pre_norm_emb, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(en);
-        const ep = try h8l.matmul(en, &mw.fc_emb, null, s);
-        defer _ = mlx.mlx_array_free(ep);
+        var en = try cmm.rmsNorm(emb2, mw.pre_norm_emb, c.rms_norm_eps, s);
+        defer own.drop(&en);
+        var ep = try h8l.matmul(en, &mw.fc_emb, null, s);
+        defer own.drop(&ep);
 
         // 2. Norm stream_prev -> [batch, seq_len, hc * hidden], apply fc_hidden, combine with ep.
-        const hn = try cmm.rmsNorm(stream_prev, mw.pre_norm_hid, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(hn);
+        var hn = try cmm.rmsNorm(stream_prev, mw.pre_norm_hid, c.rms_norm_eps, s);
+        defer own.drop(&hn);
 
         if (mw.fc_hid_flat) {
-            const hp_flat = try h8l.matmul(hn, &mw.fc_hid, null, s);
-            defer _ = mlx.mlx_array_free(hp_flat);
+            var hp_flat = try h8l.matmul(hn, &mw.fc_hid, null, s);
+            defer own.drop(&hp_flat);
             var ep3d = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ep3d);
+            defer own.drop(&ep3d);
             try mlx.check(mlx.mlx_reshape(&ep3d, ep, &[_]c_int{ batch, seq_len, hidden }, 3, s));
             var sum_h = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(sum_h);
+            defer own.drop(&sum_h);
             try mlx.check(mlx.mlx_add(&sum_h, hp_flat, ep3d, s));
             try mlx.check(mlx.mlx_tile(&h, sum_h, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
         } else if (m_tok == 1) {
             // M=1 fast path: run fc_hidden in 2D [hc, hidden] and broadcast-add ep [1, hidden].
             var hn2 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(hn2);
+            defer own.drop(&hn2);
             try mlx.check(mlx.mlx_reshape(&hn2, hn, &[_]c_int{ hc_cnt, hidden }, 2, s));
-            const hp2 = try h8l.matmul(hn2, &mw.fc_hid, null, s);
-            defer _ = mlx.mlx_array_free(hp2);
+            var hp2 = try h8l.matmul(hn2, &mw.fc_hid, null, s);
+            defer own.drop(&hp2);
             var x2 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x2);
+            defer own.drop(&x2);
             try mlx.check(mlx.mlx_add(&x2, hp2, ep, s));
             try mlx.check(mlx.mlx_reshape(&h, x2, &[_]c_int{ batch, seq_len, hc_cnt * hidden }, 3, s));
         } else {
             // Standard Qwen4-35B-A3B & qwen4_exp path: fc_hidden is [hidden, hidden], applied per HC stream.
             var hn3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(hn3);
+            defer own.drop(&hn3);
             try mlx.check(mlx.mlx_reshape(&hn3, hn, &[_]c_int{ m_tok, hc_cnt, hidden }, 3, s));
-            const hp3 = try h8l.matmul(hn3, &mw.fc_hid, null, s);
-            defer _ = mlx.mlx_array_free(hp3);
+            var hp3 = try h8l.matmul(hn3, &mw.fc_hid, null, s);
+            defer own.drop(&hp3);
             var ep3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ep3);
+            defer own.drop(&ep3);
             try mlx.check(mlx.mlx_reshape(&ep3, ep, &[_]c_int{ m_tok, 1, hidden }, 3, s));
             var x3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x3);
+            defer own.drop(&x3);
             try mlx.check(mlx.mlx_add(&x3, hp3, ep3, s));
             try mlx.check(mlx.mlx_reshape(&h, x3, &[_]c_int{ batch, seq_len, hc_cnt * hidden }, 3, s));
         }
@@ -3889,26 +3864,26 @@ fn headForwardImpl(
     defer pre_a.deinit();
     const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
     if (project == .none and draft_kv == null) {
-        const unused = try headAttnForward(m, &mw.self_attn, ms, null, true, pre_a.mixed, a_rot_opt, angle_row_opt, pos_offset, batch, seq_len, s);
-        cmm.freeArr(&h);
-        if (unused.ctx != null) _ = mlx.mlx_array_free(unused);
+        var unused = try headAttnForward(m, &mw.self_attn, ms, null, true, pre_a.mixed, a_rot_opt, angle_row_opt, pos_offset, batch, seq_len, s);
+        own.drop(&h);
+        own.drop(&unused);
         ms.head_seq_offset += @intCast(seq_len);
-        return .{ .logits = .{ .ctx = null }, .stream = .{ .ctx = null } };
+        return .{ .logits = .{}, .stream = .{} };
     }
-    const attn_out = try headAttnForward(m, &mw.self_attn, ms, draft_kv, false, pre_a.mixed, a_rot_opt, angle_row_opt, pos_offset, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(attn_out);
+    var attn_out = try headAttnForward(m, &mw.self_attn, ms, draft_kv, false, pre_a.mixed, a_rot_opt, angle_row_opt, pos_offset, batch, seq_len, s);
+    defer own.drop(&attn_out);
     try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, batch, seq_len, &mw.hc_mlp, &head_pend, s);
 
     var pre_m = try hc.hcReadPending(c, &h, &mw.hc_mlp, m.ones_hidden, batch, seq_len, &head_pend, s);
     defer pre_m.deinit();
     const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
-    const mlp_out = try h8m.forwardWithRot(c, &mw.moe, pre_m.mixed, m_rot_opt, s);
-    defer _ = mlx.mlx_array_free(mlp_out);
+    var mlp_out = try h8m.forwardWithRot(c, &mw.moe, pre_m.mixed, m_rot_opt, s);
+    defer own.drop(&mlp_out);
     if (project != .none) {
         try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &mw.mixer, &head_pend, s);
     } else {
         const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
-        cmm.freeArr(&h);
+        own.drop(&h);
         h = next_h;
     }
 
@@ -3919,32 +3894,25 @@ fn headForwardImpl(
     }
 
     if (project == .none) {
-        return .{ .logits = .{ .ctx = null }, .stream = h };
+        return .{ .logits = .{}, .stream = own.take(&h).unwrap() };
     }
 
-    if (project == .last_row and seq_len > 1) {
+    const last_row_only = project == .last_row and seq_len > 1;
+    if (last_row_only) {
         try hc.hcFlush(c, &h, batch, seq_len, &head_pend, s);
     }
-    var mix_in = h;
-    var mix_owned = false;
-    defer if (mix_owned) cmm.freeArr(&mix_in);
+    var last_sl: Array = .{}; // the returned stream when only the last row is kept
+    defer own.drop(&last_sl);
     var out_seq: c_int = seq_len;
-    if (project == .last_row and seq_len > 1) {
-        var last_sl = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(last_sl);
+    if (last_row_only) {
         try mlx.check(mlx.mlx_slice(&last_sl, h, &[_]c_int{ 0, seq_len - 1, 0 }, 3, &[_]c_int{ batch, seq_len, hc_cnt * hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        mix_in = last_sl;
-        mix_owned = true;
         out_seq = 1;
     }
 
-    var mix = if (mix_owned)
-        try hc.hcRead(c, &mw.mixer, mix_in, m.ones_hidden, batch, out_seq, s)
-    else blk_mx: {
-        const r = try hc.hcReadPending(c, &h, &mw.mixer, m.ones_hidden, batch, out_seq, &head_pend, s);
-        mix_in = h;
-        break :blk_mx r;
-    };
+    var mix = if (last_row_only)
+        try hc.hcRead(c, &mw.mixer, last_sl, m.ones_hidden, batch, out_seq, s)
+    else
+        try hc.hcReadPending(c, &h, &mw.mixer, m.ones_hidden, batch, out_seq, &head_pend, s);
     defer mix.deinit();
     var det_t: u64 = 0;
     if (tl_mtp_detail) |det| {
@@ -3955,8 +3923,8 @@ fn headForwardImpl(
             _ = det;
         }
     }
-    var top_lps_arr: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&top_lps_arr);
+    var top_lps_arr: Array = .{};
+    defer own.drop(&top_lps_arr);
     const out_arr = if (greedy_only) blk_g: {
         const sm_opt: ?Array = if (suppress_mask.ctx != null) .{ .ctx = suppress_mask.ctx } else null;
         if (m.draft_lm_head_q2) |*q2w| {
@@ -3977,8 +3945,8 @@ fn headForwardImpl(
         if (try h8l.greedyArgmaxHint8(mix.mixed, &m.lm_head, sm_opt, s)) |pick| {
             break :blk_g pick;
         }
-        const logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
-        defer _ = mlx.mlx_array_free(logits2);
+        var logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
+        defer own.drop(&logits2);
         break :blk_g try greedyArgmaxBatch(logits2, suppress_mask, s);
     } else blk_l: {
         if (top_k >= 1 and top_k <= 8) {
@@ -3996,9 +3964,9 @@ fn headForwardImpl(
                 }
             }
         }
-        const logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
-        errdefer _ = mlx.mlx_array_free(logits2);
-        break :blk_l logits2;
+        var logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
+        defer own.drop(&logits2);
+        break :blk_l own.take(&logits2).unwrap();
     };
 
     // Keep last-row stream [1, 1, hc*hidden] when project == .last_row and seq_len > 1.
@@ -4008,13 +3976,11 @@ fn headForwardImpl(
             det.step_lm_ns[tl_detail_step] = mtpProfNowNs() - det_t;
         }
     }
-    if (mix_owned) {
-        const ret_stream = mix_in;
-        mix_owned = false;
-        cmm.freeArr(&h);
-        return .{ .logits = out_arr, .stream = ret_stream, .top_lps = top_lps_arr };
+    if (last_row_only) {
+        own.drop(&h);
+        return .{ .logits = out_arr, .stream = own.take(&last_sl).unwrap(), .top_lps = own.take(&top_lps_arr).unwrap() };
     }
-    return .{ .logits = out_arr, .stream = h, .top_lps = top_lps_arr };
+    return .{ .logits = out_arr, .stream = own.take(&h).unwrap(), .top_lps = own.take(&top_lps_arr).unwrap() };
 }
 
 /// Run 1 forward of the MTP head over `stream_prev [1, S, hc * hidden]` paired with `token_ids [1, S]` at `pos_offset`.
@@ -4027,7 +3993,7 @@ pub fn headForward(
     pos_offset: c_int,
     project: ProjectMode,
 ) !HeadOut {
-    return headForwardImpl(m, mw, ms, null, stream_prev, token_ids, pos_offset, null, project, false, 0, .{ .ctx = null });
+    return headForwardImpl(m, mw, ms, null, stream_prev, token_ids, pos_offset, null, project, false, 0, .{});
 }
 
 fn headForwardGreedy(
@@ -4054,20 +4020,20 @@ fn headForwardLogits(
     pos_offset: c_int,
     keep_stream: bool,
 ) !HeadOut {
-    var out = try headForwardImpl(m, mw, ms, draft_kv, stream_prev, token_ids, pos_offset, null, .all_rows, false, 0, .{ .ctx = null });
-    if (!keep_stream) cmm.freeArr(&out.stream);
+    var out = try headForwardImpl(m, mw, ms, draft_kv, stream_prev, token_ids, pos_offset, null, .all_rows, false, 0, .{});
+    if (!keep_stream) own.drop(&out.stream);
     return out;
 }
 
 const TopKLazyOut = struct {
-    idx: Array = .{ .ctx = null },
-    lps: Array = .{ .ctx = null },
-    stream: Array = .{ .ctx = null },
+    idx: Array = .{},
+    lps: Array = .{},
+    stream: Array = .{},
 
     fn deinit(self: *TopKLazyOut) void {
-        cmm.freeArr(&self.idx);
-        cmm.freeArr(&self.lps);
-        cmm.freeArr(&self.stream);
+        own.drop(&self.idx);
+        own.drop(&self.lps);
+        own.drop(&self.stream);
     }
 };
 
@@ -4089,13 +4055,13 @@ fn headForwardTopKLazy(
     const k_eff: u32 = @min(top_k, vocab);
     var out = try headForwardImpl(m, mw, ms, draft_kv, stream_prev, token_ids, pos_offset, angle_row_opt, .all_rows, false, k_eff, suppress_mask);
     errdefer out.deinit();
-    if (!keep_stream) cmm.freeArr(&out.stream);
+    if (!keep_stream) own.drop(&out.stream);
 
     if (out.top_lps.ctx != null) {
         return .{ .idx = out.logits, .lps = out.top_lps, .stream = out.stream };
     }
     const lazy = try topKLogProbsLazy(out.logits, k_eff, suppress_mask, s);
-    cmm.freeArr(&out.logits);
+    own.drop(&out.logits);
     return .{ .idx = lazy.idx, .lps = lazy.lps, .stream = out.stream };
 }
 
@@ -4119,8 +4085,8 @@ fn headForwardTopK(
     var res = try headForwardTopKLazy(m, mw, ms, draft_kv, stream_prev, token_ids, pos_offset, angle_row_opt, keep_stream, k_eff, suppress_mask);
     errdefer res.deinit();
     try extractTopKCandidates(res.idx, res.lps, k_eff, out_buf, s);
-    cmm.freeArr(&res.idx);
-    cmm.freeArr(&res.lps);
+    own.drop(&res.idx);
+    own.drop(&res.lps);
     return res.stream;
 }
 
@@ -4147,15 +4113,15 @@ fn observeTrunkNow(
     if (offset == 0) ms.reset();
 
     if (offset > 0 and ms.has_last_stream and ms.last_pos + 1 == @as(u64, @intCast(offset))) {
-        const stream_in = if (seq_len == 1)
-            try cmm.cloneArr(ms.last_stream)
+        var stream_in = if (seq_len == 1)
+            try cmm.cloneArr(ms.last_stream.get())
         else blk: {
             var h_head = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(h_head);
+            defer own.drop(&h_head);
             try mlx.check(mlx.mlx_slice(&h_head, h_stream, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len - 1, width }, 3, &st3, 3, s));
-            break :blk try concatSeq(ms.last_stream, h_head, 1, s);
+            break :blk try concatSeq(ms.last_stream.get(), h_head, 1, s);
         };
-        defer _ = mlx.mlx_array_free(stream_in);
+        defer own.drop(&stream_in);
 
         var out = try headForward(m, mw, ms, stream_in, ids_arr, offset, .none);
         out.deinit();
@@ -4163,10 +4129,10 @@ fn observeTrunkNow(
         if (offset != 0) ms.reset();
         if (seq_len > 1) {
             var h_head = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(h_head);
+            defer own.drop(&h_head);
             try mlx.check(mlx.mlx_slice(&h_head, h_stream, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len - 1, width }, 3, &st3, 3, s));
             var tok_tail = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tok_tail);
+            defer own.drop(&tok_tail);
             try mlx.check(mlx.mlx_slice(&tok_tail, ids_arr, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ batch, seq_len }, 2, &[_]c_int{ 1, 1 }, 2, s));
             var out = try headForward(m, mw, ms, h_head, tok_tail, offset + 1, .none);
             out.deinit();
@@ -4174,21 +4140,21 @@ fn observeTrunkNow(
     }
 
     var last_sl = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(last_sl);
+    defer own.drop(&last_sl);
     try mlx.check(mlx.mlx_slice(&last_sl, h_stream, &[_]c_int{ 0, seq_len - 1, 0 }, 3, &[_]c_int{ batch, seq_len, width }, 3, &st3, 3, s));
-    const owned_last = try detachCopy(s, last_sl);
-    cmm.freeArr(&ms.last_stream);
-    ms.last_stream = owned_last;
+    var owned_last = try detachCopy(s, last_sl);
+    defer own.drop(&owned_last);
+    ms.last_stream.set(own.take(&owned_last));
     var ev_buf: [5]Array = undefined;
     var ev_n: usize = 0;
-    ev_buf[ev_n] = owned_last;
+    ev_buf[ev_n] = ms.last_stream.get();
     ev_n += 1;
-    if (ms.head_kv.k_buf.ctx != null) {
-        ev_buf[ev_n] = ms.head_kv.k_buf;
+    if (ms.head_kv.k_buf.get().ctx != null) {
+        ev_buf[ev_n] = ms.head_kv.k_buf.get();
         ev_n += 1;
     }
-    if (ms.head_kv.v_buf.ctx != null) {
-        ev_buf[ev_n] = ms.head_kv.v_buf;
+    if (ms.head_kv.v_buf.get().ctx != null) {
+        ev_buf[ev_n] = ms.head_kv.v_buf.get();
         ev_n += 1;
     }
     const hq_ev = ms.head_qsa.layer.pooledEvalArr();
@@ -4196,8 +4162,8 @@ fn observeTrunkNow(
         ev_buf[ev_n] = hq_ev;
         ev_n += 1;
     }
-    if (ms.head_qsa.layer.raw_tail.ctx != null) {
-        ev_buf[ev_n] = ms.head_qsa.layer.raw_tail;
+    if (ms.head_qsa.layer.raw_tail.get().ctx != null) {
+        ev_buf[ev_n] = ms.head_qsa.layer.raw_tail.get();
         ev_n += 1;
     }
     evalAsyncSlice(ev_buf[0..ev_n]);
@@ -4216,8 +4182,8 @@ pub fn flushPendingObserve(
     ms.pending_obs = @splat(.{});
     ms.pending_obs_len = 0;
     defer for (0..n) |pi| {
-        cmm.freeArr(&local[pi].h_stream);
-        cmm.freeArr(&local[pi].ids_arr);
+        own.drop(&local[pi].h_stream);
+        own.drop(&local[pi].ids_arr);
     };
     for (0..n) |pi| {
         try observeTrunkNow(m, mw, ms, local[pi].h_stream, local[pi].ids_arr, local[pi].offset, local[pi].seq_len);
@@ -4242,11 +4208,11 @@ pub fn observeTrunk(
         if (ms.pending_obs_len >= ms.pending_obs.len) {
             try flushPendingObserve(m, mw, ms);
         }
-        const h_clone = try cmm.cloneArr(h_stream);
-        errdefer _ = mlx.mlx_array_free(h_clone);
+        var h_clone = try cmm.cloneArr(h_stream);
+        defer own.drop(&h_clone);
         const id_clone = try cmm.cloneArr(ids_arr);
         ms.pending_obs[ms.pending_obs_len] = .{
-            .h_stream = h_clone,
+            .h_stream = own.take(&h_clone).unwrap(),
             .ids_arr = id_clone,
             .offset = offset,
             .seq_len = seq_len,
@@ -4261,46 +4227,46 @@ pub fn observeTrunk(
 
 fn computeGdnGate(a_log: Array, a_proj: Array, dt_bias: Array, out_dtype: mlx.mlx_dtype, s: Stream) !Array {
     var a32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a32);
+    defer own.drop(&a32);
     var dt32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(dt32);
+    defer own.drop(&dt32);
     var alog32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(alog32);
+    defer own.drop(&alog32);
     try mlx.check(mlx.mlx_astype(&a32, a_proj, .float32, s));
     try mlx.check(mlx.mlx_astype(&dt32, dt_bias, .float32, s));
     try mlx.check(mlx.mlx_astype(&alog32, a_log, .float32, s));
 
     var sum = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sum);
+    defer own.drop(&sum);
     try mlx.check(mlx.mlx_add(&sum, a32, dt32, s));
 
-    const zero = mlx.mlx_array_new_float(0.0);
-    defer _ = mlx.mlx_array_free(zero);
+    var zero = mlx.mlx_array_new_float(0.0);
+    defer own.drop(&zero);
     var sp = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sp);
+    defer own.drop(&sp);
     try mlx.check(mlx.mlx_logaddexp(&sp, zero, sum, s));
 
     var exp_a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(exp_a);
+    defer own.drop(&exp_a);
     try mlx.check(mlx.mlx_exp(&exp_a, alog32, s));
 
     var prod = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prod);
+    defer own.drop(&prod);
     try mlx.check(mlx.mlx_multiply(&prod, exp_a, sp, s));
 
     var neg = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg);
+    defer own.drop(&neg);
     try mlx.check(mlx.mlx_negative(&neg, prod, s));
 
     var g32 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g32);
+    defer own.drop(&g32);
     try mlx.check(mlx.mlx_exp(&g32, neg, s));
 
     if (out_dtype == .float32) return try cmm.cloneArr(g32);
     var g_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(g_out);
+    defer own.drop(&g_out);
     try mlx.check(mlx.mlx_astype(&g_out, g32, out_dtype, s));
-    return g_out;
+    return own.take(&g_out).unwrap();
 }
 
 fn gdnVerifyLayer(
@@ -4318,15 +4284,15 @@ fn gdnVerifyLayer(
     is_linear: bool,
     tree_table_arr: Array,
     s: Stream,
-    conv_input_out: *Array,
+    conv_input_out: *own.Slot,
     prework_out: *gdn_dec.Prework,
-    ssm_zero_out: *Array,
-    fb_ssm_out: *Array,
-    fb_conv_out: *Array,
-    final_ssm_out: *Array,
-    final_conv_out: *Array,
+    ssm_zero_out: *own.Slot,
+    fb_ssm_out: *own.Slot,
+    fb_conv_out: *own.Slot,
+    final_ssm_out: *own.Slot,
+    final_conv_out: *own.Slot,
 ) !Array {
-    if (sc.q_scale.ctx == null) try gdn.ensureScratch(c, sc, s);
+    if (sc.q_scale.get().ctx == null) try gdn.ensureScratch(c, sc, s);
 
     const hk: c_int = @intCast(c.linear_num_key_heads);
     const hv: c_int = @intCast(c.linear_num_value_heads);
@@ -4343,19 +4309,19 @@ fn gdnVerifyLayer(
     if (x_rot_opt) |xr| try ac.seedRot(x.ctx, batch * seq_len, @intCast(c.hidden_size), xr);
 
     const st3_j = [_]c_int{ 1, 1, 1 };
-    var j_all: Array = .{ .ctx = null };
-    var qkv_owned: Array = .{ .ctx = null };
-    var z_owned: Array = .{ .ctx = null };
-    defer cmm.freeArr(&j_all);
-    defer cmm.freeArr(&qkv_owned);
-    defer cmm.freeArr(&z_owned);
+    var j_all: Array = .{};
+    var qkv_owned: Array = .{};
+    var z_owned: Array = .{};
+    defer own.drop(&j_all);
+    defer own.drop(&qkv_owned);
+    defer own.drop(&z_owned);
 
-    var ab_all: Array = .{ .ctx = null };
-    var a_owned: Array = .{ .ctx = null };
-    var b_owned: Array = .{ .ctx = null };
-    defer cmm.freeArr(&ab_all);
-    defer cmm.freeArr(&a_owned);
-    defer cmm.freeArr(&b_owned);
+    var ab_all: Array = .{};
+    var a_owned: Array = .{};
+    var b_owned: Array = .{};
+    defer own.drop(&ab_all);
+    defer own.drop(&a_owned);
+    defer own.drop(&b_owned);
 
     var use_fused_ab = false;
     var j_is_2d = false;
@@ -4385,10 +4351,8 @@ fn gdnVerifyLayer(
             det.gdn_ab_ns += MtpDetailStats.mark(&[_]Array{ rab.x_rot, rab.a_out, rab.b_out }, &det_t);
         }
         j_all = try h8l.matmulWithPreRotated(rab.x_rot, jq, batch, seq_len, .bfloat16, s);
-        a_owned = rab.a_out;
-        rab.a_out = .{ .ctx = null };
-        b_owned = rab.b_out;
-        rab.b_out = .{ .ctx = null };
+        a_owned = own.take(&rab.a_out).unwrap();
+        b_owned = own.take(&rab.b_out).unwrap();
         pre_z = j_all;
         pre_z_off = conv_dim;
         pre_z_stride = conv_dim + value_dim;
@@ -4396,8 +4360,8 @@ fn gdnVerifyLayer(
             det.gdn_qkvz_ns += MtpDetailStats.mark(&[_]Array{j_all}, &det_t);
         }
     } else {
-        var x_2d_owned: Array = .{ .ctx = null };
-        defer cmm.freeArr(&x_2d_owned);
+        var x_2d_owned: Array = .{};
+        defer own.drop(&x_2d_owned);
         if (gw.joined_qkvz) |*jq| {
             if (can_fused_ab and jq.* == .hint8) {
                 const hidden: c_int = @intCast(c.hidden_size);
@@ -4412,8 +4376,8 @@ fn gdnVerifyLayer(
                         j_all = try tnx.hint8_decode.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
                     } else {
                         const rot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-                        const x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
-                        defer _ = mlx.mlx_array_free(x_rot);
+                        var x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
+                        defer own.drop(&x_rot);
                         const nsg: c_int = if (hw.rows <= 512) 2 else 4;
                         j_all = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, nsg, s);
                     }
@@ -4451,10 +4415,10 @@ fn gdnVerifyLayer(
         if (!use_fused_ab) {
             if (j_is_2d) {
                 var j3 = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(j3);
+                defer own.drop(&j3);
                 try mlx.check(mlx.mlx_reshape(&j3, j_all, &[_]c_int{ batch, seq_len, conv_dim + value_dim }, 3, s));
-                cmm.freeArr(&j_all);
-                j_all = j3;
+                own.drop(&j_all);
+                j_all = own.take(&j3).unwrap();
                 pre_z = j_all;
             }
             if (gw.joined_ab) |*jab| {
@@ -4497,8 +4461,8 @@ fn gdnVerifyLayer(
     };
 
     const conv_in_raw = cache_ops.state(cache, layer, .conv);
-    var conv_in_owned: Array = .{ .ctx = null };
-    defer cmm.freeArr(&conv_in_owned);
+    var conv_in_owned: Array = .{};
+    defer own.drop(&conv_in_owned);
     const conv_in: Array = if (conv_in_raw.ctx != null)
         .{ .ctx = conv_in_raw.ctx }
     else blk_cz: {
@@ -4509,20 +4473,22 @@ fn gdnVerifyLayer(
 
     const ssm_in_raw = cache_ops.state(cache, layer, .ssm);
     const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
-    var ssm_in_owned: Array = .{ .ctx = null };
-    defer cmm.freeArr(&ssm_in_owned);
+    var ssm_in_owned: Array = .{};
+    defer own.drop(&ssm_in_owned);
     const ssm_in: Array = if (ssm_in_raw.ctx != null)
         .{ .ctx = ssm_in_raw.ctx }
     else blk_sz: {
         ssm_in_owned = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_zeros(&ssm_in_owned, &[_]c_int{ batch, hv, dv, dk }, 4, state_dt, s));
-        ssm_zero_out.* = try cmm.cloneArr(ssm_in_owned);
+        var zero_copy = try cmm.cloneArr(ssm_in_owned);
+        defer own.drop(&zero_copy);
+        ssm_zero_out.set(own.take(&zero_copy));
         break :blk_sz ssm_in_owned;
     };
 
     const a_log_use = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
-    var rec_y: Array = .{ .ctx = null };
-    defer cmm.freeArr(&rec_y);
+    var rec_y: Array = .{};
+    defer own.drop(&rec_y);
 
     if (use_fused_ab) {
         const can_superfuse = gdnVerifySuperfuseEnabled() and
@@ -4535,13 +4501,13 @@ fn gdnVerifyLayer(
             const out_dt: mlx.mlx_dtype = .bfloat16;
             const use_1disp = gdn.gdnDecode1DispEnabled() and seq_len <= 16;
             const use_final_state = use_1disp and is_linear and gdnStateFastCommitEnabled();
-            var rec_x_rot: Array = .{ .ctx = null };
-            defer cmm.freeArr(&rec_x_rot);
+            var rec_x_rot: Array = .{};
+            defer own.drop(&rec_x_rot);
             if (use_final_state) {
                 if (!g_gdn_verify_1disp_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged gdnVerifyTreeSingleDispatchWithFinalState 1-dispatch fusion (M={d}, linear={any})\n", .{ seq_len, is_linear });
                 }
-                const rec_fin = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatchWithFinalState(
+                var rec_fin = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatchWithFinalState(
                     j_all,
                     x,
                     gw.joined_ab.?.bf16,
@@ -4550,8 +4516,8 @@ fn gdnVerifyLayer(
                     gw.conv1d_w,
                     a_log_use,
                     gw.dt_bias,
-                    sc.q_scale,
-                    sc.k_scale,
+                    sc.q_scale.get(),
+                    sc.k_scale.get(),
                     tree_table_arr,
                     gw.norm_w,
                     c.rms_norm_eps,
@@ -4565,15 +4531,15 @@ fn gdnVerifyLayer(
                     s,
                 );
                 rec_x_rot = rec_fin.x_rot;
-                conv_input_out.* = rec_fin.conv_input;
+                conv_input_out.set(own.take(&rec_fin.conv_input));
                 prework_out.* = .{ .k = rec_fin.k, .v = rec_fin.v, .gb = rec_fin.gb };
-                final_conv_out.* = rec_fin.conv_out;
-                final_ssm_out.* = rec_fin.state_out;
+                final_conv_out.set(own.take(&rec_fin.conv_out));
+                final_ssm_out.set(own.take(&rec_fin.state_out));
             } else if (use_1disp) {
                 if (!g_gdn_verify_1disp_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged gdnVerifyTreeSingleDispatch 1-dispatch fusion (M={d}, linear={any})\n", .{ seq_len, is_linear });
                 }
-                const rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(
+                var rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(
                     j_all,
                     x,
                     gw.joined_ab.?.bf16,
@@ -4582,8 +4548,8 @@ fn gdnVerifyLayer(
                     gw.conv1d_w,
                     a_log_use,
                     gw.dt_bias,
-                    sc.q_scale,
-                    sc.k_scale,
+                    sc.q_scale.get(),
+                    sc.k_scale.get(),
                     tree_table_arr,
                     gw.norm_w,
                     c.rms_norm_eps,
@@ -4597,13 +4563,13 @@ fn gdnVerifyLayer(
                     s,
                 );
                 rec_x_rot = rec_rot.x_rot;
-                conv_input_out.* = rec_rot.conv_input;
+                conv_input_out.set(own.take(&rec_rot.conv_input));
                 prework_out.* = .{ .k = rec_rot.k, .v = rec_rot.v, .gb = rec_rot.gb };
             } else {
                 if (!g_gdn_verify_superfuse_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged gdnVerifyTreeFusedAbNormGateRot superfusion (M={d}, linear={any})\n", .{ seq_len, is_linear });
                 }
-                const rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAbNormGateRot(
+                var rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAbNormGateRot(
                     j_all,
                     x,
                     gw.joined_ab.?.bf16,
@@ -4612,8 +4578,8 @@ fn gdnVerifyLayer(
                     gw.conv1d_w,
                     a_log_use,
                     gw.dt_bias,
-                    sc.q_scale,
-                    sc.k_scale,
+                    sc.q_scale.get(),
+                    sc.k_scale.get(),
                     tree_table_arr,
                     gw.norm_w,
                     c.rms_norm_eps,
@@ -4627,7 +4593,7 @@ fn gdnVerifyLayer(
                     s,
                 );
                 rec_x_rot = rec_rot.x_rot;
-                conv_input_out.* = rec_rot.conv_input;
+                conv_input_out.set(own.take(&rec_rot.conv_input));
                 prework_out.* = .{ .k = rec_rot.k, .v = rec_rot.v, .gb = rec_rot.gb };
             }
             if (tl_mtp_detail) |det| {
@@ -4640,17 +4606,17 @@ fn gdnVerifyLayer(
         }
         if (j_is_2d) {
             var j3 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(j3);
+            defer own.drop(&j3);
             try mlx.check(mlx.mlx_reshape(&j3, j_all, &[_]c_int{ batch, seq_len, conv_dim + value_dim }, 3, s));
-            cmm.freeArr(&j_all);
-            j_all = j3;
+            own.drop(&j_all);
+            j_all = own.take(&j3).unwrap();
             pre_z = j_all;
             j_is_2d = false;
         }
         if (!g_gdn_fused_ab_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged gdnVerifyTreeFusedAb (M={d}, linear={any})\n", .{ seq_len, is_linear });
         }
-        const rec = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAb(
+        var rec = try tnx.qwen4.epilogue.gdnVerifyTreeFusedAb(
             j_all,
             x,
             gw.joined_ab.?.bf16,
@@ -4659,8 +4625,8 @@ fn gdnVerifyLayer(
             gw.conv1d_w,
             a_log_use,
             gw.dt_bias,
-            sc.q_scale,
-            sc.k_scale,
+            sc.q_scale.get(),
+            sc.k_scale.get(),
             tree_table_arr,
             hk,
             hv,
@@ -4671,7 +4637,7 @@ fn gdnVerifyLayer(
             s,
         );
         rec_y = rec.y;
-        conv_input_out.* = rec.conv_input;
+        conv_input_out.set(own.take(&rec.conv_input));
         prework_out.* = .{ .k = rec.k, .v = rec.v, .gb = rec.gb };
     } else if (gdnStridedVerifyEnabled() and gw.joined_qkvz != null and j_all.ctx != null and
         (ab_all.ctx != null or (a_owned.ctx != null and b_owned.ctx != null)) and
@@ -4695,7 +4661,7 @@ fn gdnVerifyLayer(
             const b_src = if (ab_packed) ab_all else b_owned;
             const ab_str: c_int = if (ab_packed) 2 * hv else hv;
             const b_off: c_int = if (ab_packed) hv else 0;
-            const rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeStridedSingleDispatch(
+            var rec_rot = try tnx.qwen4.epilogue.gdnVerifyTreeStridedSingleDispatch(
                 j_all,
                 a_src,
                 b_src,
@@ -4707,8 +4673,8 @@ fn gdnVerifyLayer(
                 gw.conv1d_w,
                 a_log_use,
                 gw.dt_bias,
-                sc.q_scale,
-                sc.k_scale,
+                sc.q_scale.get(),
+                sc.k_scale.get(),
                 tree_table_arr,
                 gw.norm_w,
                 c.rms_norm_eps,
@@ -4721,8 +4687,8 @@ fn gdnVerifyLayer(
                 xrot_dt,
                 s,
             );
-            defer _ = mlx.mlx_array_free(rec_rot.x_rot);
-            conv_input_out.* = rec_rot.conv_input;
+            defer own.drop(&rec_rot.x_rot);
+            conv_input_out.set(own.take(&rec_rot.conv_input));
             prework_out.* = .{ .k = rec_rot.k, .v = rec_rot.v, .gb = rec_rot.gb };
             if (tl_mtp_detail) |det| {
                 det_t = mtpProfNowNs();
@@ -4735,7 +4701,7 @@ fn gdnVerifyLayer(
         if (!g_gdn_strided_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged gdnVerifyTreeStrided (M={d}, linear={any}, ab_packed={any})\n", .{ seq_len, is_linear, ab_packed });
         }
-        const rec = if (ab_packed)
+        var rec = if (ab_packed)
             try tnx.qwen4.epilogue.gdnVerifyTreePackedAb(
                 j_all,
                 ab_all,
@@ -4744,8 +4710,8 @@ fn gdnVerifyLayer(
                 gw.conv1d_w,
                 a_log_use,
                 gw.dt_bias,
-                sc.q_scale,
-                sc.k_scale,
+                sc.q_scale.get(),
+                sc.k_scale.get(),
                 tree_table_arr,
                 hk,
                 hv,
@@ -4765,8 +4731,8 @@ fn gdnVerifyLayer(
                 gw.conv1d_w,
                 a_log_use,
                 gw.dt_bias,
-                sc.q_scale,
-                sc.k_scale,
+                sc.q_scale.get(),
+                sc.k_scale.get(),
                 tree_table_arr,
                 hk,
                 hv,
@@ -4777,7 +4743,7 @@ fn gdnVerifyLayer(
                 s,
             );
         rec_y = rec.y;
-        conv_input_out.* = rec.conv_input;
+        conv_input_out.set(own.take(&rec.conv_input));
         prework_out.* = .{ .k = rec.k, .v = rec.v, .gb = rec.gb };
     } else if (mlx.streamIsGpu(s) and batch == 1 and nkeep == 3 and tree_table_arr.ctx != null) {
         const qkv_s = try ensureQkv.getQkv(&qkv_owned, j_all, batch, seq_len, conv_dim, s);
@@ -4785,7 +4751,7 @@ fn gdnVerifyLayer(
         const b_s = try ensureQkv.getB(&b_owned, ab_all, batch, seq_len, hv, s);
         const tree_in = gdn_dec.Inputs{
             .qkv = qkv_s,
-            .z = .{ .ctx = null },
+            .z = .{},
             .a = a_s,
             .b = b_s,
             .conv_state = conv_in,
@@ -4793,15 +4759,16 @@ fn gdnVerifyLayer(
             .conv_w = gw.conv1d_w,
             .A_log = a_log_use,
             .dt_bias = gw.dt_bias,
-            .q_scale = sc.q_scale,
-            .k_scale = sc.k_scale,
-            .norm_w = .{ .ctx = null },
-            .eps = sc.eps_arr,
-            .signs = .{ .ctx = null },
+            .q_scale = sc.q_scale.get(),
+            .k_scale = sc.k_scale.get(),
+            .norm_w = .{},
+            .eps = sc.eps_arr.get(),
+            .signs = .{},
         };
-        if (try gdn_dec.recurTree(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, seq_len, tree_in, null, tree_table_arr, s)) |rec| {
+        if (try gdn_dec.recurTree(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, seq_len, tree_in, null, tree_table_arr, s)) |rec_v| {
+            var rec = rec_v;
             rec_y = rec.y;
-            conv_input_out.* = rec.conv_input;
+            conv_input_out.set(own.take(&rec.conv_input));
             prework_out.* = rec.prework;
         }
     }
@@ -4815,32 +4782,33 @@ fn gdnVerifyLayer(
             const y_dt = mlx.mlx_array_dtype(rec_y);
             const out_dt: mlx.mlx_dtype = if (y_dt == .float32) .bfloat16 else y_dt;
             const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, batch * seq_len);
-            const x_rot = try tnx.qwen4.epilogue.gdnNormGateRot(rec_y, pre_z, pre_z_off, pre_z_stride, gw.norm_w, c.rms_norm_eps, hv, dv, batch * seq_len, xrot_dt, s);
-            defer _ = mlx.mlx_array_free(x_rot);
+            var x_rot = try tnx.qwen4.epilogue.gdnNormGateRot(rec_y, pre_z, pre_z_off, pre_z_stride, gw.norm_w, c.rms_norm_eps, hv, dv, batch * seq_len, xrot_dt, s);
+            defer own.drop(&x_rot);
             const g_out = try h8l.matmulWithPreRotated(x_rot, &gw.out_proj, batch, seq_len, out_dt, s);
             if (tl_mtp_detail) |det| det.gdn_out_ns += MtpDetailStats.mark(&[_]Array{g_out}, &det_t);
             return g_out;
         }
-        if (try gdn_fused.gdnNormGateFused(s, rec_y, pre_z, pre_z_off, pre_z_stride, gw.norm_w, sc.eps_arr, false, hv, dv, batch, seq_len)) |flat| {
-            defer _ = mlx.mlx_array_free(flat);
+        if (try gdn_fused.gdnNormGateFused(s, rec_y, pre_z, pre_z_off, pre_z_stride, gw.norm_w, sc.eps_arr.get(), false, hv, dv, batch, seq_len)) |flat_res| {
+            var flat = flat_res;
+            defer own.drop(&flat);
             const g_out = try h8l.matmul(flat, &gw.out_proj, null, s);
             if (tl_mtp_detail) |det| det.gdn_out_ns += MtpDetailStats.mark(&[_]Array{g_out}, &det_t);
             return g_out;
         }
         const z_s = try ensureQkv.getZ(&z_owned, j_all, batch, seq_len, conv_dim, value_dim, s);
         var z_heads = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z_heads);
+        defer own.drop(&z_heads);
         try mlx.check(mlx.mlx_reshape(&z_heads, z_s, &[_]c_int{ batch, seq_len, hv, dv }, 4, s));
-        const y_normed = try cmm.rmsNorm(rec_y, gw.norm_w, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(y_normed);
+        var y_normed = try cmm.rmsNorm(rec_y, gw.norm_w, c.rms_norm_eps, s);
+        defer own.drop(&y_normed);
         var z_sig = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z_sig);
+        defer own.drop(&z_sig);
         try mlx.check(mlx.mlx_sigmoid(&z_sig, z_heads, s));
         var out_gated = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(out_gated);
+        defer own.drop(&out_gated);
         try mlx.check(mlx.mlx_multiply(&out_gated, y_normed, z_sig, s));
         var out_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(out_flat);
+        defer own.drop(&out_flat);
         try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &[_]c_int{ batch, seq_len, value_dim }, 3, s));
         const g_out = try h8l.matmul(out_flat, &gw.out_proj, null, s);
         if (tl_mtp_detail) |det| det.gdn_out_ns += MtpDetailStats.mark(&[_]Array{g_out}, &det_t);
@@ -4853,17 +4821,17 @@ fn gdnVerifyLayer(
     const b_s = try ensureQkv.getB(&b_owned, ab_all, batch, seq_len, hv, s);
     const z_s = try ensureQkv.getZ(&z_owned, j_all, batch, seq_len, conv_dim, value_dim, s);
     const wu: usize = @intCast(seq_len);
-    var node_convs: [max_tree_nodes]Array = @splat(.{ .ctx = null });
-    var node_ssms: [max_tree_nodes]Array = @splat(.{ .ctx = null });
-    var node_ys: [max_tree_nodes]Array = @splat(.{ .ctx = null });
-    defer for (&node_convs) |*a| cmm.freeArr(a);
-    defer for (&node_ssms) |*a| cmm.freeArr(a);
-    defer for (&node_ys) |*a| cmm.freeArr(a);
+    var node_convs: [max_tree_nodes]Array = @splat(.{});
+    var node_ssms: [max_tree_nodes]Array = @splat(.{});
+    var node_ys: [max_tree_nodes]Array = @splat(.{});
+    defer for (&node_convs) |*a| own.drop(a);
+    defer for (&node_ssms) |*a| own.drop(a);
+    defer for (&node_ys) |*a| own.drop(a);
 
-    const g_gate_all = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
-    defer _ = mlx.mlx_array_free(g_gate_all);
+    var g_gate_all = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+    defer own.drop(&g_gate_all);
     var beta_all = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(beta_all);
+    defer own.drop(&beta_all);
     try mlx.check(mlx.mlx_sigmoid(&beta_all, b_s, s));
 
     for (0..wu) |r| {
@@ -4873,73 +4841,79 @@ fn gdnVerifyLayer(
         const p_ssm = if (parent < 0) ssm_in else node_ssms[@intCast(parent)];
 
         var qkv_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qkv_r);
+        defer own.drop(&qkv_r);
         try mlx.check(mlx.mlx_slice(&qkv_r, qkv_s, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, conv_dim }, 3, &st3_j, 3, s));
-        const conv_cat = try concatSeq(p_conv, qkv_r, 1, s);
-        defer _ = mlx.mlx_array_free(conv_cat);
+        var conv_cat = try concatSeq(p_conv, qkv_r, 1, s);
+        defer own.drop(&conv_cat);
 
         var next_c = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(next_c);
+        defer own.drop(&next_c);
         try mlx.check(mlx.mlx_slice(&next_c, conv_cat, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + nkeep, conv_dim }, 3, &st3_j, 3, s));
-        node_convs[r] = next_c;
+        node_convs[r] = own.take(&next_c).unwrap();
 
         var conv_raw = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(conv_raw);
+        defer own.drop(&conv_raw);
         try mlx.check(mlx.mlx_conv1d(&conv_raw, conv_cat, gw.conv1d_w, 1, 0, 1, conv_dim, s));
-        const conv_out = try cmm.silu(conv_raw, s);
-        defer _ = mlx.mlx_array_free(conv_out);
+        var conv_out = try cmm.silu(conv_raw, s);
+        defer own.drop(&conv_out);
 
         var q_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_f);
+        defer own.drop(&q_f);
         try mlx.check(mlx.mlx_slice(&q_f, conv_out, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, key_dim }, 3, &st3_j, 3, s));
         var k_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_f);
+        defer own.drop(&k_f);
         try mlx.check(mlx.mlx_slice(&k_f, conv_out, &[_]c_int{ 0, 0, key_dim }, 3, &[_]c_int{ 1, 1, key_dim * 2 }, 3, &st3_j, 3, s));
         var v_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_f);
+        defer own.drop(&v_f);
         try mlx.check(mlx.mlx_slice(&v_f, conv_out, &[_]c_int{ 0, 0, key_dim * 2 }, 3, &[_]c_int{ 1, 1, conv_dim }, 3, &st3_j, 3, s));
 
         var q_h = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_h);
+        defer own.drop(&q_h);
         var k_h = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_h);
+        defer own.drop(&k_h);
         var v_h = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_h);
+        defer own.drop(&v_h);
         try mlx.check(mlx.mlx_reshape(&q_h, q_f, &[_]c_int{ 1, 1, hk, dk }, 4, s));
         try mlx.check(mlx.mlx_reshape(&k_h, k_f, &[_]c_int{ 1, 1, hk, dk }, 4, s));
         try mlx.check(mlx.mlx_reshape(&v_h, v_f, &[_]c_int{ 1, 1, hv, dv }, 4, s));
 
-        const q_n = try cmm.rmsNorm(q_h, sc.ones_dk, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(q_n);
-        const k_n = try cmm.rmsNorm(k_h, sc.ones_dk, c.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(k_n);
+        var q_n = try cmm.rmsNorm(q_h, sc.ones_dk.get(), c.rms_norm_eps, s);
+        defer own.drop(&q_n);
+        var k_n = try cmm.rmsNorm(k_h, sc.ones_dk.get(), c.rms_norm_eps, s);
+        defer own.drop(&k_n);
         var q_sc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(q_sc);
+        defer own.drop(&q_sc);
         var k_sc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_sc);
-        try mlx.check(mlx.mlx_multiply(&q_sc, q_n, sc.q_scale, s));
-        try mlx.check(mlx.mlx_multiply(&k_sc, k_n, sc.k_scale, s));
+        defer own.drop(&k_sc);
+        try mlx.check(mlx.mlx_multiply(&q_sc, q_n, sc.q_scale.get(), s));
+        try mlx.check(mlx.mlx_multiply(&k_sc, k_n, sc.k_scale.get(), s));
 
         var g_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g_r);
+        defer own.drop(&g_r);
         try mlx.check(mlx.mlx_slice(&g_r, g_gate_all, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, hv }, 3, &st3_j, 3, s));
         var b_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b_r);
+        defer own.drop(&b_r);
         try mlx.check(mlx.mlx_slice(&b_r, beta_all, &[_]c_int{ 0, ri, 0 }, 3, &[_]c_int{ 1, ri + 1, hv }, 3, &st3_j, 3, s));
 
         const gdn_out_dt: mlx.mlx_dtype = if (mlx.mlx_array_dtype(q_sc) == .float16) .float16 else .bfloat16;
-        const res = try gdn_kernels.gdnRecurOps(s, q_sc, k_sc, v_h, g_r, b_r, p_ssm, false, false, gdn_out_dt);
+        var res = try gdn_kernels.gdnRecurOps(s, q_sc, k_sc, v_h, g_r, b_r, p_ssm, false, false, gdn_out_dt);
         node_ys[r] = res.y;
         node_ssms[r] = res.state;
-        _ = mlx.mlx_array_free(res.state_seq);
+        own.drop(&res.state_seq);
     }
 
     var y_bthd = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(y_bthd);
+    defer own.drop(&y_bthd);
     if (wu == 1) {
         try mlx.check(mlx.mlx_array_set(&y_bthd, node_ys[0]));
-        try mlx.check(mlx.mlx_array_set(fb_ssm_out, node_ssms[0]));
-        try mlx.check(mlx.mlx_array_set(fb_conv_out, node_convs[0]));
+        var fb_s = mlx.mlx_array_new();
+        defer own.drop(&fb_s);
+        try mlx.check(mlx.mlx_array_set(&fb_s, node_ssms[0]));
+        var fb_c = mlx.mlx_array_new();
+        defer own.drop(&fb_c);
+        try mlx.check(mlx.mlx_array_set(&fb_c, node_convs[0]));
+        fb_ssm_out.set(own.take(&fb_s));
+        fb_conv_out.set(own.take(&fb_c));
     } else {
         const yv = mlx.mlx_vector_array_new_data(&node_ys, wu);
         defer _ = mlx.mlx_vector_array_free(yv);
@@ -4947,26 +4921,32 @@ fn gdnVerifyLayer(
 
         const sv = mlx.mlx_vector_array_new_data(&node_ssms, wu);
         defer _ = mlx.mlx_vector_array_free(sv);
-        try mlx.check(mlx.mlx_stack_axis(fb_ssm_out, sv, 0, s));
+        var fb_s = mlx.mlx_array_new();
+        defer own.drop(&fb_s);
+        try mlx.check(mlx.mlx_stack_axis(&fb_s, sv, 0, s));
 
         const cv = mlx.mlx_vector_array_new_data(&node_convs, wu);
         defer _ = mlx.mlx_vector_array_free(cv);
-        try mlx.check(mlx.mlx_stack_axis(fb_conv_out, cv, 0, s));
+        var fb_c = mlx.mlx_array_new();
+        defer own.drop(&fb_c);
+        try mlx.check(mlx.mlx_stack_axis(&fb_c, cv, 0, s));
+        fb_ssm_out.set(own.take(&fb_s));
+        fb_conv_out.set(own.take(&fb_c));
     }
 
     var z_heads = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z_heads);
+    defer own.drop(&z_heads);
     try mlx.check(mlx.mlx_reshape(&z_heads, z_s, &[_]c_int{ batch, seq_len, hv, dv }, 4, s));
-    const y_normed = try cmm.rmsNorm(y_bthd, gw.norm_w, c.rms_norm_eps, s);
-    defer _ = mlx.mlx_array_free(y_normed);
+    var y_normed = try cmm.rmsNorm(y_bthd, gw.norm_w, c.rms_norm_eps, s);
+    defer own.drop(&y_normed);
     var z_sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(z_sig);
+    defer own.drop(&z_sig);
     try mlx.check(mlx.mlx_sigmoid(&z_sig, z_heads, s));
     var out_gated = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_gated);
+    defer own.drop(&out_gated);
     try mlx.check(mlx.mlx_multiply(&out_gated, y_normed, z_sig, s));
     var out_flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_flat);
+    defer own.drop(&out_flat);
     try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &[_]c_int{ batch, seq_len, value_dim }, 3, s));
     return try h8l.matmul(out_flat, &gw.out_proj, null, s);
 }
@@ -4984,7 +4964,7 @@ fn pleVerifyLayer(
     batch: c_int,
     seq_len: c_int,
     s: Stream,
-    conv_cat_out: *Array,
+    conv_cat_out: *own.Slot,
     pre_emb_opt: ?Array,
 ) !Array {
     const hc_cnt: c_int = @intCast(c.hc_count);
@@ -4993,8 +4973,8 @@ fn pleVerifyLayer(
     var owned_emb: Array = if (pre_emb_opt == null)
         try ple.gatherEmbeddingTree(allocator, hash, table, state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len)
     else
-        .{ .ctx = null };
-    defer cmm.freeArr(&owned_emb);
+        .{};
+    defer own.drop(&owned_emb);
     const emb = pre_emb_opt orelse owned_emb;
 
     var emb_cache: h8l.ActCache = .{};
@@ -5006,18 +4986,18 @@ fn pleVerifyLayer(
         hc_cnt >= 1 and hc_cnt <= 8 and c.ple_conv_kernel >= 1 and c.ple_conv_kernel <= 8)
     {
         var stream_c = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(stream_c);
+        defer own.drop(&stream_c);
         try mlx.check(mlx.mlx_contiguous(&stream_c, stream, true, s));
 
         var gn = if (pw.joined_kv) |*jkv| blk_j: {
-            const j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(j_out);
+            var j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
+            defer own.drop(&j_out);
             break :blk_j try tnx.qwen4.ple.pleGateNormJoined(j_out, stream_c, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
         } else blk_sep: {
-            const kr = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(kr);
-            const val = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
-            defer _ = mlx.mlx_array_free(val);
+            var kr = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
+            defer own.drop(&kr);
+            var val = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
+            defer own.drop(&val);
             break :blk_sep try tnx.qwen4.ple.pleGateNorm(kr, val, stream_c, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
         };
         defer gn.deinit();
@@ -5026,23 +5006,21 @@ fn pleVerifyLayer(
         const dilation: c_int = @intCast(c.ngram_size);
         const state_len: c_int = (k_size - 1) * dilation;
         var prev_state = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prev_state);
-        if (state.conv_state.ctx != null) {
-            try mlx.check(mlx.mlx_array_set(&prev_state, state.conv_state));
+        defer own.drop(&prev_state);
+        if (state.conv_state.get().ctx != null) {
+            try mlx.check(mlx.mlx_array_set(&prev_state, state.conv_state.get()));
         } else {
             try mlx.check(mlx.mlx_zeros(&prev_state, &[_]c_int{ batch, state_len, hc_cnt * hidden }, 3, .bfloat16, s));
         }
-        const conv_cat = try concatSeq(prev_state, gn.gvn, 1, s);
-        errdefer _ = mlx.mlx_array_free(conv_cat);
+        var conv_cat = try concatSeq(prev_state, gn.gvn, 1, s);
+        defer own.drop(&conv_cat);
 
         if (tree.isLinearChain()) {
-            const prev_opt: ?Array = if (state.conv_state.ctx != null) state.conv_state else null;
+            const prev_opt: ?Array = if (state.conv_state.get().ctx != null) state.conv_state.get() else null;
             var ca = try tnx.qwen4.ple.pleDilatedConvAdd(prev_opt, gn.gvn, gn.gv, stream_c, pw.conv_w, batch, seq_len, hc_cnt * hidden, k_size, dilation, s);
-            _ = mlx.mlx_array_free(ca.new_state);
-            conv_cat_out.* = conv_cat;
-            const out = ca.out;
-            ca.out = .{ .ctx = null };
-            return out;
+            own.drop(&ca.new_state);
+            conv_cat_out.set(own.take(&conv_cat));
+            return own.take(&ca.out).unwrap();
         }
 
         const ch = hc_cnt * hidden;
@@ -5065,66 +5043,66 @@ fn pleVerifyLayer(
             }
         }
         var cc2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cc2);
+        defer own.drop(&cc2);
         try mlx.check(mlx.mlx_reshape(&cc2, conv_cat, &[_]c_int{ state_len + seq_len, ch }, 2, s));
-        const tap_arr = mlx.mlx_array_new_data(&tap_idx, &[_]c_int{@intCast(wu * ku)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(tap_arr);
+        var tap_arr = mlx.mlx_array_new_data(&tap_idx, &[_]c_int{@intCast(wu * ku)}, 1, .int32);
+        defer own.drop(&tap_arr);
         var gathered = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gathered);
+        defer own.drop(&gathered);
         try mlx.check(mlx.mlx_take_axis(&gathered, cc2, tap_arr, 0, s));
         var g3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g3);
+        defer own.drop(&g3);
         try mlx.check(mlx.mlx_reshape(&g3, gathered, &[_]c_int{ seq_len, k_size, ch }, 3, s));
         var g3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g3_f);
+        defer own.drop(&g3_f);
         try mlx.check(mlx.mlx_astype(&g3_f, g3, .float32, s));
 
         var w2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(w2);
+        defer own.drop(&w2);
         try mlx.check(mlx.mlx_reshape(&w2, pw.conv_w, &[_]c_int{ ch, k_size }, 2, s));
         var wt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt);
+        defer own.drop(&wt);
         try mlx.check(mlx.mlx_transpose_axes(&wt, w2, &[_]c_int{ 1, 0 }, 2, s));
         var wt3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt3);
+        defer own.drop(&wt3);
         try mlx.check(mlx.mlx_reshape(&wt3, wt, &[_]c_int{ 1, k_size, ch }, 3, s));
         var wt3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt3_f);
+        defer own.drop(&wt3_f);
         try mlx.check(mlx.mlx_astype(&wt3_f, wt3, .float32, s));
 
         var prod = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prod);
+        defer own.drop(&prod);
         try mlx.check(mlx.mlx_multiply(&prod, g3_f, wt3_f, s));
         var sum_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum_f);
+        defer own.drop(&sum_f);
         try mlx.check(mlx.mlx_sum_axis(&sum_f, prod, 1, false, s));
         var sum3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum3_f);
+        defer own.drop(&sum3_f);
         try mlx.check(mlx.mlx_reshape(&sum3_f, sum_f, &[_]c_int{ 1, seq_len, ch }, 3, s));
         var conv = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(conv);
+        defer own.drop(&conv);
         try mlx.check(mlx.mlx_astype(&conv, sum3_f, .bfloat16, s));
 
-        const conv_act = try cmm.silu(conv, s);
-        defer _ = mlx.mlx_array_free(conv_act);
-        conv_cat_out.* = conv_cat;
+        var conv_act = try cmm.silu(conv, s);
+        defer own.drop(&conv_act);
+        conv_cat_out.set(own.take(&conv_cat));
 
         var addend = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(addend);
+        defer own.drop(&addend);
         try mlx.check(mlx.mlx_add(&addend, gn.gv, conv_act, s));
         var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
+        defer own.drop(&out);
         try mlx.check(mlx.mlx_add(&out, stream, addend, s));
-        return out;
+        return own.take(&out).unwrap();
     }
 
-    var key_raw: Array = .{ .ctx = null };
-    var value: Array = .{ .ctx = null };
-    defer _ = mlx.mlx_array_free(key_raw);
-    defer _ = mlx.mlx_array_free(value);
+    var key_raw: Array = .{};
+    var value: Array = .{};
+    defer own.drop(&key_raw);
+    defer own.drop(&value);
     if (pw.joined_kv) |*jkv| {
-        const j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
-        defer _ = mlx.mlx_array_free(j_out);
+        var j_out = try h8l.matmul(emb, jkv, &emb_cache, s);
+        defer own.drop(&j_out);
         const st3_p = [_]c_int{ 1, 1, 1 };
         const kw = hc_cnt * hidden;
         key_raw = mlx.mlx_array_new();
@@ -5135,79 +5113,79 @@ fn pleVerifyLayer(
         key_raw = try h8l.matmul(emb, &pw.key_proj, &emb_cache, s);
         value = try h8l.matmul(emb, &pw.value_proj, &emb_cache, s);
     }
-    const key4 = try cmm.hcGroupNorm(key_raw, pw.norm_key, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(key4);
-    const query4 = try cmm.hcGroupNorm(stream, pw.norm_query, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(query4);
+    var key4 = try cmm.hcGroupNorm(key_raw, pw.norm_key, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&key4);
+    var query4 = try cmm.hcGroupNorm(stream, pw.norm_query, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&query4);
 
     var kq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kq);
+    defer own.drop(&kq);
     try mlx.check(mlx.mlx_multiply(&kq, key4, query4, s));
     var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
+    defer own.drop(&gate);
     try mlx.check(mlx.mlx_sum_axis(&gate, kq, -1, true, s));
 
     const gate_dt = mlx.mlx_array_dtype(gate);
-    const inv_sqrt_h = try cmm.scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), gate_dt, s);
-    defer _ = mlx.mlx_array_free(inv_sqrt_h);
+    var inv_sqrt_h = try cmm.scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(hidden))), gate_dt, s);
+    defer own.drop(&inv_sqrt_h);
     var gate_sc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate_sc);
+    defer own.drop(&gate_sc);
     try mlx.check(mlx.mlx_multiply(&gate_sc, gate, inv_sqrt_h, s));
 
     var g_abs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_abs);
+    defer own.drop(&g_abs);
     try mlx.check(mlx.mlx_abs(&g_abs, gate_sc, s));
-    const floor = try cmm.scalarOf(1e-6, gate_dt, s);
-    defer _ = mlx.mlx_array_free(floor);
+    var floor = try cmm.scalarOf(1e-6, gate_dt, s);
+    defer own.drop(&floor);
     var g_max = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_max);
+    defer own.drop(&g_max);
     try mlx.check(mlx.mlx_maximum(&g_max, g_abs, floor, s));
     var g_sqrt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sqrt);
+    defer own.drop(&g_sqrt);
     try mlx.check(mlx.mlx_sqrt(&g_sqrt, g_max, s));
     var g_sign = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sign);
+    defer own.drop(&g_sign);
     try mlx.check(mlx.mlx_sign(&g_sign, gate_sc, s));
     var g_signed = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_signed);
+    defer own.drop(&g_signed);
     try mlx.check(mlx.mlx_multiply(&g_signed, g_sqrt, g_sign, s));
     var g_sig = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(g_sig);
+    defer own.drop(&g_sig);
     try mlx.check(mlx.mlx_sigmoid(&g_sig, g_signed, s));
 
     var value4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(value4);
+    defer own.drop(&value4);
     try mlx.check(mlx.mlx_reshape(&value4, value, &[_]c_int{ batch, seq_len, 1, hidden }, 4, s));
     var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
+    defer own.drop(&gv4);
     try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, s));
     const flat_shape = [_]c_int{ batch, seq_len, hc_cnt * hidden };
     var gv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv);
+    defer own.drop(&gv);
     try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, s));
 
-    const gvn4 = try cmm.hcGroupNorm(gv, pw.norm_conv, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
-    defer _ = mlx.mlx_array_free(gvn4);
+    var gvn4 = try cmm.hcGroupNorm(gv, pw.norm_conv, ones_hidden, hc_cnt, hidden, c.rms_norm_eps, batch, seq_len, s);
+    defer own.drop(&gvn4);
     var gvn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gvn);
+    defer own.drop(&gvn);
     try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, s));
 
     const k_size: c_int = @intCast(c.ple_conv_kernel);
     const dilation: c_int = @intCast(c.ngram_size);
     const state_len: c_int = (k_size - 1) * dilation;
     var prev_state = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prev_state);
-    if (state.conv_state.ctx != null) {
-        try mlx.check(mlx.mlx_array_set(&prev_state, state.conv_state));
+    defer own.drop(&prev_state);
+    if (state.conv_state.get().ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&prev_state, state.conv_state.get()));
     } else {
         try mlx.check(mlx.mlx_zeros(&prev_state, &[_]c_int{ batch, state_len, hc_cnt * hidden }, 3, .bfloat16, s));
     }
 
-    const conv_cat = try concatSeq(prev_state, gvn, 1, s);
-    errdefer _ = mlx.mlx_array_free(conv_cat);
+    var conv_cat = try concatSeq(prev_state, gvn, 1, s);
+    defer own.drop(&conv_cat);
 
     var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
+    defer own.drop(&conv);
     if (tree.isLinearChain()) {
         try mlx.check(mlx.mlx_conv1d(&conv, conv_cat, pw.conv_w, 1, 0, dilation, hc_cnt * hidden, s));
     } else {
@@ -5231,56 +5209,56 @@ fn pleVerifyLayer(
             }
         }
         var cc2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cc2);
+        defer own.drop(&cc2);
         try mlx.check(mlx.mlx_reshape(&cc2, conv_cat, &[_]c_int{ state_len + seq_len, ch }, 2, s));
-        const tap_arr = mlx.mlx_array_new_data(&tap_idx, &[_]c_int{@intCast(wu * ku)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(tap_arr);
+        var tap_arr = mlx.mlx_array_new_data(&tap_idx, &[_]c_int{@intCast(wu * ku)}, 1, .int32);
+        defer own.drop(&tap_arr);
         var gathered = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gathered);
+        defer own.drop(&gathered);
         try mlx.check(mlx.mlx_take_axis(&gathered, cc2, tap_arr, 0, s));
         var g3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g3);
+        defer own.drop(&g3);
         try mlx.check(mlx.mlx_reshape(&g3, gathered, &[_]c_int{ seq_len, k_size, ch }, 3, s));
         var g3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g3_f);
+        defer own.drop(&g3_f);
         try mlx.check(mlx.mlx_astype(&g3_f, g3, .float32, s));
 
         var w2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(w2);
+        defer own.drop(&w2);
         try mlx.check(mlx.mlx_reshape(&w2, pw.conv_w, &[_]c_int{ ch, k_size }, 2, s));
         var wt = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt);
+        defer own.drop(&wt);
         try mlx.check(mlx.mlx_transpose_axes(&wt, w2, &[_]c_int{ 1, 0 }, 2, s));
         var wt3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt3);
+        defer own.drop(&wt3);
         try mlx.check(mlx.mlx_reshape(&wt3, wt, &[_]c_int{ 1, k_size, ch }, 3, s));
         var wt3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt3_f);
+        defer own.drop(&wt3_f);
         try mlx.check(mlx.mlx_astype(&wt3_f, wt3, .float32, s));
 
         var prod = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(prod);
+        defer own.drop(&prod);
         try mlx.check(mlx.mlx_multiply(&prod, g3_f, wt3_f, s));
         var sum_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum_f);
+        defer own.drop(&sum_f);
         try mlx.check(mlx.mlx_sum_axis(&sum_f, prod, 1, false, s));
         var sum3_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sum3_f);
+        defer own.drop(&sum3_f);
         try mlx.check(mlx.mlx_reshape(&sum3_f, sum_f, &[_]c_int{ 1, seq_len, ch }, 3, s));
         try mlx.check(mlx.mlx_astype(&conv, sum3_f, .bfloat16, s));
     }
 
-    const conv_act = try cmm.silu(conv, s);
-    defer _ = mlx.mlx_array_free(conv_act);
-    conv_cat_out.* = conv_cat;
+    var conv_act = try cmm.silu(conv, s);
+    defer own.drop(&conv_act);
+    conv_cat_out.set(own.take(&conv_cat));
 
     var addend = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(addend);
+    defer own.drop(&addend);
     try mlx.check(mlx.mlx_add(&addend, gv, conv_act, s));
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_add(&out, stream, addend, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn trunkFullAttnVerifyLayer(
@@ -5308,9 +5286,9 @@ fn trunkFullAttnVerifyLayer(
     qsa_cache: *QsaTreeHostCache,
     none_mask: Array,
     s: Stream,
-    k_raw_out: *Array,
-    kv_k_out: *Array,
-    kv_v_out: *Array,
+    k_raw_out: *own.Slot,
+    kv_k_out: *own.Slot,
+    kv_v_out: *own.Slot,
 ) !Array {
     const h_count: c_int = @intCast(c.num_attention_heads);
     const kv_h: c_int = @intCast(c.num_key_value_heads);
@@ -5331,32 +5309,32 @@ fn trunkFullAttnVerifyLayer(
         aw.joined_qkvi != null and angles_opt != null and mlx.streamIsGpu(s) and mlx.mlx_array_dtype(x) == .bfloat16 and
         (rope_dims == 32 or rope_dims == 64 or rope_dims == 128 or rope_dims == 256);
 
-    var j_all_fast: Array = .{ .ctx = null };
-    defer cmm.freeArr(&j_all_fast);
+    var j_all_fast: Array = .{};
+    defer own.drop(&j_all_fast);
     var j_stride_fast: c_int = 0;
 
-    var q_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&q_proj);
-    var k_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&k_proj);
-    var v_proj: Array = .{ .ctx = null };
-    defer cmm.freeArr(&v_proj);
-    var idx_qk_arr: Array = .{ .ctx = null };
-    defer cmm.freeArr(&idx_qk_arr);
-    var k_raw: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&k_raw);
-    var pre_q_idx: Array = .{ .ctx = null };
-    defer cmm.freeArr(&pre_q_idx);
+    var q_proj: Array = .{};
+    defer own.drop(&q_proj);
+    var k_proj: Array = .{};
+    defer own.drop(&k_proj);
+    var v_proj: Array = .{};
+    defer own.drop(&v_proj);
+    var idx_qk_arr: Array = .{};
+    defer own.drop(&idx_qk_arr);
+    var k_raw: Array = .{};
+    defer own.drop(&k_raw);
+    var pre_q_idx: Array = .{};
+    defer own.drop(&pre_q_idx);
 
-    var v_t: Array = .{ .ctx = null };
-    defer cmm.freeArr(&v_t);
-    var q_rope: Array = .{ .ctx = null };
-    defer cmm.freeArr(&q_rope);
-    var k_rope: Array = .{ .ctx = null };
-    defer cmm.freeArr(&k_rope);
+    var v_t: Array = .{};
+    defer own.drop(&v_t);
+    var q_rope: Array = .{};
+    defer own.drop(&q_rope);
+    var k_rope: Array = .{};
+    defer own.drop(&k_rope);
 
-    var gate: Array = .{ .ctx = null };
-    defer cmm.freeArr(&gate);
+    var gate: Array = .{};
+    defer own.drop(&gate);
     const perm = [_]c_int{ 0, 2, 1, 3 };
 
     if (use_joined_fast) {
@@ -5364,8 +5342,8 @@ fn trunkFullAttnVerifyLayer(
         const hidden: c_int = @intCast(c.hidden_size);
         const n_idx: c_int = @intCast(c.indexer_n_heads);
         const idx_hd: c_int = @intCast(c.indexer_head_dim);
-        var x_2d_owned: Array = .{ .ctx = null };
-        defer cmm.freeArr(&x_2d_owned);
+        var x_2d_owned: Array = .{};
+        defer own.drop(&x_2d_owned);
         if (x_rot_opt == null and standardHint8DecodeEligible(jq, seq_len, s) and jq.hint8.cols == @as(u32, @intCast(hidden))) {
             const x_2d: Array = if (mlx.mlx_array_ndim(x) == 2) x else blk_x2f: {
                 x_2d_owned = mlx.mlx_array_new();
@@ -5377,8 +5355,8 @@ fn trunkFullAttnVerifyLayer(
                 j_all_fast = try tnx.hint8_decode.gemvHint8Fused(x_2d, hw.q, hw.s, .bfloat16, s);
             } else {
                 const rot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-                const x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
-                defer _ = mlx.mlx_array_free(x_rot);
+                var x_rot = try tnx.rotateHint8XWithDtype(x_2d, rot_dt, s);
+                defer own.drop(&x_rot);
                 const nsg: c_int = if (hw.rows <= 512) 2 else 4;
                 j_all_fast = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, .bfloat16, nsg, s);
             }
@@ -5409,20 +5387,15 @@ fn trunkFullAttnVerifyLayer(
         else
             try tnx.qwen4.epilogue.attnPrepFromJoined(j_all_fast, aw.q_norm, aw.k_norm, angles_opt.?, h_count, kv_h, seq_len, rope_dims, n_idx, idx_hd, true, c.rms_norm_eps, s);
         errdefer prep.deinit();
-        cmm.freeArr(&q_rope);
-        cmm.freeArr(&k_rope);
-        cmm.freeArr(&v_t);
-        q_rope = prep.q_rope;
-        k_rope = prep.k_rope;
-        v_t = prep.v_t;
-        k_raw = prep.k_raw;
-        prep.q_rope = .{ .ctx = null };
-        prep.k_rope = .{ .ctx = null };
-        prep.v_t = .{ .ctx = null };
-        prep.k_raw = .{ .ctx = null };
+        own.drop(&q_rope);
+        own.drop(&k_rope);
+        own.drop(&v_t);
+        q_rope = own.take(&prep.q_rope).unwrap();
+        k_rope = own.take(&prep.k_rope).unwrap();
+        v_t = own.take(&prep.v_t).unwrap();
+        k_raw = own.take(&prep.k_raw).unwrap();
         if (fuse_idx_q) {
-            pre_q_idx = prep.q_idx;
-            prep.q_idx = .{ .ctx = null };
+            pre_q_idx = own.take(&prep.q_idx).unwrap();
         }
 
         if (need_qsa and !fuse_idx_q) {
@@ -5430,7 +5403,7 @@ fn trunkFullAttnVerifyLayer(
             const i_w: c_int = (n_idx + 1) * idx_hd;
             const st3 = [_]c_int{ 1, 1, 1 };
             var j3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(j3);
+            defer own.drop(&j3);
             try mlx.check(mlx.mlx_reshape(&j3, j_all_fast, &[_]c_int{ 1, seq_len, j_stride_fast }, 3, s));
             idx_qk_arr = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(&idx_qk_arr, j3, &[_]c_int{ 0, 0, idx_base }, 3, &[_]c_int{ 1, seq_len, idx_base + i_w }, 3, &st3, 3, s));
@@ -5452,12 +5425,12 @@ fn trunkFullAttnVerifyLayer(
 
     const maxd_stride: usize = @intCast(tree.max_depth + 1);
     const pre_q_idx_opt: ?Array = if (pre_q_idx.ctx != null) pre_q_idx else null;
-    const qsa_blocks: Array = if (need_qsa)
+    var qsa_blocks: Array = if (need_qsa)
         try qsaSelectTreeBlocksImpl(c, aw, qsa, idx_qk_arr, k_raw, tree.depths[0..tree.len], tree_paths_flat, maxd_stride, tree.max_depth, qsa.hist_len, 0, is_linear, qsa_cache, pre_q_idx_opt, s)
     else
-        .{ .ctx = null };
+        .{};
     defer if (qsa_blocks.ctx != null) {
-        _ = mlx.mlx_array_free(qsa_blocks);
+        own.drop(&qsa_blocks);
     };
     if (tl_mtp_detail) |det| {
         det.attn_qsa_sel_ns += MtpDetailStats.mark(&[_]Array{qsa_blocks}, &det_t);
@@ -5465,10 +5438,10 @@ fn trunkFullAttnVerifyLayer(
 
     if (!use_joined_fast) {
         var queries = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(queries);
+        defer own.drop(&queries);
         {
             var qg = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qg);
+            defer own.drop(&qg);
             try mlx.check(mlx.mlx_reshape(&qg, q_proj, &[_]c_int{ batch, seq_len, h_count, hd * 2 }, 4, s));
             if (use_fused_attn_epi) {
                 // `attnGateMulRot` reads the gate half directly from `q_proj`.
@@ -5485,9 +5458,9 @@ fn trunkFullAttnVerifyLayer(
         }
 
         var k_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(k_r);
+        defer own.drop(&k_r);
         var v_r = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(v_r);
+        defer own.drop(&v_r);
         try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
         try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &[_]c_int{ batch, seq_len, kv_h, hd }, 4, s));
 
@@ -5498,7 +5471,7 @@ fn trunkFullAttnVerifyLayer(
         if (hd == 256 and seq_len >= 1 and seq_len <= 32) {
             if (angles_opt) |ang| {
                 if (eps_arr_opt) |eps_a| {
-                    if (try qk_norm_rope.fusedQkNormRope256(s, queries, k_r, .{ .ctx = null }, aw.q_norm, aw.k_norm, .{ .ctx = null }, ang, eps_a, h_count, kv_h, seq_len, rope_dims)) |fq| {
+                    if (try qk_norm_rope.fusedQkNormRope256(s, queries, k_r, .{}, aw.q_norm, aw.k_norm, .{}, ang, eps_a, h_count, kv_h, seq_len, rope_dims)) |fq| {
                         q_rope = fq[0];
                         k_rope = fq[1];
                         fused_qk = true;
@@ -5507,15 +5480,15 @@ fn trunkFullAttnVerifyLayer(
             }
         }
         if (!fused_qk) {
-            const q_normed = try cmm.rmsNorm(queries, aw.q_norm, c.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(q_normed);
-            const k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(k_normed);
+            var q_normed = try cmm.rmsNorm(queries, aw.q_norm, c.rms_norm_eps, s);
+            defer own.drop(&q_normed);
+            var k_normed = try cmm.rmsNorm(k_r, aw.k_norm, c.rms_norm_eps, s);
+            defer own.drop(&k_normed);
 
             var q_t = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_t);
+            defer own.drop(&q_t);
             var k_t = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(k_t);
+            defer own.drop(&k_t);
             try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, s));
             try mlx.check(mlx.mlx_transpose_axes(&k_t, k_normed, &perm, 4, s));
 
@@ -5524,15 +5497,10 @@ fn trunkFullAttnVerifyLayer(
         }
     }
 
-    const v_t_owned = v_t;
-    v_t = .{ .ctx = null };
-    const k_rope_owned = k_rope;
-    k_rope = .{ .ctx = null };
-    var free_kv_owned = true;
-    defer if (free_kv_owned) {
-        _ = mlx.mlx_array_free(k_rope_owned);
-        _ = mlx.mlx_array_free(v_t_owned);
-    };
+    var v_t_owned = own.take(&v_t).unwrap();
+    defer own.drop(&v_t_owned);
+    var k_rope_owned = own.take(&k_rope).unwrap();
+    defer own.drop(&k_rope_owned);
 
     const hist_len: c_int = @intCast(cache_ops.len(cache, layer));
     var kv_view: abi.KvView = .{};
@@ -5547,8 +5515,8 @@ fn trunkFullAttnVerifyLayer(
     const hist_k_opt: ?Array = if (has_hist) Array{ .ctx = kv_view.k.ctx } else null;
     const hist_v_opt: ?Array = if (has_hist) Array{ .ctx = kv_view.v.ctx } else null;
 
-    var attn_out: Array = .{ .ctx = null };
-    defer cmm.freeArr(&attn_out);
+    var attn_out: Array = .{};
+    defer own.drop(&attn_out);
     const ratio: c_int = @intCast(c.indexer_compress_ratio);
     if (qsa_blocks.ctx != null) {
         const nb_hist = @divTrunc(hist_len, ratio);
@@ -5556,17 +5524,16 @@ fn trunkFullAttnVerifyLayer(
         const nb_blk_limit: c_int = if (nb_tot > nb_hist) nb_tot else 0;
         attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, k_rope_owned, v_t_owned, qsa_blocks, anc_arr, hist_len, ratio, attn_scale, nb_blk_limit, s);
     } else {
-        const full_k = try concatSeq(hist_k_opt orelse .{ .ctx = null }, k_rope_owned, 2, s);
-        defer _ = mlx.mlx_array_free(full_k);
-        const full_v = try concatSeq(hist_v_opt orelse .{ .ctx = null }, v_t_owned, 2, s);
-        defer _ = mlx.mlx_array_free(full_v);
+        var full_k = try concatSeq(hist_k_opt orelse .{}, k_rope_owned, 2, s);
+        defer own.drop(&full_k);
+        var full_v = try concatSeq(hist_v_opt orelse .{}, v_t_owned, 2, s);
+        defer own.drop(&full_v);
         var ra_out = mlx.mlx_array_new();
-        errdefer cmm.freeArr(&ra_out);
+        defer own.drop(&ra_out);
         if (rowAttnFitsTg(h_count, kv_h, hd) and try row_attn.sdpa(&ra_out, q_rope, full_k, full_v, attn_scale, .{ .depth = depth_arr, .path = path_arr, .max_depth = tree.max_depth }, s)) {
-            attn_out = ra_out;
-            ra_out = .{ .ctx = null };
+            attn_out = own.take(&ra_out).unwrap();
         } else if (is_linear) {
-            cmm.freeArr(&ra_out);
+            own.drop(&ra_out);
             attn_out = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(
                 &attn_out,
@@ -5576,14 +5543,14 @@ fn trunkFullAttnVerifyLayer(
                 attn_scale,
                 if (seq_len > 1) "causal" else "",
                 none_mask,
-                .{ .ctx = null },
+                .{},
                 false,
                 s,
             ));
         } else {
-            cmm.freeArr(&ra_out);
+            own.drop(&ra_out);
             if (cached_tree_mask.ctx == null or cached_tree_mask_hist.* != hist_len) {
-                cmm.freeArr(cached_tree_mask);
+                own.drop(cached_tree_mask);
                 const kv_tot: usize = @intCast(mlx.getShape(full_k)[2]);
                 cached_tree_mask.* = try buildDenseTreeSdpaMask(hist_len, seq_len, tree.anc_masks[0..tree.len], kv_tot, mlx.mlx_array_dtype(q_rope), s);
                 cached_tree_mask_hist.* = hist_len;
@@ -5600,43 +5567,43 @@ fn trunkFullAttnVerifyLayer(
             break :blk_adt if (a_dt == .float32) .bfloat16 else a_dt;
         };
         const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, seq_len);
-        const x_rot = if (j_all_fast.ctx != null)
+        var x_rot = if (j_all_fast.ctx != null)
             try tnx.qwen4.epilogue.attnGateMulRot(attn_out, j_all_fast, h_count, seq_len, j_stride_fast, xrot_dt, s)
         else
             try tnx.qwen4.epilogue.attnGateMulRot(attn_out, q_proj, h_count, seq_len, h_count * 2 * hd, xrot_dt, s);
-        defer _ = mlx.mlx_array_free(x_rot);
+        defer own.drop(&x_rot);
         break :blk_epi try matmulStandardHint8PreRotated2d(x_rot, &aw.o_proj, batch, seq_len, out_dt, s);
     } else blk_std: {
         var attn_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(attn_t);
+        defer own.drop(&attn_t);
         try mlx.check(mlx.mlx_transpose_axes(&attn_t, attn_out, &perm, 4, s));
 
         const flat_shape = [_]c_int{ batch, seq_len, h_count * hd };
-        if (try gates.stridedSigmoidGateMul(s, attn_t, gate)) |gated_4d| {
-            defer _ = mlx.mlx_array_free(gated_4d);
+        if (try gates.stridedSigmoidGateMul(s, attn_t, gate)) |gated_res| {
+            var gated_4d = gated_res;
+            defer own.drop(&gated_4d);
             var gated = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(gated);
+            defer own.drop(&gated);
             try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, s));
             break :blk_std try h8l.matmul(gated, &aw.o_proj, null, s);
         }
         var gate_sig = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gate_sig);
+        defer own.drop(&gate_sig);
         try mlx.check(mlx.mlx_sigmoid(&gate_sig, gate, s));
         var gated_4d = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gated_4d);
+        defer own.drop(&gated_4d);
         try mlx.check(mlx.mlx_multiply(&gated_4d, attn_t, gate_sig, s));
         var gated = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gated);
+        defer own.drop(&gated);
         try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, s));
         break :blk_std try h8l.matmul(gated, &aw.o_proj, null, s);
     };
     if (tl_mtp_detail) |det| {
         det.attn_oproj_ns += MtpDetailStats.mark(&[_]Array{out_proj}, &det_t);
     }
-    k_raw_out.* = k_raw;
-    kv_k_out.* = k_rope_owned;
-    kv_v_out.* = v_t_owned;
-    free_kv_owned = false;
+    k_raw_out.set(own.take(&k_raw));
+    kv_k_out.set(own.take(&k_rope_owned));
+    kv_v_out.set(own.take(&v_t_owned));
     return out_proj;
 }
 
@@ -5661,8 +5628,8 @@ fn trunkVerifyForward(
     const seq_len: c_int = @intCast(tree.len);
     const hc_cnt: c_int = @intCast(c.hc_count);
 
-    var owned_ids_arr: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_ids_arr);
+    var owned_ids_arr: Array = .{};
+    defer own.drop(&owned_ids_arr);
     const ids_arr = if (ids_override_opt) |io| io else blk_id: {
         owned_ids_arr = mlx.mlx_array_new_data(tree.tokens[0..tree.len].ptr, &[_]c_int{seq_len}, 1, .uint32);
         break :blk_id owned_ids_arr;
@@ -5670,33 +5637,35 @@ fn trunkVerifyForward(
 
     var h = blk: {
         var emb = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb);
+        defer own.drop(&emb);
         try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, ids_arr, 0, s));
         var emb3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(emb3);
+        defer own.drop(&emb3);
         try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ batch, seq_len, @intCast(c.hidden_size) }, 3, s));
         var tiled = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(tiled);
+        defer own.drop(&tiled);
         try mlx.check(mlx.mlx_tile(&tiled, emb3, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
-        break :blk tiled;
+        break :blk own.take(&tiled).unwrap();
     };
-    errdefer cmm.freeArr(&h);
+    defer own.drop(&h);
 
-    if (m.gdn_scratch.q_scale.ctx == null) try gdn.ensureScratch(c, &m.gdn_scratch, s);
-    var qs_0d_owned: Array = .{ .ctx = null };
-    var ks_0d_owned: Array = .{ .ctx = null };
-    defer cmm.freeArr(&qs_0d_owned);
-    defer cmm.freeArr(&ks_0d_owned);
-    var sc_ver = m.gdn_scratch;
-    if (sc_ver.q_scale.ctx != null and mlx.mlx_array_ndim(sc_ver.q_scale) != 0) {
-        qs_0d_owned = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_squeeze(&qs_0d_owned, sc_ver.q_scale, s));
-        sc_ver.q_scale = qs_0d_owned;
-    }
-    if (sc_ver.k_scale.ctx != null and mlx.mlx_array_ndim(sc_ver.k_scale) != 0) {
-        ks_0d_owned = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_squeeze(&ks_0d_owned, sc_ver.k_scale, s));
-        sc_ver.k_scale = ks_0d_owned;
+    if (m.gdn_scratch.q_scale.get().ctx == null) try gdn.ensureScratch(c, &m.gdn_scratch, s);
+    // The verify scratch: its own references to the trunk scratch's arrays, with q/k scales squeezed to 0-d.
+    var sc_ver: gdn.GdnScratch = .{};
+    defer sc_ver.deinit();
+    inline for (.{ "q_scale", "k_scale", "ones_dk", "eps_arr" }) |f| {
+        const src = @field(m.gdn_scratch, f).get();
+        if (src.ctx != null) {
+            var ref = mlx.mlx_array_new();
+            defer own.drop(&ref);
+            const squeeze = comptime (std.mem.eql(u8, f, "q_scale") or std.mem.eql(u8, f, "k_scale"));
+            if (squeeze and mlx.mlx_array_ndim(src) != 0) {
+                try mlx.check(mlx.mlx_squeeze(&ref, src, s));
+            } else {
+                try mlx.check(mlx.mlx_array_set(&ref, src));
+            }
+            @field(sc_ver, f).set(own.take(&ref));
+        }
     }
 
     // Precompute shared GDN tree table, QSA anc_mask, row_attn Tree arrays, and per-depth RoPE angles once per round.
@@ -5714,7 +5683,7 @@ fn trunkVerifyForward(
         break :blk_tp tree_paths_flat_buf[0 .. tree.len * maxd_stride];
     };
 
-    const tree_table_arr: Array = if (lin_arrs_opt) |la|
+    var tree_table_arr: Array = if (lin_arrs_opt) |la|
         la.table
     else blk_tt: {
         var table_buf: [6 * max_tree_nodes]i32 = undefined;
@@ -5722,86 +5691,79 @@ fn trunkVerifyForward(
         break :blk_tt mlx.mlx_array_new_data(&table_buf, &[_]c_int{@intCast(6 * tree.len)}, 1, .int32);
     };
     defer if (lin_arrs_opt == null) {
-        _ = mlx.mlx_array_free(tree_table_arr);
+        own.drop(&tree_table_arr);
     };
 
-    const depth_arr: Array = if (lin_arrs_opt) |la|
-        (if (need_row_attn) la.depth else .{ .ctx = null })
+    var depth_arr: Array = if (lin_arrs_opt) |la|
+        (if (need_row_attn) la.depth else .{})
     else if (need_row_attn or (need_angles and !is_linear))
         mlx.mlx_array_new_data(tree.depths[0..tree.len].ptr, &[_]c_int{seq_len}, 1, .int32)
     else
-        .{ .ctx = null };
+        .{};
     defer if (lin_arrs_opt == null and depth_arr.ctx != null) {
-        _ = mlx.mlx_array_free(depth_arr);
+        own.drop(&depth_arr);
     };
-    const path_arr: Array = if (lin_arrs_opt) |la|
-        (if (need_row_attn) la.path else .{ .ctx = null })
+    var path_arr: Array = if (lin_arrs_opt) |la|
+        (if (need_row_attn) la.path else .{})
     else if (need_row_attn)
         mlx.mlx_array_new_data(&tree_paths_flat_buf, &[_]c_int{ seq_len, @intCast(maxd_stride) }, 2, .int32)
     else
-        .{ .ctx = null };
+        .{};
     defer if (lin_arrs_opt == null and path_arr.ctx != null) {
-        _ = mlx.mlx_array_free(path_arr);
+        own.drop(&path_arr);
     };
-    const anc_arr: Array = if (lin_arrs_opt) |la|
+    var anc_arr: Array = if (lin_arrs_opt) |la|
         la.anc
     else
         mlx.mlx_array_new_data(tree.anc_masks[0..tree.len].ptr, &[_]c_int{seq_len}, 1, .uint32);
     defer if (lin_arrs_opt == null) {
-        _ = mlx.mlx_array_free(anc_arr);
+        own.drop(&anc_arr);
     };
 
-    var angles_owned = false;
+    var angles_own: Array = .{}; // the angles when made here; angles_opt borrows it or the caller's
+    defer own.drop(&angles_own);
     const angles_opt: ?Array = if (need_angles) blk_ang: {
         const rd: c_int = @intCast(c.rotaryDims());
         const need_rows: c_int = if (is_linear) seq_len else tree.max_depth + 1;
         const want_len = need_rows * rd;
-        var base_ang: Array = .{ .ctx = null };
-        var base_owned = false;
-        defer if (base_owned) {
-            _ = mlx.mlx_array_free(base_ang);
-        };
+        var base_own: Array = .{};
+        defer own.drop(&base_own);
+        var base_ang: Array = .{}; // a borrow: the caller's angles or base_own
         if (pre_angles_opt) |pa| {
             const pa_dim = mlx.getShape(pa)[0];
             if (pa_dim == want_len) {
                 base_ang = pa;
             } else if (pa_dim > want_len) {
-                var sliced = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(sliced);
-                try mlx.check(mlx.mlx_slice(&sliced, pa, &[_]c_int{0}, 1, &[_]c_int{want_len}, 1, &[_]c_int{1}, 1, s));
-                base_ang = sliced;
-                base_owned = true;
+                try mlx.check(mlx.mlx_slice(&base_own, pa, &[_]c_int{0}, 1, &[_]c_int{want_len}, 1, &[_]c_int{1}, 1, s));
+                base_ang = base_own;
             }
         }
         if (base_ang.ctx == null) {
-            base_ang = try ropeAngleRowsCached(s, rd, c.rope_theta, offset, need_rows, m.allocator);
-            base_owned = true;
+            base_own = try ropeAngleRowsCached(s, rd, c.rope_theta, offset, need_rows, m.allocator);
+            base_ang = base_own;
         }
         if (is_linear) {
-            if (base_owned) {
-                base_owned = false;
-                angles_owned = true;
+            if (base_own.ctx != null) {
+                angles_own = own.take(&base_own).unwrap();
+                break :blk_ang angles_own;
             }
             break :blk_ang base_ang;
         }
         var b2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b2);
+        defer own.drop(&b2);
         try mlx.check(mlx.mlx_reshape(&b2, base_ang, &[_]c_int{ need_rows, rd }, 2, s));
         var g2 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(g2);
+        defer own.drop(&g2);
         try mlx.check(mlx.mlx_take_axis(&g2, b2, depth_arr, 0, s));
         var flat = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(flat);
+        defer own.drop(&flat);
         try mlx.check(mlx.mlx_reshape(&flat, g2, &[_]c_int{seq_len * rd}, 1, s));
-        angles_owned = true;
-        break :blk_ang flat;
+        angles_own = own.take(&flat).unwrap();
+        break :blk_ang angles_own;
     } else null;
-    defer if (angles_owned) {
-        if (angles_opt) |ang| _ = mlx.mlx_array_free(ang);
-    };
-    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
-    var cached_tree_mask: Array = .{ .ctx = null };
-    defer cmm.freeArr(&cached_tree_mask);
+    const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.get().ctx != null) m.gdn_scratch.eps_arr.get() else null;
+    var cached_tree_mask: Array = .{};
+    defer own.drop(&cached_tree_mask);
     var cached_tree_mask_hist: c_int = -1;
     var qsa_cache: QsaTreeHostCache = .{};
     defer qsa_cache.deinit();
@@ -5823,8 +5785,8 @@ fn trunkVerifyForward(
             }
         }
     }
-    const none_mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(none_mask);
+    var none_mask = mlx.mlx_array_new();
+    defer own.drop(&none_mask);
 
     var gi: usize = 0;
     var qi: usize = 0;
@@ -5851,8 +5813,8 @@ fn trunkVerifyForward(
     var pre_ple_emb: Array = if (has_ple and m.layers.len > 0 and m.layers[0].ple != null and ids_override_opt == null)
         try ple.gatherEmbeddingTree(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len)
     else
-        .{ .ctx = null };
-    defer cmm.freeArr(&pre_ple_emb);
+        .{};
+    defer own.drop(&pre_ple_emb);
 
     var lazy_toks_buf: [max_tree_nodes]u32 = undefined;
     var lazy_toks_ready = false;
@@ -5880,7 +5842,7 @@ fn trunkVerifyForward(
             const pre_ple_opt: ?Array = if (pre_ple_emb.ctx != null) pre_ple_emb else null;
             try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
             const next_h = try pleVerifyLayer(m.allocator, c, &m.ple_hash, &m.ple_table, pw, &trunk_slot.ple_state, h, tree, m.ones_hidden, batch, seq_len, s, &cap_out.ple_conv_cat, pre_ple_opt);
-            cmm.freeArr(&h);
+            own.drop(&h);
             h = next_h;
             if (tl_mtp_detail) |det| det.ple_ns += MtpDetailStats.mark(&[_]Array{h}, &det_tv_t);
         }
@@ -5890,14 +5852,16 @@ fn trunkVerifyForward(
         if (m.dflash2) |*dw| {
             if (df2_tap_mode == .attn_mix) {
                 if (dw.capturesLayer(layer_u32)) |cap_idx| {
-                    cap_out.dflash2_caps[cap_idx] = try cmm.cloneArr(pre_a.mixed);
+                    var cap_h = try cmm.cloneArr(pre_a.mixed);
+                    defer own.drop(&cap_h);
+                    cap_out.dflash2_caps[cap_idx].set(own.take(&cap_h));
                     cap_out.dflash2_cap_n = dw.targetLayers().len;
                 }
             }
         }
         const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
         if (tl_mtp_detail) |det| det.hc_attn_ns += MtpDetailStats.mark(&[_]Array{ h, pre_a.mixed, pre_a.inj }, &det_tv_t);
-        const attn_out = switch (l.attn) {
+        var attn_out = switch (l.attn) {
             .linear => |*gw| blk_lin: {
                 const ao = try gdnVerifyLayer(c, gw, &sc_ver, pre_a.mixed, a_rot_opt, cache_ops, cache, layer_u32, batch, seq_len, tree, is_linear, tree_table_arr, s, &cap_out.gdn_conv_inputs[gi], &cap_out.gdn_preworks[gi], &cap_out.gdn_ssm_zeros[gi], &cap_out.gdn_fb_ssms[gi], &cap_out.gdn_fb_convs[gi], &cap_out.gdn_final_ssms[gi], &cap_out.gdn_final_convs[gi]);
                 gi += 1;
@@ -5909,7 +5873,7 @@ fn trunkVerifyForward(
                 break :blk_full ao;
             },
         };
-        defer _ = mlx.mlx_array_free(attn_out);
+        defer own.drop(&attn_out);
         if (tl_mtp_detail != null) det_tv_t = mtpProfNowNs();
         try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, batch, seq_len, &l.hc_mlp, &pending, s);
 
@@ -5918,15 +5882,17 @@ fn trunkVerifyForward(
         if (m.dflash2) |*dw| {
             if (df2_tap_mode == .mlp_mix) {
                 if (dw.capturesLayer(layer_u32)) |cap_idx| {
-                    cap_out.dflash2_caps[cap_idx] = try cmm.cloneArr(pre_m.mixed);
+                    var cap_h = try cmm.cloneArr(pre_m.mixed);
+                    defer own.drop(&cap_h);
+                    cap_out.dflash2_caps[cap_idx].set(own.take(&cap_h));
                     cap_out.dflash2_cap_n = dw.targetLayers().len;
                 }
             }
         }
         const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
         if (tl_mtp_detail) |det| det.hc_mlp_ns += MtpDetailStats.mark(&[_]Array{ h, pre_m.mixed, pre_m.inj }, &det_tv_t);
-        const mlp_out = try h8m.forwardWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, s);
-        defer _ = mlx.mlx_array_free(mlp_out);
+        var mlp_out = try h8m.forwardWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, s);
+        defer own.drop(&mlp_out);
         if (tl_mtp_detail) |det| det.moe_ns += MtpDetailStats.mark(&[_]Array{mlp_out}, &det_tv_t);
         if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
             try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
@@ -5934,14 +5900,16 @@ fn trunkVerifyForward(
             try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.mixer, &pending, s);
         } else {
             const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
-            cmm.freeArr(&h);
+            own.drop(&h);
             h = next_h;
         }
         if (m.dflash2) |*dw| {
             if (df2_tap_mode != .attn_mix and df2_tap_mode != .mlp_mix) {
                 if (dw.capturesLayer(layer_u32)) |cap_idx| {
                     if (pending != null) try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
-                    cap_out.dflash2_caps[cap_idx] = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, df2_tap_mode, c, s);
+                    var cap_h = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, df2_tap_mode, c, s);
+                    defer own.drop(&cap_h);
+                    cap_out.dflash2_caps[cap_idx].set(own.take(&cap_h));
                     cap_out.dflash2_cap_n = dw.targetLayers().len;
                 }
             }
@@ -5959,7 +5927,7 @@ fn trunkVerifyForward(
                 (next_is_ple and ids_override_opt != null);
         if (tl_mtp_detail == null and do_async_eval) {
             if (pending) |pd| {
-                evalAsyncSlice(&[_]Array{ h, pd.out, pd.inj });
+                evalAsyncSlice(&[_]Array{ h, pd.out.get(), pd.inj.get() });
             } else {
                 evalAsyncSlice(&[_]Array{h});
             }
@@ -5988,65 +5956,59 @@ fn trunkVerifyForward(
             if (m.draft_lm_head_q2) |*q2w| {
                 if (try h8l.greedyArgmaxQ2G64RerankHint8(mix.mixed, q2w, &m.lm_head, @intCast(c.vocab_size), sm_opt, s)) |picks| {
                     if (tl_mtp_detail) |det| det.mixer_lm_ns = MtpDetailStats.mark(&[_]Array{picks}, &det_tv_t);
-                    cmm.freeArr(logits_out);
-                    cmm.freeArr(stream_out);
+                    own.drop(logits_out);
+                    own.drop(stream_out);
                     logits_out.* = picks;
-                    stream_out.* = h;
+                    stream_out.* = own.take(&h).unwrap();
                     return;
                 }
             }
         }
         if (try h8l.greedyArgmaxHint8(mix.mixed, &m.lm_head, sm_opt, s)) |picks| {
             if (tl_mtp_detail) |det| det.mixer_lm_ns = MtpDetailStats.mark(&[_]Array{picks}, &det_tv_t);
-            cmm.freeArr(logits_out);
-            cmm.freeArr(stream_out);
+            own.drop(logits_out);
+            own.drop(stream_out);
             logits_out.* = picks;
-            stream_out.* = h;
+            stream_out.* = own.take(&h).unwrap();
             return;
         }
     }
-    const logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
+    var logits2 = try h8l.matmulTo2d(mix.mixed, &m.lm_head, null, s);
+    defer own.drop(&logits2);
 
+    own.drop(logits_out);
     if (greedy_only) {
-        defer _ = mlx.mlx_array_free(logits2);
-        cmm.freeArr(logits_out);
         logits_out.* = try greedyArgmaxBatch(logits2, suppress_mask, s);
     } else {
-        cmm.freeArr(logits_out);
-        logits_out.* = logits2;
+        logits_out.* = own.take(&logits2).unwrap();
     }
     if (tl_mtp_detail) |det| det.mixer_lm_ns = MtpDetailStats.mark(&[_]Array{logits_out.*}, &det_tv_t);
-    cmm.freeArr(stream_out);
-    stream_out.* = h;
+    own.drop(stream_out);
+    stream_out.* = own.take(&h).unwrap();
 }
 
 // ── Greedy argmax with optional suppress_mask ──
 
 fn greedyArgmaxBatch(logits: Array, suppress_mask: abi.Array, s: Stream) !Array {
-    var masked = logits;
-    var masked_owned = false;
-    defer {
-        if (masked_owned) _ = mlx.mlx_array_free(masked);
-    }
+    var masked_own: Array = .{};
+    defer own.drop(&masked_own);
+    var masked = logits; // a borrow: logits, or masked_own once the mask applies
 
     if (suppress_mask.ctx != null) {
         const mask_arr: Array = .{ .ctx = suppress_mask.ctx };
-        const neg_inf = try cmm.scalarOf(-std.math.inf(f32), mlx.mlx_array_dtype(logits), s);
-        defer _ = mlx.mlx_array_free(neg_inf);
-        var m_out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(m_out);
-        try mlx.check(mlx.mlx_where(&m_out, mask_arr, neg_inf, logits, s));
-        masked = m_out;
-        masked_owned = true;
+        var neg_inf = try cmm.scalarOf(-std.math.inf(f32), mlx.mlx_array_dtype(logits), s);
+        defer own.drop(&neg_inf);
+        try mlx.check(mlx.mlx_where(&masked_own, mask_arr, neg_inf, logits, s));
+        masked = masked_own;
     }
 
     var idx = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(idx);
+    defer own.drop(&idx);
     try mlx.check(mlx.mlx_argmax_axis(&idx, masked, -1, false, s));
     var idx_i32 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(idx_i32);
+    defer own.drop(&idx_i32);
     try mlx.check(mlx.mlx_astype(&idx_i32, idx, .int32, s));
-    return idx_i32;
+    return own.take(&idx_i32).unwrap();
 }
 
 // ── NativeDrafter Round Logic (`step`, `verify`, `finish`) ──
@@ -6062,9 +6024,9 @@ fn sliceAngleRow(angles: Array, row: usize, rd: c_int, s: Stream) !Array {
     const st1 = [_]c_int{1};
     const idx_i: c_int = @intCast(row);
     var ang_step = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ang_step);
+    defer own.drop(&ang_step);
     try mlx.check(mlx.mlx_slice(&ang_step, angles, &[_]c_int{idx_i * rd}, 1, &[_]c_int{(idx_i + 1) * rd}, 1, &st1, 1, s));
-    return ang_step;
+    return own.take(&ang_step).unwrap();
 }
 
 fn draftTree(
@@ -6120,9 +6082,9 @@ fn draftTreeImpl(
         return tree;
     }
 
-    var owned_angles: Array = .{ .ctx = null };
-    defer cmm.freeArr(&owned_angles);
-    if (shared_angles_opt == null and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
+    var owned_angles: Array = .{};
+    defer own.drop(&owned_angles);
+    if (shared_angles_opt == null and c.head_dim == 256 and m.gdn_scratch.eps_arr.get().ctx != null) {
         owned_angles = try ropeAngleRowsCached(s, rd, c.rope_theta, @intCast(p0), @intCast(max_levels), m.allocator);
     }
     const angles_base: Array = shared_angles_opt orelse owned_angles;
@@ -6134,18 +6096,18 @@ fn draftTreeImpl(
 
     // Level 0: single root token `t1_tok` at `p0`.
     const t1_i32: i32 = @intCast(t1_tok);
-    const tok0_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(tok0_arr);
+    var tok0_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{1}, 1, .int32);
+    defer own.drop(&tok0_arr);
     draft_kv.level_depth = 0;
 
-    var ang0: Array = .{ .ctx = null };
-    defer cmm.freeArr(&ang0);
+    var ang0: Array = .{};
+    defer own.drop(&ang0);
     if (angles_base.ctx != null) ang0 = try sliceAngleRow(angles_base, 0, rd, s);
     const ang0_opt: ?Array = if (ang0.ctx != null) ang0 else null;
 
     var cand_buf: [max_tree_nodes * max_tree_nodes]TopKCandidate = undefined;
-    var cur_streams: Array = .{ .ctx = null };
-    defer cmm.freeArr(&cur_streams);
+    var cur_streams: Array = .{};
+    defer own.drop(&cur_streams);
 
     var active_idx: [max_tree_nodes]usize = undefined;
     var active_cnt: usize = 0;
@@ -6167,57 +6129,57 @@ fn draftTreeImpl(
     if (use_static_l0_l1) {
         // GPU-chained L0 -> L1 without inter-level host sync:
         // Level 1 feeds all `w1` Level-0 candidates with `step_parents = {0, ...}` and one batched `mlx_eval`.
-        var res0 = try headForwardTopKLazy(m, mw, mtp_slot, &draft_kv, mtp_slot.last_stream, tok0_arr, @intCast(p0), ang0_opt, true, w1, suppress_mask);
+        var res0 = try headForwardTopKLazy(m, mw, mtp_slot, &draft_kv, mtp_slot.last_stream.get(), tok0_arr, @intCast(p0), ang0_opt, true, w1, suppress_mask);
         defer res0.deinit();
         evalAsyncSlice(&[_]Array{ res0.idx, res0.lps, res0.stream });
 
-        const in_streams = if (w1 == 1)
+        var in_streams = if (w1 == 1)
             try cmm.cloneArr(res0.stream)
         else blk_tile: {
             var tiled = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(tiled);
+            defer own.drop(&tiled);
             try mlx.check(mlx.mlx_tile(&tiled, res0.stream, &[_]c_int{ 1, @intCast(w1), 1 }, 3, s));
-            break :blk_tile tiled;
+            break :blk_tile own.take(&tiled).unwrap();
         };
-        defer _ = mlx.mlx_array_free(in_streams);
-        cmm.freeArr(&res0.stream);
+        defer own.drop(&in_streams);
+        own.drop(&res0.stream);
 
         for (0..w1) |i| draft_kv.step_parents[i] = 0;
         draft_kv.level_depth = 1;
         const need_l2_stream = (max_levels >= 3);
         const per_parent_k: u32 = @min(@as(u32, @intCast(@min(l1_take_total, 4))), @as(u32, @intCast(c.vocab_size)));
 
-        var ang1: Array = .{ .ctx = null };
-        defer cmm.freeArr(&ang1);
+        var ang1: Array = .{};
+        defer own.drop(&ang1);
         if (angles_base.ctx != null) ang1 = try sliceAngleRow(angles_base, 1, rd, s);
         const ang1_opt: ?Array = if (ang1.ctx != null) ang1 else null;
 
         var res1 = try headForwardTopKLazy(m, mw, mtp_slot, &draft_kv, in_streams, res0.idx, @intCast(p0 + 1), ang1_opt, need_l2_stream, per_parent_k, suppress_mask);
         defer res1.deinit();
 
-        var idx0_c: Array = .{ .ctx = null };
-        defer cmm.freeArr(&idx0_c);
+        var idx0_c: Array = .{};
+        defer own.drop(&idx0_c);
         const idx0_ev = if (isRowContiguous(res0.idx)) res0.idx else blk_i0: {
             idx0_c = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_contiguous(&idx0_c, res0.idx, false, s));
             break :blk_i0 idx0_c;
         };
-        var lp0_c: Array = .{ .ctx = null };
-        defer cmm.freeArr(&lp0_c);
+        var lp0_c: Array = .{};
+        defer own.drop(&lp0_c);
         const lp0_ev = if (isRowContiguous(res0.lps)) res0.lps else blk_l0: {
             lp0_c = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_contiguous(&lp0_c, res0.lps, false, s));
             break :blk_l0 lp0_c;
         };
-        var idx1_c: Array = .{ .ctx = null };
-        defer cmm.freeArr(&idx1_c);
+        var idx1_c: Array = .{};
+        defer own.drop(&idx1_c);
         const idx1_ev = if (isRowContiguous(res1.idx)) res1.idx else blk_i1: {
             idx1_c = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_contiguous(&idx1_c, res1.idx, false, s));
             break :blk_i1 idx1_c;
         };
-        var lp1_c: Array = .{ .ctx = null };
-        defer cmm.freeArr(&lp1_c);
+        var lp1_c: Array = .{};
+        defer own.drop(&lp1_c);
         const lp1_ev = if (isRowContiguous(res1.lps)) res1.lps else blk_l1: {
             lp1_c = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_contiguous(&lp1_c, res1.lps, false, s));
@@ -6317,8 +6279,7 @@ fn draftTreeImpl(
                 }
             }
             if (need_l2_stream and next_active_cnt > 0) {
-                cur_streams = res1.stream;
-                res1.stream = .{ .ctx = null };
+                cur_streams = own.take(&res1.stream).unwrap();
                 @memcpy(active_idx[0..next_active_cnt], next_active_idx[0..next_active_cnt]);
                 active_cnt = next_active_cnt;
             } else {
@@ -6327,7 +6288,7 @@ fn draftTreeImpl(
         }
         lvl = 3;
     } else {
-        cur_streams = try headForwardTopK(m, mw, mtp_slot, &draft_kv, mtp_slot.last_stream, tok0_arr, @intCast(p0), ang0_opt, max_levels >= 2, w1, suppress_mask, cand_buf[0..w1]);
+        cur_streams = try headForwardTopK(m, mw, mtp_slot, &draft_kv, mtp_slot.last_stream.get(), tok0_arr, @intCast(p0), ang0_opt, max_levels >= 2, w1, suppress_mask, cand_buf[0..w1]);
 
         for (0..w1) |j| {
             const tok = cand_buf[j].tok;
@@ -6344,7 +6305,7 @@ fn draftTreeImpl(
             }
         }
 
-        // Map each active tree node to its stream row in `cur_streams` and KV window index in `draft_kv.k_new`.
+        // Map each active tree node to its stream row in `cur_streams` and KV window index in `draft_kv.k_new.get()`.
         for (0..active_cnt) |i| {
             cur_parent_stream_rows[i] = 0; // All L1 nodes share root's stream row 0.
             draft_kv.step_parents[i] = 0;
@@ -6362,43 +6323,43 @@ fn draftTreeImpl(
         for (0..active_cnt) |i| {
             tok_i32[i] = @intCast(tree.tokens[active_idx[i]]);
         }
-        const tok_arr = mlx.mlx_array_new_data(&tok_i32, &[_]c_int{ 1, @intCast(active_cnt) }, 2, .int32);
-        defer _ = mlx.mlx_array_free(tok_arr);
+        var tok_arr = mlx.mlx_array_new_data(&tok_i32, &[_]c_int{ 1, @intCast(active_cnt) }, 2, .int32);
+        defer own.drop(&tok_arr);
 
         const cur_s_len = mlx.getShape(cur_streams)[1];
-        const in_streams = if (isSequentialPrefix(cur_parent_stream_rows[0..active_cnt])) blk_seq: {
+        var in_streams = if (isSequentialPrefix(cur_parent_stream_rows[0..active_cnt])) blk_seq: {
             if (@as(c_int, @intCast(active_cnt)) == cur_s_len) break :blk_seq try cmm.cloneArr(cur_streams);
             var sl_s = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sl_s);
+            defer own.drop(&sl_s);
             try mlx.check(mlx.mlx_slice(&sl_s, cur_streams, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(active_cnt), hc_cnt * hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            break :blk_seq sl_s;
+            break :blk_seq own.take(&sl_s).unwrap();
         } else if (active_cnt == 1) blk_one: {
             const r0 = cur_parent_stream_rows[0];
             var sl_s = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sl_s);
+            defer own.drop(&sl_s);
             try mlx.check(mlx.mlx_slice(&sl_s, cur_streams, &[_]c_int{ 0, r0, 0 }, 3, &[_]c_int{ 1, r0 + 1, hc_cnt * hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            break :blk_one sl_s;
+            break :blk_one own.take(&sl_s).unwrap();
         } else blk_gs: {
-            const r_arr = mlx.mlx_array_new_data(&cur_parent_stream_rows, &[_]c_int{@intCast(active_cnt)}, 1, .int32);
-            defer _ = mlx.mlx_array_free(r_arr);
+            var r_arr = mlx.mlx_array_new_data(&cur_parent_stream_rows, &[_]c_int{@intCast(active_cnt)}, 1, .int32);
+            defer own.drop(&r_arr);
             var out_s = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out_s);
+            defer own.drop(&out_s);
             try mlx.check(mlx.mlx_take_axis(&out_s, cur_streams, r_arr, 1, s));
-            break :blk_gs out_s;
+            break :blk_gs own.take(&out_s).unwrap();
         };
-        defer _ = mlx.mlx_array_free(in_streams);
+        defer own.drop(&in_streams);
 
-        var ang_lvl: Array = .{ .ctx = null };
-        defer cmm.freeArr(&ang_lvl);
+        var ang_lvl: Array = .{};
+        defer own.drop(&ang_lvl);
         if (angles_base.ctx != null) ang_lvl = try sliceAngleRow(angles_base, lvl - 1, rd, s);
         const ang_lvl_opt: ?Array = if (ang_lvl.ctx != null) ang_lvl else null;
 
-        const base_win_prev: c_int = if (draft_kv.k_new.ctx != null) mlx.getShape(draft_kv.k_new)[2] else @intCast(draft_kv.step_cnt);
+        const base_win_prev: c_int = if (draft_kv.k_new.get().ctx != null) mlx.getShape(draft_kv.k_new.get())[2] else @intCast(draft_kv.step_cnt);
         draft_kv.level_depth = @intCast(lvl - 1);
         const need_stream = (lvl < max_levels);
         const per_parent_k: u32 = @min(@as(u32, @intCast(@min(take_total, 4))), @as(u32, @intCast(c.vocab_size)));
         var next_streams = try headForwardTopK(m, mw, mtp_slot, &draft_kv, in_streams, tok_arr, @intCast(p0 + lvl - 1), ang_lvl_opt, need_stream, per_parent_k, suppress_mask, cand_buf[0 .. active_cnt * per_parent_k]);
-        errdefer cmm.freeArr(&next_streams);
+        defer own.drop(&next_streams);
 
         var pool: [max_tree_nodes * 4]BeamItem = undefined;
         var pool_n: usize = 0;
@@ -6451,8 +6412,8 @@ fn draftTreeImpl(
             }
         }
 
-        cmm.freeArr(&cur_streams);
-        cur_streams = next_streams;
+        own.drop(&cur_streams);
+        cur_streams = own.take(&next_streams).unwrap();
         @memcpy(active_idx[0..next_active_cnt], next_active_idx[0..next_active_cnt]);
         @memcpy(cur_parent_stream_rows[0..next_active_cnt], next_parent_stream[0..next_active_cnt]);
         @memcpy(draft_kv.step_parents[0..next_active_cnt], next_step_parents[0..next_active_cnt]);
@@ -6460,12 +6421,9 @@ fn draftTreeImpl(
     }
 
     tree.finalize();
-    draft_k0_out.* = draft_kv.k0;
-    draft_kv.k0 = .{ .ctx = null };
-    draft_v0_out.* = draft_kv.v0;
-    draft_kv.v0 = .{ .ctx = null };
-    draft_qsa_k0_out.* = draft_kv.qsa_k0;
-    draft_kv.qsa_k0 = .{ .ctx = null };
+    draft_k0_out.* = draft_kv.k0.take().unwrap();
+    draft_v0_out.* = draft_kv.v0.take().unwrap();
+    draft_qsa_k0_out.* = draft_kv.qsa_k0.take().unwrap();
     return tree;
 }
 
@@ -6508,17 +6466,17 @@ fn openRound(
     const use_tree = !use_dflash2 and mw != null and can_draft and greedy_verify and treeEnabled() and copy_drafts.len == 0;
     const use_dflash2_tree = use_dflash2 and can_draft and greedy_verify and dflash2_mod.treeWidth() > 1 and copy_drafts.len == 0;
 
-    var draft_k0: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&draft_k0);
-    var draft_v0: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&draft_v0);
-    var draft_qsa_k0: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&draft_qsa_k0);
-    var lazy_draft_ids: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&lazy_draft_ids);
+    var draft_k0: Array = .{};
+    defer own.drop(&draft_k0);
+    var draft_v0: Array = .{};
+    defer own.drop(&draft_v0);
+    var draft_qsa_k0: Array = .{};
+    defer own.drop(&draft_qsa_k0);
+    var lazy_draft_ids: Array = .{};
+    defer own.drop(&lazy_draft_ids);
 
-    var shared_angles: Array = .{ .ctx = null };
-    defer cmm.freeArr(&shared_angles);
+    var shared_angles: Array = .{};
+    defer own.drop(&shared_angles);
 
     var has_ple = false;
     for (m.layers) |*pl| {
@@ -6537,7 +6495,7 @@ fn openRound(
     if (use_tree) {
         const max_levels = @min(@as(u32, 8), @min(cap, depth));
         const widths = configuredTreeWidths();
-        if (max_levels >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
+        if (max_levels >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.get().ctx != null) {
             const rd: c_int = @intCast(c.rotaryDims());
             shared_angles = try ropeAngleRowsCached(s, rd, c.rope_theta, @intCast(p0), @intCast(max_levels + 1), m.allocator);
         }
@@ -6558,7 +6516,7 @@ fn openRound(
             @memcpy(tree.is_stop[0..t_res.len], t_res.is_stop[0..t_res.len]);
             tree.finalize();
             if (is_detail_round) detail_stats.draft_steps = @intCast(tree.len -| 1);
-            if (tree.max_depth >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
+            if (tree.max_depth >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.get().ctx != null) {
                 const rd: c_int = @intCast(c.rotaryDims());
                 shared_angles = try ropeAngleRowsCached(s, rd, c.rope_theta, @intCast(p0), @intCast(tree.max_depth + 1), m.allocator);
             }
@@ -6608,7 +6566,7 @@ fn openRound(
                 }
                 k_draft = @intCast(produced_n);
                 if (is_detail_round) detail_stats.draft_steps = k_draft;
-                if (k_draft >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
+                if (k_draft >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.get().ctx != null) {
                     const rd: c_int = @intCast(c.rotaryDims());
                     shared_angles = try ropeAngleRowsCached(s, rd, c.rope_theta, @intCast(p0), @intCast(k_draft + 1), m.allocator);
                 }
@@ -6624,7 +6582,7 @@ fn openRound(
             defer draft_kv.deinit();
             draft_kv.max_linear_steps = @intCast(kd);
             const rd: c_int = @intCast(c.rotaryDims());
-            if (c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
+            if (c.head_dim == 256 and m.gdn_scratch.eps_arr.get().ctx != null) {
                 shared_angles = try ropeAngleRowsCached(s, rd, c.rope_theta, @intCast(p0), @intCast(kd + 1), m.allocator);
             }
             if (is_detail_round) {
@@ -6632,15 +6590,15 @@ fn openRound(
                 detail_stats.draft_steps = kd;
             }
 
-            var cur_stream = try cmm.cloneArr(mtp_slot.last_stream);
-            defer cmm.freeArr(&cur_stream);
+            var cur_stream = try cmm.cloneArr(mtp_slot.last_stream.get());
+            defer own.drop(&cur_stream);
             const t1_i32: i32 = @intCast(t1_tok);
-            const t1_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{1}, 1, .int32);
-            defer _ = mlx.mlx_array_free(t1_arr);
+            var t1_arr = mlx.mlx_array_new_data(&t1_i32, &[_]c_int{1}, 1, .int32);
+            defer own.drop(&t1_arr);
             var cur_tok_arr: Array = t1_arr;
 
-            var draft_picks: [max_tree_nodes]Array = @splat(.{ .ctx = null });
-            defer for (&draft_picks) |*dp| cmm.freeArr(dp);
+            var draft_picks: [max_tree_nodes]Array = @splat(.{});
+            defer for (&draft_picks) |*dp| own.drop(dp);
 
             for (0..kd) |d_idx| {
                 const step_pos: c_int = @intCast(p0 + d_idx);
@@ -6648,8 +6606,8 @@ fn openRound(
                     tl_detail_step = d_idx;
                     det_d_t = mtpProfNowNs();
                 }
-                var ang_step: Array = .{ .ctx = null };
-                defer cmm.freeArr(&ang_step);
+                var ang_step: Array = .{};
+                defer own.drop(&ang_step);
                 if (shared_angles.ctx != null) {
                     ang_step = try sliceAngleRow(shared_angles, d_idx, rd, s);
                 }
@@ -6665,12 +6623,10 @@ fn openRound(
                     detail_stats.step_body_ns[d_idx] = if (tot_step > lm_s) tot_step - lm_s else 0;
                 }
 
-                draft_picks[d_idx] = h_out.logits;
-                h_out.logits = .{ .ctx = null };
+                draft_picks[d_idx] = own.take(&h_out.logits).unwrap();
 
-                cmm.freeArr(&cur_stream);
-                cur_stream = h_out.stream;
-                h_out.stream = .{ .ctx = null };
+                own.drop(&cur_stream);
+                cur_stream = own.take(&h_out.stream).unwrap();
 
                 if (d_idx + 1 < kd) {
                     cur_tok_arr = draft_picks[d_idx];
@@ -6708,25 +6664,22 @@ fn openRound(
                 }
                 k_draft = produced;
             }
-            draft_k0 = draft_kv.k0;
-            draft_kv.k0 = .{ .ctx = null };
-            draft_v0 = draft_kv.v0;
-            draft_kv.v0 = .{ .ctx = null };
-            draft_qsa_k0 = draft_kv.qsa_k0;
-            draft_kv.qsa_k0 = .{ .ctx = null };
+            draft_k0 = draft_kv.k0.take().unwrap();
+            draft_v0 = draft_kv.v0.take().unwrap();
+            draft_qsa_k0 = draft_kv.qsa_k0.take().unwrap();
         }
         tree = TreeSpec.initLinear(round_tokens[0 .. 1 + k_draft]);
     }
 
     var verify_cap: VerifyCapture = undefined;
     try verify_cap.initInPlace(c.linearLayerCount(), c.attnCacheLayerCount());
-    errdefer verify_cap.deinit();
+    defer verify_cap.deinit();
     const t_after_draft: u64 = if (prof_on) mtpProfNowNs() else 0;
 
-    var verify_logits: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&verify_logits);
-    var verify_stream: Array = .{ .ctx = null };
-    errdefer cmm.freeArr(&verify_stream);
+    var verify_logits: Array = .{};
+    defer own.drop(&verify_logits);
+    var verify_stream: Array = .{};
+    defer own.drop(&verify_stream);
 
     const pre_ang_verify: ?Array = if (shared_angles.ctx != null) shared_angles else null;
     const ids_ov_opt: ?Array = if (lazy_draft_ids.ctx != null) lazy_draft_ids else null;
@@ -6783,48 +6736,19 @@ fn openRound(
         );
     }
 
-    cmm.freeArr(logits_out);
-    logits_out.* = verify_logits;
-    verify_logits = .{ .ctx = null };
+    own.drop(logits_out);
+    logits_out.* = own.take(&verify_logits).unwrap();
     return .{
         .p0 = p0,
         .tree = tree,
-        .verify_stream = blk_vs: {
-            const tmp = verify_stream;
-            verify_stream = .{ .ctx = null };
-            break :blk_vs tmp;
-        },
-        .verify_cap = blk_vc: {
-            const tmp = verify_cap;
-            verify_cap.n_lin = 0;
-            verify_cap.n_full = 0;
-            verify_cap.ple_conv_cat = .{ .ctx = null };
-            @memset(&verify_cap.dflash2_caps, .{ .ctx = null });
-            verify_cap.dflash2_cap_n = 0;
-            break :blk_vc tmp;
-        },
+        .verify_stream = own.take(&verify_stream).unwrap(),
+        .verify_cap = cmm.moveOut(&verify_cap),
         .cache = cache,
         .cache_ops = cache_ops,
-        .draft_k0 = blk_dk: {
-            const tmp = draft_k0;
-            draft_k0 = .{ .ctx = null };
-            break :blk_dk tmp;
-        },
-        .draft_v0 = blk_dv: {
-            const tmp = draft_v0;
-            draft_v0 = .{ .ctx = null };
-            break :blk_dv tmp;
-        },
-        .draft_qsa_k0 = blk_dq: {
-            const tmp = draft_qsa_k0;
-            draft_qsa_k0 = .{ .ctx = null };
-            break :blk_dq tmp;
-        },
-        .lazy_draft_ids = blk_ld: {
-            const tmp = lazy_draft_ids;
-            lazy_draft_ids = .{ .ctx = null };
-            break :blk_ld tmp;
-        },
+        .draft_k0 = own.take(&draft_k0).unwrap(),
+        .draft_v0 = own.take(&draft_v0).unwrap(),
+        .draft_qsa_k0 = own.take(&draft_qsa_k0).unwrap(),
+        .lazy_draft_ids = own.take(&lazy_draft_ids).unwrap(),
         .draft_ns = if (prof_on) t_after_draft - t_open0 else 0,
         .build_ns = if (prof_on) t_after_build - t_after_draft else 0,
         .used_copy_drafts = (copy_drafts.len > 0),
@@ -6845,14 +6769,9 @@ fn commitRound(
     const c = m.config;
     const st3 = [_]c_int{ 1, 1, 1 };
 
-    var owned_stack: [128]Array = undefined;
-    var owned_cnt: usize = 0;
-    var owned_heap: std.ArrayList(Array) = .empty;
-    defer {
-        for (owned_stack[0..owned_cnt]) |a| _ = mlx.mlx_array_free(a);
-        for (owned_heap.items) |a| _ = mlx.mlx_array_free(a);
-        owned_heap.deinit(m.allocator);
-    }
+    // The handles this commit makes and the cache keeps a reference to (set_state takes its own), freed at exit.
+    var owned: own.List = .{};
+    defer owned.deinit(m.allocator);
     var eval_stack: [128]Array = undefined;
     var eval_cnt: usize = 0;
     var eval_heap: std.ArrayList(Array) = .empty;
@@ -6860,7 +6779,8 @@ fn commitRound(
     var qsa_eval_stack: [32]Array = undefined;
     var qsa_eval_cnt: usize = 0;
 
-    const pushOwned = struct {
+    // The eval list: borrows to evaluate together, never freed here.
+    const pushEval = struct {
         fn add(alloc: std.mem.Allocator, stk: *[128]Array, cnt: *usize, hp: *std.ArrayList(Array), a: Array) !void {
             if (cnt.* < stk.len) {
                 stk[cnt.*] = a;
@@ -6884,8 +6804,8 @@ fn commitRound(
         conv_rows[i] = if (pos_seq < 3) @intCast(pos_seq) else 3 + path[pos_seq - 3];
     }
 
-    var path_idx_arr: Array = .{ .ctx = null };
-    defer cmm.freeArr(&path_idx_arr);
+    var path_idx_arr: Array = .{};
+    defer own.drop(&path_idx_arr);
     if (!isSequentialPrefix(path)) {
         path_idx_arr = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(L)}, 1, .int32);
     }
@@ -6897,84 +6817,82 @@ fn commitRound(
         const l_u32: u32 = @intCast(li);
         switch (l.attn) {
             .linear => {
-                const final_s = open.verify_cap.gdn_final_ssms[gi];
-                const final_c = open.verify_cap.gdn_final_convs[gi];
+                const final_s = open.verify_cap.gdn_final_ssms[gi].get();
+                const final_c = open.verify_cap.gdn_final_convs[gi].get();
                 if (isSequentialPrefix(path) and path.len == open.tree.len and final_s.ctx != null and final_c.ctx != null) {
                     const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = final_s.ctx });
                     if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
                     const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = final_c.ctx });
                     if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
-                    try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, final_s);
-                    try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, final_c);
+                    try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, final_s);
+                    try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, final_c);
                 } else {
                     const pw = open.verify_cap.gdn_preworks[gi];
-                    const cin = open.verify_cap.gdn_conv_inputs[gi];
+                    const cin = open.verify_cap.gdn_conv_inputs[gi].get();
                     if (pw.k.ctx != null and cin.ctx != null) {
                         const ssm_raw = open.cache_ops.state(open.cache, l_u32, .ssm);
-                        const ssm_in: Array = if (ssm_raw.ctx != null) .{ .ctx = ssm_raw.ctx } else open.verify_cap.gdn_ssm_zeros[gi];
-                        const com = (try gdn_dec.replay(gdn_geom, ssm_in, pw, path, cin, conv_rows, s)) orelse return error.GdnReplayUnavailable;
-                        {
-                            errdefer {
-                                _ = mlx.mlx_array_free(com.ssm_state);
-                                _ = mlx.mlx_array_free(com.conv_state);
-                            }
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, com.ssm_state);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, com.conv_state);
+                        const ssm_in: Array = if (ssm_raw.ctx != null) .{ .ctx = ssm_raw.ctx } else open.verify_cap.gdn_ssm_zeros[gi].get();
+                        var com = (try gdn_dec.replay(gdn_geom, ssm_in, pw, path, cin, conv_rows, s)) orelse return error.GdnReplayUnavailable;
+                        defer {
+                            own.drop(&com.ssm_state);
+                            own.drop(&com.conv_state);
                         }
-                        const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = com.ssm_state.ctx });
+                        const com_ssm = try owned.add(m.allocator, own.take(&com.ssm_state));
+                        const com_conv = try owned.add(m.allocator, own.take(&com.conv_state));
+                        const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = com_ssm.ctx });
                         if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
-                        const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = com.conv_state.ctx });
+                        const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = com_conv.ctx });
                         if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
-                        try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, com.ssm_state);
-                        try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, com.conv_state);
+                        try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, com_ssm);
+                        try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, com_conv);
                     } else {
-                        const fb_s = open.verify_cap.gdn_fb_ssms[gi];
-                        const fb_c = open.verify_cap.gdn_fb_convs[gi];
+                        const fb_s = open.verify_cap.gdn_fb_ssms[gi].get();
+                        const fb_c = open.verify_cap.gdn_fb_convs[gi].get();
                         if (fb_s.ctx == null or fb_c.ctx == null) return error.MissingVerifyCapture;
                         const last_i: c_int = path[L - 1];
                         const ssh = mlx.getShape(fb_s);
                         var s_sl = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(s_sl);
+                        defer own.drop(&s_sl);
                         if (ssh.len == 5) {
                             try mlx.check(mlx.mlx_slice(&s_sl, fb_s, &[_]c_int{ last_i, 0, 0, 0, 0 }, 5, &[_]c_int{ last_i + 1, ssh[1], ssh[2], ssh[3], ssh[4] }, 5, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, s));
                             var s_re = mlx.mlx_array_new();
-                            defer _ = mlx.mlx_array_free(s_re);
+                            defer own.drop(&s_re);
                             try mlx.check(mlx.mlx_reshape(&s_re, s_sl, &[_]c_int{ ssh[1], ssh[2], ssh[3], ssh[4] }, 4, s));
-                            const s_owned = try detachCopy(s, s_re);
-                            errdefer _ = mlx.mlx_array_free(s_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            var s_owned_new = try detachCopy(s, s_re);
+                            defer own.drop(&s_owned_new);
+                            const s_owned = try owned.add(m.allocator, own.take(&s_owned_new));
                             const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = s_owned.ctx });
                             if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
-                            try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
+                            try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
                         } else {
-                            const s_owned = try detachCopy(s, fb_s);
-                            errdefer _ = mlx.mlx_array_free(s_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            var s_owned_new = try detachCopy(s, fb_s);
+                            defer own.drop(&s_owned_new);
+                            const s_owned = try owned.add(m.allocator, own.take(&s_owned_new));
                             const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = s_owned.ctx });
                             if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
-                            try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
+                            try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
                         }
                         const csh = mlx.getShape(fb_c);
                         var c_sl = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(c_sl);
+                        defer own.drop(&c_sl);
                         if (csh.len == 4) {
                             try mlx.check(mlx.mlx_slice(&c_sl, fb_c, &[_]c_int{ last_i, 0, 0, 0 }, 4, &[_]c_int{ last_i + 1, csh[1], csh[2], csh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
                             var c_re = mlx.mlx_array_new();
-                            defer _ = mlx.mlx_array_free(c_re);
+                            defer own.drop(&c_re);
                             try mlx.check(mlx.mlx_reshape(&c_re, c_sl, &[_]c_int{ csh[1], csh[2], csh[3] }, 3, s));
-                            const c_owned = try detachCopy(s, c_re);
-                            errdefer _ = mlx.mlx_array_free(c_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            var c_owned_new = try detachCopy(s, c_re);
+                            defer own.drop(&c_owned_new);
+                            const c_owned = try owned.add(m.allocator, own.take(&c_owned_new));
                             const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = c_owned.ctx });
                             if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
-                            try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
+                            try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
                         } else {
-                            const c_owned = try detachCopy(s, fb_c);
-                            errdefer _ = mlx.mlx_array_free(c_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            var c_owned_new = try detachCopy(s, fb_c);
+                            defer own.drop(&c_owned_new);
+                            const c_owned = try owned.add(m.allocator, own.take(&c_owned_new));
                             const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = c_owned.ctx });
                             if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
-                            try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
+                            try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
                         }
                     }
                 }
@@ -6982,13 +6900,13 @@ fn commitRound(
             },
             .full => |*aw| {
                 // 2a. Append ONLY accepted `path` KV rows to KVCache.
-                const k_ver = open.verify_cap.kv_ks[qi];
-                const v_ver = open.verify_cap.kv_vs[qi];
+                const k_ver = open.verify_cap.kv_ks[qi].get();
+                const v_ver = open.verify_cap.kv_vs[qi].get();
                 if (k_ver.ctx != null and v_ver.ctx != null) {
-                    const k_acc = try gatherRowsAxisWithIdx(k_ver, 2, path, path_idx_opt, s);
-                    defer _ = mlx.mlx_array_free(k_acc);
-                    const v_acc = try gatherRowsAxisWithIdx(v_ver, 2, path, path_idx_opt, s);
-                    defer _ = mlx.mlx_array_free(v_acc);
+                    var k_acc = try gatherRowsAxisWithIdx(k_ver, 2, path, path_idx_opt, s);
+                    defer own.drop(&k_acc);
+                    var v_acc = try gatherRowsAxisWithIdx(v_ver, 2, path, path_idx_opt, s);
+                    defer own.drop(&v_acc);
                     var kv_v: abi.KvView = .{};
                     const v_app = open.cache_ops.append(open.cache, @intCast(qi), .{ .ctx = k_acc.ctx }, .{ .ctx = v_acc.ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
                     if (!v_app.isOk()) return error.CacheAppendFailed;
@@ -6996,16 +6914,16 @@ fn commitRound(
                 }
 
                 // 2b. Commit ONLY accepted `path` raw keys to QSA pool.
-                const raw_k = open.verify_cap.qsa_raw_ks[qi];
+                const raw_k = open.verify_cap.qsa_raw_ks[qi].get();
                 if (raw_k.ctx != null) {
-                    const rk_kept = try gatherRowsAxisWithIdx(raw_k, 1, path, path_idx_opt, s);
-                    defer _ = mlx.mlx_array_free(rk_kept);
+                    var rk_kept = try gatherRowsAxisWithIdx(raw_k, 1, path, path_idx_opt, s);
+                    defer own.drop(&rk_kept);
                     const ql = &trunk_slot.qsa_layers[li];
                     const prev_qsa_hist = ql.hist_len;
                     try qsaCommitRawKeys(c, aw, ql, rk_kept, prev_qsa_hist, 0, 1, @intCast(L), s);
                     const qp_ev = ql.pooledEvalArr();
-                    if (qp_ev.ctx != null) try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, qp_ev);
-                    if (ql.raw_tail.ctx != null) try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, ql.raw_tail);
+                    if (qp_ev.ctx != null) try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, qp_ev);
+                    if (ql.raw_tail.get().ctx != null) try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, ql.raw_tail.get());
                     const ratio_c: c_int = @intCast(c.indexer_compress_ratio);
                     const qsa_budget_lim: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
                     if (prev_qsa_hist + ratio_c <= qsa_budget_lim and @divTrunc(ql.hist_len, ratio_c) > @divTrunc(prev_qsa_hist, ratio_c)) {
@@ -7013,8 +6931,8 @@ fn commitRound(
                             qsa_eval_stack[qsa_eval_cnt] = qp_ev;
                             qsa_eval_cnt += 1;
                         }
-                        if (ql.raw_tail.ctx != null and qsa_eval_cnt < qsa_eval_stack.len) {
-                            qsa_eval_stack[qsa_eval_cnt] = ql.raw_tail;
+                        if (ql.raw_tail.get().ctx != null and qsa_eval_cnt < qsa_eval_stack.len) {
+                            qsa_eval_stack[qsa_eval_cnt] = ql.raw_tail.get();
                             qsa_eval_cnt += 1;
                         }
                     }
@@ -7025,14 +6943,14 @@ fn commitRound(
     }
 
     // 3. Advance PLE state along `path`.
-    if (open.verify_cap.ple_conv_cat.ctx != null) {
-        const psh = mlx.getShape(open.verify_cap.ple_conv_cat); // [1, state_len + W, hc * hidden]
+    if (open.verify_cap.ple_conv_cat.get().ctx != null) {
+        const psh = mlx.getShape(open.verify_cap.ple_conv_cat.get()); // [1, state_len + W, hc * hidden]
         const state_len: c_int = @as(c_int, @intCast(c.ple_conv_kernel - 1)) * @as(c_int, @intCast(c.ngram_size));
         const st_u: usize = @intCast(state_len);
-        const ple_new = if (isSequentialPrefix(path)) blk_ps: {
+        var ple_new = if (isSequentialPrefix(path)) blk_ps: {
             var p_sl = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(p_sl);
-            try mlx.check(mlx.mlx_slice(&p_sl, open.verify_cap.ple_conv_cat, &[_]c_int{ 0, @intCast(L), 0 }, 3, &[_]c_int{ psh[0], @as(c_int, @intCast(L)) + state_len, psh[2] }, 3, &st3, 3, s));
+            defer own.drop(&p_sl);
+            try mlx.check(mlx.mlx_slice(&p_sl, open.verify_cap.ple_conv_cat.get(), &[_]c_int{ 0, @intCast(L), 0 }, 3, &[_]c_int{ psh[0], @as(c_int, @intCast(L)) + state_len, psh[2] }, 3, &st3, 3, s));
             break :blk_ps try detachCopy(s, p_sl);
         } else blk_pg: {
             var ple_idx: [32]i32 = undefined;
@@ -7041,11 +6959,11 @@ fn commitRound(
                 const pos_seq = L + i;
                 ple_idx[i] = if (pos_seq < st_u) @intCast(pos_seq) else state_len + path[pos_seq - st_u];
             }
-            break :blk_pg try gatherRowsAxis(open.verify_cap.ple_conv_cat, 1, ple_idx[0..st_u], s);
+            break :blk_pg try gatherRowsAxis(open.verify_cap.ple_conv_cat.get(), 1, ple_idx[0..st_u], s);
         };
-        cmm.freeArr(&trunk_slot.ple_state.conv_state);
-        trunk_slot.ple_state.conv_state = ple_new;
-        try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, ple_new);
+        defer own.drop(&ple_new);
+        trunk_slot.ple_state.conv_state.set(own.take(&ple_new));
+        try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, trunk_slot.ple_state.conv_state.get());
         ple.advancePrevPath(&trunk_slot.ple_state, c.ngram_eos, open.tree.tokens[0..open.tree.len], path, c.ngram_size - 1);
         trunk_slot.ple_state.prev_valid = true;
     }
@@ -7058,12 +6976,12 @@ fn commitRound(
         if (open.verify_cap.dflash2_cap_n == n_caps) {
             const ds = try mtp_slot.ensureDflash2(m.allocator, dw);
             if (ds.absLen() == open.p0) {
-                var kept_caps: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
-                defer for (kept_caps[0..n_caps]) |ca| {
-                    if (ca.ctx != null) _ = mlx.mlx_array_free(ca);
+                var kept_caps: [dflash2_mod.max_target_layers]Array = @splat(.{});
+                defer for (kept_caps[0..n_caps]) |*ca| {
+                    if (ca.ctx != null) own.drop(ca);
                 };
                 for (0..n_caps) |ci| {
-                    const full_c = open.verify_cap.dflash2_caps[ci];
+                    const full_c = open.verify_cap.dflash2_caps[ci].get();
                     if (full_c.ctx == null) return error.MissingDflash2Capture;
                     if (L == open.tree.len and isSequentialPrefix(path)) {
                         kept_caps[ci] = try cmm.cloneArr(full_c);
@@ -7073,17 +6991,17 @@ fn commitRound(
                 }
                 try ds.appendContext(dw, kept_caps[0..n_caps], @intCast(open.p0));
                 for (ds.layers) |*lkv| {
-                    if (lkv.k_buf.ctx != null) {
-                        try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, lkv.k_buf);
+                    if (lkv.k_buf.get().ctx != null) {
+                        try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, lkv.k_buf.get());
                         if (ds_cnt < ds_eval.len) {
-                            ds_eval[ds_cnt] = lkv.k_buf;
+                            ds_eval[ds_cnt] = lkv.k_buf.get();
                             ds_cnt += 1;
                         }
                     }
-                    if (lkv.v_buf.ctx != null) {
-                        try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, lkv.v_buf);
+                    if (lkv.v_buf.get().ctx != null) {
+                        try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, lkv.v_buf.get());
                         if (ds_cnt < ds_eval.len) {
-                            ds_eval[ds_cnt] = lkv.v_buf;
+                            ds_eval[ds_cnt] = lkv.v_buf.get();
                             ds_cnt += 1;
                         }
                     }
@@ -7114,8 +7032,8 @@ fn commitRound(
         return;
     };
 
-    const path_streams = try gatherRowsAxisWithIdx(open.verify_stream, 1, path, path_idx_opt, s);
-    defer _ = mlx.mlx_array_free(path_streams);
+    var path_streams = try gatherRowsAxisWithIdx(open.verify_stream, 1, path, path_idx_opt, s);
+    defer own.drop(&path_streams);
     const psh_s = mlx.getShape(path_streams);
 
     if (mtp_slot.has_last_stream and mtp_slot.last_pos + 1 == open.p0) {
@@ -7139,40 +7057,40 @@ fn commitRound(
 
             if (accepted > 0) {
                 var kept = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(kept);
+                defer own.drop(&kept);
                 try mlx.check(mlx.mlx_slice(&kept, path_streams, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(accepted), psh_s[2] }, 3, &st3, 3, s));
 
                 var commit_toks: [max_tree_nodes]u32 = undefined;
                 for (path[1 .. 1 + accepted], 0..) |w_idx, i| commit_toks[i] = open.tree.tokens[@intCast(w_idx)];
-                const tok_arr = mlx.mlx_array_new_data(commit_toks[0..accepted].ptr, &[_]c_int{@intCast(accepted)}, 1, .uint32);
-                defer _ = mlx.mlx_array_free(tok_arr);
+                var tok_arr = mlx.mlx_array_new_data(commit_toks[0..accepted].ptr, &[_]c_int{@intCast(accepted)}, 1, .uint32);
+                defer own.drop(&tok_arr);
                 var h_out = try headForward(m, mwp, mtp_slot, kept, tok_arr, @intCast(open.p0 + 1), .none);
                 h_out.deinit();
             }
         } else {
-            const commit_streams = if (accepted == 0)
-                try cmm.cloneArr(mtp_slot.last_stream)
+            var commit_streams = if (accepted == 0)
+                try cmm.cloneArr(mtp_slot.last_stream.get())
             else blk_cs: {
                 var kept = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(kept);
+                defer own.drop(&kept);
                 try mlx.check(mlx.mlx_slice(&kept, path_streams, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(accepted), psh_s[2] }, 3, &st3, 3, s));
-                break :blk_cs try concatSeq(mtp_slot.last_stream, kept, 1, s);
+                break :blk_cs try concatSeq(mtp_slot.last_stream.get(), kept, 1, s);
             };
-            defer _ = mlx.mlx_array_free(commit_streams);
+            defer own.drop(&commit_streams);
 
             var commit_toks: [max_tree_nodes]u32 = undefined;
             for (path, 0..) |w_idx, i| commit_toks[i] = open.tree.tokens[@intCast(w_idx)];
-            const tok_arr = mlx.mlx_array_new_data(commit_toks[0..L].ptr, &[_]c_int{@intCast(L)}, 1, .uint32);
-            defer _ = mlx.mlx_array_free(tok_arr);
+            var tok_arr = mlx.mlx_array_new_data(commit_toks[0..L].ptr, &[_]c_int{@intCast(L)}, 1, .uint32);
+            defer own.drop(&tok_arr);
             var h_out = try headForward(m, mwp, mtp_slot, commit_streams, tok_arr, @intCast(open.p0), .none);
             h_out.deinit();
         }
-        if (mtp_slot.head_kv.k_buf.ctx != null) try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_kv.k_buf);
-        if (mtp_slot.head_kv.v_buf.ctx != null) try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_kv.v_buf);
+        if (mtp_slot.head_kv.k_buf.get().ctx != null) try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_kv.k_buf.get());
+        if (mtp_slot.head_kv.v_buf.get().ctx != null) try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_kv.v_buf.get());
         const hq_ev = mtp_slot.head_qsa.layer.pooledEvalArr();
-        if (hq_ev.ctx != null) try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, hq_ev);
-        if (mtp_slot.head_qsa.layer.raw_tail.ctx != null) {
-            try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_qsa.layer.raw_tail);
+        if (hq_ev.ctx != null) try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, hq_ev);
+        if (mtp_slot.head_qsa.layer.raw_tail.get().ctx != null) {
+            try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.head_qsa.layer.raw_tail.get());
         }
     } else {
         mtp_slot.head_kv.reset();
@@ -7182,20 +7100,20 @@ fn commitRound(
     }
 
     // 5. Save trunk pre-mixer stream at winning leaf `path[L - 1]` as `last_stream`.
-    const owned_last = if (L == 1 and open.tree.len == 1)
+    var owned_last = if (L == 1 and open.tree.len == 1)
         try cmm.cloneArr(open.verify_stream)
     else if (L == 1)
         try detachCopy(s, path_streams)
     else blk_last: {
         const acc_c: c_int = @intCast(accepted);
         var last_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(last_sl);
+        defer own.drop(&last_sl);
         try mlx.check(mlx.mlx_slice(&last_sl, path_streams, &[_]c_int{ 0, acc_c, 0 }, 3, &[_]c_int{ 1, acc_c + 1, psh_s[2] }, 3, &st3, 3, s));
         break :blk_last try detachCopy(s, last_sl);
     };
-    cmm.freeArr(&mtp_slot.last_stream);
-    mtp_slot.last_stream = owned_last;
-    try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, owned_last);
+    defer own.drop(&owned_last);
+    mtp_slot.last_stream.set(own.take(&owned_last));
+    try pushEval(m.allocator, &eval_stack, &eval_cnt, &eval_heap, mtp_slot.last_stream.get());
     if (eval_cnt > 0) evalAsyncSlice(eval_stack[0..eval_cnt]);
     if (eval_heap.items.len > 0) evalAsyncSlice(eval_heap.items);
     mtp_slot.last_pos = open.p0 + accepted;
@@ -7237,8 +7155,8 @@ pub fn draftStep(
         mtp_slot.open_verify = null;
     }
 
-    var verify_picks: Array = .{ .ctx = null };
-    defer cmm.freeArr(&verify_picks);
+    var verify_picks: Array = .{};
+    defer own.drop(&verify_picks);
     var open = try openRound(m, mw, trunk_slot, mtp_slot, f, true, &verify_picks);
     defer open.deinit();
     const t1: u64 = if (prof_on) mtpProfNowNs() else 0;
@@ -7361,13 +7279,13 @@ pub fn draftVerify(
     }
     if (adaptiveEnabled()) mtp_slot.round_t0_ns = mtpProfNowNs();
 
-    var verify_logits: Array = .{ .ctx = null };
-    defer cmm.freeArr(&verify_logits);
+    var verify_logits: Array = .{};
+    defer own.drop(&verify_logits);
     var open = try openRound(m, mw, trunk_slot, mtp_slot, f, false, &verify_logits);
     errdefer open.deinit();
 
     var logits_f32 = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(logits_f32);
+    defer own.drop(&logits_f32);
     if (mlx.mlx_array_dtype(verify_logits) == .float32) {
         try mlx.check(mlx.mlx_array_set(&logits_f32, verify_logits));
     } else {
@@ -7375,7 +7293,7 @@ pub fn draftVerify(
     }
 
     const n: u32 = @intCast(open.tree.len);
-    out.logits = .{ .ctx = logits_f32.ctx };
+    out.logits = .{ .ctx = own.take(&logits_f32).unwrap().ctx };
     out.round = .{
         .n = n,
         .rows = n,
@@ -7494,25 +7412,25 @@ const mtp_test_c = struct {
 
     fn makeBf16(seed: u64, shape: []const c_int, scale: f32, s: Stream) !Array {
         var rk = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rk);
+        defer own.drop(&rk);
         try mlx.check(mlx.mlx_random_key(&rk, seed));
-        const sc_lo = mlx.mlx_array_new_float(-scale);
-        defer _ = mlx.mlx_array_free(sc_lo);
-        const sc_hi = mlx.mlx_array_new_float(scale);
-        defer _ = mlx.mlx_array_free(sc_hi);
+        var sc_lo = mlx.mlx_array_new_float(-scale);
+        defer own.drop(&sc_lo);
+        var sc_hi = mlx.mlx_array_new_float(scale);
+        defer own.drop(&sc_hi);
         var f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(f);
+        defer own.drop(&f);
         try mlx.check(mlx.mlx_random_uniform(&f, sc_lo, sc_hi, shape.ptr, shape.len, .float32, rk, s));
         var bf = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(bf);
+        defer own.drop(&bf);
         try mlx.check(mlx.mlx_astype(&bf, f, .bfloat16, s));
         try mlx.check(mlx.mlx_array_eval(bf));
-        return bf;
+        return own.take(&bf).unwrap();
     }
 
     fn makeHint8(seed: u64, rows: c_int, cols: c_int, scale: f32, s: Stream) !LinearWeight {
-        const w_bf = try makeBf16(seed, &[_]c_int{ rows, cols }, scale, s);
-        defer _ = mlx.mlx_array_free(w_bf);
+        var w_bf = try makeBf16(seed, &[_]c_int{ rows, cols }, scale, s);
+        defer own.drop(&w_bf);
         const fmt = tnx.hint8Format(@intCast(cols)).?;
         const q = try tnx.quantizeI8(w_bf, fmt, .w, s);
         const ev = [_]Array{ q.q, q.s };
@@ -7523,15 +7441,16 @@ const mtp_test_c = struct {
     }
 
     fn makeHc(seed: u64, with_inject: bool, s: Stream) !hc.HcWeights {
-        const norm_w = try makeBf16(seed + 1, &[_]c_int{ 4, 2048 }, 0.3, s);
-        errdefer _ = mlx.mlx_array_free(norm_w);
+        var norm_w = try makeBf16(seed + 1, &[_]c_int{ 4, 2048 }, 0.3, s);
+        defer own.drop(&norm_w);
         var dn = try makeHint8(seed + 2, 256, 8192, 0.04, s);
-        errdefer dn.deinit();
+        defer dn.deinit();
         var up = try makeHint8(seed + 3, 8192, 256, 0.04, s);
-        errdefer up.deinit();
-        const inj: ?LinearWeight = if (with_inject) .{ .bf16 = try makeBf16(seed + 4, &[_]c_int{ 8192, 4 }, 0.05, s) } else null;
-        var out = hc.HcWeights{ .norm_w = norm_w, .down = dn, .up = up, .inject = inj };
-        errdefer out.deinit();
+        defer up.deinit();
+        var inj: ?LinearWeight = if (with_inject) .{ .bf16 = try makeBf16(seed + 4, &[_]c_int{ 8192, 4 }, 0.05, s) } else null;
+        defer if (inj) |*ij| ij.deinit();
+        var out = hc.HcWeights{ .norm_w = own.take(&norm_w).unwrap(), .down = cmm.moveOut(&dn), .up = cmm.moveOut(&up), .inject = cmm.moveOut(&inj) };
+        defer out.deinit();
         try hc.prepareUpJhs(&out, 4, 2048, s);
         if (out.up_jhs_q.ctx != null) {
             const ev = [_]Array{ out.up_jhs_q, out.up_jhs_s };
@@ -7539,33 +7458,33 @@ const mtp_test_c = struct {
             defer _ = mlx.mlx_vector_array_free(ev_v);
             try mlx.check(mlx.mlx_eval(ev_v));
         }
-        return out;
+        return cmm.moveOut(&out);
     }
 
     fn makeFullAttn(seed: u64, s: Stream) !attn.FullAttnWeights {
-        const empty_lw: LinearWeight = .{ .bf16 = .{ .ctx = null } };
+        const empty_lw: LinearWeight = .{ .bf16 = .{} };
         var qkvi = try makeHint8(seed + 1, 9856, 2048, 0.04, s);
         errdefer qkvi.deinit();
         var o_proj = try makeHint8(seed + 2, 2048, 4096, 0.04, s);
         errdefer o_proj.deinit();
-        const q_norm = try makeBf16(seed + 3, &[_]c_int{256}, 0.5, s);
-        errdefer _ = mlx.mlx_array_free(q_norm);
-        const k_norm = try makeBf16(seed + 4, &[_]c_int{256}, 0.5, s);
-        errdefer _ = mlx.mlx_array_free(k_norm);
-        const iqn = try makeBf16(seed + 5, &[_]c_int{128}, 0.5, s);
-        errdefer _ = mlx.mlx_array_free(iqn);
-        const ikn = try makeBf16(seed + 6, &[_]c_int{128}, 0.5, s);
-        errdefer _ = mlx.mlx_array_free(ikn);
+        var q_norm = try makeBf16(seed + 3, &[_]c_int{256}, 0.5, s);
+        defer own.drop(&q_norm);
+        var k_norm = try makeBf16(seed + 4, &[_]c_int{256}, 0.5, s);
+        defer own.drop(&k_norm);
+        var iqn = try makeBf16(seed + 5, &[_]c_int{128}, 0.5, s);
+        defer own.drop(&iqn);
+        var ikn = try makeBf16(seed + 6, &[_]c_int{128}, 0.5, s);
+        defer own.drop(&ikn);
         return .{
             .q_proj = empty_lw,
             .k_proj = empty_lw,
             .v_proj = empty_lw,
             .o_proj = o_proj,
-            .q_norm = q_norm,
-            .k_norm = k_norm,
+            .q_norm = own.take(&q_norm).unwrap(),
+            .k_norm = own.take(&k_norm).unwrap(),
             .idx_qk = empty_lw,
-            .idx_q_norm = iqn,
-            .idx_k_norm = ikn,
+            .idx_q_norm = own.take(&iqn).unwrap(),
+            .idx_k_norm = own.take(&ikn).unwrap(),
             .joined_qkvi = qkvi,
         };
     }
@@ -7575,8 +7494,8 @@ const mtp_test_c = struct {
         const k_dim: c_int = 2048;
         const router: LinearWeight = .{ .bf16 = try makeBf16(seed + 1, &[_]c_int{ k_dim, e }, 0.05, s) };
         errdefer @constCast(&router).deinit();
-        const sg: LinearWeight = .{ .bf16 = .{ .ctx = null } };
-        const su: LinearWeight = .{ .bf16 = .{ .ctx = null } };
+        const sg: LinearWeight = .{ .bf16 = .{} };
+        const su: LinearWeight = .{ .bf16 = .{} };
         var sgu = try makeHint8(seed + 2, 1024, k_dim, 0.04, s);
         errdefer sgu.deinit();
         var sdn = try makeHint8(seed + 3, k_dim, inter, 0.04, s);
@@ -7586,45 +7505,45 @@ const mtp_test_c = struct {
 
         const fmt_k = tnx.hint8Format(@intCast(k_dim)).?;
         const fmt_i = tnx.hint8Format(@intCast(inter)).?;
-        const gu_bf = try makeBf16(seed + 5, &[_]c_int{ e * 2 * inter, k_dim }, 0.04, s);
-        defer _ = mlx.mlx_array_free(gu_bf);
-        const q_gu = try tnx.quantizeI8(gu_bf, fmt_k, .w, s);
-        errdefer {
-            _ = mlx.mlx_array_free(q_gu.q);
-            _ = mlx.mlx_array_free(q_gu.s);
+        var gu_bf = try makeBf16(seed + 5, &[_]c_int{ e * 2 * inter, k_dim }, 0.04, s);
+        defer own.drop(&gu_bf);
+        var q_gu = try tnx.quantizeI8(gu_bf, fmt_k, .w, s);
+        defer {
+            own.drop(&q_gu.q);
+            own.drop(&q_gu.s);
         }
-        const dn_bf = try makeBf16(seed + 6, &[_]c_int{ e * k_dim, inter }, 0.04, s);
-        defer _ = mlx.mlx_array_free(dn_bf);
-        const q_dn = try tnx.quantizeI8(dn_bf, fmt_i, .w, s);
-        errdefer {
-            _ = mlx.mlx_array_free(q_dn.q);
-            _ = mlx.mlx_array_free(q_dn.s);
+        var dn_bf = try makeBf16(seed + 6, &[_]c_int{ e * k_dim, inter }, 0.04, s);
+        defer own.drop(&dn_bf);
+        var q_dn = try tnx.quantizeI8(dn_bf, fmt_i, .w, s);
+        defer {
+            own.drop(&q_dn.q);
+            own.drop(&q_dn.s);
         }
 
         var gu_q3 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(gu_q3);
+        defer own.drop(&gu_q3);
         try mlx.check(mlx.mlx_reshape(&gu_q3, q_gu.q, &[_]c_int{ e, 2 * inter, k_dim }, 3, s));
-        _ = mlx.mlx_array_free(q_gu.q);
+        own.drop(&q_gu.q);
 
         var gu_s_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gu_s_t);
+        defer own.drop(&gu_s_t);
         try mlx.check(mlx.mlx_transpose(&gu_s_t, q_gu.s, s));
-        _ = mlx.mlx_array_free(q_gu.s);
+        own.drop(&q_gu.s);
         var gu_s3 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(gu_s3);
+        defer own.drop(&gu_s3);
         try mlx.check(mlx.mlx_reshape(&gu_s3, gu_s_t, &[_]c_int{ e, 2 * inter, @divExact(k_dim, 256) }, 3, s));
 
         var dn_q3 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(dn_q3);
+        defer own.drop(&dn_q3);
         try mlx.check(mlx.mlx_reshape(&dn_q3, q_dn.q, &[_]c_int{ e, k_dim, inter }, 3, s));
-        _ = mlx.mlx_array_free(q_dn.q);
+        own.drop(&q_dn.q);
 
         var dn_s_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(dn_s_t);
+        defer own.drop(&dn_s_t);
         try mlx.check(mlx.mlx_transpose(&dn_s_t, q_dn.s, s));
-        _ = mlx.mlx_array_free(q_dn.s);
+        own.drop(&q_dn.s);
         var dn_s3 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(dn_s3);
+        defer own.drop(&dn_s3);
         try mlx.check(mlx.mlx_reshape(&dn_s3, dn_s_t, &[_]c_int{ e, k_dim, @divExact(inter, 256) }, 3, s));
 
         const ev = [_]Array{ gu_q3, gu_s3, dn_q3, dn_s3 };
@@ -7634,7 +7553,7 @@ const mtp_test_c = struct {
 
         return .{
             .router = router,
-            .routed = .{ .hint8 = .{ .gate_up_q = gu_q3, .gate_up_s = gu_s3, .down_q = dn_q3, .down_s = dn_s3 } },
+            .routed = .{ .hint8 = .{ .gate_up_q = own.take(&gu_q3).unwrap(), .gate_up_s = own.take(&gu_s3).unwrap(), .down_q = own.take(&dn_q3).unwrap(), .down_s = own.take(&dn_s3).unwrap() } },
             .shared_gate = sg,
             .shared_up = su,
             .shared_gate_up = sgu,
@@ -7644,25 +7563,25 @@ const mtp_test_c = struct {
     }
 
     fn makeGdn(seed: u64, s: Stream) !gdn.GdnWeights {
-        const empty_lw: LinearWeight = .{ .bf16 = .{ .ctx = null } };
+        const empty_lw: LinearWeight = .{ .bf16 = .{} };
         var jq = try makeHint8(seed + 1, 12288, 2048, 0.04, s);
         errdefer jq.deinit();
         var jab: LinearWeight = .{ .bf16 = try makeBf16(seed + 2, &[_]c_int{ 2048, 64 }, 0.05, s) };
         errdefer jab.deinit();
         var out_p = try makeHint8(seed + 3, 2048, 4096, 0.04, s);
         errdefer out_p.deinit();
-        const conv1d_w = try makeBf16(seed + 4, &[_]c_int{ 8192, 4, 1 }, 0.05, s);
-        errdefer _ = mlx.mlx_array_free(conv1d_w);
-        const a_log_bf = try makeBf16(seed + 5, &[_]c_int{32}, 0.2, s);
-        errdefer _ = mlx.mlx_array_free(a_log_bf);
+        var conv1d_w = try makeBf16(seed + 4, &[_]c_int{ 8192, 4, 1 }, 0.05, s);
+        defer own.drop(&conv1d_w);
+        var a_log_bf = try makeBf16(seed + 5, &[_]c_int{32}, 0.2, s);
+        defer own.drop(&a_log_bf);
         var a_log = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(a_log);
+        defer own.drop(&a_log);
         try mlx.check(mlx.mlx_astype(&a_log, a_log_bf, .float32, s));
         try mlx.check(mlx.mlx_array_eval(a_log));
-        const dt_bias = try makeBf16(seed + 6, &[_]c_int{32}, 0.1, s);
-        errdefer _ = mlx.mlx_array_free(dt_bias);
-        const norm_w = try makeBf16(seed + 7, &[_]c_int{128}, 0.5, s);
-        errdefer _ = mlx.mlx_array_free(norm_w);
+        var dt_bias = try makeBf16(seed + 6, &[_]c_int{32}, 0.1, s);
+        defer own.drop(&dt_bias);
+        var norm_w = try makeBf16(seed + 7, &[_]c_int{128}, 0.5, s);
+        defer own.drop(&norm_w);
         return .{
             .in_proj_qkv = empty_lw,
             .in_proj_z = empty_lw,
@@ -7671,11 +7590,11 @@ const mtp_test_c = struct {
             .joined_qkvz = jq,
             .joined_ab = jab,
             .out_proj = out_p,
-            .conv1d_w = conv1d_w,
-            .a_log = a_log,
-            .a_log_bf16 = a_log_bf,
-            .dt_bias = dt_bias,
-            .norm_w = norm_w,
+            .conv1d_w = own.take(&conv1d_w).unwrap(),
+            .a_log = own.take(&a_log).unwrap(),
+            .a_log_bf16 = own.take(&a_log_bf).unwrap(),
+            .dt_bias = own.take(&dt_bias).unwrap(),
+            .norm_w = own.take(&norm_w).unwrap(),
         };
     }
 
@@ -7686,19 +7605,19 @@ const mtp_test_c = struct {
         const bsh = mlx.getShape(b);
         try std.testing.expectEqualSlices(c_int, ash, bsh);
         var af = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(af);
+        defer own.drop(&af);
         try mlx.check(mlx.mlx_astype(&af, a, .float32, s));
         var bf = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(bf);
+        defer own.drop(&bf);
         try mlx.check(mlx.mlx_astype(&bf, b, .float32, s));
         var diff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(diff);
+        defer own.drop(&diff);
         try mlx.check(mlx.mlx_subtract(&diff, af, bf, s));
         var adiff = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(adiff);
+        defer own.drop(&adiff);
         try mlx.check(mlx.mlx_abs(&adiff, diff, s));
         var mx = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mx);
+        defer own.drop(&mx);
         try mlx.check(mlx.mlx_max(&mx, adiff, false, s));
         try mlx.check(mlx.mlx_array_eval(mx));
         const ptr = mlx.mlx_array_data_float32(mx).?;
@@ -7764,8 +7683,8 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
     defer gsc.deinit();
     try gdn.ensureScratch(&cfg, &gsc, s);
 
-    const embed_w = try mtp_test_c.makeBf16(0x7001, &[_]c_int{ vocab, 2048 }, 0.25, s);
-    defer _ = mlx.mlx_array_free(embed_w);
+    var embed_w = try mtp_test_c.makeBf16(0x7001, &[_]c_int{ vocab, 2048 }, 0.25, s);
+    defer own.drop(&embed_w);
     var lm_head = try mtp_test_c.makeHint8(0x7002, vocab, 2048, 0.05, s);
     defer lm_head.deinit();
     var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
@@ -7778,7 +7697,7 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
     }
 
     var ones_hidden = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ones_hidden);
+    defer own.drop(&ones_hidden);
     try mlx.check(mlx.mlx_ones(&ones_hidden, &[_]c_int{2048}, 1, .bfloat16, s));
     try mlx.check(mlx.mlx_array_eval(ones_hidden));
 
@@ -7817,26 +7736,30 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
     var ms: MtpSlotState = .{};
     defer ms.deinit();
     const p0: u64 = 12;
-    const hist_k = try mtp_test_c.makeBf16(0x7060, &[_]c_int{ 1, 2, @intCast(p0), 256 }, 0.2, s);
-    defer _ = mlx.mlx_array_free(hist_k);
-    const hist_v = try mtp_test_c.makeBf16(0x7061, &[_]c_int{ 1, 2, @intCast(p0), 256 }, 0.2, s);
-    defer _ = mlx.mlx_array_free(hist_v);
+    var hist_k = try mtp_test_c.makeBf16(0x7060, &[_]c_int{ 1, 2, @intCast(p0), 256 }, 0.2, s);
+    defer own.drop(&hist_k);
+    var hist_v = try mtp_test_c.makeBf16(0x7061, &[_]c_int{ 1, 2, @intCast(p0), 256 }, 0.2, s);
+    defer own.drop(&hist_v);
     try ms.head_kv.appendCommit(hist_k, hist_v, s);
-    const qsa_k = try mtp_test_c.makeBf16(0x7062, &[_]c_int{ 1, @intCast(p0), 128 }, 0.2, s);
-    defer _ = mlx.mlx_array_free(qsa_k);
+    var qsa_k = try mtp_test_c.makeBf16(0x7062, &[_]c_int{ 1, @intCast(p0), 128 }, 0.2, s);
+    defer own.drop(&qsa_k);
     try qsaCommitRawKeys(&cfg, &mw.self_attn, &ms.head_qsa.layer, qsa_k, 0, 0, 1, @intCast(p0), s);
     ms.head_seq_offset = p0;
     ms.head_pos_base = 0;
-    ms.last_stream = try mtp_test_c.makeBf16(0x7063, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
+    {
+        var ls_ms = try mtp_test_c.makeBf16(0x7063, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
+        defer own.drop(&ls_ms);
+        ms.last_stream.set(own.take(&ls_ms));
+    }
     ms.last_pos = p0 - 1;
     ms.has_last_stream = true;
-    try mlx.check(mlx.mlx_array_eval(ms.last_stream));
+    try mlx.check(mlx.mlx_array_eval(ms.last_stream.get()));
 
     var mask_buf: [4096]bool = @splat(false);
     mask_buf[7] = true;
     mask_buf[123] = true;
-    const sm_arr = mlx.mlx_array_new_data(&mask_buf, &[_]c_int{vocab}, 1, .bool_);
-    defer _ = mlx.mlx_array_free(sm_arr);
+    var sm_arr = mlx.mlx_array_new_data(&mask_buf, &[_]c_int{vocab}, 1, .bool_);
+    defer own.drop(&sm_arr);
     const sm_abi: abi.Array = .{ .ctx = sm_arr.ctx };
 
     const Case = struct {
@@ -7856,42 +7779,42 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
     const rd: c_int = @intCast(cfg.rotaryDims());
     for (cases) |tc| {
         const mdl = if (tc.use_q2) &model_q2 else &model_h8;
-        const ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{ .ctx = null }, @intCast(p0), @intCast(tc.max_levels), alloc, 1.0, 1.0);
-        defer _ = mlx.mlx_array_free(ang);
+        var ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{}, @intCast(p0), @intCast(tc.max_levels), alloc, 1.0, 1.0);
+        defer own.drop(&ang);
 
-        var k0_dyn: Array = .{ .ctx = null };
-        var v0_dyn: Array = .{ .ctx = null };
-        var qk0_dyn: Array = .{ .ctx = null };
+        var k0_dyn: Array = .{};
+        var v0_dyn: Array = .{};
+        var qk0_dyn: Array = .{};
         defer {
-            cmm.freeArr(&k0_dyn);
-            cmm.freeArr(&v0_dyn);
-            cmm.freeArr(&qk0_dyn);
+            own.drop(&k0_dyn);
+            own.drop(&v0_dyn);
+            own.drop(&qk0_dyn);
         }
         const t_dyn = try draftTreeImpl(mdl, &mw, &ms, 42, p0, tc.max_levels, tc.widths, sm_abi, &.{}, ang, false, &k0_dyn, &v0_dyn, &qk0_dyn);
 
         const stop_arr = [_]u32{t_dyn.tokens[1]};
         const stops_use: []const u32 = if (tc.with_stop) &stop_arr else &.{};
 
-        var k0_ref: Array = .{ .ctx = null };
-        var v0_ref: Array = .{ .ctx = null };
-        var qk0_ref: Array = .{ .ctx = null };
+        var k0_ref: Array = .{};
+        var v0_ref: Array = .{};
+        var qk0_ref: Array = .{};
         defer {
-            cmm.freeArr(&k0_ref);
-            cmm.freeArr(&v0_ref);
-            cmm.freeArr(&qk0_ref);
+            own.drop(&k0_ref);
+            own.drop(&v0_ref);
+            own.drop(&qk0_ref);
         }
         const t_ref = if (tc.with_stop)
             try draftTreeImpl(mdl, &mw, &ms, 42, p0, tc.max_levels, tc.widths, sm_abi, stops_use, ang, false, &k0_ref, &v0_ref, &qk0_ref)
         else
             t_dyn;
 
-        var k0_st: Array = .{ .ctx = null };
-        var v0_st: Array = .{ .ctx = null };
-        var qk0_st: Array = .{ .ctx = null };
+        var k0_st: Array = .{};
+        var v0_st: Array = .{};
+        var qk0_st: Array = .{};
         defer {
-            cmm.freeArr(&k0_st);
-            cmm.freeArr(&v0_st);
-            cmm.freeArr(&qk0_st);
+            own.drop(&k0_st);
+            own.drop(&v0_st);
+            own.drop(&qk0_st);
         }
         const t_st = try draftTreeImpl(mdl, &mw, &ms, 42, p0, tc.max_levels, tc.widths, sm_abi, stops_use, ang, true, &k0_st, &v0_st, &qk0_st);
 
@@ -7915,40 +7838,44 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
         var ms_qsa: MtpSlotState = .{};
         defer ms_qsa.deinit();
         const pq: u64 = 262;
-        const hk_q = try mtp_test_c.makeBf16(0x7080, &[_]c_int{ 1, 2, @intCast(pq), 256 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(hk_q);
-        const hv_q = try mtp_test_c.makeBf16(0x7081, &[_]c_int{ 1, 2, @intCast(pq), 256 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(hv_q);
+        var hk_q = try mtp_test_c.makeBf16(0x7080, &[_]c_int{ 1, 2, @intCast(pq), 256 }, 0.2, s);
+        defer own.drop(&hk_q);
+        var hv_q = try mtp_test_c.makeBf16(0x7081, &[_]c_int{ 1, 2, @intCast(pq), 256 }, 0.2, s);
+        defer own.drop(&hv_q);
         try ms_qsa.head_kv.appendCommit(hk_q, hv_q, s);
-        const qk_q = try mtp_test_c.makeBf16(0x7082, &[_]c_int{ 1, @intCast(pq), 128 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(qk_q);
+        var qk_q = try mtp_test_c.makeBf16(0x7082, &[_]c_int{ 1, @intCast(pq), 128 }, 0.2, s);
+        defer own.drop(&qk_q);
         try qsaCommitRawKeys(&cfg, &mw.self_attn, &ms_qsa.head_qsa.layer, qk_q, 0, 0, 1, @intCast(pq), s);
         ms_qsa.head_seq_offset = pq;
         ms_qsa.head_pos_base = 0;
-        ms_qsa.last_stream = try mtp_test_c.makeBf16(0x7083, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
+        {
+            var ls_ms_qsa = try mtp_test_c.makeBf16(0x7083, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
+            defer own.drop(&ls_ms_qsa);
+            ms_qsa.last_stream.set(own.take(&ls_ms_qsa));
+        }
         ms_qsa.last_pos = pq - 1;
         ms_qsa.has_last_stream = true;
-        try mlx.check(mlx.mlx_array_eval(ms_qsa.last_stream));
+        try mlx.check(mlx.mlx_array_eval(ms_qsa.last_stream.get()));
 
         for ([_]struct { lvls: u32, w: [8]u32 }{
             .{ .lvls = 2, .w = .{ 2, 2, 0, 0, 0, 0, 0, 0 } },
             .{ .lvls = 3, .w = .{ 2, 3, 2, 0, 0, 0, 0, 0 } },
         }) |qtc| {
-            const ang_q = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{ .ctx = null }, @intCast(pq), @intCast(qtc.lvls), alloc, 1.0, 1.0);
-            defer _ = mlx.mlx_array_free(ang_q);
-            var k0_a: Array = .{ .ctx = null };
-            var v0_a: Array = .{ .ctx = null };
-            var qk0_a: Array = .{ .ctx = null };
-            var k0_b: Array = .{ .ctx = null };
-            var v0_b: Array = .{ .ctx = null };
-            var qk0_b: Array = .{ .ctx = null };
+            var ang_q = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{}, @intCast(pq), @intCast(qtc.lvls), alloc, 1.0, 1.0);
+            defer own.drop(&ang_q);
+            var k0_a: Array = .{};
+            var v0_a: Array = .{};
+            var qk0_a: Array = .{};
+            var k0_b: Array = .{};
+            var v0_b: Array = .{};
+            var qk0_b: Array = .{};
             defer {
-                cmm.freeArr(&k0_a);
-                cmm.freeArr(&v0_a);
-                cmm.freeArr(&qk0_a);
-                cmm.freeArr(&k0_b);
-                cmm.freeArr(&v0_b);
-                cmm.freeArr(&qk0_b);
+                own.drop(&k0_a);
+                own.drop(&v0_a);
+                own.drop(&qk0_a);
+                own.drop(&k0_b);
+                own.drop(&v0_b);
+                own.drop(&qk0_b);
             }
             const ta = try draftTreeImpl(&model_q2, &mw, &ms_qsa, 42, pq, qtc.lvls, qtc.w, sm_abi, &.{}, ang_q, false, &k0_a, &v0_a, &qk0_a);
             const tb = try draftTreeImpl(&model_q2, &mw, &ms_qsa, 42, pq, qtc.lvls, qtc.w, sm_abi, &.{}, ang_q, true, &k0_b, &v0_b, &qk0_b);
@@ -7968,32 +7895,32 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
         .{ .lvls = 2, .w = .{ 2, 2, 0, 0, 0, 0, 0, 0 } },
         .{ .lvls = 3, .w = .{ 2, 3, 2, 0, 0, 0, 0, 0 } },
     }) |bm| {
-        const ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{ .ctx = null }, @intCast(p0), @intCast(bm.lvls), alloc, 1.0, 1.0);
-        defer _ = mlx.mlx_array_free(ang);
+        var ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{}, @intCast(p0), @intCast(bm.lvls), alloc, 1.0, 1.0);
+        defer own.drop(&ang);
         try mlx.check(mlx.mlx_array_eval(ang));
 
         // Warmup
         for ([_]bool{ false, true }) |st| {
-            var k0: Array = .{ .ctx = null };
-            var v0: Array = .{ .ctx = null };
-            var qk0: Array = .{ .ctx = null };
+            var k0: Array = .{};
+            var v0: Array = .{};
+            var qk0: Array = .{};
             defer {
-                cmm.freeArr(&k0);
-                cmm.freeArr(&v0);
-                cmm.freeArr(&qk0);
+                own.drop(&k0);
+                own.drop(&v0);
+                own.drop(&qk0);
             }
             _ = try draftTreeImpl(&model_q2, &mw, &ms, 42, p0, bm.lvls, bm.w, sm_abi, &.{}, ang, st, &k0, &v0, &qk0);
         }
 
         const t_noang0 = mtpProfNowNs();
         for (0..iters) |_| {
-            var k0: Array = .{ .ctx = null };
-            var v0: Array = .{ .ctx = null };
-            var qk0: Array = .{ .ctx = null };
+            var k0: Array = .{};
+            var v0: Array = .{};
+            var qk0: Array = .{};
             defer {
-                cmm.freeArr(&k0);
-                cmm.freeArr(&v0);
-                cmm.freeArr(&qk0);
+                own.drop(&k0);
+                own.drop(&v0);
+                own.drop(&qk0);
             }
             _ = try draftTreeImpl(&model_q2, &mw, &ms, 42, p0, bm.lvls, bm.w, sm_abi, &.{}, null, false, &k0, &v0, &qk0);
         }
@@ -8001,13 +7928,13 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
 
         const t_dyn0 = mtpProfNowNs();
         for (0..iters) |_| {
-            var k0: Array = .{ .ctx = null };
-            var v0: Array = .{ .ctx = null };
-            var qk0: Array = .{ .ctx = null };
+            var k0: Array = .{};
+            var v0: Array = .{};
+            var qk0: Array = .{};
             defer {
-                cmm.freeArr(&k0);
-                cmm.freeArr(&v0);
-                cmm.freeArr(&qk0);
+                own.drop(&k0);
+                own.drop(&v0);
+                own.drop(&qk0);
             }
             _ = try draftTreeImpl(&model_q2, &mw, &ms, 42, p0, bm.lvls, bm.w, sm_abi, &.{}, ang, false, &k0, &v0, &qk0);
         }
@@ -8015,13 +7942,13 @@ test "gpu-q4h8: draftTree static-chain parity and timing (TREE_STATIC=1 vs TREE_
 
         const t_st0 = mtpProfNowNs();
         for (0..iters) |_| {
-            var k0: Array = .{ .ctx = null };
-            var v0: Array = .{ .ctx = null };
-            var qk0: Array = .{ .ctx = null };
+            var k0: Array = .{};
+            var v0: Array = .{};
+            var qk0: Array = .{};
             defer {
-                cmm.freeArr(&k0);
-                cmm.freeArr(&v0);
-                cmm.freeArr(&qk0);
+                own.drop(&k0);
+                own.drop(&v0);
+                own.drop(&qk0);
             }
             _ = try draftTreeImpl(&model_q2, &mw, &ms, 42, p0, bm.lvls, bm.w, sm_abi, &.{}, ang, true, &k0, &v0, &qk0);
         }
@@ -8068,8 +7995,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
     defer gsc.deinit();
     try gdn.ensureScratch(&cfg, &gsc, s);
 
-    const embed_w = try mtp_test_c.makeBf16(0x8001, &[_]c_int{ vocab, 2048 }, 0.25, s);
-    defer _ = mlx.mlx_array_free(embed_w);
+    var embed_w = try mtp_test_c.makeBf16(0x8001, &[_]c_int{ vocab, 2048 }, 0.25, s);
+    defer own.drop(&embed_w);
     var lm_head = try mtp_test_c.makeHint8(0x8002, vocab, 2048, 0.05, s);
     defer lm_head.deinit();
     var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
@@ -8082,7 +8009,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
     }
 
     var ones_hidden = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ones_hidden);
+    defer own.drop(&ones_hidden);
     try mlx.check(mlx.mlx_ones(&ones_hidden, &[_]c_int{2048}, 1, .bfloat16, s));
     try mlx.check(mlx.mlx_array_eval(ones_hidden));
 
@@ -8161,14 +8088,14 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             return switch (slot) {
                 .conv => .{ .ctx = self.conv.ctx },
                 .ssm => .{ .ctx = self.ssm.ctx },
-                else => .{ .ctx = null },
+                else => .{},
             };
         }
         fn setStateFn(_: abi.Handle, _: u32, _: abi.StateSlot, _: abi.Array) callconv(.c) abi.Verdict {
             return abi.Verdict.ok;
         }
         fn stateRowsFn(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Stream) callconv(.c) abi.Array {
-            return .{ .ctx = null };
+            return .{};
         }
         fn setStateRowsFn(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Array, _: abi.Stream) callconv(.c) abi.Verdict {
             return abi.Verdict.ok;
@@ -8183,10 +8110,10 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         .len_val = @intCast(p0),
     };
     defer {
-        _ = mlx.mlx_array_free(mc.kv_k);
-        _ = mlx.mlx_array_free(mc.kv_v);
-        _ = mlx.mlx_array_free(mc.conv);
-        _ = mlx.mlx_array_free(mc.ssm);
+        own.drop(&mc.kv_k);
+        own.drop(&mc.kv_v);
+        own.drop(&mc.conv);
+        own.drop(&mc.ssm);
     }
     const cache_ops: abi.CacheOps = .{
         .len = &MockCache.lenFn,
@@ -8208,8 +8135,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
     tree_branch.finalize();
 
     const rd: c_int = @intCast(cfg.rotaryDims());
-    const pre_ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{ .ctx = null }, p0, 3, alloc, 1.0, 1.0);
-    defer _ = mlx.mlx_array_free(pre_ang);
+    var pre_ang = try qk_norm_rope.ropeAngleRows(s, rd, .{ .value = cfg.rope_theta, .has_value = true }, .{}, p0, 3, alloc, 1.0, 1.0);
+    defer own.drop(&pre_ang);
     try mlx.check(mlx.mlx_array_eval(pre_ang));
 
     const prev_kick = g_verify_eval_kick.load(.monotonic);
@@ -8232,13 +8159,13 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             {
                 var cap = try VerifyCapture.init(alloc, 30, 10);
                 defer cap.deinit();
-                var lo: Array = .{ .ctx = null };
-                var so: Array = .{ .ctx = null };
+                var lo: Array = .{};
+                var so: Array = .{};
                 defer {
-                    cmm.freeArr(&lo);
-                    cmm.freeArr(&so);
+                    own.drop(&lo);
+                    own.drop(&so);
                 }
-                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &shape_tc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cap, &lo, &so);
+                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &shape_tc.t, p0, true, .{}, pre_ang, null, &cap, &lo, &so);
                 try mlx.check(mlx.mlx_array_eval(lo));
             }
 
@@ -8248,15 +8175,15 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             for (0..iters) |_| {
                 var cap = try VerifyCapture.init(alloc, 30, 10);
                 defer cap.deinit();
-                var lo: Array = .{ .ctx = null };
-                var so: Array = .{ .ctx = null };
+                var lo: Array = .{};
+                var so: Array = .{};
                 defer {
-                    cmm.freeArr(&lo);
-                    cmm.freeArr(&so);
+                    own.drop(&lo);
+                    own.drop(&so);
                 }
                 const ru0 = std.posix.getrusage(0);
                 const t0 = mtpProfNowNs();
-                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &shape_tc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cap, &lo, &so);
+                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &shape_tc.t, p0, true, .{}, pre_ang, null, &cap, &lo, &so);
                 const t1 = mtpProfNowNs();
                 try mlx.check(mlx.mlx_array_eval(lo));
                 const t2 = mtpProfNowNs();
@@ -8290,25 +8217,25 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         }) |ptc| {
             var cap_f = try VerifyCapture.init(alloc, 30, 10);
             defer cap_f.deinit();
-            var lo_f: Array = .{ .ctx = null };
-            var so_f: Array = .{ .ctx = null };
+            var lo_f: Array = .{};
+            var so_f: Array = .{};
             defer {
-                cmm.freeArr(&lo_f);
-                cmm.freeArr(&so_f);
+                own.drop(&lo_f);
+                own.drop(&so_f);
             }
             g_force_gdn_rotab_strided_for_test = false;
-            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cap_f, &lo_f, &so_f);
+            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{}, pre_ang, null, &cap_f, &lo_f, &so_f);
 
             var cap_r = try VerifyCapture.init(alloc, 30, 10);
             defer cap_r.deinit();
-            var lo_r: Array = .{ .ctx = null };
-            var so_r: Array = .{ .ctx = null };
+            var lo_r: Array = .{};
+            var so_r: Array = .{};
             defer {
-                cmm.freeArr(&lo_r);
-                cmm.freeArr(&so_r);
+                own.drop(&lo_r);
+                own.drop(&so_r);
             }
             g_force_gdn_rotab_strided_for_test = true;
-            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cap_r, &lo_r, &so_r);
+            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{}, pre_ang, null, &cap_r, &lo_r, &so_r);
 
             try mtp_test_c.expectArrClose(so_r, so_f, 1e-2, s);
             try mtp_test_c.expectArrClose(lo_r, lo_f, 0.0, s);
@@ -8318,29 +8245,29 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             for (0..4) |_| {
                 var cf = try VerifyCapture.init(alloc, 30, 10);
                 defer cf.deinit();
-                var lf: Array = .{ .ctx = null };
-                var sf: Array = .{ .ctx = null };
+                var lf: Array = .{};
+                var sf: Array = .{};
                 defer {
-                    cmm.freeArr(&lf);
-                    cmm.freeArr(&sf);
+                    own.drop(&lf);
+                    own.drop(&sf);
                 }
                 g_force_gdn_rotab_strided_for_test = false;
                 const tf0 = mtpProfNowNs();
-                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cf, &lf, &sf);
+                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{}, pre_ang, null, &cf, &lf, &sf);
                 try mlx.check(mlx.mlx_array_eval(lf));
                 sum_f_ns += mtpProfNowNs() - tf0;
 
                 var cr = try VerifyCapture.init(alloc, 30, 10);
                 defer cr.deinit();
-                var lr: Array = .{ .ctx = null };
-                var sr: Array = .{ .ctx = null };
+                var lr: Array = .{};
+                var sr: Array = .{};
                 defer {
-                    cmm.freeArr(&lr);
-                    cmm.freeArr(&sr);
+                    own.drop(&lr);
+                    own.drop(&sr);
                 }
                 g_force_gdn_rotab_strided_for_test = true;
                 const tr0 = mtpProfNowNs();
-                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{ .ctx = null }, pre_ang, null, &cr, &lr, &sr);
+                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &ptc.t, p0, true, .{}, pre_ang, null, &cr, &lr, &sr);
                 try mlx.check(mlx.mlx_array_eval(lr));
                 sum_r_ns += mtpProfNowNs() - tr0;
             }
@@ -8364,25 +8291,25 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         for ([_]TreeSpec{ tree_lin, tree_branch }) |pt| {
             var c_on = try VerifyCapture.init(alloc, 30, 10);
             defer c_on.deinit();
-            var l_on: Array = .{ .ctx = null };
-            var s_on: Array = .{ .ctx = null };
+            var l_on: Array = .{};
+            var s_on: Array = .{};
             defer {
-                cmm.freeArr(&l_on);
-                cmm.freeArr(&s_on);
+                own.drop(&l_on);
+                own.drop(&s_on);
             }
             g_attn_joined_fast_flag.store(2, .monotonic);
-            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{ .ctx = null }, pre_ang, null, &c_on, &l_on, &s_on);
+            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{}, pre_ang, null, &c_on, &l_on, &s_on);
 
             var c_off = try VerifyCapture.init(alloc, 30, 10);
             defer c_off.deinit();
-            var l_off: Array = .{ .ctx = null };
-            var s_off: Array = .{ .ctx = null };
+            var l_off: Array = .{};
+            var s_off: Array = .{};
             defer {
-                cmm.freeArr(&l_off);
-                cmm.freeArr(&s_off);
+                own.drop(&l_off);
+                own.drop(&s_off);
             }
             g_attn_joined_fast_flag.store(1, .monotonic);
-            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{ .ctx = null }, pre_ang, null, &c_off, &l_off, &s_off);
+            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{}, pre_ang, null, &c_off, &l_off, &s_off);
 
             try mtp_test_c.expectArrClose(l_off, l_on, 2e-2, s);
             try mtp_test_c.expectArrClose(s_off, s_on, 1e-2, s);
@@ -8407,37 +8334,37 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             const evalStats = struct {
                 fn run(a: Array, b: Array, st: Stream) !struct { max_d: f32, cos: f64 } {
                     var af = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(af);
+                    defer own.drop(&af);
                     try mlx.check(mlx.mlx_astype(&af, a, .float32, st));
                     var bf = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(bf);
+                    defer own.drop(&bf);
                     try mlx.check(mlx.mlx_astype(&bf, b, .float32, st));
                     var diff = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(diff);
+                    defer own.drop(&diff);
                     try mlx.check(mlx.mlx_subtract(&diff, af, bf, st));
                     var ad = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ad);
+                    defer own.drop(&ad);
                     try mlx.check(mlx.mlx_abs(&ad, diff, st));
                     var mx = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(mx);
+                    defer own.drop(&mx);
                     try mlx.check(mlx.mlx_max(&mx, ad, false, st));
                     var ab = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ab);
+                    defer own.drop(&ab);
                     try mlx.check(mlx.mlx_multiply(&ab, af, bf, st));
                     var aa = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(aa);
+                    defer own.drop(&aa);
                     try mlx.check(mlx.mlx_multiply(&aa, af, af, st));
                     var bb = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(bb);
+                    defer own.drop(&bb);
                     try mlx.check(mlx.mlx_multiply(&bb, bf, bf, st));
                     var sab = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(sab);
+                    defer own.drop(&sab);
                     try mlx.check(mlx.mlx_sum(&sab, ab, false, st));
                     var saa = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(saa);
+                    defer own.drop(&saa);
                     try mlx.check(mlx.mlx_sum(&saa, aa, false, st));
                     var sbb = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(sbb);
+                    defer own.drop(&sbb);
                     try mlx.check(mlx.mlx_sum(&sbb, bb, false, st));
                     const evs = [_]Array{ mx, sab, saa, sbb };
                     const evv = mlx.mlx_vector_array_new_data(&evs, evs.len);
@@ -8453,17 +8380,17 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
 
             var c_off = try VerifyCapture.init(alloc, 30, 10);
             defer c_off.deinit();
-            var l_off: Array = .{ .ctx = null };
-            var s_off: Array = .{ .ctx = null };
+            var l_off: Array = .{};
+            var s_off: Array = .{};
             defer {
-                cmm.freeArr(&l_off);
-                cmm.freeArr(&s_off);
+                own.drop(&l_off);
+                own.drop(&s_off);
             }
             g_gdn_verify_superfuse_flag.store(1, .monotonic);
             _ = gdn.setDecode1DispOverrideForTest(2);
             _ = h8m.setFusedRouterOverrideForTest(1);
             _ = h8m.setS1ReuseRotOverrideForTest(1);
-            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{ .ctx = null }, pre_ang, null, &c_off, &l_off, &s_off);
+            try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{}, pre_ang, null, &c_off, &l_off, &s_off);
 
             const cases = [_]struct { name: []const u8, gdn: u8, gdn_1d: u8, rt: u8, s1: u8 }{
                 .{ .name = "router", .gdn = 1, .gdn_1d = 2, .rt = 2, .s1 = 1 },
@@ -8473,29 +8400,29 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
                 .{ .name = "default_on", .gdn = 2, .gdn_1d = 1, .rt = 2, .s1 = 1 },
             };
             var tok_off = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(tok_off);
+            defer own.drop(&tok_off);
             try mlx.check(mlx.mlx_argmax_axis(&tok_off, l_off, -1, false, s));
             try mlx.check(mlx.mlx_array_eval(tok_off));
             const tf_pt = mlx.mlx_array_data_uint32(tok_off).?;
             for (cases) |tc_p| {
                 var c_on = try VerifyCapture.init(alloc, 30, 10);
                 defer c_on.deinit();
-                var l_on: Array = .{ .ctx = null };
-                var s_on: Array = .{ .ctx = null };
+                var l_on: Array = .{};
+                var s_on: Array = .{};
                 defer {
-                    cmm.freeArr(&l_on);
-                    cmm.freeArr(&s_on);
+                    own.drop(&l_on);
+                    own.drop(&s_on);
                 }
                 g_gdn_verify_superfuse_flag.store(tc_p.gdn, .monotonic);
                 _ = gdn.setDecode1DispOverrideForTest(tc_p.gdn_1d);
                 _ = h8m.setFusedRouterOverrideForTest(tc_p.rt);
                 _ = h8m.setS1ReuseRotOverrideForTest(tc_p.s1);
-                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{ .ctx = null }, pre_ang, null, &c_on, &l_on, &s_on);
+                try trunkVerifyForward(&mdl, &trunk_slot, &cache_ops, &mc, &pt, p0, false, .{}, pre_ang, null, &c_on, &l_on, &s_on);
 
                 const ls = try evalStats(l_off, l_on, s);
                 const ss = try evalStats(s_off, s_on, s);
                 var tok_on = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(tok_on);
+                defer own.drop(&tok_on);
                 try mlx.check(mlx.mlx_argmax_axis(&tok_on, l_on, -1, false, s));
                 try mlx.check(mlx.mlx_array_eval(tok_on));
                 const tn_pt = mlx.mlx_array_data_uint32(tok_on).?;
@@ -8536,8 +8463,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             .mixer = mix_hc,
         };
         defer {
-            _ = mlx.mlx_array_free(mw_head.pre_norm_emb);
-            _ = mlx.mlx_array_free(mw_head.pre_norm_hid);
+            own.drop(&mw_head.pre_norm_emb);
+            own.drop(&mw_head.pre_norm_hid);
             mw_head.fc_emb.deinit();
             mw_head.fc_hid.deinit();
         }
@@ -8558,14 +8485,14 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         g_verify_eval_kick.store(8, .monotonic);
         g_verify_eval_every.store(0, .monotonic);
 
-        const base_last = try mtp_test_c.makeBf16(0x8105, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(base_last);
-        const base_hk = try mtp_test_c.makeBf16(0x8106, &[_]c_int{ 1, 2, p0, 256 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(base_hk);
-        const base_hv = try mtp_test_c.makeBf16(0x8107, &[_]c_int{ 1, 2, p0, 256 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(base_hv);
-        const base_qk = try mtp_test_c.makeBf16(0x8108, &[_]c_int{ 1, p0, 128 }, 0.2, s);
-        defer _ = mlx.mlx_array_free(base_qk);
+        var base_last = try mtp_test_c.makeBf16(0x8105, &[_]c_int{ 1, 1, 8192 }, 0.2, s);
+        defer own.drop(&base_last);
+        var base_hk = try mtp_test_c.makeBf16(0x8106, &[_]c_int{ 1, 2, p0, 256 }, 0.2, s);
+        defer own.drop(&base_hk);
+        var base_hv = try mtp_test_c.makeBf16(0x8107, &[_]c_int{ 1, 2, p0, 256 }, 0.2, s);
+        defer own.drop(&base_hv);
+        var base_qk = try mtp_test_c.makeBf16(0x8108, &[_]c_int{ 1, p0, 128 }, 0.2, s);
+        defer own.drop(&base_qk);
 
         var tok_in = [_]u32{42};
         var pos_in = [_]u32{@intCast(p0)};
@@ -8586,7 +8513,11 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         try qsaCommitRawKeys(&cfg, &mw_head.self_attn, &ms_sync.head_qsa.layer, base_qk, 0, 0, 1, p0, s);
         ms_sync.head_seq_offset = @intCast(p0);
         ms_sync.head_pos_base = 0;
-        ms_sync.last_stream = try cmm.cloneArr(base_last);
+        {
+            var ls_ms_sync = try cmm.cloneArr(base_last);
+            defer own.drop(&ls_ms_sync);
+            ms_sync.last_stream.set(own.take(&ls_ms_sync));
+        }
         ms_sync.last_pos = @intCast(p0 - 1);
         ms_sync.has_last_stream = true;
 
@@ -8596,7 +8527,11 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         try qsaCommitRawKeys(&cfg, &mw_head.self_attn, &ms_lazy.head_qsa.layer, base_qk, 0, 0, 1, p0, s);
         ms_lazy.head_seq_offset = @intCast(p0);
         ms_lazy.head_pos_base = 0;
-        ms_lazy.last_stream = try cmm.cloneArr(base_last);
+        {
+            var ls_ms_lazy = try cmm.cloneArr(base_last);
+            defer own.drop(&ls_ms_lazy);
+            ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+        }
         ms_lazy.last_pos = @intCast(p0 - 1);
         ms_lazy.has_last_stream = true;
 
@@ -8623,7 +8558,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         try std.testing.expectEqual(out_sync.round.position, out_lazy.round.position);
         try std.testing.expectEqualSlices(u32, out_sync.round.tokens[0..out_sync.round.n], out_lazy.round.tokens[0..out_lazy.round.n]);
         try std.testing.expectEqual(ms_sync.head_kv.len, ms_lazy.head_kv.len);
-        try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 1e-4, s);
+        try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 1e-4, s);
 
         // Verify headNormRot + attnPrepFromJoined ON vs OFF parity across draftStep.
         {
@@ -8635,8 +8570,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             }
             ms_lazy.last_pos = @intCast(p0 - 1);
             try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_lazy.last_stream);
-            ms_lazy.last_stream = try cmm.cloneArr(base_last);
+            ms_lazy.last_stream.deinit();
+            {
+                var ls_ms_lazy = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_lazy);
+                ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+            }
             var out_ref_hnr: abi.ForwardOut = .{};
             g_force_sync_draft_for_test = false;
             g_head_norm_rot_flag.store(1, .monotonic);
@@ -8646,7 +8585,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             try std.testing.expectEqual(out_sync.round.accepted, out_ref_hnr.round.accepted);
             try std.testing.expectEqual(out_sync.round.next_token, out_ref_hnr.round.next_token);
             try std.testing.expectEqualSlices(u32, out_sync.round.tokens[0..out_sync.round.n], out_ref_hnr.round.tokens[0..out_ref_hnr.round.n]);
-            try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 2e-2, s);
+            try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 2e-2, s);
         }
 
         // Verify Wave 63D fusions ON vs OFF exact draft/verify token match across draftStep.
@@ -8661,8 +8600,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             }
             ms_lazy.last_pos = @intCast(p0 - 1);
             try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_lazy.last_stream);
-            ms_lazy.last_stream = try cmm.cloneArr(base_last);
+            ms_lazy.last_stream.deinit();
+            {
+                var ls_ms_lazy = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_lazy);
+                ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+            }
             var out_ref_w63: abi.ForwardOut = .{};
             g_force_sync_draft_for_test = false;
             g_gdn_verify_superfuse_flag.store(1, .monotonic);
@@ -8671,7 +8614,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             try std.testing.expectEqual(out_sync.round.accepted, out_ref_w63.round.accepted);
             try std.testing.expectEqual(out_sync.round.next_token, out_ref_w63.round.next_token);
             try std.testing.expectEqualSlices(u32, out_sync.round.tokens[0..out_sync.round.n], out_ref_w63.round.tokens[0..out_ref_w63.round.n]);
-            try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 2e-2, s);
+            try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 2e-2, s);
         }
 
         // Also test stop_ids early stop parity by stopping on the first drafted token.
@@ -8683,10 +8626,18 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         ms_lazy.last_pos = @intCast(p0 - 1);
         try ms_sync.restoreHead(@intCast(p0), &qsa_snap0);
         try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-        cmm.freeArr(&ms_sync.last_stream);
-        cmm.freeArr(&ms_lazy.last_stream);
-        ms_sync.last_stream = try cmm.cloneArr(base_last);
-        ms_lazy.last_stream = try cmm.cloneArr(base_last);
+        ms_sync.last_stream.deinit();
+        ms_lazy.last_stream.deinit();
+        {
+            var ls_ms_sync = try cmm.cloneArr(base_last);
+            defer own.drop(&ls_ms_sync);
+            ms_sync.last_stream.set(own.take(&ls_ms_sync));
+        }
+        {
+            var ls_ms_lazy = try cmm.cloneArr(base_last);
+            defer own.drop(&ls_ms_lazy);
+            ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+        }
 
         var out_stop_sync: abi.ForwardOut = .{};
         g_force_sync_draft_for_test = true;
@@ -8701,7 +8652,7 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         try std.testing.expectEqual(out_stop_sync.round.next_token, out_stop_lazy.round.next_token);
         try std.testing.expectEqual(out_stop_sync.round.position, out_stop_lazy.round.position);
         try std.testing.expectEqualSlices(u32, out_stop_sync.round.tokens[0..out_stop_sync.round.n], out_stop_lazy.round.tokens[0..out_stop_lazy.round.n]);
-        try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 1e-4, s);
+        try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 1e-4, s);
 
         // Quick 4-iter A/B timing of draftStep (sync vs pipelined lazy)
         f_base.stop_ids = .{};
@@ -8710,8 +8661,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
         for (0..4) |_| {
             ms_sync.last_pos = @intCast(p0 - 1);
             try ms_sync.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_sync.last_stream);
-            ms_sync.last_stream = try cmm.cloneArr(base_last);
+            ms_sync.last_stream.deinit();
+            {
+                var ls_ms_sync = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_sync);
+                ms_sync.last_stream.set(own.take(&ls_ms_sync));
+            }
             const t0 = mtpProfNowNs();
             g_force_sync_draft_for_test = true;
             try draftStep(&mdl, &mw_head, &ts_sync, &ms_sync, &f_base, &out_sync);
@@ -8719,8 +8674,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
 
             ms_lazy.last_pos = @intCast(p0 - 1);
             try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_lazy.last_stream);
-            ms_lazy.last_stream = try cmm.cloneArr(base_last);
+            ms_lazy.last_stream.deinit();
+            {
+                var ls_ms_lazy = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_lazy);
+                ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+            }
             const t1 = mtpProfNowNs();
             g_force_sync_draft_for_test = false;
             try draftStep(&mdl, &mw_head, &ts_lazy, &ms_lazy, &f_base, &out_lazy);
@@ -8763,8 +8722,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
 
             const emb_c: c_int = @intCast(nh * ple_dim);
             var pw_l1: ple.PleWeights = .{
-                .key_proj = .{ .bf16 = .{ .ctx = null } },
-                .value_proj = .{ .bf16 = .{ .ctx = null } },
+                .key_proj = .{ .bf16 = .{} },
+                .value_proj = .{ .bf16 = .{} },
                 .joined_kv = try mtp_test_c.makeHint8(0x8201, 5 * 2048, emb_c, 0.03, s),
                 .norm_key = try mtp_test_c.makeBf16(0x8202, &[_]c_int{ 4, 2048 }, 0.4, s),
                 .norm_query = try mtp_test_c.makeBf16(0x8203, &[_]c_int{ 4, 2048 }, 0.4, s),
@@ -8790,8 +8749,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             mdl.config = &cfg_ple;
             defer mdl.config = &cfg;
 
-            const ple_init_conv = try mtp_test_c.makeBf16(0x8206, &[_]c_int{ 1, 6, 8192 }, 0.2, s);
-            defer _ = mlx.mlx_array_free(ple_init_conv);
+            var ple_init_conv = try mtp_test_c.makeBf16(0x8206, &[_]c_int{ 1, 6, 8192 }, 0.2, s);
+            defer own.drop(&ple_init_conv);
 
             const resetPlePair = struct {
                 fn run(ts_a: *model_mod.SlotState, ts_b: *model_mod.SlotState, init_c: Array) !void {
@@ -8801,8 +8760,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
                     ts_b.ple_state.prev = .{ 11, 22, 0, 0, 0, 0, 0, 0 };
                     ts_a.ple_state.prev_valid = true;
                     ts_b.ple_state.prev_valid = true;
-                    ts_a.ple_state.conv_state = try cmm.cloneArr(init_c);
-                    ts_b.ple_state.conv_state = try cmm.cloneArr(init_c);
+                    var init_a = try cmm.cloneArr(init_c);
+                    defer own.drop(&init_a);
+                    var init_b = try cmm.cloneArr(init_c);
+                    defer own.drop(&init_b);
+                    ts_a.ple_state.conv_state.set(own.take(&init_a));
+                    ts_b.ple_state.conv_state.set(own.take(&init_b));
                 }
             }.run;
 
@@ -8813,10 +8776,18 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             ms_lazy.last_pos = @intCast(p0 - 1);
             try ms_sync.restoreHead(@intCast(p0), &qsa_snap0);
             try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_sync.last_stream);
-            cmm.freeArr(&ms_lazy.last_stream);
-            ms_sync.last_stream = try cmm.cloneArr(base_last);
-            ms_lazy.last_stream = try cmm.cloneArr(base_last);
+            ms_sync.last_stream.deinit();
+            ms_lazy.last_stream.deinit();
+            {
+                var ls_ms_sync = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_sync);
+                ms_sync.last_stream.set(own.take(&ls_ms_sync));
+            }
+            {
+                var ls_ms_lazy = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_lazy);
+                ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+            }
 
             g_force_sync_draft_for_test = true;
             try draftStep(&mdl, &mw_head, &ts_sync, &ms_sync, &f_base, &out_sync);
@@ -8829,8 +8800,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             try std.testing.expectEqual(out_sync.round.position, out_lazy.round.position);
             try std.testing.expectEqualSlices(u32, out_sync.round.tokens[0..out_sync.round.n], out_lazy.round.tokens[0..out_lazy.round.n]);
             try std.testing.expectEqualSlices(u32, ts_sync.ple_state.prev[0..2], ts_lazy.ple_state.prev[0..2]);
-            try mtp_test_c.expectArrClose(ts_sync.ple_state.conv_state, ts_lazy.ple_state.conv_state, 1e-4, s);
-            try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 1e-4, s);
+            try mtp_test_c.expectArrClose(ts_sync.ple_state.conv_state.get(), ts_lazy.ple_state.conv_state.get(), 1e-4, s);
+            try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 1e-4, s);
 
             // Stop-token hit PLE parity (verifies commitRound PLE state_len when open.tree.len is trimmed!)
             var ple_stop_buf = [_]u32{out_sync.round.next_token};
@@ -8841,10 +8812,18 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             ms_lazy.last_pos = @intCast(p0 - 1);
             try ms_sync.restoreHead(@intCast(p0), &qsa_snap0);
             try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-            cmm.freeArr(&ms_sync.last_stream);
-            cmm.freeArr(&ms_lazy.last_stream);
-            ms_sync.last_stream = try cmm.cloneArr(base_last);
-            ms_lazy.last_stream = try cmm.cloneArr(base_last);
+            ms_sync.last_stream.deinit();
+            ms_lazy.last_stream.deinit();
+            {
+                var ls_ms_sync = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_sync);
+                ms_sync.last_stream.set(own.take(&ls_ms_sync));
+            }
+            {
+                var ls_ms_lazy = try cmm.cloneArr(base_last);
+                defer own.drop(&ls_ms_lazy);
+                ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+            }
 
             g_force_sync_draft_for_test = true;
             try draftStep(&mdl, &mw_head, &ts_sync, &ms_sync, &f_base, &out_stop_sync);
@@ -8857,8 +8836,8 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
             try std.testing.expectEqual(out_stop_sync.round.position, out_stop_lazy.round.position);
             try std.testing.expectEqualSlices(u32, out_stop_sync.round.tokens[0..out_stop_sync.round.n], out_stop_lazy.round.tokens[0..out_stop_lazy.round.n]);
             try std.testing.expectEqualSlices(u32, ts_sync.ple_state.prev[0..2], ts_lazy.ple_state.prev[0..2]);
-            try mtp_test_c.expectArrClose(ts_sync.ple_state.conv_state, ts_lazy.ple_state.conv_state, 1e-4, s);
-            try mtp_test_c.expectArrClose(ms_sync.last_stream, ms_lazy.last_stream, 1e-4, s);
+            try mtp_test_c.expectArrClose(ts_sync.ple_state.conv_state.get(), ts_lazy.ple_state.conv_state.get(), 1e-4, s);
+            try mtp_test_c.expectArrClose(ms_sync.last_stream.get(), ms_lazy.last_stream.get(), 1e-4, s);
 
             // 4-iter A/B timing with PLE
             f_base.stop_ids = .{};
@@ -8868,8 +8847,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
                 try resetPlePair(&ts_sync, &ts_lazy, ple_init_conv);
                 ms_sync.last_pos = @intCast(p0 - 1);
                 try ms_sync.restoreHead(@intCast(p0), &qsa_snap0);
-                cmm.freeArr(&ms_sync.last_stream);
-                ms_sync.last_stream = try cmm.cloneArr(base_last);
+                ms_sync.last_stream.deinit();
+                {
+                    var ls_ms_sync = try cmm.cloneArr(base_last);
+                    defer own.drop(&ls_ms_sync);
+                    ms_sync.last_stream.set(own.take(&ls_ms_sync));
+                }
                 const tp0 = mtpProfNowNs();
                 g_force_sync_draft_for_test = true;
                 try draftStep(&mdl, &mw_head, &ts_sync, &ms_sync, &f_base, &out_sync);
@@ -8877,8 +8860,12 @@ test "gpu-q4h8: trunkVerifyForward 40-layer build and verifyEvalKick benchmark" 
 
                 ms_lazy.last_pos = @intCast(p0 - 1);
                 try ms_lazy.restoreHead(@intCast(p0), &qsa_snap0);
-                cmm.freeArr(&ms_lazy.last_stream);
-                ms_lazy.last_stream = try cmm.cloneArr(base_last);
+                ms_lazy.last_stream.deinit();
+                {
+                    var ls_ms_lazy = try cmm.cloneArr(base_last);
+                    defer own.drop(&ls_ms_lazy);
+                    ms_lazy.last_stream.set(own.take(&ls_ms_lazy));
+                }
                 const tp1 = mtpProfNowNs();
                 g_force_sync_draft_for_test = false;
                 try draftStep(&mdl, &mw_head, &ts_lazy, &ms_lazy, &f_base, &out_lazy);
@@ -8905,24 +8892,24 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
     const c_dim: c_int = 2 * hk * dk + hv * dv;
     const qs: c_int = c_dim + hv * dv;
 
-    const conv_in = try mtp_test_c.makeBf16(0x9001, &[_]c_int{ 1, 3, c_dim }, 0.1, s);
-    defer _ = mlx.mlx_array_free(conv_in);
-    const ssm_in = try mtp_test_c.makeBf16(0x9002, &[_]c_int{ 1, hv, dv, dk }, 0.05, s);
-    defer _ = mlx.mlx_array_free(ssm_in);
-    const conv_w = try mtp_test_c.makeBf16(0x9003, &[_]c_int{ c_dim, 4, 1 }, 0.1, s);
-    defer _ = mlx.mlx_array_free(conv_w);
-    const a_log = try mtp_test_c.makeBf16(0x9004, &[_]c_int{hv}, 0.2, s);
-    defer _ = mlx.mlx_array_free(a_log);
-    const dt_bias = try mtp_test_c.makeBf16(0x9005, &[_]c_int{hv}, 0.1, s);
-    defer _ = mlx.mlx_array_free(dt_bias);
-    const norm_w = try mtp_test_c.makeBf16(0x9006, &[_]c_int{dv}, 0.5, s);
-    defer _ = mlx.mlx_array_free(norm_w);
-    const w_ab = try mtp_test_c.makeBf16(0x9007, &[_]c_int{ 2048, 2 * hv }, 0.05, s);
-    defer _ = mlx.mlx_array_free(w_ab);
-    const q_sc = try mtp_test_c.makeBf16(0x9008, &[_]c_int{1}, 0.01, s);
-    defer _ = mlx.mlx_array_free(q_sc);
-    const k_sc = try mtp_test_c.makeBf16(0x9009, &[_]c_int{1}, 0.08, s);
-    defer _ = mlx.mlx_array_free(k_sc);
+    var conv_in = try mtp_test_c.makeBf16(0x9001, &[_]c_int{ 1, 3, c_dim }, 0.1, s);
+    defer own.drop(&conv_in);
+    var ssm_in = try mtp_test_c.makeBf16(0x9002, &[_]c_int{ 1, hv, dv, dk }, 0.05, s);
+    defer own.drop(&ssm_in);
+    var conv_w = try mtp_test_c.makeBf16(0x9003, &[_]c_int{ c_dim, 4, 1 }, 0.1, s);
+    defer own.drop(&conv_w);
+    var a_log = try mtp_test_c.makeBf16(0x9004, &[_]c_int{hv}, 0.2, s);
+    defer own.drop(&a_log);
+    var dt_bias = try mtp_test_c.makeBf16(0x9005, &[_]c_int{hv}, 0.1, s);
+    defer own.drop(&dt_bias);
+    var norm_w = try mtp_test_c.makeBf16(0x9006, &[_]c_int{dv}, 0.5, s);
+    defer own.drop(&norm_w);
+    var w_ab = try mtp_test_c.makeBf16(0x9007, &[_]c_int{ 2048, 2 * hv }, 0.05, s);
+    defer own.drop(&w_ab);
+    var q_sc = try mtp_test_c.makeBf16(0x9008, &[_]c_int{1}, 0.01, s);
+    defer own.drop(&q_sc);
+    var k_sc = try mtp_test_c.makeBf16(0x9009, &[_]c_int{1}, 0.08, s);
+    defer own.drop(&k_sc);
 
     const tree_lin3 = TreeSpec.initLinear(&[_]u32{ 10, 20, 30 });
     var tree_tr5: TreeSpec = .{ .len = 5 };
@@ -8935,14 +8922,14 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
         .{ .name = "tree5", .t = tree_tr5, .lin = false },
     }) |tc| {
         const tl: c_int = @intCast(tc.t.len);
-        const j_all = try mtp_test_c.makeBf16(0x9010 + @as(u64, @intCast(tl)), &[_]c_int{ 1, tl, qs }, 0.3, s);
-        defer _ = mlx.mlx_array_free(j_all);
-        const x_in = try mtp_test_c.makeBf16(0x9020 + @as(u64, @intCast(tl)), &[_]c_int{ 1, tl, 2048 }, 0.3, s);
-        defer _ = mlx.mlx_array_free(x_in);
+        var j_all = try mtp_test_c.makeBf16(0x9010 + @as(u64, @intCast(tl)), &[_]c_int{ 1, tl, qs }, 0.3, s);
+        defer own.drop(&j_all);
+        var x_in = try mtp_test_c.makeBf16(0x9020 + @as(u64, @intCast(tl)), &[_]c_int{ 1, tl, 2048 }, 0.3, s);
+        defer own.drop(&x_in);
         var tab_buf: [6 * max_tree_nodes]i32 = undefined;
         gdn_dec.treeTable(tc.t.parents[0..tc.t.len], tab_buf[0 .. 6 * tc.t.len]);
-        const tab_arr = mlx.mlx_array_new_data(&tab_buf, &[_]c_int{@intCast(6 * tc.t.len)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(tab_arr);
+        var tab_arr = mlx.mlx_array_new_data(&tab_buf, &[_]c_int{@intCast(6 * tc.t.len)}, 1, .int32);
+        defer own.drop(&tab_arr);
 
         // Warmup + parity
         {
@@ -9015,8 +9002,8 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
                 s,
             );
             defer rec.deinit();
-            const ref_xr = try tnx.qwen4.epilogue.gdnNormGateRot(rec.y, j_all, c_dim, qs, norm_w, 1e-6, hv, dv, tl, .bfloat16, s);
-            defer _ = mlx.mlx_array_free(ref_xr);
+            var ref_xr = try tnx.qwen4.epilogue.gdnNormGateRot(rec.y, j_all, c_dim, qs, norm_w, 1e-6, hv, dv, tl, .bfloat16, s);
+            defer own.drop(&ref_xr);
             try mtp_test_c.expectArrClose(ref_xr, sup.x_rot, 1e-3, s);
             try mtp_test_c.expectArrClose(ref_xr, d1.x_rot, 1e-3, s);
         }
@@ -9136,7 +9123,7 @@ test "gpu-q4h8: gdnVerifyTreeFusedAbNormGateRot 30L A/B microbench" {
             defer _ = mlx.mlx_vector_array_free(vr);
             try mlx.check(mlx.mlx_eval(vr));
             const tr2 = mtpProfNowNs();
-            for (0..30) |gi| _ = mlx.mlx_array_free(refs[gi]);
+            for (0..30) |gi| own.drop(&refs[gi]);
             ref_b_ns += tr1 - tr0;
             ref_e_ns += tr2 - tr1;
         }
@@ -9169,33 +9156,33 @@ fn mtpPrefillPrewarmEnabled() bool {
 
 fn zeroArrMtp(shape_slice: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer own.drop(&out);
     try mlx.check(mlx.mlx_zeros(&out, shape_slice.ptr, shape_slice.len, dt, s));
-    return out;
+    return own.take(&out).unwrap();
 }
 
 fn prewarmMtpPrefill(s: Stream) !void {
     const hidden: c_int = 2048;
     const kvi_n: c_int = 1664;
-    var ev_buf: [16]Array = @splat(.{ .ctx = null });
-    defer for (&ev_buf) |*ev_a| cmm.freeArr(ev_a);
+    var ev_buf: [16]Array = @splat(.{});
+    defer for (&ev_buf) |*ev_a| own.drop(ev_a);
     var ev_n: usize = 0;
 
     if (tnx.hint8Format(@intCast(hidden))) |fmt_2k| {
-        const w_2k = try zeroArrMtp(&[_]c_int{ hidden, hidden }, .int8, s);
-        defer _ = mlx.mlx_array_free(w_2k);
-        const ws_2k = try zeroArrMtp(&[_]c_int{ @divExact(hidden, 256), hidden }, .float32, s);
-        defer _ = mlx.mlx_array_free(ws_2k);
+        var w_2k = try zeroArrMtp(&[_]c_int{ hidden, hidden }, .int8, s);
+        defer own.drop(&w_2k);
+        var ws_2k = try zeroArrMtp(&[_]c_int{ @divExact(hidden, 256), hidden }, .float32, s);
+        defer own.drop(&ws_2k);
 
-        const w_kvi = try zeroArrMtp(&[_]c_int{ kvi_n, hidden }, .int8, s);
-        defer _ = mlx.mlx_array_free(w_kvi);
-        const ws_kvi = try zeroArrMtp(&[_]c_int{ @divExact(hidden, 256), kvi_n }, .float32, s);
-        defer _ = mlx.mlx_array_free(ws_kvi);
+        var w_kvi = try zeroArrMtp(&[_]c_int{ kvi_n, hidden }, .int8, s);
+        defer own.drop(&w_kvi);
+        var ws_kvi = try zeroArrMtp(&[_]c_int{ @divExact(hidden, 256), kvi_n }, .float32, s);
+        defer own.drop(&ws_kvi);
 
         const fc_ms = [_]c_int{ 70892, 17723, 1340 };
         for (fc_ms) |m_pw| {
-            const x_pw = try zeroArrMtp(&[_]c_int{ m_pw, hidden }, .bfloat16, s);
-            defer _ = mlx.mlx_array_free(x_pw);
+            var x_pw = try zeroArrMtp(&[_]c_int{ m_pw, hidden }, .bfloat16, s);
+            defer own.drop(&x_pw);
             var qx_pw = try tnx.quantizeI8(x_pw, fmt_2k, .x, s);
             defer qx_pw.deinit();
             if (tnx.blockConfigFor(fmt_2k, m_pw, hidden, hidden)) |cfg_fc| {
@@ -9211,26 +9198,26 @@ fn prewarmMtpPrefill(s: Stream) !void {
         }
     }
 
-    const rn_x1 = try zeroArrMtp(&[_]c_int{ 1, 64, 8192 }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(rn_x1);
-    const rn_w1 = try zeroArrMtp(&[_]c_int{8192}, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(rn_w1);
+    var rn_x1 = try zeroArrMtp(&[_]c_int{ 1, 64, 8192 }, .bfloat16, s);
+    defer own.drop(&rn_x1);
+    var rn_w1 = try zeroArrMtp(&[_]c_int{8192}, .bfloat16, s);
+    defer own.drop(&rn_w1);
     ev_buf[ev_n] = try cmm.rmsNorm(rn_x1, rn_w1, 1e-6, s);
     ev_n += 1;
 
-    const rn_x2 = try zeroArrMtp(&[_]c_int{ 1, 64, 2, 256 }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(rn_x2);
-    const rn_w2 = try zeroArrMtp(&[_]c_int{256}, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(rn_w2);
+    var rn_x2 = try zeroArrMtp(&[_]c_int{ 1, 64, 2, 256 }, .bfloat16, s);
+    defer own.drop(&rn_x2);
+    var rn_w2 = try zeroArrMtp(&[_]c_int{256}, .bfloat16, s);
+    defer own.drop(&rn_w2);
     ev_buf[ev_n] = try cmm.rmsNorm(rn_x2, rn_w2, 1e-6, s);
     ev_n += 1;
 
-    const rp_x = try zeroArrMtp(&[_]c_int{ 1, 2, 64, 256 }, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(rp_x);
+    var rp_x = try zeroArrMtp(&[_]c_int{ 1, 2, 64, 256 }, .bfloat16, s);
+    defer own.drop(&rp_x);
     var rp_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(rp_out);
-    try mlx.check(mlx.mlx_fast_rope(&rp_out, rp_x, 64, false, .{ .value = 10000000.0, .has_value = true }, 1.0, 0, .{ .ctx = null }, s));
-    ev_buf[ev_n] = rp_out;
+    defer own.drop(&rp_out);
+    try mlx.check(mlx.mlx_fast_rope(&rp_out, rp_x, 64, false, .{ .value = 10000000.0, .has_value = true }, 1.0, 0, .{}, s));
+    ev_buf[ev_n] = own.take(&rp_out).unwrap();
     ev_n += 1;
 
     if (ev_n > 0) {
@@ -9267,10 +9254,10 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
     }
 
     const kd_f: f32 = @floatFromInt(@max(@as(u32, 1), c.linear_key_head_dim));
-    const q_scale_pw = try cmm.scalarOf(1.0 / kd_f, .bfloat16, s);
-    defer _ = mlx.mlx_array_free(q_scale_pw);
-    const k_scale_pw = try cmm.scalarOf(1.0 / @sqrt(kd_f), .bfloat16, s);
-    defer _ = mlx.mlx_array_free(k_scale_pw);
+    var q_scale_pw = try cmm.scalarOf(1.0 / kd_f, .bfloat16, s);
+    defer own.drop(&q_scale_pw);
+    var k_scale_pw = try cmm.scalarOf(1.0 / @sqrt(kd_f), .bfloat16, s);
+    defer own.drop(&k_scale_pw);
 
     const hidden: c_int = @intCast(c.hidden_size);
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -9298,18 +9285,18 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
         const jab = gw.joined_ab orelse break :blk_gdn false;
         break :blk_gdn (jab == .bf16 and dk == 128 and dv == 128 and @rem(hv, 2) == 0 and hv >= 2 and @rem(conv_dim, 4) == 0);
     };
-    var conv_in_pw: Array = if (can_gdn) try zeroArrMtp(&[_]c_int{ 1, 3, conv_dim }, .bfloat16, s) else .{ .ctx = null };
-    defer cmm.freeArr(&conv_in_pw);
-    var ssm_in_pw: Array = if (can_gdn) try zeroArrMtp(&[_]c_int{ 1, hv, dv, dk }, state_dt, s) else .{ .ctx = null };
-    defer cmm.freeArr(&ssm_in_pw);
+    var conv_in_pw: Array = if (can_gdn) try zeroArrMtp(&[_]c_int{ 1, 3, conv_dim }, .bfloat16, s) else .{};
+    defer own.drop(&conv_in_pw);
+    var ssm_in_pw: Array = if (can_gdn) try zeroArrMtp(&[_]c_int{ 1, hv, dv, dk }, state_dt, s) else .{};
+    defer own.drop(&ssm_in_pw);
 
     const can_attn = aw_opt != null and hd == 256 and rope_dims == 64 and n_idx == 4 and idx_hd == 128 and ratio > 0;
-    var pv_hist_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, 64, idx_hd }, .bfloat16, s) else .{ .ctx = null };
-    defer cmm.freeArr(&pv_hist_pw);
-    var hist_k_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{ .ctx = null };
-    defer cmm.freeArr(&hist_k_pw);
-    var hist_v_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{ .ctx = null };
-    defer cmm.freeArr(&hist_v_pw);
+    var pv_hist_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, 64, idx_hd }, .bfloat16, s) else .{};
+    defer own.drop(&pv_hist_pw);
+    var hist_k_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{};
+    defer own.drop(&hist_k_pw);
+    var hist_v_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{};
+    defer own.drop(&hist_v_pw);
 
     const fuse_qsa = qsaFuseDecEnabled();
     const fast_gdn = gdnStateFastCommitEnabled();
@@ -9334,11 +9321,11 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
 
     var m_w: c_int = 2;
     while (m_w <= max_w) : (m_w += 1) {
-        var ev_buf: [64]Array = @splat(.{ .ctx = null });
+        var ev_buf: [64]Array = @splat(.{});
         var ev_n: usize = 0;
-        var owned_buf: [96]Array = @splat(.{ .ctx = null });
+        var owned_buf: [96]Array = @splat(.{});
         var owned_n: usize = 0;
-        defer for (owned_buf[0..owned_n]) |*arr| cmm.freeArr(arr);
+        defer for (owned_buf[0..owned_n]) |*arr| own.drop(arr);
 
         if (prewarm_hc) {
             const hw = hc_w_opt.?;
@@ -9462,7 +9449,7 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             ev_buf[ev_n] = p1.q_rope;
             ev_n += 1;
 
-            var q_idx_pw: Array = .{ .ctx = null };
+            var q_idx_pw: Array = .{};
             const idx_q_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
             if (fuse_qsa and (idx_q_dt == .bfloat16 or idx_q_dt == .float16 or idx_q_dt == .float32)) {
                 const p2 = try tnx.qwen4.epilogue.attnPrepFromJoinedWithIdxQ(j_attn, aw.q_norm, aw.k_norm, aw.idx_q_norm, ang_pw, h_count, kv_h, m_w, rope_dims, n_idx, idx_hd, true, c.rms_norm_eps, s);

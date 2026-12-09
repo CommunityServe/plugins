@@ -120,6 +120,10 @@ cd plugins/qwen4_hint8
 
 `-Dmlx-serve-kit=<dir>` builds against a staged kit instead of `../../.kit/kit`.
 
+The plugin needs a kit that has `kit.own` (mlx-serve `src/mlx/own.zig`), the one owner of each `mlx_array` handle.
+The kit at `MLX_SERVE_REF` does not have it yet. Until it does, build against a kit staged from mlx-serve branch
+`kit/own`: run `zig build kit` in a checkout of that branch and pass its `zig-out/kit/mlx-serve-plugin-kit-<version>` as `-Dmlx-serve-kit`.
+
 ## Benchmarks
 
 Not measured for this version. This section will give decode and prefill tok/s for each pack and preset, each with
