@@ -299,16 +299,19 @@ pub const Dsa = struct {
 
         const q_abs = try g.transposeAxes(try self.embed_q.call(g, q_nope), &.{ 0, 2, 1, 3 }); // [1,L,H,kv]
         const q_rope = try g.transposeAxes(try g.astype(try g.mul(q_pe, try g.scalar(self.scale)), c.mlx_array_dtype(q_pe)), &.{ 0, 2, 1, 3 });
-        var logits = try g.matmul(try g.mul(q_abs, try g.scalar(self.scale)), try g.swapaxes(g_lat, -1, -2));
-        logits = try g.add(logits, try g.matmul(q_rope, try g.swapaxes(g_rope, -1, -2))); // [1,L,H,width]
-
-        const ok = try g.reshape(sel.ok, &.{ 1, l, 1, width });
-        const lf = try g.where(ok, try g.astype(logits, c.MLX_FLOAT32), try g.scalar(-std.math.inf(f32)));
-        const sinks = try g.reshape(try g.astype(self.attn_sink, c.MLX_FLOAT32), &.{ 1, 1, h, 1 });
-        const top = try g.maximum(try g.maxAxis(lf, -1, true), sinks);
-        const p = try g.exp(try g.sub(lf, top));
-        const den = try g.add(try g.sumAxis(p, -1, true), try g.exp(try g.sub(sinks, top)));
-        const o = try g.matmul(try g.astype(try g.div(p, den), c.mlx_array_dtype(g_lat)), g_lat); // [1,L,H,kv]
+        // One fused SDPA over the gathered rows (batch = queries, heads broadcast over the
+        // gathered latent): the rope scores and the selection validity ride as the additive
+        // mask, exactly the decode path's absorbed form — no [L,H,width] logits materialized.
+        const q_b = try g.reshape(q_abs, &.{ l, h, 1, klen }); // [L,H,1,kv]
+        const k_b = try g.expandDims(g_lat, 1); // [L,1,width,kv]
+        const pe = try g.matmul(try g.reshape(q_rope, &.{ l, h, 1, rlen }), try g.swapaxes(try g.expandDims(g_rope, 1), -1, -2)); // [L,H,1,width]
+        const ok = try g.reshape(sel.ok, &.{ l, 1, 1, width });
+        const attn_mask = try g.add(pe, try g.additiveMask(ok, c.mlx_array_dtype(pe)));
+        const sinks = try g.astype(self.attn_sink, c.mlx_array_dtype(q_abs));
+        const o_b = try g.op(c.mlx_fast_scaled_dot_product_attention, .{
+            q_b, k_b, k_b, self.scale, "array", attn_mask, sinks, false,
+        }); // [L,H,1,kv]
+        const o = try g.reshape(o_b, &.{ 1, l, h, klen }); // [1,L,H,kv]
         // Back to the value space, as the dense path's `unembed_out(latent)` does.
         return self.unembed_out.call(g, try g.transposeAxes(o, &.{ 0, 2, 1, 3 })); // [1,H,L,v]
     }
