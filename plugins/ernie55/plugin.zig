@@ -2,8 +2,9 @@
 //!
 //! The forward is ported from the Apache-2.0 MLX reference in
 //! `Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero` (`ernie5_5_mlx/ernie5_5_moe.py`, itself a port of Baidu's
-//! vLLM-ERNIE plugin). The plugin owns its decode state (`Caps.owns_decode_state`): it keeps each slot's token
-//! history and re-runs the trunk over it, which is exact but quadratic; incremental KV caches replace it next.
+//! vLLM-ERNIE plugin; see NOTICE). The plugin owns its decode state (`Caps.owns_decode_state`): each slot keeps
+//! its incremental HCA/DSA caches and token history, and a forward at a position the state is not at replays
+//! the history.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -16,6 +17,7 @@ const state_mod = @import("state.zig");
 const hc = @import("hc.zig");
 const dspark_mod = @import("dspark.zig");
 const moe = @import("moe.zig");
+const policy = @import("policy.zig");
 const dsa_mod = @import("dsa.zig");
 
 /// Shown at install and in Settings.
@@ -27,22 +29,27 @@ pub const plugin = kit.sdk.Plugin{
     .claims = &config.model_types,
 };
 
-pub const table = abi.ModelTable{
-    .name = abi.Str.of(plugin.name),
-    .claims = config.claims,
-    .parse = &config.parse,
-    .free_parsed = &config.freeParsed,
-    .bill = &bill,
-    .load = &load,
-    .unload = &unload,
-    .forward = &forward,
-    .forward_group = &forwardGroup,
-    .release_slot = &releaseSlot,
-    .activate_slot = &activateSlot,
-    .cache = &.{},
-    .weights = &.{},
-    .spec = &.{ .native_drafter = &native_drafter },
-    .meters = &meters,
+pub const table: abi.ModelTable = blk: {
+    var t: abi.ModelTable = .{
+        .name = abi.Str.of(plugin.name),
+        .claims = config.claims,
+        .parse = &config.parse,
+        .free_parsed = &config.freeParsed,
+        .bill = &bill,
+        .load = &load,
+        .unload = &unload,
+        .forward = &forward,
+        .release_slot = &releaseSlot,
+        .activate_slot = &activateSlot,
+        .cache = &.{},
+        .weights = &.{},
+        .spec = &.{ .native_drafter = &native_drafter },
+        .meters = &meters,
+    };
+    // Batched prefill (`forward_group`) exists only on kits carrying mlx-serve#1623; on an older
+    // kit the hook stays null and prompts prefill one slot at a time.
+    if (@hasField(abi.ModelTable, "forward_group")) t.forward_group = &forwardGroup;
+    break :blk t;
 };
 
 /// The DSpark MTP head as a native drafter: each round drafts a block, verifies it through the
@@ -76,30 +83,17 @@ const max_chunk: c_int = 1024;
 
 /// Cross-request prefix checkpoints (bounded LRU): a finished request's state is kept so the next
 /// request whose prompt extends it resumes instead of re-prefilling the shared prefix.
-const prefix_cache_entries = 2;
-const prefix_cache_min_tokens: u32 = 512;
-const prefix_cache_max_tokens: u32 = 32768;
+const prefix_cache_entries = policy.prefix_cache_entries;
+const prefix_cache_min_tokens: u32 = policy.prefix_cache_min_tokens;
+const prefix_cache_max_tokens: u32 = policy.prefix_cache_max_tokens;
 
-const Checkpoint = struct {
-    /// The committed prefix the state stands at, exactly (the lookup compares these).
-    tokens: []u32 = &.{},
-    state: state_mod.State = .{ .layers = &.{} },
-    draft_keys: []A = &.{},
-    draft_offset: u32 = 0,
-    draft_rows: u32 = 0,
-    /// LRU stamp.
-    used: u64 = 0,
-    /// Slots resuming from this entry: it must not be evicted while they read its tokens.
-    pins: u32 = 0,
-};
-
-var checkpoints: [prefix_cache_entries]Checkpoint = @splat(.{});
-var checkpoint_clock: u64 = 0;
+const Checkpoint = policy.Checkpoint;
 
 const Slot = struct {
     id: u32 = 0,
-    /// The whole conversation's token ids `[1, n]` int32, for the replay fallback.
-    history: A = .{ .ctx = null },
+    /// The whole conversation's token ids, for the replay fallback. A host vector: appending is
+    /// O(1) amortized instead of one lazy MLX concat per token, and reads need no eval.
+    history: std.ArrayList(u32) = .empty,
     /// The incremental attention state, valid for `state.pos` tokens.
     state: state_mod.State = .{ .layers = &.{} },
     /// A speculative round's rollback point (the state before its verify rows).
@@ -156,6 +150,17 @@ const Loaded = struct {
     slots: std.AutoHashMapUnmanaged(u32, *Slot) = .empty,
     /// The verify left open for the engine's accept (`verify` / `finish`).
     open: OpenVerify = .{},
+    /// Cross-request prefix checkpoints (bounded LRU), this model's own.
+    checkpoints: [prefix_cache_entries]Checkpoint = @splat(.{}),
+    checkpoint_clock: u64 = 0,
+    /// Scratch for the meters line (the engine reads it before the next call).
+    meter_buf: [512]u8 = undefined,
+    /// Load-level counters for the meters line (reset when read, like the slot counters).
+    serial_groups: u64 = 0,
+    replays: u64 = 0,
+    snap_restores: u64 = 0,
+    ckpt_saves: u64 = 0,
+    ckpt_hits: u64 = 0,
 };
 
 /// Resident weights (the pack is ~145 GB) plus the per-token attention state this version keeps.
@@ -173,20 +178,23 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     }
     const ratio: u64 = if (hca == 0) 1 else firstRatio(cfg.*);
     // bf16: a DSA layer keeps latent + rope per token, an HCA layer one pooled entry per ratio tokens.
+    // The engine KV cache is unused (the plugin owns its state), so kv_per_token is 0.
     const per_token = dsa * (@as(u64, cfg.mla_kv_lora_rank) + cfg.mla_qk_rope_head_dim + cfg.index_head_dim) * 2 +
-        hca * @as(u64, cfg.head_dim) * 2 / ratio + 4;
+        hca * @as(u64, cfg.head_dim) * 2 / ratio;
     out.* = .{
-        .load_bytes = 146_000_000_000,
-        .kv_per_token = 4,
+        .load_bytes = config.estimatedLoadBytes(cfg),
+        .kv_per_token = 0,
         .state_per_token = per_token,
-        // The sliding windows, plus the bounded prefix-checkpoint cache (a few saved states).
-        .fixed_slot_bytes = hca * @as(u64, cfg.sliding_window) * cfg.head_dim * 2 +
-            per_token * prefix_cache_max_tokens * prefix_cache_entries,
+        // Sliding windows (state + its verify snapshot), the bounded prefix-checkpoint cache,
+        // and headroom for the pooled/latent capacity doubling and the draft context.
+        .fixed_slot_bytes = 2 * hca * @as(u64, cfg.sliding_window) * cfg.head_dim * 2 +
+            per_token * prefix_cache_max_tokens * prefix_cache_entries +
+            per_token * 2048,
     };
 }
 
 fn firstRatio(cfg: config.Config) u64 {
-    for (cfg.compress_ratios) |r| if (r > 0) return @intCast(r);
+    for (cfg.compress_ratios[0..cfg.num_hidden_layers]) |r| if (r > 0) return @intCast(r);
     return 1;
 }
 
@@ -230,9 +238,10 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     const ld: *Loaded = @ptrCast(@alignCast(mp));
     closeOpen(ld);
     var it = ld.slots.valueIterator();
-    while (it.next()) |s| destroySlot(s.*);
+    while (it.next()) |s| destroySlot(ld, s.*);
     ld.slots.deinit(gpa);
-    deinitCheckpoints();
+    deinitCheckpoints(ld);
+    if (ld.m.dspark) |*d| gpa.free(d.layers);
     hc.deinitCompiled();
     moe.deinitCompiled();
     freeArrays(ld.m);
@@ -241,9 +250,9 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 }
 
 /// Frees one slot's state (its id is gone: the engine released it, or the model unloads).
-fn destroySlot(s: *Slot) void {
-    if (s.history.ctx != null) _ = c.mlx_array_free(s.history);
-    unpinResume(s);
+fn destroySlot(ld: *Loaded, s: *Slot) void {
+    s.history.deinit(gpa);
+    unpinResume(ld, s);
     s.state.deinit();
     s.snap.deinit();
     s.draft.deinit();
@@ -267,7 +276,7 @@ fn slotOf(ld: *Loaded, id: u32) !*Slot {
 
 fn dropSlot(ld: *Loaded, id: u32) void {
     const kv = ld.slots.fetchRemove(id) orelse return;
-    destroySlot(kv.value);
+    destroySlot(ld, kv.value);
 }
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
@@ -276,7 +285,7 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     if (ld.open.active) {
         var mine = false;
         for (ld.open.lanes[0..ld.open.count]) |lane| mine = mine or lane.slot_id == slot;
-        if (mine) closeOpen(ld);
+        if (mine) discardOpen(ld);
     }
     dropSlot(ld, slot);
 }
@@ -287,6 +296,14 @@ fn activateSlot(mp: *anyopaque, slot: u32) callconv(.c) Verdict {
     const ld: *Loaded = @ptrCast(@alignCast(mp));
     _ = slotOf(ld, slot) catch return Verdict.refuse(.failed, "ernie55: out of memory for a slot's state");
     return .ok;
+}
+
+/// The same slot twice in one batch would alias one state twice: refuse the batching, not the rows.
+fn hasDuplicate(ids: []const u32) bool {
+    for (ids, 0..) |id, i| for (ids[i + 1..]) |other| {
+        if (other == id) return true;
+    };
+    return false;
 }
 
 fn retain(a: A) A {
@@ -338,30 +355,25 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
         _ = c.mlx_array_free(ids);
     };
 
-    // History for the replay fallback: a prompt at position 0 starts a new sequence.
-    if (pos == 0) {
-        if (slot.history.ctx != null) _ = c.mlx_array_free(slot.history);
-        slot.history = retain(ids);
-    } else if (slot.history.ctx == null) {
-        slot.history = retain(ids);
-    } else {
-        // A provisional round's rows may have been rolled back: keep the first `pos` tokens.
-        var base = slot.history;
-        if (ops.shape(base)[1] > pos) base = try g.slice(base, &.{ 0, 0 }, &.{ 1, pos }, &.{ 1, 1 });
-        const joined = try g.concatenateAxis(&.{ base, ids }, 1);
-        if (slot.history.ctx != null) _ = c.mlx_array_free(slot.history);
-        slot.history = retain(joined);
+    // History for the replay fallback: a prompt at position 0 starts a new sequence; a later span
+    // extends it (truncated to `pos` first: a rolled-back round may have appended past it).
+    {
+        const chunk_host: []const u32 = if (toks.len == rows) toks else try hostIds(ids, rows);
+        defer if (toks.len != rows) gpa.free(chunk_host);
+        if (pos == 0) slot.history.clearRetainingCapacity();
+        if (slot.history.items.len > @as(usize, @intCast(pos))) slot.history.items.len = @intCast(pos);
+        try slot.history.appendSlice(gpa, chunk_host);
     }
 
     // A fresh prompt may extend a checkpointed one: restore it and resume after its prefix.
     if (pos == 0) {
         if (historyTokens(slot, 0, rows)) |chunk| {
-            if (pickCheckpoint(chunk)) |idx| {
+            if (policy.pick(&ld.checkpoints, chunk)) |idx| {
                 slot.snap.clear();
-                unpinResume(slot);
-                restoreCheckpoint(slot, idx);
-                checkpoints[idx].pins += 1;
-                slot.prefix_resume = .{ .entry = idx, .verified = 0, .limit = @intCast(checkpoints[idx].tokens.len) };
+                unpinResume(ld, slot);
+                restoreCheckpoint(ld, slot, idx);
+                ld.checkpoints[idx].pins += 1;
+                slot.prefix_resume = .{ .entry = idx, .verified = 0, .limit = @intCast(ld.checkpoints[idx].tokens.len) };
             }
         }
     }
@@ -372,9 +384,9 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
     var drop_all = false;
     if (slot.prefix_resume) |*r| {
         // The rows the restored state already holds are verified and dropped, never re-forwarded.
-        const cp = &checkpoints[r.entry];
+        const cp = &ld.checkpoints[r.entry];
         if (pos >= r.limit or slot.state.pos != r.limit) {
-            unpinResume(slot);
+            unpinResume(ld, slot);
         } else if (historyTokens(slot, pos, @min(pos + rows, @as(c_int, @intCast(r.limit))))) |chunk| {
             const upto: c_int = @min(pos + rows, @as(c_int, @intCast(r.limit)));
             if (!std.mem.eql(u32, cp.tokens[@intCast(pos)..@intCast(upto)], chunk)) {
@@ -386,10 +398,9 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
                 if (at > @as(u32, @intCast(pos)) and try rewindState(ld, slot, r.limit, at)) {
                     rewindDraft(ld, slot, r.limit, at);
                     r.limit = at;
-                    std.log.info("ernie55: prefix shortened to {d} tokens", .{at});
                 } else {
                     slot.state.clear();
-                    unpinResume(slot);
+                    unpinResume(ld, slot);
                 }
             }
             if (slot.prefix_resume != null) {
@@ -407,14 +418,14 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
                         skip = @as(c_int, @intCast(r.limit)) - pos;
                     } else {
                         slot.state.clear();
-                        unpinResume(slot);
+                        unpinResume(ld, slot);
                     }
                 } else {
                     skip = drop_n;
                     r.verified = @intCast(budget);
                 }
             }
-        } else unpinResume(slot);
+        } else unpinResume(ld, slot);
     }
     if (!drop_all and slot.prefix_resume == null) {
         if (slot.state.valid and slot.state.pos == @as(u32, @intCast(pos))) {
@@ -422,15 +433,17 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
             slot.snap.clear();
         } else if (slot.snap.valid and slot.snap.pos == @as(u32, @intCast(pos))) {
             // A partially accepted round: the engine re-forwards the accepted prefix from the round's start.
+            ld.snap_restores += 1;
             slot.state.restore(&slot.snap);
         } else {
             // The state is not at this position: forward the whole history from 0 and recapture it.
-            if (pos != 0 and ops.shape(slot.history)[1] != pos + rows) {
+            if (pos != 0 and slot.history.items.len != @as(usize, @intCast(pos + rows))) {
                 return Verdict.refuse(.failed, "ernie55: no history for this position");
             }
             slot.snap.clear();
             slot.state.clear();
-            input = slot.history;
+            ld.replays += 1;
+            input = try g.fromU32(slot.history.items, &.{ 1, @intCast(slot.history.items.len) });
             offset = 0;
         }
     }
@@ -497,8 +510,8 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
         slot.state.evalAll(extras[0..nx]);
     }
     // A completed prompt pass is the prefix a later request resumes from.
-    if (slot.prefix_resume) |r| if (r.verified >= r.limit) unpinResume(slot);
-    if (f.mode != .verify and total > 1 and f.logits != .none) saveCheckpoint(slot);
+    if (slot.prefix_resume) |r| if (r.verified >= r.limit) unpinResume(ld, slot);
+    if (f.mode != .verify and total > 1 and f.logits != .none) saveCheckpoint(ld, slot);
     return Verdict.ok;
 }
 
@@ -515,17 +528,26 @@ fn runBatched(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict
     if (toks.len != n) return Verdict.refuse(.unsupported, "ernie55: one token per slot");
     const ids = f.slots.slice();
     const poss = f.positions.slice();
+    if (hasDuplicate(ids)) return runSerialGroup(ld, f, out);
 
     // Every slot's own state, or the serial path when one needs a recovery only it knows how to
     // do (a replay from history, a snapshot restore, a prefix resume): correctness there.
     var slot_ptrs: [model_mod.max_group]*Slot = undefined;
     var states: [model_mod.max_group]?*state_mod.State = undefined;
+    var filled: usize = 0;
+    errdefer for (slot_ptrs[0..filled]) |s| {
+        // The trunk mutates caches during graph construction: a failed tick clears them (the
+        // serial path replays from history) instead of leaving rows half-appended.
+        s.state.clear();
+        s.snap.clear();
+    };
     for (ids, 0..) |id, k| {
         const s = try slotOf(ld, id);
         try ensureDraft(ld, s);
         if (!(s.state.valid and s.state.pos == poss[k]) or s.prefix_resume != null) return runSerialGroup(ld, f, out);
         slot_ptrs[k] = s;
         states[k] = &s.state;
+        filled = k + 1;
     }
 
     var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
@@ -534,17 +556,9 @@ fn runBatched(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict
 
     // Each slot's history at its position, exactly as a plain decode step appends it.
     for (slot_ptrs[0..n], 0..) |s, k| {
-        const pos: c_int = @intCast(poss[k]);
-        const one = try g.fromU32(toks[k..k + 1], &.{ 1, 1 });
-        if (s.history.ctx == null) {
-            s.history = retain(one);
-        } else {
-            var base = s.history;
-            if (ops.shape(base)[1] > pos) base = try g.slice(base, &.{ 0, 0 }, &.{ 1, pos }, &.{ 1, 1 });
-            const joined = try g.concatenateAxis(&.{ base, one }, 1);
-            _ = c.mlx_array_free(s.history);
-            s.history = retain(joined);
-        }
+        const pos: usize = @intCast(poss[k]);
+        if (s.history.items.len > pos) s.history.items.len = pos;
+        try s.history.appendSlice(gpa, toks[k..k + 1]);
     }
 
     var hidden: A = state_mod.empty;
@@ -591,6 +605,7 @@ fn runBatched(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict
 /// A batch whose slots cannot share one trunk graph runs as one serial forward per slot; the
 /// per-slot results are concatenated back into the batch's row order.
 fn runSerialGroup(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
+    ld.serial_groups += 1;
     const n: usize = f.slots.len;
     var logits: [model_mod.max_group]A = @splat(state_mod.empty);
     var hidden: [model_mod.max_group]A = @splat(state_mod.empty);
@@ -644,6 +659,11 @@ fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOu
 fn runPrefillGroup(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Verdict {
     if (fs.len == 0 or fs.len > model_mod.max_group or fs.len != outs.len)
         return Verdict.refuse(.unsupported, "ernie55: a group is 1..32 slots");
+    for (fs, 0..) |*f, i| {
+        if (f.slots.len == 1) for (fs[i + 1..]) |*o| {
+            if (o.slots.len == 1 and o.slots.slice()[0] == f.slots.slice()[0]) return runPrefillSerial(ld, fs, outs);
+        };
+    }
     for (fs) |*f| {
         if (!plainPrefillRow(ld, f)) return runPrefillSerial(ld, fs, outs);
     }
@@ -665,6 +685,8 @@ fn plainPrefillRow(ld: *Loaded, f: *const abi.Forward) bool {
     if (f.rows == 0 or f.slots.len != 1 or f.positions.len != 1) return false;
     if (f.tokens.len != 0 or f.ids.ctx == null) return false;
     if (f.mode == .verify or f.mode == .batched_rows) return false;
+    // An all-rows ask over several internal chunks would truncate: serial `run` forwards it whole.
+    if (f.logits == .all_rows and f.rows > @as(u32, @intCast(max_chunk))) return false;
     const pos: u32 = f.positions.slice()[0];
     const slot = ld.slots.get(f.slots.slice()[0]) orelse return false;
     if (slot.prefix_resume != null or slot.snap.valid) return false;
@@ -679,7 +701,7 @@ fn plainPrefillRow(ld: *Loaded, f: *const abi.Forward) bool {
         else
             c.mlx_array_data_uint32(ids);
         if (data == null) return false;
-        if (pickCheckpoint(data[0..@intCast(f.rows)]) != null) return false;
+        if (policy.pick(&ld.checkpoints, data[0..@intCast(f.rows)]) != null) return false;
     }
     return true;
 }
@@ -693,6 +715,11 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
     var off: [model_mod.max_group]c_int = undefined;
     var states: [model_mod.max_group]?*state_mod.State = undefined;
     var ids_in: [model_mod.max_group]A = undefined;
+    var filled: usize = 0;
+    errdefer for (slot_ptrs[0..filled]) |s| {
+        s.state.clear();
+        s.snap.clear();
+    };
     for (fs, 0..) |*f, k| {
         const slot = try slotOf(ld, f.slots.slice()[0]);
         try ensureDraft(ld, slot);
@@ -701,25 +728,16 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
         off[k] = @intCast(f.positions.slice()[0]);
         states[k] = &slot.state;
         ids_in[k] = .{ .ctx = f.ids.ctx };
+        filled = k + 1;
     }
     // History exactly as `run` appends it: a prompt at position 0 starts over, a later span extends.
     for (0..n) |k| {
         const s = slot_ptrs[k];
-        if (off[k] == 0) {
-            if (s.history.ctx != null) _ = c.mlx_array_free(s.history);
-            s.history = retain(ids_in[k]);
-        } else if (s.history.ctx == null) {
-            s.history = retain(ids_in[k]);
-        } else {
-            var gh = ops.Graph.init(.{ .ctx = ld.stream.ctx });
-            defer gh.deinit();
-            var base = s.history;
-            if (ops.shape(base)[1] > off[k]) base = try gh.slice(base, &.{ 0, 0 }, &.{ 1, off[k] }, &.{ 1, 1 });
-            const joined = try gh.concatenateAxis(&.{ base, ids_in[k] }, 1);
-            gh.force(joined);
-            _ = c.mlx_array_free(s.history);
-            s.history = retain(joined);
-        }
+        const ht = try hostIds(ids_in[k], total[k]);
+        defer gpa.free(ht);
+        if (off[k] == 0) s.history.clearRetainingCapacity();
+        if (s.history.items.len > @as(usize, @intCast(off[k]))) s.history.items.len = @intCast(off[k]);
+        try s.history.appendSlice(gpa, ht);
     }
 
     var at: [model_mod.max_group]c_int = @splat(0);
@@ -738,16 +756,24 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
         if (!any) break;
         var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
         defer g.deinit();
-        var counts: [model_mod.max_group]u32 = @splat(0);
         var pos: [model_mod.max_group]u32 = @splat(0);
         var active: [model_mod.max_group]A = undefined;
+        // Only this step's lanes enter the trunk: a finished lane must not re-run its attention
+        // core with zero rows (the HCA window trim would cut its saved keys).
+        var act_idx: [model_mod.max_group]usize = undefined;
+        var act_counts: [model_mod.max_group]u32 = undefined;
+        var act_pos: [model_mod.max_group]u32 = undefined;
+        var act_states: [model_mod.max_group]?*state_mod.State = undefined;
         var na: usize = 0;
         var head = false;
         for (0..n) |k| {
-            counts[k] = step[k];
             pos[k] = @intCast(off[k] + at[k]);
             if (step[k] == 0) continue;
             const nk: c_int = @intCast(step[k]);
+            act_idx[na] = k;
+            act_counts[na] = step[k];
+            act_pos[na] = pos[k];
+            act_states[na] = states[k];
             active[na] = try g.slice(ids_in[k], &.{ 0, at[k] }, &.{ 1, at[k] + nk }, &.{ 1, 1 });
             na += 1;
             if (at[k] + nk == total[k]) head = true;
@@ -758,14 +784,14 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
         var taps: A = state_mod.empty;
         const logits = try ld.m.runBatch(&g, all, .{
             .rows = 0,
-            .counts = counts[0..n],
-            .offsets = pos[0..n],
-            .states = states[0..n],
+            .counts = act_counts[0..na],
+            .offsets = act_pos[0..na],
+            .states = act_states[0..na],
         }, head, if (head) &hidden else null, if (ld.m.dspark != null) &taps else null);
 
         var list: std.ArrayList(A) = .empty;
         defer list.deinit(gpa);
-        for (slot_ptrs[0..n]) |s| s.state.collectArrays(&list);
+        for (act_idx[0..na]) |k| slot_ptrs[k].state.collectArrays(&list);
         var start: c_int = 0;
         for (0..n) |k| {
             if (step[k] == 0) continue;
@@ -799,7 +825,7 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
             left[k] -= nk;
             start += nk;
         }
-        if (ld.m.dspark != null) for (slot_ptrs[0..n]) |s| for (s.draft.keys) |kk| {
+        if (ld.m.dspark != null) for (act_idx[0..na]) |k| for (slot_ptrs[k].draft.keys) |kk| {
             if (kk.ctx != null) list.append(gpa, kk) catch {};
         };
         // ONE eval of the step: every slot's state, draft context and the rows kept this step.
@@ -807,12 +833,10 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
     }
     // A completed prompt pass is the prefix a later request resumes from.
     for (slot_ptrs[0..n], 0..) |s, k| {
-        if (fs[k].mode != .verify and total[k] > 1 and fs[k].logits != .none) saveCheckpoint(s);
+        if (fs[k].mode != .verify and total[k] > 1 and fs[k].logits != .none) saveCheckpoint(ld, s);
     }
     return Verdict.ok;
 }
-
-var meter_buf: [256]u8 = undefined;
 
 /// The slot's round counters, reported in its request summary and reset there.
 fn meters(mp: *anyopaque, slot_id: u32, out: *abi.Str) callconv(.c) void {
@@ -822,44 +846,39 @@ fn meters(mp: *anyopaque, slot_id: u32, out: *abi.Str) callconv(.c) void {
         return;
     };
     const per_round: f64 = if (slot.mtp_rounds == 0) 0 else @as(f64, @floatFromInt(slot.mtp_accepted)) / @as(f64, @floatFromInt(slot.mtp_rounds));
-    const text = std.fmt.bufPrint(&meter_buf, "ernie55 MTP: {d} rounds, {d} verify rows, {d} drafts kept ({d:.2}/round), {d} yielded\n", .{
+    const text = std.fmt.bufPrint(&ld.meter_buf, "ernie55 MTP: {d} rounds, {d} verify rows, {d} drafts kept ({d:.2}/round), {d} yielded, {d} serial groups, {d} replays, {d} snap restores, {d} ckpt saves, {d} ckpt hits, {d} closure fallbacks\n", .{
         slot.mtp_rounds, slot.mtp_rows, slot.mtp_accepted, per_round, slot.mtp_yielded,
+        ld.serial_groups, ld.replays, ld.snap_restores, ld.ckpt_saves, ld.ckpt_hits,
+        hc.closureFallbacks() + moe.closureFallbacks(),
     }) catch "";
     out.* = abi.Str.of(text);
     slot.mtp_rounds = 0;
     slot.mtp_rows = 0;
     slot.mtp_accepted = 0;
     slot.mtp_yielded = 0;
+    ld.serial_groups = 0;
+    ld.replays = 0;
+    ld.snap_restores = 0;
+    ld.ckpt_saves = 0;
+    ld.ckpt_hits = 0;
 }
 
 /// Ends a prefix resume: the checkpoint it reads is no longer pinned.
-fn unpinResume(slot: *Slot) void {
+fn unpinResume(ld: *Loaded, slot: *Slot) void {
     if (slot.prefix_resume) |r| {
-        if (checkpoints[r.entry].pins > 0) checkpoints[r.entry].pins -= 1;
+        if (ld.checkpoints[r.entry].pins > 0) ld.checkpoints[r.entry].pins -= 1;
         slot.prefix_resume = null;
     }
 }
 
 /// Keeps the slot's committed prefix as an LRU checkpoint (the oldest unpinned entry is reused).
-fn saveCheckpoint(slot: *Slot) void {
+fn saveCheckpoint(ld: *Loaded, slot: *Slot) void {
     if (!slot.state.valid or slot.state.pos < prefix_cache_min_tokens or slot.state.pos > prefix_cache_max_tokens) return;
-    if (slot.history.ctx == null) return;
-    const hs = ops.shape(slot.history);
-    if (hs[1] < @as(c_int, @intCast(slot.state.pos))) return;
-    var harr = slot.history;
-    const hvec = c.mlx_vector_array_new_data(&harr, 1);
-    _ = c.mlx_eval(hvec);
-    _ = c.mlx_vector_array_free(hvec);
-    // The ids may arrive as int32 (the engine's array) or uint32 (built from the token list):
-    // both are the same 4-byte ids, so read the bits through the matching accessor.
-    const data: [*c]const u32 = if (c.mlx_array_dtype(slot.history) == c.MLX_INT32)
-        @ptrCast(c.mlx_array_data_int32(slot.history))
-    else
-        c.mlx_array_data_uint32(slot.history);
-    if (data == null) return;
+    if (slot.history.items.len < slot.state.pos) return;
+    const data = slot.history.items;
     var pick: ?*Checkpoint = null;
     const n: usize = slot.state.pos;
-    for (&checkpoints) |*cp| {
+    for (&ld.checkpoints) |*cp| {
         // An entry for the same prefix is refreshed, not duplicated (pinned or not: its tokens
         // stay identical, and a resumer has already copied what it reads).
         if (cp.tokens.len == n and std.mem.eql(u32, cp.tokens, data[0..n])) {
@@ -882,44 +901,35 @@ fn saveCheckpoint(slot: *Slot) void {
     for (target.draft_keys, slot.draft.keys) |*dst, src| state_mod.put(dst, src);
     target.draft_offset = slot.draft.offset;
     target.draft_rows = slot.draft.rows;
-    checkpoint_clock += 1;
-    target.used = checkpoint_clock;
-    std.log.info("ernie55: prefix checkpoint at {d} tokens", .{target.tokens.len});
+    ld.checkpoint_clock += 1;
+    target.used = ld.checkpoint_clock;
+    ld.ckpt_saves += 1;
 }
 
-/// `history[from..to]` on the host (a materialized read; history is the exact token sequence).
+/// `history[from..to]` (the slot's exact token sequence, on the host).
 fn historyTokens(slot: *Slot, from: c_int, to: c_int) ?[]const u32 {
-    if (slot.history.ctx == null) return null;
-    const hs = ops.shape(slot.history);
-    if (hs[1] < to) return null;
-    var harr = slot.history;
-    const vec = c.mlx_vector_array_new_data(&harr, 1);
-    _ = c.mlx_eval(vec);
-    _ = c.mlx_vector_array_free(vec);
-    const data: [*c]const u32 = if (c.mlx_array_dtype(slot.history) == c.MLX_INT32)
-        @ptrCast(c.mlx_array_data_int32(slot.history))
-    else
-        c.mlx_array_data_uint32(slot.history);
-    if (data == null) return null;
-    return data[@intCast(from)..@intCast(to)];
+    if (from < 0 or to < from) return null;
+    if (slot.history.items.len < @as(usize, @intCast(to))) return null;
+    return slot.history.items[@intCast(from)..@intCast(to)];
 }
 
-/// The longest checkpoint whose visible tokens match this prompt chunk (its tail is verified as
-/// the later chunks arrive).
-fn pickCheckpoint(chunk: []const u32) ?u32 {
-    var best: ?u32 = null;
-    for (&checkpoints, 0..) |*cp, i| {
-        if (cp.tokens.len == 0) continue;
-        const n = @min(cp.tokens.len, chunk.len);
-        if (!std.mem.eql(u32, cp.tokens[0..n], chunk[0..n])) continue;
-        if (best == null or cp.tokens.len > checkpoints[best.?].tokens.len) best = @intCast(i);
-    }
-    return best;
+/// A host copy of a token array's rows (int32 and uint32 stores read alike).
+fn hostIds(a: A, rows: c_int) ![]u32 {
+    if (rows <= 0) return &.{};
+    ops.Graph.forceAll(&.{a});
+    const data: [*c]const u32 = if (c.mlx_array_dtype(a) == c.MLX_INT32)
+        @ptrCast(c.mlx_array_data_int32(a))
+    else
+        c.mlx_array_data_uint32(a);
+    if (data == null) return error.MlxOpFailed;
+    const out = try gpa.alloc(u32, @intCast(rows));
+    @memcpy(out, data[0..@intCast(rows)]);
+    return out;
 }
 
 /// Puts checkpoint `idx` into the slot: its state and its draft context.
-fn restoreCheckpoint(slot: *Slot, idx: u32) void {
-    const cp = &checkpoints[idx];
+fn restoreCheckpoint(ld: *Loaded, slot: *Slot, idx: u32) void {
+    const cp = &ld.checkpoints[idx];
     slot.state.clear();
     cp.state.snap(&slot.state);
     if (cp.draft_keys.len > 0) {
@@ -927,13 +937,13 @@ fn restoreCheckpoint(slot: *Slot, idx: u32) void {
         slot.draft.offset = cp.draft_offset;
         slot.draft.rows = cp.draft_rows;
     }
-    checkpoint_clock += 1;
-    cp.used = checkpoint_clock;
-    std.log.info("ernie55: prefix resume at {d} tokens", .{cp.tokens.len});
+    ld.checkpoint_clock += 1;
+    cp.used = ld.checkpoint_clock;
+    ld.ckpt_hits += 1;
 }
 
-fn deinitCheckpoints() void {
-    for (&checkpoints) |*cp| {
+fn deinitCheckpoints(ld: *Loaded) void {
+    for (&ld.checkpoints) |*cp| {
         if (cp.tokens.len > 0) gpa.free(cp.tokens);
         cp.tokens = &.{};
         cp.state.deinit();
@@ -1003,6 +1013,10 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
     // A verify while one is open discards the open one (its provisional rows roll back).
     discardOpen(ld);
     var lanes: [max_lanes]OpenLane = @splat(.{});
+    errdefer for (lanes[0..fs.len]) |*lane| {
+        if (lane.law.ctx != null) _ = c.mlx_array_free(lane.law);
+        if (lane.taps.ctx != null) _ = c.mlx_array_free(lane.taps);
+    };
     var maxcap: c_int = 0;
     for (fs, 0..) |*f, k| {
         if (f.slots.len != 1 or f.positions.len != 1 or f.tokens.len != 1) return Verdict.refuse(.unsupported, "ernie55: one slot per lane");
@@ -1013,9 +1027,12 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
         if (!(slot.state.valid and slot.state.pos == @as(u32, @intCast(p0))))
             return Verdict.refuse(.failed, "ernie55: state is not at the round's position");
         const bs: c_int = @intCast(d.block_size);
-        const want: c_int = if (f.accept_cap == 0) @min(bs, @as(c_int, abi.max_round_tokens) - 1) else @min(@as(c_int, @intCast(f.accept_cap)), bs);
+        const want: c_int = @min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1);
         // At long context a verify row costs more than the drafts return: verify t1 alone.
         const cap: c_int = if (p0 > 4096) 0 else want;
+        for (lanes[0..k]) |prev| {
+            if (prev.slot_id == slot.id) return Verdict.refuse(.unsupported, "ernie55: a slot appears twice in one round");
+        }
         lanes[k].slot_id = slot.id;
         lanes[k].p0 = @intCast(p0);
         lanes[k].cap = @intCast(cap);
@@ -1031,7 +1048,7 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
             var drafts: [abi.max_round_tokens]u32 = undefined;
             // A copied draft has no law of ours: a partly copied block stays point masses.
             var law: A = .{ .ctx = null };
-            try draftBlock(ld, d, slot, f, t1, cap, &drafts, if (have == 0) &law else null);
+            try draftBlock(ld, d, slot, f, t1, cap, &drafts, if (have == 0) &law else null, have, lanes[k].tokens[@intCast(have)]);
             @memcpy(lanes[k].tokens[1 + @as(usize, @intCast(have))..@intCast(1 + cap)], drafts[@intCast(have)..@intCast(cap)]);
             lanes[k].law = law;
         }
@@ -1040,7 +1057,7 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
     const rows: c_int = 1 + maxcap;
     const n = fs.len;
     // Every lane's rows, slot-major, each block padded to the group's widest with t1.
-    var idbuf: [max_lanes * 16]u32 = undefined;
+    var idbuf: [max_lanes * abi.max_round_tokens]u32 = undefined;
     const per = @as(usize, @intCast(rows));
     for (0..n) |k| {
         const base = k * per;
@@ -1057,6 +1074,12 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
         offs[k] = lane.p0;
         slot.state.snap(&slot.snap);
     }
+    errdefer for (lanes[0..n]) |lane| {
+        // A failed verify rolls every lane back to its snapshot (the trunk already appended).
+        if (ld.slots.get(lane.slot_id)) |s| {
+            if (s.snap.valid) s.state.restore(&s.snap);
+        }
+    };
     var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
     defer g.deinit();
     const ids = try g.fromU32(idbuf[0 .. n * per], &.{ @intCast(n), rows });
@@ -1099,7 +1122,7 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
 fn finishRound(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
     const ld: *Loaded = @ptrCast(@alignCast(mp));
     const outs: [*]abi.ForwardOut = @ptrCast(out);
-    return finishLanes(ld, &.{accepted}, outs[0..1]) catch |e| {
+    return finishLanes(ld, &.{accepted}, outs[0..1], null) catch |e| {
         std.log.err("ernie55: finish failed: {s}", .{@errorName(e)});
         return Verdict.refuse(.failed, "ernie55: finish failed");
     };
@@ -1108,16 +1131,21 @@ fn finishRound(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c)
 /// `finish` for the group `verify_group` left open (`NativeDrafter.finish_group`).
 fn finishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const ld: *Loaded = @ptrCast(@alignCast(mp));
-    _ = slots;
-    return finishLanes(ld, accepted[0..n], outs[0..n]) catch |e| {
+    return finishLanes(ld, accepted[0..n], outs[0..n], slots[0..n]) catch |e| {
         std.log.err("ernie55: group finish failed: {s}", .{@errorName(e)});
         return Verdict.refuse(.failed, "ernie55: group finish failed");
     };
 }
 
-fn finishLanes(ld: *Loaded, accepted: []const u32, outs: []abi.ForwardOut) !Verdict {
+fn finishLanes(ld: *Loaded, accepted: []const u32, outs: []abi.ForwardOut, expected_slots: ?[]const u32) !Verdict {
     if (!ld.open.active) return Verdict.refuse(.failed, "ernie55: no open verify");
     if (accepted.len != ld.open.count or outs.len != ld.open.count) return Verdict.refuse(.failed, "ernie55: finish lanes do not match the open verify");
+    if (expected_slots) |ids| {
+        if (ids.len != ld.open.count) return Verdict.refuse(.failed, "ernie55: finish lanes do not match the open verify");
+        for (ld.open.lanes[0..ld.open.count], ids) |lane, id| {
+            if (lane.slot_id != id) return Verdict.refuse(.failed, "ernie55: finish lanes do not match the open verify");
+        }
+    }
     const d = if (ld.m.dspark) |*x| x else return Verdict.refuse(.unsupported, "ernie55: no dspark head");
     for (ld.open.lanes[0..ld.open.count], accepted, outs) |*lane, acc, *o| try commitLane(ld, d, lane, acc, o);
     closeOpen(ld);
@@ -1183,12 +1211,12 @@ fn commitLane(ld: *Loaded, d: *dspark_mod.Dspark, lane: *OpenLane, accepted: u32
     slot.mtp_rows += ld.open.rows;
     slot.mtp_accepted += @min(accepted, lane.cap);
     // Acceptance tracking, as the greedy step does: the plain stretch grows while a round is not paying.
-    const min_tenths: u32 = @min(60, 15 + p0 * 15 / 8192);
     if (lane.cap == 0) {
         if (slot.yield_skip > 0) slot.yield_skip -= 1;
     } else {
-        slot.acc_ema = (3 * slot.acc_ema + accepted * 10) / 4;
-        slot.yield_skip = if (slot.acc_ema < min_tenths) @min(64, @max(8, slot.yield_skip * 2)) else 0;
+        const y = policy.yieldUpdate(slot.acc_ema, slot.yield_skip, accepted, p0);
+        slot.acc_ema = y.ema;
+        slot.yield_skip = y.skip;
     }
 }
 
@@ -1286,18 +1314,20 @@ fn truncateAfterVerify(ld: *Loaded, slot: *Slot, p0: u32, rows: u32, new_pos: u3
 /// round (`Forward.draft_temperature` above zero, `laws` asked) draws each draft from the Markov
 /// law at that temperature, seeded by the engine, and returns the law's rows `[cap, vocab]` f32 so
 /// the engine can accept exactly (Leviathan residual). Greedy rounds argmax and return no law.
-fn draftBlock(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forward, t1: u32, cap: c_int, drafts: *[abi.max_round_tokens]u32, laws: ?*A) !void {
+fn draftBlock(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forward, t1: u32, cap: c_int, drafts: *[abi.max_round_tokens]u32, laws: ?*A, begin: c_int, seed_token: u32) !void {
     if (cap == 0) return;
     const vocab: c_int = ops.shape(ld.m.lm_head)[0];
     const temp = f.draft_temperature;
     const sampled = temp > 0 and laws != null;
     var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
     defer g.deinit();
-    const block = try d.block(&g, &slot.draft, t1, ld.m.embed, ld.m.lm_head);
-    var idx: A = try g.fromU32(&.{t1}, &.{1});
+    const block = try d.block(&g, &slot.draft, t1, ld.m.embed, ld.m.lm_head_t);
+    // The Markov chain seeds from the last token actually verified before `begin` (a copy's last
+    // copied token, else t1): suffix drafts condition on the real prefix, not discarded picks.
+    var idx: A = try g.fromU32(&.{seed_token}, &.{1});
     var picks: [abi.max_round_tokens]A = undefined;
     var rows: [abi.max_round_tokens]A = undefined;
-    for (0..@intCast(cap)) |i| {
+    for (@as(usize, @intCast(begin))..@as(usize, @intCast(cap))) |i| {
         const row = try g.slice(block, &.{ @intCast(i), 0 }, &.{ @intCast(i + 1), vocab }, &.{ 1, 1 });
         var z = try d.markov(&g, idx, row);
         if (f.suppress_mask.ctx != null) z = try g.where(.{ .ctx = f.suppress_mask.ctx }, try g.scalar(-std.math.inf(f32)), z);
@@ -1305,7 +1335,7 @@ fn draftBlock(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.For
             const scaled = try g.div(try g.astype(z, c.MLX_FLOAT32), try g.scalar(temp));
             rows[i] = try g.softmaxAxis(scaled, -1, false);
             // A key per position, derived from the engine's seed: the draws are deterministic.
-            const key = try g.randomKey(f.draft_seed +% @as(u64, i) *% 0x9E3779B97F4A7C15);
+            const key = try g.randomKey(f.draft_seed +% @as(u64, @intCast(i)) *% 0x9E3779B97F4A7C15);
             idx = try g.randomCategorical(scaled, -1, key);
             picks[i] = idx;
         } else {
@@ -1313,18 +1343,19 @@ fn draftBlock(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.For
             picks[i] = idx;
         }
     }
-    const stacked = try g.concatenateAxis(picks[0..@intCast(cap)], 0);
+    const gen: []const A = picks[@as(usize, @intCast(begin))..@intCast(cap)];
+    const stacked = try g.concatenateAxis(gen, 0);
     if (sampled) {
-        const law = try g.concatenateAxis(rows[0..@intCast(cap)], 0);
+        const law = try g.concatenateAxis(rows[@as(usize, @intCast(begin))..@intCast(cap)], 0);
         ops.Graph.forceAll(&.{ stacked, law });
         const data = c.mlx_array_data_uint32(stacked);
-        for (0..@intCast(cap)) |i| drafts[i] = data[i];
+        for (gen, 0..) |_, j| drafts[@as(usize, @intCast(begin)) + j] = data[j];
         laws.?.* = retain(law);
         return;
     }
     g.force(stacked);
     const data = c.mlx_array_data_uint32(stacked);
-    for (0..@intCast(cap)) |i| drafts[i] = data[i];
+    for (gen, 0..) |_, j| drafts[@as(usize, @intCast(begin)) + j] = data[j];
 }
 
 fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forward, p0: c_int, t1: u32) !abi.Round {
@@ -1336,7 +1367,11 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
         defer g.deinit();
         const ids = try g.fromU32(&.{t1}, &.{ 1, 1 });
         var taps: A = state_mod.empty;
-        const logits = try ld.m.run(&g, ids, p0, null, &slot.state, true, null, &taps);
+        const logits = ld.m.run(&g, ids, p0, null, &slot.state, true, null, &taps) catch |e| {
+            slot.state.clear();
+            slot.snap.clear();
+            return e;
+        };
         const am = try g.argmaxAxis(logits, -1, false);
         ops.Graph.forceAll(&.{ am, taps });
         const next = c.mlx_array_data_uint32(am)[0];
@@ -1356,13 +1391,12 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
     }
     // One drafted round must beat that many plain rows on average: the bar rises with context,
     // where each verify row costs more attention while the weights amortize the same.
-    const min_tenths: u32 = @min(60, 15 + @as(u32, @intCast(@max(0, p0))) * 15 / 8192);
     const bs: c_int = @intCast(d.block_size);
-    const cap: c_int = if (f.accept_cap == 0) @min(bs, @as(c_int, abi.max_round_tokens) - 1) else @min(@as(c_int, @intCast(f.accept_cap)), bs);
+    const cap: c_int = @min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1);
 
     // Draft: block logits, then the Markov chain over slots (each slot's bias from the last pick).
     var drafts: [abi.max_round_tokens]u32 = undefined;
-    try draftBlock(ld, d, slot, f, t1, cap, &drafts, null);
+    try draftBlock(ld, d, slot, f, t1, cap, &drafts, null, 0, t1);
 
     // Verify: one chunk of [t1, drafts...] through the trunk, keeping a rollback point.
     var ids_buf: [abi.max_round_tokens]u32 = undefined;
@@ -1375,6 +1409,9 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
         var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
         defer g.deinit();
         slot.state.snap(&slot.snap);
+        errdefer {
+            if (slot.snap.valid) slot.state.restore(&slot.snap) else slot.state.clear();
+        }
         const ids = try g.fromU32(ids_buf[0..@intCast(1 + cap)], &.{ 1, 1 + cap });
         var taps: A = state_mod.empty;
         const logits = try ld.m.run(&g, ids, p0, null, &slot.state, true, null, &taps);
@@ -1422,8 +1459,9 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
     slot.mtp_accepted += accepted;
     // Track acceptance and yield when a drafted round is not paying: the plain stretch doubles
     // (8, 16, 32, 64) while retries stay unproductive, and drafting resumes once one pays.
-    slot.acc_ema = (3 * slot.acc_ema + accepted * 10) / 4;
-    slot.yield_skip = if (slot.acc_ema < min_tenths) @min(64, @max(8, slot.yield_skip * 2)) else 0;
+    const y = policy.yieldUpdate(slot.acc_ema, slot.yield_skip, accepted, @intCast(@max(0, p0)));
+    slot.acc_ema = y.ema;
+    slot.yield_skip = y.skip;
 
     // Commit the kept tokens to the replay history.
     const n_tokens: u32 = 1 + accepted;
@@ -1440,31 +1478,17 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
 }
 
 fn appendHistory(ld: *Loaded, slot: *Slot, tokens: []const u32) !void {
-    var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
-    defer g.deinit();
-    const ids = try g.fromU32(tokens, &.{ 1, @intCast(tokens.len) });
-    if (slot.history.ctx == null) {
-        slot.history = retain(ids);
-        return;
+    _ = ld;
+    if (slot.history.items.len > 0 and slot.state.pos < slot.history.items.len and slot.state.pos > 0) {
+        // A rolled-back round may have left rows past the committed position.
+        slot.history.items.len = slot.state.pos;
     }
-    const joined = try g.concatenateAxis(&.{ slot.history, ids }, 1);
-    _ = c.mlx_array_free(slot.history);
-    slot.history = retain(joined);
+    try slot.history.appendSlice(gpa, tokens);
 }
 
-/// The conformance fixture: a tiny ERNIE-shaped config. The weights and the forward land with the port.
+/// No tiny loadable pack is committed yet (the parity toy lives outside this repo; see
+/// parity.sh): conformance runs against a real pack via `scripts/check.sh --model`.
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
-    const files = [_]kit.sdk.fixture.File{
-        .{ .name = "config.json", .bytes =
-        \\{"model_type":"ernie5_5_moe","vocab_size":64,"hidden_size":32,"intermediate_size":64,
-        \\"num_hidden_layers":1,"num_attention_heads":4,"head_dim":16,"q_lora_rank":16,"o_groups":2,"o_lora_rank":8,
-        \\"sliding_window":8,"compress_ratios":[128],"hc_mult":4,"hc_sinkhorn_iters":2,
-        \\"moe_intermediate_size":16,"moe_latent_size":8,"n_routed_experts":8,"num_experts_per_tok":2,
-        \\"hybrid_mla_num_attention_heads":4,"hybrid_mla_kv_lora_rank":8,"hybrid_mla_qk_nope_head_dim":8,
-        \\"hybrid_mla_qk_rope_head_dim":8,"hybrid_mla_v_head_dim":16,"index_n_heads":4,"index_head_dim":8,
-        \\"index_topk":4,"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024}
-        },
-        .{ .name = "generation_config.json", .bytes = "{\"temperature\":0.6}" },
-    };
-    return .{ .files = try a.dupe(kit.sdk.fixture.File, &files) };
+    _ = a;
+    return error.NoFixture;
 }

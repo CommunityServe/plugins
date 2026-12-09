@@ -1,5 +1,6 @@
-//! Runs the tiny ERNIE model from `oracle/tiny_out/` through this plugin's forward and compares each layer
-//! and the logits with the LeanZero reference's dump. Built with `zig build-exe`, linked against the machine's MLX.
+//! Runs the tiny ERNIE model from `$ERNIE_ORACLE_DIR/tiny_out/` through this plugin's forward and compares each
+//! layer and the logits with the LeanZero reference's dump. Built and run by `parity.sh` (opt-in: it links the
+//! host's MLX, so it is not part of `zig build test`).
 //! The tiny fixture is all F32, so its safetensors are read directly (no lazy `Load` primitive).
 
 const std = @import("std");
@@ -10,6 +11,7 @@ const config_mod = @import("config.zig");
 const state = @import("state.zig");
 const dsa = @import("dsa.zig");
 const dspark_mod = @import("dspark.zig");
+const attn = @import("attn.zig");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 
@@ -36,6 +38,12 @@ const MapSrc = struct {
         return c.mlx_array_new_data(ptr, &dims, @intCast(shp.items.len), c.MLX_FLOAT32);
     }
 };
+
+/// The oracle root: `$ERNIE_ORACLE_DIR` or the author's tree (see parity.sh).
+fn oracleDir() []const u8 {
+    if (std.c.getenv("ERNIE_ORACLE_DIR")) |d| return std.mem.span(d);
+    return "/Users/teejer/Documents/ai/inference/model/amazonErgo/oracle";
+}
 
 fn zpath(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
     const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
@@ -105,7 +113,8 @@ pub fn main() !void {
     var stream = c.mlx_stream_new();
     check(c.mlx_get_default_stream(&stream, dev));
 
-    const dir = "/Users/teejer/Documents/ai/inference/model/amazonErgo/oracle/tiny_out";
+    var dirbuf: [512]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dirbuf, "{s}/tiny_out", .{oracleDir()});
     var pbuf: [256]u8 = undefined;
     const cfg_text = try readFile(try std.fmt.bufPrint(&pbuf, "{s}/config.json", .{dir}));
     defer gpa.free(cfg_text);
@@ -142,7 +151,9 @@ pub fn main() !void {
         defer gpa.free(gb);
         const nd = c.mlx_array_ndim(out);
         const want = c.mlx_array_new_data(gb.ptr, c.mlx_array_shape(out), @intCast(nd), c.MLX_FLOAT32);
-        std.debug.print("layer{d} max abs diff: {e}\n", .{ i, try maxDiff(&g, out, want) });
+        const ld = try maxDiff(&g, out, want);
+        std.debug.print("layer{d} max abs diff: {e}\n", .{ i, ld });
+        if (ld > 1e-3) return error.Mismatch;
     }
 
     const out = try m.forward(&g, ids, 0);
@@ -156,6 +167,7 @@ pub fn main() !void {
     try cacheFixture(stream);
     try batchFixture(stream);
     try dsparkFixture(stream);
+    try qnormFixture(stream, &m);
     std.debug.print("parity OK\n", .{});
 }
 
@@ -163,7 +175,8 @@ pub fn main() !void {
 /// each step's last-row logits compared with `oracle/tiny_cache_out/steps.bin`.
 fn cacheFixture(stream: c.mlx_stream) !void {
     dsa.sparse_prefill_min_ctx = 0;
-    const dir = "/Users/teejer/Documents/ai/inference/model/amazonErgo/oracle/tiny_cache_out";
+    var dirbuf: [512]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dirbuf, "{s}/tiny_cache_out", .{oracleDir()});
     var pbuf: [256]u8 = undefined;
     const cfg_text = readFile(try std.fmt.bufPrint(&pbuf, "{s}/config.json", .{dir})) catch return;
     defer gpa.free(cfg_text);
@@ -228,7 +241,8 @@ fn cacheFixture(stream: c.mlx_stream) !void {
 /// The batched trunk against serial steps: two slots at different positions, each state advancing
 /// exactly as a solo run's would, and each row's logits equal to its solo logits.
 fn batchFixture(stream: c.mlx_stream) !void {
-    const dir = "/Users/teejer/Documents/ai/inference/model/amazonErgo/oracle/tiny_cache_out";
+    var dirbuf: [512]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dirbuf, "{s}/tiny_cache_out", .{oracleDir()});
     var pbuf: [256]u8 = undefined;
     const cfg_text = readFile(try std.fmt.bufPrint(&pbuf, "{s}/config.json", .{dir})) catch return;
     defer gpa.free(cfg_text);
@@ -380,7 +394,8 @@ fn batchFixture(stream: c.mlx_stream) !void {
 /// The DSpark draft head against the toy oracle: taps, context keys, block logits and the Markov-
 /// chained slot logits.
 fn dsparkFixture(stream: c.mlx_stream) !void {
-    const dir = "/Users/teejer/Documents/ai/inference/model/amazonErgo/oracle/tiny_dspark_out";
+    var dirbuf: [512]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dirbuf, "{s}/tiny_dspark_out", .{oracleDir()});
     var pbuf: [256]u8 = undefined;
     const cfg_text = readFile(try std.fmt.bufPrint(&pbuf, "{s}/config.json", .{dir})) catch return;
     defer gpa.free(cfg_text);
@@ -459,7 +474,7 @@ fn dsparkFixture(stream: c.mlx_stream) !void {
     }
 
     const next: u32 = 25;
-    const block = try d.block(&g, &ctx, next, m.embed, m.lm_head); // [3, vocab]
+    const block = try d.block(&g, &ctx, next, m.embed, m.lm_head_t); // [3, vocab]
     const want_block = try readFile(try std.fmt.bufPrint(&pbuf, "{s}/block_logits.bin", .{dir}));
     defer gpa.free(want_block);
     const wb = c.mlx_array_new_data(want_block.ptr, &[_]c_int{ 3, 64 }, 2, c.MLX_FLOAT32);
@@ -493,4 +508,26 @@ fn dsparkFixture(stream: c.mlx_stream) !void {
     const joined = try g.concatenateAxis(&.{ slots[0], slots[1], slots[2] }, 0);
     const ws = c.mlx_array_new_data(want_slots.ptr, &[_]c_int{ 3, 64 }, 2, c.MLX_FLOAT32);
     std.debug.print("dspark slot logits max abs diff: {e}\n", .{try maxDiff(&g, joined, ws)});
+}
+
+/// The HCA latent must feed the RMSNorm-ed q latent to `wq_b` (the reference's order). The oracle
+/// fixtures carry an all-ones `q_norm`, which cannot tell the two orders apart (the post-`wq_b`
+/// RMSNorm absorbs the scalar), so this check installs a varying `q_norm` and compares directly.
+fn qnormFixture(stream: c.mlx_stream, m: *model_mod.Model) !void {
+    var g = ops.Graph.init(stream);
+    defer g.deinit();
+    if (m.layers[0].attention != .hca) return error.NoHca;
+    const hca: *attn.Hca = &m.layers[0].attention.hca;
+    const ql: c_int = @intCast(ops.shape(hca.q_norm)[0]);
+    const idx = try g.op(c.mlx_arange, .{ 0.0, @as(f64, @floatFromInt(ql)), 1.0, c.MLX_FLOAT32 });
+    const w = try g.add(try g.mul(idx, try g.scalar(0.01)), try g.scalar(0.5));
+    hca.q_norm = w;
+    const ids = try g.fromU32(&.{ 3, 17 }, &.{ 1, 2 });
+    const x = try g.takeAxis(m.embed, ids, 0);
+    const lat = try hca.latent(&g, x);
+    const qr = try g.fastRmsNorm(try hca.wq_a.call(&g, x), w, hca.eps);
+    const want_q = try hca.wq_b.call(&g, qr);
+    const d = try maxDiff(&g, lat.q, want_q);
+    std.debug.print("qnorm latent max abs diff: {e}\n", .{d});
+    if (d > 1e-5) return error.QnormMismatch;
 }

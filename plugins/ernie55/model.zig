@@ -51,6 +51,8 @@ pub const Batch = struct {
 
 pub const Layer = struct {
     is_dsa: bool,
+    /// The trunk RMSNorm eps for this model's layers.
+    eps: f32,
     attn_norm: A,
     ffn_norm: A,
     attn_hc: hc.HyperConnection,
@@ -69,14 +71,14 @@ pub const Layer = struct {
         dsa_st: ?*state.DsaState,
     ) !A {
         const ap = try self.attn_hc.pre(g, h0);
-        const an = try g.fastRmsNorm(ap.collapsed, self.attn_norm, eps);
+        const an = try g.fastRmsNorm(ap.collapsed, self.attn_norm, self.eps);
         const ao = switch (self.attention) {
             .hca => |*a| try a.forward(g, an, offset, hca_mask, hca_st),
             .dsa => |*a| try a.forward(g, an, offset, dsa_mask, dsa_st),
         };
         const h1 = try self.attn_hc.expand(g, ao, h0, ap.post, ap.comb);
         const fp = try self.ffn_hc.pre(g, h1);
-        const fn_ = try g.fastRmsNorm(fp.collapsed, self.ffn_norm, eps);
+        const fn_ = try g.fastRmsNorm(fp.collapsed, self.ffn_norm, self.eps);
         const fo = switch (self.ffn) {
             .dense => |*f| try f.call(g, fn_),
             .latent => |*f| try f.forward(g, fn_),
@@ -89,7 +91,7 @@ pub const Layer = struct {
     /// `hca_masks` / `dsa_masks` are per slot, for a block forwarding several rows.
     pub fn forwardBatch(self: *const Layer, g: *ops.Graph, h0: A, b: Batch, li: usize, hca_masks: []?A, dsa_masks: []?A) !A {
         const ap = try self.attn_hc.pre(g, h0);
-        const an = try g.fastRmsNorm(ap.collapsed, self.attn_norm, eps);
+        const an = try g.fastRmsNorm(ap.collapsed, self.attn_norm, self.eps);
         const n = b.offsets.len;
         var ao: A = undefined;
         switch (self.attention) {
@@ -117,8 +119,7 @@ pub const Layer = struct {
                 }
                 var roped = roped_parts[0];
                 for (roped_parts[1..n]) |part| roped = try g.concatenateAxis(&.{ roped, part }, 2);
-                const qr = try g.fastRmsNorm(lat.qr, a.q_norm, a.eps);
-                ao = try a.outProj(g, roped, qr);
+                ao = try a.outProj(g, roped, lat.qr);
             },
             .dsa => |*a| {
                 const lat = try a.latent(g, an);
@@ -137,7 +138,7 @@ pub const Layer = struct {
         }
         const h1 = try self.attn_hc.expand(g, ao, h0, ap.post, ap.comb);
         const fp = try self.ffn_hc.pre(g, h1);
-        const fn_ = try g.fastRmsNorm(fp.collapsed, self.ffn_norm, eps);
+        const fn_ = try g.fastRmsNorm(fp.collapsed, self.ffn_norm, self.eps);
         const fo = switch (self.ffn) {
             .dense => |*f| try f.call(g, fn_),
             .latent => |*f| try f.forward(g, fn_),
@@ -146,8 +147,6 @@ pub const Layer = struct {
     }
 };
 
-var eps: f32 = 1e-6;
-
 pub const Model = struct {
     cfg: config_mod.Config,
     stream: c.mlx_stream,
@@ -155,6 +154,9 @@ pub const Model = struct {
     norm: A,
     hc_head: hc.Head,
     lm_head: A,
+    /// `lm_head` transposed and cast to F32, once at load: every head call reuses it instead of
+    /// materializing a full-vocab F32 copy per token (3.3 GB written per decode step otherwise).
+    lm_head_t: A,
     multimax_ranges: A,
     multimax_ts: A,
     uses_multimax: bool,
@@ -216,8 +218,7 @@ pub const Model = struct {
         h = try hc.Head.call(g, &self.hc_head, h);
         h = try g.fastRmsNorm(h, self.norm, self.cfg.rms_norm_eps);
         if (hidden_out) |hp| hp.* = h;
-        const axes = [_]c_int{ 1, 0 };
-        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), try g.astype(try g.op(c.mlx_transpose_axes, .{ self.lm_head, &axes, 2 }), c.MLX_FLOAT32));
+        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), self.lm_head_t);
         if (self.uses_multimax) logits = try g.multimax(logits, self.multimax_ranges, self.multimax_ts);
         return logits;
     }
@@ -279,8 +280,7 @@ pub const Model = struct {
         h = try hc.Head.call(g, &self.hc_head, h);
         h = try g.fastRmsNorm(h, self.norm, self.cfg.rms_norm_eps);
         if (hidden_out) |hp| hp.* = h;
-        const axes = [_]c_int{ 1, 0 };
-        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), try g.astype(try g.op(c.mlx_transpose_axes, .{ self.lm_head, &axes, 2 }), c.MLX_FLOAT32));
+        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), self.lm_head_t);
         if (self.uses_multimax) logits = try g.multimax(logits, self.multimax_ranges, self.multimax_ts);
         return logits;
     }
@@ -314,7 +314,6 @@ fn need(a: A, what: []const u8) !A {
 }
 
 pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
-    eps = cfg.rms_norm_eps;
     // A graph for load-time dequantization of the small per-head banks.
     var dg = ops.Graph.init(stream);
     defer dg.deinit();
@@ -335,6 +334,7 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
             .scale = try need(take(src, "model.hc_head.scale"), "hc_head.scale"),
         },
         .lm_head = try need(take(src, "lm_head.weight"), "lm_head"),
+        .lm_head_t = .{ .ctx = null },
         .multimax_ranges = take(src, "multimax_ranges"),
         .multimax_ts = take(src, "multimax_ts"),
         .uses_multimax = cfg.uses_multimax,
@@ -344,11 +344,18 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
         .tap_layers = &.{},
         .dspark = null,
     };
+    {
+        const axes = [_]c_int{ 1, 0 };
+        const t = try dg.op(c.mlx_transpose_axes, .{ m.lm_head, &axes, 2 });
+        m.lm_head_t = retain(try dg.astype(t, c.MLX_FLOAT32));
+        dg.force(m.lm_head_t);
+    }
     m.layers = try gpa.alloc(Layer, cfg.num_hidden_layers);
     for (m.layers, 0..) |*layer, i| {
         const l: u32 = @intCast(i);
         const is_dsa = cfg.isDsa(l);
         layer.is_dsa = is_dsa;
+        layer.eps = cfg.rms_norm_eps;
         layer.attn_norm = try need(take(src, try p(&buf, "model.layers.{d}.attn_norm.weight", .{i})), "attn_norm");
         layer.ffn_norm = try need(take(src, try p(&buf, "model.layers.{d}.ffn_norm.weight", .{i})), "ffn_norm");
         layer.attn_hc = try loadHc(src, &buf, "model.", i, "attn_hc", cfg);
@@ -373,7 +380,7 @@ fn p(buf: []u8, comptime fmt: []const u8, args: anytype) ![]const u8 {
 
 /// The compressor ratio shared by the HCA layers (0 = the pack has none).
 fn firstRatio(cfg: config_mod.Config) c_int {
-    for (cfg.compress_ratios) |r| if (r > 0) return @intCast(r);
+    for (cfg.compress_ratios[0..cfg.num_hidden_layers]) |r| if (r > 0) return @intCast(r);
     return 0;
 }
 
@@ -561,7 +568,6 @@ fn loadDspark(src: anytype, buf: []u8, cfg: config_mod.Config, yarn: ?rope_mod.Y
         .norm = try need(take(src, "dspark.norm.weight"), "dspark norm"),
         .markov_w1 = try need(take(src, "dspark.markov_w1.weight"), "dspark markov_w1"),
         .markov_w2 = weights.fromSource(src, "dspark.markov_w2.weight", buf2()),
-        .confidence = weights.fromSource(src, "dspark.confidence_head.projection.weight", buf2()),
         .block_size = cfg.dspark_block_size,
         .noise = cfg.dspark_noise_token_id,
         .hc_mult = cfg.hc_mult,

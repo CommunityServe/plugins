@@ -59,11 +59,6 @@ fn dequantize(g: *ops.Graph, w: A, scales: A, biases: A, bits: u32, group: u32, 
     return kept;
 }
 
-pub fn dense(l: Linear, g: *ops.Graph) !Linear {
-    if (l.mode == .dense) return l;
-    return .{ .w = try dequantize(g, l.w, l.scales, l.biases, l.bits, l.group, l.mode) };
-}
-
 pub fn denseMulti(m: MultiLinear, g: *ops.Graph) !MultiLinear {
     if (m.mode == .dense) return m;
     return .{ .w = try dequantize(g, m.w, m.scales, m.biases, m.bits, m.group, m.mode), .groups = m.groups };

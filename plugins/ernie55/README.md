@@ -5,7 +5,7 @@ ERNIE 5.5 Flash Preview (`model_type: ernie5_5_moe`) for mlx-serve, on the outsi
 Ported from the Apache-2.0 MLX reference in `Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero`
 (`ernie5_5_mlx/ernie5_5_moe.py`, itself a port of Baidu's vLLM-ERNIE plugin), validated layer by layer
 against it on a toy checkpoint (max abs logit diff 1.3e-7) and step by step on its own cached run
-(prompt chunks + decode, 1.2e-7).
+(prompt chunks + decode, 1.2e-7). See NOTICE for the full provenance chain.
 
 ## What it serves
 
@@ -29,7 +29,8 @@ The DSA indexer is ported: past window + top-k (2176 tokens) each query reads on
 older keys plus its window. Decode always selects; prompt chunks switch to the gathered block form
 past 16k context (below that the dense block is faster, since the attended width is not yet much
 smaller than S), so a prompt between 2176 tokens and that threshold attends a superset of the
-reference's set.
+reference's set. DSA cache appends rewrite the capacity buffer per token (`mlx_slice_update` on
+immutable arrays); that is negligible at 9k context and grows past ~32k.
 
 The two mHC steps and the MoE are traced into MLX-compiled closures (weights as inputs, so one
 compiled function serves every layer): mHC for every input shape, the MoE for one-row steps,
@@ -45,7 +46,7 @@ prefix; a compressor window that completed inside the verify falls back to the r
 
 The round is self-yielding: an accepted-per-round estimate, with a bar that rises with context, makes
 the plugin decode plainly for a doubling stretch (8, 16, 32, 64 rounds) while drafts stop paying, and
-resume drafting once one does. Measured on 9k prose: 5.5 tok/s before the yield, 13.4 after (12.3 plain).
+resume drafting once one does (on 9k prose that took decode from 5.5 tok/s back to plain speed).
 
 ## Prefix cache
 
@@ -61,14 +62,14 @@ prefill to 1.3 s (1.0 s on an exact repeat), with identical output.
 `Caps.spec_rollback`: a verify's rows run as one warm chunk, and the state before the round is
 snapshotted (retained immutable arrays + counters) so the engine's re-forward of the accepted prefix
 restores it exactly. Greedy output with PLD on equals PLD off; on echo-shaped text decode went
-12.4 -> 15.5 tok/s (+25%). The engine currently keeps PLD off for module-owned state by policy
-(`specInitWiring`); this checkout is patched locally to allow it for a rollback-capable module with
-no MTP head, and to mark PLD's verify forward as provisional (`spec_verify`). Prose prompts can be
-slower with PLD, since rejected drafts still cost a verify; the n-gram gate decides per request.
+12.4 -> 15.5 tok/s (+25%). The engine admits PLD on a rollback-capable module-owned arch since
+mlx-serve#1582. Prose prompts can be slower with PLD, since rejected drafts still cost a verify;
+the n-gram gate decides per request.
 
 ## Measured
 
-On one M3 Ultra 512 GB, this pack (145 GB), greedy:
+On one M3 Ultra 512 GB, greedy, on `baidu/ERNIE-5.5-Flash-Preview` quantized to an MLX mixed
+4/8-bit pack ([ERNIE-5.5-Flash-Preview-MLX-mixed-4-8](https://huggingface.co/teejer/ERNIE-5.5-Flash-Preview-MLX-mixed-4-8), 145 GB, mxfp8 group 32 with 4-bit overrides):
 
 | Prompt | Prefill | Decode |
 |---|---|---|
@@ -79,6 +80,15 @@ On one M3 Ultra 512 GB, this pack (145 GB), greedy:
 
 Decode used to replay the token history (3.4 tok/s at 32 tokens, quadratic after); the cache makes it
 nearly flat with context.
+
+## Compatibility
+
+- Kit: builds on the pinned kit. Batched prefill (`Caps.batches_prefill` / `forward_group`, below)
+  lights up only on a kit carrying mlx-serve#1623; on older kits prefills run one slot at a time.
+- MTP rounds follow the engine's round policy, which needs the ladder timed at load
+  (`--warmup-full`). On this pack that timing exceeds the 120 s warm-request budget
+  (mlx-serve#1583), so MTP stays off on a stock engine until that lands; every MTP number below
+  was measured with the local ladder fix applied.
 
 ## Batched slots
 
@@ -91,11 +101,9 @@ split the same way: the matmuls over every lane's rows run once per tick (`Hca.l
 `Dsa.latent`), and only the position-dependent core (RoPE, cache, compressor, SDPA, indexer
 selection) is per slot, with the output path reassembled across lanes around its inverse-RoPE
 step. Three concurrent 120-token requests: 27.4 s serial -> 12.6 s batched (2.2x, 11.1 tok/s
-each). With MTP on, the per-slot draft rounds serialize and the group gains nothing (10.8 s
-sequential MTP vs 13.3 s concurrent), so batching pays in plain decode alone.
+each). That is the plain-decode path; with MTP on, grouped rounds (below) carry the concurrency.
 
-Batched prefill (`Caps.batches_prefill`, `ModelTable.forward_group`; added to the kit by
-mlx-serve PR #1623, so this builds only against a kit that includes it): prompts that start together carry their one-chunk span through a single
+Batched prefill (`Caps.batches_prefill`, `ModelTable.forward_group`; mlx-serve#1623): prompts that start together carry their one-chunk span through a single
 trunk call, each slot keeping its own offset, masks and state. The plugin forwards plain rows
 together (chunked like `run`) and falls back to the serial forward for a row that needs its own
 bookkeeping (a pending snapshot, a prefix resume, a checkpointed prefix). Against a cold solo run,
@@ -105,13 +113,7 @@ spanning several internal chunks matched exactly.
 Grouped MTP rounds (`verify_group` + `finish_group`, `group_width` 8): the engine's round policy
 drives the drafts (`every_round = false`), several slots' blocks are verified as one padded
 batched trunk, and each slot keeps its own accepted prefix. Three concurrent 120-token requests:
-10.6 s one at a time with MTP -> 7.1 s grouped (1.49x; 22-26 tok/s each). The engine times its
-round ladder at load, which needs `--warmup-full`; without the ladder MTP stays off.
-
-The plugin's rounds follow the engine's policy (`every_round = false`), which needs the round
-ladder timed at load (`--warmup-full`). On this pack that timing runs past the 120 s warm-request
-limit, so MTP stays off on a stock engine until the ladder fix of mlx-serve issue #1583 lands
-(kept locally here).
+10.6 s one at a time with MTP -> 7.1 s grouped (1.49x; 22-26 tok/s each).
 
 Sampled requests draft too (`verify` + `finish`): the plugin draws its drafts from the Markov law
 at the request's temperature (seeded by the engine) and returns that law per draft, so the
@@ -128,4 +130,4 @@ resumed and a cold prefix). The batched trunk itself matches serial to ~2e-7 in 
 ## Not supported
 
 - Draft trees, layer capture, vision.
-- The DSpark draft head and `flashindexer` (the reference pack leaves them out too).
+- `flashindexer` (refused in config; the reference pack leaves it out too).

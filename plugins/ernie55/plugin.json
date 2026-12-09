@@ -1,17 +1,19 @@
 {
   "name": "ernie55",
+  "title": "ERNIE 5.5 Flash Preview",
   "kind": "model",
   "version": "0.2.0",
-  "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE.",
+  "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE, DSpark MTP.",
   "models": [
-    "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero",
-    "baidu/ERNIE-5.5-Flash-Preview"
+    "baidu/ERNIE-5.5-Flash-Preview (FP8 blockwise + FP4 experts, DSpark head)",
+    "teejer/ERNIE-5.5-Flash-Preview-MLX-mixed-4-8 (MLX mxfp8 group 32, routed experts mxfp4)",
+    "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero"
   ],
   "requires_mlx_serve": ">=26.11.4",
+  "kit_note": "Batched prefill (Caps.batches_prefill / ModelTable.forward_group) needs a kit with ddalcu/mlx-serve#1623; on an older kit the plugin builds and serves without it (prefills run one slot at a time). MTP rounds need the round-ladder fix of ddalcu/mlx-serve#1583 to price on this pack; without it the engine leaves MTP off.",
   "fixture": "none",
+  "fixture_reason": "The packs are 145 GB and no tiny loadable pack is committed yet; run conformance against a real pack (scripts/check.sh --model).",
+  "test_step": "test",
   "maintainers": [],
-  "license": "Apache-2.0",
-  "title": "ERNIE 5.5 Flash Preview",
-  "fixture_reason": "The pack is 145 GB: the conformance suite needs a tiny pack the plugin can load.",
-  "test_step": "test"
+  "license": "Apache-2.0"
 }

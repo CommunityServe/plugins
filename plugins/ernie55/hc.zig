@@ -25,13 +25,19 @@ pub const HyperConnection = struct {
     /// The pre mix: collapse the streams to one hidden row and return the post/comb mixes the expand reads.
     pub fn pre(self: *const HyperConnection, g: *ops.Graph, x: A) !Pre {
         // Compiled per input shape (MLX caches each): one trace per prompt chunk width.
-        if (Fns.ensure(self, g.s)) return self.preCompiled(g, x) catch self.preOps(g, x);
+        if (Fns.ensure(self, g.s)) return self.preCompiled(g, x) catch {
+            Fns.noteFailure();
+            return self.preOps(g, x);
+        };
         return self.preOps(g, x);
     }
 
     /// Put a sublayer's output back into the streams: `post * x + comb^T * residual`.
     pub fn expand(self: *const HyperConnection, g: *ops.Graph, x: A, residual: A, post: A, comb: A) !A {
-        if (Fns.ensure(self, g.s)) return self.expandCompiled(g, x, residual, post, comb) catch self.expandOps(g, x, residual, post, comb);
+        if (Fns.ensure(self, g.s)) return self.expandCompiled(g, x, residual, post, comb) catch {
+            Fns.noteFailure();
+            return self.expandOps(g, x, residual, post, comb);
+        };
         return self.expandOps(g, x, residual, post, comb);
     }
 
@@ -84,6 +90,18 @@ const Fns = struct {
     var eps: f32 = 0;
     var norm_eps: f32 = 0;
     var stream: c.mlx_stream = .{ .ctx = null };
+    /// A failed apply latches the plain-op path (logged once) instead of retrying every layer.
+    var failed: bool = false;
+    /// Compiled-closure fallbacks since load, for the meters line.
+    pub var fallbacks: u64 = 0;
+
+    fn noteFailure() void {
+        fallbacks += 1;
+        if (!failed) {
+            failed = true;
+            std.log.err("ernie55: compiled hyper-connection failed; using plain ops", .{});
+        }
+    }
 
     /// Releases the compiled pair (model unload).
     pub fn deinit() void {
@@ -94,9 +112,12 @@ const Fns = struct {
         hc_mult = 0;
         iters = 0;
         stream = .{ .ctx = null };
+        failed = false;
+        fallbacks = 0;
     }
 
     fn ensure(self: *const HyperConnection, s: c.mlx_stream) bool {
+        if (failed) return false;
         if (pre_c != null and exp_c != null and hc_mult == self.hc_mult and iters == self.iters and
             eps == self.eps and norm_eps == self.norm_eps and stream.ctx == s.ctx)
         {
@@ -207,6 +228,11 @@ fn expandMix(g: *ops.Graph, x: A, residual: A, post: A, comb: A) !A {
     const y = try g.mul(try g.expandDims(post, 3), try g.expandDims(x, 2));
     const r = try g.matmul(try g.swapaxes(comb, -1, -2), try g.astype(residual, c.MLX_FLOAT32));
     return g.astype(try g.add(y, r), c.mlx_array_dtype(x));
+}
+
+/// Compiled-closure fallbacks since load (for the meters line).
+pub fn closureFallbacks() u64 {
+    return Fns.fallbacks;
 }
 
 /// Releases the compiled HC functions (called when the model unloads).

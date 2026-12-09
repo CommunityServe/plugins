@@ -150,7 +150,10 @@ pub const LatentMoe = struct {
 
     pub fn forward(self: *const LatentMoe, g: *ops.Graph, x: A) !A {
         // Compiled for one-row decode steps, where the shape is fixed.
-        if (ops.shape(x)[1] == 1 and Fns.ensure(self, g.s)) return self.compiled(g, x) catch self.core(g, x);
+        if (ops.shape(x)[1] == 1 and Fns.ensure(self, g.s)) return self.compiled(g, x) catch {
+            Fns.noteFailure();
+            return self.core(g, x);
+        };
         return self.core(g, x);
     }
 
@@ -258,6 +261,18 @@ const Fns = struct {
     /// The template the traced closure reads its scalars from; kept while the closure lives.
     var tracing: ?*const LatentMoe = null;
     var cls: ?c.mlx_closure = null;
+    /// A failed apply latches the plain-op path (logged once) instead of retrying every layer.
+    var failed: bool = false;
+    /// Compiled-closure fallbacks since load, for the meters line.
+    pub var fallbacks: u64 = 0;
+
+    fn noteFailure() void {
+        fallbacks += 1;
+        if (!failed) {
+            failed = true;
+            std.log.err("ernie55: compiled MoE failed; using plain ops", .{});
+        }
+    }
 
     fn sigOf(self: *const LatentMoe) u64 {
         var h: u64 = 1469598103934665603;
@@ -284,6 +299,7 @@ const Fns = struct {
     }
 
     fn ensure(self: *const LatentMoe, s: c.mlx_stream) bool {
+        if (failed) return false;
         const want = sigOf(self);
         if (has) return if (want == sig) true else false;
         stream = s;
@@ -310,8 +326,15 @@ const Fns = struct {
         has = false;
         sig = 0;
         tracing = null;
+        failed = false;
+        fallbacks = 0;
     }
 };
+
+/// Compiled-closure fallbacks since load (for the meters line).
+pub fn closureFallbacks() u64 {
+    return Fns.fallbacks;
+}
 
 /// Releases the compiled MoE functions.
 pub fn deinitCompiled() void {

@@ -115,7 +115,7 @@ pub const Hca = struct {
     /// The row-shared projections of `x` [1, total, hidden]: the matmuls a batched tick would
     /// otherwise repeat for every slot. Norms, head layout and RoPE stay per slot.
     pub const Latent = struct {
-        /// The q low-rank projection (`wq_a`), before its norm.
+        /// The normalized q low-rank latent (`wq_a` then `q_norm`): `wq_b` and the output gate both read it.
         qr: A,
         /// The query projection (`wq_b`), [1, total, heads*head_dim].
         q: A,
@@ -140,7 +140,7 @@ pub const Hca = struct {
 
     pub fn latent(self: *const Hca, g: *ops.Graph, x: A) !Latent {
         var out: Latent = .{
-            .qr = try self.wq_a.call(g, x),
+            .qr = try g.fastRmsNorm(try self.wq_a.call(g, x), self.q_norm, self.eps),
             .q = undefined,
             .kv = try self.wkv.call(g, x),
         };
@@ -228,9 +228,8 @@ pub const Hca = struct {
     /// null means every key is visible (a decode step with a full window).
     pub fn forward(self: *const Hca, g: *ops.Graph, x: A, offset: c_int, mask: ?A, cache: ?*state.HcaState) !A {
         const lat = try self.latent(g, x);
-        const qr = try g.fastRmsNorm(lat.qr, self.q_norm, self.eps);
         const out = try self.forwardAttention(g, lat, offset, mask, cache);
-        return self.output(g, qr, out, offset);
+        return self.output(g, lat.qr, out, offset);
     }
 
     /// A draft context's keys: committed rows of `x`, roped at their absolute positions.
@@ -244,7 +243,7 @@ pub const Hca = struct {
     /// Draft-stage attention: the context keys plus this block's own rows, no mask, no compressor.
     pub fn block(self: *const Hca, g: *ops.Graph, x: A, context: ?A, offset: c_int) !A {
         const lat = try self.latent(g, x);
-        const qr = try g.fastRmsNorm(lat.qr, self.q_norm, self.eps);
+        const qr = lat.qr;
         const qk = try self.projectLatent(g, lat, offset);
         const keys = if (context) |ctx| try g.concatenateAxis(&.{ ctx, qk.kv }, 2) else qk.kv;
         const sinks = try g.astype(self.attn_sink, c.mlx_array_dtype(qk.q));

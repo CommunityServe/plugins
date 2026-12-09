@@ -37,27 +37,6 @@ pub const Graph = struct {
         var r = c.mlx_array_new();
         if (@call(.auto, f, .{&r} ++ args ++ .{g.s}) != 0) {
             _ = c.mlx_array_free(r);
-            // The failing call's array operands, so an MLX shape refusal names its op.
-            inline for (args) |arg| {
-                const T = @TypeOf(arg);
-                if (T == A) {
-                    if (arg.ctx != null) {
-                        const nd = c.mlx_array_ndim(arg);
-                        std.log.err("ernie55: {s} operand shape {any}", .{ @typeName(@TypeOf(f)), c.mlx_array_shape(arg)[0..nd] });
-                    }
-                } else if (T == []const c_int) {
-                    std.log.err("ernie55: {s} dims {any}", .{ @typeName(@TypeOf(f)), arg });
-                } else if (T == c.mlx_vector_array) {
-                    for (0..c.mlx_vector_array_size(arg)) |i| {
-                        var a = c.mlx_array_new();
-                        defer _ = c.mlx_array_free(a);
-                        if (c.mlx_vector_array_get(&a, arg, @intCast(i)) != 0) continue;
-                        if (a.ctx == null) continue;
-                        const nd = c.mlx_array_ndim(a);
-                        std.log.err("ernie55: {s} input[{d}] shape {any}", .{ @typeName(@TypeOf(f)), i, c.mlx_array_shape(a)[0..nd] });
-                    }
-                }
-            }
             return error.MlxOpFailed;
         }
         return g.keep(r);
@@ -80,9 +59,6 @@ pub const Graph = struct {
 
     pub fn scalar(g: *Graph, v: f32) !A {
         return g.keep(c.mlx_array_new_float32(v));
-    }
-    pub fn equalsShape(g: *Graph, a: A, dims: []const c_int) !A {
-        return g.op(c.mlx_reshape, .{ a, dims.ptr, dims.len });
     }
 
     // elementwise
@@ -118,12 +94,6 @@ pub const Graph = struct {
     }
     pub fn maximum(g: *Graph, a: A, b: A) !A {
         return g.op(c.mlx_maximum, .{ a, b });
-    }
-    pub fn minimum(g: *Graph, a: A, b: A) !A {
-        return g.op(c.mlx_minimum, .{ a, b });
-    }
-    pub fn abs(g: *Graph, a: A) !A {
-        return g.op(c.mlx_abs, .{a});
     }
     pub fn lessEqual(g: *Graph, a: A, b: A) !A {
         return g.op(c.mlx_less_equal, .{ a, b });
@@ -211,9 +181,6 @@ pub const Graph = struct {
     }
     pub fn argpartitionAxis(g: *Graph, a: A, kth: c_int, axis: c_int) !A {
         return g.op(c.mlx_argpartition_axis, .{ a, kth, axis });
-    }
-    pub fn argsortAxis(g: *Graph, a: A, axis: c_int) !A {
-        return g.op(c.mlx_argsort_axis, .{ a, axis });
     }
     pub fn slice(g: *Graph, a: A, start: []const c_int, stop: []const c_int, strides: []const c_int) !A {
         return g.op(c.mlx_slice, .{ a, start.ptr, start.len, stop.ptr, stop.len, strides.ptr, strides.len });

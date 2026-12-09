@@ -74,6 +74,106 @@ pub const Config = struct {
     }
 };
 
+fn satMul(a: u64, b: u64) u64 {
+    return if (a != 0 and b > std.math.maxInt(u64) / a) std.math.maxInt(u64) else a * b;
+}
+fn satAdd(a: u64, b: u64) u64 {
+    return if (b > std.math.maxInt(u64) - a) std.math.maxInt(u64) else a + b;
+}
+/// MXFP8 resident bytes for `params` weights (1 byte each plus E8M0 scales).
+fn mxfp8(p: u64) u64 {
+    return satAdd(p, p / 32);
+}
+/// MXFP4 resident bytes for `params` weights (half a byte each plus scales).
+fn mxfp4(p: u64) u64 {
+    return satAdd(p / 2, p / 16);
+}
+fn hcaBytes(c: *const Config) u64 {
+    const hd: u64 = c.head_dim;
+    const heads: u64 = c.num_attention_heads;
+    var b: u64 = 0;
+    // wq_a, wq_b, wkv, wo_b, o_gate (MXFP8) + the compressor pair.
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, c.q_lora_rank)));
+    b = satAdd(b, mxfp8(satMul(satMul(c.q_lora_rank, heads), hd)));
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, hd)));
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, c.o_lora_rank)));
+    b = satAdd(b, mxfp8(satMul(satMul(c.q_lora_rank, heads), hd)));
+    b = satAdd(b, mxfp8(satMul(satMul(2, c.hidden_size), hd)));
+    // wo_a is dequantized to a resident BF16 bank at load.
+    b = satAdd(b, satMul(satMul(satMul(c.o_lora_rank, heads), hd), 2));
+    // Norms, sink, VHA, compressor position embedding (BF16).
+    b = satAdd(b, satMul(satAdd(satAdd(c.q_lora_rank, hd), satMul(heads, hd)), 2));
+    return b;
+}
+fn dsaBytes(c: *const Config) u64 {
+    const qhd: u64 = @as(u64, c.mla_qk_nope_head_dim) + c.mla_qk_rope_head_dim;
+    const heads: u64 = c.mla_num_heads;
+    var b: u64 = 0;
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, c.q_lora_rank)));
+    b = satAdd(b, mxfp8(satMul(satMul(c.q_lora_rank, heads), qhd)));
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, @as(u64, c.mla_kv_lora_rank) + c.mla_qk_rope_head_dim)));
+    b = satAdd(b, mxfp8(satMul(satMul(c.q_lora_rank, heads), c.mla_v_head_dim)));
+    b = satAdd(b, mxfp8(satMul(satMul(c.hidden_size, heads), c.mla_v_head_dim)));
+    // embed_q / unembed_out dequantize to resident BF16 banks.
+    b = satAdd(b, satMul(satMul(satMul(heads, c.mla_kv_lora_rank), c.mla_qk_nope_head_dim), 2));
+    b = satAdd(b, satMul(satMul(satMul(heads, c.mla_v_head_dim), c.mla_kv_lora_rank), 2));
+    // Lightning indexer.
+    b = satAdd(b, mxfp8(satMul(satMul(c.q_lora_rank, c.index_n_heads), c.index_head_dim)));
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, c.index_head_dim)));
+    b = satAdd(b, mxfp8(satMul(c.hidden_size, c.index_n_heads)));
+    b = satAdd(b, satMul(satAdd(c.q_lora_rank, c.mla_kv_lora_rank), 2));
+    return b;
+}
+fn moeBytes(c: *const Config) u64 {
+    var b: u64 = 0;
+    // Router (BF16) and the latent projections (MXFP8).
+    b = satAdd(b, satMul(satMul(2, c.n_routed_experts), @as(u64, c.hidden_size) * 2));
+    b = satAdd(b, mxfp8(satMul(satMul(2, c.hidden_size), c.moe_latent_size)));
+    // Routed experts at MXFP4: gate + up + down.
+    b = satAdd(b, mxfp4(satMul(satMul(satMul(3, c.n_routed_experts), c.moe_latent_size), c.moe_intermediate_size)));
+    // The shared expert (dense MLP at MXFP8 in the measured pack).
+    b = satAdd(b, mxfp8(satMul(satMul(3, c.hidden_size), c.intermediate_size)));
+    b = satAdd(b, satMul(c.moe_latent_size, 2));
+    return b;
+}
+fn hcBytes(c: *const Config) u64 {
+    const mix: u64 = satMul(2 + @as(u64, c.hc_mult), c.hc_mult);
+    // fn (BF16) + base/scale per hyper-connection block; two blocks per layer.
+    return satMul(2, satAdd(satMul(satMul(mix, c.hidden_size), 2), satMul(mix, 2)));
+}
+
+/// An upper-bound estimate of the pack's resident bytes from the config dims alone (mxfp8 at
+/// 1 B/weight + scales, routed experts at MXFP4, dequantized banks at BF16), plus the dense
+/// embedding/head and the cached F32 transposed head. Scales with the pack; the reference
+/// 43-layer pack measures ~146 GB against this estimate's bound.
+pub fn estimatedLoadBytes(c: *const Config) u64 {
+    var b: u64 = 0;
+    b = satAdd(b, satMul(satMul(2, c.vocab_size), @as(u64, c.hidden_size) * 2)); // embed + lm_head (BF16)
+    b = satAdd(b, satMul(satMul(c.vocab_size, c.hidden_size), 4)); // cached F32 transposed head
+    b = satAdd(b, satMul(c.hidden_size, 2)); // final norm
+    b = satAdd(b, hcBytes(c)); // hc head, roughly one block
+    const layers = @min(c.num_hidden_layers, @as(u32, @intCast(c.compress_ratios.len)));
+    for (0..layers) |i| {
+        const li: u32 = @intCast(i);
+        b = satAdd(b, hcBytes(c));
+        b = satAdd(b, satMul(satMul(2, c.hidden_size), 2)); // attn + ffn norms (BF16)
+        b = satAdd(b, if (c.isDsa(li)) dsaBytes(c) else hcaBytes(c));
+        if (li < c.first_k_dense_replace) {
+            b = satAdd(b, mxfp8(satMul(satMul(3, c.hidden_size), c.intermediate_size)));
+        } else {
+            b = satAdd(b, moeBytes(c));
+        }
+    }
+    if (c.dspark_block_size > 0) {
+        // Three draft stages (HCA + latent MoE each) plus the feature projection and Markov head.
+        const stage = satAdd(hcaBytes(c), moeBytes(c));
+        b = satAdd(b, satMul(3, stage));
+        b = satAdd(b, mxfp8(satMul(satMul(@as(u64, @intCast(c.dspark_target_layer_ids.len * c.hc_mult)), c.hidden_size), c.hidden_size)));
+        b = satAdd(b, mxfp8(satMul(c.vocab_size, c.dspark_markov_rank)));
+    }
+    return b;
+}
+
 const Raw = struct {
     model_type: ?[]const u8 = null,
     vocab_size: u32 = 0,
@@ -230,8 +330,12 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     if (r.vocab_size == 0 or r.vocab_size > 1 << 20 or r.hidden_size == 0 or r.hidden_size > 1 << 14 or
         r.intermediate_size == 0 or r.intermediate_size > 1 << 16 or r.num_hidden_layers == 0 or r.num_hidden_layers > 128 or
         r.num_attention_heads == 0 or r.num_attention_heads > 256 or hd == 0 or hd > 1024 or
-        ratios.len < r.num_hidden_layers or r.q_lora_rank == 0 or r.o_groups == 0 or r.o_lora_rank == 0 or
-        r.sliding_window == 0 or r.hc_mult == 0 or r.hc_mult > 16 or r.hc_sinkhorn_iters == 0 or
+        ratios.len < r.num_hidden_layers or r.q_lora_rank == 0 or r.q_lora_rank > 4096 or r.o_groups == 0 or r.o_lora_rank == 0 or
+        r.sliding_window == 0 or r.sliding_window > 1 << 20 or r.hc_mult == 0 or r.hc_mult > 16 or r.hc_sinkhorn_iters == 0 or
+        r.hybrid_mla_kv_lora_rank > 4096 or r.hybrid_mla_qk_nope_head_dim == 0 or r.hybrid_mla_qk_nope_head_dim > 1024 or
+        r.hybrid_mla_qk_rope_head_dim == 0 or r.hybrid_mla_qk_rope_head_dim > 1024 or r.hybrid_mla_v_head_dim == 0 or r.hybrid_mla_v_head_dim > 1024 or
+        r.index_head_dim > 1024 or r.index_topk > 1 << 20 or r.first_k_dense_replace > r.num_hidden_layers or
+        (r.n_shared_experts != 0 and r.n_shared_experts != 1) or r.tie_word_embeddings or
         r.n_routed_experts == 0 or r.n_routed_experts > 4096 or r.num_experts_per_tok == 0 or
         r.num_experts_per_tok > r.n_routed_experts or r.moe_latent_size == 0 or r.moe_intermediate_size == 0 or
         r.hybrid_mla_num_attention_heads == 0 or r.hybrid_mla_kv_lora_rank == 0 or r.index_n_heads == 0 or
@@ -239,7 +343,24 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         !(r.compress_rope_theta > 0) or r.max_position_embeddings == 0)
         return abi.Verdict.refuse(.failed, "ernie55: config.json dimensions out of range");
 
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = true, .batches_prefill = true, .owns_decode_state = true, .slot_state = true, .spec_rollback = true, .moe = true, .long_ctx = true, .prefix_cache = false } };
+    {
+        var hca_ratio: i32 = 0;
+        for (ratios[0..r.num_hidden_layers]) |ratio| {
+            if (ratio > 0) {
+                if (hca_ratio == 0) hca_ratio = ratio else if (ratio != hca_ratio)
+                    return abi.Verdict.refuse(.failed, "ernie55: compress_ratios are not uniform across HCA layers");
+            }
+        }
+    }
+    if (r.dspark_block_size > 32 or r.dspark_markov_rank > 1 << 14 or
+        r.dspark_target_layer_ids.len > 16 or r.dspark_noise_token_id >= r.vocab_size)
+        return abi.Verdict.refuse(.failed, "ernie55: dspark dimensions out of range");
+    for (r.dspark_target_layer_ids) |t| if (t >= r.num_hidden_layers)
+        return abi.Verdict.refuse(.failed, "ernie55: dspark target layer out of range");
+
+    var caps: abi.Caps = .{ .batches_decode = true, .owns_decode_state = true, .slot_state = true, .spec_rollback = true, .moe = true, .long_ctx = true, .prefix_cache = false };
+    if (@hasField(abi.Caps, "batches_prefill")) caps.batches_prefill = true;
+    var p: abi.Parsed = .{ .caps = caps };
     p.shell = .{
         .vocab_size = r.vocab_size,
         .hidden_size = r.hidden_size,
@@ -268,11 +389,6 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         gpa.destroy(cfg);
         return abi.Verdict.refuse(.failed, "ernie55: out of memory");
     };
-    if (r.dspark_block_size > 32 or r.dspark_markov_rank > 1 << 14 or
-        r.dspark_target_layer_ids.len > 16 or r.dspark_noise_token_id >= r.vocab_size)
-        return abi.Verdict.refuse(.failed, "ernie55: dspark dimensions out of range");
-    for (r.dspark_target_layer_ids) |t| if (t >= r.num_hidden_layers)
-        return abi.Verdict.refuse(.failed, "ernie55: dspark target layer out of range");
     const targets_copy = gpa.dupe(u32, r.dspark_target_layer_ids) catch {
         gpa.free(ratios_copy);
         gpa.destroy(cfg);
@@ -373,7 +489,7 @@ const minimal =
     \\"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024,"eos_token_id":2}
 ;
 
-fn parseJson(comptime json: []const u8, stub: bool, out: *abi.Parsed) abi.Verdict {
+fn parseJson(json: []const u8, stub: bool, out: *abi.Parsed) abi.Verdict {
     const files = [_]fixture.File{
         .{ .name = "config.json", .bytes = json },
         .{ .name = "generation_config.json", .bytes = "{\"temperature\":0.6}" },
@@ -393,6 +509,43 @@ test "ernie55 config: the real shape parses; per-layer kinds come from compress_
     try testing.expectEqual(@as(f32, 0.6), p.shell.gen.temperature);
     try testing.expectEqual(@as(u32, 2), p.shell.eos[0]);
     try testing.expect(p.caps.owns_decode_state and p.caps.moe);
+}
+
+test {
+    _ = @import("policy.zig");
+}
+
+test "ernie55 config: malformed shapes are refused (ratios, tied embeddings, dspark targets)" {
+    const bad_ratios =
+        \\{"model_type":"ernie5_5_moe","vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"q_lora_rank":16,"o_groups":2,"o_lora_rank":8,"sliding_window":8,"compress_ratios":[128,64],"hc_mult":4,"hc_sinkhorn_iters":2,"moe_intermediate_size":16,"moe_latent_size":8,"n_routed_experts":8,"num_experts_per_tok":2,"hybrid_mla_num_attention_heads":4,"hybrid_mla_kv_lora_rank":8,"hybrid_mla_qk_nope_head_dim":8,"hybrid_mla_qk_rope_head_dim":8,"hybrid_mla_v_head_dim":16,"index_n_heads":4,"index_head_dim":8,"index_topk":4,"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024,"eos_token_id":2}
+    ;
+    const short_ratios =
+        \\{"model_type":"ernie5_5_moe","vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"q_lora_rank":16,"o_groups":2,"o_lora_rank":8,"sliding_window":8,"compress_ratios":[128],"hc_mult":4,"hc_sinkhorn_iters":2,"moe_intermediate_size":16,"moe_latent_size":8,"n_routed_experts":8,"num_experts_per_tok":2,"hybrid_mla_num_attention_heads":4,"hybrid_mla_kv_lora_rank":8,"hybrid_mla_qk_nope_head_dim":8,"hybrid_mla_qk_rope_head_dim":8,"hybrid_mla_v_head_dim":16,"index_n_heads":4,"index_head_dim":8,"index_topk":4,"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024,"eos_token_id":2}
+    ;
+    const tied =
+        \\{"model_type":"ernie5_5_moe","vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"q_lora_rank":16,"o_groups":2,"o_lora_rank":8,"sliding_window":8,"compress_ratios":[128,-2],"hc_mult":4,"hc_sinkhorn_iters":2,"moe_intermediate_size":16,"moe_latent_size":8,"n_routed_experts":8,"num_experts_per_tok":2,"hybrid_mla_num_attention_heads":4,"hybrid_mla_kv_lora_rank":8,"hybrid_mla_qk_nope_head_dim":8,"hybrid_mla_qk_rope_head_dim":8,"hybrid_mla_v_head_dim":16,"index_n_heads":4,"index_head_dim":8,"index_topk":4,"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024,"eos_token_id":2,"tie_word_embeddings":true}
+    ;
+    const bad_tap =
+        \\{"model_type":"ernie5_5_moe","vocab_size":64,"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"q_lora_rank":16,"o_groups":2,"o_lora_rank":8,"sliding_window":8,"compress_ratios":[128,-2],"hc_mult":4,"hc_sinkhorn_iters":2,"moe_intermediate_size":16,"moe_latent_size":8,"n_routed_experts":8,"num_experts_per_tok":2,"hybrid_mla_num_attention_heads":4,"hybrid_mla_kv_lora_rank":8,"hybrid_mla_qk_nope_head_dim":8,"hybrid_mla_qk_rope_head_dim":8,"hybrid_mla_v_head_dim":16,"index_n_heads":4,"index_head_dim":8,"index_topk":4,"rope_theta":10000,"compress_rope_theta":10000,"max_position_embeddings":1024,"eos_token_id":2,"dspark_block_size":3,"dspark_target_layer_ids":[5]}
+    ;
+    const cases = [_][]const u8{ bad_ratios, short_ratios, tied, bad_tap };
+    for (cases) |json| {
+        var p: abi.Parsed = .{};
+        try testing.expect(!parseJson(json, true, &p).isOk());
+        try testing.expect(p.private == null);
+    }
+}
+
+test "ernie55 config: the load-bytes estimate is positive and grows with the layer count" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(minimal, true, &p).isOk());
+    defer freeParsed(&p);
+    const small = estimatedLoadBytes(of(&p));
+    try testing.expect(small > 0 and small < 1 << 62);
+    var big = of(&p).*;
+    big.num_hidden_layers = 6;
+    big.compress_ratios = &.{ 128, 128, 128, -2, 128, 128 };
+    try testing.expect(estimatedLoadBytes(&big) > small);
 }
 
 test "ernie55 config: an unimplemented switch is refused by name, leaving nothing to free" {

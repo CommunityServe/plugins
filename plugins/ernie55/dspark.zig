@@ -32,7 +32,6 @@ pub const Dspark = struct {
     /// [vocab, rank] embedding rows and the rank -> vocab projection.
     markov_w1: A,
     markov_w2: weights.Linear,
-    confidence: weights.Linear,
     block_size: u32,
     noise: u32,
     hc_mult: u32,
@@ -79,15 +78,22 @@ pub const Dspark = struct {
 
     /// Appends committed rows: `taps` [1, rows, taps*hidden] from the trunk, the first `kept` of
     /// them (all when null), starting at absolute position `start`.
-    pub fn observe(self: *const Dspark, g: *ops.Graph, ctx: *Context, taps: A, start: c_int, kept: ?u32) !void {
+    pub fn observe(self: *const Dspark, g: *ops.Graph, ctx: *Context, taps: A, start_in: c_int, kept: ?u32) !void {
         var t = taps;
+        var start = start_in;
         const ts = ops.shape(taps);
         if (kept) |k| t = try g.slice(t, &.{ 0, 0, 0 }, &.{ 1, @intCast(k), ts[2] }, &.{ 1, 1, 1 });
-        const rows: c_int = ops.shape(t)[1];
+        var rows: c_int = ops.shape(t)[1];
         if (rows == 0) return;
+        // Only the last `window` rows survive as context keys: project those, not the whole chunk.
+        const w: c_int = @intCast(self.window);
+        if (rows > w) {
+            t = try g.slice(t, &.{ 0, rows - w, 0 }, &.{ 1, rows, ops.shape(t)[2] }, &.{ 1, 1, 1 });
+            start += rows - w;
+            rows = w;
+        }
         var x = try self.feature_projection.call(g, t);
         x = try g.fastRmsNorm(x, self.feature_norm, self.eps);
-        const w: c_int = @intCast(self.window);
         for (self.layers, ctx.keys) |*stage, *key| {
             const keys = try stage.attn.contextKeys(g, x, start);
             var all = if (key.ctx == null) keys else try g.concatenateAxis(&.{ key.*, keys }, 2);
@@ -101,7 +107,8 @@ pub const Dspark = struct {
 
     /// One block forward over the context: [block_size, vocab] f32 logits per slot, before the
     /// Markov bias. `embed`/`head` are the trunk's tables.
-    pub fn block(self: *const Dspark, g: *ops.Graph, ctx: *Context, token: u32, embed: A, head: A) !A {
+    /// `head_t` is the trunk's transposed F32 head (`Model.lm_head_t`), read at every slot.
+    pub fn block(self: *const Dspark, g: *ops.Graph, ctx: *Context, token: u32, embed: A, head_t: A) !A {
         const bs: c_int = @intCast(self.block_size);
         const hid: c_int = ops.shape(embed)[1];
         var vals: [32]u32 = undefined;
@@ -117,9 +124,8 @@ pub const Dspark = struct {
         }
         var z = try hc.Head.call(g, &self.hc_head, h);
         z = try g.fastRmsNorm(z, self.norm, self.eps);
-        const axes = [_]c_int{ 1, 0 };
-        const logits = try g.matmul(try g.astype(z, c.MLX_FLOAT32), try g.astype(try g.op(c.mlx_transpose_axes, .{ head, &axes, 2 }), c.MLX_FLOAT32));
-        return g.reshape(logits, &.{ bs, ops.shape(head)[0] });
+        const logits = try g.matmul(try g.astype(z, c.MLX_FLOAT32), head_t);
+        return g.reshape(logits, &.{ bs, ops.shape(head_t)[1] });
     }
 
     /// One slot's logits [1, vocab] plus the Markov bias of the token before it (`idx` [1], the
