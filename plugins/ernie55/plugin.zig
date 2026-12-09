@@ -185,6 +185,7 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
         dsa * (@as(u64, cfg.mla_num_heads) * (@as(u64, cfg.mla_qk_nope_head_dim) + cfg.mla_v_head_dim) * 2) +
         hca * @as(u64, cfg.head_dim) * 2 / ratio;
     out.* = .{
+        .prefill_bytes = &prefillBytes,
         .load_bytes = config.estimatedLoadBytes(cfg),
         .kv_per_token = 0,
         .state_per_token = per_token,
@@ -194,6 +195,48 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
             per_token * prefix_cache_max_tokens * prefix_cache_entries +
             per_token * 2048,
     };
+}
+
+/// The prompt-pass transient the engine should price for admission: an upper bound on one
+/// internal chunk graph's live intermediates at context `seq`. The DSA dense score block
+/// ([heads, chunk, seq] f32, bounded by the adaptive chunk formula) dominates, plus the
+/// indexer scores ([chunk, seq] f32) and the sparse block's gathered logits past 128k.
+/// Eval frees intermediates layer by layer, so two score blocks live at once is the peak.
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
+    _ = kv_bits;
+    _ = warm;
+    const cfg = config.of(p);
+    const mul = struct {
+        fn f(a: u64, b: u64) u64 {
+            return if (a != 0 and b > std.math.maxInt(u64) / a) std.math.maxInt(u64) else a * b;
+        }
+    }.f;
+    const add = struct {
+        fn f(a: u64, b: u64) u64 {
+            return if (b > std.math.maxInt(u64) - a) std.math.maxInt(u64) else a + b;
+        }
+    }.f;
+    const s: u64 = seq;
+    const adaptive: u64 = @max(64, @min(512, @divTrunc(32_000_000, @max(1, s))));
+    const eff: u64 = @min(@as(u64, chunk), adaptive);
+    const dsa_layers: u64 = blk: {
+        var n: u64 = 0;
+        for (cfg.compress_ratios[0..cfg.num_hidden_layers]) |r| {
+            if (r <= 0) n += 1;
+        }
+        break :blk n;
+    };
+    var bytes: u64 = 0;
+    if (dsa_layers > 0) {
+        const score = mul(mul(mul(cfg.mla_num_heads, eff), s), 4);
+        bytes = add(bytes, mul(score, 2));
+        bytes = add(bytes, mul(mul(eff, s), 4));
+        bytes = add(bytes, mul(mul(mul(eff, cfg.mla_num_heads), @as(u64, cfg.index_topk) + cfg.sliding_window), 4));
+    }
+    // Per-layer activations (bf16 rows and expert gathers across a few live layers).
+    bytes = add(bytes, mul(mul(eff, cfg.hidden_size), 64));
+    bytes = add(bytes, mul(mul(eff, cfg.moe_intermediate_size), 8));
+    return bytes;
 }
 
 fn firstRatio(cfg: config.Config) u64 {
