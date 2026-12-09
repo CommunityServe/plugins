@@ -1372,7 +1372,7 @@ fn draftBlock(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.For
     const sampled = temp > 0 and laws != null;
     var g = ops.Graph.init(.{ .ctx = ld.stream.ctx });
     defer g.deinit();
-    const block = try d.block(&g, &slot.draft, t1, ld.m.embed, ld.m.lm_head_t);
+    const block = try d.block(&g, &slot.draft, t1, ld.m.embed, ld.m.lm_head_t16);
     // The Markov chain seeds from the last token actually verified before `begin` (a copy's last
     // copied token, else t1): suffix drafts condition on the real prefix, not discarded picks.
     var idx: A = try g.fromU32(&.{seed_token}, &.{1});

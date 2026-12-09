@@ -170,6 +170,7 @@ pub fn estimatedLoadBytes(c: *const Config) u64 {
         b = satAdd(b, satMul(3, stage));
         b = satAdd(b, mxfp8(satMul(satMul(@as(u64, @intCast(c.dspark_target_layer_ids.len * c.hc_mult)), c.hidden_size), c.hidden_size)));
         b = satAdd(b, mxfp8(satMul(c.vocab_size, c.dspark_markov_rank)));
+        b = satAdd(b, satMul(satMul(c.vocab_size, c.hidden_size), 2)); // BF16 draft-head cache
     }
     return b;
 }

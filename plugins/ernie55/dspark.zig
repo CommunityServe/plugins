@@ -124,7 +124,7 @@ pub const Dspark = struct {
         }
         var z = try hc.Head.call(g, &self.hc_head, h);
         z = try g.fastRmsNorm(z, self.norm, self.eps);
-        const logits = try g.matmul(try g.astype(z, c.MLX_FLOAT32), head_t);
+        const logits = try g.astype(try g.matmul(try g.astype(z, c.MLX_BFLOAT16), head_t), c.MLX_FLOAT32);
         return g.reshape(logits, &.{ bs, ops.shape(head_t)[1] });
     }
 

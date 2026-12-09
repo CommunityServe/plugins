@@ -157,6 +157,9 @@ pub const Model = struct {
     /// `lm_head` transposed and cast to F32, once at load: every head call reuses it instead of
     /// materializing a full-vocab F32 copy per token (3.3 GB written per decode step otherwise).
     lm_head_t: A,
+    /// The same, in BF16, for the DSpark draft head: drafts are verified by the trunk, so the
+    /// draft logits may run at half the traffic with no output-quality change.
+    lm_head_t16: A,
     multimax_ranges: A,
     multimax_ts: A,
     uses_multimax: bool,
@@ -335,6 +338,7 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
         },
         .lm_head = try need(take(src, "lm_head.weight"), "lm_head"),
         .lm_head_t = .{ .ctx = null },
+        .lm_head_t16 = .{ .ctx = null },
         .multimax_ranges = take(src, "multimax_ranges"),
         .multimax_ts = take(src, "multimax_ts"),
         .uses_multimax = cfg.uses_multimax,
@@ -349,6 +353,8 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
         const t = try dg.op(c.mlx_transpose_axes, .{ m.lm_head, &axes, 2 });
         m.lm_head_t = retain(try dg.astype(t, c.MLX_FLOAT32));
         dg.force(m.lm_head_t);
+        m.lm_head_t16 = retain(try dg.astype(t, c.MLX_BFLOAT16));
+        dg.force(m.lm_head_t16);
     }
     m.layers = try gpa.alloc(Layer, cfg.num_hidden_layers);
     for (m.layers, 0..) |*layer, i| {
