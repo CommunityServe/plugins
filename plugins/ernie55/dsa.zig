@@ -177,18 +177,41 @@ pub const Dsa = struct {
         var kpe = try rope_mod.Rope.apply(g, &self.rope, k_pe, offset, false);
         var kv_latent = try g.expandDims(latent_new, 1); // [1, 1, L, kv]
         var index_keys: ?A = null;
+        var kup_view: A = state.empty;
+        var vup_view: A = state.empty;
         var s: c_int = l;
 
         if (cache) |st| {
             const idx_new = try self.indexer.keys(g, lat.idx_k, offset); // [1, 1, L, id]
+            // The dense prompt path re-projects every cached latent through embed_q/unembed_out
+            // on each chunk (O(S) per chunk); maintain those projections in the state instead,
+            // appended once per row. Only while the dense path is the one ahead, bounded so the
+            // cache cannot outgrow the sparse threshold's own context range.
+            const s_pre: c_int = @as(c_int, @intCast(st.n)) + l;
+            const select_pre = s_pre - @as(c_int, @intCast(self.window)) > @as(c_int, @intCast(self.index_topk));
+            const dense_ahead = l > 1 and !(select_pre and s_pre > sparse_prefill_min_ctx) and s_pre <= 262144;
+            var k_rows: A = state.empty;
+            var v_rows: A = state.empty;
+            if (dense_ahead) {
+                const lat3 = try g.expandDims(latent_new, 1); // [1, 1, L, kv]
+                const k_new = try self.embed_q.callNoTranspose(g, lat3); // [1, heads, L, nope]
+                const v_new = try self.unembed_out.call(g, lat3); // [1, heads, L, v]
+                const ks = ops.shape(k_new);
+                const vs = ops.shape(v_new);
+                k_rows = try g.reshape(try g.transposeAxes(k_new, &.{ 0, 2, 1, 3 }), &.{ l, ks[1] * ks[3] });
+                v_rows = try g.reshape(try g.transposeAxes(v_new, &.{ 0, 2, 1, 3 }), &.{ l, vs[1] * vs[3] });
+            }
             const views = try st.append(g,
                 try g.reshape(latent_new, &.{ l, klen }),
                 try g.reshape(kpe, &.{ l, rlen }),
                 try g.reshape(idx_new, &.{ l, ilen }),
+                k_rows, v_rows,
                 l, klen, rlen, ilen);
             kv_latent = views.latent;
             kpe = views.kpe;
             index_keys = views.index;
+            kup_view = views.k_up;
+            vup_view = views.v_up;
             s = views.n;
         }
 
@@ -224,8 +247,14 @@ pub const Dsa = struct {
         } else {
             var pe_scores = try g.matmul(q_pe_scaled, try g.swapaxes(kpe, -1, -2));
             if (mask) |m| pe_scores = try g.add(pe_scores, try g.additiveMask(m, c.mlx_array_dtype(pe_scores)));
-            const k = try self.embed_q.callNoTranspose(g, kv_latent);
-            const v = try self.unembed_out.call(g, kv_latent);
+            const k = if (kup_view.ctx != null) blk: {
+                const hs = ops.shape(kup_view); // [1, 1, S, heads*nope]
+                break :blk try g.transposeAxes(try g.reshape(kup_view, &.{ 1, hs[2], h, @intCast(self.qk_nope_head_dim) }), &.{ 0, 2, 1, 3 });
+            } else try self.embed_q.callNoTranspose(g, kv_latent);
+            const v = if (vup_view.ctx != null) blk: {
+                const hs = ops.shape(vup_view);
+                break :blk try g.transposeAxes(try g.reshape(vup_view, &.{ 1, hs[2], h, @intCast(self.v_head_dim) }), &.{ 0, 2, 1, 3 });
+            } else try self.unembed_out.call(g, kv_latent);
             out = try g.op(c.mlx_fast_scaled_dot_product_attention, .{
                 q_parts[0], k, v, self.scale, "array", pe_scores, sinks, false,
             });

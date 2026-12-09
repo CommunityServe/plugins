@@ -179,7 +179,10 @@ fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(
     const ratio: u64 = if (hca == 0) 1 else firstRatio(cfg.*);
     // bf16: a DSA layer keeps latent + rope per token, an HCA layer one pooled entry per ratio tokens.
     // The engine KV cache is unused (the plugin owns its state), so kv_per_token is 0.
+    // DSA per-token: latent + rope + indexer keys, plus the cached dense up-projections
+    // (heads * (nope + v_head) values) the state maintains up to 256k rows.
     const per_token = dsa * (@as(u64, cfg.mla_kv_lora_rank) + cfg.mla_qk_rope_head_dim + cfg.index_head_dim) * 2 +
+        dsa * (@as(u64, cfg.mla_num_heads) * (@as(u64, cfg.mla_qk_nope_head_dim) + cfg.mla_v_head_dim) * 2) +
         hca * @as(u64, cfg.head_dim) * 2 / ratio;
     out.* = .{
         .load_bytes = config.estimatedLoadBytes(cfg),
@@ -461,7 +464,10 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
     // ([heads, chunk, context] f32) stays bounded.
     const ctx_end: c_int = offset + total;
     const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(32_000_000, @max(1, ctx_end))));
-    const chunk: c_int = if (f.logits == .all_rows) total else adaptive;
+    // Bucketed to 64-row steps: the compiled closures (HC, MoE) trace per shape, and a chunk
+    // size that shrinks continuously with context would retrace at every step (measured -10%
+    // prefill at 72k). Eight shapes bound the trace set.
+    const chunk: c_int = if (f.logits == .all_rows) total else @max(64, (@divTrunc(adaptive, 64) * 64));
     var at: c_int = 0;
     while (at < total) : (at += chunk) {
         const n: c_int = @min(chunk, total - at);
@@ -750,7 +756,7 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
             // `run`'s adaptive chunk: the graph stays bounded as the context grows.
             const ctx_end: c_int = off[k] + at[k] + left[k];
             const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(32_000_000, @max(1, ctx_end))));
-            step[k] = @intCast(@min(adaptive, left[k]));
+            step[k] = @intCast(@min(@max(64, (@divTrunc(adaptive, 64) * 64)), left[k]));
             any = true;
         }
         if (!any) break;
@@ -1257,6 +1263,7 @@ fn rewindState(ld: *Loaded, slot: *Slot, from: u32, to: u32) !bool {
     for (ld.m.layers, slot.state.layers) |*layer, *ls| {
         if (layer.is_dsa) {
             ls.dsa.n = to;
+            if (ls.dsa.up_n > to) ls.dsa.up_n = to;
             continue;
         }
         const hca = &layer.attention.hca;

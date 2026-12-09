@@ -139,7 +139,15 @@ pub const HcaState = struct {
     }
 };
 
-pub const LatentViews = struct { latent: A, kpe: A, index: A, n: c_int };
+pub const LatentViews = struct {
+    latent: A,
+    kpe: A,
+    index: A,
+    n: c_int,
+    /// Cached dense up-projections of the latent ([1, 1, n, heads*dim] flat), empty when not maintained.
+    k_up: A = empty,
+    v_up: A = empty,
+};
 
 pub const DsaState = struct {
     /// [cap, kv_lora] normalized latent keys, [cap, rope] roped k_pe and [cap, index_head_dim] indexer keys.
@@ -148,11 +156,20 @@ pub const DsaState = struct {
     index: A = empty,
     cap: u32 = 0,
     n: u32 = 0,
+    /// Cached dense up-projections of the latent: [up_cap, heads*qk_nope] keys and
+    /// [up_cap, heads*v_head] values, valid for the first `up_n` rows. The dense prompt path
+    /// would otherwise re-project every past latent on every chunk (O(S) per chunk).
+    k_up: A = empty,
+    v_up: A = empty,
+    up_cap: u32 = 0,
+    up_n: u32 = 0,
 
     pub fn clear(self: *DsaState) void {
         release(&self.latent);
         release(&self.kpe);
         release(&self.index);
+        release(&self.k_up);
+        release(&self.v_up);
         self.* = .{};
     }
 
@@ -162,6 +179,10 @@ pub const DsaState = struct {
         d.index = retainCopy(self.index);
         d.cap = self.cap;
         d.n = self.n;
+        d.k_up = retainCopy(self.k_up);
+        d.v_up = retainCopy(self.v_up);
+        d.up_cap = self.up_cap;
+        d.up_n = self.up_n;
     }
 
     pub fn restore(self: *DsaState, s: *DsaState) void {
@@ -171,7 +192,9 @@ pub const DsaState = struct {
     }
 
     /// Appends `l` rows and returns the whole cache as `[1, 1, n, *]` attention views.
-    pub fn append(self: *DsaState, g: *ops.Graph, latent_rows: A, kpe_rows: A, index_rows: A, l: c_int, kd: c_int, rd: c_int, id: c_int) !LatentViews {
+    /// `k_rows`/`v_rows` (flattened up-projections of the new latents, or empty to not maintain
+    /// the cache this call) are appended alongside when the cache is current (`up_n == n`).
+    pub fn append(self: *DsaState, g: *ops.Graph, latent_rows: A, kpe_rows: A, index_rows: A, k_rows: A, v_rows: A, l: c_int, kd: c_int, rd: c_int, id: c_int) !LatentViews {
         const need = self.n + @as(u32, @intCast(l));
         var base_l = self.latent;
         var base_r = self.kpe;
@@ -197,13 +220,48 @@ pub const DsaState = struct {
         put(&self.latent, lat);
         put(&self.kpe, kpe);
         put(&self.index, idx);
+        // The up-projection cache: maintained only while every row is present, invalidated whole
+        // by any append that does not carry its rows (the caller falls back to recomputing).
+        const maintain_up = k_rows.ctx != null and self.up_n == self.n;
+        if (maintain_up) {
+            const kw: c_int = ops.shape(k_rows)[1];
+            const vw: c_int = ops.shape(v_rows)[1];
+            var base_k = self.k_up;
+            var base_v = self.v_up;
+            if (need > self.up_cap) {
+                var ncap: u32 = if (self.up_cap == 0) 1024 else self.up_cap;
+                while (ncap < need) ncap *= 2;
+                base_k = try grown(g, base_k, self.up_cap, ncap, kw, c.mlx_array_dtype(k_rows));
+                base_v = try grown(g, base_v, self.up_cap, ncap, vw, c.mlx_array_dtype(v_rows));
+                self.up_cap = ncap;
+            }
+            const stop_k = [_]c_int{ end, kw };
+            const stop_v = [_]c_int{ end, vw };
+            const kup = try g.op(c.mlx_slice_update, .{ base_k, k_rows, &start, 2, &stop_k, 2, &strides, 2 });
+            const vup = try g.op(c.mlx_slice_update, .{ base_v, v_rows, &start, 2, &stop_v, 2, &strides, 2 });
+            put(&self.k_up, kup);
+            put(&self.v_up, vup);
+            self.up_n = need;
+        } else if (self.up_n > 0) {
+            release(&self.k_up);
+            release(&self.v_up);
+            self.up_cap = 0;
+            self.up_n = 0;
+        }
         self.n = need;
-        return .{
+        var views: LatentViews = .{
             .latent = try g.reshape(try g.slice(self.latent, &.{ 0, 0 }, &.{ end, kd }, &.{ 1, 1 }), &.{ 1, 1, end, kd }),
             .kpe = try g.reshape(try g.slice(self.kpe, &.{ 0, 0 }, &.{ end, rd }, &.{ 1, 1 }), &.{ 1, 1, end, rd }),
             .index = try g.reshape(try g.slice(self.index, &.{ 0, 0 }, &.{ end, id }, &.{ 1, 1 }), &.{ 1, 1, end, id }),
             .n = end,
         };
+        if (maintain_up) {
+            const kw: c_int = ops.shape(k_rows)[1];
+            const vw: c_int = ops.shape(v_rows)[1];
+            views.k_up = try g.reshape(try g.slice(self.k_up, &.{ 0, 0 }, &.{ end, kw }, &.{ 1, 1 }), &.{ 1, 1, end, kw });
+            views.v_up = try g.reshape(try g.slice(self.v_up, &.{ 0, 0 }, &.{ end, vw }, &.{ 1, 1 }), &.{ 1, 1, end, vw });
+        }
+        return views;
     }
 };
 
@@ -265,7 +323,7 @@ pub const State = struct {
         for (self.layers) |*l| {
             inline for (.{
                 &l.hca.keys, &l.hca.pooled, &l.hca.part_kv, &l.hca.part_gate,
-                &l.dsa.latent, &l.dsa.kpe, &l.dsa.index,
+                &l.dsa.latent, &l.dsa.kpe, &l.dsa.index, &l.dsa.k_up, &l.dsa.v_up,
             }) |a| {
                 if (a.ctx != null) list.append(gpa, @as(A, a.*)) catch return;
             }
