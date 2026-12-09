@@ -8,7 +8,7 @@ const A = c.mlx_array;
 
 /// Cross-request prefix checkpoints (bounded LRU): a finished request's state is kept so the next
 /// request whose prompt extends it resumes instead of re-prefilling the shared prefix.
-pub const prefix_cache_entries = 2;
+pub const prefix_cache_entries = 4;
 pub const prefix_cache_min_tokens: u32 = 512;
 pub const prefix_cache_max_tokens: u32 = 32768;
 
