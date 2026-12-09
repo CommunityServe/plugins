@@ -1027,7 +1027,8 @@ fn openVerify(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) !Ver
         if (!(slot.state.valid and slot.state.pos == @as(u32, @intCast(p0))))
             return Verdict.refuse(.failed, "ernie55: state is not at the round's position");
         const bs: c_int = @intCast(d.block_size);
-        const want: c_int = @min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1);
+        const cap_limit: c_int = if (slot.acc_ema >= 45) 7 else 5;
+        const want: c_int = @min(@min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1), cap_limit);
         // At long context a verify row costs more than the drafts return: verify t1 alone.
         const cap: c_int = if (p0 > 4096) 0 else want;
         for (lanes[0..k]) |prev| {
@@ -1392,7 +1393,8 @@ fn mtpRound(ld: *Loaded, d: *dspark_mod.Dspark, slot: *Slot, f: *const abi.Forwa
     // One drafted round must beat that many plain rows on average: the bar rises with context,
     // where each verify row costs more attention while the weights amortize the same.
     const bs: c_int = @intCast(d.block_size);
-    const cap: c_int = @min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1);
+    const cap_limit: c_int = if (slot.acc_ema >= 45) 7 else 5;
+    const cap: c_int = @min(@min(if (f.accept_cap == 0) bs else @min(@as(c_int, @intCast(f.accept_cap)), bs), @as(c_int, abi.max_round_tokens) - 1), cap_limit);
 
     // Draft: block logits, then the Markov chain over slots (each slot's bias from the last pick).
     var drafts: [abi.max_round_tokens]u32 = undefined;
