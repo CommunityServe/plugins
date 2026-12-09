@@ -85,7 +85,11 @@ needs:
   - `auto` or `1` (the default) reads the table into memory once at load, if the GPU bytes plus the table fit in 7/8
     of physical RAM.
   - `wired` does the same, then locks the copy with `mlock`.
-  - `0` or `off` reads rows from the shard files through `mmap`, with no copy in memory.
+  - `0` or `off` keeps the table on disk, with no copy in memory. Rows are read from the shard files with `pread`
+    through an LRU cache of `MLX_SERVE_QWEN4_NGRAM_CACHE_MB` megabytes (default 256, at most 4096) on
+    `MLX_SERVE_QWEN4_NGRAM_IO_THREADS` threads (default 32). `MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST=0` reads through
+    `mmap` instead, and `MLX_SERVE_QWEN4_NGRAM_NOCACHE=1` turns the cache off. Every mode returns the same rows, so
+    the output does not change.
 - `MLX_SERVE_QWEN4_W8A8_MOE=1` runs the routed experts' decode on int8 activations instead of bf16.
 - `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads the DFlash2 drafter pack from `<dir>` (Qwen4-35B-A3B-Dflash2). The served
   configuration sets it; the env file sets the drafter's other settings (4-bit weights, a tree 8 wide).
