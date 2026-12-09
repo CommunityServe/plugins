@@ -1,0 +1,15 @@
+.{
+    .name = .qwen4_hint8,
+    .version = "0.1.0",
+    .fingerprint = 0xfcab897c0aa673e7,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
+        .turbonax = .{
+            .url = "https://github.com/davidtai/turbonax/archive/5016085bd1ab2b7fb74817c2ce16147f07b846c7.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxJI4UgCEGUr-mBlmnU0bxSOTWQEGnCvkmCwiIWus",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "load_env.sh" },
+}

@@ -1,0 +1,721 @@
+//! MLX-free configuration parsing and claim checks for Qwen4-35B-A3B (`qwen4_moe`, `qwen4_moe_text`),
+//! supporting both raw BF16 checkpoints and uniform HINT8 quantized checkpoints.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const sdk = kit.sdk;
+const generation = kit.generation;
+const env_file = @import("src/env_file.zig");
+
+pub const model_types = [_][]const u8{ "qwen4_moe", "qwen4_moe_text" };
+
+/// `MLX_SERVE_QWEN4_CLAIM=all` (from the process environment; the host claims before the env file loads) claims every
+/// qwen4_moe pack, the BF16 release included, by marker, so the plugin serves a pack that the host's built-in
+/// `qwen4_exp` also claims. A KLD reference on the plugin's exact path sets it. Without it the plugin claims only
+/// HINT8 and HINT4L packs, and the built-in keeps the release.
+pub fn claimAll() bool {
+    const v = std.c.getenv("MLX_SERVE_QWEN4_CLAIM") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "all");
+}
+
+fn claimsFn(model_type: abi.Str, config_json: abi.Str, _: *const abi.PackDir) callconv(.c) abi.Claim {
+    const mt = model_type.slice();
+    var matched = false;
+    for (model_types) |m| {
+        if (std.mem.eql(u8, mt, m)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return .no;
+    const cj = config_json.slice();
+    if (std.mem.indexOf(u8, cj, "\"hint4l_quant\"") != null or
+        std.mem.indexOf(u8, cj, "\"hint8_quant\"") != null)
+    {
+        return .by_marker;
+    }
+    return if (claimAll()) .by_marker else .no;
+}
+
+pub const claims: *const fn (abi.Str, abi.Str, *const abi.PackDir) callconv(.c) abi.Claim = &claimsFn;
+
+pub const plugin = sdk.Plugin{
+    .name = "qwen4_hint8",
+    .kind = .model,
+    .claims = &model_types,
+};
+
+pub const max_ngram_size = 8;
+pub const max_heads = 32;
+pub const default_draft_depth: u32 = 2;
+pub const max_mtp_depth: u32 = 15;
+
+const CliMtpFlags = struct {
+    min_depth: ?u32 = null,
+    max_depth: ?u32 = null,
+    old_depth: ?u32 = null,
+};
+
+var g_cli_mtp_cache: std.atomic.Value(u32) = .init(0);
+
+const macos_argv = if (builtin.os.tag == .macos) struct {
+    extern "c" fn _NSGetArgc() *c_int;
+    extern "c" fn _NSGetArgv() *[*:null]?[*:0]u8;
+} else struct {};
+
+fn parseOptU32(text: []const u8, lo: u32, hi: u32) ?u32 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const val = std.fmt.parseInt(u32, trimmed, 10) catch return null;
+    return std.math.clamp(val, lo, hi);
+}
+
+fn parseCliMtpFlags() CliMtpFlags {
+    const cached = g_cli_mtp_cache.load(.monotonic);
+    if ((cached & 0x8000_0000) != 0) {
+        const b0: u8 = @intCast(cached & 0xff);
+        const b1: u8 = @intCast((cached >> 8) & 0xff);
+        const b2: u8 = @intCast((cached >> 16) & 0xff);
+        return .{
+            .min_depth = if (b0 == 0xff) null else b0,
+            .max_depth = if (b1 == 0xff) null else b1,
+            .old_depth = if (b2 == 0xff) null else b2,
+        };
+    }
+    var out: CliMtpFlags = .{};
+    if (builtin.os.tag == .macos) {
+        const argc = macos_argv._NSGetArgc().*;
+        if (argc > 0 and argc < 4096) {
+            const argv = macos_argv._NSGetArgv().*;
+            const n: usize = @intCast(argc);
+            var i: usize = 1;
+            while (i < n) : (i += 1) {
+                const raw_arg = argv[i] orelse continue;
+                const arg = std.mem.span(raw_arg);
+                if (std.mem.eql(u8, arg, "--mtp-min-depth")) {
+                    if (i + 1 < n) {
+                        i += 1;
+                        if (argv[i]) |nv| out.min_depth = parseOptU32(std.mem.span(nv), 1, max_mtp_depth);
+                    }
+                } else if (std.mem.startsWith(u8, arg, "--mtp-min-depth=")) {
+                    out.min_depth = parseOptU32(arg["--mtp-min-depth=".len..], 1, max_mtp_depth);
+                } else if (std.mem.eql(u8, arg, "--mtp-max-depth")) {
+                    if (i + 1 < n) {
+                        i += 1;
+                        if (argv[i]) |nv| out.max_depth = parseOptU32(std.mem.span(nv), 1, max_mtp_depth);
+                    }
+                } else if (std.mem.startsWith(u8, arg, "--mtp-max-depth=")) {
+                    out.max_depth = parseOptU32(arg["--mtp-max-depth=".len..], 1, max_mtp_depth);
+                } else if (std.mem.eql(u8, arg, "--mtp-depth")) {
+                    if (i + 1 < n) {
+                        i += 1;
+                        if (argv[i]) |nv| out.old_depth = parseOptU32(std.mem.span(nv), 0, max_mtp_depth);
+                    }
+                } else if (std.mem.startsWith(u8, arg, "--mtp-depth=")) {
+                    out.old_depth = parseOptU32(arg["--mtp-depth=".len..], 0, max_mtp_depth);
+                }
+            }
+        }
+    }
+    const b0: u32 = out.min_depth orelse 0xff;
+    const b1: u32 = out.max_depth orelse 0xff;
+    const b2: u32 = out.old_depth orelse 0xff;
+    g_cli_mtp_cache.store(0x8000_0000 | b0 | (b1 << 8) | (b2 << 16), .monotonic);
+    return out;
+}
+
+fn parseEnvBoolOpt(name: [*:0]const u8) ?bool {
+    const raw = std.c.getenv(name) orelse return null;
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (s.len == 0) return null;
+    if (std.ascii.eqlIgnoreCase(s, "0") or std.ascii.eqlIgnoreCase(s, "false") or
+        std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "no")) return false;
+    if (std.ascii.eqlIgnoreCase(s, "1") or std.ascii.eqlIgnoreCase(s, "true") or
+        std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "yes")) return true;
+    return null;
+}
+
+fn parseEnvU32Opt(name: [*:0]const u8, lo: u32, hi: u32) ?u32 {
+    const raw = std.c.getenv(name) orelse return null;
+    return parseOptU32(std.mem.span(raw), lo, hi);
+}
+
+pub fn adaptiveMinDepth() u32 {
+    if (parseEnvU32Opt("MLX_SERVE_QWEN4_MTP_MIN_DEPTH", 1, max_mtp_depth)) |v| return v;
+    if (parseCliMtpFlags().min_depth) |v| return v;
+    return 1;
+}
+
+pub fn adaptiveMaxDepth() u32 {
+    const min_d = adaptiveMinDepth();
+    if (parseEnvU32Opt("MLX_SERVE_QWEN4_MTP_MAX_DEPTH", min_d, max_mtp_depth)) |v| return v;
+    const cli = parseCliMtpFlags();
+    if (cli.max_depth) |v| return @max(v, min_d);
+    if (cli.old_depth) |v| return if (v == 0) 0 else @max(v, min_d);
+    return @max(@as(u32, 6), min_d);
+}
+
+pub fn adaptiveEnabled() bool {
+    if (parseEnvBoolOpt("MLX_SERVE_QWEN4_MTP_ADAPTIVE")) |b| return b;
+    if (std.c.getenv("MLX_SERVE_QWEN4_MTP_DEPTH") != null) return false;
+    const cli = parseCliMtpFlags();
+    const has_range_cfg = (std.c.getenv("MLX_SERVE_QWEN4_MTP_MIN_DEPTH") != null) or
+        (std.c.getenv("MLX_SERVE_QWEN4_MTP_MAX_DEPTH") != null) or
+        cli.min_depth != null or cli.max_depth != null or cli.old_depth != null;
+    if (!has_range_cfg) return false;
+    const min_d = adaptiveMinDepth();
+    const max_d = adaptiveMaxDepth();
+    return max_d > min_d;
+}
+
+pub fn configuredDraftDepth() u32 {
+    if (parseEnvU32Opt("MLX_SERVE_QWEN4_MTP_DEPTH", 0, max_mtp_depth)) |v| return v;
+    const cli = parseCliMtpFlags();
+    if (cli.old_depth) |v| return v;
+    if (cli.max_depth) |v| {
+        if (cli.min_depth) |mn| {
+            if (mn >= v) return v;
+            return std.math.clamp(default_draft_depth, mn, v);
+        }
+        return std.math.clamp(default_draft_depth, 1, v);
+    }
+    if (cli.min_depth) |mn| return @max(mn, default_draft_depth);
+    return default_draft_depth;
+}
+
+fn configuredDflash2TreeW() u32 {
+    return parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
+}
+
+pub const NormConvention = enum { delta, folded };
+
+pub const Hint8QuantMeta = struct {
+    enabled: bool = false,
+    is_hint4l_experts: bool = false,
+    block_size: u32 = 256,
+    hadamard: u32 = 256,
+    quantized_tensors: u32 = 0,
+};
+
+pub const Config = struct {
+    model_type: []const u8 = "qwen4_moe",
+    vocab_size: u32 = 248320,
+    hidden_size: u32 = 2048,
+    num_hidden_layers: u32 = 40,
+    num_attention_heads: u32 = 16,
+    num_key_value_heads: u32 = 2,
+    head_dim: u32 = 256,
+    max_position_embeddings: u32 = 1048576,
+    rms_norm_eps: f32 = 1e-6,
+    rope_theta: f32 = 10000000.0,
+    query_pre_attn_scalar: u32 = 256,
+    partial_rotary_factor: f32 = 0.25,
+    tie_word_embeddings: bool = false,
+    bos_token_id: ?u32 = null,
+    eos_token_ids: [8]u32 = @splat(0),
+    num_eos_tokens: u32 = 0,
+
+    num_experts: u32 = 256,
+    num_experts_per_tok: u32 = 8,
+    moe_intermediate_size: u32 = 512,
+    shared_expert_intermediate_size: u32 = 512,
+
+    linear_num_key_heads: u32 = 16,
+    linear_num_value_heads: u32 = 32,
+    linear_key_head_dim: u32 = 128,
+    linear_value_head_dim: u32 = 128,
+    linear_conv_kernel_dim: u32 = 4,
+    full_attention_interval: u32 = 4,
+    has_explicit_layer_types: bool = false,
+    layer_is_global: [128]bool = @splat(false),
+    ssm_state_f32: bool = true,
+
+    hc_count: u32 = 4,
+    hc_lowrank: u32 = 256,
+    ple_layer_idx: i32 = 1,
+    ple_embed_dim: u32 = 2048,
+    ple_conv_kernel: u32 = 4,
+    ngram_size: u32 = 3,
+    heads_per_ngram: u32 = 8,
+    ngram_vocab_base: u64 = 10_000_000,
+    ngram_vocab_divisor: u32 = 512,
+    ngram_seed: u64 = 1234,
+    split_ngram_parts: u32 = 128,
+    ngram_eos: u32 = 248044,
+
+    indexer_n_heads: u32 = 4,
+    indexer_head_dim: u32 = 128,
+    indexer_budget: u32 = 2048,
+    indexer_compress_ratio: u32 = 4,
+
+    norm_convention: NormConvention = .delta,
+    hint8: Hint8QuantMeta = .{},
+    embedded_ngram: bool = false,
+
+    pub fn isLinearLayer(self: *const Config, layer_idx: u32) bool {
+        if (self.has_explicit_layer_types and layer_idx < self.layer_is_global.len) {
+            return !self.layer_is_global[layer_idx];
+        }
+        if (self.full_attention_interval == 0) return false;
+        return ((layer_idx + 1) % self.full_attention_interval) != 0;
+    }
+
+    pub fn isFullLayer(self: *const Config, layer_idx: u32) bool {
+        return !self.isLinearLayer(layer_idx);
+    }
+
+    pub fn attnCacheLayerCount(self: *const Config) u32 {
+        var n: u32 = 0;
+        for (0..self.num_hidden_layers) |i| {
+            if (self.isFullLayer(@intCast(i))) n += 1;
+        }
+        return n;
+    }
+
+    pub fn linearLayerCount(self: *const Config) u32 {
+        return self.num_hidden_layers -| self.attnCacheLayerCount();
+    }
+
+    pub fn pleLocalLayer(self: *const Config) ?u32 {
+        if (self.ple_layer_idx < 0 or self.ple_layer_idx >= @as(i32, @intCast(self.num_hidden_layers))) return null;
+        return @intCast(self.ple_layer_idx);
+    }
+
+    pub fn rotaryDims(self: *const Config) u32 {
+        const rd_f = @round(@as(f32, @floatFromInt(self.head_dim)) * self.partial_rotary_factor);
+        const rd: u32 = @intFromFloat(@max(0.0, rd_f));
+        return if (rd == 0) self.head_dim else rd;
+    }
+
+    pub fn ssmCheckpointBytes(self: *const Config) u64 {
+        const lin = self.linearLayerCount();
+        if (lin == 0 or self.linear_num_value_heads == 0) return 0;
+        const elem: u64 = if (self.ssm_state_f32) 4 else 2;
+        const state: u64 = @as(u64, self.linear_num_value_heads) * self.linear_value_head_dim * self.linear_key_head_dim * elem;
+        const conv_dim: u64 = 2 * @as(u64, self.linear_num_key_heads) * self.linear_key_head_dim + @as(u64, self.linear_num_value_heads) * self.linear_value_head_dim;
+        return lin * (state + (@as(u64, self.linear_conv_kernel_dim) -| 1) * conv_dim * 2);
+    }
+
+    fn addEos(self: *Config, id: u32) void {
+        if (self.num_eos_tokens < self.eos_token_ids.len) {
+            if (std.mem.indexOfScalar(u32, self.eos_token_ids[0..self.num_eos_tokens], id) == null) {
+                self.eos_token_ids[self.num_eos_tokens] = id;
+                self.num_eos_tokens += 1;
+            }
+        }
+    }
+};
+
+pub const ParseError = error{
+    InvalidConfigField,
+    Unsupported,
+    UnsupportedHint8Config,
+    UnsupportedHint4lFormat,
+    InvalidNormConvention,
+    InvalidPleLayer,
+    OutOfMemory,
+};
+
+/// The `hint4l_quant` formats this loader decodes (docs/FORMATS.md section 1). The tensors' dtypes pick the decoder, and
+/// a `hint4l-g16-m6` or `hint4l-g16b` expert bank passes that check yet decodes wrongly (m6's U8 selectors through the
+/// M8 table; g16b's biases never read), as would a HINT4L trunk (cast to bf16). So the marker refuses every other format.
+/// `emit_as_hint8: true` packs store every quantized tensor as HINT8 and load whatever format the quantizer rounded.
+const hint4l_expert_formats = [_][]const u8{ "hint4l-g16", "hint4l-g16-m8", "hint4l-g32", "hint8", "raw" };
+const hint4l_trunk_formats = [_][]const u8{ "hint8", "raw" };
+
+fn checkHint4lFormat(obj: std.json.ObjectMap, key: []const u8, allowed: []const []const u8) ParseError!void {
+    const v = field(obj, key) orelse return;
+    if (v != .string) return error.InvalidConfigField;
+    for (allowed) |a| {
+        if (std.mem.eql(u8, v.string, a)) return;
+    }
+    kit.log.err("qwen4_hint8: hint4l_quant.{s} \"{s}\" is not a format this plugin decodes (docs/FORMATS.md section 1)\n", .{ key, v.string });
+    return error.UnsupportedHint4lFormat;
+}
+
+fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .null) null else v;
+}
+
+fn u32Of(v: std.json.Value) ParseError!u32 {
+    if (v != .integer or v.integer < 0) return error.InvalidConfigField;
+    return std.math.cast(u32, v.integer) orelse error.InvalidConfigField;
+}
+
+fn u64Of(v: std.json.Value) ParseError!u64 {
+    if (v != .integer or v.integer < 0) return error.InvalidConfigField;
+    return @intCast(v.integer);
+}
+
+fn f32Of(v: std.json.Value) ParseError!f32 {
+    const f: f32 = switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |x| @floatCast(x),
+        else => return error.InvalidConfigField,
+    };
+    if (!std.math.isFinite(f)) return error.InvalidConfigField;
+    return f;
+}
+
+fn readU32(obj: std.json.ObjectMap, key: []const u8, out: *u32) ParseError!void {
+    if (field(obj, key)) |v| out.* = try u32Of(v);
+}
+
+fn readU64(obj: std.json.ObjectMap, key: []const u8, out: *u64) ParseError!void {
+    if (field(obj, key)) |v| out.* = try u64Of(v);
+}
+
+fn readF32(obj: std.json.ObjectMap, key: []const u8, out: *f32) ParseError!void {
+    if (field(obj, key)) |v| out.* = try f32Of(v);
+}
+
+fn readBool(obj: std.json.ObjectMap, key: []const u8, out: *bool) void {
+    if (field(obj, key)) |v| if (v == .bool) {
+        out.* = v.bool;
+    };
+}
+
+pub fn parseJson(c: *Config, root: std.json.ObjectMap) ParseError!void {
+    const cfg = if (field(root, "text_config")) |tc| (if (tc == .object) tc.object else return error.InvalidConfigField) else root;
+
+    try readU32(cfg, "vocab_size", &c.vocab_size);
+    try readU32(cfg, "hidden_size", &c.hidden_size);
+    try readU32(cfg, "num_hidden_layers", &c.num_hidden_layers);
+    try readU32(cfg, "num_attention_heads", &c.num_attention_heads);
+    try readU32(cfg, "num_key_value_heads", &c.num_key_value_heads);
+    try readU32(cfg, "head_dim", &c.head_dim);
+    try readU32(cfg, "max_position_embeddings", &c.max_position_embeddings);
+    try readF32(cfg, "rms_norm_eps", &c.rms_norm_eps);
+    try readF32(cfg, "rope_theta", &c.rope_theta);
+    try readU32(cfg, "query_pre_attn_scalar", &c.query_pre_attn_scalar);
+    if (field(cfg, "query_pre_attn_scalar") == null) c.query_pre_attn_scalar = c.head_dim;
+    try readF32(cfg, "partial_rotary_factor", &c.partial_rotary_factor);
+    if (field(cfg, "rope_parameters")) |rp| {
+        if (rp != .object) return error.InvalidConfigField;
+        try readF32(rp.object, "rope_theta", &c.rope_theta);
+        try readF32(rp.object, "partial_rotary_factor", &c.partial_rotary_factor);
+    }
+
+    try readU32(cfg, "num_experts", &c.num_experts);
+    try readU32(cfg, "num_experts_per_tok", &c.num_experts_per_tok);
+    try readU32(cfg, "moe_intermediate_size", &c.moe_intermediate_size);
+    try readU32(cfg, "shared_expert_intermediate_size", &c.shared_expert_intermediate_size);
+
+    try readU32(cfg, "linear_num_key_heads", &c.linear_num_key_heads);
+    try readU32(cfg, "linear_num_value_heads", &c.linear_num_value_heads);
+    try readU32(cfg, "linear_key_head_dim", &c.linear_key_head_dim);
+    try readU32(cfg, "linear_value_head_dim", &c.linear_value_head_dim);
+    try readU32(cfg, "linear_conv_kernel_dim", &c.linear_conv_kernel_dim);
+    try readU32(cfg, "full_attention_interval", &c.full_attention_interval);
+
+    if (field(cfg, "layer_types")) |lt| {
+        if (lt != .array) return error.InvalidConfigField;
+        c.has_explicit_layer_types = true;
+        for (lt.array.items, 0..) |item, i| {
+            if (i >= c.layer_is_global.len) break;
+            if (item == .string) c.layer_is_global[i] = std.mem.eql(u8, item.string, "full_attention");
+        }
+    }
+
+    readBool(root, "tie_word_embeddings", &c.tie_word_embeddings);
+    readBool(cfg, "tie_word_embeddings", &c.tie_word_embeddings);
+
+    if (field(cfg, "bos_token_id")) |v| if (v == .integer and v.integer >= 0) {
+        c.bos_token_id = try u32Of(v);
+    };
+    if (field(cfg, "eos_token_id")) |v| switch (v) {
+        .integer => |i| {
+            const id = try u32Of(.{ .integer = i });
+            c.ngram_eos = id;
+            c.addEos(id);
+        },
+        .array => |arr| for (arr.items, 0..) |item, idx| {
+            const id = try u32Of(item);
+            if (idx == 0) c.ngram_eos = id;
+            c.addEos(id);
+        },
+        else => return error.InvalidConfigField,
+    };
+    if (field(root, "eos_token_id")) |v| switch (v) {
+        .integer => |i| c.addEos(try u32Of(.{ .integer = i })),
+        .array => |arr| for (arr.items) |item| c.addEos(try u32Of(item)),
+        else => {},
+    };
+
+    try readU32(cfg, "hc_count", &c.hc_count);
+    try readU32(cfg, "hc_lowrank", &c.hc_lowrank);
+    try readU32(cfg, "ple_embed_dim", &c.ple_embed_dim);
+    if (field(cfg, "ple_embed_dim") == null) c.ple_embed_dim = c.hidden_size;
+    try readU32(cfg, "ple_conv_kernel_size", &c.ple_conv_kernel);
+    if (field(cfg, "ple_layer_ids")) |v| {
+        if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) return error.InvalidPleLayer;
+        const id = v.array.items[0].integer;
+        if (id < 1 or id > @as(i64, c.num_hidden_layers)) return error.InvalidPleLayer;
+        c.ple_layer_idx = @intCast(id - 1);
+    }
+    try readU32(cfg, "ngram_size", &c.ngram_size);
+    try readU32(cfg, "heads_per_ngram", &c.heads_per_ngram);
+    try readU64(cfg, "ngram_vocab_size_base", &c.ngram_vocab_base);
+    try readU32(cfg, "make_ngram_vocab_size_divisible_by", &c.ngram_vocab_divisor);
+    try readU64(cfg, "seed", &c.ngram_seed);
+    try readU32(cfg, "split_ngram_parts", &c.split_ngram_parts);
+
+    try readU32(cfg, "indexer_n_heads", &c.indexer_n_heads);
+    try readU32(cfg, "indexer_head_dim", &c.indexer_head_dim);
+    try readU32(cfg, "indexer_budget", &c.indexer_budget);
+    try readU32(cfg, "indexer_compress_ratio", &c.indexer_compress_ratio);
+
+    if (field(root, "qwen4_norm_convention")) |v| {
+        if (v != .string) return error.InvalidNormConvention;
+        c.norm_convention = std.meta.stringToEnum(NormConvention, v.string) orelse return error.InvalidNormConvention;
+    }
+
+    if (field(root, "hint8_quant")) |hq| {
+        if (hq != .object) return error.UnsupportedHint8Config;
+        const fmt_v = field(hq.object, "format") orelse return error.UnsupportedHint8Config;
+        if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, "hint8")) return error.UnsupportedHint8Config;
+        c.hint8.enabled = true;
+        try readU32(hq.object, "block_size", &c.hint8.block_size);
+        try readU32(hq.object, "hadamard", &c.hint8.hadamard);
+        try readU32(hq.object, "quantized_tensors", &c.hint8.quantized_tensors);
+        if (c.hint8.block_size != 256 or c.hint8.hadamard != 256) return error.UnsupportedHint8Config;
+    }
+
+    if (field(root, "hint4l_quant")) |h4q| {
+        if (h4q != .object) return error.UnsupportedHint8Config;
+        const emit_as_hint8 = if (field(h4q.object, "emit_as_hint8")) |v| (if (v == .bool) v.bool else return error.InvalidConfigField) else false;
+        if (!emit_as_hint8) {
+            try checkHint4lFormat(h4q.object, "expert_format", &hint4l_expert_formats);
+            try checkHint4lFormat(h4q.object, "trunk_format", &hint4l_trunk_formats);
+            c.hint8.is_hint4l_experts = if (field(h4q.object, "expert_format")) |ef|
+                std.mem.startsWith(u8, ef.string, "hint4l-")
+            else
+                true;
+        }
+        c.hint8.enabled = true;
+        try readU32(h4q.object, "block_size", &c.hint8.block_size);
+        try readU32(h4q.object, "hadamard", &c.hint8.hadamard);
+        if (c.hint8.block_size != 256 or c.hint8.hadamard != 256) return error.UnsupportedHint8Config;
+    }
+
+    if (c.num_hidden_layers == 0 or c.num_hidden_layers > 128) return error.InvalidConfigField;
+    if (c.hidden_size == 0 or c.head_dim == 0 or c.num_attention_heads == 0 or c.num_key_value_heads == 0) return error.InvalidConfigField;
+    if (c.ngram_size < 2 or c.ngram_size > max_ngram_size) return error.InvalidConfigField;
+    if (c.heads_per_ngram == 0 or (c.ngram_size - 1) * c.heads_per_ngram > max_heads) return error.InvalidConfigField;
+}
+
+const gpa = std.heap.c_allocator;
+
+pub fn of(p: *const abi.Parsed) *const Config {
+    return @ptrCast(@alignCast(p.private.?));
+}
+
+pub fn parseInto(c: *Config, dir: ?*const abi.PackDir, config_json: []const u8, stub: bool) ParseError!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return error.InvalidConfigField;
+    if (doc != .object) return error.InvalidConfigField;
+    const mt = field(doc.object, "model_type") orelse return error.Unsupported;
+    if (mt != .string or (!std.mem.eql(u8, mt.string, model_types[0]) and !std.mem.eql(u8, mt.string, model_types[1]))) {
+        return error.Unsupported;
+    }
+    c.model_type = if (std.mem.eql(u8, mt.string, model_types[1])) model_types[1] else model_types[0];
+    try parseJson(c, doc.object);
+    if (stub) return;
+    _ = dir;
+}
+
+pub fn facts(c: *Config) abi.Parsed {
+    var p: abi.Parsed = .{ .private = c };
+    p.caps = .{
+        .batches_decode = true,
+        .long_ctx = true,
+        .moe = c.num_experts > 0,
+        .prefix_cache = false,
+        .prompt_last_row = true,
+    };
+    p.shell = .{
+        .vocab_size = c.vocab_size,
+        .hidden_size = c.hidden_size,
+        .num_hidden_layers = c.num_hidden_layers,
+        .num_attention_heads = c.num_attention_heads,
+        .num_key_value_heads = c.num_key_value_heads,
+        .head_dim = c.head_dim,
+        .num_experts_per_tok = c.num_experts_per_tok,
+        .moe_intermediate_size = c.moe_intermediate_size,
+        .max_position_embeddings = c.max_position_embeddings,
+        .context_cap = c.max_position_embeddings,
+        .bos = if (c.bos_token_id) |b| @intCast(b) else -1,
+        .eos_count = c.num_eos_tokens,
+        .act_dtype = .bf16,
+        .state_dtype = if (c.ssm_state_f32) .f32 else .bf16,
+        .model_type = abi.Str.of(c.model_type),
+    };
+    for (0..c.num_eos_tokens) |i| p.shell.eos[i] = c.eos_token_ids[i];
+
+    p.chat = .{
+        .thinking_default = .on,
+        .reasoning_dialect = .think_tags,
+        .effort_vocab = .qwen38,
+    };
+    p.cache = .{
+        .ssm_state = .{
+            .entries = c.num_hidden_layers,
+            .dtype = if (c.ssm_state_f32) .f32 else .bf16,
+            .checkpoint_bytes = c.ssmCheckpointBytes(),
+        },
+    };
+    const df2_on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_PATH")) |raw|
+        std.mem.trim(u8, std.mem.span(raw), " \t\r\n").len > 0
+    else
+        false;
+    const draft_depth = configuredDraftDepth();
+    if (df2_on or draft_depth > 0) {
+        const df2_tw = configuredDflash2TreeW();
+        const block_d = if (df2_on) @max(@as(u32, 7), df2_tw -| 1) else if (adaptiveEnabled()) @max(draft_depth, adaptiveMaxDepth()) else draft_depth;
+        p.spec = .{
+            .native_stages = 1,
+            .native_block = 1 + @min(block_d, abi.max_round_tokens - 1),
+        };
+    }
+    return p;
+}
+
+pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
+    _ = settings_json;
+    if (span != null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: layer span is unsupported");
+    const c = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory");
+    c.* = .{};
+    parseInto(c, dir, config_json.slice(), stub) catch |e| {
+        gpa.destroy(c);
+        return switch (e) {
+            error.Unsupported => abi.Verdict.refuse(.unsupported, "qwen4_hint8: unsupported model_type"),
+            error.OutOfMemory => abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory"),
+            inline else => |x| abi.Verdict.refuse(.failed, "qwen4_hint8: " ++ @errorName(x)),
+        };
+    };
+    if (!stub) env_file.loadDefaultsForPack(c.hint8.is_hint4l_experts);
+    out.* = facts(c);
+    if (!stub) generation.apply(dir, &out.shell);
+    return .ok;
+}
+
+pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
+    if (p.private) |ptr| {
+        const c: *Config = @ptrCast(@alignCast(ptr));
+        gpa.destroy(c);
+    }
+    p.private = null;
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "qwen4_hint8: claims HINT-marked qwen4_moe packs only; CLAIM=all claims every qwen4_moe pack by marker" {
+    var d: abi.PackDir = undefined;
+    _ = unsetenv("MLX_SERVE_QWEN4_CLAIM");
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{\"hint4l_quant\":{}}"), &d));
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{\"hint8_quant\":{}}"), &d));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe_text"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_exp"), .of("{\"hint4l_quant\":{}}"), &d));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_CLAIM", "all", 1));
+    defer _ = unsetenv("MLX_SERVE_QWEN4_CLAIM");
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe_text"), .of("{}"), &d));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_exp"), .of("{}"), &d));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_CLAIM", "1", 1));
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), .of("{}"), &d));
+}
+
+test "qwen4_hint8: parses Qwen4-35B-A3B BF16 and HINT8 configs" {
+    const sample =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint8_quant":{"format":"hint8","block_size":256,"hadamard":256,"quantized_tensors":549}}
+    ;
+    var c: Config = .{};
+    try parseInto(&c, null, sample, true);
+    try std.testing.expectEqual(@as(u32, 40), c.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 10), c.attnCacheLayerCount());
+    try std.testing.expectEqual(@as(u32, 30), c.linearLayerCount());
+    try std.testing.expectEqual(@as(?u32, 1), c.pleLocalLayer());
+    try std.testing.expectEqual(@as(u32, 64), c.rotaryDims());
+    try std.testing.expect(c.hint8.enabled);
+    try std.testing.expect(!c.hint8.is_hint4l_experts);
+    try std.testing.expectEqual(@as(u32, 549), c.hint8.quantized_tensors);
+    try std.testing.expectEqual(NormConvention.delta, c.norm_convention);
+}
+
+test "qwen4_hint8: parses hint4l_quant metadata block" {
+    const sample =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}}
+    ;
+    var c: Config = .{};
+    try parseInto(&c, null, sample, true);
+    try std.testing.expect(c.hint8.enabled);
+    try std.testing.expect(c.hint8.is_hint4l_experts);
+    try std.testing.expectEqual(@as(u32, 256), c.hint8.block_size);
+    try std.testing.expectEqual(@as(u32, 256), c.hint8.hadamard);
+    try std.testing.expect(facts(&c).caps.batches_decode);
+}
+
+test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the loader would decode wrongly" {
+    const head =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},"hint4l_quant":
+    ;
+    const Case = struct { quant: []const u8, err: ?ParseError, is_hint4l: bool = false };
+    const cases = [_]Case{
+        // The shipped pack's marker (HINT4L-GPTQ-RP), and the other forms the loader decodes.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\",\"emit_as_hint8\":false,\"hadamard\":256,\"block_size\":256}}", .err = null, .is_hint4l = true },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m8\",\"hadamard\":256,\"block_size\":256}}", .err = null, .is_hint4l = true },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g32\"}}", .err = null, .is_hint4l = true },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint8\"}}", .err = null, .is_hint4l = false },
+        // Selectors the shape check accepts but the loader decodes another way, and a HINT4L trunk.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m6\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16b\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint4l-g16\"}}", .err = error.UnsupportedHint4lFormat },
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":7}}", .err = error.InvalidConfigField },
+        // Everything stored as HINT8: the rounded format does not matter.
+        .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m6\",\"emit_as_hint8\":true}}", .err = null },
+    };
+    for (cases) |k| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.quant });
+        defer std.testing.allocator.free(json);
+        var c: Config = .{};
+        if (k.err) |want| {
+            try std.testing.expectError(want, parseInto(&c, null, json, true));
+        } else {
+            try parseInto(&c, null, json, true);
+            try std.testing.expect(c.hint8.enabled);
+            try std.testing.expectEqual(k.is_hint4l, c.hint8.is_hint4l_experts);
+        }
+    }
+}
