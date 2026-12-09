@@ -52,11 +52,16 @@ pub const Compressor = struct {
             }
             const rem = total - nready;
             if (rem > 0) {
-                st.setPart(
-                    try g.slice(joined_kv, &.{ nready, 0 }, &.{ total, d }, &.{ 1, 1 }),
-                    try g.slice(joined_gate, &.{ nready, 0 }, &.{ total, d }, &.{ 1, 1 }),
-                    @intCast(rem),
-                );
+                if (nready == 0) {
+                    // No window completed: the joined rows are the part, no slicing needed.
+                    st.setPart(joined_kv, joined_gate, @intCast(rem));
+                } else {
+                    st.setPart(
+                        try g.slice(joined_kv, &.{ nready, 0 }, &.{ total, d }, &.{ 1, 1 }),
+                        try g.slice(joined_gate, &.{ nready, 0 }, &.{ total, d }, &.{ 1, 1 }),
+                        @intCast(rem),
+                    );
+                }
             } else {
                 st.setPart(state.empty, state.empty, 0);
             }
