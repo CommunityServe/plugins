@@ -71,6 +71,9 @@ PENDING_KIT_READER = {
     "plugins/turboexl3_qwen38/src/direct/load.zig": "the pack, and its local copy of the uncached reader",
     "plugins/hy4f/src/dfly.zig": "the DFly2 drafter",
     "plugins/inkling2/src/drafter.zig": "the drafter",
+    "plugins/breeze_tts/src/sdk_weights_load.zig": "the vendored weight loader",
+    "plugins/breeze_tts/src/sdk_resident.zig": "the vendored resident loader",
+    "plugins/breeze_tts/src/sdk_nocache_reader.zig": "the vendored nocache reader",
 }
 read = re.compile(r"\bmlx_load_safetensors(?:_reader)?\s*\(")
 def code_of(line):
