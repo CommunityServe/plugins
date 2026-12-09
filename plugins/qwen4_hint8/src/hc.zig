@@ -30,7 +30,20 @@ var g_hc_up_quant_nomix_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=ena
 var g_hc_full_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_moe_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_moe_det5_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_hc_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..32
 var g_hc_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
+
+fn hcDecodeMaxM() c_int {
+    const cached = g_hc_dec_max_m.load(.monotonic);
+    if (cached > 0) return cached;
+    const raw_v: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_HC_DEC_MAX_M")) |raw| blk_m: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
+    } else 32;
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 32), raw_v));
+    g_hc_dec_max_m.store(val, .monotonic);
+    return val;
+}
 
 fn prefillPrewarmEnabled() bool {
     return if (std.c.getenv("MLX_SERVE_QWEN4_PREWARM_PREFILL")) |v| v[0] == '1' else false;
@@ -388,7 +401,7 @@ pub fn hcFlush(
 
 fn hint8HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
-    if (m < 1 or m > 16) return false;
+    if (m < 1 or m > hcDecodeMaxM()) return false;
     if (c.hc_count == 0 or c.hc_count > 8 or c.hidden_size < 256 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
     if (w.down != .hint8 or w.up != .hint8) return false;
@@ -397,12 +410,17 @@ fn hint8HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batc
     if (w.inject) |*inj| {
         if (inj.* != .bf16) return false;
     }
+    if (m > 16) {
+        if (!hcTwoLaunchEnabled() or hcSplitMode() != 2 or hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
+        if (c.hidden_size > 4096 or w.down.hint8.rows != 256) return false;
+        if (w.down.hint8.fmt.scale != .block or w.down.hint8.fmt.h != 256 or w.down.hint8.fmt.b != 256) return false;
+    }
     return true;
 }
 
 fn bf16HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
-    if (m < 1 or m > 16) return false;
+    if (m < 1 or m > hcDecodeMaxM()) return false;
     if (c.hc_count == 0 or c.hc_count > 8 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
     if (w.down != .bf16 or w.up != .bf16) return false;
@@ -419,7 +437,7 @@ fn bf16HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch
 
 fn hint8HcPrefillEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
-    if (m <= tnx.hint8_gemv.max_m) return false;
+    if (m <= tnx.hint8_gemv.max_m or hint8HcEligible(c, h, w, batch, seq_len)) return false;
     if (c.hc_count == 0 or c.hc_count > 16 or c.hidden_size < 256 or c.hidden_size > 16384 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
     if (w.down != .hint8 or w.up != .hint8) return false;
@@ -972,7 +990,7 @@ pub fn hcReadPendingWithQuantOpts(
             }
             return .{ .mixed = mixed, .inj = inj };
         }
-        const use_down_fused = !use_mega_down and hcDownFusedEnabled() and m > tnx.hint8_gemv.max_m and dw.rows == 256 and @rem(dw.cols, 256) == 0 and dw.fmt.scale == .block and !dw.fmt.wrow;
+        const use_down_fused = !use_mega_down and hcDownFusedEnabled() and m > hcDecodeMaxM() and dw.rows == 256 and @rem(dw.cols, 256) == 0 and dw.fmt.scale == .block and !dw.fmt.wrow;
         if (!g_hc_prefill_fused_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged TurboNAX fused HC prefill (M={d}, no_n4={any}, mega_down={any}, down_fused={any})\n", .{ m, use_no_n4, use_mega_down, use_down_fused });
         }

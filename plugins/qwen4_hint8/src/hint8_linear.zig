@@ -216,6 +216,7 @@ var g_gemv_calls: std.atomic.Value(u64) = .init(0);
 var g_gemv_hw_calls: std.atomic.Value(u64) = .init(0);
 var g_gemv_hw_b256_calls: std.atomic.Value(u64) = .init(0);
 var g_w8a16_dec_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=auto(off), 2=force_off(0), 3=force_on(1: m>=3)
+var g_w8a16_m32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0' -> 16), 2=on(default -> 32)
 var g_dec_w32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default/'0'), 2=on('1')
 var g_w8a8_dec_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(0), 2=simd(1), 3=nax(2)
 var g_xrot_f32_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=bf16(default), 2=f32(1)
@@ -306,6 +307,28 @@ pub fn decW32Enabled() bool {
     return on;
 }
 
+/// Maximum M for pre-rotated W8A16 B256F single-launch dispatch (default 32; `MLX_SERVE_QWEN4_W8A16_M32=0` -> 16).
+pub fn w8a16PreRotatedMaxM() c_int {
+    const cached = g_w8a16_m32_flag.load(.monotonic);
+    if (cached != 0) return if (cached == 2) tnx.hint8_w8a16_b256.pre_rot_max_m else tnx.hint8_w8a16_b256.max_m;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_W8A16_M32")) |v| v[0] != '0' else true;
+    g_w8a16_m32_flag.store(if (on) 2 else 1, .monotonic);
+    return if (on) tnx.hint8_w8a16_b256.pre_rot_max_m else tnx.hint8_w8a16_b256.max_m;
+}
+
+/// Whether `lw` can run pre-rotated W8A16 B256F in a single launch for `M = 1..w8a16PreRotatedMaxM()`.
+pub fn w8a16PreRotatedBatchEligible(lw: *const LinearWeight, m: c_int, out_dt: mlx.mlx_dtype, s: Stream) bool {
+    if (lw.* != .hint8 or trunkQ4AllEnabled() or !mlx.streamIsGpu(s)) return false;
+    if (m < 1 or m > w8a16PreRotatedMaxM()) return false;
+    const hw = &lw.hint8;
+    if (hw.decode_q4 != null or hw.fmt.scale != .block or hw.fmt.h != 256 or hw.fmt.b != 256) return false;
+    if (out_dt != .bfloat16 and out_dt != .float16 and out_dt != .float32) return false;
+    const n: c_int = @intCast(hw.rows);
+    const k: c_int = @intCast(hw.cols);
+    const m_eff = @min(m, tnx.hint8_w8a16_b256.max_m);
+    return w8a16DecodeActive(m_eff, n, k) or decW32Active(m_eff, n, k);
+}
+
 /// Whether single-launch W8A16 B256F (`w32`/`w64`) is active for `M=1..16` HINT8 decode linears.
 pub fn decW32Active(m: c_int, n: c_int, k: c_int) bool {
     if (!decW32Enabled()) return false;
@@ -348,6 +371,15 @@ var g_gemv_w8a8_logged: std.atomic.Value(bool) = .init(false);
 var g_gemv_logged: std.atomic.Value(bool) = .init(false);
 var g_gemv_hw_logged: std.atomic.Value(bool) = .init(false);
 var g_gemv_hw_b256_logged: std.atomic.Value(bool) = .init(false);
+var g_smallm_nax_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
+
+fn smallMNaxEnabled() bool {
+    const cached = g_smallm_nax_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_SMALLM_NAX")) |v| v[0] == '1' else false;
+    g_smallm_nax_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 pub fn stats() struct { gemm: u64, gemm_narrow: u64, gemv_w8a8: u64, gemv: u64, gemv_hw: u64, gemv_hw_b256: u64 } {
     return .{
@@ -690,15 +722,24 @@ fn decodeQ4Matmul(
 }
 
 pub fn preRotatedEligible(lw: *const LinearWeight, m: c_int, s: Stream) bool {
+    return preRotatedEligibleOpts(lw, m, true, s);
+}
+
+pub fn preRotatedEligibleOpts(lw: *const LinearWeight, m: c_int, allow_w32: bool, s: Stream) bool {
     if (!mlx.streamIsGpu(s) or lw.* != .hint8) return false;
-    if (m < 1 or m > tnx.hint8_gemv.max_m) return false;
+    if (m < 1 or m > w8a16PreRotatedMaxM()) return false;
     const hw = &lw.hint8;
     if (hw.fmt.h != 256) return false;
     const n: c_int = @intCast(hw.rows);
     const k: c_int = @intCast(hw.cols);
+    const m_eff = @min(m, tnx.hint8_w8a16_b256.max_m);
+    const w8a16_ok = !trunkQ4AllEnabled() and hw.decode_q4 == null and
+        hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256 and
+        (w8a16DecodeActive(m_eff, n, k) or (allow_w32 and decW32Active(m_eff, n, k)));
+    if (m > tnx.hint8_gemv.max_m) return w8a16_ok;
     if (hw.decode_q4 != null and decodeQ4Eligible(m, n, k)) return true;
     const w8a8_mode = w8a8DecodeMode();
-    if (!(w8a16DecodeActive(m, n, k) or decW32Active(m, n, k)) and w8a8_mode != .off and w8a8DecodeActiveForShape(m, n) and
+    if (!(w8a16DecodeActive(m, n, k) or (allow_w32 and decW32Active(m, n, k))) and w8a8_mode != .off and w8a8DecodeActiveForShape(m, n) and
         hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256)
     {
         return false;
@@ -717,10 +758,13 @@ pub fn preRotatedDtypeOpts(lw: *const LinearWeight, m: c_int, allow_w32: bool) m
         const n: c_int = @intCast(hw.rows);
         const k: c_int = @intCast(hw.cols);
         if (hw.decode_q4 != null and decodeQ4Eligible(m, n, k)) return .bfloat16;
-        if ((w8a16DecodeActive(m, n, k) or (allow_w32 and decW32Active(m, n, k))) and
-            hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256)
-        {
-            return .bfloat16;
+        if (m >= 1 and m <= w8a16PreRotatedMaxM()) {
+            const m_eff = @min(m, tnx.hint8_w8a16_b256.max_m);
+            if ((w8a16DecodeActive(m_eff, n, k) or (allow_w32 and decW32Active(m_eff, n, k))) and
+                hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256)
+            {
+                return .bfloat16;
+            }
         }
     }
     return if (xrotF32Enabled()) .float32 else .bfloat16;
@@ -771,9 +815,12 @@ fn matmulWithPreRotatedCore(
     const m = batch * seq_len;
     const n: c_int = @intCast(hw.rows);
     const k: c_int = @intCast(hw.cols);
+    const m_eff = @min(m, tnx.hint8_w8a16_b256.max_m);
     if (hw.decode_q4 != null and decodeQ4Eligible(m, n, k) and m <= tnx.hint8_gemv.max_m and mlx.mlx_array_dtype(x_rot) == .bfloat16) {
         return try decodeQ4Matmul(x_rot, &hw.decode_q4.?, m, n, k, out_dt, s);
-    } else if ((w8a16DecodeActive(m, n, k) or (allow_w32 and decW32Active(m, n, k))) and hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256 and
+    } else if (m >= 1 and m <= w8a16PreRotatedMaxM() and
+        (w8a16DecodeActive(m_eff, n, k) or (allow_w32 and decW32Active(m_eff, n, k))) and
+        hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256 and
         mlx.mlx_array_dtype(x_rot) == .bfloat16 and tnx.hint8_w8a16_b256.refusalPreRotated(x_rot, hw.q, hw.s, out_dt) == null)
     {
         const cfg = w8a16CfgForShape(n, k);
@@ -969,6 +1016,17 @@ fn matmulHint8Impl(x: Array, hw: *const Hint8Weight, cache: ?*ActCache, return_2
         const nsg: c_int = if (n <= 512) 2 else 4;
         break :blk_gemv try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(x_rot, hw.q, hw.s, out_dt, nsg, s);
     } else blk_gemm: {
+        if (smallMNaxEnabled() and m <= 32 and hw.fmt.scale == .block and hw.fmt.h == 256 and hw.fmt.b == 256 and tnx.refusalQuantActSmallM(flat_x) == null) {
+            const bn_n: c_int = if (n <= 2048) 32 else 64;
+            const qa_sm = try ac.getQuantSmallB256(x.ctx, flat_x, s);
+            if (tnx.hint8_decode.refusalGemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, bn_n, 4) == null) {
+                _ = g_gemv_w8a8_calls.fetchAdd(1, .monotonic);
+                if (!g_gemv_w8a8_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged small-M narrow NAX W8A8 B256F GEMM (M={d}, N={d}, K={d}, BN={d})\n", .{ m, n, k, bn_n });
+                }
+                break :blk_gemm try tnx.hint8_decode.gemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, bn_n, 4, s);
+            }
+        }
         const qa = try ac.getQuant(x.ctx, flat_x, hw.fmt, s);
         _ = g_gemm_calls.fetchAdd(1, .monotonic);
         if (!g_gemm_logged.swap(true, .monotonic)) {

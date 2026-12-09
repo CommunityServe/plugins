@@ -267,3 +267,80 @@ pub fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv
     mtp_mod.draftFinish(&sv.loaded, mw_opt, slot, ms, accepted, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     return .ok;
 }
+
+pub fn draftGroupWidth(mp: *anyopaque) callconv(.c) u32 {
+    const sv = servedOf(mp);
+    if (sv.loaded.dflash2 == null) return 1;
+    return mtp_mod.configuredGroupWidth();
+}
+
+pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const sv = servedOf(mp);
+    const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
+    if (sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no dflash2 drafter");
+    if (n == 0) return .ok;
+    if (n < 2 or n > mtp_mod.max_group_lanes) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: unsupported group size");
+    if (sv.open_verify_slot) |prev_sid| {
+        if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
+        sv.open_verify_slot = null;
+    }
+    const nu: usize = @intCast(n);
+    var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
+    var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
+    for (0..nu) |k| {
+        const slot_id: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else 0;
+        trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    return mtp_mod.draftStepGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs[0..nu], outs[0..nu]) catch |e|
+        abi.Verdict.named(.failed, @errorName(e));
+}
+
+pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const sv = servedOf(mp);
+    const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
+    if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
+    if (n == 0) return .ok;
+    if (n > mtp_mod.max_group_lanes) return abi.Verdict.named(.failed, "InvalidVerifyGroup");
+    if (sv.open_verify_slot) |prev_sid| {
+        if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
+        sv.open_verify_slot = null;
+    }
+    const nu: usize = @intCast(n);
+    var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
+    var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
+    for (0..nu) |k| {
+        const slot_id: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else 0;
+        trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    if (nu == 1) {
+        const slot_id: u32 = if (fs[0].slots.len > 0) fs[0].slots.slice()[0] else 0;
+        sv.open_verify_slot = slot_id;
+    }
+    mtp_mod.draftVerifyGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs[0..nu], outs[0..nu]) catch |e| {
+        sv.open_verify_slot = null;
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
+    return .ok;
+}
+
+pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const sv = servedOf(mp);
+    const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
+    if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
+    if (n == 0) return .ok;
+    if (n > mtp_mod.max_group_lanes) return abi.Verdict.named(.failed, "InvalidVerifyGroup");
+    sv.open_verify_slot = null;
+    const nu: usize = @intCast(n);
+    var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
+    var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
+    for (0..nu) |k| {
+        const slot_id = slots[k];
+        trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    mtp_mod.draftFinishGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], accepted[0..nu], outs[0..nu]) catch |e|
+        return abi.Verdict.named(.failed, @errorName(e));
+    return .ok;
+}

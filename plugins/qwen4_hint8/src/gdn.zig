@@ -838,30 +838,27 @@ pub fn forwardBatchedDecode(
     defer _ = mlx.mlx_array_free(z_dummy);
     try mlx.check(mlx.mlx_zeros(&z_dummy, &[_]c_int{ 1, 1, value_dim }, 3, .bfloat16, s));
 
-    var y_slots: [16]Array = @splat(.{ .ctx = null });
-    defer for (y_slots[0..b_cnt]) |ya| {
-        if (ya.ctx != null) _ = mlx.mlx_array_free(ya);
-    };
+    const perm3 = [_]c_int{ 1, 0, 2 };
+    var qkv_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv_b);
+    var a_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_b);
+    var b_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_b);
+    try mlx.check(mlx.mlx_transpose_axes(&qkv_b, qkv_all, &perm3, 3, s));
+    try mlx.check(mlx.mlx_transpose_axes(&a_b, a_all, &perm3, 3, s));
+    try mlx.check(mlx.mlx_transpose_axes(&b_b, b_all, &perm3, 3, s));
 
     var zero_conv: Array = .{ .ctx = null };
     defer cmm.freeArr(&zero_conv);
     var zero_ssm: Array = .{ .ctx = null };
     defer cmm.freeArr(&zero_ssm);
 
+    var conv_ins: [16]Array = @splat(.{ .ctx = null });
+    var ssm_ins: [16]Array = @splat(.{ .ctx = null });
     for (0..b_cnt) |bi| {
-        const b_idx: c_int = @intCast(bi);
-        var qkv_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qkv_sl);
-        var a_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(a_sl);
-        var b_sl = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b_sl);
-        try mlx.check(mlx.mlx_slice(&qkv_sl, qkv_all, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, conv_dim }, 3, &st3, 3, s));
-        try mlx.check(mlx.mlx_slice(&a_sl, a_all, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, hv }, 3, &st3, 3, s));
-        try mlx.check(mlx.mlx_slice(&b_sl, b_all, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, hv }, 3, &st3, 3, s));
-
         const conv_raw = cache_ops.state(caches[bi], layer, .conv);
-        const conv_in = if (conv_raw.ctx != null)
+        conv_ins[bi] = if (conv_raw.ctx != null)
             Array{ .ctx = conv_raw.ctx }
         else if (sc.conv_zero_init.ctx != null)
             sc.conv_zero_init
@@ -873,7 +870,7 @@ pub fn forwardBatchedDecode(
             break :blk_zc zero_conv;
         };
         const ssm_raw = cache_ops.state(caches[bi], layer, .ssm);
-        const ssm_in = if (ssm_raw.ctx != null)
+        ssm_ins[bi] = if (ssm_raw.ctx != null)
             Array{ .ctx = ssm_raw.ctx }
         else if (sc.ssm_zero_init.ctx != null)
             sc.ssm_zero_init
@@ -884,39 +881,61 @@ pub fn forwardBatchedDecode(
             }
             break :blk_zs zero_ssm;
         };
-
-        const dec_in = gdn_dec.Inputs{
-            .qkv = qkv_sl,
-            .z = z_dummy,
-            .a = a_sl,
-            .b = b_sl,
-            .conv_state = conv_in,
-            .ssm_state = ssm_in,
-            .conv_w = gw.conv1d_w,
-            .A_log = a_log_w,
-            .dt_bias = gw.dt_bias,
-            .q_scale = sc.q_scale,
-            .k_scale = sc.k_scale,
-            .norm_w = gw.norm_w,
-            .eps = sc.eps_arr,
-            .signs = .{ .ctx = null },
-        };
-        const rec = (try gdn_dec.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, dec_in, s)) orelse return error.GdnBatchedRecurUnsupported;
-        defer _ = mlx.mlx_array_free(rec.conv_state);
-        defer _ = mlx.mlx_array_free(rec.ssm_state);
-        errdefer _ = mlx.mlx_array_free(rec.y);
-        const v_sc = cache_ops.set_state(caches[bi], layer, .conv, .{ .ctx = rec.conv_state.ctx });
-        if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
-        const v_ss = cache_ops.set_state(caches[bi], layer, .ssm, .{ .ctx = rec.ssm_state.ctx });
-        if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
-        y_slots[bi] = rec.y;
     }
 
-    const yvec = mlx.mlx_vector_array_new_data(&y_slots, b_cnt);
-    defer _ = mlx.mlx_vector_array_free(yvec);
+    const cvec = mlx.mlx_vector_array_new_data(&conv_ins, b_cnt);
+    defer _ = mlx.mlx_vector_array_free(cvec);
+    var conv_bat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_bat);
+    try mlx.check(mlx.mlx_concatenate_axis(&conv_bat, cvec, 0, s)); // [B, nkeep, conv_dim]
+
+    const svec = mlx.mlx_vector_array_new_data(&ssm_ins, b_cnt);
+    defer _ = mlx.mlx_vector_array_free(svec);
+    var ssm_bat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_bat);
+    try mlx.check(mlx.mlx_concatenate_axis(&ssm_bat, svec, 0, s)); // [B, hv, dv, dk]
+
+    const dec_in = gdn_dec.Inputs{
+        .qkv = qkv_b,
+        .z = z_dummy,
+        .a = a_b,
+        .b = b_b,
+        .conv_state = conv_bat,
+        .ssm_state = ssm_bat,
+        .conv_w = gw.conv1d_w,
+        .A_log = a_log_w,
+        .dt_bias = gw.dt_bias,
+        .q_scale = sc.q_scale,
+        .k_scale = sc.k_scale,
+        .norm_w = gw.norm_w,
+        .eps = sc.eps_arr,
+        .signs = .{ .ctx = null },
+    };
+    const rec = (try gdn_dec.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, dec_in, s)) orelse return error.GdnBatchedRecurUnsupported;
+    defer _ = mlx.mlx_array_free(rec.y);
+    defer _ = mlx.mlx_array_free(rec.conv_state);
+    defer _ = mlx.mlx_array_free(rec.ssm_state);
+
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    for (0..b_cnt) |bi| {
+        const b_idx: c_int = @intCast(bi);
+        var cs_sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cs_sl);
+        try mlx.check(mlx.mlx_slice(&cs_sl, rec.conv_state, &[_]c_int{ b_idx, 0, 0 }, 3, &[_]c_int{ b_idx + 1, nkeep, conv_dim }, 3, &st3, 3, s));
+        const v_sc = cache_ops.set_state(caches[bi], layer, .conv, .{ .ctx = cs_sl.ctx });
+        if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+
+        var ss_sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ss_sl);
+        try mlx.check(mlx.mlx_slice(&ss_sl, rec.ssm_state, &[_]c_int{ b_idx, 0, 0, 0 }, 4, &[_]c_int{ b_idx + 1, hv, dv, dk }, 4, &st4, 4, s));
+        const v_ss = cache_ops.set_state(caches[bi], layer, .ssm, .{ .ctx = ss_sl.ctx });
+        if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+    }
+
+    const perm4 = [_]c_int{ 1, 0, 2, 3 };
     var y_all = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y_all);
-    try mlx.check(mlx.mlx_concatenate_axis(&y_all, yvec, 1, s)); // [1, B, hv, dv]
+    try mlx.check(mlx.mlx_transpose_axes(&y_all, rec.y, &perm4, 4, s)); // [1, B, hv, dv]
     return finishGdnDecodeOut(c, gw, sc, y_all, ps.pre_z, ps.pre_z_off, ps.pre_z_stride, hv, dv, 1, b_c, s);
 }
 

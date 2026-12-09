@@ -605,6 +605,21 @@ fn moeUstatsEnabled() bool {
     return on;
 }
 
+var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..32
+
+/// Maximum M (`16..32`, default `32`) routed through MoE decode / grouped GEMV kernels.
+pub fn moeDecodeMaxM() c_int {
+    const cached = g_moe_dec_max_m.load(.monotonic);
+    if (cached > 0) return cached;
+    const raw_v: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M")) |raw| blk_m: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
+    } else 32;
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 32), raw_v));
+    g_moe_dec_max_m.store(val, .monotonic);
+    return val;
+}
+
 /// Minimum M threshold for expert-grouped / separate-shared small-M MoE decode (`MLX_SERVE_QWEN4_MOE_GROUP_MIN_M`, default 4; legacy `MLX_SERVE_QWEN4_MOE_GROUPED_M3=1` -> 3).
 pub fn groupedMinM() c_int {
     const cached = g_moe_grouped_min_m.load(.monotonic);
@@ -1074,7 +1089,7 @@ fn forwardRoutedHint8WithSharedDeferred(
 
     const gmode = groupedMoeMode();
     const min_grouped_m: c_int = groupedMinM();
-    if (x_2d.ctx != null and gmode != 0 and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and gmode != 0 and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
@@ -1090,6 +1105,12 @@ fn forwardRoutedHint8WithSharedDeferred(
             defer _ = mlx.mlx_array_free(act_rot);
             const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvB256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
             defer _ = mlx.mlx_array_free(y2_p);
+            if (shared_fuse) |sf| {
+                if (@rem(k, 4) == 0) {
+                    shared_fused_out.* = true;
+                    return try tnx.hint8_moe_fused.moeSumTopKWithShared(y2_p, sf.s_down, sf.gate, m, k, topk, out_dt, s);
+                }
+            }
             return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
         }
         const y1 = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
@@ -1125,9 +1146,9 @@ fn forwardRoutedHint8WithSharedDeferred(
         }
     }
 
-    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and @rem(k, 512) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and m <= moeDecodeMaxM() and @rem(k, 512) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
-        if (w8a8MoeDecodeEnabled() and tnx.refusalQuantActSmallM(x_2d) == null) {
+        if (m <= tnx.hint8_gemv.max_m and w8a8MoeDecodeEnabled() and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged W8A8 HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
@@ -1312,7 +1333,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const total_pairs = m * topk;
     shared_fused_out.* = false;
 
-    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and w.cache != null and h4lI8CacheDecodeEnabled() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
+    if (x_2d.ctx != null and m <= moeDecodeMaxM() and w.cache != null and h4lI8CacheDecodeEnabled() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
         const cp = try ensureHint4lI8Cache(w, e, inter, k, s);
         if (!g_h4l_i8_cache_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
@@ -1336,7 +1357,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= tnx.hint8_gemv.max_m and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
@@ -2268,9 +2289,9 @@ fn forwardAtLayer(
     };
     const want_det5_defer = defer_mode == .det5 and can_det5_routed and tnx.hint8_moe_fused.isDet5Active() and
         use_fused_add_shared and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16 and
-        m > tnx.hint8_gemv.max_m and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
+        m > moeDecodeMaxM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
     const s2_fuse_shared = !want_det5_defer and moeS2FuseSharedEnabled() and mw.routed == .hint8;
-    const routed_dt: mlx.mlx_dtype = if (!s2_fuse_shared and use_fused_add_shared and mw.routed != .bf16 and mw.routed != .q4 and m > tnx.hint8_gemv.max_m and @rem(inter, 256) == 0 and @rem(k, 256) == 0)
+    const routed_dt: mlx.mlx_dtype = if (!s2_fuse_shared and use_fused_add_shared and mw.routed != .bf16 and mw.routed != .q4 and m > moeDecodeMaxM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0)
         .float32
     else
         out_dt;

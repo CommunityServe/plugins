@@ -12,9 +12,24 @@ const abi = kit.abi.plugin;
 
 pub const hooks = abi.PassHooks{ .widest = &widest, .chunk = &chunk };
 
-/// `PassHooks.widest`: the explicit `--prefill-chunk`, no wider than the context; 0 (the engine's ladder) without one.
+var g_prefill_chunk_default: std.atomic.Value(i32) = .init(-1);
+
+fn prefillChunkDefault() u32 {
+    const cached = g_prefill_chunk_default.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    const val: i32 = if (std.c.getenv("MLX_SERVE_QWEN4_PREFILL_CHUNK_DEFAULT")) |raw| blk: {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(i32, trimmed, 10) catch 0;
+        break :blk if (parsed > 0) parsed else 0;
+    } else 0;
+    g_prefill_chunk_default.store(val, .monotonic);
+    return @intCast(val);
+}
+
+/// `PassHooks.widest`: the explicit `--prefill-chunk` (or env default), no wider than the context; 0 without one.
 fn widest(_: *const abi.Parsed, _: u64, context: u64, explicit: u32, _: u32) callconv(.c) u32 {
-    return widestOf(context, explicit);
+    const eff = if (explicit != 0) explicit else prefillChunkDefault();
+    return widestOf(context, eff);
 }
 
 pub fn widestOf(context: u64, explicit: u32) u32 {
