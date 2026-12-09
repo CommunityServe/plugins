@@ -29,7 +29,8 @@ The DSA indexer is ported: past window + top-k (2176 tokens) each query reads on
 older keys plus its window. Decode always selects; prompt chunks switch to the gathered block form
 past 16k context (below that the dense block is faster, since the attended width is not yet much
 smaller than S), so a prompt between 2176 tokens and that threshold attends a superset of the
-reference's set. DSA cache appends rewrite the capacity buffer per token (`mlx_slice_update` on
+reference's set. The threshold is 128k: measured on M3 Ultra the dense block wins at 36k
+(215 vs 164 tok/s) and at 72k (151 vs 109) against the old 16k threshold. DSA cache appends rewrite the capacity buffer per token (`mlx_slice_update` on
 immutable arrays); that is negligible at 9k context and grows past ~32k.
 
 The two mHC steps and the MoE are traced into MLX-compiled closures (weights as inputs, so one
@@ -47,6 +48,9 @@ prefix; a compressor window that completed inside the verify falls back to the r
 The round is self-yielding: an accepted-per-round estimate, with a bar that rises with context, makes
 the plugin decode plainly for a doubling stretch (8, 16, 32, 64 rounds) while drafts stop paying, and
 resume drafting once one does (on 9k prose that took decode from 5.5 tok/s back to plain speed).
+The draft block is also capped adaptively: 5 drafts while the slot's acceptance estimate is under
+4.5 kept/round, the head's full 7 above it (measured: code 48 vs 42 tok/s at cap 7, and long
+sampled generations 65 vs 59).
 
 ## Prefix cache
 
