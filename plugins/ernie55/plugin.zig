@@ -79,7 +79,7 @@ const A = c.mlx_array;
 
 
 /// Prompt rows per forwarded graph: bounds the live intermediates of a long prefill.
-const max_chunk: c_int = 1024;
+const max_chunk: c_int = 512;
 
 /// Cross-request prefix checkpoints (bounded LRU): a finished request's state is kept so the next
 /// request whose prompt extends it resumes instead of re-prefilling the shared prefix.

@@ -14,9 +14,11 @@ const state = @import("state.zig");
 const A = c.mlx_array;
 
 /// Prompt chunks switch to indexer-gathered attention only past this context: below it the dense
-/// block is faster (the gathered width, top-k + window, is not yet much smaller than S). A var so the
-/// parity harness can exercise the sparse path on a tiny prompt.
-pub var sparse_prefill_min_ctx: c_int = 16384;
+/// block is faster (the gathered width, top-k + window, is not yet much smaller than S). Measured on
+/// M3 Ultra: dense wins at 36k (215 vs 164 tok/s with the old 16k threshold) and at 72k (151 vs 109),
+/// so the threshold sits where the quadratic dense block starts to dominate everything else. A var so
+/// the parity harness can exercise the sparse path on a tiny prompt.
+pub var sparse_prefill_min_ctx: c_int = 131072;
 
 /// The lightning indexer: one k per position (LayerNorm + partial RoPE), q from the q latent, score
 /// `sum_h w_h relu(q_h . k)`. Keys are kept for the whole sequence; the top-k of the scores picks what
