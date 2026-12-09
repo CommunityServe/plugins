@@ -115,10 +115,17 @@ fn asyncPrefillEnabled() bool {
     return enabled;
 }
 
+var g_decode_batch_rl_cnt: [17]std.atomic.Value(u32) = @splat(.init(0));
+
 pub fn rooflineEnabled() bool {
     const cached = roofline_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_ROOFLINE")) |v| (v[0] != 0 and v[0] != '0') else false;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_ROOFLINE")) |v|
+        (v[0] != 0 and v[0] != '0')
+    else if (std.c.getenv("QWEN4_ROOFLINE")) |v|
+        (v[0] != 0 and v[0] != '0')
+    else
+        false;
     roofline_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
@@ -199,26 +206,26 @@ fn prefillEvalEvery(host_eval_every: u32) u32 {
     return if (cached >= 0) @intCast(cached) else host_eval_every;
 }
 
-fn rusageUs(ru: std.posix.rusage) f64 {
+pub fn rusageUs(ru: std.posix.rusage) f64 {
     const u_us = @as(f64, @floatFromInt(ru.utime.sec)) * 1_000_000.0 + @as(f64, @floatFromInt(ru.utime.usec));
     const s_us = @as(f64, @floatFromInt(ru.stime.sec)) * 1_000_000.0 + @as(f64, @floatFromInt(ru.stime.usec));
     return u_us + s_us;
 }
 
-fn monoNs() i64 {
+pub fn monoNs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
 }
 
-fn syncArr(arr: Array) void {
+pub fn syncArr(arr: Array) void {
     if (arr.ctx == null) return;
     const ev = mlx.mlx_vector_array_new_value(arr);
     defer _ = mlx.mlx_vector_array_free(ev);
     mlx.check(mlx.mlx_eval(ev)) catch {};
 }
 
-fn syncArrs(arrs: []const Array) void {
+pub fn syncArrs(arrs: []const Array) void {
     const ev = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev);
     for (arrs) |a| {
@@ -947,27 +954,58 @@ pub fn forwardBatched(
     defer if (pending) |*pd| pd.deinit();
 
     const ev_every = batchEvalEvery();
+    const do_rl = rooflineEnabled();
+    const t_fwd_start: i64 = if (do_rl) monoNs() else 0;
+    const ru_fwd_start: std.posix.rusage = if (do_rl) std.posix.getrusage(0) else undefined;
+    var ns_ple: i64 = 0;
+    var ns_hc: i64 = 0;
+    var ns_gdn: i64 = 0;
+    var ns_attn: i64 = 0;
+    var ns_moe: i64 = 0;
+    var ns_lm: i64 = 0;
     var qsa_buf: [16]*attn.QsaSlotLayer = undefined;
     var qi: u32 = 0;
 
     for (m.layers, 0..) |*l, li| {
         const layer_u32: u32 = @intCast(li);
         if (l.ple) |*pw| {
+            const tp0 = if (do_rl) monoNs() else 0;
             try hc.hcFlush(c, &h, 1, b_c, &pending, s);
             const next_h = try ple.forwardBatched(m.allocator, c, &m.ple_hash, &m.ple_table, pw, ple_buf[0..b_cnt], h, tok_slice, m.ones_hidden, s);
+            if (do_rl) {
+                syncArr(next_h);
+                ns_ple += monoNs() - tp0;
+            }
             cmm.freeArr(&h);
             h = next_h;
         }
 
+        const thc_a0 = if (do_rl) monoNs() else 0;
         var pre_a = try hc.hcReadPending(c, &h, &l.hc_attn, m.ones_hidden, 1, b_c, &pending, s);
         defer pre_a.deinit();
+        if (do_rl) {
+            syncArr(if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q);
+            ns_hc += monoNs() - thc_a0;
+        }
         const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
 
+        const tat0 = if (do_rl) monoNs() else 0;
         const attn_out = switch (l.attn) {
-            .linear => |*gw| try gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s),
+            .linear => |*gw| blk_gd: {
+                const go = try gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s);
+                if (do_rl) {
+                    syncArr(go);
+                    ns_gdn += monoNs() - tat0;
+                }
+                break :blk_gd go;
+            },
             .full => |*aw| blk_full: {
                 for (0..b_cnt) |bi| qsa_buf[bi] = &slots[bi].qsa_layers[li];
                 const ao = try attn.forwardBatchedDecode(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, qi, off_buf[0..b_cnt], eps_arr_opt, s);
+                if (do_rl) {
+                    syncArr(ao);
+                    ns_attn += monoNs() - tat0;
+                }
                 qi += 1;
                 break :blk_full ao;
             },
@@ -975,12 +1013,23 @@ pub fn forwardBatched(
         defer _ = mlx.mlx_array_free(attn_out);
         try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, 1, b_c, &l.hc_mlp, &pending, s);
 
+        const thc_m0 = if (do_rl) monoNs() else 0;
         var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, 1, b_c, &pending, s);
         defer pre_m.deinit();
+        if (do_rl) {
+            syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
+            ns_hc += monoNs() - thc_m0;
+        }
         const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+        const tmoe0 = if (do_rl) monoNs() else 0;
         const mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, @intCast(li), s);
         defer _ = mlx.mlx_array_free(mlp_out);
+        if (do_rl) {
+            syncArr(mlp_out);
+            ns_moe += monoNs() - tmoe0;
+        }
 
+        const thcw0 = if (do_rl) monoNs() else 0;
         if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
             try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, b_c, &m.layers[li + 1].hc_attn, &pending, s);
         } else {
@@ -988,6 +1037,7 @@ pub fn forwardBatched(
             cmm.freeArr(&h);
             h = next_h;
         }
+        if (do_rl) ns_hc += monoNs() - thcw0;
 
         if (ev_every > 0 and li + 1 < m.layers.len and (li + 1) % ev_every == 0) {
             if (pending) |pd| {
@@ -1021,11 +1071,31 @@ pub fn forwardBatched(
     };
     if (f.logits == .none) return;
 
+    const tlm0 = if (do_rl) monoNs() else 0;
     const logits3 = try h8l.matmul(final_h, &m.lm_head, null, s);
     defer _ = mlx.mlx_array_free(logits3);
     const lsh = mlx.getShape(logits3);
     var logits2 = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(logits2);
     try mlx.check(mlx.mlx_reshape(&logits2, logits3, &[_]c_int{ lsh[1], lsh[2] }, 2, s));
+    if (do_rl) {
+        syncArr(logits2);
+        ns_lm = monoNs() - tlm0;
+        const seen = g_decode_batch_rl_cnt[b_cnt].fetchAdd(1, .monotonic);
+        if (seen < 5) {
+            const wall_ns = @max(1, monoNs() - t_fwd_start);
+            const wall_ms = @as(f64, @floatFromInt(wall_ns)) / 1e6;
+            const cpu_ms = (rusageUs(std.posix.getrusage(0)) - rusageUs(ru_fwd_start)) / 1000.0;
+            const cpu_pct = 100.0 * cpu_ms / wall_ms;
+            kit.log.info(
+                "[qwen4-roofline] phase=decode_batch B={d} wall_ms={d:.2} cpu_pct={d:.1} | hc={d:.2} gdn={d:.2} attn={d:.2} moe={d:.2} ple={d:.2} lm={d:.2}\n",
+                .{
+                    b_cnt,                                wall_ms,                               cpu_pct,
+                    @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6,
+                    @as(f64, @floatFromInt(ns_moe)) / 1e6, @as(f64, @floatFromInt(ns_ple)) / 1e6, @as(f64, @floatFromInt(ns_lm)) / 1e6,
+                },
+            );
+        }
+    }
     out.logits = .{ .ctx = logits2.ctx };
 }
