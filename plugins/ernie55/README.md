@@ -77,8 +77,8 @@ On one M3 Ultra 512 GB, greedy, on `baidu/ERNIE-5.5-Flash-Preview` quantized to 
 
 | Prompt | Prefill | Decode |
 |---|---|---|
-| short prompt (120 tok out), plain | — | 15.7 tok/s |
-| code pattern, MTP | — | 50.7 tok/s |
+| short prompt (120 tok out), plain | — | 16.5 tok/s |
+| code pattern, MTP | — | 54.0 tok/s |
 | sampled long generation (256 tok), MTP | — | 64.1 tok/s |
 | 9k tokens | 290 tok/s | 15.3 tok/s |
 | 36k tokens | 237 tok/s | 15.0 tok/s |
