@@ -17,6 +17,7 @@ const state_mod = @import("state.zig");
 const hc = @import("hc.zig");
 const dspark_mod = @import("dspark.zig");
 const moe = @import("moe.zig");
+const attn = @import("attn.zig");
 const policy = @import("policy.zig");
 const dsa_mod = @import("dsa.zig");
 
@@ -289,6 +290,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     deinitCheckpoints(ld);
     if (ld.m.dspark) |*d| gpa.free(d.layers);
     hc.deinitCompiled();
+    attn.deinitCompiled();
     moe.deinitCompiled();
     freeArrays(ld.m);
     gpa.free(ld.m.layers);
@@ -898,7 +900,7 @@ fn meters(mp: *anyopaque, slot_id: u32, out: *abi.Str) callconv(.c) void {
     const text = std.fmt.bufPrint(&ld.meter_buf, "ernie55 MTP: {d} rounds, {d} verify rows, {d} drafts kept ({d:.2}/round), {d} yielded, {d} serial groups, {d} replays, {d} snap restores, {d} ckpt saves, {d} ckpt hits, {d} closure fallbacks\n", .{
         slot.mtp_rounds, slot.mtp_rows, slot.mtp_accepted, per_round, slot.mtp_yielded,
         ld.serial_groups, ld.replays, ld.snap_restores, ld.ckpt_saves, ld.ckpt_hits,
-        hc.closureFallbacks() + moe.closureFallbacks(),
+        hc.closureFallbacks() + moe.closureFallbacks() + attn.closureFallbacks(),
     }) catch "";
     out.* = abi.Str.of(text);
     slot.mtp_rounds = 0;

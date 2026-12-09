@@ -11,6 +11,7 @@ const rope_mod = @import("rope.zig");
 const weights = @import("weights.zig");
 const state = @import("state.zig");
 const A = c.mlx_array;
+const gpa = std.heap.c_allocator;
 
 pub const Compressor = struct {
     compress_ratio: u32,
@@ -196,7 +197,23 @@ pub const Hca = struct {
 
     /// VHA head mix: the row-shared first half of the output path.
     pub fn outMix(self: *const Hca, g: *ops.Graph, o: A) !A {
+        if (Fns.ensure(self, g.s)) return self.outMixCompiled(g, o) catch {
+            Fns.noteFailure();
+            return vhaMix(g, o, self.vha_u, self.vha_v);
+        };
         return vhaMix(g, o, self.vha_u, self.vha_v);
+    }
+
+    fn outMixCompiled(self: *const Hca, g: *ops.Graph, o: A) !A {
+        const ins = [_]A{ o, self.vha_u, self.vha_v };
+        const vec = c.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = c.mlx_vector_array_free(vec);
+        var res = c.mlx_vector_array_new();
+        defer _ = c.mlx_vector_array_free(res);
+        if (c.mlx_closure_apply(&res, Fns.mix_c.?, vec) != 0) return error.MlxOpFailed;
+        var out = c.mlx_array_new();
+        if (c.mlx_vector_array_get(&out, res, 0) != 0) return error.MlxOpFailed;
+        return g.track(out);
     }
 
     /// The inverse RoPE at the slot's offset: the one per-slot step of the output path.
@@ -208,6 +225,32 @@ pub const Hca = struct {
     /// latent, `wo_b`. `roped` is [1, H, L, D] and `qr` the normalized q latent over the same L
     /// rows, so a batched tick passes every lane's rows at once.
     pub fn outProj(self: *const Hca, g: *ops.Graph, roped: A, qr: A) !A {
+        if (Fns.ensure(self, g.s)) return self.outProjCompiled(g, roped, qr) catch {
+            Fns.noteFailure();
+            return self.outProjOps(g, roped, qr);
+        };
+        return self.outProjOps(g, roped, qr);
+    }
+
+    fn outProjCompiled(self: *const Hca, g: *ops.Graph, roped: A, qr: A) !A {
+        var ins: std.ArrayList(A) = .empty;
+        defer ins.deinit(gpa);
+        try ins.append(gpa, roped);
+        try ins.append(gpa, qr);
+        try ins.append(gpa, self.wo_a.w);
+        try weights.pushInputs(&ins, self.o_gate);
+        try weights.pushInputs(&ins, self.wo_b);
+        const vec = c.mlx_vector_array_new_data(ins.items.ptr, ins.items.len);
+        defer _ = c.mlx_vector_array_free(vec);
+        var res = c.mlx_vector_array_new();
+        defer _ = c.mlx_vector_array_free(res);
+        if (c.mlx_closure_apply(&res, Fns.proj_c.?, vec) != 0) return error.MlxOpFailed;
+        var out = c.mlx_array_new();
+        if (c.mlx_vector_array_get(&out, res, 0) != 0) return error.MlxOpFailed;
+        return g.track(out);
+    }
+
+    fn outProjOps(self: *const Hca, g: *ops.Graph, roped: A, qr: A) !A {
         const os = ops.shape(roped);
         const b: c_int = os[0];
         const l: c_int = os[2];
@@ -282,6 +325,152 @@ pub const Hca = struct {
 pub fn rowSlice(g: *ops.Graph, a: A, start: c_int, rows: c_int) !A {
     const s = ops.shape(a);
     return g.slice(a, &.{ 0, start, 0 }, &.{ s[0], start + rows, s[2] }, &.{ 1, 1, 1 });
+}
+
+/// The compiled output-path closures (one per weight layout, shared by every layer): the VHA
+/// mix and the grouped output projection trace once and apply per shape. The inverse RoPE
+/// between them stays outside (its offset scalar would bake into a trace).
+const Fns = struct {
+    var mix_c: ?c.mlx_closure = null;
+    var proj_c: ?c.mlx_closure = null;
+    var sig: u64 = 0;
+    var has: bool = false;
+    var stream: c.mlx_stream = .{ .ctx = null };
+    /// The template the traced closures read their dims from; kept while they live.
+    var tracing: ?*const Hca = null;
+    /// A failed apply latches the plain-op path (logged once) instead of retrying every layer.
+    var failed: bool = false;
+    /// Compiled-closure fallbacks since load, for the meters line.
+    pub var fallbacks: u64 = 0;
+
+    fn noteFailure() void {
+        fallbacks += 1;
+        if (!failed) {
+            failed = true;
+            std.log.err("ernie55: compiled attention output failed; using plain ops", .{});
+        }
+    }
+
+    fn sigOf(self: *const Hca, s: c.mlx_stream) u64 {
+        var h: u64 = 1469598103934665603;
+        const mix = struct {
+            fn f(x: u64, v: u64) u64 {
+                return (x ^ v) *% 1099511628211;
+            }
+        }.f;
+        h = mix(h, @intFromEnum(self.wo_a.mode));
+        for ([_]weights.Linear{ self.o_gate, self.wo_b }) |l| {
+            h = mix(h, @intFromEnum(l.mode));
+            h = mix(h, l.bits);
+            h = mix(h, l.group);
+        }
+        h = mix(h, self.n_heads);
+        h = mix(h, self.o_groups);
+        h = mix(h, self.head_dim);
+        h = mix(h, @intFromPtr(s.ctx));
+        return h;
+    }
+
+    fn ensure(self: *const Hca, s: c.mlx_stream) bool {
+        if (failed) return false;
+        if (self.wo_a.mode != .dense) return false;
+        const want = sigOf(self, s);
+        if (has) return want == sig;
+        stream = s;
+        tracing = self;
+        const raw_mix = c.mlx_closure_new_func(&mixClosure);
+        var compiled_mix = c.mlx_closure_new();
+        const rc_mix = c.mlx_compile(&compiled_mix, raw_mix, false);
+        _ = c.mlx_closure_free(raw_mix);
+        if (rc_mix != 0) {
+            _ = c.mlx_closure_free(compiled_mix);
+            tracing = null;
+            return false;
+        }
+        const raw_proj = c.mlx_closure_new_func(&projClosure);
+        var compiled_proj = c.mlx_closure_new();
+        const rc_proj = c.mlx_compile(&compiled_proj, raw_proj, false);
+        _ = c.mlx_closure_free(raw_proj);
+        if (rc_proj != 0) {
+            _ = c.mlx_closure_free(compiled_mix);
+            _ = c.mlx_closure_free(compiled_proj);
+            tracing = null;
+            return false;
+        }
+        sig = want;
+        has = true;
+        mix_c = compiled_mix;
+        proj_c = compiled_proj;
+        return true;
+    }
+
+    /// Releases the compiled output closures (model unload).
+    pub fn deinit() void {
+        if (mix_c) |cl| _ = c.mlx_closure_free(cl);
+        if (proj_c) |cl| _ = c.mlx_closure_free(cl);
+        mix_c = null;
+        proj_c = null;
+        has = false;
+        sig = 0;
+        tracing = null;
+        failed = false;
+        fallbacks = 0;
+    }
+};
+
+/// Compiled-closure fallbacks since load (for the meters line).
+pub fn closureFallbacks() u64 {
+    return Fns.fallbacks;
+}
+
+/// Releases the compiled attention-output functions.
+pub fn deinitCompiled() void {
+    Fns.deinit();
+}
+
+fn mixClosure(res: [*c]c.mlx_vector_array, inputs: c.mlx_vector_array) callconv(.c) c_int {
+    var in: [3]A = undefined;
+    for (&in, 0..) |*a, i| {
+        a.* = c.mlx_array_new();
+        if (c.mlx_vector_array_get(a, inputs, @intCast(i)) != 0) return 1;
+    }
+    defer for (in) |a| {
+        _ = c.mlx_array_free(a);
+    };
+    var g = ops.Graph.init(Fns.stream);
+    defer g.deinit();
+    const out = vhaMix(&g, in[0], in[1], in[2]) catch return 1;
+    const outs = [_]A{out};
+    return if (c.mlx_vector_array_set_data(res, &outs, 1) != 0) @as(c_int, 1) else 0;
+}
+
+fn projClosure(res: [*c]c.mlx_vector_array, inputs: c.mlx_vector_array) callconv(.c) c_int {
+    const self = Fns.tracing orelse return 1;
+    const count = c.mlx_vector_array_size(inputs);
+    if (count < 3 or count > 16) return 1;
+    var args: [16]A = undefined;
+    for (args[0..count], 0..) |*a, i| {
+        a.* = c.mlx_array_new();
+        if (c.mlx_vector_array_get(a, inputs, @intCast(i)) != 0) return 1;
+    }
+    defer for (args[0..count]) |a| {
+        _ = c.mlx_array_free(a);
+    };
+    var g = ops.Graph.init(Fns.stream);
+    defer g.deinit();
+    var cur: usize = 2;
+    var wo_a = self.wo_a;
+    wo_a.w = args[cur];
+    cur += 1;
+    const o_gate = weights.takeInput(&self.o_gate, args[0..count], &cur);
+    const wo_b = weights.takeInput(&self.wo_b, args[0..count], &cur);
+    var hca = self.*;
+    hca.wo_a = wo_a;
+    hca.o_gate = o_gate;
+    hca.wo_b = wo_b;
+    const out = hca.outProjOps(&g, args[0], args[1]) catch return 1;
+    const outs = [_]A{out};
+    return if (c.mlx_vector_array_set_data(res, &outs, 1) != 0) @as(c_int, 1) else 0;
 }
 
 /// `o + V (U^T o)` in fp32, the VHA head mix.

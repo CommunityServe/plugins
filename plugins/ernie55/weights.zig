@@ -8,6 +8,33 @@ const A = c.mlx_array;
 
 pub const Mode = enum { dense, mxfp4, mxfp8, affine };
 
+const gpa = std.heap.c_allocator;
+
+/// Appends a Linear's arrays to a compiled closure's input list, in `takeInput` order.
+pub fn pushInputs(list: *std.ArrayList(A), l: Linear) !void {
+    try list.append(gpa, l.w);
+    if (l.mode != .dense) try list.append(gpa, l.scales);
+    if (l.mode == .affine) try list.append(gpa, l.biases);
+}
+
+/// Rebuilds a Linear whose arrays come from closure inputs (template `t` keeps mode/bits/group).
+pub fn takeInput(t: *const Linear, args: []const A, cur: *usize) Linear {
+    var l = t.*;
+    l.w = args[cur.*];
+    l.scales = .{ .ctx = null };
+    l.biases = .{ .ctx = null };
+    cur.* += 1;
+    if (l.mode != .dense) {
+        l.scales = args[cur.*];
+        cur.* += 1;
+    }
+    if (l.mode == .affine) {
+        l.biases = args[cur.*];
+        cur.* += 1;
+    }
+    return l;
+}
+
 pub fn modeString(m: Mode) [*c]const u8 {
     return switch (m) {
         .mxfp4 => "mxfp4",
