@@ -1,0 +1,17 @@
+{
+  "name": "inkling2_hint8",
+  "title": "Inkling 2 - HINT8 TurboNAX",
+  "kind": "model",
+  "version": "0.2.0",
+  "summary": "Thinking Machines' Inkling 2 Mini (inkling2_loop) on HINT8 packs: the int8 trunk, LM head and non-core routed experts stored row-scaled (the HINT8 standard's hint8-rf form), run on the M5 matrix units with TurboNAX, with int8 prompt attention and a 4-bit DFlash2 drafter. It claims only packs whose config.json carries the hint8-rf marker; the lossless path is the release pack on inkling2_fast or mlx-serve's built-in, which keep every release and MLX pack. Lossy against the release (int8 weights and activations). A setting that does not serve refuses the load by name.",
+  "models": [
+    "thinkingmachines/Inkling-2-Mini as a HINT8 pack (inkling2_loop with a hint8_quant block of format hint8-rf; the release's other tensors as released; DFlash2 drafter in drafter/)"
+  ],
+  "requires_mlx_serve": ">=26.11.4",
+  "fixture": "kit",
+  "test_step": "mlx-free-test",
+  "maintainers": [
+    "davidtai"
+  ],
+  "license": "MIT"
+}

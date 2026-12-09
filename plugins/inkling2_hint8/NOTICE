@@ -1,0 +1,51 @@
+inkling2_hint8: CommunityServe model plugin for Inkling 2 Mini (inkling2_loop).
+License: MIT (see the repository's LICENSE).
+
+--------------------------------------------------------------------------------
+mlx-serve
+https://github.com/ddalcu/mlx-serve
+Copyright (c) 2026 David Dalcu
+Licensed under the MIT License.
+
+The engine (src/inkling2/) and its Metal kernels (kernels/) derive from
+mlx-serve's in-tree Inkling 2 engine (src/plugins/inkling2/), with changes.
+The helpers in src/compat/ are adapted from mlx-serve's SDK (src/sdk/).
+
+--------------------------------------------------------------------------------
+MLX, by Apple, through oMLX
+https://github.com/ml-explore/mlx (Copyright (c) 2023-2025 Apple Inc., MIT)
+https://github.com/jundot/omlx (Copyright oMLX contributors, Apache-2.0)
+
+kernels/relative_attention_nax.metal and kernels/relative_attention_nax_q8.metal
+run MLX's attention_nax loop, by way of oMLX's port, with Inkling 2's relative
+score. kernels/relnax_q8_rotq.metal feeds the int8 variant. Each of these files
+carries SPDX-License-Identifier: Apache-2.0. The Apache License 2.0 text is in
+LICENSE-APACHE in this folder (from https://www.apache.org/licenses/LICENSE-2.0.txt).
+
+At build time, build.zig copies five kernel texts from the mlx-serve plugin kit:
+nax_tiles.metal and nax_attention.metal (oMLX's port of MLX's NAX attention),
+add_norm.fmt.metal, mpp_tensor_ops.metal and gather_qmm_nax_mapped_header.metal
+(oMLX's port of MLX's sorted gather, Apache-2.0). They are not stored in this
+folder. kernels/moe_nax_up.metal is mlx-serve's own Inkling 2 runner's
+(src/plugins/inkling2/kernels/moe_nax_up.metal at b7e7b64a3).
+
+--------------------------------------------------------------------------------
+Reference implementations (followed, not copied)
+
+- mlx-lm's models/inkling2 (MIT): the layer, the image tower and the image
+  preparation.
+- z-lab's DFlash MLX reference, dflash/model_mlx.py (MIT): the DFlash2 drafter
+  (src/inkling2/dflash2.zig).
+- oMLX's omlx/patches/inkling2/dspark.py (Apache-2.0): the bundled block drafter
+  (src/inkling2/draft.zig).
+- The checkpoint's bundled inkling_mlx package (Apache-2.0): the attention
+  helpers in src/compat/inkling_attn.zig.
+
+--------------------------------------------------------------------------------
+Build dependencies (not stored in this folder)
+
+- TurboNAX (https://github.com/davidtai/turbonax, MIT): HINT8 quantization
+  (quantizeI8, quantizeActSmallM), the HINT8 decode GEMV (gemvHint8), and the
+  int8 NAX GEMMs (gemmI8, gemmI8Block, gemmI8Narrow).
+- The mlx-serve plugin kit (mlx_serve_kit): the ABI tables, the MLX-C bindings
+  and the SDK blocks.

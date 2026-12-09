@@ -1,0 +1,23 @@
+{
+ "model_type": "inkling2_loop",
+ "architectures": [
+  "Inkling2ForConditionalGeneration"
+ ],
+ "quantization_config": {
+  "quant_method": "modelopt",
+  "quant_algo": "NVFP4"
+ },
+ "hint8_quant": {
+  "format": "hint8-rf",
+  "hadamard": 256,
+  "hadamard_by_suffix": {
+   "mlp.experts.down_proj": 64
+  },
+  "quantized_tensors": 1,
+  "source": "thinkingmachines/Inkling-2-Mini@<revision>"
+ },
+ "text_config": {
+  "model_type": "inkling2_loop",
+  "hidden_size": 2304
+ }
+}
