@@ -1,0 +1,17 @@
+{
+  "name": "ernie55",
+  "kind": "model",
+  "version": "0.2.0",
+  "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE.",
+  "models": [
+    "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero",
+    "baidu/ERNIE-5.5-Flash-Preview"
+  ],
+  "requires_mlx_serve": ">=26.11.4",
+  "fixture": "none",
+  "maintainers": [],
+  "license": "Apache-2.0",
+  "title": "ERNIE 5.5 Flash Preview",
+  "fixture_reason": "The pack is 145 GB: the conformance suite needs a tiny pack the plugin can load.",
+  "test_step": "test"
+}

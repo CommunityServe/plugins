@@ -2,6 +2,19 @@
   "kit": "26.11.4",
   "plugins": [
     {
+      "name": "ernie55",
+      "title": "ERNIE 5.5 Flash Preview",
+      "kind": "model",
+      "version": "0.2.0",
+      "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE.",
+      "models": [
+        "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero",
+        "baidu/ERNIE-5.5-Flash-Preview"
+      ],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "none"
+    },
+    {
       "name": "hy4f",
       "title": "Hy4-flash - text runner",
       "kind": "model",
