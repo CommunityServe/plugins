@@ -81,9 +81,9 @@ On one M3 Ultra 512 GB, greedy, on `baidu/ERNIE-5.5-Flash-Preview` quantized to 
 | code pattern, MTP | — | 49.2 tok/s |
 | sampled long generation (256 tok), MTP | — | 64.1 tok/s |
 | 9k tokens | 290 tok/s | 15.3 tok/s |
-| 36k tokens | 227 tok/s | 15.0 tok/s |
-| 72k tokens | 152 tok/s | — |
-| 128k tokens | 86 tok/s | — |
+| 36k tokens | 237 tok/s | 15.0 tok/s |
+| 72k tokens | 175 tok/s | — |
+| 128k tokens | 104 tok/s | — |
 
 Decode used to replay the token history (3.4 tok/s at 32 tokens, quadratic after); the cache makes it
 nearly flat with context.
