@@ -77,10 +77,13 @@ On one M3 Ultra 512 GB, greedy, on `baidu/ERNIE-5.5-Flash-Preview` quantized to 
 
 | Prompt | Prefill | Decode |
 |---|---|---|
-| 32 tokens | 67 tok/s | 13 tok/s plain, 29 with MTP |
-| code echo, MTP | 151 tok/s | 16.5 tok/s |
-| 9k tokens | 263 tok/s | 12.3 tok/s plain, 13.4 with MTP (yielding) |
-| 36k tokens | 172 tok/s | 12.0 tok/s |
+| short prompt (120 tok out), plain | — | 15.7 tok/s |
+| code pattern, MTP | — | 49.2 tok/s |
+| sampled long generation (256 tok), MTP | — | 64.1 tok/s |
+| 9k tokens | 290 tok/s | 15.3 tok/s |
+| 36k tokens | 227 tok/s | 15.0 tok/s |
+| 72k tokens | 152 tok/s | — |
+| 128k tokens | 86 tok/s | — |
 
 Decode used to replay the token history (3.4 tok/s at 32 tokens, quadratic after); the cache makes it
 nearly flat with context.
@@ -104,7 +107,7 @@ hyper-connection, MoE and the head run once over all rows. The attention's own p
 split the same way: the matmuls over every lane's rows run once per tick (`Hca.latent` /
 `Dsa.latent`), and only the position-dependent core (RoPE, cache, compressor, SDPA, indexer
 selection) is per slot, with the output path reassembled across lanes around its inverse-RoPE
-step. Three concurrent 120-token requests: 27.4 s serial -> 12.6 s batched (2.2x, 11.1 tok/s
+step. Three concurrent 120-token requests: 27.4 s serial -> 10.7 s batched (2.6x, 12.6 tok/s
 each). That is the plain-decode path; with MTP on, grouped rounds (below) carry the concurrency.
 
 Batched prefill (`Caps.batches_prefill`, `ModelTable.forward_group`; mlx-serve#1623): prompts that start together carry their one-chunk span through a single
@@ -117,7 +120,8 @@ spanning several internal chunks matched exactly.
 Grouped MTP rounds (`verify_group` + `finish_group`, `group_width` 8): the engine's round policy
 drives the drafts (`every_round = false`), several slots' blocks are verified as one padded
 batched trunk, and each slot keeps its own accepted prefix. Three concurrent 120-token requests:
-10.6 s one at a time with MTP -> 7.1 s grouped (1.49x; 22-26 tok/s each).
+10.6 s one at a time with MTP -> 7.1 s grouped (1.49x; 22-26 tok/s each); 12 concurrent
+requests of 100 tokens finish in 18.2 s wall on the current build.
 
 Sampled requests draft too (`verify` + `finish`): the plugin draws its drafts from the Markov law
 at the request's temperature (seeded by the engine) and returns that law per draft, so the
