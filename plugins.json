@@ -3,16 +3,18 @@
   "plugins": [
     {
       "name": "breeze_tts",
-      "title": "Breeze-TTS-2",
+      "title": "Breeze TTS 2 - Text to Speech",
       "kind": "media",
       "version": "0.1.0",
-      "summary": "Breeze-TTS-2 on /v1/audio/speech: voice design, S0..S9 slots, zero-shot voice cloning. 24 kHz WAV.",
+      "summary": "Breeze-TTS-2 speech on /v1/audio/speech: instruction voice design, S0..S9 speaker slots, zero-shot cloning; dense BF16 and 4/8-bit (mxfp4, mxfp8, affine) packs.",
       "models": [
-        "breeze_tts (mlx-community/Breeze-TTS-2-mlx, non-commercial weights)"
+        "mlx-community/Breeze-TTS-2-mlx (bf16, 8-bit, 4-bit)",
+        "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
       ],
-      "requires_mlx_serve": ">=26.12.2",
+      "requires_mlx_serve": ">=26.11.4",
       "fixture": "kit",
-      "homepage": "https://huggingface.co/mlx-community/Breeze-TTS-2-mlx"
+      "homepage": "https://github.com/ddalcu/mlx-serve",
+      "icon": "plugins/breeze_tts/icon.png"
     },
     {
       "name": "hy4f",
@@ -107,21 +109,6 @@
       "fixture": "none",
       "homepage": "https://github.com/beamivalice/sushi",
       "icon": "plugins/sushi_ds41/icon.png"
-    },
-    {
-      "name": "tts_breeze",
-      "title": "Breeze TTS 2 - Text to Speech",
-      "kind": "media",
-      "version": "0.1.0",
-      "summary": "Breeze-TTS-2 speech on /v1/audio/speech: instruction voice design, S0..S9 speaker slots, zero-shot cloning; dense BF16 and 4/8-bit (mxfp4, mxfp8, affine) packs.",
-      "models": [
-        "mlx-community/Breeze-TTS-2-mlx (bf16, 8-bit, 4-bit)",
-        "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
-      ],
-      "requires_mlx_serve": ">=26.11.4",
-      "fixture": "kit",
-      "homepage": "https://github.com/ddalcu/mlx-serve",
-      "icon": "plugins/tts_breeze/icon.png"
     },
     {
       "name": "turboexl3_ds41",

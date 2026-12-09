@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Speed of `tts_breeze`: ms per 80 ms audio frame and RTF, of one build (A) or of two (A against B).
+"""Speed of `breeze_tts`: ms per 80 ms audio frame and RTF, of one build (A) or of two (A against B).
 
 The bench runs one throwaway mlx-serve at a time, under a HOME that is never the real one and on `--port`.
 A and B are two builds of the plugin, or one build each of two plugins that serve the same pack. A block
@@ -46,7 +46,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MLX_SERVE = os.environ.get("MLX_SERVE_BIN", "/Applications/MLX-Serve.app/Contents/MacOS/mlx-serve")
-DEFAULT_HOME = Path(tempfile.gettempdir()) / "tts_breeze-bench-home"
+DEFAULT_HOME = Path(tempfile.gettempdir()) / "breeze_tts-bench-home"
 PACK_PARENT = Path.home() / ".mlx-serve" / "models"
 PACKS = {
     "8bit": PACK_PARENT / "mlx-community/Breeze-TTS-2-mlx-8bit",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The parity oracle of `tts_breeze`, one build's code stream against another's, on fixed inputs.
+"""The parity oracle of `breeze_tts`, one build's code stream against another's, on fixed inputs.
 
 `record` runs the plugin's `live parity record` test on a pack, and `compare` runs `live parity vs oracle`
 against that recording. Each builds the live tests in place with the repository's pinned Zig. Per case a

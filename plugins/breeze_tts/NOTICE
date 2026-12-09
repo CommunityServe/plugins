@@ -1,56 +1,54 @@
-breeze_tts is original work by Steven Nunez (MIT). It ships under the mlx-serve plugin kit (MIT),
-built against kit 26.11.3.
+breeze_tts
 
-The kit exports no weights loader, tokenizer reader or media-job helpers, so this plugin vendors the
-mlx-serve SDK files it needs under src/, each marked sdk_*, copied from the mlx-serve source at the
-v26.11.3 tag (MIT, David Dalcu) and rebuilt to import the `mlx_serve` kit module in place of in-tree
-relative paths. Copied with their tests unless noted:
+Breeze-TTS-2 model weights: BreezeBlue Research and Non-Commercial License
+(https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/main/LICENSE). The converted bf16 pack also ships that
+license (https://huggingface.co/mlx-community/Breeze-TTS-2-mlx/blob/main/LICENSE). This plugin does not
+distribute the weights.
 
-  src/sdk_crt.zig              src/sdk/util/crt.zig
-  src/sdk_io_util.zig          src/sdk/util/io_util.zig
-  src/sdk_os_mutex.zig         src/sdk/util/os_mutex.zig
-  src/sdk_pack_dir.zig         src/sdk/util/pack_dir.zig
-  src/sdk_shared.zig           src/sdk/util/shared.zig
-                               (edited: the 26.12.2 server exports its shared cells under an
-                               8-hex layout-hash suffix, so the copy computes the kit's FNV-1a
-                               hash of each cell type's layout and builds the suffixed symbol
-                               names; this snapshot's bare names bind no 26.12.2 server)
-  src/sdk_system.zig           src/sdk/util/system.zig
-  src/sdk_media_bill.zig       src/sdk/media/bill.zig
-  src/sdk_media_config_fields  src/sdk/media/config_fields.zig
-  src/sdk_media_progress.zig   src/sdk/media/progress.zig
-                               (trimmed: the preview Encoded/Opts ride here as plain value types;
-                               a speech backend emits no preview frames, so the JPEG encoder stays
-                               out of the plugin)
-  src/sdk_media_job.zig        src/sdk/media/job.zig
-                               (trimmed: the image-upload WebP/PNG arm and the preview plumbing are
-                               dropped; the Progress adapter reads the kit's abi.media.Progress)
-  src/sdk_media_pack.zig       src/sdk/testing/media_pack.zig
-  src/sdk_nfc.zig              src/sdk/tokenizer/nfc.zig
-  src/sdk_nfc_table.zig        src/sdk/tokenizer/nfc_table.zig
-  src/sdk_pretokenize.zig      src/sdk/tokenizer/pretokenize.zig
-  src/sdk_tokenizer.zig        src/sdk/tokenizer/tokenizer.zig
-  src/sdk_tokenizer_load.zig   src/sdk/tokenizer/load.zig
-                               (edited: ByteLevel detection inlined from the tokenizer tests; the
-                               GGUF sidecar lookup dropped — Breeze packs are safetensors, never GGUF)
-  src/sdk_weights_load.zig     src/sdk/weights/load.zig
-  src/sdk_resident.zig         src/sdk/weights/resident.zig
-                               (edited: the w8a8 Overlay arm is a local empty overlay type; this
-                               plugin never fills it)
-  src/sdk_shard.zig            src/sdk/weights/shard.zig
-  src/sdk_nocache_reader.zig   src/sdk/weights/nocache_reader.zig
-                               (edited: the io-vtable callbacks' return types follow the build's
-                               kit — void in 26.11.x's mlx-c bindings, c_int/usize in 26.12.2's —
-                               so the reader compiles against both the pinned kit and 26.12.2)
-  src/sdk_params.zig           src/sdk/quant/params.zig
-  src/sdk_modelopt_pack.zig    src/sdk/quant/nvfp4/modelopt_pack.zig
-  src/sdk_sushi_pack.zig       src/sdk/quant/exl3/sushi_pack.zig
+Kyutai Mimi codec: the Kyutai team, CC-BY-4.0 for the weights
+(https://huggingface.co/kyutai/mimi).
 
-src/mimi_codec.zig is this plugin's own copy of the Kyutai Mimi codec mlx-serve keeps in its SDK
-(src/sdk/media/mimi_codec.zig, MIT, David Dalcu), rebuilt the same way; Breeze-TTS-2 shares the codec
-with qwen3_tts but the kit exports none of it. The plugin's one added mlx-c extern is
-`mlx_argmin_axis` (declared in mlx-c's ops.h, outside the kit's FFI set); it resolves against the
-server's own libmlxc at load.
+Vendored SDK code (`vendored/mimi_codec.zig`, `vendored/dequantize_quantized.zig`):
+mlx-serve (https://github.com/ddalcu/mlx-serve), MIT. `vendored/sync.sh` copies both from the development kit
+staged on 2026-12-03 (kit 26.11.3) with the import paths rewritten to the kit's `mlx_serve` exports, and with
+`mlx_argmin_axis` declared in the copy (a released kit's `mlx/ffi.zig` declares none; libmlxc exports it):
 
-The Breeze-TTS-2 weights themselves (mlx-community/Breeze-TTS-2-mlx) carry their own non-commercial
-license: see the pack's README. This plugin is the implementation, not the weights.
+- `src/sdk/media/mimi_codec.zig`, sha256 cf47db3f96a680288cd78447d461458f33b3a247868a2f0ff4f4b622020bf176
+- `src/sdk/weights/load.zig` (the `PackQuant` + `dequantizeQuantized` excerpt), sha256 b2a5357e233b0d7ba30327eed6bed192be03d717f2d6063883a3ff743b1fe27f
+
+The Mimi copy imports the sibling `vendored/config_fields.zig` (`vendored/mimi_codec.zig` line 27).
+The same script's `split_decode` splits the Mimi copy's `decodeSlice` into `decodeFront` (the codebook sums
+and the transformer, over every frame) and `decodeWave` (the causal wave stack, on a range of those rows). The
+split is the plugin's edit. The rest of the file is the source's.
+
+The media SDK the plugin calls is vendored the same way, generated by `vendored/sync.sh` with imports rewritten to
+the kit's `mlx_serve` exports, from mlx-serve (https://github.com/ddalcu/mlx-serve), MIT, at commit
+4fb09fe85b4a4b7950277dd1fc81b9ccfce70f29 (kit 26.11.4). Three are excerpts; the fourth is copied whole:
+
+- `vendored/config_fields.zig` (`Error`, `fill`, `section`), from `src/sdk/media/config_fields.zig`,
+  sha256 862bd2e8fdf960c33c7de31592e2a05bf42ba9e10e9a402fdc1af862a77d96eb
+- `vendored/pack_claims.zig` (`readJson`, `path`), from `src/sdk/media/pack_claims.zig`,
+  sha256 4e1f6e6ebf5b9ec3f03f61654adeb3266cde411aff81279907fa18335e7a7252
+- `vendored/job.zig` (`Body`, `failure`, `client_left`, `base64Decode`), from `src/sdk/media/job.zig`,
+  sha256 f789efae8c77abe0e8d44fbc5ce5183b058cec07f87e99d8cfc1d91953b415c8
+- `vendored/media_pack.zig` (the whole file), from `src/sdk/testing/media_pack.zig`,
+  sha256 591740e910ef5bba9f7a8dc879707f5cdfd3175efd6f9fa9cddac55d65338225
+
+The `Progress` and `progressOf` pair in `plugin.zig` is adapted from `src/sdk/media/job.zig` and
+`src/sdk/media/progress.zig` in the same repository and commit, MIT.
+
+mlx-serve is MIT as a whole (its `LICENSE`, Copyright (c) 2026 David Dalcu). Its `NOTICE` lists the third-party
+parts that keep their own license. None of the files above is one of them.
+
+`config.zig`, `plugin.zig` and `engine.zig` derive from `src/plugins/breeze_tts` in mlx-serve, by Steven Nunez:
+pull request #1029 at a6d61df7 and #1172 at 996500c2, both closed without merging, MIT. The text encoder, the
+sentence splitter, the frame estimator, the sampler, the attention stack with its layer loader, and the request
+surface are shared with it. This repository's work is the per-frame path of the frame loop,
+the quantized packs (affine 8-bit requantization and native mxfp4), and the progress events of a streamed
+response.
+
+The frame loop's design follows Gust (https://github.com/Shoofio/gust-breeze-tts-2-mlx-server), Apache-2.0: the
+order of a frame's steps, the first codebook's sampling at 0.9 with top-k 50 and a repetition penalty of 1.1, the
+affine 8-bit path in groups of 64, and the sentence and clause split. None of its files is vendored.
+
+Plugin source: this repository, same license as the repository.

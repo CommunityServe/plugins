@@ -233,7 +233,7 @@ if (( check )); then
   rc=0
   for f in "${generated[@]}"; do
     if ! cmp -s "$tmp/$f" "$here/$f"; then
-      echo "sync.sh: vendored/$f is stale; run plugins/tts_breeze/vendored/sync.sh"
+      echo "sync.sh: vendored/$f is stale; run plugins/breeze_tts/vendored/sync.sh"
       rc=1
     fi
   done

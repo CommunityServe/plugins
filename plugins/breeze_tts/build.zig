@@ -1,53 +1,71 @@
-//! Builds this plugin with the mlx-serve plugin kit: `zig build` writes zig-out/lib/libbreeze_tts.dylib, `zig build test`
-//! runs its MLX-free tests; `mlx-serve plugin check` runs the conformance suite on the dylib.
-//!
-//! The kit's `test` step roots `config.zig`, which is where the claim, parse and bill tests live. The engine's tests
-//! (`engine.zig`, `plugin.zig`) need the MLX bindings, so they root a module of their own with `linker_allow_shlib_undefined`,
-//! the same way sushi_ds41 roots its GPU tests: the symbols resolve against the server's libmlxc. The two gated live
-//! tests read `MLX_SERVE_BREEZE_MODEL` / `MLX_SERVE_MIMI_ENCODE` and skip when unset.
+//! Builds this plugin with the mlx-serve plugin kit. `zig build` writes zig-out/lib/libbreeze_tts.dylib.
+//! `zig build test` runs config.zig's MLX-free tests. `zig build mlx-free-test` runs those and the
+//! host-side tests rooted at the plugin. plugin.json names it as `test_step`, and scripts/build.sh runs it.
+//! `zig build live-test` runs the tests that need the device or a pack. Their fixture variables decide which run.
+//! Run `live-test` with `-Doptimize=ReleaseFast`, because its host loops are the engine's own.
 
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const lib = @import("mlx_serve_kit").plugin(b, .{ .name = "breeze_tts" });
     const root = lib.root_module.import_table.get("plugin").?;
+    // The kit's test step roots config.zig, and config.zig cannot see engine.zig. So a test of the host
+    // code runs rooted at the plugin, by name, with MLX left undefined because it never calls MLX.
+    const tests = b.addTest(.{ .name = "mlx-free-test", .root_module = root, .filters = &mlx_free_filters });
+    tests.linker_allow_shlib_undefined = true;
+    const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and those rooted at the plugin");
+    mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
+    mlx_free.dependOn(&b.addRunArtifact(tests).step);
 
-    // mlx-c resolves against the server's own libmlxc, so the runner needs the directory that holds it:
-    // `zig build engine-test -Dmlx-lib=<dir>` (mlx-serve's `lib/mlx/lib`, or Homebrew's lib). Declared before the
-    // return so `--help` lists it without the option.
-    const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding the libmlxc.dylib the engine tests load") orelse return;
-    const engine_tests = b.addTest(.{ .root_module = engineRoot(b, root), .filters = &.{"breeze_tts"} });
-    engine_tests.linker_allow_shlib_undefined = true;
-    // Link to the MLX the caller names (the server's own, so its pin), the way
-    // sushi_ds41's gpu-test does: the search path and rpath ride the option, so
-    // a nonstandard libmlxc resolves at link time, not only through DYLD.
-    engine_tests.root_module.addLibraryPath(.{ .cwd_relative = mlx_lib });
-    engine_tests.root_module.linkSystemLibrary("mlxc", .{ .use_pkg_config = .no });
-    engine_tests.root_module.addRPath(.{ .cwd_relative = mlx_lib });
-    const run = b.addRunArtifact(engine_tests);
-    run.setEnvironmentVariable("DYLD_LIBRARY_PATH", mlx_lib);
-    // The live tests name their pack and codec oracle; unset, they skip. A run step starts with a
-    // clean environment, so forward the four this suite reads — and through the env map, which a
-    // cached run re-checks, so setting a pack path re-runs the suite instead of replaying a
-    // cached all-skipped one.
-    const env_map = run.getEnvMap();
-    inline for ([_][]const u8{ "MLX_SERVE_BREEZE_MODEL", "MLX_SERVE_MIMI_ENCODE", "MLX_SERVE_MIMI_WAV", "MLX_SERVE_MIMI_ORACLE" }) |k| {
-        if (b.graph.environ_map.get(k)) |v| env_map.put(k, v) catch {};
-    }
-    b.step("engine-test", "Run the engine's tests (needs -Dmlx-lib; the two live ones skip without a pack)").dependOn(&run.step);
-}
-
-/// The plugin's root re-rooted at `engine.zig`, with the kit modules the root already carries.
-fn engineRoot(b: *std.Build, root: *std.Build.Module) *std.Build.Module {
-    var imports: std.ArrayList(std.Build.Module.Import) = .empty;
-    for (root.import_table.keys(), root.import_table.values()) |name, module| {
-        imports.append(b.allocator, .{ .name = name, .module = module }) catch @panic("out of memory");
-    }
-    return b.createModule(.{
-        .root_source_file = b.path("engine.zig"),
-        .target = root.resolved_target,
+    // The live tests get the plugin root as their own module. Linking MLX into that module must not reach
+    // the dylib, whose mlx-c stays undefined until the server loads it.
+    const live_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "mlx_serve", .module = root.import_table.get("mlx_serve").? },
+        .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
+    };
+    const live_root = b.createModule(.{
+        .root_source_file = b.path("plugin.zig"),
+        .target = root.resolved_target.?,
         .optimize = root.optimize,
         .link_libc = true,
-        .imports = imports.items,
+        .imports = live_imports,
     });
+    const live = b.addTest(.{ .name = "live-test", .root_module = live_root, .filters = &live_filters });
+    const frameworks = b.option([]const u8, "mlx-frameworks", "The folder holding the MLX-Serve app's libmlxc.dylib and libmlx.dylib") orelse
+        "/Applications/MLX-Serve.app/Contents/Frameworks";
+    live_root.addLibraryPath(.{ .cwd_relative = frameworks });
+    live_root.linkSystemLibrary("mlxc", .{});
+    live_root.addRPath(.{ .cwd_relative = frameworks });
+    for ([_][]const u8{ "Metal", "Foundation", "QuartzCore", "Accelerate", "IOKit" }) |fw| live_root.linkFramework(fw, .{});
+    const run_live = b.addRunArtifact(live);
+    run_live.has_side_effects = true; // the fixture variables are its inputs, and zig does not see them
+    run_live.setCwd(b.path("."));
+    const bin = b.step("live-test-bin", "Only build the live tests, to zig-out/bin/live-test (bench/parity.py runs it)");
+    bin.dependOn(&b.addInstallArtifact(live, .{ .dest_dir = .{ .override = .{ .custom = "bin" } } }).step);
+    b.step("live-test", "Run the tests that need the device or a pack (skip unless their fixture variables are set)")
+        .dependOn(&run_live.step);
 }
+
+const mlx_free_filters = [_][]const u8{
+    "voice slot validation",
+    "estimateFrames clamp",
+    "segmentCeiling counts every segment's frames",
+    "splitSentences latin, cjk, hard split",
+    "segmentFits window + cap",
+    "sampler deterministic + temp0 argmax",
+    "frameEmbed sums table rows",
+    "sampler history penalty: the caller's seen rows, cleared on every call",
+    "projHost reads the weight in [out, in] order",
+    "progress counts finished frames",
+};
+
+const live_filters = [_][]const u8{
+    "breeze forward releases temporary device arrays",
+    "a depth step at its codebook's position equals the full span's last row",
+    "a quantized pack's layer matches its dense twin in both layouts, and frees",
+    "live synthesize",
+    "mimi encoder parity vs oracle",
+    "live parity record",
+    "live parity vs oracle",
+    "a ranged decode equals one decode of the whole table",
+};
