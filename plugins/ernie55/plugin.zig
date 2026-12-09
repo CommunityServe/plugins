@@ -460,7 +460,7 @@ fn run(ld: *Loaded, f: *const abi.Forward, out: *abi.ForwardOut) !Verdict {
     // last chunk pays for the output head. The chunk shrinks with context so the DSA score block
     // ([heads, chunk, context] f32) stays bounded.
     const ctx_end: c_int = offset + total;
-    const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(24_000_000, @max(1, ctx_end))));
+    const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(48_000_000, @max(1, ctx_end))));
     const chunk: c_int = if (f.logits == .all_rows) total else adaptive;
     var at: c_int = 0;
     while (at < total) : (at += chunk) {
@@ -749,7 +749,7 @@ fn runPrefillRows(ld: *Loaded, fs: []const abi.Forward, outs: []abi.ForwardOut) 
             if (left[k] == 0) continue;
             // `run`'s adaptive chunk: the graph stays bounded as the context grows.
             const ctx_end: c_int = off[k] + at[k] + left[k];
-            const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(24_000_000, @max(1, ctx_end))));
+            const adaptive: c_int = @max(64, @min(max_chunk, @divTrunc(48_000_000, @max(1, ctx_end))));
             step[k] = @intCast(@min(adaptive, left[k]));
             any = true;
         }
