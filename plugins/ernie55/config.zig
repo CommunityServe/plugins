@@ -149,7 +149,7 @@ fn hcBytes(c: *const Config) u64 {
 pub fn estimatedLoadBytes(c: *const Config) u64 {
     var b: u64 = 0;
     b = satAdd(b, satMul(satMul(2, c.vocab_size), @as(u64, c.hidden_size) * 2)); // embed + lm_head (BF16)
-    b = satAdd(b, satMul(satMul(c.vocab_size, c.hidden_size), 4)); // cached F32 transposed head
+    b = satAdd(b, satMul(satMul(c.vocab_size, c.hidden_size), 2)); // cached BF16 transposed head
     b = satAdd(b, satMul(c.hidden_size, 2)); // final norm
     b = satAdd(b, hcBytes(c)); // hc head, roughly one block
     const layers = @min(c.num_hidden_layers, @as(u32, @intCast(c.compress_ratios.len)));
@@ -170,7 +170,7 @@ pub fn estimatedLoadBytes(c: *const Config) u64 {
         b = satAdd(b, satMul(3, stage));
         b = satAdd(b, mxfp8(satMul(satMul(@as(u64, @intCast(c.dspark_target_layer_ids.len * c.hc_mult)), c.hidden_size), c.hidden_size)));
         b = satAdd(b, mxfp8(satMul(c.vocab_size, c.dspark_markov_rank)));
-        b = satAdd(b, satMul(satMul(c.vocab_size, c.hidden_size), 2)); // BF16 draft-head cache
+        // (the BF16 head cache is counted once above, shared by trunk and drafter)
     }
     return b;
 }

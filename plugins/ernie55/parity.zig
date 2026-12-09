@@ -474,7 +474,7 @@ fn dsparkFixture(stream: c.mlx_stream) !void {
     }
 
     const next: u32 = 25;
-    const block = try d.block(&g, &ctx, next, m.embed, m.lm_head_t); // [3, vocab]
+    const block = try d.block(&g, &ctx, next, m.embed, m.lm_head_t16); // [3, vocab]
     const want_block = try readFile(try std.fmt.bufPrint(&pbuf, "{s}/block_logits.bin", .{dir}));
     defer gpa.free(want_block);
     const wb = c.mlx_array_new_data(want_block.ptr, &[_]c_int{ 3, 64 }, 2, c.MLX_FLOAT32);

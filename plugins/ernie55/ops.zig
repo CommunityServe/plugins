@@ -179,6 +179,10 @@ pub const Graph = struct {
     pub fn argmaxAxis(g: *Graph, a: A, axis: c_int, keepdims: bool) !A {
         return g.op(c.mlx_argmax_axis, .{ a, axis, keepdims });
     }
+    pub fn putAlongAxis(g: *Graph, a: A, indices: A, values: A, axis: c_int) !A {
+        return g.op(c.mlx_put_along_axis, .{ a, indices, values, axis });
+    }
+
     pub fn argpartitionAxis(g: *Graph, a: A, kth: c_int, axis: c_int) !A {
         return g.op(c.mlx_argpartition_axis, .{ a, kth, axis });
     }

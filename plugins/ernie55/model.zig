@@ -154,11 +154,9 @@ pub const Model = struct {
     norm: A,
     hc_head: hc.Head,
     lm_head: A,
-    /// `lm_head` transposed and cast to F32, once at load: every head call reuses it instead of
-    /// materializing a full-vocab F32 copy per token (3.3 GB written per decode step otherwise).
-    lm_head_t: A,
-    /// The same, in BF16, for the DSpark draft head: drafts are verified by the trunk, so the
-    /// draft logits may run at half the traffic with no output-quality change.
+    /// `lm_head` transposed once at load, in BF16: the trunk head runs at half the F32
+    /// traffic with exact top-k rescoring (`headLogits`), and the DSpark draft head reads the
+    /// same cache (drafts are trunk-verified, so BF16 there is free).
     lm_head_t16: A,
     multimax_ranges: A,
     multimax_ts: A,
@@ -221,7 +219,7 @@ pub const Model = struct {
         h = try hc.Head.call(g, &self.hc_head, h);
         h = try g.fastRmsNorm(h, self.norm, self.cfg.rms_norm_eps);
         if (hidden_out) |hp| hp.* = h;
-        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), self.lm_head_t);
+        var logits = try self.headLogits(g, h);
         if (self.uses_multimax) logits = try g.multimax(logits, self.multimax_ranges, self.multimax_ts);
         return logits;
     }
@@ -283,9 +281,33 @@ pub const Model = struct {
         h = try hc.Head.call(g, &self.hc_head, h);
         h = try g.fastRmsNorm(h, self.norm, self.cfg.rms_norm_eps);
         if (hidden_out) |hp| hp.* = h;
-        var logits = try g.matmul(try g.astype(h, c.MLX_FLOAT32), self.lm_head_t);
+        var logits = try self.headLogits(g, h);
         if (self.uses_multimax) logits = try g.multimax(logits, self.multimax_ranges, self.multimax_ts);
         return logits;
+    }
+
+    /// Head logits at BF16 traffic with exact top-k rescoring: the [hidden, vocab] read runs
+    /// in BF16 (half the bytes of the F32 cache), then each row's top-64 candidates are
+    /// recomputed in F32 from the original head rows and scattered back. Greedy argmax is
+    /// exact whenever the winner is in the BF16 top-64; sampled draws see BF16-level noise
+    /// outside the candidates. Measured: +3.8% decode for plain BF16 (which flipped tokens
+    /// on prose); the rescore costs ~0.5% of that to restore the exact winners.
+    fn headLogits(self: *const Model, g: *ops.Graph, h: A) !A {
+        const hs = ops.shape(h);
+        const rows: c_int = hs[0] * hs[1];
+        const vocab: c_int = ops.shape(self.lm_head)[0];
+        const logits = try g.astype(try g.matmul(try g.astype(h, c.MLX_BFLOAT16), self.lm_head_t16), c.MLX_FLOAT32);
+        if (rows == 0 or vocab == 0) return logits;
+        const topk: c_int = @min(64, vocab);
+        const neg = try g.negative(logits);
+        const part = try g.argpartitionAxis(neg, topk - 1, -1);
+        const idx = try g.slice(part, &.{ 0, 0, 0 }, &.{ hs[0], hs[1], topk }, &.{ 1, 1, 1 }); // [1, rows, topk]
+        const idx_flat = try g.reshape(idx, &.{ rows * topk });
+        const w = try g.reshape(try g.astype(try g.takeAxis(self.lm_head, idx_flat, 0), c.MLX_FLOAT32), &.{ rows, topk, hs[2] });
+        const hf = try g.reshape(try g.astype(h, c.MLX_FLOAT32), &.{ rows, hs[2] });
+        const exact = try g.einsum("lh,lkh->lk", &.{ hf, w }); // [rows, topk]
+        const exact3 = try g.reshape(exact, &.{ hs[0], hs[1], topk });
+        return g.putAlongAxis(logits, idx, exact3, -1);
     }
 
     /// The first HCA layer, whose shape the shared masks follow.
@@ -337,7 +359,6 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
             .scale = try need(take(src, "model.hc_head.scale"), "hc_head.scale"),
         },
         .lm_head = try need(take(src, "lm_head.weight"), "lm_head"),
-        .lm_head_t = .{ .ctx = null },
         .lm_head_t16 = .{ .ctx = null },
         .multimax_ranges = take(src, "multimax_ranges"),
         .multimax_ts = take(src, "multimax_ts"),
@@ -351,8 +372,6 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
     {
         const axes = [_]c_int{ 1, 0 };
         const t = try dg.op(c.mlx_transpose_axes, .{ m.lm_head, &axes, 2 });
-        m.lm_head_t = retain(try dg.astype(t, c.MLX_FLOAT32));
-        dg.force(m.lm_head_t);
         m.lm_head_t16 = retain(try dg.astype(t, c.MLX_BFLOAT16));
         dg.force(m.lm_head_t16);
     }

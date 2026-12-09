@@ -107,7 +107,7 @@ pub const Dspark = struct {
 
     /// One block forward over the context: [block_size, vocab] f32 logits per slot, before the
     /// Markov bias. `embed`/`head` are the trunk's tables.
-    /// `head_t` is the trunk's transposed F32 head (`Model.lm_head_t`), read at every slot.
+    /// `head_t` is the trunk's transposed BF16 head (`Model.lm_head_t16`), read at every slot.
     pub fn block(self: *const Dspark, g: *ops.Graph, ctx: *Context, token: u32, embed: A, head_t: A) !A {
         const bs: c_int = @intCast(self.block_size);
         const hid: c_int = ops.shape(embed)[1];
