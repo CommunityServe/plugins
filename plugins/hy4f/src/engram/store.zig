@@ -1198,6 +1198,16 @@ fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
 }
 
 /// The two stores' LRUs hold the same rows with the same bytes.
+/// Blocks until the read-ahead's reads are all in (under `Options.adopt`, its build done too); no forward adopts it.
+fn waitAheadReads(s: *Store) void {
+    s.lock.lock();
+    defer s.lock.unlock();
+    while (s.ahead) |a| {
+        if (a.built and a.left == 0) break;
+        _ = std.c.pthread_cond_wait(&s.done, &s.lock.m);
+    }
+}
+
 fn expectSameLru(x: *Store, y: *Store) !void {
     try testing.expectEqual(x.lru.used, y.lru.used);
     var wx: [row_bytes]u8 = undefined;
@@ -1458,6 +1468,10 @@ test "hy4f engram store: ahead_readers bounds the read-ahead's reads in flight; 
         try testing.expect(try s.readAhead(&next, b1));
         try expectRows(s, b1, &first);
         s.finish(b1);
+        // An adopted read-ahead's reads not yet started become the forward's own (`Batch.urgent`), so the bound is
+        // seen only on reads done before the adoption: wait for them all, or the next forward can take every one
+        // before a reader starts and `ahead_busy_max` stays 0.
+        waitAheadReads(s);
         const b2 = try s.prefetch(&next);
         try expectRows(s, b2, &next);
         s.finish(b2);
