@@ -6677,7 +6677,7 @@ fn openRound(
                 @intCast(@max(@as(usize, 8), dflash2_mod.treeWidth()))
             else
                 @intCast(tnx.hint8_gemv.max_m);
-            const kd = @min(k_draft, @min(max_copy_w -| 1, @as(u32, @intCast(max_tree_nodes - 1))));
+            const kd: u32 = @min(k_draft, @min(max_copy_w -| 1, @as(u32, @intCast(max_tree_nodes - 1))));
             @memcpy(round_tokens[1 .. 1 + kd], copy_drafts[0..kd]);
             k_draft = kd;
         } else if (k_draft > 0 and use_dflash2) {
@@ -6709,7 +6709,7 @@ fn openRound(
             }
         } else if (k_draft > 0 and mw != null) {
             const mwp = mw.?;
-            const kd = @min(k_draft, @as(u32, @intCast(max_tree_nodes - 1)));
+            const kd: u32 = @min(k_draft, @as(u32, @intCast(max_tree_nodes - 1)));
             var det_d_t: u64 = if (is_detail_round) mtpProfNowNs() else 0;
             const qsa_lim: usize = c.indexer_budget + c.indexer_compress_ratio - 1;
             var draft_kv = try DraftHeadKv.init(mtp_slot, mtp_slot.head_kv.len + kd > qsa_lim, s);
@@ -9475,7 +9475,7 @@ pub fn draftVerifyGroup(
         else
             &.{};
         if (copy_drafts.len > 0 and f.accept_cap > 0) {
-            const kd = @min(@min(copy_drafts.len, @as(usize, f.accept_cap)), max_tree_nodes - 1);
+            const kd: usize = @min(@min(copy_drafts.len, @as(usize, f.accept_cap)), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = t1_tok;
             @memcpy(round_toks[1 .. 1 + kd], copy_drafts[0..kd]);
