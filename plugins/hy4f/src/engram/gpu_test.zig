@@ -315,7 +315,7 @@ fn Geo(comptime spec: Spec) type {
             const in = try Inputs.init(a, T);
             const s = st.e.store;
             var comp: [16]u32 = undefined;
-            const hn = @min(hist.len, 2);
+            const hn: usize = @min(hist.len, 2);
             for (hist[hist.len - hn ..], 0..) |t, i| comp[i] = s.tmap.of(t);
             for (ids, 0..) |t, i| comp[hn + i] = s.tmap.of(t);
             var rows: [16 * N]u32 = undefined;

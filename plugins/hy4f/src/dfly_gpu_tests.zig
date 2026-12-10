@@ -931,7 +931,7 @@ fn roundsDigest(p: *Proof) !Digest {
             const cap: u32 = @intCast(n - have - 1);
             var plant: [config.dfly_drafts]u32 = undefined;
             const pl: round_mod.Plant = if (arm == .drafter) .{} else blk: {
-                const k = @min(5, n - have - 1);
+                const k: usize = @min(5, n - have - 1);
                 for (0..k) |i| plant[i] = plain[have + i];
                 if (k > 0 and rounds % 2 == 0) plant[@min(1, k - 1)] = (plant[@min(1, k - 1)] + 1) % 256;
                 break :blk .{ .drafts = plant[0..k] };
@@ -1778,7 +1778,7 @@ test "hy4f gpu: a host that does not settle the caches gets rounds with no draft
         var pos: u32 = prompt.len;
         var verified: usize = 0;
         while (have < n) {
-            const k = @min(config.dfly_drafts, n - have - 1);
+            const k: usize = @min(config.dfly_drafts, n - have - 1);
             const pl: round_mod.Plant = if (arm == .drafter) .{} else .{ .drafts = plain[have..][0..k] };
             const res = try p.roundOn(&cache, got[have - 1], pos, @intCast(n - have - 1), pl, .{ .settles = settles });
             const r = res.round;
@@ -1817,7 +1817,8 @@ test "hy4f gpu: a round verifies no draft from a stop id on" {
         const r = res.round;
         // the first draft equal to the stop (the second, unless the stream repeats it earlier) and none after it
         const before: u32 = @intCast(std.mem.indexOfScalar(u32, drafts, drafts[1]).?);
-        const want_rows: u32 = if (stop) before + 1 else @min(config.dfly_drafts, drafts.len) + 1;
+        const kept_drafts: u32 = @min(config.dfly_drafts, drafts.len);
+        const want_rows: u32 = if (stop) before + 1 else kept_drafts + 1;
         try testing.expectEqual(want_rows, r.rows);
         for (r.tokens[0..r.n], 0..) |t, i| try testing.expectEqual(plain[i], t);
         try testing.expectEqual(r.position, @as(u64, prompt.len) + r.n);
