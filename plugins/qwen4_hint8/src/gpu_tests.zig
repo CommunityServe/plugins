@@ -20857,3 +20857,327 @@ test "gpu-q4h8: w18_dflash2_group_parity" {
         }
     }
 }
+
+
+test "gpu-q4h8: sampled group round keeps a 15-token copied draft (16-row verify)" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+
+    const makeH8 = struct {
+        fn run(seed: u64, rows: c_int, cols: c_int, sc: f32, st: mlx.mlx_stream) !h8l.LinearWeight {
+            const w = try makeRandBf16(seed, &[_]c_int{ rows, cols }, sc, st);
+            defer _ = mlx.mlx_array_free(w);
+            const fmt = tnx.hint8Format(@intCast(cols)) orelse return error.InvalidHint8Shape;
+            const q = try tnx.quantizeI8(w, fmt, .w, st);
+            try evalAllVec(&[_]mlx.mlx_array{ q.q, q.s });
+            return .{ .hint8 = .{ .q = q.q, .s = q.s, .fmt = fmt, .rows = @intCast(rows), .cols = @intCast(cols) } };
+        }
+    }.run;
+
+    const vocab: c_int = 2048;
+    const hidden: c_int = 2048;
+    const hc_cnt: c_int = 4;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const conv_dim: c_int = 2 * hk * dk + hv * dv;
+    const n_e: c_int = 16;
+    const topk: c_int = 8;
+    const inter: c_int = 512;
+
+    const ple_hash = try ple_table.NgramHash.init(@intCast(vocab), 3, 2, 128, 1, 777, 1, 0);
+    const ple_dim: u32 = 128;
+    const total_rows: usize = @intCast(ple_hash.offsets[ple_hash.n_heads - 1] + ple_hash.vocab[ple_hash.n_heads - 1]);
+    const row_bytes: usize = @as(usize, ple_dim) * 2;
+    const map_len = std.mem.alignForward(usize, total_rows * row_bytes, std.heap.pageSize());
+    const mem = try std.posix.mmap(null, map_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var ple_tbl: ple_table.EmbeddedBf16Table = .{
+        .allocator = alloc,
+        .files = &.{},
+        .shards = &.{},
+        .rows = total_rows,
+        .dim = ple_dim,
+        .payload_bytes = total_rows * row_bytes,
+        .held = mem,
+    };
+    defer ple_tbl.unhold();
+    const tbl_u16 = std.mem.bytesAsSlice(u16, mem[0 .. total_rows * row_bytes]);
+    for (tbl_u16, 0..) |*v, idx| {
+        const fv: f32 = (@as(f32, @floatFromInt(@mod(idx * 17 + 3, 97))) - 48.0) / 128.0;
+        const bits: u32 = @bitCast(fv);
+        v.* = @intCast(bits >> 16);
+    }
+
+    const cfg: cfg_mod.Config = .{
+        .vocab_size = @intCast(vocab),
+        .hidden_size = @intCast(hidden),
+        .hc_count = @intCast(hc_cnt),
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .linear_num_key_heads = @intCast(hk),
+        .linear_num_value_heads = @intCast(hv),
+        .linear_key_head_dim = @intCast(dk),
+        .linear_value_head_dim = @intCast(dv),
+        .linear_conv_kernel_dim = 4,
+        .num_experts = @intCast(n_e),
+        .num_experts_per_tok = @intCast(topk),
+        .moe_intermediate_size = @intCast(inter),
+        .shared_expert_intermediate_size = @intCast(inter),
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 256,
+        .num_hidden_layers = 4,
+        .ple_layer_idx = 0,
+        .ple_conv_kernel = 4,
+        .ngram_size = 3,
+        .ngram_eos = 0,
+    };
+
+    var gsc: gdn.GdnScratch = .{};
+    defer gsc.deinit();
+    try gdn.ensureScratch(&cfg, &gsc, s);
+
+    const embed_w = try makeRandBf16(42001, &[_]c_int{ vocab, hidden }, 0.2, s);
+    defer _ = mlx.mlx_array_free(embed_w);
+    var lm_head = try makeH8(42002, vocab, hidden, 0.04, s);
+    defer lm_head.deinit();
+    var q2w = try tnx.hint8_decode.quantizeHint8ToQ2G64(lm_head.hint8.q, lm_head.hint8.s, s);
+    defer q2w.deinit();
+    try evalAllVec(&[_]mlx.mlx_array{ embed_w, q2w.q, q2w.s, q2w.b });
+
+    var ones_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_hidden);
+    try mlx.check(mlx.mlx_ones(&ones_hidden, &[_]c_int{hidden}, 1, .bfloat16, s));
+    try evalSync(ones_hidden);
+
+    const empty_lw: h8l.LinearWeight = .{ .bf16 = .{ .ctx = null } };
+    const makeHcW = struct {
+        fn run(seed: u64, with_inj: bool, st: mlx.mlx_stream, mh8: anytype) !hc.HcWeights {
+            const nw = try makeRandBf16(seed + 1, &[_]c_int{ 4, 2048 }, 0.3, st);
+            var dn = try mh8(seed + 2, 256, 8192, 0.04, st);
+            errdefer dn.deinit();
+            var up = try mh8(seed + 3, 8192, 256, 0.04, st);
+            errdefer up.deinit();
+            const inj: ?h8l.LinearWeight = if (with_inj) .{ .bf16 = try makeRandBf16(seed + 4, &[_]c_int{ 8192, 4 }, 0.05, st) } else null;
+            var out = hc.HcWeights{ .norm_w = nw, .down = dn, .up = up, .inject = inj };
+            try hc.prepareUpJhs(&out, 4, 2048, st);
+            try evalAllVec(&[_]mlx.mlx_array{ out.norm_w, out.up_jhs_q, out.up_jhs_s });
+            return out;
+        }
+    }.run;
+
+    var hc_a = try makeHcW(42010, true, s, makeH8);
+    defer hc_a.deinit();
+    var hc_m = try makeHcW(42020, true, s, makeH8);
+    defer hc_m.deinit();
+    var mix_hc = try makeHcW(42030, false, s, makeH8);
+    defer mix_hc.deinit();
+
+    const ple_emb_c: c_int = @intCast(ple_hash.n_heads * ple_dim);
+    var pw0: ple.PleWeights = .{
+        .key_proj = empty_lw,
+        .value_proj = empty_lw,
+        .joined_kv = try makeH8(42040, 5 * hidden, ple_emb_c, 0.03, s),
+        .norm_key = try makeRandBf16(42041, &[_]c_int{ 4, hidden }, 0.4, s),
+        .norm_query = try makeRandBf16(42042, &[_]c_int{ 4, hidden }, 0.4, s),
+        .norm_conv = try makeRandBf16(42043, &[_]c_int{ 4, hidden }, 0.4, s),
+        .conv_w = try makeRandBf16(42044, &[_]c_int{ 8192, 4, 1 }, 0.15, s),
+    };
+    defer pw0.deinit();
+    try evalAllVec(&[_]mlx.mlx_array{ pw0.norm_key, pw0.norm_query, pw0.norm_conv, pw0.conv_w });
+
+    const a_log_bf = try makeRandBf16(42050, &[_]c_int{hv}, 0.2, s);
+    var a_log = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&a_log, a_log_bf, .float32, s));
+    var gdn_w: gdn.GdnWeights = .{
+        .in_proj_qkv = empty_lw,
+        .in_proj_z = empty_lw,
+        .in_proj_a = empty_lw,
+        .in_proj_b = empty_lw,
+        .joined_qkvz = try makeH8(42051, 12288, hidden, 0.04, s),
+        .joined_ab = .{ .bf16 = try makeRandBf16(42052, &[_]c_int{ hidden, 2 * hv }, 0.05, s) },
+        .out_proj = try makeH8(42053, hidden, hv * dv, 0.04, s),
+        .conv1d_w = try makeRandBf16(42054, &[_]c_int{ conv_dim, 4, 1 }, 0.05, s),
+        .a_log = a_log,
+        .a_log_bf16 = a_log_bf,
+        .dt_bias = try makeRandBf16(42055, &[_]c_int{hv}, 0.1, s),
+        .norm_w = try makeRandBf16(42056, &[_]c_int{dv}, 0.5, s),
+    };
+    defer gdn_w.deinit();
+    try evalAllVec(&[_]mlx.mlx_array{ gdn_w.conv1d_w, gdn_w.a_log, gdn_w.a_log_bf16, gdn_w.dt_bias, gdn_w.norm_w });
+
+    var attn_w: attn.FullAttnWeights = .{
+        .q_proj = empty_lw,
+        .k_proj = empty_lw,
+        .v_proj = empty_lw,
+        .o_proj = try makeH8(42060, hidden, 4096, 0.04, s),
+        .q_norm = try makeRandBf16(42061, &[_]c_int{256}, 0.5, s),
+        .k_norm = try makeRandBf16(42062, &[_]c_int{256}, 0.5, s),
+        .idx_qk = empty_lw,
+        .idx_q_norm = try makeRandBf16(42063, &[_]c_int{128}, 0.5, s),
+        .idx_k_norm = try makeRandBf16(42064, &[_]c_int{128}, 0.5, s),
+        .joined_qkvi = try makeH8(42065, 9856, hidden, 0.04, s),
+    };
+    defer attn_w.deinit();
+    try evalAllVec(&[_]mlx.mlx_array{ attn_w.q_norm, attn_w.k_norm, attn_w.idx_q_norm, attn_w.idx_k_norm });
+
+    const gu_bf = try makeRandBf16(42070, &[_]c_int{ n_e * 2 * inter, hidden }, 0.04, s);
+    defer _ = mlx.mlx_array_free(gu_bf);
+    const q_gu = try tnx.quantizeI8(gu_bf, tnx.hint8Format(@intCast(hidden)).?, .w, s);
+    const dn_bf = try makeRandBf16(42071, &[_]c_int{ n_e * hidden, inter }, 0.04, s);
+    defer _ = mlx.mlx_array_free(dn_bf);
+    const q_dn = try tnx.quantizeI8(dn_bf, tnx.hint8Format(@intCast(inter)).?, .w, s);
+    var gu_q3 = mlx.mlx_array_new();
+    var gu_s_t = mlx.mlx_array_new();
+    var gu_s3 = mlx.mlx_array_new();
+    var dn_q3 = mlx.mlx_array_new();
+    var dn_s_t = mlx.mlx_array_new();
+    var dn_s3 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&gu_q3, q_gu.q, &[_]c_int{ n_e, 2 * inter, hidden }, 3, s));
+    try mlx.check(mlx.mlx_transpose(&gu_s_t, q_gu.s, s));
+    try mlx.check(mlx.mlx_reshape(&gu_s3, gu_s_t, &[_]c_int{ n_e, 2 * inter, @divExact(hidden, 256) }, 3, s));
+    try mlx.check(mlx.mlx_reshape(&dn_q3, q_dn.q, &[_]c_int{ n_e, hidden, inter }, 3, s));
+    try mlx.check(mlx.mlx_transpose(&dn_s_t, q_dn.s, s));
+    try mlx.check(mlx.mlx_reshape(&dn_s3, dn_s_t, &[_]c_int{ n_e, hidden, @divExact(inter, 256) }, 3, s));
+    _ = mlx.mlx_array_free(q_gu.q);
+    _ = mlx.mlx_array_free(q_gu.s);
+    _ = mlx.mlx_array_free(gu_s_t);
+    _ = mlx.mlx_array_free(q_dn.q);
+    _ = mlx.mlx_array_free(q_dn.s);
+    _ = mlx.mlx_array_free(dn_s_t);
+    try evalAllVec(&[_]mlx.mlx_array{ gu_q3, gu_s3, dn_q3, dn_s3 });
+
+    var moe_w: h8m.MoeWeights = .{
+        .router = .{ .bf16 = try makeRandBf16(42072, &[_]c_int{ hidden, n_e }, 0.05, s) },
+        .routed = .{ .hint8 = .{ .gate_up_q = gu_q3, .gate_up_s = gu_s3, .down_q = dn_q3, .down_s = dn_s3 } },
+        .shared_gate = empty_lw,
+        .shared_up = empty_lw,
+        .shared_gate_up = try makeH8(42073, 2 * inter, hidden, 0.04, s),
+        .shared_down = try makeH8(42074, hidden, inter, 0.04, s),
+        .shared_expert_gate = .{ .bf16 = try makeRandBf16(42075, &[_]c_int{ hidden, 1 }, 0.05, s) },
+    };
+    defer moe_w.deinit();
+
+    var mdl_layers: [4]load_mod.Layer = .{
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = pw0, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = null, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = null, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = null, .attn = .{ .full = attn_w }, .moe = moe_w },
+    };
+    var mdl: load_mod.LoadedModel = .{
+        .allocator = alloc,
+        .config = &cfg,
+        .s = s,
+        .embed_w = embed_w,
+        .lm_head = lm_head,
+        .draft_lm_head_q2 = q2w,
+        .layers = &mdl_layers,
+        .mixer = mix_hc,
+        .ones_hidden = ones_hidden,
+        .ple_hash = ple_hash,
+        .ple_table = ple_tbl,
+        .gdn_scratch = gsc,
+    };
+
+    const lane_lens = [_]c_int{ 288, 296, 64, 304 };
+    var slots: [4]model_mod.SlotState = undefined;
+    var caches: [4]TestSlotCache = undefined;
+    for (0..4) |bi| {
+        slots[bi] = try model_mod.SlotState.init(alloc, 4);
+        const hl = lane_lens[bi];
+        caches[bi] = .{
+            .stream = s,
+            .len_val = @intCast(hl),
+            .k = try makeRandBf16(42100 + @as(u64, bi), &[_]c_int{ 1, 2, hl, 256 }, 0.25, s),
+            .v = try makeRandBf16(42200 + @as(u64, bi), &[_]c_int{ 1, 2, hl, 256 }, 0.25, s),
+            .conv = try makeRandBf16(42300 + @as(u64, bi), &[_]c_int{ 1, 3, conv_dim }, 0.2, s),
+            .ssm = try makeRandBf16(42400 + @as(u64, bi), &[_]c_int{ 1, hv, dv, dk }, 0.1, s),
+        };
+        slots[bi].ple_state.prev = .{ @intCast(bi + 10), @intCast(bi + 20), 0, 0, 0, 0, 0, 0 };
+        slots[bi].ple_state.prev_valid = true;
+        slots[bi].ple_state.conv_state = try makeRandBf16(42500 + @as(u64, bi), &[_]c_int{ 1, 9, 8192 }, 0.15, s);
+        const nb_h = @divTrunc(hl, 4);
+        slots[bi].qsa_layers[3].hist_len = hl;
+        slots[bi].qsa_layers[3].pooled = try makeRandBf16(42600 + @as(u64, bi), &[_]c_int{ 1, nb_h, 128 }, 0.3, s);
+        try evalAllVec(&[_]mlx.mlx_array{ caches[bi].k, caches[bi].v, caches[bi].conv, caches[bi].ssm, slots[bi].ple_state.conv_state, slots[bi].qsa_layers[3].pooled });
+    }
+    defer {
+        for (&slots) |*sl| sl.deinit();
+        for (&caches) |*ca| ca.deinit();
+    }
+
+    // Two slots of a sampled group round (`NativeDrafter.verify_group` + `finish_group`, what the host runs for card
+    // requests): slot 0 verifies a 15-token copied draft with accept_cap 15, the 16-row tree (`max_tree_nodes`); slot 1 a
+    // 3-token copy. 31f5e83a bounded `kd` with a bare `@min(.., max_tree_nodes - 1)`, a u4, so `1 + kd` wrapped at 15
+    // drafts: a ReleaseSafe panic, and in ReleaseFast a slice `round_toks[1..0]` that killed the server (N>=2 CARD).
+    const copy0 = [_]u32{ 11, 22, 33, 44, 55, 66, 77, 88, 99, 111, 122, 133, 144, 155, 166 };
+    const copy1 = [_]u32{ 201, 202, 203 };
+    const copies = [2][]const u32{ &copy0, &copy1 };
+    const accept_caps = [2]u32{ 15, 3 };
+    const t1s = [2]u32{ 7, 9 };
+    var toks: [2][1]u32 = undefined;
+    var sids: [2][1]u32 = undefined;
+    var poss: [2][1]u32 = undefined;
+    var hdls: [2][1]abi.Handle = undefined;
+    var fs: [2]abi.Forward = undefined;
+    var outs: [2]abi.ForwardOut = @splat(.{});
+    defer for (&outs) |*o| {
+        if (o.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+    };
+    var trunk_ptrs: [2]*model_mod.SlotState = undefined;
+    var mtp_states: [2]mtp.MtpSlotState = .{ .{}, .{} };
+    defer for (&mtp_states) |*ms| ms.deinit();
+    var mtp_ptrs: [2]*mtp.MtpSlotState = undefined;
+    for (0..2) |bi| {
+        toks[bi] = .{t1s[bi]};
+        sids[bi] = .{@intCast(bi)};
+        poss[bi] = .{@intCast(lane_lens[bi])};
+        hdls[bi] = .{&caches[bi]};
+        trunk_ptrs[bi] = &slots[bi];
+        mtp_ptrs[bi] = &mtp_states[bi];
+        fs[bi] = .{
+            .mode = .verify,
+            .rows = 1,
+            .tokens = .of(&toks[bi]),
+            .slots = .of(&sids[bi]),
+            .positions = .of(&poss[bi]),
+            .caches = .of(&hdls[bi]),
+            .cache_ops = &TestSlotCache.ops,
+            .accept_cap = accept_caps[bi],
+            .draft_ids = .of(copies[bi]),
+            .draft_temperature = 1.0,
+        };
+    }
+
+    try mtp.draftVerifyGroup(&mdl, null, trunk_ptrs[0..2], mtp_ptrs[0..2], fs[0..2], outs[0..2]);
+    try testing.expectEqual(@as(u32, 16), outs[0].round.n);
+    try testing.expectEqual(@as(u32, 16), outs[0].round.rows);
+    try testing.expectEqual(@as(u32, 4), outs[1].round.n);
+    try testing.expectEqual(t1s[0], outs[0].round.tokens[0]);
+    try testing.expectEqualSlices(u32, &copy0, outs[0].round.tokens[1..16]);
+    try testing.expectEqualSlices(u32, &copy1, outs[1].round.tokens[1..4]);
+    for (0..2) |bi| {
+        try testing.expect(outs[bi].logits.ctx != null);
+        const lsh = mlx.getShape(.{ .ctx = outs[bi].logits.ctx });
+        try testing.expectEqual(@as(c_int, @intCast(outs[bi].round.n)), lsh[0]);
+        try testing.expectEqual(vocab, lsh[1]);
+        try testing.expect(mtp_states[bi].open_verify != null);
+    }
+
+    // The engine's accept kept all 15 drafts of slot 0 and 1 of slot 1; the finish commits them.
+    const accepted = [2]u32{ 15, 1 };
+    var fouts: [2]abi.ForwardOut = @splat(.{});
+    try mtp.draftFinishGroup(&mdl, null, trunk_ptrs[0..2], mtp_ptrs[0..2], &accepted, fouts[0..2]);
+    for (0..2) |bi| {
+        const want: u64 = @as(u64, @intCast(lane_lens[bi])) + 1 + accepted[bi];
+        try testing.expectEqual(want, fouts[bi].round.position);
+        try testing.expectEqual(want, caches[bi].len_val);
+        try testing.expect(mtp_states[bi].open_verify == null);
+    }
+    std.debug.print("  [sampled group copy-15] rows={d}/{d} positions={d}/{d}\n", .{ outs[0].round.n, outs[1].round.n, fouts[0].round.position, fouts[1].round.position });
+}
