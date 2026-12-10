@@ -294,7 +294,7 @@ pub fn settle(s: mlx.mlx_stream, timeout_ms: u64) u32 {
     const start = now();
     while (true) {
         const k = counts();
-        const want = @min(k[0], max_buffers);
+        const want: u32 = @min(k[0], max_buffers);
         if (k[1] >= want) return 0;
         if (now() - start > timeout_ms * std.time.ns_per_ms) return want - k[1];
         std.Thread.yield() catch {};

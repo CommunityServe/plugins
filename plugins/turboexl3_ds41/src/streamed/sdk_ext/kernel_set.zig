@@ -318,7 +318,7 @@ pub fn templateKey(template: []const TemplateArg) LaunchKey {
     if (comptime !launch_observed) return {};
     var names: [16][]const u8 = undefined;
     var values: [16]i64 = undefined;
-    const nt = @min(template.len, names.len);
+    const nt: usize = @min(template.len, names.len);
     for (template[0..nt], names[0..nt], values[0..nt]) |t, *n, *v| {
         n.* = t.name;
         v.* = switch (t.value) {

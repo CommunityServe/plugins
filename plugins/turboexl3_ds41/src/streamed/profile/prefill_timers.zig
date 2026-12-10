@@ -70,7 +70,7 @@ pub fn modeSeconds(m: Mode, b: Bucket) f64 {
 pub inline fn recordPrediction(layer: usize, counts: []const u32) void {
     if (comptime !enabled) return;
     if (layer >= max_layers) return;
-    const n = @min(counts.len, max_experts);
+    const n: usize = @min(counts.len, max_experts);
     @memcpy(ra_counts[layer][0..n], counts[0..n]);
 }
 
