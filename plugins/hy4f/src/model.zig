@@ -382,7 +382,7 @@ pub fn cachedGroupKeys(c: *const Config, g: *Graph, ix: *const Indexer, cops: *c
         if (have == groups) return st;
         keys = try g.sliceAxis(st, 0, 0, groups);
     } else {
-        const lo = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
+        const lo: c_int = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
         const rows = try g.sliceAxis(tks, 0, lo * r, groups * r);
         // `Config.idx_poolf`: the re-pool and the concat in one launch (the same words), where it serves
         const pooled = if (c.idx_poolf) try idx_sel.poolKeys(g, if (lo > 0) st else null, lo, rows, ix.kv, ix.kg, ix.ape, ix.key_norm, c.rms_norm_eps, c.theta_indexed, r, @intCast(c.qk_rope)) else null;
@@ -478,7 +478,7 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
     if (valid >= groups) return .{ .keys = try g.sliceAxis(buf, 0, 0, groups), .all = buf };
     // the address a donated update keeps (0: a new buffer, or one not evaluated yet)
     const in_addr: usize = if (buf.ctx != null and cap >= groups) dataAddr(buf) else 0;
-    const lo = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
+    const lo: c_int = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
     const rows = try g.sliceAxis(tks, 0, lo * r, groups * r);
     const pooled = if (c.idx_poolf) try idx_sel.poolFresh(g, lo, rows, ix.kv, ix.kg, ix.ape, ix.key_norm, c.rms_norm_eps, c.theta_indexed, r, @intCast(c.qk_rope)) else null;
     const fresh = pooled orelse try groupKeysAt(c, g, ix, rows, lo);

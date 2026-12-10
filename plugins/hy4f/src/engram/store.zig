@@ -712,7 +712,7 @@ pub const Store = struct {
         b.* = .{ .store = s, .tokens = @intCast(seg.ids.len), .keep = &.{}, .t_start = nowNs(), .ahead = true, .from_ahead = true, .adoptable = true, .built = false };
         errdefer freeBatch(b);
         b.seg_ids = try gpa.dupe(u32, seg.ids);
-        const hn = @min(seg.history.len, MAX_HIST);
+        const hn: usize = @min(seg.history.len, MAX_HIST);
         b.seg_hn = @intCast(hn);
         @memcpy(b.seg_hist[0..hn], seg.history[seg.history.len - hn ..]);
         if (fault == .ahead_stale) if (stale) |st| for (0..s.hash.n_layers) |l| {
@@ -846,7 +846,8 @@ pub const Store = struct {
     fn waitUntil(s: *Store, due: i128) void {
         var ts: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.REALTIME, &ts);
-        const at: i128 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec + @max(due - nowNs(), 0);
+        const delay_ns: i128 = @max(due - nowNs(), 0);
+        const at: i128 = @as(i128, ts.sec) * 1_000_000_000 + ts.nsec + delay_ns;
         const abs: std.c.timespec = .{ .sec = @intCast(@divFloor(at, 1_000_000_000)), .nsec = @intCast(@mod(at, 1_000_000_000)) };
         _ = std.c.pthread_cond_timedwait(&s.wcond, &s.lock.m, &abs);
     }
@@ -1145,7 +1146,7 @@ fn rowsOff(s: *Store, b: *Batch, segs: []const Segment) !usize {
     var at: usize = 0;
     for (segs) |sg| {
         var comp: [64]u32 = undefined;
-        const hn = @min(sg.history.len, 2);
+        const hn: usize = @min(sg.history.len, 2);
         for (sg.history[sg.history.len - hn ..], 0..) |t, i| comp[i] = s.tmap.of(t);
         for (sg.ids, 0..) |t, i| comp[hn + i] = s.tmap.of(t);
         var want: [64 * 2 * 4]u32 = undefined;
@@ -1174,7 +1175,7 @@ fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
     var at: usize = 0;
     for (segs) |sg| {
         var comp: [64]u32 = undefined;
-        const hn = @min(sg.history.len, 2);
+        const hn: usize = @min(sg.history.len, 2);
         for (sg.history[sg.history.len - hn ..], 0..) |t, i| comp[i] = s.tmap.of(t);
         for (sg.ids, 0..) |t, i| comp[hn + i] = s.tmap.of(t);
         var want: [64 * 2 * 4]u32 = undefined;
