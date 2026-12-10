@@ -9263,7 +9263,7 @@ pub fn draftStepGroup(
             const k = ds_lane_idx[di];
             const f = &fs[k];
             const stops = stopTokensOf(f);
-            const kd = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
+            const kd: usize = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = f.tokens.slice()[0];
             var produced_n: usize = 0;
@@ -9518,7 +9518,7 @@ pub fn draftVerifyGroup(
             const k = ds_lane_idx[di];
             const f = &fs[k];
             const stops = stopTokensOf(f);
-            const kd = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
+            const kd: usize = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = f.tokens.slice()[0];
             var produced_n: usize = 0;
