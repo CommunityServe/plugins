@@ -1,0 +1,13 @@
+Ergo plugin for mlx-serve (CommunityServe/plugins), Apache-2.0 (see LICENSE).
+
+Provenance: this plugin was developed in-tree in Teejer/mlx-serve
+(src/plugins/ergo) and ported to the external-plugin kit unchanged in
+logic. Three files are vendored from that project's SDK (Apache-2.0),
+with only their imports remapped to the kit:
+  kv.zig         from sdk/bases/kv.zig (append/appendRows/view/dense/release)
+  band.zig       from sdk/bases/blocks/sliding.zig (bandMask/bandOnce)
+  slot_reads.zig from sdk/bases/blocks/slot_reads.zig (perSlot/stacked;
+                 the in-tree decoder_attention sdpaRaw call is inlined as
+                 the identical fast_sdpa FFI call)
+Everything else is original to this plugin and built on the kit's
+exported blocks (bases/run, blocks/moe, blocks/attention).

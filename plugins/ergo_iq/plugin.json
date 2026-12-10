@@ -1,0 +1,17 @@
+{
+  "name": "ergo_iq",
+  "title": "Amazon Ergo 1.1T (MLX iQ packs)",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "Amazon Ergo 1.1T MoE (256 routed relu2 experts + shared expert, hybrid sliding/global attention) from MLX iQ packs, with batched decode and DSpark drafter support.",
+  "models": [
+    "Amazon Ergo MLX packs (model_type ergo), e.g. Ergo-1.1T-MLX-iQ458"
+  ],
+  "requires_mlx_serve": ">=26.11.3",
+  "fixture": "kit",
+  "maintainers": [
+    "Teejer"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Teejer/mlx-serve/tree/ergo-plugin/src/plugins/ergo"
+}
