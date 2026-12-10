@@ -7,8 +7,8 @@ page and the code disagree, the code wins.
 
 ## Summary
 
-Two packs ship with this version (section 5). Qwen4-35B-A3B-HINT4L-GPTQ-RP (the RP pack), the default and smaller pack,
-has a HINT8 trunk and HINT4L-G16 routed experts. Qwen4-35B-A3B-HINT8 (the HINT8 pack), the larger and more accurate
+Two packs ship with this version (section 5). Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G (the T8G pack), the default and smaller
+pack, has a HINT8 trunk and HINT4L-G16 routed experts. Qwen4-35B-A3B-HINT8 (the HINT8 pack), the larger and more accurate
 pack, is uniform HINT8: every quantized tensor is HINT8, and the other tensors stay as the release stores them. HINT8 is
 `I8-H256-B256F` when K > 256 and `I8-H256-RF` when K = 256. The loader also accepts raw BF16 (the release, which is the
 reference), and the HINT4L-G16-M8 (`L4G16M8-H256-B256F`, 4.625 bits per weight) and HINT4L-G32 expert variants. No pack
@@ -90,13 +90,15 @@ the routed experts' decode to int8 activations (`src/hint8_moe.zig`).
 
 ## 5. The shipped packs
 
-Two packs ship with this version. Qwen4-35B-A3B-HINT4L-GPTQ-RP is the default pack and the smaller one (63.4 GB on
+Two packs ship with this version. Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G is the default pack and the smaller one (63.4 GB on
 disk). Qwen4-35B-A3B-HINT8 is the larger pack and the more accurate one (78.8 GB on disk). The tool that made each pack
 chose each tensor's format by the tensor's name. The tables below come from each pack's safetensors headers.
 
-### 5.1 Qwen4-35B-A3B-HINT4L-GPTQ-RP
+### 5.1 Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G
 
-The RP pack stores these formats. Its `config.json` has a `hint4l_quant` block (section 3).
+The T8G pack stores these formats. Its `config.json` has a `hint4l_quant` block (section 3) with a `hint8_rounding`
+record: GPTQ rounded the 425 HINT8 trunk tensors, and the 16 HINT8 tensors of the MTP head stay round-to-nearest. The
+earlier RP pack (Qwen4-35B-A3B-HINT4L-GPTQ-RP) has the same tensors and formats with a round-to-nearest trunk.
 
 | Tensor family | Format |
 |---|---|
