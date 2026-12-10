@@ -1235,7 +1235,7 @@ fn planRows(hash: *const NgramHash, prev0: []const u32, ids: []const u32, a: usi
 /// segments (one, rounded up to 64 tokens, for a shorter prompt), as many slots as `budget` holds, at least two and at
 /// most one per segment. `bytes` is what the session allocates for them.
 fn aheadGeometry(n_tokens: usize, nh: usize, nb: usize, budget: usize) qwen4.AheadGeometry {
-    const seg_tokens = @min(AHEAD_SEG_TOKENS, std.mem.alignForward(usize, @max(n_tokens, 1), 64));
+    const seg_tokens: usize = @min(AHEAD_SEG_TOKENS, std.mem.alignForward(usize, @max(n_tokens, 1), 64));
     const seg_rows = seg_tokens * nh;
     const n_segs = (n_tokens + seg_tokens - 1) / seg_tokens;
     const slot_bytes = seg_rows * (nb + @sizeOf(i64) + 1);

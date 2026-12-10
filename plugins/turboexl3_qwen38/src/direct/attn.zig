@@ -947,7 +947,8 @@ fn qsaEntrySatisfiesForward(e: *const SSMCacheEntry, pos: c_int) bool {
     if (qsaHistoryRows(e) != pos) return false;
     const blocks: c_int = if (e.qsa_pooled.ctx != null) mlx.getShape(e.qsa_pooled)[1] else 0;
     const held: c_int = if (e.aux_state.ctx != null) mlx.getShape(e.aux_state)[1] else 0;
-    return blocks * @max(e.qsa_ratio, 1) + held >= pos;
+    const ratio: c_int = @max(e.qsa_ratio, 1);
+    return blocks * ratio + held >= pos;
 }
 
 // ── the block score sheet ──
