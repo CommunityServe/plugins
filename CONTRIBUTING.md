@@ -19,6 +19,7 @@ long form and is written to be handed to an agent as is.
 - A README with what it serves, what it does not, and measured numbers with hardware (decode and prefill tok/s first).
 - Vendored code is unchanged, with provenance in `NOTICE` and a license that allows it.
 - No binaries, no generated files except `plugins.json`.
+- Type any @min/@max result before arithmetic: a comptime bound narrows it.
 
 ## Releasing
 

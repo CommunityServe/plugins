@@ -544,7 +544,7 @@ const OffloadPool = struct {
     ) void {
         if (items.len == 0) return;
         const n_workers = if (self.n_threads_active == 0) 1 else self.n_threads_active + 1;
-        const chunk_size = @max(@as(usize, 1), @min(@as(usize, 16), items.len / (n_workers * 4)));
+        const chunk_size: usize = @max(@as(usize, 1), @min(@as(usize, 16), items.len / (n_workers * 4)));
         var job = Job{
             .items = items,
             .files = files,
@@ -945,7 +945,7 @@ pub const EmbeddedBf16Table = struct {
             const dst_base: usize = @as(usize, @intCast(sl.first_row)) * row_bytes;
             var off: usize = 0;
             while (off < slice_bytes) {
-                const take = @min(chunk_bytes, slice_bytes - off);
+                const take: usize = @min(chunk_bytes, slice_bytes - off);
                 try chunks.append(self.allocator, .{
                     .fd = read_fds[sl.file_idx],
                     .src_off = @as(u64, sl.data_off) + off,

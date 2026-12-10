@@ -1929,7 +1929,7 @@ fn benchLinear2d(x: mlx.mlx_array, lw: *const h8l.LinearWeight, s: mlx.mlx_strea
     }
     var outs: [40]mlx.mlx_array = @splat(.{ .ctx = null });
     defer freeSlice(&outs);
-    const n_it = @min(iters, outs.len);
+    const n_it: usize = @min(iters, outs.len);
     const t0 = nowNs();
     for (0..n_it) |i| {
         outs[i] = try h8l.matmul(x, lw, null, s);
@@ -6535,7 +6535,7 @@ fn emitRooflineRow(
 fn benchLinearRoofline(x: mlx.mlx_array, lw: *const h8l.LinearWeight, s: mlx.mlx_stream, warmup: usize, iters: usize) !RooflineSample {
     var outs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
     defer freeSlice(&outs);
-    const n_it = @min(iters, outs.len);
+    const n_it: usize = @min(iters, outs.len);
     const w_rounds = @max(@as(usize, 1), warmup);
     for (0..w_rounds) |_| {
         for (0..n_it) |idx| outs[idx] = try h8l.matmul(x, lw, null, s);

@@ -6594,7 +6594,7 @@ fn openRound(
         &.{};
     const stops = stopTokensOf(f);
     const use_dflash2 = (m.dflash2 != null);
-    const cap = @min(f.accept_cap, abi.max_round_tokens - 1);
+    const cap: u32 = @min(f.accept_cap, abi.max_round_tokens - 1);
     const depth: u32 = if (use_dflash2) @intCast(m.dflash2.?.draftCount()) else configuredDraftDepth();
     const can_draft = mtp_slot.has_last_stream and mtp_slot.last_pos + 1 == p0 and cap > 0 and (depth > 0 or copy_drafts.len > 0);
     const use_tree = !use_dflash2 and mw != null and can_draft and greedy_verify and treeEnabled() and copy_drafts.len == 0;
@@ -6627,7 +6627,7 @@ fn openRound(
 
     var tree: TreeSpec = undefined;
     if (use_tree) {
-        const max_levels = @min(@as(u32, 8), @min(cap, depth));
+        const max_levels: u32 = @min(@as(u32, 8), @min(cap, depth));
         const widths = configuredTreeWidths();
         if (max_levels >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
             const rd: c_int = @intCast(c.rotaryDims());
@@ -6639,7 +6639,7 @@ fn openRound(
         const dw = &m.dflash2.?;
         const ds = try mtp_slot.ensureDflash2(m.allocator, dw);
         if (ds.absLen() == p0) {
-            const tw = @min(dflash2_mod.treeWidth(), max_tree_nodes);
+            const tw: usize = @min(dflash2_mod.treeWidth(), max_tree_nodes);
             const max_d = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), @as(usize, cap));
             const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
             const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
@@ -9218,7 +9218,7 @@ pub fn draftStepGroup(
             &.{};
         if (copy_drafts.len > 0 and f.accept_cap > 0) {
             const stops = stopTokensOf(f);
-            const kd = @min(@min(copy_drafts.len, @as(usize, f.accept_cap)), max_tree_nodes - 1);
+            const kd: usize = @min(@min(copy_drafts.len, @as(usize, f.accept_cap)), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = t1_tok;
             var produced_n: usize = 0;
@@ -9263,7 +9263,7 @@ pub fn draftStepGroup(
             const k = ds_lane_idx[di];
             const f = &fs[k];
             const stops = stopTokensOf(f);
-            const kd = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
+            const kd: usize = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = f.tokens.slice()[0];
             var produced_n: usize = 0;
@@ -9518,7 +9518,7 @@ pub fn draftVerifyGroup(
             const k = ds_lane_idx[di];
             const f = &fs[k];
             const stops = stopTokensOf(f);
-            const kd = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
+            const kd: usize = @min(@min(@as(usize, f.accept_cap), df_lens[di]), max_tree_nodes - 1);
             var round_toks: [max_tree_nodes]u32 = undefined;
             round_toks[0] = f.tokens.slice()[0];
             var produced_n: usize = 0;

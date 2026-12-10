@@ -41,7 +41,7 @@ pub fn envPart(env: []const []const u8, scratch: [][]const u8, out: []u8) []cons
     for (picked, 0..) |e, i| {
         const need = e.len + @intFromBool(i > 0);
         if (w + need > out.len) {
-            const cut = @min(out.len, 3);
+            const cut: usize = @min(out.len, 3);
             @memcpy(out[out.len - cut ..], "..."[0..cut]);
             return out;
         }
