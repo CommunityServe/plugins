@@ -3,15 +3,15 @@
 This page says which tool makes each pack that `qwen4_hint8` loads. [FORMATS.md](FORMATS.md) says what the plugin
 loads. The formats themselves are defined in the HINT8 and HINT4L standard, which is not in this repository.
 
-The HINT4L quantizer is TurboNAX's `tools/quantize`. It ships in a later TurboNAX pull request, and the TurboNAX
-revision this plugin builds against does not contain it. This page documents the tool; the plugin neither builds nor
-runs it.
+The HINT4L quantizer is TurboNAX's `tools/quantize`, on TurboNAX main. The older TurboNAX revision this plugin builds
+against does not contain it. This page documents the tools; the plugin neither builds nor runs them.
 
 | Pack | Tool | Where |
 |---|---|---|
-| Qwen4-35B-A3B-HINT4L-GPTQ-RP, a shipped pack and the default (HINT8 trunk, HINT4L-G16 experts) | `yaqa_sketch.py` with GPTQ rounding | TurboNAX `tools/quantize/`, in the later pull request |
+| Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G, a shipped pack and the default (GPTQ-rounded HINT8 trunk, HINT4L-G16 experts) | the RP pack, then `splice_trunk.py` | TurboNAX `tools/quantize/` |
+| Qwen4-35B-A3B-HINT4L-GPTQ-RP, the earlier default (round-to-nearest HINT8 trunk) | `yaqa_sketch.py` with GPTQ rounding | TurboNAX commit `4655a34e` (not on TurboNAX main) |
 | Qwen4-35B-A3B-HINT8, a shipped pack (uniform HINT8) | `convert_qwen4_hint8.py` | this folder, `scripts/` |
-| HINT8 trunk with HINT4L-G16-M8 experts (a format the plugin loads; no pack ships) | `quantize_hint4l.py` | TurboNAX `tools/quantize/`, in the later pull request |
+| HINT8 trunk with HINT4L-G16-M8 experts (a format the plugin loads; no pack ships) | `quantize_hint4l.py` | TurboNAX `tools/quantize/` |
 
 ## 1. The RP pack
 
@@ -21,6 +21,12 @@ BF16 release. The pack's `config.json` records the settings in its `hint4l_quant
 - The trunk is HINT8, with the scale rule `s = max(a / 127, f32(1e-20))`.
 - The routed experts are HINT4L-G16, rounded with GPTQ.
 - The calibration set is 2,048 RedPajama sequences of 2,048 tokens.
+
+The default T8G pack is the RP pack with its trunk re-rounded. TurboNAX `tools/quantize/splice_trunk.py` rounds each of
+the 425 HINT8 trunk tensors with GPTQ onto int8 under the unchanged round-to-nearest scales, using H1 statistics that
+`collect_h1.py` gathers on the same RedPajama set. The 16 HINT8 tensors of the MTP head, which have no H1, keep their
+round-to-nearest codes, and every other tensor is the RP pack's byte for byte. The `hint8_rounding` record in
+`config.json` lists this.
 
 ## 2. `scripts/convert_qwen4_hint8.py` (the HINT8 pack)
 
