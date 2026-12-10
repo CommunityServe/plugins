@@ -61,7 +61,7 @@ pub fn attnNaxOk(s: mlx.mlx_stream, dt: Dtype, hd: c_int) bool {
 
 /// Threadgroup size for `vision_res_norm.metal`: multiple of 32, capped at 256.
 pub fn resNormTg(d: c_int) c_int {
-    const groups = @max(@as(c_int, 1), @min(@as(c_int, 8), @divTrunc(d + 127, 128)));
+    const groups: c_int = @max(@as(c_int, 1), @min(@as(c_int, 8), @divTrunc(d + 127, 128)));
     return groups * 32;
 }
 

@@ -6147,7 +6147,7 @@ test "gpu-h8: ring_write_donate in-place GPU buffer donation across non-wrap and
     for (round_pos, 0..) |pos_r, ri| {
         var gr = ops.Graph.init(alloc, stream);
         defer gr.deinit();
-        const sl_start = @max(@as(c_int, 0), pos_r - @as(c_int, @intCast(W_WIN - 1)));
+        const sl_start: c_int = @max(@as(c_int, 0), pos_r - @as(c_int, @intCast(W_WIN - 1)));
         const taps_r = try gr.sliceAxis(all_taps, 1, sl_start, pos_r);
         const got = try d.blockRows(&gr, noise, taps_r, pos_r, &carried);
         carried.end = @intCast(pos_r);

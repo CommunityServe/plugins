@@ -742,7 +742,7 @@ pub const Model = struct {
         if (spec) |sp| {
             // The newest rows' taps, side by side; a verify's wait for its accept.
             taps[sp.visits.len] = final;
-            const from = if (sp.full != null or grouped) 0 else @max(0, run.rows - sp.keep);
+            const from: c_int = if (sp.full != null or grouped) 0 else @max(0, run.rows - sp.keep);
             const end = if (grouped) run.rows * run.slots else run.rows;
             var parts: [config.max_taps]ops.Array = undefined;
             for (taps[0 .. sp.visits.len + 1], parts[0 .. sp.visits.len + 1]) |x, *part| part.* = try g.sliceAxis(x, 1, from, end);

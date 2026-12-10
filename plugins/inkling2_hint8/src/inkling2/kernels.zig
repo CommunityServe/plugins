@@ -3085,7 +3085,7 @@ pub fn splitParts(g: *Graph, q: Array, k: Array, v: Array, own: ?[2]Array, bias:
     // The first row's oldest visible key: a split before it would read nothing.
     const first: c_int = if (window > 0) @max(0, keys - s - window + 1) else 0;
     const kps = splitKps(keys - first, 1);
-    const splits = @max(@as(c_int, 1), @divTrunc(keys - first + kps - 1, kps));
+    const splits: c_int = @max(@as(c_int, 1), @divTrunc(keys - first + kps - 1, kps));
     const kb, const vb = own orelse .{ k, v };
     return launchGrid(g, &relsplit_kernel, &.{ q, k, v, kb, vb, bias, sinks, try g.fromSlice(i32, &.{ s, keys, first, cached, kps }, &.{5}), try g.scalar(1.0 / @sqrt(@as(f32, @floatFromInt(hd))), .float32) }, 2, .{
         .{ .shape = &.{ splits, s * heads, hd }, .dtype = .float32 },
@@ -3605,7 +3605,7 @@ pub fn splitReadLanesM4(g: *Graph, L: *const Layer, cfg: *const Config, q_rows: 
     var made: usize = 0;
     var from: usize = 0;
     while (from < n) : (from += nax_lanes) {
-        const here = @min(n - from, nax_lanes);
+        const here: usize = @min(n - from, nax_lanes);
         const kps = splitKps(most, here);
         const splits: c_int = @max(1, @divTrunc(most + kps - 1, kps));
         const direct = splits == 1;
@@ -4033,7 +4033,7 @@ fn attendOpen(c: *block.Ctx, L: *const Layer, cfg: *const Config, consts: ?*cons
     for (c.positions, 0..) |position, i| {
         const keys = ops.shape(whole_k[i])[2];
         // A sliding layer's rows reach at most `window - 1` keys before the block.
-        const from = if (span > 0) @max(0, keys - @as(c_int, @intCast(span - 1))) else 0;
+        const from: c_int = if (span > 0) @max(0, keys - @as(c_int, @intCast(span - 1))) else 0;
         const cached = [2]Array{ try g.sliceAxis(whole_k[i], 2, from, keys), try g.sliceAxis(whole_v[i], 2, from, keys) };
         const offset: c_int = @intCast(position);
         // The slot's rows of the stacked projections.
@@ -6038,7 +6038,7 @@ pub fn visitWithLayer(c: *block.Ctx, L: *const Layer, layer_idx: u32, w: *const 
     // Built before the state moves on: `held` is the cache's, and replacing the state frees it.
     const at_cut: Array = if (cut == 0 or open != null or batch) .{} else blk: {
         // Only the K - 1 rows before the cut reach its state: a slice of them, never a copy of the chunk's rows.
-        const lo = @max(0, cut - @as(c_int, @intCast(cfg.sconv_kernel - 1)));
+        const lo: c_int = @max(0, cut - @as(c_int, @intCast(cfg.sconv_kernel - 1)));
         var rows: [4]Array = undefined;
         for (&rows, [_]Array{ f.proj[4], f.proj[5], m.op, t.xm }) |*x, all| x.* = try g.sliceAxis(all, 1, lo, cut);
         break :blk try convState(g, st, rows[0], rows[1], rows[2], rows[3]);
