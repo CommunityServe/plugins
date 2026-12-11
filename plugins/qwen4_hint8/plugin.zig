@@ -62,6 +62,7 @@ comptime {
     _ = passes;
     if (@import("builtin").is_test) {
         _ = ple_table;
+        _ = gdn;
         _ = @import("src/dflash2.zig");
         _ = @import("src/hc.zig");
         _ = @import("src/hint8_linear.zig");

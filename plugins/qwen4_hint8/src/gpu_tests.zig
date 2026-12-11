@@ -1448,6 +1448,7 @@ test "gpu-q4h8: HeadQsaState snapshot and restore preserves exact raw_tail, pool
 
     hq.layer.pooled = p0;
     hq.layer.raw_tail = t0;
+    hq.layer.prev_block_raw = try cmm.cloneArr(p0);
     hq.layer.hist_len = 18;
 
     var snap0 = try hq.snapshot();
@@ -1460,9 +1461,22 @@ test "gpu-q4h8: HeadQsaState snapshot and restore preserves exact raw_tail, pool
     hq.layer.pooled = p1;
     hq.layer.raw_tail = t1;
     hq.layer.hist_len = 21;
+    cmm.freeArr(&hq.layer.prev_block_raw);
+    hq.layer.prev_block_raw = try cmm.cloneArr(p1);
+    // Sentinels for derived caches from the rejected suffix. A restore must discard all of them.
+    hq.layer.pooled_q_buf = try cmm.cloneArr(p1);
+    hq.layer.pooled_s_buf = try cmm.cloneArr(t1);
+    hq.layer.kv_preq.kq_buf = try cmm.cloneArr(p1);
+    hq.layer.kv_preq.kv_len = 21;
 
     try hq.restoreSnapshot(&snap0);
     try testing.expectEqual(@as(c_int, 18), hq.layer.hist_len);
+    try testing.expect(hq.layer.pooled_q_buf.ctx == null and hq.layer.pooled_s_buf.ctx == null);
+    try testing.expectEqual(@as(c_int, 0), hq.layer.kv_preq.kv_len);
+    try testing.expect(hq.layer.kv_preq.kq_buf.ctx == null);
+    const prev_rest = try readF32(hq.layer.prev_block_raw, s);
+    defer std.heap.c_allocator.free(prev_rest);
+    try testing.expectEqualSlices(f32, p_orig, prev_rest);
     const p_rest = try readF32(hq.layer.pooled, s);
     defer std.heap.c_allocator.free(p_rest);
     const t_rest = try readF32(hq.layer.raw_tail, s);
@@ -26998,4 +27012,43 @@ test "gpu-q4h8: Wave 5Y MoE parity" {
     if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
     if (!(try tnx.hint8_moe_fused.runWave5yMoeParityAndBench(mlx.gpuStream()))) return error.ParityTestFailed;
     std.debug.print("gpu-q4h8: Wave 5Y MoE parity -> ok\n", .{});
+}
+
+test "gpu-q4h8: MoE direct scatter DET5 regression" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    try tnx.hint8_moe_fused.runDirectScatterDet5Regression(mlx.gpuStream());
+}
+
+test "gpu-q4h8: HINT4L MS address space regression" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    try tnx.hint4l.moe.runBugfixUnpackParity(mlx.gpuStream());
+}
+
+test "gpu-q4h8: prepared QSA pending rewind regression" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    model_mod.runQsaPendingRewindRegression(mlx.gpuStream()) catch |err| {
+        std.debug.print("[prepared-rewind] {s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+test "gpu-q4h8: copy draft one-hot residual regression" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    mtp.runCopyDraftResidualRegression(mlx.gpuStream()) catch |err| {
+        std.debug.print("[copy-residual] {s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+test "gpu-q4h8: Bugfix parity" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    try tnx.hint8_decode.runBugfixQ2StageXParity(st);
+    try tnx.qwen4.gdn_chunk.runBugfixGdnParity(st);
+    try tnx.qwen4.ple.runParityTests(st);
+    try tnx.qwen4.ple.runWave4zPleParity(st);
+    try tnx.qwen4.epilogue.runBugfixEpilogueParity(st);
+    try tnx.qwen4.hc.runBugfixHcQsaParity(st);
+    try tnx.hint8_moe_fused.runBugfixMoeDecodeParity(st);
+    std.debug.print("gpu-q4h8: Bugfix parity -> ok\n", .{});
 }

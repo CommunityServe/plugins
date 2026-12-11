@@ -241,6 +241,13 @@ pub fn setGroupGdnBatCacheOverrideForTest(val: u8) u8 {
     return g_group_gdn_batcache_flag.swap(val, .monotonic);
 }
 
+/// True when either batched GDN state cache writer is enabled: the MTP group fill
+/// (`groupGdnBatCacheEnabled`) or plain `gdn.forwardBatchedDecode` (`gdnBatStateCacheEnabled`, default on).
+/// Any MTP `set_state` must invalidate in either case, or a recycled slot ctx pointer can alias a stale entry.
+fn gdnBatCacheAnyEnabled() bool {
+    return groupGdnBatCacheEnabled() or gdn.gdnBatStateCacheEnabled();
+}
+
 pub fn groupPleFusedEnabled() bool {
     const cached = g_group_ple_fused_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -1564,20 +1571,24 @@ pub const HeadKvCache = struct {
             var old_k = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(old_k);
             try mlx.check(mlx.mlx_slice(&old_k, self.k_buf, &start0, 4, &stop0, 4, &st4, 4, s));
-            var next_k2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(next_k2);
-            try mlx.check(mlx.mlx_slice_update(&next_k2, next_k, old_k, &start0, 4, &stop0, 4, &st4, 4, s));
-            _ = mlx.mlx_array_free(next_k);
-            next_k = next_k2;
+            {
+                var next_k2 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(next_k2);
+                try mlx.check(mlx.mlx_slice_update(&next_k2, next_k, old_k, &start0, 4, &stop0, 4, &st4, 4, s));
+                _ = mlx.mlx_array_free(next_k);
+                next_k = next_k2;
+            }
 
             var old_v = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(old_v);
             try mlx.check(mlx.mlx_slice(&old_v, self.v_buf, &start0, 4, &stop0, 4, &st4, 4, s));
-            var next_v2 = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(next_v2);
-            try mlx.check(mlx.mlx_slice_update(&next_v2, next_v, old_v, &start0, 4, &stop0, 4, &st4, 4, s));
-            _ = mlx.mlx_array_free(next_v);
-            next_v = next_v2;
+            {
+                var next_v2 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(next_v2);
+                try mlx.check(mlx.mlx_slice_update(&next_v2, next_v, old_v, &start0, 4, &stop0, 4, &st4, 4, s));
+                _ = mlx.mlx_array_free(next_v);
+                next_v = next_v2;
+            }
         }
         cmm.freeArr(&self.k_buf);
         cmm.freeArr(&self.v_buf);
@@ -1618,17 +1629,21 @@ pub const HeadKvCache = struct {
         const stop_u = [_]c_int{ batch, kv_h, @intCast(need), hd };
         const st4 = [_]c_int{ 1, 1, 1, 1 };
 
-        var upd_k = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_k);
-        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.k_buf);
-        self.k_buf = upd_k;
+        {
+            var upd_k = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd_k);
+            try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(self.k_buf);
+            self.k_buf = upd_k;
+        }
 
-        var upd_v = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_v);
-        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.v_buf);
-        self.v_buf = upd_v;
+        {
+            var upd_v = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd_v);
+            try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(self.v_buf);
+            self.v_buf = upd_v;
+        }
 
         self.len = need;
     }
@@ -1654,17 +1669,21 @@ pub const HeadKvCache = struct {
         const stop_u = [_]c_int{ batch, kv_h, @intCast(need), hd };
         const st4 = [_]c_int{ 1, 1, 1, 1 };
 
-        var upd_k = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_k);
-        try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.k_buf);
-        self.k_buf = upd_k;
+        {
+            var upd_k = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd_k);
+            try mlx.check(mlx.mlx_slice_update(&upd_k, self.k_buf, k_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(self.k_buf);
+            self.k_buf = upd_k;
+        }
 
-        var upd_v = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd_v);
-        try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
-        _ = mlx.mlx_array_free(self.v_buf);
-        self.v_buf = upd_v;
+        {
+            var upd_v = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd_v);
+            try mlx.check(mlx.mlx_slice_update(&upd_v, self.v_buf, v_new, &start_u, 4, &stop_u, 4, &st4, 4, s));
+            _ = mlx.mlx_array_free(self.v_buf);
+            self.v_buf = upd_v;
+        }
 
         self.len = need;
         const kv_v = try self.view(s);
@@ -1683,29 +1702,37 @@ pub fn captureQsaSnapshot(layer: u32, ql: *const attn.QsaSlotLayer) !QsaSnapshot
         try mlx.check(mlx.mlx_contiguous(&own, pv, true, gs));
         break :blk own;
     } else if (ql.pooled.ctx != null) try cmm.cloneArr(ql.pooled) else @as(Array, .{ .ctx = null });
+    errdefer if (pooled_snap.ctx != null) {
+        _ = mlx.mlx_array_free(pooled_snap);
+    };
+    const tail_snap = if (ql.raw_tail.ctx != null) try cmm.cloneArr(ql.raw_tail) else @as(Array, .{ .ctx = null });
+    errdefer if (tail_snap.ctx != null) {
+        _ = mlx.mlx_array_free(tail_snap);
+    };
+    const prev_snap = if (ql.prev_block_raw.ctx != null) try cmm.cloneArr(ql.prev_block_raw) else @as(Array, .{ .ctx = null });
     return .{
         .layer = layer,
-        .raw_tail = if (ql.raw_tail.ctx != null) try cmm.cloneArr(ql.raw_tail) else .{ .ctx = null },
+        .raw_tail = tail_snap,
+        .prev_block_raw = prev_snap,
         .pooled = pooled_snap,
         .hist_len = ql.hist_len,
     };
 }
 
 pub fn restoreQsaSnapshot(ql: *attn.QsaSlotLayer, snap: *const QsaSnapshot) !void {
-    cmm.freeArr(&ql.raw_tail);
-    cmm.freeArr(&ql.pooled);
-    cmm.freeArr(&ql.pooled_buf);
-    for (ql.pending_k[0..ql.pending_k_len]) |*pk| cmm.freeArr(pk);
-    ql.pending_k_len = 0;
-    ql.pending_k_toks = 0;
-    ql.pooled_len = 0;
-    ql.pooled_cap = 0;
-    ql.raw_tail = if (snap.raw_tail.ctx != null) try cmm.cloneArr(snap.raw_tail) else .{ .ctx = null };
-    ql.pooled = if (snap.pooled.ctx != null) try cmm.cloneArr(snap.pooled) else .{ .ctx = null };
-    ql.hist_len = snap.hist_len;
+    // Clone before touching the live state, so a failed restore leaves it intact. All derived
+    // pooled/quantized buffers and pending keys are discarded; prev_block_raw belongs to the snapshot.
+    var restored: attn.QsaSlotLayer = .{};
+    errdefer restored.deinit();
+    restored.raw_tail = if (snap.raw_tail.ctx != null) try cmm.cloneArr(snap.raw_tail) else .{ .ctx = null };
+    restored.pooled = if (snap.pooled.ctx != null) try cmm.cloneArr(snap.pooled) else .{ .ctx = null };
+    restored.prev_block_raw = if (snap.prev_block_raw.ctx != null) try cmm.cloneArr(snap.prev_block_raw) else .{ .ctx = null };
+    restored.hist_len = snap.hist_len;
+    ql.deinit();
+    ql.* = restored;
 }
 
-/// Zero-kernel snapshot-backed head QSA state (captures/restores cloned pooled & raw_tail handles on rollback).
+/// Snapshot-backed head QSA state (restores pooled keys, raw tail, and the previous raw block on rollback).
 pub const HeadQsaState = struct {
     layer: attn.QsaSlotLayer = .{},
 
@@ -1727,11 +1754,13 @@ pub const HeadQsaState = struct {
 pub const QsaSnapshot = struct {
     layer: u32,
     raw_tail: Array = .{ .ctx = null },
+    prev_block_raw: Array = .{ .ctx = null },
     pooled: Array = .{ .ctx = null },
     hist_len: c_int = 0,
 
     pub fn deinit(self: *QsaSnapshot) void {
         cmm.freeArr(&self.raw_tail);
+        cmm.freeArr(&self.prev_block_raw);
         cmm.freeArr(&self.pooled);
         self.hist_len = 0;
     }
@@ -5149,10 +5178,12 @@ fn gdnVerifyLayer(
         const conv_cat = try concatSeq(p_conv, qkv_r, 1, s);
         defer _ = mlx.mlx_array_free(conv_cat);
 
-        var next_c = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(next_c);
-        try mlx.check(mlx.mlx_slice(&next_c, conv_cat, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + nkeep, conv_dim }, 3, &st3_j, 3, s));
-        node_convs[r] = next_c;
+        {
+            var next_c = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(next_c);
+            try mlx.check(mlx.mlx_slice(&next_c, conv_cat, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + nkeep, conv_dim }, 3, &st3_j, 3, s));
+            node_convs[r] = next_c;
+        }
 
         var conv_raw = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(conv_raw);
@@ -5590,6 +5621,8 @@ fn trunkFullAttnVerifyLayer(
     const rope_dims: c_int = @intCast(c.rotaryDims());
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
 
+    // Multi-chunk prefill INT8 KV cache is never read by verify; drop it on the first verify (as decode does).
+    qsa.kv_preq.deinit();
     if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
 
     var ac: h8l.ActCache = .{};
@@ -6003,11 +6036,7 @@ pub fn trunkVerifyForward(
     errdefer cmm.freeArr(&h);
 
     if (m.gdn_scratch.q_scale.ctx == null) try gdn.ensureScratch(c, &m.gdn_scratch, s);
-    if (groupGdnBatCacheEnabled()) {
-        for (m.layers, 0..) |*ly, li_solo| {
-            if (ly.attn == .linear) m.gdn_scratch.invalidateBatLayer(@intCast(li_solo));
-        }
-    }
+    if (gdnBatCacheAnyEnabled()) m.gdn_scratch.invalidateBatCache();
     var qs_0d_owned: Array = .{ .ctx = null };
     var ks_0d_owned: Array = .{ .ctx = null };
     defer cmm.freeArr(&qs_0d_owned);
@@ -7425,6 +7454,10 @@ fn commitRoundWithEvalBatchOpts(
     }
     const path_idx_opt: ?Array = if (path_idx_arr.ctx != null) path_idx_arr else null;
 
+    // Every linear layer below replaces slot GDN state via `set_state`; drop batched-state cache
+    // entries keyed on the old ctx pointers first (group fill re-populates after all lanes commit).
+    if (gdnBatCacheAnyEnabled()) m.gdn_scratch.invalidateBatCache();
+
     var gi: usize = 0;
     var qi: usize = 0;
     for (m.layers, 0..) |*l, li| {
@@ -7540,6 +7573,9 @@ fn commitRoundWithEvalBatchOpts(
                                 _ = mlx.mlx_array_free(com.conv_state);
                             }
                             try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, com.ssm_state);
+                        }
+                        {
+                            errdefer _ = mlx.mlx_array_free(com.conv_state);
                             try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, com.conv_state);
                         }
                         const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = com.ssm_state.ctx });
@@ -7562,15 +7598,19 @@ fn commitRoundWithEvalBatchOpts(
                             defer _ = mlx.mlx_array_free(s_re);
                             try mlx.check(mlx.mlx_reshape(&s_re, s_sl, &[_]c_int{ ssh[1], ssh[2], ssh[3], ssh[4] }, 4, s));
                             const s_owned = try detachCopy(s, s_re);
-                            errdefer _ = mlx.mlx_array_free(s_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            {
+                                errdefer _ = mlx.mlx_array_free(s_owned);
+                                try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            }
                             const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = s_owned.ctx });
                             if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
                             try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
                         } else {
                             const s_owned = try detachCopy(s, fb_s);
-                            errdefer _ = mlx.mlx_array_free(s_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            {
+                                errdefer _ = mlx.mlx_array_free(s_owned);
+                                try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, s_owned);
+                            }
                             const v_ssm = open.cache_ops.set_state(open.cache, l_u32, .ssm, .{ .ctx = s_owned.ctx });
                             if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
                             try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, s_owned);
@@ -7584,15 +7624,19 @@ fn commitRoundWithEvalBatchOpts(
                             defer _ = mlx.mlx_array_free(c_re);
                             try mlx.check(mlx.mlx_reshape(&c_re, c_sl, &[_]c_int{ csh[1], csh[2], csh[3] }, 3, s));
                             const c_owned = try detachCopy(s, c_re);
-                            errdefer _ = mlx.mlx_array_free(c_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            {
+                                errdefer _ = mlx.mlx_array_free(c_owned);
+                                try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            }
                             const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = c_owned.ctx });
                             if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
                             try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
                         } else {
                             const c_owned = try detachCopy(s, fb_c);
-                            errdefer _ = mlx.mlx_array_free(c_owned);
-                            try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            {
+                                errdefer _ = mlx.mlx_array_free(c_owned);
+                                try pushOwned(m.allocator, &owned_stack, &owned_cnt, &owned_heap, c_owned);
+                            }
                             const v_conv = open.cache_ops.set_state(open.cache, l_u32, .conv, .{ .ctx = c_owned.ctx });
                             if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
                             try pushOwned(m.allocator, &eval_stack, &eval_cnt, &eval_heap, c_owned);
@@ -9102,7 +9146,7 @@ pub fn trunkVerifyForwardGroup(
                     break :blk_gdn g_out3;
                 }
 
-                if (groupGdnBatCacheEnabled()) m.gdn_scratch.invalidateBatLayer(layer_u32);
+                if (gdnBatCacheAnyEnabled()) m.gdn_scratch.invalidateBatLayer(layer_u32);
                 if (can_1disp_grp) {
                     const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, min_chunk_m);
                     const use_fin = gdnStateFastCommitEnabled();
@@ -9279,6 +9323,8 @@ pub fn trunkVerifyForwardGroup(
                 defer qi += 1;
                 for (0..n_lanes) |k| {
                     const qsa_s = &trunk_slots[k].qsa_layers[li];
+                    // Multi-chunk prefill INT8 KV cache is never read by verify; drop it (as decode does).
+                    qsa_s.kv_preq.deinit();
                     if (qsa_s.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa_s, s);
                 }
                 const h_count: c_int = @intCast(c.num_attention_heads);
@@ -9474,7 +9520,7 @@ pub fn trunkVerifyForwardGroup(
                                 defer _ = mlx.mlx_array_free(tot_scores_bat);
                                 break :blk_qsa_8 try tnx.qsa.qsaSelectTopBlocksBatch(tot_scores_bat, sel_lanes[0..n_lanes], ratio, block_topk, m_c, s);
                             } else blk_qsa_16: {
-                                var blk_chunks: [2]Array = @splat(.{ .ctx = null });
+                                var blk_chunks: [(max_group_lanes + 7) / 8]Array = @splat(.{ .ctx = null });
                                 var n_blk_chunks: usize = 0;
                                 defer for (0..n_blk_chunks) |bi| cmm.freeArr(&blk_chunks[bi]);
                                 var c_start: usize = 0;
@@ -10773,7 +10819,8 @@ fn fastSampleVerifyDrawTopkRow(
             draw_probs[pi] = r;
             res_sum += r;
         }
-        if (res_sum <= 1e-6) {
+        // A small positive residual is still a valid conditional distribution.
+        if (!(res_sum > 0.0) or !std.math.isFinite(res_sum)) {
             @memcpy(draw_probs[0..p_n], p_probs[0..p_n]);
             draw_sum = p_sum;
         } else {
@@ -10794,7 +10841,7 @@ fn fastSampleVerifyDrawTopkRow(
             draw_probs[pi] = r;
             res_sum += r;
         }
-        if (res_sum <= 1e-6) {
+        if (!(res_sum > 0.0) or !std.math.isFinite(res_sum)) {
             @memcpy(draw_probs[0..p_n], p_probs[0..p_n]);
             draw_sum = p_sum;
         } else {
@@ -10991,7 +11038,27 @@ fn fastSampleVerifySolo(
     var mode_use: c_int = 0;
     var cid_opt: ?Array = null;
     var cpr_opt: ?Array = null;
-    if (accepted_cap < kd and !is_copy and compact.cand_probs.ctx != null) {
+    // Copy drafts are a point-mass draft law (q(d) = 1 at the drafted token), so the lossless
+    // rejection residual is max(0, p - q) = p with `d` zeroed, renormalized: draw through the
+    // existing MODE 1 residual path with a single candidate `d` at q = 1.0 on the rejected row.
+    var copy_ids_buf: [max_tree_nodes]i32 = @splat(-1);
+    var copy_q_buf: [max_tree_nodes]f32 = @splat(0.0);
+    var copy_cid: Array = .{ .ctx = null };
+    var copy_cpr: Array = .{ .ctx = null };
+    defer {
+        cmm.freeArr(&copy_cid);
+        cmm.freeArr(&copy_cpr);
+    }
+    if (accepted_cap < kd and is_copy) {
+        const rows_c: c_int = @intCast(accepted_cap + 1);
+        copy_ids_buf[accepted_cap] = @intCast(draft_toks[accepted_cap]);
+        copy_q_buf[accepted_cap] = 1.0;
+        copy_cid = mlx.mlx_array_new_data(&copy_ids_buf, &[_]c_int{ rows_c, 1 }, 2, .int32);
+        copy_cpr = mlx.mlx_array_new_data(&copy_q_buf, &[_]c_int{ rows_c, 1 }, 2, .float32);
+        mode_use = 1;
+        cid_opt = copy_cid;
+        cpr_opt = copy_cpr;
+    } else if (accepted_cap < kd and !is_copy and compact.cand_probs.ctx != null) {
         if (compact.cand_ids.ctx != null) {
             mode_use = 1;
             cid_opt = compact.cand_ids;
@@ -11193,6 +11260,7 @@ fn sampleBonusOrResidualToken(
     accepted_cap: usize,
     kd: usize,
     is_copy: bool,
+    copy_tok: u32,
     compact: *const dflash2_mod.Dflash2State.SampledDraftCompact,
     vocab: usize,
     seed: u64,
@@ -11208,10 +11276,22 @@ fn sampleBonusOrResidualToken(
 
     var dist = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dist);
-    if (accepted_cap < kd and !is_copy and compact.cand_probs.ctx != null) {
+    // Copy drafts are a point-mass draft law q = one_hot(copy_tok): residual max(0, p - q) zeroes `copy_tok`.
+    const copy_residual = accepted_cap < kd and is_copy;
+    if (copy_residual or (accepted_cap < kd and !is_copy and compact.cand_probs.ctx != null)) {
         var q_row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_row);
-        if (compact.cand_ids.ctx != null) {
+        if (copy_residual) {
+            var zeros_v = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(zeros_v);
+            try mlx.check(mlx.mlx_zeros(&zeros_v, &[_]c_int{ 1, vocab_i }, 2, .float32, s));
+            const copy_id_i32 = [_]i32{@intCast(copy_tok)};
+            const copy_idx = mlx.mlx_array_new_data(&copy_id_i32, &[_]c_int{ 1, 1 }, 2, .int32);
+            defer _ = mlx.mlx_array_free(copy_idx);
+            const one_f = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(one_f);
+            try mlx.check(mlx.mlx_put_along_axis(&q_row, zeros_v, copy_idx, one_f, -1, s));
+        } else if (compact.cand_ids.ctx != null) {
             const csh = mlx.getShape(compact.cand_ids);
             var cid_sl = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(cid_sl);
@@ -11233,8 +11313,8 @@ fn sampleBonusOrResidualToken(
 
         const zero_f = mlx.mlx_array_new_float(0.0);
         defer _ = mlx.mlx_array_free(zero_f);
-        const eps_f = mlx.mlx_array_new_float(1e-6);
-        defer _ = mlx.mlx_array_free(eps_f);
+        const denom_one = mlx.mlx_array_new_float(1.0);
+        defer _ = mlx.mlx_array_free(denom_one);
 
         var raw_diff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(raw_diff);
@@ -11250,11 +11330,19 @@ fn sampleBonusOrResidualToken(
 
         var valid = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(valid);
-        try mlx.check(mlx.mlx_greater(&valid, sum_diff, eps_f, s));
+        var positive = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(positive);
+        var finite = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(finite);
+        try mlx.check(mlx.mlx_greater(&positive, sum_diff, zero_f, s));
+        try mlx.check(mlx.mlx_isfinite(&finite, sum_diff, s));
+        try mlx.check(mlx.mlx_logical_and(&valid, positive, finite, s));
 
         var denom = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(denom);
-        try mlx.check(mlx.mlx_maximum(&denom, sum_diff, eps_f, s));
+        // Normalize by the actual residual mass, even below 1e-6. Use a safe denominator only
+        // for invalid residuals, whose result is discarded in favor of r_row below.
+        try mlx.check(mlx.mlx_where(&denom, valid, sum_diff, denom_one, s));
 
         var norm_diff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(norm_diff);
@@ -11474,6 +11562,7 @@ fn draftStepSampledSolo(
             accepted_cap,
             kd,
             is_copy,
+            if (accepted_cap < kd) round_tokens[1 + accepted_cap] else 0,
             &compact,
             @intCast(c.vocab_size),
             seed,
@@ -11697,6 +11786,7 @@ pub fn draftStepGroup(
     var caches: [max_group_lanes]abi.Handle = undefined;
     var sms: [max_group_lanes]abi.Array = undefined;
     var trees: [max_group_lanes]TreeSpec = undefined;
+    var used_copy: [max_group_lanes]bool = @splat(false);
     var caps: [max_group_lanes]VerifyCapture = undefined;
     var cap_inited: [max_group_lanes]bool = @splat(false);
     var streams: [max_group_lanes]Array = @splat(.{ .ctx = null });
@@ -11734,6 +11824,7 @@ pub fn draftStepGroup(
                 if (std.mem.indexOfScalar(u32, stops, tok) != null) break;
             }
             trees[k] = TreeSpec.initLinear(round_toks[0 .. 1 + produced_n]);
+            used_copy[k] = true;
         } else {
             const cap_k: usize = @min(@as(usize, f.accept_cap), max_drafts_grp);
             if (cap_k > 0 and ds.absLen() == p0s[k]) {
@@ -11891,6 +11982,7 @@ pub fn draftStepGroup(
             .verify_cap = caps[k],
             .cache = caches[k],
             .cache_ops = base_cops,
+            .used_copy_drafts = used_copy[k],
         };
         streams[k] = .{ .ctx = null };
         cap_inited[k] = false;
@@ -12546,7 +12638,7 @@ pub fn draftFinishGroup(
 ) !void {
     const n_lanes = accepted.len;
     if (n_lanes == 1) {
-        if (groupGdnBatCacheEnabled()) invalidateAllBatLayers(&m.gdn_scratch, m.layers);
+        if (gdnBatCacheAnyEnabled()) invalidateAllBatLayers(&m.gdn_scratch, m.layers);
         return draftFinish(m, mw, trunk_slots[0], mtp_slots[0], accepted[0], &outs[0]);
     }
 
@@ -14588,8 +14680,10 @@ fn prewarmMtpPrefill(s: Stream) !void {
     const rp_x = try zeroArrMtp(&[_]c_int{ 1, 2, 64, 256 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(rp_x);
     var rp_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(rp_out);
-    try mlx.check(mlx.mlx_fast_rope(&rp_out, rp_x, 64, false, .{ .value = 10000000.0, .has_value = true }, 1.0, 0, .{ .ctx = null }, s));
+    {
+        errdefer _ = mlx.mlx_array_free(rp_out);
+        try mlx.check(mlx.mlx_fast_rope(&rp_out, rp_x, 64, false, .{ .value = 10000000.0, .has_value = true }, 1.0, 0, .{ .ctx = null }, s));
+    }
     ev_buf[ev_n] = rp_out;
     ev_n += 1;
 
@@ -14995,6 +15089,169 @@ pub fn prewarmVerifyDecodeIfEnabled(m: *const load_mod.LoadedModel, s: Stream) v
     prewarmVerifyDecode(m, max_w, s) catch |e| {
         log.warn("[qwen4_hint8] MTP verify decode prewarm failed: {s}\n", .{@errorName(e)});
     };
+}
+
+/// Focused copy-draft regression coverage, exposed for the dedicated GPU test filter.
+pub fn runCopyDraftResidualRegression(st: Stream) !void {
+    try runSmallPositiveResidualRegression(st);
+    const vocab: usize = 64;
+    const drafts = [_]u32{ 3, 11 };
+    const rows = drafts.len + 1;
+    const target_accept = [_]f32{ 0.5, 0.5 };
+    const compact: dflash2_mod.Dflash2State.SampledDraftCompact = .{};
+    const no_mask: abi.Array = .{ .ctx = null };
+
+    // Every row has exactly two tokens with positive mass. Different draft tokens
+    // at the two positions catch using the first token for a later rejection.
+    var logits_host: [rows * vocab]f32 = @splat(-std.math.inf(f32));
+    var probs_host: [rows * vocab]f32 = @splat(0.0);
+    for (0..rows) |row| {
+        for (drafts) |tok| {
+            logits_host[row * vocab + tok] = 0.0;
+            probs_host[row * vocab + tok] = 0.5;
+        }
+    }
+    const shape = [_]c_int{ @intCast(rows), @intCast(vocab) };
+    const logits = mlx.mlx_array_new_data(&logits_host, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const target_p = mlx.mlx_array_new_data(&probs_host, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(target_p);
+
+    // top_k=0 must use the full-vocabulary Metal draw; top_k=2 must use
+    // the sharded top-k search and host draw. Assert dispatch explicitly.
+    for ([_]u32{ 0, 2 }) |top_k| {
+        var state = try fastSampleVerifySearch(logits, no_mask, 1.0, top_k, 1.0, 0.0, &drafts, st);
+        defer state.deinit();
+        try std.testing.expectEqual(top_k != 0, state.is_topk);
+        try mlx.check(mlx.mlx_array_eval(state.accept_p));
+        const accept_p = mlx.mlx_array_data_float32(state.accept_p) orelse return error.MtpVerifyUnreadable;
+        for (target_accept, 0..) |p, row| {
+            try std.testing.expectApproxEqAbs(p, accept_p[row], 1e-6);
+        }
+
+        var rejection_counts: [drafts.len]usize = @splat(0);
+        var bonus_count: usize = 0;
+        for (0..rows) |accepted| {
+            const rejecting = accepted < drafts.len;
+            const copy_tok = if (rejecting) drafts[accepted] else drafts[drafts.len - 1];
+            var found_seed = false;
+            for (0..256) |seed_idx| {
+                const seed: u64 = @intCast(seed_idx);
+                if (decideSampledAcceptPrefix(drafts.len, @intCast(drafts.len), &target_accept, compact.chosen_q[0..drafts.len], true, seed) != accepted) continue;
+
+                // Select a witness where drawing p would return the copy token.
+                // Thus the pre-fix implementation deterministically fails, without
+                // a statistical frequency assertion or relying on a lucky seed.
+                const plain_fast = try fastSampleVerifyDrawRow(&state, accepted, 0, null, null, seed, st);
+                if (plain_fast != copy_tok) continue;
+                const plain_slow = try sampleBonusOrResidualToken(target_p, accepted, drafts.len, false, copy_tok, &compact, vocab, seed, st);
+                if (plain_slow != copy_tok) continue;
+
+                const fast = try fastSampleVerifySolo(logits, no_mask, 1.0, top_k, 1.0, 0.0, &drafts, @intCast(drafts.len), true, &compact, seed, st);
+                const fast_repeat = try fastSampleVerifySolo(logits, no_mask, 1.0, top_k, 1.0, 0.0, &drafts, @intCast(drafts.len), true, &compact, seed, st);
+                const slow = try sampleBonusOrResidualToken(target_p, accepted, drafts.len, true, copy_tok, &compact, vocab, seed, st);
+                const slow_repeat = try sampleBonusOrResidualToken(target_p, accepted, drafts.len, true, copy_tok, &compact, vocab, seed, st);
+
+                std.debug.print("[copy-residual] top_k={d} accepted={d} seed={d}\n", .{ top_k, accepted, seed });
+                try std.testing.expectEqual(accepted, fast.accepted_cap);
+                try std.testing.expectEqual(fast.accepted_cap, fast_repeat.accepted_cap);
+                try std.testing.expectEqual(fast.bonus_tok, fast_repeat.bonus_tok);
+                try std.testing.expectEqual(slow, slow_repeat);
+                if (rejecting) {
+                    // max(0, p - one_hot(copy_tok)) has only the other token
+                    // in its support, even though p(copy_tok) is nonzero.
+                    const other_tok = drafts[1 - accepted];
+                    try std.testing.expectEqual(other_tok, fast.bonus_tok);
+                    try std.testing.expectEqual(other_tok, slow);
+                    rejection_counts[accepted] += 1;
+                } else {
+                    // No rejection: the ordinary bonus draw may return the last
+                    // copied token. Applying a copy residual here would forbid it.
+                    try std.testing.expectEqual(plain_fast, fast.bonus_tok);
+                    try std.testing.expectEqual(plain_slow, slow);
+                    bonus_count += 1;
+                }
+                found_seed = true;
+                break;
+            }
+            try std.testing.expect(found_seed);
+        }
+        for (rejection_counts) |count| try std.testing.expect(count > 0);
+        try std.testing.expect(bonus_count > 0);
+    }
+}
+
+/// Direct conditional draws avoid searching for the extremely rare rejection of a near-certain copy.
+/// Also covers the shared generic residual modes and the exactly-zero fallback.
+pub fn runSmallPositiveResidualRegression(st: Stream) !void {
+    const vocab: usize = 64;
+    const copy_tok: u32 = 3;
+    const other_tok: u32 = 11;
+    const draft = [_]u32{copy_tok};
+    const no_mask: abi.Array = .{ .ctx = null };
+    const copy_ids_host = [_]i32{@intCast(copy_tok)};
+    const copy_q_host = [_]f32{1.0};
+    const copy_ids = mlx.mlx_array_new_data(&copy_ids_host, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(copy_ids);
+    const copy_q = mlx.mlx_array_new_data(&copy_q_host, &[_]c_int{ 1, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(copy_q);
+    // K=2 deliberately bypasses the copy-specific Metal branch, retaining positive residual
+    // on a candidate even when p(copy) rounds to 1 and 1 - sum(p(candidates)) rounds to zero.
+    const generic_ids_host = [_]i32{ @intCast(copy_tok), @intCast(other_tok) };
+    const generic_q_host = [_]f32{ 1.0, 0.0 };
+    const generic_ids = mlx.mlx_array_new_data(&generic_ids_host, &[_]c_int{ 1, 2 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(generic_ids);
+    const generic_q = mlx.mlx_array_new_data(&generic_q_host, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(generic_q);
+    var full_q_host: [vocab]f32 = @splat(0.0);
+    full_q_host[copy_tok] = 1.0;
+    const full_q = mlx.mlx_array_new_data(&full_q_host, &[_]c_int{ 1, @intCast(vocab) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(full_q);
+    // Borrowed fixtures: the array handles above own their lifetimes.
+    const compact_full: dflash2_mod.Dflash2State.SampledDraftCompact = .{ .cand_probs = full_q };
+    const compact_generic: dflash2_mod.Dflash2State.SampledDraftCompact = .{ .cand_ids = generic_ids, .cand_probs = generic_q };
+    const compact_copy: dflash2_mod.Dflash2State.SampledDraftCompact = .{};
+
+    for ([_]f32{ 0x1p-21, 0x1p-30, 0.0 }) |mass| {
+        var logits_host: [vocab]f32 = @splat(-std.math.inf(f32));
+        var probs_host: [vocab]f32 = @splat(0.0);
+        probs_host[copy_tok] = 1.0 - mass;
+        probs_host[other_tok] = mass;
+        logits_host[copy_tok] = @log(probs_host[copy_tok]);
+        if (mass > 0.0) logits_host[other_tok] = @log(mass);
+        const logits = mlx.mlx_array_new_data(&logits_host, &[_]c_int{ 1, @intCast(vocab) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+        const target_p = mlx.mlx_array_new_data(&probs_host, &[_]c_int{ 1, @intCast(vocab) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(target_p);
+        const expected = if (mass > 0.0) other_tok else copy_tok;
+
+        for ([_]u32{ 0, 2 }) |top_k| {
+            var state = try fastSampleVerifySearch(logits, no_mask, 1.0, top_k, 1.0, 0.0, &draft, st);
+            defer state.deinit();
+            try std.testing.expectEqual(top_k != 0, state.is_topk);
+            if (mass == 0x1p-30) {
+                try mlx.check(mlx.mlx_array_eval(state.accept_p));
+                const ap = mlx.mlx_array_data_float32(state.accept_p) orelse return error.MtpVerifyUnreadable;
+                try std.testing.expectEqual(@as(f32, 1.0), ap[0]);
+            }
+            for ([_]u64{ 0, 17 }) |seed| {
+                const copy_draw = try fastSampleVerifyDrawRow(&state, 0, 1, copy_ids, copy_q, seed, st);
+                const generic_draw = try fastSampleVerifyDrawRow(&state, 0, 1, generic_ids, generic_q, seed, st);
+                const full_draw = try fastSampleVerifyDrawRow(&state, 0, 2, null, full_q, seed, st);
+                try std.testing.expectEqual(expected, copy_draw);
+                try std.testing.expectEqual(expected, generic_draw);
+                try std.testing.expectEqual(expected, full_draw);
+            }
+        }
+        for ([_]u64{ 0, 17 }) |seed| {
+            const copy_draw = try sampleBonusOrResidualToken(target_p, 0, 1, true, copy_tok, &compact_copy, vocab, seed, st);
+            const generic_draw = try sampleBonusOrResidualToken(target_p, 0, 1, false, copy_tok, &compact_generic, vocab, seed, st);
+            const full_draw = try sampleBonusOrResidualToken(target_p, 0, 1, false, copy_tok, &compact_full, vocab, seed, st);
+            try std.testing.expectEqual(expected, copy_draw);
+            try std.testing.expectEqual(expected, generic_draw);
+            try std.testing.expectEqual(expected, full_draw);
+        }
+    }
 }
 
 /// Wave 5C parity helper verifying:

@@ -213,14 +213,16 @@ pub const QsaSlotLayer = struct {
                         _ = mlx.mlx_array_free(pq[0]);
                         _ = mlx.mlx_array_free(pq[1]);
                     }
+                    // Run both fallible updates before transferring ownership into `qbuf`/`sbuf` so no
+                    // handle is ever covered by two active errdefers (double free on the second `try`).
                     var qb_c = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(qb_c);
                     var sb_c = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(sb_c);
                     try mlx.check(mlx.mlx_slice_update(&qb_c, qbuf, pq[0], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, cur_nb, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice_update(&sb_c, sbuf, pq[1], &[_]c_int{0}, 1, &[_]c_int{cur_nb}, 1, &st1, 1, s));
                     _ = mlx.mlx_array_free(qbuf);
                     qbuf = qb_c;
-                    try mlx.check(mlx.mlx_slice_update(&sb_c, sbuf, pq[1], &[_]c_int{0}, 1, &[_]c_int{cur_nb}, 1, &st1, 1, s));
                     _ = mlx.mlx_array_free(sbuf);
                     sbuf = sb_c;
                 }
@@ -270,9 +272,9 @@ pub const QsaSlotLayer = struct {
                     var n_sc = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(n_sc);
                     try mlx.check(mlx.mlx_slice_update(&n_qc, n_qb, o_qsl, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, self.pooled_len, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice_update(&n_sc, n_sb, o_ssl, &[_]c_int{0}, 1, &[_]c_int{self.pooled_len}, 1, &st1, 1, s));
                     _ = mlx.mlx_array_free(n_qb);
                     n_qb = n_qc;
-                    try mlx.check(mlx.mlx_slice_update(&n_sc, n_sb, o_ssl, &[_]c_int{0}, 1, &[_]c_int{self.pooled_len}, 1, &st1, 1, s));
                     _ = mlx.mlx_array_free(n_sb);
                     n_sb = n_sc;
                 }
@@ -287,11 +289,15 @@ pub const QsaSlotLayer = struct {
         }
         cmm.freeArr(&self.pooled);
 
-        var upd = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(upd);
-        try mlx.check(mlx.mlx_slice_update(&upd, self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
-        _ = mlx.mlx_array_free(self.pooled_buf);
-        self.pooled_buf = upd;
+        {
+            // Scoped so `upd`'s errdefer ends once ownership moves into `self.pooled_buf`
+            // (later fallible calls must not free the handle `self` now owns).
+            var upd = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd);
+            try mlx.check(mlx.mlx_slice_update(&upd, self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+            _ = mlx.mlx_array_free(self.pooled_buf);
+            self.pooled_buf = upd;
+        }
         if (cache_q and self.pooled_q_buf.ctx != null and self.pooled_s_buf.ctx != null) {
             var owned_q: Array = .{ .ctx = null };
             var owned_s: Array = .{ .ctx = null };
@@ -319,9 +325,9 @@ pub const QsaSlotLayer = struct {
             var supd = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(supd);
             try mlx.check(mlx.mlx_slice_update(&qupd, self.pooled_q_buf, q_add, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ 1, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+            try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
             _ = mlx.mlx_array_free(self.pooled_q_buf);
             self.pooled_q_buf = qupd;
-            try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
             _ = mlx.mlx_array_free(self.pooled_s_buf);
             self.pooled_s_buf = supd;
         }
@@ -945,11 +951,15 @@ fn poolAndUpdateQsaTail(
         var blk_sl = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_sl);
         try mlx.check(mlx.mlx_slice(&blk_sl, full_k, &[_]c_int{ 0, (n_new - 1) * ratio, 0 }, 3, &[_]c_int{ batch, n_new * ratio, idx_hd }, 3, &st3, 3, s));
-        var blk_own = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(blk_own);
-        try mlx.check(mlx.mlx_contiguous(&blk_own, blk_sl, true, s));
-        cmm.freeArr(&qsa.prev_block_raw);
-        qsa.prev_block_raw = blk_own;
+        {
+            // Scoped so `blk_own`'s errdefer ends once `qsa.prev_block_raw` owns it (the `rem > 0`
+            // tail slice below is fallible and must not free the handle `qsa` now owns).
+            var blk_own = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(blk_own);
+            try mlx.check(mlx.mlx_contiguous(&blk_own, blk_sl, true, s));
+            cmm.freeArr(&qsa.prev_block_raw);
+            qsa.prev_block_raw = blk_own;
+        }
     }
 
     if (rem > 0) {
@@ -1041,6 +1051,23 @@ pub fn qsaUpdateAndSelectWithStart(
     };
     try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
 
+    // Reject an unrecoverable pooled rewind before invalidating any cached state, including kv_preq.
+    const rewind_in_pending = qsa.pending_k_len > 0 and
+        qsa.pending_k_toks == @as(c_int, @intCast(qsa.pending_k_len)) and
+        offset >= qsa.hist_len - qsa.pending_k_toks;
+    if (offset > 0 and offset < qsa.hist_len and !rewind_in_pending) {
+        const keep_nb = @divTrunc(offset, ratio);
+        const cur_nb = qsa.pooledCount();
+        if (@rem(offset, ratio) > 0 and keep_nb < cur_nb and !(cur_nb - keep_nb == 1 and qsa.prev_block_raw.ctx != null)) {
+            return error.QsaRewindUnrecoverable;
+        }
+    }
+
+    // Multi-chunk prefill KV INT8 cache (`kv_preq`) is reused by TurboNAX iff `kv_preq.kv_len == offset`; it
+    // covers tokens `[0, kv_len)`. Any rewind (or snapshot-restored state with `kv_len > offset`) means the
+    // cached quantized K/V may describe tokens that are about to be overwritten, so drop it.
+    if (offset < qsa.hist_len or qsa.kv_preq.kv_len > offset) qsa.kv_preq.deinit();
+
     // Guard against external position rewind (e.g. PLD draft rejection) so QSA pooled/tail stays aligned with `offset`.
     if (offset < qsa.hist_len) {
         if (offset <= 0) {
@@ -1056,14 +1083,19 @@ pub fn qsaUpdateAndSelectWithStart(
             qsa.pending_k_toks = @intCast(keep);
             qsa.hist_len = offset;
         } else {
+            const keep_nb = @divTrunc(offset, ratio);
+            const keep_rem = @rem(offset, ratio);
+            const cur_nb: c_int = qsa.pooledCount();
+            // Raw (unpooled) indexer keys of block `keep_nb` are needed to rebuild `raw_tail` when the rewind
+            // lands mid-block inside already-pooled history. They are only retained for the last pooled block
+            // (`prev_block_raw`); the KV cache holds attention K (k_norm+RoPE of `k_proj`), not the raw indexer
+            // key head of `idx_qk`, so they cannot be recovered from it. Fail before mutating any state rather
+            // than silently misaligning every later pooled block (`hist_len = offset` with a missing tail).
             if (qsa.pending_k_len > 0) {
                 for (qsa.pending_k[0..qsa.pending_k_len]) |*pk| cmm.freeArr(pk);
                 qsa.pending_k_len = 0;
                 qsa.pending_k_toks = 0;
             }
-            const keep_nb = @divTrunc(offset, ratio);
-            const keep_rem = @rem(offset, ratio);
-            const cur_nb: c_int = qsa.pooledCount();
             try qsa.truncatePooled(keep_nb, batch, idx_hd, s);
             if (keep_rem == 0) {
                 cmm.freeArr(&qsa.raw_tail);
@@ -1645,7 +1677,12 @@ pub fn forwardBatchedDecodeWithPrecomputed(
     const q_epi_stride = if (proj.j_all.ctx != null) proj.j_stride else h_count * 2 * hd;
 
     if (q_bat_rope.ctx != null and k_bat_rope.ctx != null and mlx.streamIsGpu(s) and tnx.nax()) {
-        const dense_limit: c_int = (@as(c_int, @intCast(c.indexer_budget)) + 1) * ratio;
+        // Same exact-dense threshold as single-slot `qsaUpdateAndSelectWithStart` (`kv <= budget + ratio - 1`,
+        // `indexer_budget` is in tokens), so batched lanes attend the identical token set as B=1 decode.
+        const budget_tok: c_int = @intCast(c.indexer_budget);
+        const dense_kv_limit: c_int = budget_tok + ratio - 1;
+        // Largest per-lane selected-block count under that threshold: `(dense_kv_limit) / ratio` (= budget / ratio).
+        const dense_kb_cap: c_int = @divTrunc(dense_kv_limit, ratio);
         var kv_views: [16]abi.KvView = @splat(.{});
         var kv_has_hist: [16]bool = @splat(false);
         defer for (0..b_cnt) |bi| {
@@ -1657,7 +1694,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
         for (0..b_cnt) |bi| {
             const off = offsets[bi];
             const hist_len: c_int = @intCast(cache_ops.len(caches[bi], layer));
-            if (off + 1 > dense_limit or hist_len != off) {
+            if (off + 1 > dense_kv_limit or hist_len != off) {
                 can_bat_dense = false;
                 break;
             }
@@ -1675,8 +1712,12 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                     break;
                 }
             }
-            const nb_hist = @divTrunc(hist_len, ratio);
-            max_nb = @max(max_nb, nb_hist);
+            // K34 `tree_mode == 0` attends `blocks[0..kb)` then the tail `[((p+1)/ratio)*ratio, p+1)` with
+            // `p = p0 = hist_len`. Selecting the `(hist_len+1)/ratio` complete blocks of the post-append sequence
+            // makes `blocks ++ tail == [0, hist_len]` exactly (incl. self) for every `hist_len`; `hist_len/ratio`
+            // dropped block `hist_len/ratio` (with self) whenever `(hist_len+1) % ratio == 0`.
+            const nb_sel = @divTrunc(hist_len + 1, ratio);
+            max_nb = @max(max_nb, nb_sel);
             tr_lanes[bi] = .{
                 .row_off = @intCast(bi),
                 .q_len = 1,
@@ -1684,13 +1725,13 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                 .hist_v = if (kv_has_hist[bi]) .{ .ctx = kv_views[bi].v.ctx } else null,
                 .kv_cap = if (kv_has_hist[bi]) @intCast(kv_views[bi].capacity) else 0,
                 .p0 = hist_len,
-                .kb = nb_hist,
+                .kb = nb_sel,
                 .nb_blk_limit = 0,
                 .tree_mode = false,
             };
         }
         const kb_stride: c_int = @max(@as(c_int, 1), max_nb);
-        if (can_bat_dense and kb_stride <= 516) {
+        if (can_bat_dense and kb_stride <= @min(dense_kb_cap, @as(c_int, 516))) {
             var seq_buf: [516]i32 = undefined;
             for (0..@intCast(kb_stride)) |sbi| seq_buf[sbi] = @intCast(sbi);
             const row_arr = mlx.mlx_array_new_data(&seq_buf, &[_]c_int{ 1, 1, kb_stride }, 3, .int32);
@@ -1836,6 +1877,46 @@ pub fn forwardWithRot(
     return forwardWithPreQuant(c, aw, qsa, x, x_rot_opt, null, null, cache_ops, cache, layer, offset, batch, seq_len, angles_opt, eps_arr_opt, s);
 }
 
+/// Materialize BF16 `q_rope [B, H, S, D]` from `q_proj` (split -> q_norm RMSNorm -> transpose -> RoPE at `offset`),
+/// mirroring the unfused path in `forwardWithPreQuant`. Used only when the prequantized-Q path (`attnPrefillQkvPrepQuant`)
+/// skipped BF16 `q_rope` and a downstream INT8 prequant entry refused, so fallbacks never receive a null array.
+fn materializeQRope(
+    c: *const cfg_mod.Config,
+    aw: *const FullAttnWeights,
+    q_proj: Array,
+    batch: c_int,
+    seq_len: c_int,
+    h_count: c_int,
+    hd: c_int,
+    rope_dims: c_int,
+    offset: c_int,
+    s: Stream,
+) !Array {
+    var queries = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(queries);
+    {
+        var qg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qg);
+        try mlx.check(mlx.mlx_reshape(&qg, q_proj, &[_]c_int{ batch, seq_len, h_count, hd * 2 }, 4, s));
+        var svec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(svec);
+        try mlx.check(mlx.mlx_split(&svec, qg, 2, -1, s));
+        try mlx.check(mlx.mlx_vector_array_get(&queries, svec, 0));
+    }
+    const q_normed = try cmm.rmsNorm(queries, aw.q_norm, c.rms_norm_eps, s);
+    defer _ = mlx.mlx_array_free(q_normed);
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var q_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_t);
+    try mlx.check(mlx.mlx_transpose_axes(&q_t, q_normed, &perm, 4, s));
+    const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
+    const none_freqs = mlx.mlx_array{ .ctx = null };
+    var q_r = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q_r);
+    try mlx.check(mlx.mlx_fast_rope(&q_r, q_t, rope_dims, false, rope_base, 1.0, offset, none_freqs, s));
+    return q_r;
+}
+
 fn slicePrequantQ(q_q: Array, q_s: Array, h_count: c_int, seq_len: c_int, hd: c_int, beg: c_int, end: c_int, s: Stream) !struct { q: Array, s: Array } {
     const sub_len = end - beg;
     const st4 = [_]c_int{ 1, 1, 1, 1 };
@@ -1932,11 +2013,14 @@ pub fn forwardWithPreQuant(
     var fused_prefill_qkv = false;
     if (batch == 1 and hd == 256 and seq_len > 32 and mlx.streamIsGpu(s)) {
         const use_qsa_i8_preq = qsa_blocks.ctx != null and qsaPrefillI8Enabled() and
-            sparse_len >= 32 and
+            sparse_len >= 32 and tnx.nax() and
             ratio == 4 and kv_h > 0 and @rem(h_count, kv_h) == 0 and
             @divExact(h_count, kv_h) <= 16 and mlx.mlx_array_dtype(q_proj) == .bfloat16 and
             mlx.mlx_array_dtype(k_proj) == .bfloat16 and mlx.mlx_array_dtype(v_proj) == .bfloat16;
+        const proj_dt = mlx.mlx_array_dtype(q_proj);
         const use_dense_i8_preq = qsa_blocks.ctx == null and seq_len >= 4096 and offset >= 0 and
+            tnx.nax() and (proj_dt == .bfloat16 or proj_dt == .float16) and
+            mlx.mlx_array_dtype(k_proj) == proj_dt and mlx.mlx_array_dtype(v_proj) == proj_dt and
             kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and
             attnDenseInt8Gqa8Enabled();
         if (attnPrefillFusedQkEnabled() and attnK26QuantEnabled() and (use_qsa_i8_preq or use_dense_i8_preq)) {
@@ -2094,6 +2178,7 @@ pub fn forwardWithPreQuant(
             try mlx.check(mlx.mlx_concatenate_axis(&attn_out, cvec, 2, s));
         } else if (seq_len <= 8) {
             qsa.kv_preq.deinit();
+            if (q_rope.ctx == null) q_rope = try materializeQRope(c, aw, q_proj, batch, seq_len, h_count, hd, rope_dims, offset, s);
             attn_out = try tnx.qsa.qsaGatherSdpaDecode(q_rope, full_k, full_v, qsa_blocks, kv, ratio, attn_scale, s);
         } else if (seq_len >= 32 and qsaPrefillI8Enabled()) {
             attn_out = if (prequant_q)
@@ -2102,6 +2187,7 @@ pub fn forwardWithPreQuant(
                 try tnx.qsa.qsaGatherSdpaPrefillI8Cached(q_rope, full_k, full_v, qsa_blocks, offset, ratio, attn_scale, &qsa.kv_preq, s);
         } else {
             qsa.kv_preq.deinit();
+            if (q_rope.ctx == null) q_rope = try materializeQRope(c, aw, q_proj, batch, seq_len, h_count, hd, rope_dims, offset, s);
             attn_out = try tnx.qsa.qsaGatherSdpaPrefill(q_rope, full_k, full_v, qsa_blocks, offset, ratio, attn_scale, s);
         }
     } else if (is_prefill) {
@@ -2114,6 +2200,11 @@ pub fn forwardWithPreQuant(
                     try tnx.qsa.denseCausalSdpaPrefillI8(q_rope, full_k, full_v, offset, attn_scale, s))
             else
                 null;
+            if (dense_i8_opt == null and q_rope.ctx == null) {
+                // Prequant path never materialized BF16 `q_rope`; the K27 prequant entry refused (e.g. KV view
+                // dtype/shape), so build `q_rope` for the generic fallbacks instead of passing a null array.
+                q_rope = try materializeQRope(c, aw, q_proj, batch, seq_len, h_count, hd, rope_dims, offset, s);
+            }
             if (dense_i8_opt) |dense_i8| {
                 attn_out = dense_i8;
             } else if (try kit.blocks.attention.nax_attention.attention256Int8(s, q_rope, full_k, full_v, attn_scale)) |nax_i8| {
@@ -2135,6 +2226,8 @@ pub fn forwardWithPreQuant(
             try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpa.sdpaForceFused(q_rope, full_k), s));
         }
     } else {
+        // Single-token dense decode: drop any multi-chunk prefill KV INT8 cache (matches sparse decode).
+        qsa.kv_preq.deinit();
         attn_out = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
     }

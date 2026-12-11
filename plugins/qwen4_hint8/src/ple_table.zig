@@ -1052,11 +1052,15 @@ pub const PleGatherPool = struct {
     }
 
     pub fn acquireMmapSlot(self: *PleGatherPool, need_bytes: usize) !*PleMmapSlot {
-        _ = std.c.pthread_mutex_lock(&self.exec_mu);
-        errdefer _ = std.c.pthread_mutex_unlock(&self.exec_mu);
-        const slot = self.slots[self.next_slot];
-        self.next_slot ^= 1;
-        _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+        // Pick the slot under `exec_mu`, unlocking exactly once (the old function-scope errdefer stayed
+        // armed after the explicit unlock, so a failing `waitAndAcquire` double-unlocked the mutex).
+        const slot = blk: {
+            _ = std.c.pthread_mutex_lock(&self.exec_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+            const picked = self.slots[self.next_slot];
+            self.next_slot ^= 1;
+            break :blk picked;
+        };
         try slot.waitAndAcquire(need_bytes);
         return slot;
     }

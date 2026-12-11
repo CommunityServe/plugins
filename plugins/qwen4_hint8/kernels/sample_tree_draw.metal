@@ -50,64 +50,72 @@ threadgroup float sh_target_mass;
 threadgroup int sh_cands[K];
 threadgroup uint sh_excl;
 threadgroup uint sh_use_res2;
+threadgroup uint sh_copy_residual;
 
 if (tid == 0u) {
     sh_done = 0;
     sh_excl = 0u;
     sh_use_res2 = 0u;
+    sh_copy_residual = 0u;
     const ulong seed = (ulong(SEEDS[1]) << 32) | ulong(SEEDS[0]);
     if constexpr (MODE == 0) {
         sh_target_mass = uniform01(seed, 5u) * kept_mass;
     } else if constexpr (MODE == 1) {
         sh_excl = 1u;
-        float p_cand[K];
-        float p_res[K];
-        float p_cand_sum = 0.0f;
-        float cand_res = 0.0f;
-        for (uint i = 0u; i < uint(K); ++i) {
-            const int cid = CANDS[i];
-            sh_cands[i] = cid;
-            bool dup = false;
-            if (cid >= 0) {
-                for (uint j = 0u; j < i; ++j) {
-                    if (sh_cands[j] == cid) { dup = true; break; }
-                }
-            }
-            const float pc = (cid >= 0 && !dup) ? admitted_prob(uint(cid)) : 0.0f;
-            const float qc = max(0.0f, CAND_Q[i]);
-            p_cand[i] = pc;
-            p_cand_sum += pc;
-            p_res[i] = max(0.0f, pc - qc);
-            cand_res += p_res[i];
-        }
-        float outside_mass = max(0.0f, 1.0f - p_cand_sum);
-        float z = cand_res + outside_mass;
-        if (z <= 1e-6f) {
-            // Degenerate zero-residual case (p <= q everywhere): fall back to target_p.
-            for (uint i = 0u; i < uint(K); ++i) p_res[i] = p_cand[i];
-            cand_res = p_cand_sum;
-            z = 1.0f;
-        }
-        const float u = uniform01(seed, 5u);
-        const float u_scaled = u * z;
-        if (u_scaled < cand_res || !(outside_mass > 1e-12f)) {
-            float acc = 0.0f;
-            const float target = (u_scaled < cand_res) ? u_scaled : (u * cand_res);
-            int last_pos = (cut_id >= 0 && cut_id < int(V)) ? cut_id : 0;
-            int chosen = -1;
-            for (uint i = 0u; i < uint(K); ++i) {
-                const float pr = p_res[i];
-                if (pr > 0.0f) {
-                    last_pos = sh_cands[i];
-                    acc += pr;
-                    if (acc >= target) { chosen = sh_cands[i]; break; }
-                }
-            }
-            if (chosen < 0) chosen = last_pos;
-            SELECTED[0] = chosen;
-            sh_done = 1;
+        if (K == 1 && CAND_Q[0] == 1.0f && CANDS[0] >= 0 && CANDS[0] < int(V)) {
+            // Point-mass copy draft: exclude it and sum the remaining unnormalized mass below.
+            // 1 - p(copy) can round to zero despite positive support elsewhere (e.g. 2^-30).
+            sh_cands[0] = CANDS[0];
+            sh_copy_residual = 1u;
+            sh_target_mass = uniform01(seed, 5u); // fraction; scaled after the existing reduction
         } else {
-            sh_target_mass = (u_scaled - cand_res) * kept_mass;
+            float p_res[K];
+            float p_cand_sum = 0.0f;
+            float cand_res = 0.0f;
+            for (uint i = 0u; i < uint(K); ++i) {
+                const int cid = CANDS[i];
+                sh_cands[i] = cid;
+                bool dup = false;
+                if (cid >= 0) {
+                    for (uint j = 0u; j < i; ++j) {
+                        if (sh_cands[j] == cid) { dup = true; break; }
+                    }
+                }
+                const float pc = (cid >= 0 && !dup) ? admitted_prob(uint(cid)) : 0.0f;
+                const float qc = max(0.0f, CAND_Q[i]);
+                p_cand_sum += pc;
+                p_res[i] = max(0.0f, pc - qc);
+                cand_res += p_res[i];
+            }
+            const float outside_mass = max(0.0f, 1.0f - p_cand_sum);
+            const float z = cand_res + outside_mass;
+            if (!(z > 0.0f) || !isfinite(z)) {
+                // Only a zero/non-finite residual falls back to the original target distribution.
+                sh_excl = 0u;
+                sh_target_mass = uniform01(seed, 5u) * kept_mass;
+            } else {
+                const float u = uniform01(seed, 5u);
+                const float u_scaled = u * z;
+                if (u_scaled < cand_res || !(outside_mass > 0.0f)) {
+                    float acc = 0.0f;
+                    const float target = (u_scaled < cand_res) ? u_scaled : (u * cand_res);
+                    int last_pos = (cut_id >= 0 && cut_id < int(V)) ? cut_id : 0;
+                    int chosen = -1;
+                    for (uint i = 0u; i < uint(K); ++i) {
+                        const float pr = p_res[i];
+                        if (pr > 0.0f) {
+                            last_pos = sh_cands[i];
+                            acc += pr;
+                            if (acc >= target) { chosen = sh_cands[i]; break; }
+                        }
+                    }
+                    if (chosen < 0) chosen = last_pos;
+                    SELECTED[0] = chosen;
+                    sh_done = 1;
+                } else {
+                    sh_target_mass = (u_scaled - cand_res) * kept_mass;
+                }
+            }
         }
     }
 }
@@ -144,7 +152,7 @@ if constexpr (MODE == 2) {
         for (uint s = 0u; s < 8u; ++s) z += tg_z[s];
         const ulong seed = (ulong(SEEDS[1]) << 32) | ulong(SEEDS[0]);
         const float u = uniform01(seed, 5u);
-        if (z <= 1e-6f) {
+        if (!(z > 0.0f) || !isfinite(z)) {
             sh_use_res2 = 0u;
             sh_target_mass = u * kept_mass;
         } else {
@@ -201,7 +209,19 @@ float sg_base = 0.0f;
 for (uint s = 0u; s < sg; ++s) sg_base += sg_sums[s];
 const float before = sg_base + sg_exc;
 const float after = before + my_sum;
-const float target = sh_target_mass;
+float target = sh_target_mass;
+if constexpr (MODE == 1 && K == 1) {
+    if (sh_copy_residual != 0u) {
+        float outside_sum = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) outside_sum += sg_sums[s];
+        if (!(outside_sum > 0.0f) || !isfinite(outside_sum)) {
+            // No valid conditional residual remains; the point-mass target fallback is the copy token.
+            if (tid == 0u) SELECTED[0] = sh_cands[0];
+            return;
+        }
+        target *= outside_sum;
+    }
+}
 
 threadgroup int tg_hit[256];
 tg_hit[tid] = -1;
