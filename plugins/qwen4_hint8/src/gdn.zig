@@ -500,6 +500,11 @@ pub const max_bat_cache_batch: usize = 16;
 /// Per-layer persistent batched GDN state cache for `forwardBatchedDecode`.
 /// Stores the pre-concatenated `[B, ...]` state outputs from step `t` alongside each slot's
 /// post-`set_state` `ctx` pointer so step `t+1` can reuse them zero-copy when slot handles match.
+/// Raw handle addresses can be recycled after a state is freed (ABA), so every event that may free a
+/// slot's state handle must clear the entry: per-layer plugin-side `set_state` paths call
+/// `GdnScratch.invalidateBatLayer`, and slot release / whole-model resets call
+/// `GdnScratch.invalidateBatCache`. Both bump `GdnScratch.bat_epoch`, which fillers snapshot
+/// before reading handles and re-check at commit so a concurrent invalidation is never overwritten.
 pub const BatchStateLayerCache = struct {
     conv_bat: Array = .{ .ctx = null },
     ssm_bat: Array = .{ .ctx = null },
@@ -527,6 +532,38 @@ pub const GdnScratch = struct {
     ssm_zero_init: Array = .{ .ctx = null },
     bat_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     bat_cache: [max_bat_cache_layers]BatchStateLayerCache = @splat(.{}),
+    /// Monotonic invalidation epoch (bumped under `bat_mu` by every invalidation).
+    bat_epoch: std.atomic.Value(u64) = .init(0),
+
+    /// Current invalidation epoch; snapshot before reading slot state handles for a cache fill.
+    pub fn batEpoch(self: *const GdnScratch) u64 {
+        return self.bat_epoch.load(.acquire);
+    }
+
+    /// Drops every cached batched GDN state entry (all layers) and bumps `bat_epoch`.
+    /// Safe to call unconditionally (cheap when the cache is empty or disabled); call on slot release
+    /// or whenever slot state handles may have been freed/replaced outside the per-layer paths.
+    pub fn invalidateBatCache(self: *GdnScratch) void {
+        var old_conv: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var old_ssm: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        {
+            _ = std.c.pthread_mutex_lock(&self.bat_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+            _ = self.bat_epoch.fetchAdd(1, .acq_rel);
+            for (&self.bat_cache, 0..) |*entry, li| {
+                old_conv[li] = entry.conv_bat;
+                old_ssm[li] = entry.ssm_bat;
+                entry.conv_bat = .{ .ctx = null };
+                entry.ssm_bat = .{ .ctx = null };
+                entry.conv_b = 0;
+                entry.ssm_b = 0;
+                entry.conv_ctxs = @splat(null);
+                entry.ssm_ctxs = @splat(null);
+            }
+        }
+        for (&old_conv) |*a| cmm.freeArr(a);
+        for (&old_ssm) |*a| cmm.freeArr(a);
+    }
 
     /// Drops any cached batched GDN state for `layer` (no-op if `layer >= bat_cache.len`).
     pub fn invalidateBatLayer(self: *GdnScratch, layer: u32) void {
@@ -536,6 +573,7 @@ pub const GdnScratch = struct {
         {
             _ = std.c.pthread_mutex_lock(&self.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+            _ = self.bat_epoch.fetchAdd(1, .acq_rel);
             const entry = &self.bat_cache[@intCast(layer)];
             if (entry.conv_b == 0 and entry.ssm_b == 0 and entry.conv_bat.ctx == null and entry.ssm_bat.ctx == null) return;
             old_conv = entry.conv_bat;
@@ -664,10 +702,14 @@ pub fn ensureScratch(c: *const cfg_mod.Config, sc: *GdnScratch, s: Stream) !void
     errdefer cmm.freeArr(&sc.q_scale);
     sc.k_scale = try cmm.scalarOf(1.0 / @sqrt(dk_f), .bfloat16, s);
     errdefer cmm.freeArr(&sc.k_scale);
-    var ones = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ones);
-    try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{@intCast(c.linear_key_head_dim)}, 1, .bfloat16, s));
-    sc.ones_dk = ones;
+    // Each local's errdefer is scoped to its block so ownership transfers into `sc` exactly once
+    // (an outer-scope errdefer on the local would double-free alongside the `sc.*` errdefer).
+    sc.ones_dk = blk_ones: {
+        var ones = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ones);
+        try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{@intCast(c.linear_key_head_dim)}, 1, .bfloat16, s));
+        break :blk_ones ones;
+    };
     errdefer cmm.freeArr(&sc.ones_dk);
 
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -678,18 +720,22 @@ pub fn ensureScratch(c: *const cfg_mod.Config, sc: *GdnScratch, s: Stream) !void
     const nkeep: c_int = @max(@as(c_int, 1), @as(c_int, @intCast(c.linear_conv_kernel_dim)) - 1);
     const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
 
-    var cz = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(cz);
-    try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
-    try mlx.check(mlx.mlx_array_eval(cz));
-    sc.conv_zero_init = cz;
+    sc.conv_zero_init = blk_cz: {
+        var cz = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cz);
+        try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(cz));
+        break :blk_cz cz;
+    };
     errdefer cmm.freeArr(&sc.conv_zero_init);
 
-    var sz = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(sz);
-    try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
-    try mlx.check(mlx.mlx_array_eval(sz));
-    sc.ssm_zero_init = sz;
+    sc.ssm_zero_init = blk_sz: {
+        var sz = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sz);
+        try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+        try mlx.check(mlx.mlx_array_eval(sz));
+        break :blk_sz sz;
+    };
     errdefer cmm.freeArr(&sc.ssm_zero_init);
 
     sc.eps_arr = mlx.mlx_array_new_float(c.rms_norm_eps);
@@ -912,6 +958,9 @@ pub fn forwardBatchedDecode(
         return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
     }
     try ensureScratch(c, sc, s);
+    // A partial set_state failure (some slots' handles replaced/freed) must drop this layer's batched
+    // cache entry so a recycled handle address can never produce a stale hit (ABA).
+    errdefer sc.invalidateBatLayer(layer);
 
     const hk: c_int = @intCast(c.linear_num_key_heads);
     const hv: c_int = @intCast(c.linear_num_value_heads);
@@ -929,9 +978,13 @@ pub fn forwardBatchedDecode(
         gw.joined_qkvz != null and
         gw.joined_ab != null and gw.joined_ab.? == .bf16 and
         nkeep == 3 and dv == 128 and dk == 128 and @rem(hv, 2) == 0 and hv >= 2 and
+        hk >= 1 and @rem(hv, hk) == 0 and (@divTrunc(hv, hk) == 1 or @rem(@divTrunc(hv, hk), 2) == 0) and
         @rem(conv_dim, 4) == 0 and @rem(conv_dim + value_dim, 4) == 0 and
         mlx.streamIsGpu(s) and
         mlx.mlx_array_dtype(x) == .bfloat16 and
+        mlx.mlx_array_dtype(gw.conv1d_w) == .bfloat16 and
+        mlx.mlx_array_dtype(a_log_w) == .bfloat16 and
+        mlx.mlx_array_dtype(gw.dt_bias) == .bfloat16 and
         h8l.preRotatedEligible(&gw.out_proj, b_c, s) and
         (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&gw.out_proj, b_c) == .bfloat16);
     if (can_1disp_bat) {
@@ -1035,7 +1088,9 @@ pub fn forwardBatchedDecode(
         }
 
         const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, b_c);
-        var rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchWithFinalState(
+        // STATE_OUT==1 batched decode: bit-identical x_rot/conv_out/state_out to the STATE_OUT==2
+        // WithFinalState variant, without allocating/writing the unused k/v/gb/conv_input replay tensors.
+        var rec = try tnx.qwen4.epilogue.gdnDecodeBatchSingleDispatch(
             j_all,
             x,
             gw.joined_ab.?.bf16,
@@ -1061,6 +1116,9 @@ pub fn forwardBatchedDecode(
 
         const st3_1 = [_]c_int{ 1, 1, 1 };
         const st4_1 = [_]c_int{ 1, 1, 1, 1 };
+        // Snapshot before slot handles are replaced/read: a concurrent invalidation between here and the
+        // commit below means the captured handle addresses may already be freed (ABA), so skip the fill.
+        const bat_epoch_snap: u64 = if (use_bat_cache) sc.batEpoch() else 0;
         for (0..b_cnt) |bi| {
             const b_idx: c_int = @intCast(bi);
             var cs_sl = mlx.mlx_array_new();
@@ -1101,6 +1159,10 @@ pub fn forwardBatchedDecode(
                 _ = std.c.pthread_mutex_lock(&sc.bat_mu);
                 defer _ = std.c.pthread_mutex_unlock(&sc.bat_mu);
                 const entry = &sc.bat_cache[@intCast(layer)];
+                if (sc.bat_epoch.load(.acquire) != bat_epoch_snap) {
+                    conv_ok = false;
+                    ssm_ok = false;
+                }
                 old_conv = entry.conv_bat;
                 if (conv_ok) {
                     entry.conv_bat = cloned_conv;
@@ -1126,9 +1188,12 @@ pub fn forwardBatchedDecode(
             }
             cmm.freeArr(&old_conv);
             cmm.freeArr(&old_ssm);
+            // Non-null only when the epoch check rejected the fill (otherwise ownership moved into `entry`).
+            cmm.freeArr(&cloned_conv);
+            cmm.freeArr(&cloned_ssm);
         }
         if (!g_gdn_bat_1disp_logged.swap(true, .monotonic)) {
-            kit.log.info("[qwen4_hint8] engaged gdnVerifyTreeBatchSingleDispatchWithFinalState in forwardBatchedDecode (B={d})\n", .{b_cnt});
+            kit.log.info("[qwen4_hint8] engaged gdnDecodeBatchSingleDispatch in forwardBatchedDecode (B={d})\n", .{b_cnt});
         }
         return try h8l.matmulWithPreRotated(rec.x_rot, &gw.out_proj, 1, b_c, .bfloat16, s);
     }
@@ -1532,6 +1597,9 @@ pub fn forwardWithPreQuant(
     s: Stream,
 ) !Array {
     try ensureScratch(c, sc, s);
+    // Any error after a partial `set_state` (e.g. conv saved, ssm save failed) leaves replaced/freed slot
+    // handles behind; drop this layer's batched cache entry so a recycled handle address can't hit (ABA).
+    errdefer sc.invalidateBatLayer(layer);
 
     const hk: c_int = @intCast(c.linear_num_key_heads);
     const hv: c_int = @intCast(c.linear_num_value_heads);
@@ -2184,4 +2252,33 @@ test "qwen4_hint8: GdnScratch zero-init bat_cache, invalidateBatLayer, and deini
     // Out-of-bounds layer index must be a safe no-op.
     sc.invalidateBatLayer(@intCast(max_bat_cache_layers));
     sc.invalidateBatLayer(999);
+}
+
+test "qwen4_hint8: GdnScratch invalidateBatCache clears every layer and bumps bat_epoch" {
+    var sc: GdnScratch = .{};
+    defer sc.deinit();
+
+    const e0 = sc.batEpoch();
+    var dummy: [2]u8 = .{ 0, 0 };
+    for ([_]usize{ 0, 17, max_bat_cache_layers - 1 }) |li| {
+        sc.bat_cache[li].conv_b = 2;
+        sc.bat_cache[li].ssm_b = 2;
+        sc.bat_cache[li].conv_ctxs[0] = @ptrCast(&dummy[0]);
+        sc.bat_cache[li].ssm_ctxs[1] = @ptrCast(&dummy[1]);
+    }
+    sc.invalidateBatCache();
+    try std.testing.expect(sc.batEpoch() > e0);
+    for (sc.bat_cache) |entry| {
+        try std.testing.expectEqual(@as(usize, 0), entry.conv_b);
+        try std.testing.expectEqual(@as(usize, 0), entry.ssm_b);
+        for (entry.conv_ctxs) |p| try std.testing.expect(p == null);
+        for (entry.ssm_ctxs) |p| try std.testing.expect(p == null);
+    }
+
+    // Per-layer invalidation (even of an empty entry) must also advance the epoch.
+    const e1 = sc.batEpoch();
+    sc.invalidateBatLayer(5);
+    try std.testing.expect(sc.batEpoch() > e1);
+    // Empty-cache whole invalidation stays a safe no-op apart from the epoch bump.
+    sc.invalidateBatCache();
 }

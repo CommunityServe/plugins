@@ -1240,19 +1240,20 @@ pub const PreUnpackSplit2 = struct {
 };
 
 pub fn kickHint4lUnpackSplit2WithDep(c: *const cfg_mod.Config, h4: *const Hint4lExperts, dep: Array, also_dn: bool) !PreUnpackSplit2 {
-    if (comptime !@hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8")) return .{};
+    if (comptime !(@hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8V4") and @hasDecl(tnx.hint4l.moe, "unpackHint4lMoeToI8WithDepV4"))) return .{};
     const e: c_int = @intCast(c.num_experts);
     if (e < 2 or @rem(e, 2) != 0) return .{};
     const s2 = sharedGpuStream();
     const e_half = @divExact(e, 2);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const k: c_int = @intCast(c.hidden_size);
+    const unpack_v4: u8 = 6;
     var out: PreUnpackSplit2 = .{};
     errdefer out.deinit();
-    out.w_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(h4.gate_up_q, h4.gate_up_m, dep, 0, e_half, inter * 2, k, h4.group_size, s2);
-    out.w_hi = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(h4.gate_up_q, h4.gate_up_m, dep, e_half, e - e_half, inter * 2, k, h4.group_size, s2);
+    out.w_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8V4(h4.gate_up_q, h4.gate_up_m, dep, 0, e_half, inter * 2, k, h4.group_size, unpack_v4, s2);
+    out.w_hi = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8V4(h4.gate_up_q, h4.gate_up_m, out.w_lo, e_half, e - e_half, inter * 2, k, h4.group_size, unpack_v4, s2);
     if (also_dn) {
-        out.dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(h4.down_q, h4.down_m, dep, e, k, inter, h4.group_size, s2);
+        out.dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDepV4(h4.down_q, h4.down_m, out.w_hi, e, k, inter, h4.group_size, unpack_v4, s2);
     }
     return out;
 }

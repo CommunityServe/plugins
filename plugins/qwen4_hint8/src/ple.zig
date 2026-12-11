@@ -332,9 +332,12 @@ pub fn prebuildEmbArrayZeroCopy(handle: *ple_table.PleGatherPool.AsyncHandle, ba
             handle.slot_consumed = true;
             return arr;
         }
+        // `out_u16` aliases the slot's mmap memory: copy it out BEFORE releasing the slot back to the
+        // pool (a release lets a pool worker overwrite it, or unmaps it when the pool is gone).
+        const copied = mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
         handle.slot.releaseIfNotFired();
         handle.slot_consumed = true;
-        return mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
+        return copied;
     }
 
     if (batch == 1 and need_bytes > 0 and padded_bytes <= handle.slot.mem.len and row_bytes > 0 and (padded_bytes % row_bytes) == 0) {
@@ -369,9 +372,12 @@ pub fn prebuildEmbArrayZeroCopy(handle: *ple_table.PleGatherPool.AsyncHandle, ba
             try mlx.check(mlx.mlx_reshape(&out, sliced, &shape, 3, s));
             return out;
         }
+        // `out_u16` aliases the slot's mmap memory: copy it out BEFORE releasing the slot back to the
+        // pool (a release lets a pool worker overwrite it, or unmaps it when the pool is gone).
+        const copied = mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
         handle.slot.releaseIfNotFired();
         handle.slot_consumed = true;
-        return mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
+        return copied;
     }
 
     const fallback = mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);

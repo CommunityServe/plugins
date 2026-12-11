@@ -2732,6 +2732,9 @@ pub fn gdnFromPreProj(
     const c = m.config;
     const gw = &m.layers[li].attn.linear;
     const layer_u32: u32 = @intCast(li);
+    // Compiled paths can fail after replacing only conv state; invalidate stale handle identities on
+    // every error just as the eager GDN path does, including failures before the ssm state is saved.
+    errdefer m.gdn_scratch.invalidateBatLayer(layer_u32);
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
     const sc = &m.gdn_scratch;
 
@@ -3060,6 +3063,156 @@ fn concatSeqLocal(a: Array, b: Array, axis: c_int, s: Stream) !Array {
     return out;
 }
 
+/// Regression entry for the GPU test coordinator; no model files or compiled decode graph required.
+/// Exercises the stateful tail called by compiled decode against eager QSA at hist=13 -> offset=5.
+pub fn runQsaPendingRewindRegression(s: Stream) !void {
+    const testing = std.testing;
+    const helper = struct {
+        fn sliceRows(arr: Array, first: c_int, end: c_int, col_first: c_int, col_end: c_int, st: Stream) !Array {
+            var result = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(result);
+            try mlx.check(mlx.mlx_slice(&result, arr, &[_]c_int{ 0, first, col_first }, 3, &[_]c_int{ 1, end, col_end }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
+            return result;
+        }
+
+        fn equalArrays(expected: Array, actual: Array, st: Stream) !void {
+            try std.testing.expectEqual(expected.ctx == null, actual.ctx == null);
+            if (expected.ctx == null) return;
+            try std.testing.expectEqualSlices(c_int, mlx.getShape(expected), mlx.getShape(actual));
+            try std.testing.expectEqual(mlx.mlx_array_dtype(expected), mlx.mlx_array_dtype(actual));
+            var eq_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq_arr);
+            var all_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(all_arr);
+            try mlx.check(mlx.mlx_equal(&eq_arr, expected, actual, st));
+            try mlx.check(mlx.mlx_all(&all_arr, eq_arr, false, st));
+            try mlx.check(mlx.mlx_array_eval(all_arr));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, all_arr));
+            try std.testing.expect(same);
+        }
+
+        fn equalHistory(expected: *const attn.QsaSlotLayer, actual: *const attn.QsaSlotLayer, st: Stream) !void {
+            try std.testing.expectEqual(expected.hist_len, actual.hist_len);
+            try std.testing.expectEqual(expected.pooledCount(), actual.pooledCount());
+            try std.testing.expectEqual(@as(usize, 0), actual.pending_k_len);
+            try std.testing.expectEqual(@as(c_int, 0), actual.pending_k_toks);
+            const expected_pool = try expected.pooledView(st);
+            defer _ = mlx.mlx_array_free(expected_pool);
+            const actual_pool = try actual.pooledView(st);
+            defer _ = mlx.mlx_array_free(actual_pool);
+            try equalArrays(expected_pool, actual_pool, st);
+            try equalArrays(expected.raw_tail, actual.raw_tail, st);
+            try equalArrays(expected.prev_block_raw, actual.prev_block_raw, st);
+        }
+    };
+    var cfg: cfg_mod.Config = .{};
+    cfg.head_dim = 256;
+    cfg.partial_rotary_factor = 0.25;
+    cfg.indexer_n_heads = 4;
+    cfg.indexer_head_dim = 128;
+    cfg.indexer_budget = 64;
+    cfg.indexer_compress_ratio = 4;
+
+    const idx_w: c_int = 640;
+    var data: [13 * 640]f32 = undefined;
+    for (&data, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37 + i / 640 * 19) % 251)) - 125)) / 128.0;
+    const qk_f32 = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 13, idx_w }, 3, .float32);
+    defer _ = mlx.mlx_array_free(qk_f32);
+    var qk_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qk_all);
+    try mlx.check(mlx.mlx_astype(&qk_all, qk_f32, .bfloat16, s));
+    var norm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm);
+    try mlx.check(mlx.mlx_ones(&norm, &[_]c_int{128}, 1, .bfloat16, s));
+    // Only the indexer norm is used in exact-dense mode; these weights borrow `norm`.
+    const aw: attn.FullAttnWeights = .{
+        .q_proj = .{ .bf16 = .{ .ctx = null } },
+        .k_proj = .{ .bf16 = .{ .ctx = null } },
+        .v_proj = .{ .bf16 = .{ .ctx = null } },
+        .o_proj = .{ .bf16 = .{ .ctx = null } },
+        .idx_qk = .{ .bf16 = .{ .ctx = null } },
+        .q_norm = .{ .ctx = null },
+        .k_norm = .{ .ctx = null },
+        .idx_q_norm = norm,
+        .idx_k_norm = norm,
+    };
+    var prepared: attn.QsaSlotLayer = .{};
+    defer prepared.deinit();
+    var eager: attn.QsaSlotLayer = .{};
+    defer eager.deinit();
+    var rejected: attn.QsaSlotLayer = .{};
+    defer rejected.deinit();
+    for (0..13) |ti| {
+        const pos: c_int = @intCast(ti);
+        const qk_row = try helper.sliceRows(qk_all, pos, pos + 1, 0, idx_w, s);
+        defer _ = mlx.mlx_array_free(qk_row);
+        for ([_]*attn.QsaSlotLayer{ &prepared, &eager, &rejected }) |history| {
+            var blocks = try attn.qsaUpdateAndSelectWithStart(&cfg, qk_row, &aw, history, pos, 1, 1, 0, s);
+            defer cmm.freeArr(&blocks);
+            try testing.expect(blocks.ctx == null);
+        }
+    }
+    try testing.expectEqual(@as(c_int, 13), prepared.hist_len);
+    try testing.expectEqual(@as(usize, 13), prepared.pending_k_len);
+    try testing.expectEqual(@as(c_int, 13), prepared.pending_k_toks);
+    try testing.expectEqual(@as(c_int, 0), prepared.pooledCount());
+    prepared.kv_preq.kv_len = 13;
+
+    // Use different tokens for the replacement suffix so stale rejected keys cannot pass by accident.
+    // The first iteration is the pre-fix negative control: flush-first returns QsaRewindUnrecoverable.
+    for (5..8) |ti| {
+        const pos: c_int = @intCast(ti);
+        const src_row = 17 - pos;
+        const qk_row = try helper.sliceRows(qk_all, src_row, src_row + 1, 0, idx_w, s);
+        defer _ = mlx.mlx_array_free(qk_row);
+        const k_row = try helper.sliceRows(qk_row, 0, 1, 512, idx_w, s);
+        defer _ = mlx.mlx_array_free(k_row);
+        var actual_blocks = try qsaUpdateFromPrepared(&cfg, &aw, &prepared, k_row, .{ .ctx = null }, pos, 1, s);
+        defer cmm.freeArr(&actual_blocks);
+        var expected_blocks = try attn.qsaUpdateAndSelectWithStart(&cfg, qk_row, &aw, &eager, pos, 1, 1, 0, s);
+        defer cmm.freeArr(&expected_blocks);
+        try testing.expect(actual_blocks.ctx == null and expected_blocks.ctx == null);
+        try attn.flushQsaPending(&cfg, &aw, &eager, s);
+        try helper.equalHistory(&eager, &prepared, s);
+        try testing.expectEqual(pos + 1, prepared.hist_len);
+        try testing.expectEqual(@divTrunc(pos + 1, 4), prepared.pooledCount());
+        try testing.expectEqual(@as(c_int, 0), prepared.kv_preq.kv_len);
+    }
+
+    // An actually unrecoverable rewind must preserve the existing history and KV prequant cache.
+    try attn.flushQsaPending(&cfg, &aw, &rejected, s);
+    rejected.kv_preq.kv_len = 13;
+    rejected.kv_preq.kq_buf = try cmm.cloneArr(qk_all); // ownership sentinel; never read by this rejected call
+    const saved_kq = rejected.kv_preq.kq_buf.ctx;
+    const saved_pool = rejected.pooled_buf.ctx;
+    const saved_tail = rejected.raw_tail.ctx;
+    const saved_prev = rejected.prev_block_raw.ctx;
+    const replacement_k = try helper.sliceRows(qk_all, 12, 13, 512, idx_w, s);
+    defer _ = mlx.mlx_array_free(replacement_k);
+    const replacement_qk = try helper.sliceRows(qk_all, 12, 13, 0, idx_w, s);
+    defer _ = mlx.mlx_array_free(replacement_qk);
+    if (attn.qsaUpdateAndSelectWithStart(&cfg, replacement_qk, &aw, &rejected, 5, 1, 1, 0, s)) |unexpected| {
+        if (unexpected.ctx != null) _ = mlx.mlx_array_free(unexpected);
+        return error.ExpectedQsaRewindUnrecoverable;
+    } else |err| {
+        try testing.expectEqual(error.QsaRewindUnrecoverable, err);
+    }
+    try testing.expectEqual(@as(c_int, 13), rejected.kv_preq.kv_len);
+    try testing.expect(rejected.kv_preq.kq_buf.ctx == saved_kq);
+    if (qsaUpdateFromPrepared(&cfg, &aw, &rejected, replacement_k, .{ .ctx = null }, 5, 1, s)) |unexpected| {
+        if (unexpected.ctx != null) _ = mlx.mlx_array_free(unexpected);
+        return error.ExpectedQsaRewindUnrecoverable;
+    } else |err| {
+        try testing.expectEqual(error.QsaRewindUnrecoverable, err);
+    }
+    try testing.expectEqual(@as(c_int, 13), rejected.hist_len);
+    try testing.expectEqual(@as(c_int, 3), rejected.pooledCount());
+    try testing.expectEqual(@as(c_int, 13), rejected.kv_preq.kv_len);
+    try testing.expect(rejected.kv_preq.kq_buf.ctx == saved_kq);
+    try testing.expect(rejected.pooled_buf.ctx == saved_pool and rejected.raw_tail.ctx == saved_tail and rejected.prev_block_raw.ctx == saved_prev);
+}
+
 fn qsaUpdateFromPrepared(
     c: *const cfg_mod.Config,
     aw: *const attn.FullAttnWeights,
@@ -3079,14 +3232,41 @@ fn qsaUpdateFromPrepared(
     const none_freqs = mlx.mlx_array{ .ctx = null };
     const st3 = [_]c_int{ 1, 1, 1 };
 
-    if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
-    if (offset < qsa.hist_len) {
+    const rewinding = offset < qsa.hist_len;
+    const rewind_in_pending = rewinding and offset > 0 and qsa.pending_k_len > 0 and
+        qsa.pending_k_toks == @as(c_int, @intCast(qsa.pending_k_len)) and
+        offset >= qsa.hist_len - qsa.pending_k_toks;
+    // Check recoverability before flushing pending keys or invalidating kv_preq. Flushing first can
+    // discard the very raw keys needed by a rewind (e.g. 13 pending tokens, ratio=4, offset=5).
+    if (rewinding and offset > 0 and !rewind_in_pending) {
+        const keep_nb = @divTrunc(offset, ratio);
+        const keep_rem = @rem(offset, ratio);
+        const cur_nb = qsa.pooledCount();
+        if (keep_rem > 0 and keep_nb < cur_nb and !(cur_nb - keep_nb == 1 and qsa.prev_block_raw.ctx != null)) {
+            return error.QsaRewindUnrecoverable;
+        }
+    }
+    // Same rewind invariants as `attn.qsaUpdateAndSelectWithStart`: drop the multi-chunk prefill KV INT8 cache on
+    // any rewind / restored state past `offset` (TurboNAX reuses it iff `kv_preq.kv_len == offset`).
+    if (rewinding or qsa.kv_preq.kv_len > offset) qsa.kv_preq.deinit();
+    if (rewinding) {
         if (offset <= 0) {
             qsa.deinit();
+        } else if (rewind_in_pending) {
+            const drop: usize = @intCast(qsa.hist_len - offset);
+            const keep = qsa.pending_k_len - drop;
+            for (qsa.pending_k[keep..qsa.pending_k_len]) |*pk| cmm.freeArr(pk);
+            qsa.pending_k_len = keep;
+            qsa.pending_k_toks = @intCast(keep);
+            qsa.hist_len = offset;
         } else {
             const keep_nb = @divTrunc(offset, ratio);
             const keep_rem = @rem(offset, ratio);
             const cur_nb: c_int = qsa.pooledCount();
+            // The rewind precedes pending_k, so none of those keys belong to the retained prefix.
+            for (qsa.pending_k[0..qsa.pending_k_len]) |*pk| cmm.freeArr(pk);
+            qsa.pending_k_len = 0;
+            qsa.pending_k_toks = 0;
             try qsa.truncatePooled(keep_nb, 1, idx_hd, s);
             if (keep_rem == 0) {
                 cmm.freeArr(&qsa.raw_tail);
@@ -3118,6 +3298,7 @@ fn qsaUpdateFromPrepared(
             }
         }
     }
+    if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
 
     const cat_k = try concatSeqLocal(qsa.raw_tail, k_raw, 1, s);
     defer _ = mlx.mlx_array_free(cat_k);
@@ -3291,7 +3472,7 @@ pub fn attnFromPrePrep(
     const kv: c_int = offset + seq_len;
     const st3 = [_]c_int{ 1, 1, 1 };
 
-    if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
+    // qsaUpdateFromPrepared must resolve any rewind before it flushes pending raw keys.
     const qsa_blocks = try qsaUpdateFromPrepared(c, aw, qsa, reg_c.k_raw, reg_c.q_idx, offset, seq_len, s);
     defer if (qsa_blocks.ctx != null) {
         _ = mlx.mlx_array_free(qsa_blocks);

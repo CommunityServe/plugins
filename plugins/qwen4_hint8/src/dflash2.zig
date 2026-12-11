@@ -3269,23 +3269,27 @@ pub const Dflash2State = struct {
             var sl = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sl);
             try mlx.check(mlx.mlx_slice(&sl, draft_hidden, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, h_dim }, 3, &st3, 3, s));
-            const tk = try extractDraftTopKImpl(cfg, sl, lm_head, q2_draft_head, suppress_mask, eff_drafts, top_k_req, allow_q2, use_true_mass, s);
+            var tk = try extractDraftTopKImpl(cfg, sl, lm_head, q2_draft_head, suppress_mask, eff_drafts, top_k_req, allow_q2, use_true_mass, s);
+            defer {
+                cmm.freeArr(&tk.ids);
+                cmm.freeArr(&tk.logprobs);
+            }
             const t_sh = mlx.getShape(tk.ids);
             if (t_sh.len == 2) {
                 var id3 = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(id3);
                 try mlx.check(mlx.mlx_reshape(&id3, tk.ids, &[_]c_int{ 1, t_sh[0], t_sh[1] }, 3, s));
-                _ = mlx.mlx_array_free(tk.ids);
                 id_parts[n_parts] = id3;
 
                 var lp3 = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(lp3);
                 try mlx.check(mlx.mlx_reshape(&lp3, tk.logprobs, &[_]c_int{ 1, t_sh[0], t_sh[1] }, 3, s));
-                _ = mlx.mlx_array_free(tk.logprobs);
                 lp_parts[n_parts] = lp3;
             } else {
                 id_parts[n_parts] = tk.ids;
                 lp_parts[n_parts] = tk.logprobs;
+                tk.ids = .{ .ctx = null };
+                tk.logprobs = .{ .ctx = null };
             }
             k_out = tk.k;
             n_parts += 1;
@@ -4148,15 +4152,19 @@ pub const Dflash2State = struct {
                     }
                     tk_k = tk.k;
                     const k_c_l: c_int = @intCast(tk_k);
-                    var id3 = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(id3);
-                    try mlx.check(mlx.mlx_reshape(&id3, tk.ids, &[_]c_int{ 1, eff_c, k_c_l }, 3, s));
-                    id_lanes[bi] = id3;
+                    {
+                        var id3 = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(id3);
+                        try mlx.check(mlx.mlx_reshape(&id3, tk.ids, &[_]c_int{ 1, eff_c, k_c_l }, 3, s));
+                        id_lanes[bi] = id3;
+                    }
 
-                    var lp3 = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(lp3);
-                    try mlx.check(mlx.mlx_reshape(&lp3, tk.logprobs, &[_]c_int{ 1, eff_c, k_c_l }, 3, s));
-                    lp_lanes[bi] = lp3;
+                    {
+                        var lp3 = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(lp3);
+                        try mlx.check(mlx.mlx_reshape(&lp3, tk.logprobs, &[_]c_int{ 1, eff_c, k_c_l }, 3, s));
+                        lp_lanes[bi] = lp3;
+                    }
                 }
                 const iv = mlx.mlx_vector_array_new_data(&id_lanes, b_cnt);
                 defer _ = mlx.mlx_vector_array_free(iv);
@@ -4331,20 +4339,24 @@ pub const Dflash2State = struct {
                     try mlx.check(mlx.mlx_take_along_axis(&picked_2d, ids_i, which, 1, s));
 
                     const picked_i32 = try ensureInt32(picked_2d, s);
-                    errdefer _ = mlx.mlx_array_free(picked_i32);
+                    {
+                        errdefer _ = mlx.mlx_array_free(picked_i32);
 
-                    var prev_next = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(prev_next);
-                    try mlx.check(mlx.mlx_reshape(&prev_next, picked_i32, &[_]c_int{b_c}, 1, s));
+                        var prev_next = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(prev_next);
+                        try mlx.check(mlx.mlx_reshape(&prev_next, picked_i32, &[_]c_int{b_c}, 1, s));
 
-                    step_toks[di] = picked_i32;
-                    cmm.freeArr(&prev);
-                    prev = prev_next;
+                        step_toks[di] = picked_i32;
+                        cmm.freeArr(&prev);
+                        prev = prev_next;
+                    }
 
-                    var scaled_3d = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(scaled_3d);
-                    try mlx.check(mlx.mlx_reshape(&scaled_3d, filtered, &[_]c_int{ b_c, 1, k_c }, 3, s));
-                    step_scaled[di] = scaled_3d;
+                    {
+                        var scaled_3d = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(scaled_3d);
+                        try mlx.check(mlx.mlx_reshape(&scaled_3d, filtered, &[_]c_int{ b_c, 1, k_c }, 3, s));
+                        step_scaled[di] = scaled_3d;
+                    }
 
                     if (out_chosen_q != null) {
                         var w3 = mlx.mlx_array_new();

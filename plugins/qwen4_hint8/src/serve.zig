@@ -54,6 +54,10 @@ pub const Served = struct {
         if (self.open_verify_slot) |os| if (os == id) {
             self.open_verify_slot = null;
         };
+        // The released slot's GDN state handles are freed by the engine; their addresses can be recycled
+        // by another slot's next state, so drop every batched GDN state cache entry (ABA guard). Cheap
+        // no-op beyond an epoch bump when the cache is disabled/empty.
+        self.loaded.gdn_scratch.invalidateBatCache();
     }
 
     fn deinit(self: *Served) void {
@@ -143,9 +147,10 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     @import("hc.zig").prewarmIfEnabled(s);
     @import("ple.zig").prewarmIfEnabled(s);
     @import("mtp.zig").prewarmIfEnabled(s);
-    @import("mtp.zig").prewarmVerifyDecodeIfEnabled(&loaded, s);
-    @import("model.zig").prewarmIfEnabled(&loaded, s);
 
+    // Move the model to its final heap address BEFORE any model-pointer prewarm: model.zig keys its
+    // compile registry by `@intFromPtr(m)` and stores `m` inside each compiled closure, so prewarming
+    // a stack temporary leaked dead-address entries that real requests never hit.
     const sv = gpa.create(Served) catch {
         var l = loaded;
         l.deinit();
@@ -166,6 +171,8 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         defer _ = mlx.mlx_vector_array_free(sc_ev);
         mlx.check(mlx.mlx_eval(sc_ev)) catch {};
     }
+    @import("mtp.zig").prewarmVerifyDecodeIfEnabled(&sv.loaded, s);
+    @import("model.zig").prewarmIfEnabled(&sv.loaded, s);
     out.* = .ok;
     return sv;
 }
