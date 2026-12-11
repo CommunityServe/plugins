@@ -6,7 +6,7 @@
 //!       * HINT8 (`I8-H256-B256F`, `WS [E, N, K/256]`):
 //!           - Decode / small batch (`M <= 16`): `qwen4_h8_moe_gemv` / `moeGemvStage2WeightedSum`
 //!           - Prefill (`M > 16`): `scanTiles` + fused Stage-1 SwiGLU+quant + Stage-2 scatter
-//!       * HINT4L (`L4G16-H256-B256F` / `L4G32-H256-B256F`, `U8 + U64/U32 mscales + F32 scales`):
+//!       * HINT4 (`L4G16-H256-B256F` / `L4G32-H256-B256F`, `U8 + U64/U32 mscales + F32 scales`):
 //!           - Decode / small batch (`M <= 16`): `moeGemvHint4lB256` + `swigluRotHint8` + `moeGemvHint4lStage2WeightedSum`
 //!           - Prefill (`M > 16`): `coopGemmHint4lB256` + `swigluQuantHint8` + `coopGemmHint4lStage2ScatterB256`
 
@@ -254,7 +254,7 @@ pub const RoutedExperts = union(enum) {
     }
 };
 
-/// Validates 3D HINT4L expert shapes/dtypes and returns `group_size` (16 or 32).
+/// Validates 3D HINT4 expert shapes/dtypes and returns `group_size` (16 or 32).
 pub fn validateHint4lExperts(
     gu: Array,
     gu_m: Array,
@@ -682,9 +682,9 @@ pub fn hint8Routed(gu: Array, gu_s: Array, dn: Array, dn_s: Array, s: Stream) !R
     return .{ .hint8 = h8 };
 }
 
-/// The one constructor of a served HINT4L MoE (`RoutedExperts.hint4l`): the trunk's and the MTP head's loaders both call
-/// it, so every HINT4L MoE gets the int8 expert cache that `h4lI8CacheMode` asks for, and `warmHint4lI8Cache` then warms
-/// (and in eager mode converts to `.hint8`) each one. A HINT4L MoE without the cache would serve the HINT4L kernels and
+/// The one constructor of a served HINT4 MoE (`RoutedExperts.hint4l`): the trunk's and the MTP head's loaders both call
+/// it, so every HINT4 MoE gets the int8 expert cache that `h4lI8CacheMode` asks for, and `warmHint4lI8Cache` then warms
+/// (and in eager mode converts to `.hint8`) each one. A HINT4 MoE without the cache would serve the HINT4 kernels and
 /// their float-atomic Stage-2 scatter. Takes ownership of the six arrays.
 pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array, dn_s: Array, group_size: u32, s: Stream) !RoutedExperts {
     const cache_ptr: ?*Hint4lI8Cache = if (h4lI8CacheMode() != .off) blk_c: {
@@ -713,7 +713,7 @@ pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array,
     return .{ .hint4l = h4 };
 }
 
-/// Warms the int8 expert cache of every HINT4L MoE in `routed` (the trunk's layers and the MTP head), converting each to
+/// Warms the int8 expert cache of every HINT4 MoE in `routed` (the trunk's layers and the MTP head), converting each to
 /// `.hint8` when `shouldReclaimHint4lPacked`.
 pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Config, s: Stream) !void {
     const e: c_int = @intCast(c.num_experts);
@@ -776,7 +776,7 @@ pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Confi
         const gib = @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0);
         if (converted_layers > 0) {
             const reclaimed_gib = @as(f64, @floatFromInt(reclaimed_bytes)) / (1024.0 * 1024.0 * 1024.0);
-            log.info("[qwen4_hint8] warmed HINT4L->INT8 expert cache: {d} layers, {d:.2} GiB in {d} ms (converted {d} layers to HINT8, reclaimed {d:.2} GiB packed 4-bit)\n", .{
+            log.info("[qwen4_hint8] warmed HINT4->INT8 expert cache: {d} layers, {d:.2} GiB in {d} ms (converted {d} layers to HINT8, reclaimed {d:.2} GiB packed 4-bit)\n", .{
                 warmed_layers,
                 gib,
                 elapsed_ms,
@@ -784,7 +784,7 @@ pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Confi
                 reclaimed_gib,
             });
         } else {
-            log.info("[qwen4_hint8] warmed HINT4L->INT8 expert cache: {d} layers, {d:.2} GiB in {d} ms\n", .{
+            log.info("[qwen4_hint8] warmed HINT4->INT8 expert cache: {d} layers, {d:.2} GiB in {d} ms\n", .{
                 warmed_layers,
                 gib,
                 elapsed_ms,
@@ -801,7 +801,7 @@ fn h4lDirectNaxEnabled() bool {
     return enabled;
 }
 
-/// Whether direct unpack-free HINT4L PairM (`BM=128`) prefill MoE is enabled (`MLX_SERVE_QWEN4_H4L_PAIRM=1|true`, default `false`).
+/// Whether direct unpack-free HINT4 PairM (`BM=128`) prefill MoE is enabled (`MLX_SERVE_QWEN4_H4L_PAIRM=1|true`, default `false`).
 pub fn h4lPairMEnabled() bool {
     const cached = g_h4l_pairm_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -1081,7 +1081,7 @@ var g_h4l_inline_s1_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'
 var g_h4l_inline_s2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=mode1('1'), 3=mode2(quad=2), 4=mode3(quad=4)
 var g_h4l_inline_logged: std.atomic.Value(bool) = .init(false);
 
-/// Inline HINT4L-G16 Stage-1 SwiGLU+quant mode (`MLX_SERVE_QWEN4_H4L_INLINE_S1`: `0`=off [default], `1`=tile_pair=1, `2`=tile_pair=2).
+/// Inline HINT4L Stage-1 SwiGLU+quant mode (`MLX_SERVE_QWEN4_H4L_INLINE_S1`: `0`=off [default], `1`=tile_pair=1, `2`=tile_pair=2).
 pub fn h4lInlineS1Mode() u8 {
     const cached = g_h4l_inline_s1_flag.load(.monotonic);
     if (cached != 0) return cached - 1;
@@ -1095,7 +1095,7 @@ pub fn h4lInlineS1Mode() u8 {
     return mode;
 }
 
-/// Inline HINT4L-G16 Stage-2 `DET_I32=5` mode (`MLX_SERVE_QWEN4_H4L_INLINE_S2`: `0`=off [default], `1`=M18 pair, `2`=quad=2, `3`=quad=4).
+/// Inline HINT4L Stage-2 `DET_I32=5` mode (`MLX_SERVE_QWEN4_H4L_INLINE_S2`: `0`=off [default], `1`=M18 pair, `2`=quad=2, `3`=quad=4).
 pub fn h4lInlineS2Mode() u8 {
     const cached = g_h4l_inline_s2_flag.load(.monotonic);
     if (cached != 0) return cached - 1;
@@ -1112,12 +1112,12 @@ pub fn h4lInlineS2Mode() u8 {
     return mode;
 }
 
-/// Whether inline HINT4L-G16 Stage-2 `DET_I32=5` is enabled (`h4lInlineS2Mode() != 0`).
+/// Whether inline HINT4L Stage-2 `DET_I32=5` is enabled (`h4lInlineS2Mode() != 0`).
 pub fn h4lInlineS2Enabled() bool {
     return h4lInlineS2Mode() != 0;
 }
 
-/// Expert-strip size (`8`, `16`, `32`, or `0` = disabled) for SLC-resident HINT4L prefill unpack+S1/S2
+/// Expert-strip size (`8`, `16`, `32`, or `0` = disabled) for SLC-resident HINT4 prefill unpack+S1/S2
 /// (`MLX_SERVE_QWEN4_H4L_UNPACK_STRIP=<0|8|16|32>`, default `0`).
 pub fn h4lUnpackStripSize() c_int {
     const cached = g_h4l_unpack_strip_val.load(.monotonic);
@@ -1133,7 +1133,7 @@ pub fn h4lUnpackStripSize() c_int {
     return @intCast(val);
 }
 
-/// Whether HINT4L Stage-1 prefill unpacks `gate_up` as two 128-expert `i8` halves (`w_lo`, `w_hi`)
+/// Whether HINT4 Stage-1 prefill unpacks `gate_up` as two 128-expert `i8` halves (`w_lo`, `w_hi`)
 /// and dispatches `coopGemmStage1SwigluQuantB256SplitW` (`MLX_SERVE_QWEN4_H4L_UNPACK_SPLIT2=1`).
 pub fn h4lUnpackSplit2Enabled() bool {
     const cached = g_h4l_unpack_split2_flag.load(.monotonic);
@@ -1143,7 +1143,7 @@ pub fn h4lUnpackSplit2Enabled() bool {
     return enabled;
 }
 
-/// Async 2nd-stream (`sharedGpuStream()`) HINT4L unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7`).
+/// Async 2nd-stream (`sharedGpuStream()`) HINT4 unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7`).
 pub fn h4lAsyncUnpackMode() u8 {
     const cached = g_h4l_async_unpack_flag.load(.monotonic);
     if (cached != 0) return cached - 1;
@@ -1382,7 +1382,7 @@ fn prewarmHint4lUnpack(s: Stream) !void {
 }
 
 /// Prewarm MoE prefill PSOs (route sort `MODE 8/9/10`, Stage-1 `MODE 20` + `MODE 25/26` if split,
-/// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, shared `gemmI8Block`, and HINT4L `unpackHint4lMoeToI8`
+/// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, shared `gemmI8Block`, and HINT4 `unpackHint4lMoeToI8`
 /// for `K=2048` and `K=512` when `h4lI8CacheMode() != .eager`) when `MLX_SERVE_QWEN4_PREWARM_PREFILL=1`.
 pub fn prewarmIfEnabled(s: Stream) void {
     if (!prefillPrewarmEnabled() or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable()) return;
@@ -1392,7 +1392,7 @@ pub fn prewarmIfEnabled(s: Stream) void {
     };
     if (h4lI8CacheMode() != .eager) {
         prewarmHint4lUnpack(s) catch |e| {
-            log.warn("[qwen4_hint8] HINT4L unpack prewarm failed: {s}\n", .{@errorName(e)});
+            log.warn("[qwen4_hint8] HINT4 unpack prewarm failed: {s}\n", .{@errorName(e)});
         };
     }
 }
@@ -1931,7 +1931,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     if (x_2d.ctx != null and m <= moeDecodeMaxM() and w.cache != null and h4lI8CacheDecodeEnabled() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
         const cp = try ensureHint4lI8Cache(w, e, inter, k, s);
         if (!g_h4l_i8_cache_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged HINT4L->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
+            log.info("[qwen4_hint8] engaged HINT4->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
                 @tagName(h4lI8CacheMode()),
                 m,
                 e,
@@ -1967,7 +1967,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
         const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged expert-grouped HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+            log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         var grp = try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e, s);
@@ -2011,7 +2011,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (w8a8MoeDecodeEnabled() and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged W8A8 HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+                log.info("[qwen4_hint8] engaged W8A8 HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
             }
             const qx = try ac.getQuantSmallB256(x_2d.ctx, x_2d, s);
             const y1 = try tnx.hint4l.moe.moeGemvHint4lB256I8(qx.q, qx.s, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
@@ -2034,7 +2034,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
             inter == 512 and topk <= 8 and @rem(k, 256) == 0)
         {
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged fused 2-launch m2fus HINT4L-M8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
+                log.info("[qwen4_hint8] engaged fused 2-launch m2fus HINT4XL MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
             const y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
             defer _ = mlx.mlx_array_free(y1_gu);
@@ -2045,7 +2045,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
             return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsum(y1_gu, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
         }
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+            log.info("[qwen4_hint8] engaged HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         const y1 = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
@@ -2067,7 +2067,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     if (w.cache != null and @rem(inter, 256) == 0 and @rem(k, 256) == 0 and m >= h4lI8CacheMinM()) {
         const cp = try ensureHint4lI8Cache(w, e, inter, k, s);
         if (!g_h4l_i8_cache_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged HINT4L->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
+            log.info("[qwen4_hint8] engaged HINT4->INT8 resident expert cache (mode={s}, M={d}, E={d}, I={d})\n", .{
                 @tagName(h4lI8CacheMode()),
                 m,
                 e,
@@ -2092,12 +2092,12 @@ fn forwardRoutedHint4lWithSharedDeferred(
     }
 
     if (!g_moe_hint4l_gemm_logged.swap(true, .monotonic)) {
-        log.info("[qwen4_hint8] engaged HINT4L-G{d} MoE prefill NAX GEMM (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+        log.info("[qwen4_hint8] engaged HINT4 L4G{d} MoE prefill NAX GEMM (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
     }
 
     if (canUseHint4lPairM(w, m, k, inter)) {
         if (!g_h4l_pairm_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged direct HINT4L PairM (BM=128) unpack-free MoE\n", .{});
+            log.info("[qwen4_hint8] engaged direct HINT4 PairM (BM=128) unpack-free MoE\n", .{});
         }
         var pr_pm = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
         defer pr_pm.deinit();
@@ -2177,7 +2177,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     if (direct_nax and m >= 17 and (min_unpack_m == 0 or m < min_unpack_m) and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
         const prefill_chunk = moePrefillChunk();
         if (!g_h4l_direct_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged direct HINT4L-G{d} NAX Stage1+Stage2 prefill (M={d}, E={d}, topk={d}, I={d}, chunk={d})\n", .{ w.group_size, m, e, topk, inter, prefill_chunk });
+            log.info("[qwen4_hint8] engaged direct HINT4 L4G{d} NAX Stage1+Stage2 prefill (M={d}, E={d}, topk={d}, I={d}, chunk={d})\n", .{ w.group_size, m, e, topk, inter, prefill_chunk });
         }
         if (prefill_chunk > 0 and m > prefill_chunk) {
             const n_chunks: usize = @intCast(@divTrunc(m + prefill_chunk - 1, prefill_chunk));
@@ -2264,7 +2264,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     if (will_unpack) {
         if (use_unpack_strip) {
             if (!g_h4l_unpack_strip_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged HINT4L-G{d} expert-striped SLC unpack (strip={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, strip_sz, m, e, topk, inter });
+                log.info("[qwen4_hint8] engaged HINT4 L4G{d} expert-striped SLC unpack (strip={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, strip_sz, m, e, topk, inter });
             }
             _ = phase_a_extra;
             const n_strips: c_int = @divTrunc(e + strip_sz - 1, strip_sz);
@@ -2326,11 +2326,11 @@ fn forwardRoutedHint4lWithSharedDeferred(
         const inline_s2: bool = inline_s2_mode > 0;
         if (inline_s1 > 0 or inline_s2) {
             if (!g_h4l_inline_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged inline HINT4L-G16 MoE prefill (inline_s1={d}, inline_s2={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ inline_s1, inline_s2_mode, m, e, topk, inter });
+                log.info("[qwen4_hint8] engaged inline HINT4L MoE prefill (inline_s1={d}, inline_s2={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ inline_s1, inline_s2_mode, m, e, topk, inter });
             }
         }
         if ((inline_s1 == 0 or !inline_s2) and !g_h4l_unpack_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged HINT4L-G{d} unpack+HINT8 fused NAX prefill (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+            log.info("[qwen4_hint8] engaged HINT4 L4G{d} unpack+HINT8 fused NAX prefill (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         _ = phase_a_extra;
         const async_unpack = !(inline_s1 > 0 and inline_s2) and mlx.streamIsGpu(s) and h4lAsyncUnpackEnabled() and m > moeDecodeMaxM();
@@ -2340,11 +2340,11 @@ fn forwardRoutedHint4lWithSharedDeferred(
         if (async_unpack) {
             if (!g_h4l_async_unpack_logged.swap(true, .monotonic)) {
                 if (async_dn_mode) {
-                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced Async-DN HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced Async-DN HINT4 unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
                 } else if (dep_mode) {
-                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced HINT4 unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
                 } else {
-                    log.info("[qwen4_hint8] engaged 2-stream async ping-pong HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                    log.info("[qwen4_hint8] engaged 2-stream async ping-pong HINT4 unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
                 }
             }
         }
@@ -2361,7 +2361,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
         if (inline_s1 == 0) {
             if (use_split2) {
                 if (!g_h4l_unpack_split2_logged.swap(true, .monotonic)) {
-                    log.info("[qwen4_hint8] engaged HINT4L-G{d} split-2 gate_up unpack (e_half={d}) + coopGemmStage1SwigluQuantB256SplitW\n", .{ w.group_size, @divExact(e, 2) });
+                    log.info("[qwen4_hint8] engaged HINT4 L4G{d} split-2 gate_up unpack (e_half={d}) + coopGemmStage1SwigluQuantB256SplitW\n", .{ w.group_size, @divExact(e, 2) });
                 }
                 if (pre_split2_opt) |p| {
                     if (p.w_lo.ctx != null and p.w_hi.ctx != null) {
@@ -2919,7 +2919,7 @@ fn forwardAtLayer(
         c.shared_expert_intermediate_size == c.moe_intermediate_size and
         @rem(k, 256) == 0 and k <= 4096 and @rem(inter, 256) == 0 and @rem(e, 16) == 0;
 
-    // 3-dispatch decode MoE mega-fusion (MLX_SERVE_QWEN4_MOE_MEGAFUSE3=1, HINT4L routed + HINT8 shared + BF16 router/gate):
+    // 3-dispatch decode MoE mega-fusion (MLX_SERVE_QWEN4_MOE_MEGAFUSE3=1, HINT4 routed + HINT8 shared + BF16 router/gate):
     //   1. moeRotRouterTopKGate                      (rotates X + router GEMV + shared_expert_gate dot + softmax + topk)
     //   2. moeGemvHint4lB256WithShared               (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])
     //   3. moeGemvHint4lStage2SwigluRotInlineShared  (SwiGLU + FWHT256 + routed Stage-2 wsum + shared down * sigmoid(gate))
@@ -2955,7 +2955,7 @@ fn forwardAtLayer(
         return .{ .merged = out };
     }
 
-    // 4/5-dispatch decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT4L routed + HINT8 shared + BF16 router/gate):
+    // 4/5-dispatch decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT4 routed + HINT8 shared + BF16 router/gate):
     //   mode=2 (4-dispatch):
     //     1. moeRotRouterTopKGate (rotates X + router GEMV + shared_expert_gate dot + softmax + topk + renorm)
     //     2. moeGemvHint4lB256WithShared (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])

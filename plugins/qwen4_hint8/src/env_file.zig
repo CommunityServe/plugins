@@ -133,7 +133,7 @@ pub fn loadDefaults() void {
 }
 
 /// Loads pack-specific env defaults (`qwen4_hint4l.env` with `qwen4_hint8.env` fallback for
-/// HINT4L expert packs; `qwen4_hint8.env` for uniform HINT8 packs), respecting explicit overrides.
+/// HINT4 expert packs; `qwen4_hint8.env` for uniform HINT8 packs), respecting explicit overrides.
 pub fn loadDefaultsForPack(is_hint4l: bool) void {
     if (g_loaded.swap(true, .acq_rel)) return;
 
