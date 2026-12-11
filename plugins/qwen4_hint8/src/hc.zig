@@ -22,6 +22,7 @@ var g_hc_par_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 
 var g_hc_rot_out_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_rot_out_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_split_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=3-launch(split L1+fused L2,'1'), 2=disabled(2-launch fused,'0',default), 3=4-launch split('2')
+var g_hc_l2_split_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=disabled(0,default), 2=m>=3('1'), 3=m>=9('2')
 var g_hc_prefill_no_n4_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled(default), 2=disabled('0')
 var g_hc_down_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_mega_down_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled(default), 2=disabled('0')
@@ -30,7 +31,8 @@ var g_hc_up_quant_nomix_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=ena
 var g_hc_full_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_moe_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_moe_det5_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
-var g_hc_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..32
+var g_hc_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 8..64
+var g_hc_mega_min_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..256
 var g_hc_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
 
 fn hcDecodeMaxM() c_int {
@@ -40,8 +42,20 @@ fn hcDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 32), raw_v));
+    const val: c_int = @max(@as(c_int, 8), @min(@as(c_int, 64), raw_v));
     g_hc_dec_max_m.store(val, .monotonic);
+    return val;
+}
+
+fn hcMegaMinM() c_int {
+    const cached = g_hc_mega_min_m.load(.monotonic);
+    if (cached > 0) return cached;
+    const raw_v: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_HC_MEGA_MIN_M")) |raw| blk_m: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 64;
+    } else 64;
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 256), raw_v));
+    g_hc_mega_min_m.store(val, .monotonic);
     return val;
 }
 
@@ -157,6 +171,23 @@ pub fn hcSplitMode() u8 {
     } else 2;
     g_hc_split_flag.store(mode, .monotonic);
     return mode;
+}
+
+pub fn hcL2SplitMode() u8 {
+    const cached = g_hc_l2_split_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_HC_L2_SPLIT")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1")) break :blk 1;
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        break :blk 0;
+    } else 0;
+    g_hc_l2_split_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+pub fn hcL2SplitEnabled() bool {
+    return hcL2SplitMode() != 0;
 }
 
 pub fn hcRotOutEnabled() bool {
@@ -420,7 +451,8 @@ fn hint8HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batc
 
 fn bf16HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
-    if (m < 1 or m > hcDecodeMaxM()) return false;
+    const bf16_max_m: c_int = @min(@as(c_int, 32), hcDecodeMaxM());
+    if (m < 1 or m > bf16_max_m) return false;
     if (c.hc_count == 0 or c.hc_count > 8 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
     if (w.down != .bf16 or w.up != .bf16) return false;
@@ -437,7 +469,8 @@ fn bf16HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch
 
 fn hint8HcPrefillEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
-    if (m <= tnx.hint8_gemv.max_m or hint8HcEligible(c, h, w, batch, seq_len)) return false;
+    const min_prefill_m = @min(tnx.hint8_gemv.max_m, hcDecodeMaxM());
+    if (m <= min_prefill_m or hint8HcEligible(c, h, w, batch, seq_len)) return false;
     if (c.hc_count == 0 or c.hc_count > 16 or c.hidden_size < 256 or c.hidden_size > 16384 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
     if (w.down != .hint8 or w.up != .hint8) return false;
@@ -452,6 +485,42 @@ fn hint8HcPrefillEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeight
         if (inj.* != .bf16) return false;
     }
     return true;
+}
+
+fn shapeMatches3(arr: Array, d0: c_int, d1: c_int, d2: c_int) bool {
+    if (mlx.mlx_array_ndim(arr) != 3) return false;
+    const sh = mlx.getShape(arr);
+    return sh[0] == d0 and sh[1] == d1 and sh[2] == d2;
+}
+
+fn shapeMatches4(arr: Array, d0: c_int, d1: c_int, d2: c_int, d3: c_int) bool {
+    if (mlx.mlx_array_ndim(arr) != 4) return false;
+    const sh = mlx.getShape(arr);
+    return sh[0] == d0 and sh[1] == d1 and sh[2] == d2 and sh[3] == d3;
+}
+
+fn moveOrReshape3(src: *Array, d0: c_int, d1: c_int, d2: c_int, s: Stream) !Array {
+    if (shapeMatches3(src.*, d0, d1, d2)) {
+        const out = src.*;
+        src.* = .{ .ctx = null };
+        return out;
+    }
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, src.*, &[_]c_int{ d0, d1, d2 }, 3, s));
+    return out;
+}
+
+fn moveOrReshape4(src: *Array, d0: c_int, d1: c_int, d2: c_int, d3: c_int, s: Stream) !Array {
+    if (shapeMatches4(src.*, d0, d1, d2, d3)) {
+        const out = src.*;
+        src.* = .{ .ctx = null };
+        return out;
+    }
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, src.*, &[_]c_int{ d0, d1, d2, d3 }, 4, s));
+    return out;
 }
 
 pub fn hcReadPending(
@@ -598,22 +667,16 @@ pub fn hcReadPendingWithQuantOpts(
             defer nrd.deinit();
             if (nrd.h_next.ctx != null) {
                 cmm.freeArr(h);
-                if (batch == 1) {
-                    h.* = nrd.h_next;
-                    nrd.h_next = .{ .ctx = null };
-                } else {
-                    var h_bsh = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(h_bsh);
-                    try mlx.check(mlx.mlx_reshape(&h_bsh, nrd.h_next, &[_]c_int{ batch, seq_len, hc * hidden }, 3, s));
-                    h.* = h_bsh;
-                }
+                h.* = try moveOrReshape3(&nrd.h_next, batch, seq_len, hc * hidden, s);
                 if (pending.*) |*pd| {
                     pd.deinit();
                     pending.* = null;
                 }
             }
+            const l2_sp = hcL2SplitMode();
+            const use_l2_split = use_jhs and ((l2_sp == 1 and m >= 3 and m <= 64) or (l2_sp == 2 and m >= 9 and m <= 64));
             if (!g_hc_fused_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged TurboNAX 2-launch fused HC (M={d}, jhs={any})\n", .{ m, use_jhs });
+                log.info("[qwen4_hint8] engaged TurboNAX 2-launch fused HC (M={d}, jhs={any}, l2_split={any})\n", .{ m, use_jhs, use_l2_split });
             }
             var mixed = Array{ .ctx = null };
             errdefer cmm.freeArr(&mixed);
@@ -634,20 +697,19 @@ pub fn hcReadPendingWithQuantOpts(
                 defer upm.deinit();
                 mixed_rot = upm.mixed_rot;
                 upm.mixed_rot = .{ .ctx = null };
-                if (batch == 1) {
-                    mixed = upm.mixed;
-                    upm.mixed = .{ .ctx = null };
-                    if (upm.inj.ctx != null) {
-                        inj = upm.inj;
-                        upm.inj = .{ .ctx = null };
-                    }
-                } else {
-                    mixed = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_reshape(&mixed, upm.mixed, &[_]c_int{ batch, seq_len, hidden }, 3, s));
-                    if (upm.inj.ctx != null) {
-                        inj = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_reshape(&inj, upm.inj, &[_]c_int{ batch, seq_len, hc, 1 }, 4, s));
-                    }
+                mixed = try moveOrReshape3(&upm.mixed, batch, seq_len, hidden, s);
+                if (upm.inj.ctx != null) {
+                    inj = try moveOrReshape4(&upm.inj, batch, seq_len, hc, 1, s);
+                }
+            } else if (use_l2_split) {
+                const injp_opt: ?Array = if (inj_w != null) nrd.inj_part else null;
+                var sr = try tnx.qwen4.hc.hcSiluRotOnly(nrd.down_part, injp_opt, hc, m, true, s);
+                defer sr.deinit();
+                var mx = try tnx.qwen4.hc.hcUpMixJhsOnly(sr.act_rot, uq, us, nrd.n4, hc, hidden, m, true, s);
+                defer cmm.freeArr(&mx);
+                mixed = try moveOrReshape3(&mx, batch, seq_len, hidden, s);
+                if (sr.inj.ctx != null) {
+                    inj = try moveOrReshape4(&sr.inj, batch, seq_len, hc, 1, s);
                 }
             } else if (inj_w != null) {
                 var upm = if (use_jhs)
@@ -655,29 +717,15 @@ pub fn hcReadPendingWithQuantOpts(
                 else
                     try tnx.qwen4.hc.hcSiluRotUpMix2WithInj(nrd.down_part, uq, us, nrd.n4, nrd.inj_part, hc, hidden, m, s);
                 defer upm.deinit();
-                if (batch == 1) {
-                    mixed = upm.mixed;
-                    upm.mixed = .{ .ctx = null };
-                    inj = upm.inj;
-                    upm.inj = .{ .ctx = null };
-                } else {
-                    mixed = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_reshape(&mixed, upm.mixed, &[_]c_int{ batch, seq_len, hidden }, 3, s));
-                    inj = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_reshape(&inj, upm.inj, &[_]c_int{ batch, seq_len, hc, 1 }, 4, s));
-                }
+                mixed = try moveOrReshape3(&upm.mixed, batch, seq_len, hidden, s);
+                inj = try moveOrReshape4(&upm.inj, batch, seq_len, hc, 1, s);
             } else {
-                const mx = if (use_jhs)
+                var mx = if (use_jhs)
                     try tnx.qwen4.hc.hcSiluRotUpMix2Jhs(nrd.down_part, uq, us, nrd.n4, hc, hidden, m, s)
                 else
                     try tnx.qwen4.hc.hcSiluRotUpMix2(nrd.down_part, uq, us, nrd.n4, hc, hidden, m, s);
-                if (batch == 1) {
-                    mixed = mx;
-                } else {
-                    defer _ = mlx.mlx_array_free(mx);
-                    mixed = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_reshape(&mixed, mx, &[_]c_int{ batch, seq_len, hidden }, 3, s));
-                }
+                defer cmm.freeArr(&mx);
+                mixed = try moveOrReshape3(&mx, batch, seq_len, hidden, s);
             }
             return .{ .mixed = mixed, .inj = inj, .mixed_rot = mixed_rot };
         }
@@ -933,7 +981,7 @@ pub fn hcReadPendingWithQuantOpts(
         const inj_w_opt: ?Array = if (w.inject) |*inj_w| inj_w.bf16 else null;
         const use_full_fuse = hcFullFuseEnabled() and seq_len >= 64 and m >= 64 and hc == 4 and hidden == 2048 and dw.rows == 256 and uw.cols == 256 and dw.fmt.scale == .block and dw.fmt.h == 256 and dw.fmt.b == 256 and !dw.fmt.wrow and uw.fmt.scale == .row and uw.fmt.h == 256 and inj_w_opt != null and w.norm_w.ctx != null;
         const use_no_n4 = hcPrefillNoN4Enabled() and (@rem(hidden, 128) == 0);
-        const use_mega_down = isMegaDownEligible(c, w) and m >= 64;
+        const use_mega_down = isMegaDownEligible(c, w) and m >= hcMegaMinM();
         const can_fuse_moe_pending = !use_full_fuse and use_mega_down and batch == 1 and
             tnx.qwen4.hc.hcMegaFastEnabled() and tnx.qwen4.hc.hcMega1PassEnabled() and
             tnx.qwen4.hc.hcMegaSplitK(hc, m, true) > 1;

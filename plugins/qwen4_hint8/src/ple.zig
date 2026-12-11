@@ -37,6 +37,7 @@ fn ensureRowContiguous(arr: Array, s: Stream) !ContigArr {
 var g_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled(default), 2=disabled('0')
 var g_ple_fast_gather_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_ple_gpu_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_ple_fuse_conv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_ple_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
 
 fn prefillPrewarmEnabled() bool {
@@ -72,6 +73,18 @@ pub fn pleGpuV2Enabled() bool {
     const enabled = if (std.c.getenv("TNX_PLE_GPU_V2")) |v| v[0] == '1' else false;
     g_ple_gpu_v2_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
+}
+
+pub fn pleFuseConvEnabled() bool {
+    const cached = g_ple_fuse_conv_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("TNX_PLE_FUSE_CONV")) |v| v[0] == '1' else false;
+    g_ple_fuse_conv_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+pub fn pleFastEnabled() bool {
+    return ple_table.pleFastEnabled();
 }
 
 pub const GatherTiming = struct {
@@ -273,6 +286,100 @@ pub fn prebuildEmbArray(host_u16: []const u16, nh: usize, dim: u32, batch: c_int
     return mlx.mlx_array_new_data(host_u16.ptr, &shape, 3, .bfloat16);
 }
 
+/// Start an asynchronous PLE gather on `table`'s persistent `PleGatherPool` into a 16 KB-aligned
+/// double-buffered `mmap` slot without spawning a thread.
+pub fn startFastGatherAsync(
+    hash: *const ple_table.NgramHash,
+    table: *const ple_table.EmbeddedBf16Table,
+    state: *const PleSlotState,
+    ids: []const u32,
+    do_timing: bool,
+) !ple_table.PleGatherPool.AsyncHandle {
+    const pool = try table.ensurePlePool();
+    const prev = prevOf(state, hash.eos);
+    const ctx_len: usize = hash.ngram_size - 1;
+    return try pool.submitAsync(table.held, hash, prev[0..ctx_len], ids, table.dim, do_timing);
+}
+
+/// Advance `state.prev` after a fast async gather has completed.
+pub fn advanceSlotPrev(state: *PleSlotState, eos: u32, ids: []const u32, ctx_len: usize) void {
+    advancePrev(state, prevOf(state, eos), ids, ctx_len);
+}
+
+/// Wrap an `AsyncHandle`'s 16 KB page-aligned `mmap` slot as a zero-copy MLX BF16 `[batch, seq_len, nh * dim]`
+/// array via `mlx_array_new_data_managed_payload`, padding to a 16 KB page boundary via zero-copy `mlx_slice`
+/// when needed, and falling back cleanly to `mlx_array_new_data` if wrapping is unavailable.
+pub fn prebuildEmbArrayZeroCopy(handle: *ple_table.PleGatherPool.AsyncHandle, batch: c_int, seq_len: c_int, s: Stream) !Array {
+    handle.wait();
+    const emb_dim: usize = @as(usize, handle.dim) * handle.n_heads;
+    const shape = [_]c_int{ batch, seq_len, @intCast(emb_dim) };
+    const n_tokens: usize = @intCast(batch * seq_len);
+    const need_bytes: usize = n_tokens * emb_dim * 2;
+    const page: usize = std.heap.pageSize();
+    const row_bytes: usize = emb_dim * 2;
+    const padded_bytes: usize = std.mem.alignForward(usize, @max(need_bytes, page), page);
+
+    if (need_bytes > 0 and (need_bytes % page) == 0 and need_bytes <= handle.slot.mem.len) {
+        const arr = mlx.mlx_array_new_data_managed_payload(
+            handle.slot.mem.ptr,
+            &shape,
+            3,
+            .bfloat16,
+            handle.slot,
+            ple_table.PleMmapSlot.onMlxRelease,
+        );
+        if (arr.ctx != null) {
+            handle.slot_consumed = true;
+            return arr;
+        }
+        handle.slot.releaseIfNotFired();
+        handle.slot_consumed = true;
+        return mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
+    }
+
+    if (batch == 1 and need_bytes > 0 and padded_bytes <= handle.slot.mem.len and row_bytes > 0 and (padded_bytes % row_bytes) == 0) {
+        const padded_rows: c_int = @intCast(padded_bytes / row_bytes);
+        const p_shape = [_]c_int{ padded_rows, @intCast(emb_dim) };
+        const base_arr = mlx.mlx_array_new_data_managed_payload(
+            handle.slot.mem.ptr,
+            &p_shape,
+            2,
+            .bfloat16,
+            handle.slot,
+            ple_table.PleMmapSlot.onMlxRelease,
+        );
+        if (base_arr.ctx != null) {
+            handle.slot_consumed = true;
+            defer _ = mlx.mlx_array_free(base_arr);
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(
+                &sliced,
+                base_arr,
+                &[_]c_int{ 0, 0 },
+                2,
+                &[_]c_int{ seq_len, @intCast(emb_dim) },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                s,
+            ));
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_reshape(&out, sliced, &shape, 3, s));
+            return out;
+        }
+        handle.slot.releaseIfNotFired();
+        handle.slot_consumed = true;
+        return mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
+    }
+
+    const fallback = mlx.mlx_array_new_data(handle.out_u16.ptr, &shape, 3, .bfloat16);
+    handle.slot.releaseUnused();
+    handle.slot_consumed = true;
+    return fallback;
+}
+
 /// Apply PLE layer residual injection (`stream + ple_addend`) from a prebuilt MLX BF16 array,
 /// optionally folding a pending Layer-0 `hcWrite(prev_out, prev_inj)` on the V2 GPU path (or applying it first on fallback).
 pub fn forwardWithEmbArrayPending(
@@ -429,6 +536,72 @@ fn forwardWithEmb(
         hc_cnt >= 1 and hc_cnt <= 8 and k_size >= 1 and k_size <= 8;
 
     const write_bf16 = !has_write or (mlx.mlx_array_dtype(prev_out_opt.?) == .bfloat16 and mlx.mlx_array_dtype(prev_inj_opt.?) == .bfloat16);
+
+    if (pleFuseConvEnabled() and
+        can_fused_common and
+        write_bf16 and
+        batch == 1 and
+        pw.joined_kv != null and
+        k_size >= 2 and
+        seq_len >= state_len and
+        seq_len >= 64)
+    {
+        const stream_rc = try ensureRowContiguous(stream, s);
+        defer stream_rc.deinit();
+
+        var prev_out_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        defer prev_out_rc.deinit();
+        var prev_inj_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        defer prev_inj_rc.deinit();
+        var po_arg: ?Array = null;
+        var pi_arg: ?Array = null;
+        if (has_write) {
+            prev_out_rc = try ensureRowContiguous(prev_out_opt.?, s);
+            prev_inj_rc = try ensureRowContiguous(prev_inj_opt.?, s);
+            po_arg = prev_out_rc.arr;
+            pi_arg = prev_inj_rc.arr;
+        }
+
+        const j_out = try h8l.matmul(emb, &pw.joined_kv.?, &emb_cache, s);
+        defer _ = mlx.mlx_array_free(j_out);
+
+        var prev_state_rc: ContigArr = .{ .arr = .{ .ctx = null }, .owned = false };
+        defer prev_state_rc.deinit();
+        var prev_opt_fc: ?Array = null;
+        if (states[0].conv_state.ctx != null) {
+            prev_state_rc = try ensureRowContiguous(states[0].conv_state, s);
+            prev_opt_fc = prev_state_rc.arr;
+        }
+
+        var fc = try tnx.qwen4.ple.pleGateNormConvAddV2(
+            prev_opt_fc,
+            j_out,
+            stream_rc.arr,
+            po_arg,
+            pi_arg,
+            pw.norm_key,
+            pw.norm_query,
+            pw.norm_conv,
+            pw.conv_w,
+            hc_cnt,
+            hidden,
+            batch,
+            seq_len,
+            k_size,
+            dilation,
+            c.rms_norm_eps,
+            s,
+        );
+        defer fc.deinit();
+
+        cmm.freeArr(&states[0].conv_state);
+        states[0].conv_state = fc.new_state;
+        fc.new_state = .{ .ctx = null };
+
+        const out = fc.out;
+        fc.out = .{ .ctx = null };
+        return out;
+    }
 
     if (pleGpuV2Enabled() and
         can_fused_common and
@@ -838,7 +1011,30 @@ fn prewarmPlePrefill(s: Stream) !void {
         ca.new_state = .{ .ctx = null };
     }
 
-    if (pleGpuV2Enabled()) {
+    if (pleFuseConvEnabled()) {
+        const prev_out = try zeroArr(&[_]c_int{ 1, seq_len, hidden }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(prev_out);
+        const prev_inj = try zeroArr(&[_]c_int{ 1, seq_len, hc, 1 }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(prev_inj);
+
+        var fc_w = try tnx.qwen4.ple.pleGateNormConvAddV2(null, j_in, stream_in, prev_out, prev_inj, norm_key, norm_query, norm_conv, conv_w, hc, hidden, 1, seq_len, k_size, dilation, eps, s);
+        defer fc_w.deinit();
+        ev_buf[ev_n] = fc_w.out;
+        ev_n += 1;
+        fc_w.out = .{ .ctx = null };
+        ev_buf[ev_n] = fc_w.new_state;
+        ev_n += 1;
+        fc_w.new_state = .{ .ctx = null };
+
+        var fc_nw = try tnx.qwen4.ple.pleGateNormConvAddV2(null, j_in, stream_in, null, null, norm_key, norm_query, norm_conv, conv_w, hc, hidden, 1, seq_len, k_size, dilation, eps, s);
+        defer fc_nw.deinit();
+        ev_buf[ev_n] = fc_nw.out;
+        ev_n += 1;
+        fc_nw.out = .{ .ctx = null };
+        ev_buf[ev_n] = fc_nw.new_state;
+        ev_n += 1;
+        fc_nw.new_state = .{ .ctx = null };
+    } else if (pleGpuV2Enabled()) {
         const prev_out = try zeroArr(&[_]c_int{ 1, seq_len, hidden }, .bfloat16, s);
         defer _ = mlx.mlx_array_free(prev_out);
         const prev_inj = try zeroArr(&[_]c_int{ 1, seq_len, hc, 1 }, .bfloat16, s);
