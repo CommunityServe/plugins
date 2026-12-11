@@ -7,6 +7,9 @@ const log = kit.log;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn remove(path: [*:0]const u8) c_int;
 
+const embedded_hint4l_env = @embedFile("../qwen4_hint4l.env");
+const embedded_hint8_env = @embedFile("../qwen4_hint8.env");
+
 var g_loaded: std.atomic.Value(bool) = .init(false);
 
 const ApplyStats = struct {
@@ -156,6 +159,11 @@ pub fn loadDefaultsForPack(is_hint4l: bool) void {
     for (selectDefaultFilenames(is_hint4l)) |fname| {
         if (tryLoadNamed(fname, content_buf)) return;
     }
+
+    const embedded = if (is_hint4l) embedded_hint4l_env else embedded_hint8_env;
+    const emb_name = if (is_hint4l) "qwen4_hint4l.env" else "qwen4_hint8.env";
+    const st = applyContent(embedded, null);
+    log.info("[qwen4_hint8] loaded {d} defaults from embedded {s} ({d} overridden by env)\n", .{ st.loaded, emb_name, st.overridden });
 }
 
 test "qwen4_hint8: env_file parses KEY=VAL, strips quotes/comments, skips MLX_SERVE_FLAGS, and respects no-overwrite" {
@@ -201,4 +209,18 @@ test "qwen4_hint8: env_file selects hint4l.env with hint8.env fallback for HINT4
     try std.testing.expectEqual(@as(usize, 2), h4.len);
     try std.testing.expectEqualStrings("qwen4_hint4l.env", h4[0]);
     try std.testing.expectEqualStrings("qwen4_hint8.env", h4[1]);
+}
+
+test "qwen4_hint8: embedded default env files carry combined Wave 5 speed, decode, and accuracy settings" {
+    const required = [_][]const u8{
+        "TNX_GDN_PAR_ST_DT=f32",
+        "MLX_SERVE_QWEN4_WIDE_RESERVE=4",
+        "TNX_QUANT_FAST=1",
+        "TNX_MOE_RQ_FAST=2",
+        "TNX_MOE_S2_KG2_OVERLAP=1",
+    };
+    for (required) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, embedded_hint4l_env, needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, embedded_hint8_env, needle) != null);
+    }
 }

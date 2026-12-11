@@ -5,6 +5,13 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const qk_norm_rope = kit.blocks.rope.qk_norm_rope;
+const gdn_dec = kit.blocks.gdn.decode;
+const gdn_fused = kit.blocks.gdn.decode_fused;
+const gdn_kernels = kit.blocks.gdn.kernels;
+const attn256 = kit.blocks.attention.attn256;
+const sdpa = kit.blocks.attention.sdpa;
+const tnx = @import("turbonax");
+const cfg_mod = @import("../config.zig");
 const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
 const h8m = @import("hint8_moe.zig");
@@ -13,11 +20,14 @@ const gdn = @import("gdn.zig");
 const attn = @import("attn.zig");
 const ple = @import("ple.zig");
 const ple_table = @import("ple_table.zig");
+const hessian = @import("hessian.zig");
 const load_mod = @import("load.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
+const wide_reserve = @import("wide_reserve.zig");
 
 const Array = cmm.Array;
+const Stream = cmm.Stream;
 
 pub const SlotState = struct {
     ple_state: ple.PleSlotState = .{},
@@ -171,6 +181,20 @@ fn df2NoFlushEnabled() bool {
     return enabled;
 }
 
+fn captureTrimmedMix(arr: Array, seq_len: c_int, win_c: c_int, s: cmm.Stream) !Array {
+    if (win_c > 0 and seq_len > win_c) {
+        const ash = mlx.getShape(arr);
+        var sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sl);
+        try mlx.check(mlx.mlx_slice(&sl, arr, &[_]c_int{ 0, seq_len - win_c, 0 }, 3, &[_]c_int{ ash[0], seq_len, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        var sl_c = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sl_c);
+        try mlx.check(mlx.mlx_contiguous(&sl_c, sl, false, s));
+        return sl_c;
+    }
+    return try cmm.cloneArr(arr);
+}
+
 fn appendDflash2Async(
     m: *load_mod.LoadedModel,
     ms: *mtp_mod.MtpSlotState,
@@ -234,6 +258,63 @@ pub fn syncArrs(arrs: []const Array) void {
     if (mlx.mlx_vector_array_size(ev) > 0) mlx.check(mlx.mlx_eval(ev)) catch {};
 }
 
+fn savePrevMoeArrs(prev: *[7]Array, prev_n: *usize, moe_res: h8m.MoeForwardOut) !void {
+    for (prev[0..prev_n.*]) |*pa| cmm.freeArr(pa);
+    prev_n.* = 0;
+    errdefer {
+        for (prev[0..prev_n.*]) |*pa| cmm.freeArr(pa);
+        prev_n.* = 0;
+    }
+    switch (moe_res) {
+        .merged => |arr| {
+            prev[0] = try cmm.cloneArr(arr);
+            prev_n.* = 1;
+        },
+        .deferred => |d| {
+            prev[0] = try cmm.cloneArr(d.routed_f32);
+            prev_n.* = 1;
+            prev[1] = try cmm.cloneArr(d.s_down);
+            prev_n.* = 2;
+            prev[2] = try cmm.cloneArr(d.sg_logit);
+            prev_n.* = 3;
+        },
+        .deferred_det5 => |d| {
+            const src_arrs = [_]Array{ d.det5.y_acc, d.det5.ht_key, d.det5.ht_val, d.det5.ovf_bloom, d.det5.ht_stat, d.s_down, d.sg_logit };
+            for (src_arrs, 0..) |elem, idx| {
+                prev[idx] = try cmm.cloneArr(elem);
+                prev_n.* = idx + 1;
+            }
+        },
+    }
+}
+
+fn kickPreUnpackForLayer(
+    c: *const cfg_mod.Config,
+    h4: *const h8m.Hint4lExperts,
+    dep: Array,
+    async_unpack_mode: u8,
+    pre_gu_i8: *Array,
+    pre_split2: *h8m.PreUnpackSplit2,
+) !void {
+    if ((async_unpack_mode == 6 or async_unpack_mode == 7) and h8m.h4lUnpackSplit2Enabled()) {
+        pre_split2.* = try h8m.kickHint4lUnpackSplit2WithDep(c, h4, dep, async_unpack_mode == 7);
+    } else if (async_unpack_mode == 4) {
+        pre_gu_i8.* = try h8m.kickHint4lUnpackGateUpWithDep(c, h4, dep);
+    } else if (async_unpack_mode == 1 or async_unpack_mode == 2) {
+        pre_gu_i8.* = try h8m.kickHint4lUnpackGateUpAsync(c, h4);
+    }
+}
+
+fn logWideStatsIfEnabled(seq_len: c_int) void {
+    if (seq_len < 4096) return;
+    if (!wide_reserve.statsEnabled()) return;
+    const ws = wide_reserve.stats() orelse return;
+    kit.log.info(
+        "[qwen4_hint8] wide_reserve stats (S={d}): buffers={d} bytes={d}MB idle={d}MB hits={d} misses={d} miss_mb={d}\n",
+        .{ seq_len, ws.buffers, ws.bytes >> 20, ws.idle >> 20, ws.hits, ws.misses, ws.miss_bytes >> 20 },
+    );
+}
+
 pub fn forward(
     m: *load_mod.LoadedModel,
     slot: *SlotState,
@@ -266,6 +347,19 @@ pub fn forward(
     const batch: c_int = 1;
     const seq_len: c_int = @intCast(f.rows);
     const hc_cnt: c_int = @intCast(c.hc_count);
+    wide_reserve.armIfLazyForPrefill(seq_len);
+    wide_reserve.disarmIfBatchedDecode(batch);
+
+    const do_ple_timing = pleTimingEnabled();
+    const ple_fast = ple.pleFastEnabled();
+    const has_ple_layer = for (m.layers) |*lay| {
+        if (lay.ple != null) break true;
+    } else false;
+    var ple_fast_handle: ?ple_table.PleGatherPool.AsyncHandle = if (ple_fast and seq_len >= 256 and has_ple_layer and m.ple_table.isHeld())
+        try ple.startFastGatherAsync(&m.ple_hash, &m.ple_table, &slot.ple_state, resolved.host, do_ple_timing)
+    else
+        null;
+    defer if (ple_fast_handle) |*fh| fh.deinit();
 
     const angles_opt: ?Array = if (c.head_dim == 256 and seq_len >= 1 and seq_len <= 32)
         try qk_norm_rope.ropeAngleRows(
@@ -307,7 +401,6 @@ pub fn forward(
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const do_ple_timing = pleTimingEnabled();
     const fast_gather = ple.pleFastGatherEnabled();
     const PlePrefetchState = struct {
         allocator: std.mem.Allocator,
@@ -362,7 +455,7 @@ pub fn forward(
         .fast_gather = fast_gather,
         .do_timing = do_ple_timing,
     };
-    var ple_thr: ?std.Thread = if (seq_len >= 512 and m.layers.len > 1 and m.layers[1].ple != null)
+    var ple_thr: ?std.Thread = if (ple_fast_handle == null and seq_len >= 512 and m.layers.len > 1 and m.layers[1].ple != null)
         std.Thread.spawn(.{}, PlePrefetchState.run, .{&ple_prefetch}) catch null
     else
         null;
@@ -387,6 +480,15 @@ pub fn forward(
     defer for (&df2_caps) |*ca| cmm.freeArr(ca);
     const df2_active = (m.dflash2 != null and mtp_slot != null);
     const df2_tap_mode = if (df2_active) dflash2_mod.tapMode() else .mean;
+
+    var prev_moe_arrs: [8][7]Array = @splat(@splat(.{ .ctx = null }));
+    defer for (&prev_moe_arrs) |*slot_arrs| {
+        for (slot_arrs) |*pa| cmm.freeArr(pa);
+    };
+    var prev_moe_n: [8]usize = @splat(0);
+    var prev_moe_len: usize = 0;
+    const async_unpack_mode = h8m.h4lAsyncUnpackMode();
+    const async_sync_depth = h8m.h4lAsyncSyncDepth();
 
     var qi: u32 = 0;
     for (m.layers, 0..) |*l, li| {
@@ -415,7 +517,27 @@ pub fn forward(
             var ple_thr_tot_ns: i64 = 0;
             var ple_join_wait_ns: i64 = 0;
             var ple_gpu_ns: i64 = 0;
-            const next_h = if (ple_thr) |thr| blk_ple: {
+            const next_h = if (ple_fast_handle) |*fh| blk_ple_fast: {
+                const tj0 = if (do_ple_timing) monoNs() else 0;
+                fh.wait();
+                if (do_ple_timing) ple_join_wait_ns = monoNs() - tj0;
+                ple.advanceSlotPrev(&slot.ple_state, m.ple_hash.eos, resolved.host, m.ple_hash.ngram_size - 1);
+                ple_gather_ns = fh.gather_ns;
+                ple_thr_tot_ns = fh.gather_ns;
+                const tu0 = if (do_ple_timing) monoNs() else 0;
+                const emb_arr = try ple.prebuildEmbArrayZeroCopy(fh, batch, seq_len, s);
+                defer _ = mlx.mlx_array_free(emb_arr);
+                if (do_ple_timing) ple_upload_ns = monoNs() - tu0;
+                const tg0 = if (do_ple_timing) monoNs() else 0;
+                const res_h = try ple.forwardWithEmbArrayPending(c, pw, &slot.ple_state, h, emb_arr, ple_po_opt, ple_pi_opt, m.ones_hidden, batch, seq_len, s);
+                if (do_ple_timing) {
+                    syncArr(res_h);
+                    ple_gpu_ns = monoNs() - tg0;
+                }
+                fh.deinit();
+                ple_fast_handle = null;
+                break :blk_ple_fast res_h;
+            } else if (ple_thr) |thr| blk_ple: {
                 const tj0 = if (do_ple_timing) monoNs() else 0;
                 thr.join();
                 ple_thr = null;
@@ -482,14 +604,14 @@ pub fn forward(
                 ns_ple += monoNs() - tp0;
             }
             if (do_ple_timing) {
-                const workers = ple_table.pleGatherWorkers();
+                const workers = if (ple_fast) ple_table.pleFastWorkers() else ple_table.pleGatherWorkers();
                 const hash_gather_ns = ple_hash_ns + ple_gather_ns;
-                if (fast_gather) {
+                if (fast_gather or ple_fast) {
                     kit.log.info(
                         "[ple-timing] S={d} fast={any} workers={d} superpage={any} | gather_total_ms={d:.2} upload_ms={d:.2} thr_tot_ms={d:.2} join_wait_ms={d:.2} ple_gpu_ms={d:.2}\n",
                         .{
                             seq_len,
-                            fast_gather,
+                            fast_gather or ple_fast,
                             workers,
                             m.ple_table.held_superpage,
                             @as(f64, @floatFromInt(hash_gather_ns)) / 1e6,
@@ -522,170 +644,346 @@ pub fn forward(
             h = next_h;
         }
 
+        const async_unpack = h8m.canAsyncUnpackHint4l(c, &l.moe, batch, seq_len, s);
+        var pre_gu_i8: Array = .{ .ctx = null };
+        defer cmm.freeArr(&pre_gu_i8);
+        var pre_split2: h8m.PreUnpackSplit2 = .{};
+        defer pre_split2.deinit();
+
+        const compile_decode_on = compileDecodeEnabled() and batch == 1 and seq_len >= 1 and seq_len <= compile_max_m and mlx.streamIsGpu(s);
+        const prev_out_opt: ?Array = if (pending) |pd| (if (!pd.hasDeferredMoe()) pd.out else null) else null;
+        const prev_inj_opt: ?Array = if (pending) |pd| (if (!pd.hasDeferredMoe()) pd.inj else null) else null;
+
         // Attention/GDN block under HC read/write (deferred write fused into next hc_mlp read when eligible).
         const thc_a0 = if (do_rl) monoNs() else 0;
         const is_df2_attn_tap = df2_active and df2_tap_mode == .attn_mix and m.dflash2.?.capturesLayer(layer_u32) != null;
-        const skip_attn_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_attn_tap and switch (l.attn) {
-            .linear => false,
-            .full => |*aw| attn.canSkipBf16Mixed(c, aw, batch, seq_len, s),
-        };
-        var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, true, skip_attn_mixed, s);
-        defer pre_a.deinit();
-        if (df2_active and df2_tap_mode == .attn_mix) {
-            if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
-                df2_caps[cap_idx] = try cmm.cloneArr(pre_a.mixed);
-            }
-        }
-        if (do_rl) {
-            syncArr(if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q);
-            ns_hc += monoNs() - thc_a0;
-        }
-        const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
-        const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
-        const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
-        const tat0 = if (do_rl) monoNs() else 0;
-        const attn_out = switch (l.attn) {
-            .linear => |*gw| blk_gd: {
-                const go = try gdn.forwardWithPreQuant(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, layer_u32, batch, seq_len, s);
-                if (do_rl) {
-                    syncArr(go);
-                    ns_gdn += monoNs() - tat0;
-                }
-                break :blk_gd go;
-            },
-            .full => |*aw| blk_full: {
-                const ao = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, qi, offset, batch, seq_len, angles_opt, eps_arr_opt, s);
-                if (do_rl) {
-                    syncArr(ao);
-                    ns_attn += monoNs() - tat0;
-                }
-                qi += 1;
-                break :blk_full ao;
-            },
-        };
-        defer _ = mlx.mlx_array_free(attn_out);
-        try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, batch, seq_len, &l.hc_mlp, &pending, s);
+        var attn_out: Array = .{ .ctx = null };
+        defer cmm.freeArr(&attn_out);
+        var pre_a_inj: Array = .{ .ctx = null };
+        defer cmm.freeArr(&pre_a_inj);
 
-        // MoE block under HC read/write
-        const thc_m0 = if (do_rl) monoNs() else 0;
-        const is_df2_mlp_tap = df2_active and df2_tap_mode == .mlp_mix and m.dflash2.?.capturesLayer(layer_u32) != null;
-        const skip_moe_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_mlp_tap and h8m.canSkipBf16Mixed(c, &l.moe, batch, seq_len, s);
-        var pre_m = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_mlp, m.ones_hidden, batch, seq_len, &pending, true, skip_moe_mixed, s);
-        defer pre_m.deinit();
-        if (df2_active and df2_tap_mode == .mlp_mix) {
-            if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
-                df2_caps[cap_idx] = try cmm.cloneArr(pre_m.mixed);
-            }
+        switch (l.attn) {
+            .linear => |*gw| {
+                if (compile_decode_on and canCompileRegionB(m, li, h, prev_out_opt, prev_inj_opt, seq_len)) {
+                    var reg_b = try runRegionB(m, li, h, prev_out_opt, prev_inj_opt, seq_len);
+                    defer reg_b.deinit();
+                    if (pending) |*pd| {
+                        pd.deinit();
+                        pending = null;
+                    }
+                    cmm.freeArr(&h);
+                    h = reg_b.h_next;
+                    reg_b.h_next = .{ .ctx = null };
+                    if (df2_active and df2_tap_mode == .attn_mix) {
+                        if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
+                            const win_c: c_int = @intCast(m.dflash2.?.config.sliding_window);
+                            df2_caps[cap_idx] = try captureTrimmedMix(reg_b.pre_a_mixed, seq_len, win_c, s);
+                        }
+                    }
+                    if (do_rl) {
+                        syncArr(reg_b.j_all);
+                        ns_hc += monoNs() - thc_a0;
+                    }
+                    const tat0 = if (do_rl) monoNs() else 0;
+                    attn_out = try gdnFromPreProj(m, li, &reg_b, cache_ops, cache, seq_len);
+                    if (do_rl) {
+                        syncArr(attn_out);
+                        ns_gdn += monoNs() - tat0;
+                    }
+                    pre_a_inj = reg_b.pre_a_inj;
+                    reg_b.pre_a_inj = .{ .ctx = null };
+                } else {
+                    var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, true, false, s);
+                    defer pre_a.deinit();
+                    if (df2_active and df2_tap_mode == .attn_mix) {
+                        if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
+                            const win_c: c_int = @intCast(m.dflash2.?.config.sliding_window);
+                            df2_caps[cap_idx] = try captureTrimmedMix(pre_a.mixed, seq_len, win_c, s);
+                        }
+                    }
+                    if (do_rl) {
+                        syncArr(if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q);
+                        ns_hc += monoNs() - thc_a0;
+                    }
+                    if (async_unpack) {
+                        const dep = if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q;
+                        try kickPreUnpackForLayer(c, &l.moe.routed.hint4l, dep, async_unpack_mode, &pre_gu_i8, &pre_split2);
+                    }
+                    const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+                    const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
+                    const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
+                    const tat0 = if (do_rl) monoNs() else 0;
+                    attn_out = try gdn.forwardWithPreQuant(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, layer_u32, batch, seq_len, s);
+                    if (do_rl) {
+                        syncArr(attn_out);
+                        ns_gdn += monoNs() - tat0;
+                    }
+                    pre_a_inj = pre_a.inj;
+                    pre_a.inj = .{ .ctx = null };
+                }
+            },
+            .full => |*aw| {
+                const dense_prefix_blk = attn.qsaDensePrefixEnabled() and offset == 0 and seq_len > @as(c_int, @intCast(c.indexer_budget + c.indexer_compress_ratio));
+                if (compile_decode_on and !dense_prefix_blk and canCompileRegionC(m, li, h, prev_out_opt, prev_inj_opt, angles_opt, seq_len)) {
+                    var reg_c = try runRegionC(m, li, h, prev_out_opt, prev_inj_opt, angles_opt, seq_len);
+                    defer reg_c.deinit();
+                    if (pending) |*pd| {
+                        pd.deinit();
+                        pending = null;
+                    }
+                    cmm.freeArr(&h);
+                    h = reg_c.h_next;
+                    reg_c.h_next = .{ .ctx = null };
+                    if (df2_active and df2_tap_mode == .attn_mix) {
+                        if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
+                            const win_c: c_int = @intCast(m.dflash2.?.config.sliding_window);
+                            df2_caps[cap_idx] = try captureTrimmedMix(reg_c.pre_a_mixed, seq_len, win_c, s);
+                        }
+                    }
+                    if (do_rl) {
+                        syncArr(reg_c.q_rope);
+                        ns_hc += monoNs() - thc_a0;
+                    }
+                    const tat0 = if (do_rl) monoNs() else 0;
+                    attn_out = try attnFromPrePrep(m, li, qi, &slot.qsa_layers[li], &reg_c, cache_ops, cache, offset, seq_len);
+                    if (do_rl) {
+                        syncArr(attn_out);
+                        ns_attn += monoNs() - tat0;
+                    }
+                    qi += 1;
+                    pre_a_inj = reg_c.pre_a_inj;
+                    reg_c.pre_a_inj = .{ .ctx = null };
+                } else {
+                    const skip_attn_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_attn_tap and attn.canSkipBf16Mixed(c, aw, batch, seq_len, s);
+                    var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, true, skip_attn_mixed, s);
+                    defer pre_a.deinit();
+                    if (df2_active and df2_tap_mode == .attn_mix) {
+                        if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
+                            const win_c: c_int = @intCast(m.dflash2.?.config.sliding_window);
+                            df2_caps[cap_idx] = try captureTrimmedMix(pre_a.mixed, seq_len, win_c, s);
+                        }
+                    }
+                    if (do_rl) {
+                        syncArr(if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q);
+                        ns_hc += monoNs() - thc_a0;
+                    }
+                    if (async_unpack) {
+                        const dep = if (pre_a.mixed.ctx != null) pre_a.mixed else pre_a.mixed_q;
+                        try kickPreUnpackForLayer(c, &l.moe.routed.hint4l, dep, async_unpack_mode, &pre_gu_i8, &pre_split2);
+                    }
+                    const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+                    const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
+                    const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
+                    const tat0 = if (do_rl) monoNs() else 0;
+                    attn_out = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, qi, offset, batch, seq_len, angles_opt, eps_arr_opt, s);
+                    if (do_rl) {
+                        syncArr(attn_out);
+                        ns_attn += monoNs() - tat0;
+                    }
+                    qi += 1;
+                    pre_a_inj = pre_a.inj;
+                    pre_a.inj = .{ .ctx = null };
+                }
+            },
         }
-        if (do_rl) {
-            syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
-            ns_hc += monoNs() - thc_m0;
-        }
-        const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
-        const m_q_opt: ?Array = if (pre_m.mixed_q.ctx != null) pre_m.mixed_q else null;
-        const m_s_opt: ?Array = if (pre_m.mixed_s.ctx != null) pre_m.mixed_s else null;
+
         const next_no_ple = li + 1 < m.layers.len and m.layers[li + 1].ple == null;
+        const is_df2_mlp_tap = df2_active and df2_tap_mode == .mlp_mix and m.dflash2.?.capturesLayer(layer_u32) != null;
         const df2_post_cap_idx: ?usize = if (df2_active and df2_tap_mode != .attn_mix and df2_tap_mode != .mlp_mix)
             m.dflash2.?.capturesLayer(layer_u32)
         else
             null;
-        const defer_mode: h8m.MoeDeferMode = if (next_no_ple and (df2_post_cap_idx == null) and batch == 1 and seq_len >= 64)
-            (if (hc.canFuseDet5Prefill(c, &m.layers[li + 1].hc_attn, seq_len))
-                .det5
-            else if (hc.moeHcFuseEnabled())
-                .moe_f32
-            else
-                .none)
-        else
-            .none;
-        const tmoe0 = if (do_rl) monoNs() else 0;
-        var moe_out = try h8m.forwardLayerWithPreQuantDeferred(c, &l.moe, pre_m.mixed, m_rot_opt, m_q_opt, m_s_opt, @intCast(li), defer_mode, s);
-        defer moe_out.deinit();
-        if (do_rl) {
-            switch (moe_out) {
-                .merged => |arr| syncArr(arr),
-                .deferred => |d| syncArrs(&[_]Array{ d.routed_f32, d.s_down, d.sg_logit }),
-                .deferred_det5 => |d| syncArrs(&[_]Array{ d.det5.y_acc, d.det5.ht_key, d.det5.ht_val, d.det5.ovf_bloom, d.det5.ht_stat, d.s_down, d.sg_logit }),
-            }
-            ns_moe += monoNs() - tmoe0;
-        }
-
         const eff_ev = prefillEvalEvery(f.eval_every);
         const has_eval = eff_ev > 0 and ((li + 1) % eff_ev == 0 or li + 1 == m.layers.len);
-        const thcw0 = if (do_rl) monoNs() else 0;
-        switch (moe_out) {
-            .deferred_det5 => |d| {
-                if (next_no_ple) {
-                    try hc.hcWriteOrDeferDet5(c, &h, d.det5, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
-                } else {
-                    const m_tot = batch * seq_len;
-                    const hidden_i: c_int = @intCast(c.hidden_size);
-                    const merged_2d = try @import("turbonax").hint8_moe_fused.finalizeDetI32Det5Prepared(
-                        d.det5.y_acc,
-                        d.det5.ht_key,
-                        d.det5.ht_val,
-                        d.det5.ovf_bloom,
-                        d.det5.ht_stat,
-                        d.s_down,
-                        d.sg_logit,
-                        m_tot,
-                        hidden_i,
-                        .bfloat16,
-                        s,
-                    );
-                    defer _ = mlx.mlx_array_free(merged_2d);
-                    var merged_3d = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(merged_3d);
-                    try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
-                    const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
-                    h = next_h;
+
+        if (compile_decode_on and !is_df2_mlp_tap and pending == null and canCompileRegionA(m, li, h, attn_out, pre_a_inj, seq_len)) {
+            if (prev_moe_n[1] > 0) {
+                for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
+                prev_moe_n[1] = 0;
+            }
+            if (prev_moe_len > 0) {
+                for (0..prev_moe_len) |si| {
+                    for (prev_moe_arrs[si][0..prev_moe_n[si]]) |*pa| cmm.freeArr(pa);
+                    prev_moe_n[si] = 0;
                 }
-            },
-            .deferred => |d| {
-                if (next_no_ple) {
-                    try hc.hcWriteOrDeferMoe(c, &h, d.routed_f32, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+                prev_moe_len = 0;
+            }
+            const tmoe0 = if (do_rl) monoNs() else 0;
+            var reg_a = try runRegionA(m, li, h, attn_out, pre_a_inj, seq_len);
+            defer reg_a.deinit();
+            cmm.freeArr(&h);
+            h = reg_a.h_next;
+            reg_a.h_next = .{ .ctx = null };
+            if (do_rl) {
+                syncArr(reg_a.mlp_out);
+                ns_moe += monoNs() - tmoe0;
+            }
+            const thcw0 = if (do_rl) monoNs() else 0;
+            if (next_no_ple) {
+                try hc.hcWriteOrDefer(c, &h, reg_a.mlp_out, reg_a.pre_m_inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+            } else {
+                const next_h = try hc.hcWrite(c, h, reg_a.mlp_out, reg_a.pre_m_inj, batch, seq_len, s);
+                cmm.freeArr(&h);
+                h = next_h;
+            }
+            if (do_rl) ns_hc += monoNs() - thcw0;
+        } else {
+            try hc.hcWriteOrDefer(c, &h, attn_out, pre_a_inj, batch, seq_len, &l.hc_mlp, &pending, s);
+
+            if (async_unpack and async_unpack_mode == 1) {
+                if (pending) |pd| {
+                    try h8m.asyncEvalArrs(&.{ pd.out, pd.inj });
                 } else {
-                    // Fallback if allow_moe_defer were ever true without next_no_ple
-                    const m_tot = batch * seq_len;
-                    const hidden_i: c_int = @intCast(c.hidden_size);
-                    const merged_2d = try @import("turbonax").hint8_moe_fused.moeAddSharedGate(d.routed_f32, d.s_down, d.sg_logit, m_tot, hidden_i, .bfloat16, s);
-                    defer _ = mlx.mlx_array_free(merged_2d);
-                    var merged_3d = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(merged_3d);
-                    try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
-                    const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
-                    h = next_h;
+                    try h8m.asyncEvalArrs(&.{h});
                 }
-            },
-            .merged => |mlp_out| {
-                if (next_no_ple) {
-                    try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
-                } else if (li + 1 < m.layers.len and
-                    m.layers[li + 1].ple != null and
-                    ple.pleGpuV2Enabled() and
-                    batch == 1 and
-                    seq_len >= 64 and
-                    m.layers[li + 1].ple.?.joined_kv != null and
-                    c.ple_conv_kernel >= 2 and
-                    mlx.mlx_array_dtype(h) == .bfloat16 and
-                    mlx.mlx_array_dtype(mlp_out) == .bfloat16 and
-                    mlx.mlx_array_dtype(pre_m.inj) == .bfloat16)
-                {
-                    std.debug.assert(pending == null);
-                    var p_out = try cmm.cloneArr(mlp_out);
-                    errdefer cmm.freeArr(&p_out);
-                    const p_inj = try cmm.cloneArr(pre_m.inj);
-                    pending = .{ .out = p_out, .inj = p_inj };
-                } else {
-                    const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
-                    cmm.freeArr(&h);
-                    h = next_h;
+                if (prev_moe_n[1] > 0) {
+                    syncArrs(prev_moe_arrs[1][0..prev_moe_n[1]]);
+                    for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
+                    prev_moe_n[1] = 0;
                 }
-            },
+            } else if (!async_unpack) {
+                if (prev_moe_n[1] > 0) {
+                    for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
+                    prev_moe_n[1] = 0;
+                }
+                if (prev_moe_len > 0) {
+                    for (0..prev_moe_len) |si| {
+                        for (prev_moe_arrs[si][0..prev_moe_n[si]]) |*pa| cmm.freeArr(pa);
+                        prev_moe_n[si] = 0;
+                    }
+                    prev_moe_len = 0;
+                }
+            }
+
+            // MoE block under HC read/write
+            const thc_m0 = if (do_rl) monoNs() else 0;
+            const skip_moe_mixed = hc.hcUpQuantNomixEnabled() and !is_df2_mlp_tap and h8m.canSkipBf16Mixed(c, &l.moe, batch, seq_len, s);
+            var pre_m = try hc.hcReadPendingWithQuantOpts(c, &h, &l.hc_mlp, m.ones_hidden, batch, seq_len, &pending, true, skip_moe_mixed, s);
+            defer pre_m.deinit();
+            if (df2_active and df2_tap_mode == .mlp_mix) {
+                if (m.dflash2.?.capturesLayer(layer_u32)) |cap_idx| {
+                    const win_c: c_int = @intCast(m.dflash2.?.config.sliding_window);
+                    df2_caps[cap_idx] = try captureTrimmedMix(pre_m.mixed, seq_len, win_c, s);
+                }
+            }
+            if (do_rl) {
+                syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
+                ns_hc += monoNs() - thc_m0;
+            }
+            const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+            const m_q_opt: ?Array = if (pre_m.mixed_q.ctx != null) pre_m.mixed_q else null;
+            const m_s_opt: ?Array = if (pre_m.mixed_s.ctx != null) pre_m.mixed_s else null;
+            const defer_mode: h8m.MoeDeferMode = if (next_no_ple and (df2_post_cap_idx == null) and batch == 1 and seq_len >= 64)
+                (if (hc.canFuseDet5Prefill(c, &m.layers[li + 1].hc_attn, seq_len))
+                    .det5
+                else if (hc.moeHcFuseEnabled())
+                    .moe_f32
+                else
+                    .none)
+            else
+                .none;
+            const tmoe0 = if (do_rl) monoNs() else 0;
+            const pre_gu_opt: ?*Array = if (async_unpack and async_unpack_mode != 3) &pre_gu_i8 else null;
+            const pre_split2_opt: ?*h8m.PreUnpackSplit2 = if (pre_split2.w_lo.ctx != null) &pre_split2 else null;
+            var moe_out = try h8m.forwardLayerWithPreQuantDeferredAsyncSplit2(c, &l.moe, pre_m.mixed, m_rot_opt, m_q_opt, m_s_opt, @intCast(li), defer_mode, pre_gu_opt, pre_split2_opt, s);
+            defer moe_out.deinit();
+            if (do_rl) {
+                switch (moe_out) {
+                    .merged => |arr| syncArr(arr),
+                    .deferred => |d| syncArrs(&[_]Array{ d.routed_f32, d.s_down, d.sg_logit }),
+                    .deferred_det5 => |d| syncArrs(&[_]Array{ d.det5.y_acc, d.det5.ht_key, d.det5.ht_val, d.det5.ovf_bloom, d.det5.ht_stat, d.s_down, d.sg_logit }),
+                }
+                ns_moe += monoNs() - tmoe0;
+            }
+            if (async_unpack and li + 1 < m.layers.len) {
+                if (async_unpack_mode == 1) {
+                    for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
+                    prev_moe_arrs[1] = prev_moe_arrs[0];
+                    prev_moe_n[1] = prev_moe_n[0];
+                    prev_moe_arrs[0] = @splat(.{ .ctx = null });
+                    prev_moe_n[0] = 0;
+                    try savePrevMoeArrs(&prev_moe_arrs[0], &prev_moe_n[0], moe_out);
+                } else if (async_unpack_mode == 2) {
+                    std.debug.assert(prev_moe_len < prev_moe_arrs.len);
+                    try savePrevMoeArrs(&prev_moe_arrs[prev_moe_len], &prev_moe_n[prev_moe_len], moe_out);
+                    prev_moe_len += 1;
+                }
+            }
+
+            const thcw0 = if (do_rl) monoNs() else 0;
+            switch (moe_out) {
+                .deferred_det5 => |d| {
+                    if (next_no_ple) {
+                        try hc.hcWriteOrDeferDet5(c, &h, d.det5, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+                    } else {
+                        const m_tot = batch * seq_len;
+                        const hidden_i: c_int = @intCast(c.hidden_size);
+                        const merged_2d = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(
+                            d.det5.y_acc,
+                            d.det5.ht_key,
+                            d.det5.ht_val,
+                            d.det5.ovf_bloom,
+                            d.det5.ht_stat,
+                            d.s_down,
+                            d.sg_logit,
+                            m_tot,
+                            hidden_i,
+                            .bfloat16,
+                            s,
+                        );
+                        defer _ = mlx.mlx_array_free(merged_2d);
+                        var merged_3d = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(merged_3d);
+                        try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
+                        const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
+                        cmm.freeArr(&h);
+                        h = next_h;
+                    }
+                },
+                .deferred => |d| {
+                    if (next_no_ple) {
+                        try hc.hcWriteOrDeferMoe(c, &h, d.routed_f32, d.s_down, d.sg_logit, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+                    } else {
+                        const m_tot = batch * seq_len;
+                        const hidden_i: c_int = @intCast(c.hidden_size);
+                        const merged_2d = try tnx.hint8_moe_fused.moeAddSharedGate(d.routed_f32, d.s_down, d.sg_logit, m_tot, hidden_i, .bfloat16, s);
+                        defer _ = mlx.mlx_array_free(merged_2d);
+                        var merged_3d = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(merged_3d);
+                        try mlx.check(mlx.mlx_reshape(&merged_3d, merged_2d, &[_]c_int{ batch, seq_len, hidden_i }, 3, s));
+                        const next_h = try hc.hcWrite(c, h, merged_3d, pre_m.inj, batch, seq_len, s);
+                        cmm.freeArr(&h);
+                        h = next_h;
+                    }
+                },
+                .merged => |mlp_out| {
+                    if (next_no_ple) {
+                        try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+                    } else if (li + 1 < m.layers.len and
+                        m.layers[li + 1].ple != null and
+                        ple.pleGpuV2Enabled() and
+                        batch == 1 and
+                        seq_len >= 64 and
+                        m.layers[li + 1].ple.?.joined_kv != null and
+                        c.ple_conv_kernel >= 2 and
+                        mlx.mlx_array_dtype(h) == .bfloat16 and
+                        mlx.mlx_array_dtype(mlp_out) == .bfloat16 and
+                        mlx.mlx_array_dtype(pre_m.inj) == .bfloat16)
+                    {
+                        std.debug.assert(pending == null);
+                        var p_out = try cmm.cloneArr(mlp_out);
+                        errdefer cmm.freeArr(&p_out);
+                        const p_inj = try cmm.cloneArr(pre_m.inj);
+                        pending = .{ .out = p_out, .inj = p_inj };
+                    } else {
+                        const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
+                        cmm.freeArr(&h);
+                        h = next_h;
+                    }
+                },
+            }
+            if (do_rl) ns_hc += monoNs() - thcw0;
         }
-        if (do_rl) ns_hc += monoNs() - thcw0;
         if (df2_post_cap_idx) |cap_idx| {
             const win_c: c_int = if (df2_active) @intCast(m.dflash2.?.config.sliding_window) else 0;
             if (df2AsyncPrefillEnabled() and seq_len > win_c) {
@@ -730,9 +1028,11 @@ pub fn forward(
             }
         }
 
-        const ple_kick = !do_rl and ple_thr != null and li + 1 < m.layers.len and m.layers[li + 1].ple != null and pleAsyncKickEnabled();
-        if (has_eval or ple_kick) {
+        const ple_kick = !do_rl and (ple_thr != null or ple_fast_handle != null) and li + 1 < m.layers.len and m.layers[li + 1].ple != null and pleAsyncKickEnabled();
+        const async_unpack_m2 = async_unpack and async_unpack_mode == 2;
+        if (has_eval or ple_kick or async_unpack_m2) {
             const tev0 = if (do_rl) monoNs() else 0;
+            const do_sync_eval = (has_eval or ple_kick) and !asyncPrefillEnabled();
             if (pending) |pd| {
                 var eval_buf: [9]Array = if (pd.hasDet5Pending())
                     .{ h, pd.inj, pd.moe_shared, pd.moe_sg, pd.det5_yacc, pd.det5_htk, pd.det5_htv, pd.det5_bloom, pd.det5_stat }
@@ -743,21 +1043,55 @@ pub fn forward(
                 const eval_n: usize = if (pd.hasDet5Pending()) 9 else if (pd.moe_shared.ctx != null) 5 else 3;
                 const ev = mlx.mlx_vector_array_new_data(&eval_buf, eval_n);
                 defer _ = mlx.mlx_vector_array_free(ev);
-                if (asyncPrefillEnabled()) {
-                    try mlx.check(mlx.mlx_async_eval(ev));
-                } else {
+                if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                } else {
+                    try mlx.check(mlx.mlx_async_eval(ev));
                 }
             } else {
                 const ev = mlx.mlx_vector_array_new_value(h);
                 defer _ = mlx.mlx_vector_array_free(ev);
-                if (asyncPrefillEnabled()) {
-                    try mlx.check(mlx.mlx_async_eval(ev));
-                } else {
+                if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                } else {
+                    try mlx.check(mlx.mlx_async_eval(ev));
                 }
             }
             if (do_rl) ns_eval += monoNs() - tev0;
+        }
+        if (async_unpack_m2 and prev_moe_len > 0) {
+            const keep = @min(async_sync_depth, @as(usize, 7));
+            const is_final = li + 1 == m.layers.len;
+            const sync_cnt: usize = if (is_final and prev_moe_len > keep - 1)
+                prev_moe_len - (keep - 1)
+            else if (((li + 1) % async_sync_depth == 0 or prev_moe_len >= 8) and prev_moe_len > keep)
+                prev_moe_len - keep
+            else
+                0;
+            if (sync_cnt > 0) {
+                const ev_sync = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ev_sync);
+                for (0..sync_cnt) |si| {
+                    for (prev_moe_arrs[si][0..prev_moe_n[si]]) |pa| {
+                        if (pa.ctx != null) _ = mlx.mlx_vector_array_append_value(ev_sync, pa);
+                    }
+                }
+                if (mlx.mlx_vector_array_size(ev_sync) > 0) {
+                    mlx.check(mlx.mlx_eval(ev_sync)) catch {};
+                }
+                for (0..sync_cnt) |si| {
+                    for (prev_moe_arrs[si][0..prev_moe_n[si]]) |*pa| cmm.freeArr(pa);
+                    prev_moe_n[si] = 0;
+                }
+                const rem = prev_moe_len - sync_cnt;
+                for (0..rem) |ri| {
+                    prev_moe_arrs[ri] = prev_moe_arrs[ri + sync_cnt];
+                    prev_moe_n[ri] = prev_moe_n[ri + sync_cnt];
+                    prev_moe_arrs[ri + sync_cnt] = @splat(.{ .ctx = null });
+                    prev_moe_n[ri + sync_cnt] = 0;
+                }
+                prev_moe_len = rem;
+            }
         }
     }
 
@@ -767,7 +1101,7 @@ pub fn forward(
         const dw = &m.dflash2.?;
         const n_caps = dw.targetLayers().len;
         const ds = try mtp_slot.?.ensureDflash2(m.allocator, dw);
-        try ds.appendContext(dw, df2_caps[0..n_caps], @intCast(offset));
+        try ds.appendContextWithFullLen(dw, df2_caps[0..n_caps], @intCast(offset), @intCast(seq_len));
         const ev_df = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ev_df);
         ds.appendEvalArrays(ev_df);
@@ -815,6 +1149,12 @@ pub fn forward(
     };
     if (f.logits == .none) {
         if (df2_async) {
+            if (!do_rl and f.want_hidden and out.hidden.ctx != null) {
+                var ev_hid = [_]Array{.{ .ctx = out.hidden.ctx }};
+                const ev_vec = mlx.mlx_vector_array_new_data(&ev_hid, 1);
+                defer _ = mlx.mlx_vector_array_free(ev_vec);
+                try mlx.check(mlx.mlx_async_eval(ev_vec));
+            }
             try appendDflash2Async(m, mtp_slot.?, &df2_caps, offset, seq_len);
         }
         if (do_rl) {
@@ -831,6 +1171,7 @@ pub fn forward(
                 @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6, @as(f64, @floatFromInt(ns_moe)) / 1e6,  @as(f64, @floatFromInt(ns_ple)) / 1e6,
             });
         }
+        logWideStatsIfEnabled(seq_len);
         return;
     }
 
@@ -888,6 +1229,7 @@ pub fn forward(
             @as(f64, @floatFromInt(ns_hc)) / 1e6, @as(f64, @floatFromInt(ns_gdn)) / 1e6, @as(f64, @floatFromInt(ns_attn)) / 1e6, @as(f64, @floatFromInt(ns_moe)) / 1e6,  @as(f64, @floatFromInt(ns_ple)) / 1e6, @as(f64, @floatFromInt(ns_lm)) / 1e6,
         });
     }
+    logWideStatsIfEnabled(seq_len);
     out.logits = .{ .ctx = logits2.ctx };
 }
 
@@ -911,6 +1253,7 @@ pub fn forwardBatched(
     const s = m.s;
     const c = m.config;
     const b_c: c_int = @intCast(b_cnt);
+    wide_reserve.disarmIfBatchedDecode(b_c);
     const hc_cnt: c_int = @intCast(c.hc_count);
     const pos_slice = f.positions.slice();
 
@@ -930,6 +1273,29 @@ pub fn forwardBatched(
     }
 
     const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
+    var ang_all_owned: Array = .{ .ctx = null };
+    defer cmm.freeArr(&ang_all_owned);
+    const ang_all_opt: ?Array = if (c.head_dim == 256 and eps_arr_opt != null) blk_ang: {
+        const rope_dims: c_int = @intCast(c.rotaryDims());
+        const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
+        const none_freqs = mlx.mlx_array{ .ctx = null };
+        if (b_cnt == 1) {
+            ang_all_owned = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[0], 1, m.allocator, 1.0, 1.0);
+        } else {
+            var ang_slots: [16]Array = @splat(.{ .ctx = null });
+            defer for (ang_slots[0..b_cnt]) |ang| {
+                if (ang.ctx != null) _ = mlx.mlx_array_free(ang);
+            };
+            for (0..b_cnt) |bi| {
+                ang_slots[bi] = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[bi], 1, m.allocator, 1.0, 1.0);
+            }
+            const ang_vec = mlx.mlx_vector_array_new_data(&ang_slots, b_cnt);
+            defer _ = mlx.mlx_vector_array_free(ang_vec);
+            ang_all_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&ang_all_owned, ang_vec, 0, s));
+        }
+        break :blk_ang ang_all_owned;
+    } else null;
     const ids_arr = mlx.mlx_array_new_data(tok_slice.ptr, &[_]c_int{ 1, b_c }, 2, .uint32);
     defer _ = mlx.mlx_array_free(ids_arr);
 
@@ -964,6 +1330,7 @@ pub fn forwardBatched(
     var ns_moe: i64 = 0;
     var ns_lm: i64 = 0;
     var qsa_buf: [16]*attn.QsaSlotLayer = undefined;
+
     var qi: u32 = 0;
 
     for (m.layers, 0..) |*l, li| {
@@ -1001,7 +1368,7 @@ pub fn forwardBatched(
             },
             .full => |*aw| blk_full: {
                 for (0..b_cnt) |bi| qsa_buf[bi] = &slots[bi].qsa_layers[li];
-                const ao = try attn.forwardBatchedDecode(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, qi, off_buf[0..b_cnt], eps_arr_opt, s);
+                const ao = try attn.forwardBatchedDecodeWithPrecomputed(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, qi, off_buf[0..b_cnt], eps_arr_opt, ang_all_opt, s);
                 if (do_rl) {
                     syncArr(ao);
                     ns_attn += monoNs() - tat0;
@@ -1011,33 +1378,55 @@ pub fn forwardBatched(
             },
         };
         defer _ = mlx.mlx_array_free(attn_out);
-        try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, 1, b_c, &l.hc_mlp, &pending, s);
-
-        const thc_m0 = if (do_rl) monoNs() else 0;
-        var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, 1, b_c, &pending, s);
-        defer pre_m.deinit();
-        if (do_rl) {
-            syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
-            ns_hc += monoNs() - thc_m0;
-        }
-        const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
-        const tmoe0 = if (do_rl) monoNs() else 0;
-        const mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, @intCast(li), s);
-        defer _ = mlx.mlx_array_free(mlp_out);
-        if (do_rl) {
-            syncArr(mlp_out);
-            ns_moe += monoNs() - tmoe0;
-        }
-
-        const thcw0 = if (do_rl) monoNs() else 0;
-        if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
-            try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, b_c, &m.layers[li + 1].hc_attn, &pending, s);
-        } else {
-            const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, 1, b_c, s);
+        if (compileDecodeEnabled() and pre_a.inj.ctx != null and canCompileRegionA(m, li, h, attn_out, pre_a.inj, b_c)) {
+            const tmoe0 = if (do_rl) monoNs() else 0;
+            var reg_a = try runRegionA(m, li, h, attn_out, pre_a.inj, b_c);
+            defer reg_a.deinit();
             cmm.freeArr(&h);
-            h = next_h;
+            h = reg_a.h_next;
+            reg_a.h_next = .{ .ctx = null };
+            if (do_rl) {
+                syncArr(reg_a.mlp_out);
+                ns_moe += monoNs() - tmoe0;
+            }
+            const thcw0 = if (do_rl) monoNs() else 0;
+            if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+                try hc.hcWriteOrDefer(c, &h, reg_a.mlp_out, reg_a.pre_m_inj, 1, b_c, &m.layers[li + 1].hc_attn, &pending, s);
+            } else {
+                const next_h = try hc.hcWrite(c, h, reg_a.mlp_out, reg_a.pre_m_inj, 1, b_c, s);
+                cmm.freeArr(&h);
+                h = next_h;
+            }
+            if (do_rl) ns_hc += monoNs() - thcw0;
+        } else {
+            try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, 1, b_c, &l.hc_mlp, &pending, s);
+
+            const thc_m0 = if (do_rl) monoNs() else 0;
+            var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, 1, b_c, &pending, s);
+            defer pre_m.deinit();
+            if (do_rl) {
+                syncArr(if (pre_m.mixed.ctx != null) pre_m.mixed else pre_m.mixed_q);
+                ns_hc += monoNs() - thc_m0;
+            }
+            const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+            const tmoe0 = if (do_rl) monoNs() else 0;
+            const mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, @intCast(li), s);
+            defer _ = mlx.mlx_array_free(mlp_out);
+            if (do_rl) {
+                syncArr(mlp_out);
+                ns_moe += monoNs() - tmoe0;
+            }
+
+            const thcw0 = if (do_rl) monoNs() else 0;
+            if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+                try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, b_c, &m.layers[li + 1].hc_attn, &pending, s);
+            } else {
+                const next_h = try hc.hcWrite(c, h, mlp_out, pre_m.inj, 1, b_c, s);
+                cmm.freeArr(&h);
+                h = next_h;
+            }
+            if (do_rl) ns_hc += monoNs() - thcw0;
         }
-        if (do_rl) ns_hc += monoNs() - thcw0;
 
         if (ev_every > 0 and li + 1 < m.layers.len and (li + 1) % ev_every == 0) {
             if (pending) |pd| {
@@ -1098,4 +1487,2285 @@ pub fn forwardBatched(
         }
     }
     out.logits = .{ .ctx = logits2.ctx };
+}
+
+// ── Per-Layer Compiled Decode Subgraphs (`MLX_SERVE_QWEN4_COMPILE_DECODE=1`, M <= 32) ──
+
+pub const compile_max_m: usize = 32;
+
+var g_compile_decode_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_compile_ustats_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on('1')
+var g_qsa_fused_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_attn_epi_joined_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+
+/// Whether per-layer `mlx_compile(..., shapeless=false)` decode/verify subgraphs (`M <= 32`) are enabled
+/// (`MLX_SERVE_QWEN4_COMPILE_DECODE=1`, default `false`).
+pub fn compileDecodeEnabled() bool {
+    const cached = g_compile_decode_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_COMPILE_DECODE")) |v| v[0] == '1' else false;
+    g_compile_decode_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_compile_decode_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setCompileDecodeOverrideForTest(val: u8) u8 {
+    return g_compile_decode_flag.swap(val, .monotonic);
+}
+
+fn ustatsEnabled() bool {
+    const cached = g_compile_ustats_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("QWEN4_MOE_USTATS")) |v| v[0] == '1' else false;
+    g_compile_ustats_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+fn qsaFusedPoolEnabledLocal() bool {
+    const cached = g_qsa_fused_pool_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("TNX_QSA_FUSED_POOL")) |v| v[0] == '1' else false;
+    g_qsa_fused_pool_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+fn attnEpiJoinedEnabledLocal() bool {
+    const cached = g_attn_epi_joined_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_ATTN_EPI_JOINED")) |v| v[0] == '1' else false;
+    g_attn_epi_joined_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+const CompiledLayer = struct {
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    region_a: [compile_max_m]mlx.mlx_closure = @splat(.{ .ctx = null }),
+    region_b: [2][compile_max_m]mlx.mlx_closure = @splat(@splat(.{ .ctx = null })),
+    region_c: [2][compile_max_m]mlx.mlx_closure = @splat(@splat(.{ .ctx = null })),
+    region_b_verify: [2][compile_max_m]mlx.mlx_closure = @splat(@splat(.{ .ctx = null })),
+    region_c_verify: [2][compile_max_m]mlx.mlx_closure = @splat(@splat(.{ .ctx = null })),
+};
+
+const CompiledModelEntry = struct {
+    layers_ptr: usize,
+    layers_len: usize,
+    embed_ctx: ?*anyopaque,
+    s_ctx: ?*anyopaque,
+    layer0_norm_ctx: ?*anyopaque,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    layers: []CompiledLayer,
+
+    fn matches(self: *const CompiledModelEntry, mdl: *const load_mod.LoadedModel) bool {
+        const l0_ctx: ?*anyopaque = if (mdl.layers.len > 0) mdl.layers[0].hc_attn.norm_w.ctx else null;
+        return self.layers_ptr == @intFromPtr(mdl.layers.ptr) and
+            self.layers_len == mdl.layers.len and
+            self.embed_ctx == mdl.embed_w.ctx and
+            self.s_ctx == mdl.s.ctx and
+            self.layer0_norm_ctx == l0_ctx;
+    }
+
+    fn deinit(self: *CompiledModelEntry) void {
+        for (self.layers) |*cl| {
+            for (&cl.region_a) |*cls| {
+                if (cls.ctx != null) {
+                    _ = mlx.mlx_closure_free(cls.*);
+                    cls.* = .{ .ctx = null };
+                }
+            }
+            for (&cl.region_b) |*row| {
+                for (row) |*cls| {
+                    if (cls.ctx != null) {
+                        _ = mlx.mlx_closure_free(cls.*);
+                        cls.* = .{ .ctx = null };
+                    }
+                }
+            }
+            for (&cl.region_c) |*row| {
+                for (row) |*cls| {
+                    if (cls.ctx != null) {
+                        _ = mlx.mlx_closure_free(cls.*);
+                        cls.* = .{ .ctx = null };
+                    }
+                }
+            }
+            for ([_]*[2][compile_max_m]mlx.mlx_closure{ &cl.region_b_verify, &cl.region_c_verify }) |grid| {
+                for (grid) |*row| {
+                    for (row) |*cls| {
+                        if (cls.ctx != null) {
+                            _ = mlx.mlx_closure_free(cls.*);
+                            cls.* = .{ .ctx = null };
+                        }
+                    }
+                }
+            }
+        }
+        std.heap.c_allocator.free(self.layers);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+};
+
+var g_compile_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_compile_reg: std.AutoHashMapUnmanaged(usize, *CompiledModelEntry) = .{};
+
+/// Frees all compiled decode/verify closures cached for `m` via `mlx.mlx_closure_free`.
+pub fn freeCompiledDecode(m: *const load_mod.LoadedModel) void {
+    const key = @intFromPtr(m);
+    var old_entry: ?*CompiledModelEntry = null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_compile_reg_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_compile_reg_mu);
+        if (g_compile_reg.fetchRemove(key)) |kv| {
+            old_entry = kv.value;
+        }
+    }
+    if (old_entry) |entry| {
+        entry.deinit();
+        std.heap.c_allocator.destroy(entry);
+    }
+}
+
+fn getOrCreateCompiledEntry(m: *const load_mod.LoadedModel) !*CompiledModelEntry {
+    const key = @intFromPtr(m);
+    const l0_ctx: ?*anyopaque = if (m.layers.len > 0) m.layers[0].hc_attn.norm_w.ctx else null;
+    var stale: ?*CompiledModelEntry = null;
+    defer if (stale) |st| {
+        st.deinit();
+        std.heap.c_allocator.destroy(st);
+    };
+
+    _ = std.c.pthread_mutex_lock(&g_compile_reg_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_compile_reg_mu);
+    if (g_compile_reg.get(key)) |existing| {
+        if (existing.matches(m)) return existing;
+        _ = g_compile_reg.remove(key);
+        stale = existing;
+    }
+
+    const entry = try std.heap.c_allocator.create(CompiledModelEntry);
+    errdefer std.heap.c_allocator.destroy(entry);
+    const layer_slots = try std.heap.c_allocator.alloc(CompiledLayer, m.layers.len);
+    errdefer std.heap.c_allocator.free(layer_slots);
+    for (layer_slots, 0..) |*cl, li| {
+        cl.* = .{ .m = m, .li = li };
+    }
+    entry.* = .{
+        .layers_ptr = @intFromPtr(m.layers.ptr),
+        .layers_len = m.layers.len,
+        .embed_ctx = m.embed_w.ctx,
+        .s_ctx = m.s.ctx,
+        .layer0_norm_ctx = l0_ctx,
+        .layers = layer_slots,
+    };
+    try g_compile_reg.put(std.heap.c_allocator, key, entry);
+    return entry;
+}
+
+pub const RegionAOut = struct {
+    h_next: Array = .{ .ctx = null },
+    mlp_out: Array = .{ .ctx = null },
+    pre_m_inj: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *RegionAOut) void {
+        cmm.freeArr(&self.h_next);
+        cmm.freeArr(&self.mlp_out);
+        cmm.freeArr(&self.pre_m_inj);
+    }
+};
+
+pub const RegionBOut = struct {
+    h_next: Array = .{ .ctx = null },
+    pre_a_mixed: Array = .{ .ctx = null },
+    pre_a_inj: Array = .{ .ctx = null },
+    j_all: Array = .{ .ctx = null },
+    ab_all: Array = .{ .ctx = null },
+    a_out: Array = .{ .ctx = null },
+    b_out: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *RegionBOut) void {
+        cmm.freeArr(&self.h_next);
+        cmm.freeArr(&self.pre_a_mixed);
+        cmm.freeArr(&self.pre_a_inj);
+        cmm.freeArr(&self.j_all);
+        cmm.freeArr(&self.ab_all);
+        cmm.freeArr(&self.a_out);
+        cmm.freeArr(&self.b_out);
+    }
+};
+
+pub const RegionCOut = struct {
+    h_next: Array = .{ .ctx = null },
+    pre_a_mixed: Array = .{ .ctx = null },
+    pre_a_inj: Array = .{ .ctx = null },
+    j_all: Array = .{ .ctx = null },
+    q_rope: Array = .{ .ctx = null },
+    k_rope: Array = .{ .ctx = null },
+    v_t: Array = .{ .ctx = null },
+    k_raw: Array = .{ .ctx = null },
+    q_idx: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *RegionCOut) void {
+        cmm.freeArr(&self.h_next);
+        cmm.freeArr(&self.pre_a_mixed);
+        cmm.freeArr(&self.pre_a_inj);
+        cmm.freeArr(&self.j_all);
+        cmm.freeArr(&self.q_rope);
+        cmm.freeArr(&self.k_rope);
+        cmm.freeArr(&self.v_t);
+        cmm.freeArr(&self.k_raw);
+        cmm.freeArr(&self.q_idx);
+    }
+};
+
+pub const RegionBVOut = struct {
+    h_next: Array = .{ .ctx = null },
+    pre_a_mixed: Array = .{ .ctx = null },
+    pre_a_inj: Array = .{ .ctx = null },
+    j_all: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *RegionBVOut) void {
+        cmm.freeArr(&self.h_next);
+        cmm.freeArr(&self.pre_a_mixed);
+        cmm.freeArr(&self.pre_a_inj);
+        cmm.freeArr(&self.j_all);
+    }
+};
+
+pub const RegionCVOut = RegionBVOut;
+
+pub fn canCompileRegionA(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    attn_out: Array,
+    pre_a_inj: Array,
+    seq_len: c_int,
+) bool {
+    if (li >= m.layers.len or seq_len < 1 or seq_len > @as(c_int, @intCast(compile_max_m))) return false;
+    if (!mlx.streamIsGpu(m.s)) return false;
+    if (hessian.isActive() or ustatsEnabled()) return false;
+    const ly = &m.layers[li];
+    if (ly.hc_mlp.inject == null) return false;
+    if (h.ctx == null or attn_out.ctx == null or pre_a_inj.ctx == null) return false;
+    if (mlx.mlx_array_dtype(h) != .bfloat16 or mlx.mlx_array_dtype(attn_out) != .bfloat16 or mlx.mlx_array_dtype(pre_a_inj) != .bfloat16) return false;
+    if (h8m.canAsyncUnpackHint4l(m.config, &ly.moe, 1, seq_len, m.s)) return false;
+    if (ly.moe.routed == .hint4l) {
+        if (ly.moe.routed.hint4l.cache) |cp| {
+            const need_i8_cache = (seq_len <= h8m.moeDecodeMaxM() and h8m.h4lI8CacheDecodeEnabled()) or seq_len >= h8m.h4lI8CacheMinM();
+            if (need_i8_cache and !cp.ready.load(.acquire)) return false;
+        }
+    }
+    return true;
+}
+
+pub fn canCompileRegionB(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) bool {
+    if (li >= m.layers.len or seq_len < 1 or seq_len > @as(c_int, @intCast(compile_max_m))) return false;
+    if (!mlx.streamIsGpu(m.s)) return false;
+    const ly = &m.layers[li];
+    if (ly.attn != .linear or ly.hc_attn.inject == null) return false;
+    const gw = &ly.attn.linear;
+    if (gw.joined_qkvz == null or gw.joined_ab == null) return false;
+    if ((prev_out == null) != (prev_inj == null)) return false;
+    if (h.ctx == null or mlx.mlx_array_dtype(h) != .bfloat16) return false;
+    if (prev_out) |po| {
+        const pi = prev_inj.?;
+        if (po.ctx == null or pi.ctx == null) return false;
+        if (mlx.mlx_array_dtype(po) != .bfloat16 or mlx.mlx_array_dtype(pi) != .bfloat16) return false;
+    }
+    return true;
+}
+
+pub fn canCompileRegionC(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    shared_angles: ?Array,
+    seq_len: c_int,
+) bool {
+    if (li >= m.layers.len or seq_len < 1 or seq_len > @as(c_int, @intCast(compile_max_m))) return false;
+    if (!mlx.streamIsGpu(m.s)) return false;
+    if (!qk_norm_rope.qkNormRopeFusedEnabled()) return false;
+    if (m.config.head_dim != 256) return false;
+    const rd = m.config.rotaryDims();
+    if (rd != 32 and rd != 64 and rd != 128 and rd != 256) return false;
+    if (shared_angles == null or shared_angles.?.ctx == null) return false;
+    if (m.gdn_scratch.eps_arr.ctx == null) return false;
+    const ly = &m.layers[li];
+    if (ly.attn != .full or ly.hc_attn.inject == null) return false;
+    const aw = &ly.attn.full;
+    if (aw.joined_qkvi == null) return false;
+    if (mlx.mlx_array_dtype(aw.q_norm) != .bfloat16 or mlx.mlx_array_dtype(aw.k_norm) != .bfloat16) return false;
+    if ((prev_out == null) != (prev_inj == null)) return false;
+    if (h.ctx == null or mlx.mlx_array_dtype(h) != .bfloat16) return false;
+    if (prev_out) |po| {
+        const pi = prev_inj.?;
+        if (po.ctx == null or pi.ctx == null) return false;
+        if (mlx.mlx_array_dtype(po) != .bfloat16 or mlx.mlx_array_dtype(pi) != .bfloat16) return false;
+    }
+    return true;
+}
+
+const RegionAttnJoinedKind = enum { b_verify, c_verify };
+
+fn canCompileRegionAttnJoined(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+    kind: RegionAttnJoinedKind,
+) bool {
+    if (li >= m.layers.len or seq_len < 1 or seq_len > @as(c_int, @intCast(compile_max_m))) return false;
+    if (!mlx.streamIsGpu(m.s)) return false;
+    const ly = &m.layers[li];
+    if (ly.hc_attn.inject == null) return false;
+    switch (kind) {
+        .b_verify => if (ly.attn != .linear or ly.attn.linear.joined_qkvz == null) return false,
+        .c_verify => if (ly.attn != .full or ly.attn.full.joined_qkvi == null) return false,
+    }
+    if ((prev_out == null) != (prev_inj == null)) return false;
+    if (h.ctx == null or mlx.mlx_array_dtype(h) != .bfloat16) return false;
+    if (prev_out) |po| {
+        const pi = prev_inj.?;
+        if (po.ctx == null or pi.ctx == null) return false;
+        if (mlx.mlx_array_dtype(po) != .bfloat16 or mlx.mlx_array_dtype(pi) != .bfloat16) return false;
+    }
+    return true;
+}
+
+/// Returns whether verify Region B (`hc_attn + joined_qkvz`) is eligible for `mlx_compile`.
+pub fn canCompileRegionBVerify(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) bool {
+    return canCompileRegionAttnJoined(m, li, h, prev_out, prev_inj, seq_len, .b_verify);
+}
+
+/// Returns whether verify Region C (`hc_attn + joined_qkvi`) is eligible for `mlx_compile`.
+pub fn canCompileRegionCVerify(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) bool {
+    return canCompileRegionAttnJoined(m, li, h, prev_out, prev_inj, seq_len, .c_verify);
+}
+
+fn regionAEager(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    attn_out: Array,
+    pre_a_inj: Array,
+    seq_len: c_int,
+) !RegionAOut {
+    const s = m.s;
+    const c = m.config;
+    const ly = &m.layers[li];
+    var h_cur = try cmm.cloneArr(h_in);
+    errdefer cmm.freeArr(&h_cur);
+
+    var pend: ?hc.HcPending = null;
+    defer if (pend) |*pd| pd.deinit();
+    try hc.hcWriteOrDefer(c, &h_cur, attn_out, pre_a_inj, 1, seq_len, &ly.hc_mlp, &pend, s);
+
+    var pre_m = try hc.hcReadPendingWithQuantOpts(c, &h_cur, &ly.hc_mlp, m.ones_hidden, 1, seq_len, &pend, true, false, s);
+    defer pre_m.deinit();
+
+    const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+    var moe_res = try h8m.forwardLayerWithPreQuantDeferredAsync(c, &ly.moe, pre_m.mixed, m_rot_opt, null, null, @intCast(li), .none, null, s);
+    defer moe_res.deinit();
+
+    const mlp_out = switch (moe_res) {
+        .merged => |arr| blk_m: {
+            const out_arr = arr;
+            moe_res = .{ .merged = .{ .ctx = null } };
+            break :blk_m out_arr;
+        },
+        else => return error.UnexpectedDeferredMoeInDecode,
+    };
+    errdefer _ = mlx.mlx_array_free(mlp_out);
+
+    const inj_out = pre_m.inj;
+    pre_m.inj = .{ .ctx = null };
+    return .{
+        .h_next = h_cur,
+        .mlp_out = mlp_out,
+        .pre_m_inj = inj_out,
+    };
+}
+
+fn regionBEager(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) !RegionBOut {
+    const s = m.s;
+    const c = m.config;
+    const ly = &m.layers[li];
+    const gw = &ly.attn.linear;
+
+    var h_cur = try cmm.cloneArr(h_in);
+    errdefer cmm.freeArr(&h_cur);
+
+    var pend: ?hc.HcPending = if (prev_out != null and prev_inj != null) blk_p: {
+        var po = try cmm.cloneArr(prev_out.?);
+        errdefer cmm.freeArr(&po);
+        const pi = try cmm.cloneArr(prev_inj.?);
+        break :blk_p .{ .out = po, .inj = pi };
+    } else null;
+    defer if (pend) |*pd| pd.deinit();
+
+    var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h_cur, &ly.hc_attn, m.ones_hidden, 1, seq_len, &pend, true, false, s);
+    defer pre_a.deinit();
+
+    const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+    var ac: h8l.ActCache = .{};
+    defer ac.deinit();
+    if (a_rot_opt) |xr| try ac.seedRot(pre_a.mixed.ctx, seq_len, @intCast(c.hidden_size), xr);
+
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const jq = &(gw.joined_qkvz orelse return error.MissingJoinedGdnWeight);
+    const jab = &(gw.joined_ab orelse return error.MissingJoinedGdnWeight);
+
+    var j_all: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&j_all);
+    var ab_all: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&ab_all);
+    var a_out: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&a_out);
+    var b_out: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&b_out);
+
+    if (gdn.gdnRotAbEnabled() and mlx.streamIsGpu(s) and seq_len >= 1 and seq_len <= 16 and a_rot_opt == null and
+        mlx.mlx_array_dtype(pre_a.mixed) == .bfloat16 and jq.* == .hint8 and
+        h8l.preRotatedEligible(jq, seq_len, s) and jab.* == .bf16 and
+        @rem(hv, 8) == 0 and @rem(c.hidden_size, 256) == 0 and c.hidden_size <= 4096)
+    {
+        const xrot_dt = h8l.preRotatedDtype(jq, seq_len);
+        var rab = try tnx.qwen4.epilogue.gdnRotAndAb(pre_a.mixed, jab.bf16, seq_len, @intCast(c.hidden_size), hv, xrot_dt, s);
+        defer rab.deinit();
+        j_all = try h8l.matmulWithPreRotated(rab.x_rot, jq, 1, seq_len, .bfloat16, s);
+        a_out = rab.a_out;
+        rab.a_out = .{ .ctx = null };
+        b_out = rab.b_out;
+        rab.b_out = .{ .ctx = null };
+    } else if (gdn.gdnPrefillQuantAbEnabled() and mlx.streamIsGpu(s) and seq_len > tnx.hint8_gemv.max_m and
+        mlx.mlx_array_dtype(pre_a.mixed) == .bfloat16 and !h8l.trunkQ4AllEnabled() and
+        jq.* == .hint8 and jq.hint8.fmt.scale == .block and jq.hint8.fmt.h == 256 and jq.hint8.fmt.b == 256 and
+        jab.* == .bf16 and hv >= 1 and 2 * hv <= 64 and @rem(c.hidden_size, 256) == 0 and c.hidden_size <= 4096)
+    {
+        var qab = try tnx.qwen4.epilogue.gdnQuantAndAb(pre_a.mixed, jab.bf16, seq_len, @intCast(c.hidden_size), hv, s);
+        defer qab.deinit();
+        try ac.seedQuantB256(pre_a.mixed.ctx, @intCast(c.hidden_size), qab.xq, qab.xs);
+        j_all = try h8l.matmul(pre_a.mixed, jq, &ac, s);
+        ab_all = qab.ab_out;
+        qab.ab_out = .{ .ctx = null };
+    } else {
+        j_all = try h8l.matmul(pre_a.mixed, jq, &ac, s);
+        if (gdn.gdnAbNaxEnabled() and jab.* == .bf16 and seq_len > tnx.hint8_gemv.max_m and
+            mlx.streamIsGpu(s) and tnx.nax() and 2 * hv <= 64 and @rem(c.hidden_size, 64) == 0 and
+            mlx.mlx_array_dtype(pre_a.mixed) == .bfloat16)
+        {
+            const ab_raw = try tnx.qwen4.epilogue.gdnAbPrefillNax(pre_a.mixed, jab.bf16, seq_len, @intCast(c.hidden_size), hv, s);
+            const ab_sh = mlx.getShape(ab_raw);
+            if (ab_sh.len == 3 and ab_sh[0] == 1 and ab_sh[1] == seq_len and ab_sh[2] == 2 * hv) {
+                ab_all = ab_raw;
+            } else {
+                defer _ = mlx.mlx_array_free(ab_raw);
+                ab_all = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&ab_all, ab_raw, &[_]c_int{ 1, seq_len, 2 * hv }, 3, s));
+            }
+        } else {
+            ab_all = try h8l.matmul(pre_a.mixed, jab, &ac, s);
+        }
+    }
+
+    const mixed_out = pre_a.mixed;
+    pre_a.mixed = .{ .ctx = null };
+    const inj_out = pre_a.inj;
+    pre_a.inj = .{ .ctx = null };
+    return .{
+        .h_next = h_cur,
+        .pre_a_mixed = mixed_out,
+        .pre_a_inj = inj_out,
+        .j_all = j_all,
+        .ab_all = ab_all,
+        .a_out = a_out,
+        .b_out = b_out,
+    };
+}
+
+fn regionCEager(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    shared_angles: Array,
+    seq_len: c_int,
+) !RegionCOut {
+    const s = m.s;
+    const c = m.config;
+    const ly = &m.layers[li];
+    const aw = &ly.attn.full;
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const kv_h: c_int = @intCast(c.num_key_value_heads);
+    const hd: c_int = @intCast(c.head_dim);
+    const rope_dims: c_int = @intCast(c.rotaryDims());
+    const n_idx: c_int = @intCast(c.indexer_n_heads);
+    const idx_hd: c_int = @intCast(c.indexer_head_dim);
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    var h_cur = try cmm.cloneArr(h_in);
+    errdefer cmm.freeArr(&h_cur);
+
+    var pend: ?hc.HcPending = if (prev_out != null and prev_inj != null) blk_p: {
+        var po = try cmm.cloneArr(prev_out.?);
+        errdefer cmm.freeArr(&po);
+        const pi = try cmm.cloneArr(prev_inj.?);
+        break :blk_p .{ .out = po, .inj = pi };
+    } else null;
+    defer if (pend) |*pd| pd.deinit();
+
+    var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h_cur, &ly.hc_attn, m.ones_hidden, 1, seq_len, &pend, true, false, s);
+    defer pre_a.deinit();
+
+    const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+    var ac: h8l.ActCache = .{};
+    defer ac.deinit();
+    if (a_rot_opt) |xr| try ac.seedRot(pre_a.mixed.ctx, seq_len, @intCast(c.hidden_size), xr);
+
+    const jq = &(aw.joined_qkvi orelse return error.MissingJoinedAttnWeight);
+    const j_all = try h8l.matmul(pre_a.mixed, jq, &ac, s);
+    errdefer _ = mlx.mlx_array_free(j_all);
+
+    const q_w = h_count * hd * 2;
+    const k_w = kv_h * hd;
+    const i_w: c_int = (n_idx + 1) * idx_hd;
+
+    var q_proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_proj);
+    var k_proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_proj);
+    var v_proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_proj);
+    var q_idx = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q_idx);
+    var k_raw = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(k_raw);
+
+    try mlx.check(mlx.mlx_slice(&q_proj, j_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq_len, q_w }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_proj, j_all, &[_]c_int{ 0, 0, q_w }, 3, &[_]c_int{ 1, seq_len, q_w + k_w }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&v_proj, j_all, &[_]c_int{ 0, 0, q_w + k_w }, 3, &[_]c_int{ 1, seq_len, q_w + 2 * k_w }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&q_idx, j_all, &[_]c_int{ 0, 0, q_w + 2 * k_w }, 3, &[_]c_int{ 1, seq_len, q_w + 2 * k_w + n_idx * idx_hd }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_raw, j_all, &[_]c_int{ 0, 0, q_w + 2 * k_w + n_idx * idx_hd }, 3, &[_]c_int{ 1, seq_len, q_w + 2 * k_w + i_w }, 3, &st3, 3, s));
+
+    var queries = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(queries);
+    var gate = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate);
+    {
+        var qg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qg);
+        try mlx.check(mlx.mlx_reshape(&qg, q_proj, &[_]c_int{ 1, seq_len, h_count, hd * 2 }, 4, s));
+        var svec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(svec);
+        try mlx.check(mlx.mlx_split(&svec, qg, 2, -1, s));
+        try mlx.check(mlx.mlx_vector_array_get(&queries, svec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&gate, svec, 1));
+    }
+
+    var k_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_r);
+    var v_r = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_r);
+    try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &[_]c_int{ 1, seq_len, kv_h, hd }, 4, s));
+    try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &[_]c_int{ 1, seq_len, kv_h, hd }, 4, s));
+
+    const perm = [_]c_int{ 0, 2, 1, 3 };
+    var v_t = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(v_t);
+    try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, s));
+
+    const eps_arr = m.gdn_scratch.eps_arr;
+    if (eps_arr.ctx == null) return error.MissingEpsArray;
+    const fq = (try qk_norm_rope.fusedQkNormRope256(s, queries, k_r, .{ .ctx = null }, aw.q_norm, aw.k_norm, .{ .ctx = null }, shared_angles, eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse return error.FusedQkNormRopeUnavailable;
+    const q_rope = fq[0];
+    errdefer _ = mlx.mlx_array_free(q_rope);
+    const k_rope = fq[1];
+    errdefer _ = mlx.mlx_array_free(k_rope);
+
+    const mixed_out = pre_a.mixed;
+    pre_a.mixed = .{ .ctx = null };
+    const inj_out = pre_a.inj;
+    pre_a.inj = .{ .ctx = null };
+    return .{
+        .h_next = h_cur,
+        .pre_a_mixed = mixed_out,
+        .pre_a_inj = inj_out,
+        .j_all = j_all,
+        .q_rope = q_rope,
+        .k_rope = k_rope,
+        .v_t = v_t,
+        .k_raw = k_raw,
+        .q_idx = q_idx,
+    };
+}
+
+fn regionACallback(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+    const cl: *const CompiledLayer = @ptrCast(@alignCast(payload.?));
+    const n = mlx.mlx_vector_array_size(in);
+    if (n != 3) return -1;
+    var a: [3]Array = @splat(.{ .ctx = null });
+    defer for (&a) |x| {
+        if (x.ctx != null) _ = mlx.mlx_array_free(x);
+    };
+    for (0..3) |idx| {
+        a[idx] = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_vector_array_get(&a[idx], in, idx)) catch return -1;
+    }
+    const seq_len: c_int = mlx.getShape(a[0])[1];
+    var out = regionAEager(cl.m, cl.li, a[0], a[1], a[2], seq_len) catch |err| {
+        kit.log.err("[qwen4_hint8] compiled Region A trace failed at layer {d} M={d}: {s}\n", .{ cl.li, seq_len, @errorName(err) });
+        return -1;
+    };
+    defer out.deinit();
+    const out_arr = [_]Array{ out.h_next, out.mlp_out, out.pre_m_inj };
+    res.* = mlx.mlx_vector_array_new_data(&out_arr, out_arr.len);
+    return 0;
+}
+
+fn RegionBCallback(comptime has_prev: bool) type {
+    return struct {
+        fn call(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const cl: *const CompiledLayer = @ptrCast(@alignCast(payload.?));
+            const want_n: usize = if (has_prev) 3 else 1;
+            if (mlx.mlx_vector_array_size(in) != want_n) return -1;
+            var a: [3]Array = @splat(.{ .ctx = null });
+            defer for (a[0..want_n]) |x| {
+                if (x.ctx != null) _ = mlx.mlx_array_free(x);
+            };
+            for (0..want_n) |idx| {
+                a[idx] = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_vector_array_get(&a[idx], in, idx)) catch return -1;
+            }
+            const seq_len: c_int = mlx.getShape(a[0])[1];
+            const po: ?Array = if (has_prev) a[1] else null;
+            const pi: ?Array = if (has_prev) a[2] else null;
+            var out = regionBEager(cl.m, cl.li, a[0], po, pi, seq_len) catch |err| {
+                kit.log.err("[qwen4_hint8] compiled Region B trace failed at layer {d} M={d}: {s}\n", .{ cl.li, seq_len, @errorName(err) });
+                return -1;
+            };
+            defer out.deinit();
+            if (out.ab_all.ctx != null) {
+                const out_arr = [_]Array{ out.h_next, out.pre_a_mixed, out.pre_a_inj, out.j_all, out.ab_all };
+                res.* = mlx.mlx_vector_array_new_data(&out_arr, out_arr.len);
+            } else {
+                const out_arr = [_]Array{ out.h_next, out.pre_a_mixed, out.pre_a_inj, out.j_all, out.a_out, out.b_out };
+                res.* = mlx.mlx_vector_array_new_data(&out_arr, out_arr.len);
+            }
+            return 0;
+        }
+    };
+}
+
+fn RegionCCallback(comptime has_prev: bool) type {
+    return struct {
+        fn call(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const cl: *const CompiledLayer = @ptrCast(@alignCast(payload.?));
+            const want_n: usize = if (has_prev) 4 else 2;
+            if (mlx.mlx_vector_array_size(in) != want_n) return -1;
+            var a: [4]Array = @splat(.{ .ctx = null });
+            defer for (a[0..want_n]) |x| {
+                if (x.ctx != null) _ = mlx.mlx_array_free(x);
+            };
+            for (0..want_n) |idx| {
+                a[idx] = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_vector_array_get(&a[idx], in, idx)) catch return -1;
+            }
+            const seq_len: c_int = mlx.getShape(a[0])[1];
+            const po: ?Array = if (has_prev) a[1] else null;
+            const pi: ?Array = if (has_prev) a[2] else null;
+            const ang = if (has_prev) a[3] else a[1];
+            var out = regionCEager(cl.m, cl.li, a[0], po, pi, ang, seq_len) catch |err| {
+                kit.log.err("[qwen4_hint8] compiled Region C trace failed at layer {d} M={d}: {s}\n", .{ cl.li, seq_len, @errorName(err) });
+                return -1;
+            };
+            defer out.deinit();
+            const out_arr = [_]Array{
+                out.h_next,
+                out.pre_a_mixed,
+                out.pre_a_inj,
+                out.j_all,
+                out.q_rope,
+                out.k_rope,
+                out.v_t,
+                out.k_raw,
+                out.q_idx,
+            };
+            res.* = mlx.mlx_vector_array_new_data(&out_arr, out_arr.len);
+            return 0;
+        }
+    };
+}
+
+fn regionAttnJoinedEager(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+    kind: RegionAttnJoinedKind,
+) !RegionBVOut {
+    const s = m.s;
+    const c = m.config;
+    const ly = &m.layers[li];
+
+    var h_cur = try cmm.cloneArr(h_in);
+    errdefer cmm.freeArr(&h_cur);
+
+    var pend: ?hc.HcPending = if (prev_out != null and prev_inj != null) blk_p: {
+        var po = try cmm.cloneArr(prev_out.?);
+        errdefer cmm.freeArr(&po);
+        const pi = try cmm.cloneArr(prev_inj.?);
+        break :blk_p .{ .out = po, .inj = pi };
+    } else null;
+    defer if (pend) |*pd| pd.deinit();
+
+    var pre_a = try hc.hcReadPendingWithQuantOpts(c, &h_cur, &ly.hc_attn, m.ones_hidden, 1, seq_len, &pend, true, false, s);
+    defer pre_a.deinit();
+
+    const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+    var ac: h8l.ActCache = .{};
+    defer ac.deinit();
+    if (a_rot_opt) |xr| try ac.seedRot(pre_a.mixed.ctx, seq_len, @intCast(c.hidden_size), xr);
+
+    const jq = switch (kind) {
+        .b_verify => &(ly.attn.linear.joined_qkvz orelse return error.MissingJoinedGdnWeight),
+        .c_verify => &(ly.attn.full.joined_qkvi orelse return error.MissingJoinedAttnWeight),
+    };
+    const j_all = try h8l.matmul(pre_a.mixed, jq, &ac, s);
+    errdefer _ = mlx.mlx_array_free(j_all);
+
+    const mixed_out = pre_a.mixed;
+    pre_a.mixed = .{ .ctx = null };
+    const inj_out = pre_a.inj;
+    pre_a.inj = .{ .ctx = null };
+    return .{
+        .h_next = h_cur,
+        .pre_a_mixed = mixed_out,
+        .pre_a_inj = inj_out,
+        .j_all = j_all,
+    };
+}
+
+fn RegionAttnJoinedCallback(comptime kind: RegionAttnJoinedKind, comptime has_prev: bool) type {
+    return struct {
+        fn call(res: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const cl: *const CompiledLayer = @ptrCast(@alignCast(payload.?));
+            const want_n: usize = if (has_prev) 3 else 1;
+            if (mlx.mlx_vector_array_size(in) != want_n) return -1;
+            var a: [3]Array = @splat(.{ .ctx = null });
+            defer for (a[0..want_n]) |x| {
+                if (x.ctx != null) _ = mlx.mlx_array_free(x);
+            };
+            for (0..want_n) |idx| {
+                a[idx] = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_vector_array_get(&a[idx], in, idx)) catch return -1;
+            }
+            const seq_len: c_int = mlx.getShape(a[0])[1];
+            const po: ?Array = if (has_prev) a[1] else null;
+            const pi: ?Array = if (has_prev) a[2] else null;
+            var out = regionAttnJoinedEager(cl.m, cl.li, a[0], po, pi, seq_len, kind) catch |err| {
+                kit.log.err("[qwen4_hint8] compiled Region verify ({s}) trace failed at layer {d} M={d}: {s}\n", .{ @tagName(kind), cl.li, seq_len, @errorName(err) });
+                return -1;
+            };
+            defer out.deinit();
+            const out_arr = [_]Array{ out.h_next, out.pre_a_mixed, out.pre_a_inj, out.j_all };
+            res.* = mlx.mlx_vector_array_new_data(&out_arr, out_arr.len);
+            return 0;
+        }
+    };
+}
+
+fn ensureCompiledClosure(
+    entry: *CompiledModelEntry,
+    slot_ptr: *mlx.mlx_closure,
+    cb: *const fn (*mlx.mlx_vector_array, mlx.mlx_vector_array, ?*anyopaque) callconv(.c) c_int,
+    cl: *CompiledLayer,
+) !mlx.mlx_closure {
+    _ = std.c.pthread_mutex_lock(&entry.mu);
+    defer _ = std.c.pthread_mutex_unlock(&entry.mu);
+    if (slot_ptr.ctx != null) return slot_ptr.*;
+    const raw = mlx.mlx_closure_new_func_payload(cb, @ptrCast(cl), null);
+    defer _ = mlx.mlx_closure_free(raw);
+    try mlx.check(mlx.mlx_compile(slot_ptr, raw, false));
+    return slot_ptr.*;
+}
+
+fn takeVecArray(vec: mlx.mlx_vector_array, idx: usize) !Array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, vec, idx));
+    return out;
+}
+
+/// Runs Region A (`hc_mlp + moe`: `(h, attn_out, pre_a_inj) -> (h_next, mlp_out, pre_m_inj)`),
+/// using per-layer `mlx_compile(..., shapeless=false)` when `compileDecodeEnabled()` and eligible,
+/// or falling back seamlessly to eager execution.
+pub fn runRegionA(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    attn_out: Array,
+    pre_a_inj: Array,
+    seq_len: c_int,
+) !RegionAOut {
+    if (!compileDecodeEnabled() or !canCompileRegionA(m, li, h_in, attn_out, pre_a_inj, seq_len)) {
+        return regionAEager(m, li, h_in, attn_out, pre_a_inj, seq_len);
+    }
+    const entry = try getOrCreateCompiledEntry(m);
+    const cl = &entry.layers[li];
+    const m_idx: usize = @intCast(seq_len - 1);
+    const cls = try ensureCompiledClosure(entry, &cl.region_a[m_idx], &regionACallback, cl);
+
+    const args = [_]Array{ h_in, attn_out, pre_a_inj };
+    const in_vec = mlx.mlx_vector_array_new_data(&args, args.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_closure_apply(&res, cls, in_vec));
+    if (mlx.mlx_vector_array_size(res) != 3) return error.UnexpectedCompiledOutputCount;
+
+    var out: RegionAOut = .{};
+    errdefer out.deinit();
+    out.h_next = try takeVecArray(res, 0);
+    out.mlp_out = try takeVecArray(res, 1);
+    out.pre_m_inj = try takeVecArray(res, 2);
+    return out;
+}
+
+/// Runs Region B (`hc_attn + gdn_in_proj`: `(h[, prev_out, prev_inj]) -> (h_next, pre_a_mixed, pre_a_inj, j_all, ab_all | a_out, b_out)`),
+/// using per-layer `mlx_compile(..., shapeless=false)` when `compileDecodeEnabled()` and eligible,
+/// or falling back seamlessly to eager execution.
+pub fn runRegionB(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) !RegionBOut {
+    if (!compileDecodeEnabled() or !canCompileRegionB(m, li, h_in, prev_out, prev_inj, seq_len)) {
+        return regionBEager(m, li, h_in, prev_out, prev_inj, seq_len);
+    }
+    const entry = try getOrCreateCompiledEntry(m);
+    const cl = &entry.layers[li];
+    const m_idx: usize = @intCast(seq_len - 1);
+    const has_prev = (prev_out != null and prev_inj != null);
+    const prev_idx: usize = if (has_prev) 1 else 0;
+    const cb = if (has_prev) &RegionBCallback(true).call else &RegionBCallback(false).call;
+    const cls = try ensureCompiledClosure(entry, &cl.region_b[prev_idx][m_idx], cb, cl);
+
+    const in_vec = if (has_prev) blk_v: {
+        const args = [_]Array{ h_in, prev_out.?, prev_inj.? };
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    } else blk_v: {
+        const args = [_]Array{h_in};
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    };
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_closure_apply(&res, cls, in_vec));
+    const n_out = mlx.mlx_vector_array_size(res);
+    if (n_out != 5 and n_out != 6) return error.UnexpectedCompiledOutputCount;
+
+    var out: RegionBOut = .{};
+    errdefer out.deinit();
+    out.h_next = try takeVecArray(res, 0);
+    out.pre_a_mixed = try takeVecArray(res, 1);
+    out.pre_a_inj = try takeVecArray(res, 2);
+    out.j_all = try takeVecArray(res, 3);
+    if (n_out == 5) {
+        out.ab_all = try takeVecArray(res, 4);
+    } else {
+        out.a_out = try takeVecArray(res, 4);
+        out.b_out = try takeVecArray(res, 5);
+    }
+    return out;
+}
+
+/// Runs Region C (`hc_attn + attn_qkvi_prep`: `(h[, prev_out, prev_inj], shared_angles) -> (h_next, pre_a_mixed, pre_a_inj, j_all, q_rope, k_rope, v_t, k_raw, q_idx)`),
+/// using per-layer `mlx_compile(..., shapeless=false)` when `compileDecodeEnabled()` and eligible,
+/// or falling back seamlessly to eager execution.
+pub fn runRegionC(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    shared_angles: ?Array,
+    seq_len: c_int,
+) !RegionCOut {
+    if (!compileDecodeEnabled() or !canCompileRegionC(m, li, h_in, prev_out, prev_inj, shared_angles, seq_len)) {
+        const ang = shared_angles orelse return error.MissingSharedAngles;
+        return regionCEager(m, li, h_in, prev_out, prev_inj, ang, seq_len);
+    }
+    const entry = try getOrCreateCompiledEntry(m);
+    const cl = &entry.layers[li];
+    const m_idx: usize = @intCast(seq_len - 1);
+    const has_prev = (prev_out != null and prev_inj != null);
+    const prev_idx: usize = if (has_prev) 1 else 0;
+    const cb = if (has_prev) &RegionCCallback(true).call else &RegionCCallback(false).call;
+    const cls = try ensureCompiledClosure(entry, &cl.region_c[prev_idx][m_idx], cb, cl);
+
+    const ang = shared_angles.?;
+    const in_vec = if (has_prev) blk_v: {
+        const args = [_]Array{ h_in, prev_out.?, prev_inj.?, ang };
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    } else blk_v: {
+        const args = [_]Array{ h_in, ang };
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    };
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_closure_apply(&res, cls, in_vec));
+    if (mlx.mlx_vector_array_size(res) != 9) return error.UnexpectedCompiledOutputCount;
+
+    var out: RegionCOut = .{};
+    errdefer out.deinit();
+    out.h_next = try takeVecArray(res, 0);
+    out.pre_a_mixed = try takeVecArray(res, 1);
+    out.pre_a_inj = try takeVecArray(res, 2);
+    out.j_all = try takeVecArray(res, 3);
+    out.q_rope = try takeVecArray(res, 4);
+    out.k_rope = try takeVecArray(res, 5);
+    out.v_t = try takeVecArray(res, 6);
+    out.k_raw = try takeVecArray(res, 7);
+    out.q_idx = try takeVecArray(res, 8);
+    return out;
+}
+
+fn runRegionAttnJoined(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+    comptime kind: RegionAttnJoinedKind,
+) !RegionBVOut {
+    if (!compileDecodeEnabled() or !canCompileRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, kind)) {
+        return regionAttnJoinedEager(m, li, h_in, prev_out, prev_inj, seq_len, kind);
+    }
+    const entry = try getOrCreateCompiledEntry(m);
+    const cl = &entry.layers[li];
+    const m_idx: usize = @intCast(seq_len - 1);
+    const has_prev = (prev_out != null and prev_inj != null);
+    const prev_idx: usize = if (has_prev) 1 else 0;
+    const cb = if (has_prev) &RegionAttnJoinedCallback(kind, true).call else &RegionAttnJoinedCallback(kind, false).call;
+    const grid = switch (kind) {
+        .b_verify => &cl.region_b_verify,
+        .c_verify => &cl.region_c_verify,
+    };
+    const cls = try ensureCompiledClosure(entry, &grid[prev_idx][m_idx], cb, cl);
+
+    const in_vec = if (has_prev) blk_v: {
+        const args = [_]Array{ h_in, prev_out.?, prev_inj.? };
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    } else blk_v: {
+        const args = [_]Array{h_in};
+        break :blk_v mlx.mlx_vector_array_new_data(&args, args.len);
+    };
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+
+    var res = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(res);
+    try mlx.check(mlx.mlx_closure_apply(&res, cls, in_vec));
+    if (mlx.mlx_vector_array_size(res) != 4) return error.UnexpectedCompiledOutputCount;
+
+    var out: RegionBVOut = .{};
+    errdefer out.deinit();
+    out.h_next = try takeVecArray(res, 0);
+    out.pre_a_mixed = try takeVecArray(res, 1);
+    out.pre_a_inj = try takeVecArray(res, 2);
+    out.j_all = try takeVecArray(res, 3);
+    return out;
+}
+
+/// Runs verify Region B (`hc_attn + joined_qkvz`: `(h[, prev_out, prev_inj]) -> (h_next, pre_a_mixed, pre_a_inj, j_all)`),
+/// using per-layer `mlx_compile(..., shapeless=false)` when `compileDecodeEnabled()` and eligible.
+pub fn runRegionBVerify(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) !RegionBVOut {
+    return runRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, .b_verify);
+}
+
+/// Runs verify Region C (`hc_attn + joined_qkvi`: `(h[, prev_out, prev_inj]) -> (h_next, pre_a_mixed, pre_a_inj, j_all)`),
+/// using per-layer `mlx_compile(..., shapeless=false)` when `compileDecodeEnabled()` and eligible.
+pub fn runRegionCVerify(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    h_in: Array,
+    prev_out: ?Array,
+    prev_inj: ?Array,
+    seq_len: c_int,
+) !RegionCVOut {
+    return runRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, .c_verify);
+}
+
+/// Prewarms compiled Region A, Region B-verify, and Region C-verify decode/verify closures (`M in {1, 3, 4, 5, 6, 7, 8, 16}`) at startup
+/// so `MLX_SERVE_QWEN4_COMPILE_DECODE=1` incurs minimal warmup latency on first token.
+pub fn prewarmCompileDecode(m: *const load_mod.LoadedModel, s: Stream) void {
+    if (!compileDecodeEnabled() or mlx.noGpuBackend() or !mlx.streamIsGpu(s)) return;
+    if (m.layers.len == 0) return;
+
+    const hc_cnt: c_int = @intCast(m.config.hc_count);
+    const hidden: c_int = @intCast(m.config.hidden_size);
+    var warmed_any = false;
+    var warmed_li: usize = 0;
+
+    for ([_]c_int{ 1, 3, 4, 5, 6, 7, 8, 16 }) |seq_len| {
+        var h_dummy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h_dummy);
+        var attn_dummy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(attn_dummy);
+        var inj_dummy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inj_dummy);
+
+        mlx.check(mlx.mlx_zeros(&h_dummy, &[_]c_int{ 1, seq_len, hc_cnt * hidden }, 3, .bfloat16, s)) catch |e| {
+            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+            continue;
+        };
+        mlx.check(mlx.mlx_zeros(&attn_dummy, &[_]c_int{ 1, seq_len, hidden }, 3, .bfloat16, s)) catch |e| {
+            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+            continue;
+        };
+        mlx.check(mlx.mlx_zeros(&inj_dummy, &[_]c_int{ 1, seq_len, hc_cnt, 1 }, 4, .bfloat16, s)) catch |e| {
+            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+            continue;
+        };
+
+        const elig_li: ?usize = for (0..m.layers.len) |li| {
+            if (canCompileRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
+        } else null;
+
+        if (elig_li) |li| {
+            if (runRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) |reg_a_val| {
+                var reg_a = reg_a_val;
+                defer reg_a.deinit();
+                syncArrs(&.{ reg_a.h_next, reg_a.mlp_out, reg_a.pre_m_inj });
+                warmed_any = true;
+                warmed_li = li;
+            } else |e| {
+                kit.log.warn("[qwen4_hint8] compile-decode prewarm failed at layer {d} M={d}: {s}\n", .{ li, seq_len, @errorName(e) });
+            }
+        }
+
+        if (for (0..m.layers.len) |li| {
+            if (canCompileRegionBVerify(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
+        } else null) |bv_li| {
+            if (runRegionBVerify(m, bv_li, h_dummy, attn_dummy, inj_dummy, seq_len)) |rbv_val| {
+                var rbv = rbv_val;
+                defer rbv.deinit();
+                syncArrs(&.{ rbv.h_next, rbv.pre_a_mixed, rbv.pre_a_inj, rbv.j_all });
+            } else |_| {}
+        }
+
+        if (for (0..m.layers.len) |li| {
+            if (canCompileRegionCVerify(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
+        } else null) |cv_li| {
+            if (runRegionCVerify(m, cv_li, h_dummy, attn_dummy, inj_dummy, seq_len)) |rcv_val| {
+                var rcv = rcv_val;
+                defer rcv.deinit();
+                syncArrs(&.{ rcv.h_next, rcv.pre_a_mixed, rcv.pre_a_inj, rcv.j_all });
+            } else |_| {}
+        }
+    }
+
+    if (warmed_any) {
+        mlx.check(mlx.mlx_synchronize(s)) catch |e| {
+            kit.log.warn("[qwen4_hint8] compile-decode prewarm synchronize failed: {s}\n", .{@errorName(e)});
+        };
+        kit.log.info("[qwen4_hint8] prewarmed compile-decode Region A/BV/CV (layer={d}, M={{1,3,4,5,6,7,8,16}})\n", .{warmed_li});
+    }
+}
+
+/// Startup prewarm entrypoint for model-level compiled decode graphs.
+pub fn prewarmIfEnabled(m: *const load_mod.LoadedModel, s: Stream) void {
+    prewarmCompileDecode(m, s);
+}
+
+fn finishGdnDecodeOutLocal(
+    c: *const cfg_mod.Config,
+    gw: *const gdn.GdnWeights,
+    sc: *const gdn.GdnScratch,
+    y_val: Array,
+    pre_z: Array,
+    pre_z_off: c_int,
+    pre_z_stride: c_int,
+    hv: c_int,
+    dv: c_int,
+    seq_len: c_int,
+    s: Stream,
+) !Array {
+    if (dv == 128 and @rem(hv, 2) == 0 and h8l.preRotatedEligible(&gw.out_proj, seq_len, s)) {
+        const y_dt = mlx.mlx_array_dtype(y_val);
+        const out_dt: mlx.mlx_dtype = if (y_dt == .float32) .bfloat16 else y_dt;
+        const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, seq_len);
+        const x_rot = try tnx.qwen4.epilogue.gdnNormGateRot(y_val, pre_z, pre_z_off, pre_z_stride, gw.norm_w, c.rms_norm_eps, hv, dv, seq_len, xrot_dt, s);
+        defer _ = mlx.mlx_array_free(x_rot);
+        return try h8l.matmulWithPreRotated(x_rot, &gw.out_proj, 1, seq_len, out_dt, s);
+    }
+    if (try gdn_fused.gdnNormGateFused(s, y_val, pre_z, pre_z_off, pre_z_stride, gw.norm_w, sc.eps_arr, false, hv, dv, 1, seq_len)) |flat| {
+        defer _ = mlx.mlx_array_free(flat);
+        return try h8l.matmul(flat, &gw.out_proj, null, s);
+    }
+    return error.GdnDecodeEpilogueFailed;
+}
+
+fn makeGdnSeqConfigLocal(
+    seq_len: c_int,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    in_dt: mlx.mlx_dtype,
+    st_dt: mlx.mlx_dtype,
+    out_dt: mlx.mlx_dtype,
+    route: gdn_kernels.GdnRoute,
+) !mlx.mlx_fast_metal_kernel_config {
+    const kcfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
+    const y_shape = [_]c_int{ 1, seq_len, hv, dv };
+    const st_shape = [_]c_int{ 1, hv, dv, dk };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &y_shape, 4, out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &st_shape, 4, st_dt));
+    try gdn_kernels.gdnSetGrid(kcfg, route, dv, hv, 1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "InT", in_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "StT", st_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "OutT", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "Dk", dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "Dv", dv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "Hk", hk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, "Hv", hv));
+    return kcfg;
+}
+
+fn computeGdnGateLocal(a_log: Array, a_proj: Array, dt_bias: Array, out_dtype: mlx.mlx_dtype, s: Stream) !Array {
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    var dt32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dt32);
+    var alog32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(alog32);
+    try mlx.check(mlx.mlx_astype(&a32, a_proj, .float32, s));
+    try mlx.check(mlx.mlx_astype(&dt32, dt_bias, .float32, s));
+    try mlx.check(mlx.mlx_astype(&alog32, a_log, .float32, s));
+    var sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sum);
+    try mlx.check(mlx.mlx_add(&sum, a32, dt32, s));
+    const zero = mlx.mlx_array_new_float(0.0);
+    defer _ = mlx.mlx_array_free(zero);
+    var sp = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sp);
+    try mlx.check(mlx.mlx_logaddexp(&sp, zero, sum, s));
+    var exp_a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(exp_a);
+    try mlx.check(mlx.mlx_exp(&exp_a, alog32, s));
+    var prod = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prod);
+    try mlx.check(mlx.mlx_multiply(&prod, exp_a, sp, s));
+    var neg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(neg);
+    try mlx.check(mlx.mlx_negative(&neg, prod, s));
+    var g32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(g32);
+    try mlx.check(mlx.mlx_exp(&g32, neg, s));
+    if (out_dtype == .float32) return try cmm.cloneArr(g32);
+    var g_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(g_out);
+    try mlx.check(mlx.mlx_astype(&g_out, g32, out_dtype, s));
+    return g_out;
+}
+
+/// Runs the stateful GDN cache/recurrence/out_proj tail using Region B's pre-projected tensors (`M <= 32`).
+pub fn gdnFromPreProj(
+    m: *load_mod.LoadedModel,
+    li: usize,
+    reg_b: *const RegionBOut,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    seq_len: c_int,
+) !Array {
+    const s = m.s;
+    const c = m.config;
+    const gw = &m.layers[li].attn.linear;
+    const layer_u32: u32 = @intCast(li);
+    try gdn.ensureScratch(c, &m.gdn_scratch, s);
+    const sc = &m.gdn_scratch;
+
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const key_dim: c_int = hk * dk;
+    const value_dim: c_int = hv * dv;
+    const conv_dim: c_int = key_dim * 2 + value_dim;
+    const kernel: c_int = @intCast(c.linear_conv_kernel_dim);
+    const nkeep: c_int = kernel - 1;
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    const pre_qkv = reg_b.j_all;
+    const pre_qkv_stride = conv_dim + value_dim;
+    const pre_z = reg_b.j_all;
+    const pre_z_off = conv_dim;
+    const pre_z_stride = conv_dim + value_dim;
+    const use_ab_all = reg_b.ab_all.ctx != null;
+    const pre_a = if (use_ab_all) reg_b.ab_all else reg_b.a_out;
+    const pre_b = if (use_ab_all) reg_b.ab_all else reg_b.b_out;
+    const pre_a_off: c_int = 0;
+    const pre_b_off: c_int = if (use_ab_all) hv else 0;
+    const pre_ab_stride: c_int = if (use_ab_all) 2 * hv else hv;
+
+    const qkv_dt = mlx.mlx_array_dtype(pre_qkv);
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+
+    const conv_in_raw = cache_ops.state(cache, layer_u32, .conv);
+    var conv_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_in);
+    if (conv_in_raw.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, .{ .ctx = conv_in_raw.ctx }));
+    } else if (sc.conv_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, sc.conv_zero_init));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+    }
+
+    const ssm_in_raw = cache_ops.state(cache, layer_u32, .ssm);
+    var ssm_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_in);
+    if (ssm_in_raw.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, .{ .ctx = ssm_in_raw.ctx }));
+    } else if (sc.ssm_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, sc.ssm_zero_init));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+    }
+
+    const a_log_use = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
+    if (gdn.gdnDecode1DispEnabled() and mlx.streamIsGpu(s) and seq_len >= 1 and seq_len <= 16 and
+        kernel == 4 and dk == 128 and dv == 128 and @rem(hv, 2) == 0 and hv >= 2 and @rem(hv, hk) == 0 and
+        @rem(conv_dim, 4) == 0 and @rem(pre_qkv_stride, 4) == 0 and @rem(pre_z_off, 4) == 0 and @rem(pre_z_stride, 4) == 0 and
+        (qkv_dt == .bfloat16 or qkv_dt == .float16) and
+        mlx.mlx_array_dtype(pre_z) == qkv_dt and mlx.mlx_array_dtype(pre_a) == qkv_dt and mlx.mlx_array_dtype(pre_b) == qkv_dt and
+        mlx.mlx_array_dtype(conv_in) == qkv_dt and mlx.mlx_array_dtype(gw.conv1d_w) == qkv_dt and
+        mlx.mlx_array_dtype(a_log_use) == qkv_dt and mlx.mlx_array_dtype(gw.dt_bias) == qkv_dt and
+        h8l.preRotatedEligible(&gw.out_proj, seq_len, s))
+    {
+        const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, seq_len);
+        const out_dt: mlx.mlx_dtype = if (qkv_dt == .float32) .bfloat16 else qkv_dt;
+        var d1 = try tnx.qwen4.epilogue.gdnDecodeSingleDispatch(
+            pre_qkv,
+            pre_a,
+            pre_b,
+            pre_ab_stride,
+            pre_a_off,
+            pre_b_off,
+            pre_z,
+            pre_z_off,
+            pre_z_stride,
+            conv_in,
+            ssm_in,
+            gw.conv1d_w,
+            a_log_use,
+            gw.dt_bias,
+            sc.q_scale,
+            sc.k_scale,
+            gw.norm_w,
+            c.rms_norm_eps,
+            hk,
+            hv,
+            dk,
+            dv,
+            seq_len,
+            xrot_dt,
+            s,
+        );
+        defer d1.deinit();
+        const v_sc = cache_ops.set_state(cache, layer_u32, .conv, .{ .ctx = d1.conv_state.ctx });
+        if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+        const v_ss = cache_ops.set_state(cache, layer_u32, .ssm, .{ .ctx = d1.ssm_state.ctx });
+        if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+        m.gdn_scratch.invalidateBatLayer(layer_u32);
+        return try h8l.matmulWithPreRotated(d1.x_rot, &gw.out_proj, 1, seq_len, out_dt, s);
+    }
+
+    if (seq_len == 1) {
+        var qkv_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qkv_s);
+        try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, conv_dim }, 3, &st3, 3, s));
+        var z_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_s);
+        try mlx.check(mlx.mlx_slice(&z_s, pre_z, &[_]c_int{ 0, 0, pre_z_off }, 3, &[_]c_int{ 1, 1, pre_z_off + value_dim }, 3, &st3, 3, s));
+        var a_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_s);
+        try mlx.check(mlx.mlx_slice(&a_s, pre_a, &[_]c_int{ 0, 0, pre_a_off }, 3, &[_]c_int{ 1, 1, pre_a_off + hv }, 3, &st3, 3, s));
+        var b_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_s);
+        try mlx.check(mlx.mlx_slice(&b_s, pre_b, &[_]c_int{ 0, 0, pre_b_off }, 3, &[_]c_int{ 1, 1, pre_b_off + hv }, 3, &st3, 3, s));
+        const dec_in = gdn_dec.Inputs{
+            .qkv = qkv_s,
+            .z = z_s,
+            .a = a_s,
+            .b = b_s,
+            .conv_state = conv_in,
+            .ssm_state = ssm_in,
+            .conv_w = gw.conv1d_w,
+            .A_log = a_log_use,
+            .dt_bias = gw.dt_bias,
+            .q_scale = sc.q_scale,
+            .k_scale = sc.k_scale,
+            .norm_w = gw.norm_w,
+            .eps = sc.eps_arr,
+            .signs = .{ .ctx = null },
+        };
+        if (try gdn_dec.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, dec_in, s)) |rec| {
+            defer _ = mlx.mlx_array_free(rec.y);
+            defer _ = mlx.mlx_array_free(rec.conv_state);
+            defer _ = mlx.mlx_array_free(rec.ssm_state);
+            const v_sc = cache_ops.set_state(cache, layer_u32, .conv, .{ .ctx = rec.conv_state.ctx });
+            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+            const v_ss = cache_ops.set_state(cache, layer_u32, .ssm, .{ .ctx = rec.ssm_state.ctx });
+            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+            m.gdn_scratch.invalidateBatLayer(layer_u32);
+            return finishGdnDecodeOutLocal(c, gw, sc, rec.y, pre_z, pre_z_off, pre_z_stride, hv, dv, seq_len, s);
+        }
+    }
+
+    var q_scaled: Array = .{ .ctx = null };
+    defer cmm.freeArr(&q_scaled);
+    var k_scaled: Array = .{ .ctx = null };
+    defer cmm.freeArr(&k_scaled);
+    var v_heads: Array = .{ .ctx = null };
+    defer cmm.freeArr(&v_heads);
+    var g_arr: Array = .{ .ctx = null };
+    defer cmm.freeArr(&g_arr);
+    var beta: Array = .{ .ctx = null };
+    defer cmm.freeArr(&beta);
+    var next_conv: Array = .{ .ctx = null };
+    defer cmm.freeArr(&next_conv);
+
+    var fused_prework = false;
+    if (try gdn_fused.gdnPreworkFused(s, .{
+        .qkv = pre_qkv,
+        .qkv_off = 0,
+        .qkv_stride = pre_qkv_stride,
+        .b = pre_b,
+        .b_off = pre_b_off,
+        .b_stride = pre_ab_stride,
+        .a = pre_a,
+        .a_off = pre_a_off,
+        .a_stride = pre_ab_stride,
+        .A_log = gw.a_log,
+        .dt_bias = gw.dt_bias,
+        .conv_state = conv_in,
+        .conv_w = gw.conv1d_w,
+        .q_scale = sc.q_scale,
+        .k_scale = sc.k_scale,
+        .qk_eps = c.rms_norm_eps,
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .seq = seq_len,
+        .batch = 1,
+        .gate = true,
+        .g_dtype = state_dt,
+    })) |pre| {
+        q_scaled = pre.q;
+        k_scaled = pre.k;
+        v_heads = pre.v;
+        next_conv = pre.conv_state;
+        g_arr = pre.g;
+        beta = pre.beta;
+        fused_prework = true;
+    } else {
+        var qkv_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qkv_s);
+        try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq_len, conv_dim }, 3, &st3, 3, s));
+        var a_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_s);
+        try mlx.check(mlx.mlx_slice(&a_s, pre_a, &[_]c_int{ 0, 0, pre_a_off }, 3, &[_]c_int{ 1, seq_len, pre_a_off + hv }, 3, &st3, 3, s));
+        var b_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_s);
+        try mlx.check(mlx.mlx_slice(&b_s, pre_b, &[_]c_int{ 0, 0, pre_b_off }, 3, &[_]c_int{ 1, seq_len, pre_b_off + hv }, 3, &st3, 3, s));
+
+        const parts = [_]Array{ conv_in, qkv_s };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var cat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+
+        {
+            var tail = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(tail);
+            try mlx.check(mlx.mlx_slice(&tail, cat, &[_]c_int{ 0, seq_len, 0 }, 3, &[_]c_int{ 1, seq_len + nkeep, conv_dim }, 3, &st3, 3, s));
+            next_conv = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&next_conv, tail, true, s));
+        }
+
+        var conv_raw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(conv_raw);
+        try mlx.check(mlx.mlx_conv1d(&conv_raw, cat, gw.conv1d_w, 1, 0, 1, conv_dim, s));
+        const conv_out = try cmm.silu(conv_raw, s);
+        defer _ = mlx.mlx_array_free(conv_out);
+
+        var q_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_flat);
+        try mlx.check(mlx.mlx_slice(&q_flat, conv_out, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq_len, key_dim }, 3, &st3, 3, s));
+        var k_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_flat);
+        try mlx.check(mlx.mlx_slice(&k_flat, conv_out, &[_]c_int{ 0, 0, key_dim }, 3, &[_]c_int{ 1, seq_len, key_dim * 2 }, 3, &st3, 3, s));
+        var v_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_flat);
+        try mlx.check(mlx.mlx_slice(&v_flat, conv_out, &[_]c_int{ 0, 0, key_dim * 2 }, 3, &[_]c_int{ 1, seq_len, conv_dim }, 3, &st3, 3, s));
+
+        var q_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_heads);
+        var k_heads = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_heads);
+        v_heads = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&q_heads, q_flat, &[_]c_int{ 1, seq_len, hk, dk }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&k_heads, k_flat, &[_]c_int{ 1, seq_len, hk, dk }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&v_heads, v_flat, &[_]c_int{ 1, seq_len, hv, dv }, 4, s));
+
+        const q_norm = try cmm.rmsNorm(q_heads, sc.ones_dk, c.rms_norm_eps, s);
+        defer _ = mlx.mlx_array_free(q_norm);
+        const k_norm = try cmm.rmsNorm(k_heads, sc.ones_dk, c.rms_norm_eps, s);
+        defer _ = mlx.mlx_array_free(k_norm);
+        q_scaled = mlx.mlx_array_new();
+        k_scaled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, sc.q_scale, s));
+        try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, sc.k_scale, s));
+
+        g_arr = try computeGdnGateLocal(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+        beta = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_sigmoid(&beta, b_s, s));
+    }
+
+    const v_save_conv = cache_ops.set_state(cache, layer_u32, .conv, .{ .ctx = next_conv.ctx });
+    if (!v_save_conv.isOk()) return error.CacheStateUpdateFailed;
+
+    const gdn_in_dt = mlx.mlx_array_dtype(q_scaled);
+    const gdn_in_bytes: usize = mlx.mlx_array_itemsize(q_scaled);
+    const gdn_state_dt = mlx.mlx_array_dtype(ssm_in);
+    const gdn_out_dt: mlx.mlx_dtype = if (gdn_in_dt == .float16) .float16 else .bfloat16;
+
+    const T_scalar = mlx.mlx_array_new_int(seq_len);
+    defer _ = mlx.mlx_array_free(T_scalar);
+    const blocked_tb: ?u32 = if (gdn_kernels.gdnBlockedEnabled() and gdn_kernels.gdnBlockedEligible(seq_len, dk, dv, hk, hv))
+        gdn_kernels.gdnBlockTFor(gdn_kernels.GDN_BLOCK_T, dk, gdn_in_bytes)
+    else
+        null;
+    const route: gdn_kernels.GdnRoute = if (blocked_tb == null) .stock else if (gdn_kernels.gdnPipelinedEnabled("qwen4_exp")) .pipelined else .blocked;
+    const kcfg = try makeGdnSeqConfigLocal(seq_len, hk, hv, dk, dv, gdn_in_dt, gdn_state_dt, gdn_out_dt, route);
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
+
+    const ins = [_]Array{ q_scaled, k_scaled, v_heads, g_arr, beta, ssm_in, T_scalar };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    const gdn_kernel = try gdn_kernels.gdnRouteKernel(route, blocked_tb orelse 0, false);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, gdn_kernel, in_vec, kcfg, s));
+    if (mlx.mlx_vector_array_size(out_vec) != 2) return error.MetalKernelBadOutputCount;
+
+    const y_bthd = try takeVecArray(out_vec, 0);
+    defer _ = mlx.mlx_array_free(y_bthd);
+    const new_ssm = try takeVecArray(out_vec, 1);
+    defer _ = mlx.mlx_array_free(new_ssm);
+
+    const v_save_ssm = cache_ops.set_state(cache, layer_u32, .ssm, .{ .ctx = new_ssm.ctx });
+    if (!v_save_ssm.isOk()) return error.CacheStateUpdateFailed;
+    m.gdn_scratch.invalidateBatLayer(layer_u32);
+
+    if (fused_prework) {
+        if (try gdn_fused.gdnNormGateFused(s, y_bthd, pre_z, pre_z_off, pre_z_stride, gw.norm_w, sc.eps_arr, false, hv, dv, 1, seq_len)) |flat| {
+            defer _ = mlx.mlx_array_free(flat);
+            return try h8l.matmul(flat, &gw.out_proj, null, s);
+        }
+    }
+
+    var z_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_s);
+    try mlx.check(mlx.mlx_slice(&z_s, pre_z, &[_]c_int{ 0, 0, pre_z_off }, 3, &[_]c_int{ 1, seq_len, pre_z_off + value_dim }, 3, &st3, 3, s));
+    var z_heads = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_heads);
+    try mlx.check(mlx.mlx_reshape(&z_heads, z_s, &[_]c_int{ 1, seq_len, hv, dv }, 4, s));
+
+    const y_normed = try cmm.rmsNorm(y_bthd, gw.norm_w, c.rms_norm_eps, s);
+    defer _ = mlx.mlx_array_free(y_normed);
+    var z_sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_sig);
+    try mlx.check(mlx.mlx_sigmoid(&z_sig, z_heads, s));
+    var out_gated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_gated);
+    try mlx.check(mlx.mlx_multiply(&out_gated, y_normed, z_sig, s));
+    var out_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_flat);
+    try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &[_]c_int{ 1, seq_len, value_dim }, 3, s));
+    return try h8l.matmul(out_flat, &gw.out_proj, null, s);
+}
+
+fn concatSeqLocal(a: Array, b: Array, axis: c_int, s: Stream) !Array {
+    if (a.ctx == null) return try cmm.cloneArr(b);
+    const parts = [_]Array{ a, b };
+    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, s));
+    return out;
+}
+
+fn qsaUpdateFromPrepared(
+    c: *const cfg_mod.Config,
+    aw: *const attn.FullAttnWeights,
+    qsa: *attn.QsaSlotLayer,
+    k_raw: Array,
+    q_idx: Array,
+    offset: c_int,
+    seq_len: c_int,
+    s: Stream,
+) !Array {
+    const n_idx: c_int = @intCast(c.indexer_n_heads);
+    const idx_hd: c_int = @intCast(c.indexer_head_dim);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const budget: c_int = @intCast(c.indexer_budget);
+    const rope_dims: c_int = @intCast(c.rotaryDims());
+    const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
+    const none_freqs = mlx.mlx_array{ .ctx = null };
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
+    if (offset < qsa.hist_len) {
+        if (offset <= 0) {
+            qsa.deinit();
+        } else {
+            const keep_nb = @divTrunc(offset, ratio);
+            const keep_rem = @rem(offset, ratio);
+            const cur_nb: c_int = qsa.pooledCount();
+            try qsa.truncatePooled(keep_nb, 1, idx_hd, s);
+            if (keep_rem == 0) {
+                cmm.freeArr(&qsa.raw_tail);
+                if (keep_nb < cur_nb) cmm.freeArr(&qsa.prev_block_raw);
+            } else if (keep_nb < cur_nb) {
+                cmm.freeArr(&qsa.raw_tail);
+                if (cur_nb - keep_nb == 1 and qsa.prev_block_raw.ctx != null) {
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    try mlx.check(mlx.mlx_slice(&sl, qsa.prev_block_raw, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, keep_rem, idx_hd }, 3, &st3, 3, s));
+                    var own = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(own);
+                    try mlx.check(mlx.mlx_contiguous(&own, sl, true, s));
+                    qsa.raw_tail = own;
+                }
+                cmm.freeArr(&qsa.prev_block_raw);
+            } else if (qsa.raw_tail.ctx != null) {
+                const cur_rem = mlx.getShape(qsa.raw_tail)[1];
+                if (keep_rem < cur_rem) {
+                    var sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl);
+                    try mlx.check(mlx.mlx_slice(&sl, qsa.raw_tail, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, keep_rem, idx_hd }, 3, &st3, 3, s));
+                    var own = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(own);
+                    try mlx.check(mlx.mlx_contiguous(&own, sl, true, s));
+                    cmm.freeArr(&qsa.raw_tail);
+                    qsa.raw_tail = own;
+                }
+            }
+        }
+    }
+
+    const cat_k = try concatSeqLocal(qsa.raw_tail, k_raw, 1, s);
+    defer _ = mlx.mlx_array_free(cat_k);
+    const cat_len = mlx.getShape(cat_k)[1];
+    const n_new = @divTrunc(cat_len, ratio);
+    const rem = @rem(cat_len, ratio);
+
+    if (n_new > 0) {
+        const nb_cached: c_int = qsa.pooledCount();
+        var full_k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(full_k);
+        try mlx.check(mlx.mlx_slice(&full_k, cat_k, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n_new * ratio, idx_hd }, 3, &st3, 3, s));
+
+        const knorm_dt = mlx.mlx_array_dtype(aw.idx_k_norm);
+        const use_fused_pool = qsaFusedPoolEnabledLocal() and ratio == 4 and idx_hd == 128 and rope_dims == 64 and
+            mlx.streamIsGpu(s) and mlx.mlx_array_dtype(full_k) == .bfloat16 and
+            (knorm_dt == .bfloat16 or knorm_dt == .float32 or knorm_dt == .float16);
+        if (use_fused_pool) {
+            const fp = try tnx.qsa.qsaPoolNormRopeQuant(full_k, aw.idx_k_norm, n_new, nb_cached, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+            defer {
+                _ = mlx.mlx_array_free(fp.pooled);
+                _ = mlx.mlx_array_free(fp.pooled_q);
+                _ = mlx.mlx_array_free(fp.pooled_s);
+            }
+            try qsa.appendPooledWithQuant(fp.pooled, fp.pooled_q, fp.pooled_s, s);
+        } else {
+            var kb4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb4);
+            try mlx.check(mlx.mlx_reshape(&kb4, full_k, &[_]c_int{ 1, n_new, ratio, idx_hd }, 4, s));
+
+            var kf32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kf32);
+            try mlx.check(mlx.mlx_astype(&kf32, kb4, .float32, s));
+            var mean32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean32);
+            try mlx.check(mlx.mlx_mean_axis(&mean32, kf32, 2, false, s));
+            var mean_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean_bf);
+            try mlx.check(mlx.mlx_astype(&mean_bf, mean32, .bfloat16, s));
+
+            const normed = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
+            defer _ = mlx.mlx_array_free(normed);
+
+            var pn4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pn4);
+            try mlx.check(mlx.mlx_expand_dims(&pn4, normed, 1, s));
+
+            var roped4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(roped4);
+            try mlx.check(mlx.mlx_fast_rope(&roped4, pn4, rope_dims, false, rope_base, @floatFromInt(ratio), nb_cached, none_freqs, s));
+
+            var new_pooled = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(new_pooled);
+            try mlx.check(mlx.mlx_reshape(&new_pooled, roped4, &[_]c_int{ 1, n_new, idx_hd }, 3, s));
+            try qsa.appendPooled(new_pooled, s);
+        }
+
+        var blk_sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_sl);
+        try mlx.check(mlx.mlx_slice(&blk_sl, full_k, &[_]c_int{ 0, (n_new - 1) * ratio, 0 }, 3, &[_]c_int{ 1, n_new * ratio, idx_hd }, 3, &st3, 3, s));
+        var blk_own = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(blk_own);
+        try mlx.check(mlx.mlx_contiguous(&blk_own, blk_sl, true, s));
+        cmm.freeArr(&qsa.prev_block_raw);
+        qsa.prev_block_raw = blk_own;
+    }
+
+    if (rem > 0) {
+        var tail = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tail);
+        try mlx.check(mlx.mlx_slice(&tail, cat_k, &[_]c_int{ 0, n_new * ratio, 0 }, 3, &[_]c_int{ 1, cat_len, idx_hd }, 3, &st3, 3, s));
+        var owned_tail = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(owned_tail);
+        try mlx.check(mlx.mlx_contiguous(&owned_tail, tail, true, s));
+        cmm.freeArr(&qsa.raw_tail);
+        qsa.raw_tail = owned_tail;
+    } else {
+        cmm.freeArr(&qsa.raw_tail);
+    }
+    qsa.hist_len = offset + seq_len;
+
+    const kv = offset + seq_len;
+    if (kv <= budget + ratio - 1) return .{ .ctx = null };
+
+    const nb = @divTrunc(kv, ratio);
+    const block_topk = @divTrunc(budget, ratio);
+    const qnorm_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
+    const k19_ok = mlx.streamIsGpu(s) and
+        n_idx == 4 and idx_hd == 128 and (rope_dims == 64 or rope_dims == 0) and
+        mlx.mlx_array_dtype(q_idx) == .bfloat16 and
+        (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16);
+    const q_rope_idx: Array = if (k19_ok and seq_len <= 16) blk_prep: {
+        var pos_buf: [16]i32 = undefined;
+        for (0..@intCast(seq_len)) |r_idx| {
+            pos_buf[r_idx] = offset + @as(i32, @intCast(r_idx));
+        }
+        const pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{seq_len}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pos_arr);
+        break :blk_prep try tnx.qsa.qsaPrepIdxQ(q_idx, aw.idx_q_norm, pos_arr, seq_len, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+    } else if (k19_ok and seq_len > 16 and attn.qsaK19PrefillEnabled()) blk_prep_off: {
+        break :blk_prep_off try tnx.qsa.qsaPrepIdxQOffset(q_idx, aw.idx_q_norm, offset, seq_len, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+    } else blk_fb: {
+        var q4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q4);
+        try mlx.check(mlx.mlx_reshape(&q4, q_idx, &[_]c_int{ 1, seq_len, n_idx, idx_hd }, 4, s));
+        const qn = try cmm.rmsNorm(q4, aw.idx_q_norm, c.rms_norm_eps, s);
+        defer _ = mlx.mlx_array_free(qn);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        var qt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qt);
+        try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+        var q_r = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(q_r);
+        try mlx.check(mlx.mlx_fast_rope(&q_r, qt, rope_dims, false, rope_base, 1.0, offset, none_freqs, s));
+        break :blk_fb q_r;
+    };
+    defer _ = mlx.mlx_array_free(q_rope_idx);
+
+    var pv = try qsa.pooledView(s);
+    defer cmm.freeArr(&pv);
+    const pq_opt = if (seq_len > 8 and attn.qsaScoreI8Enabled()) try qsa.pooledQuantView(s) else null;
+    defer if (pq_opt) |pq| {
+        _ = mlx.mlx_array_free(pq[0]);
+        _ = mlx.mlx_array_free(pq[1]);
+    };
+    const pq_arr: ?Array = if (pq_opt) |pq| pq[0] else null;
+    const ps_arr: ?Array = if (pq_opt) |pq| pq[1] else null;
+
+    if (seq_len > 8 and attn.qsaScoreI8Enabled() and attn.qsaScoreSelectFusedEnabled() and nb <= 8192) {
+        return try tnx.qsa.qsaScoreSelectFusedI8PreQuant(q_rope_idx, pv, pq_arr, ps_arr, offset, ratio, block_topk, s);
+    }
+    if (seq_len > 8 and attn.qsaScoreI8Enabled() and nb > 8192 and block_topk <= 512 and attn.qsaScoreSelectSplitEnabled()) {
+        const sp_chunk: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SCORE_CHUNK")) |raw| blk_sc: {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            const parsed = std.fmt.parseInt(i32, trimmed, 10) catch 0;
+            break :blk_sc if (parsed >= 256) parsed else 4096;
+        } else 4096;
+        return try tnx.qsa.qsaScoreSelectSplitI8PreQuant(q_rope_idx, pv, pq_arr, ps_arr, offset, ratio, block_topk, sp_chunk, s);
+    }
+    const scores = if (attn.qsaScoreI8Enabled() and seq_len > 8)
+        (if (pq_arr != null and ps_arr != null)
+            try tnx.qsa.qsaScoreFusedI8CausalWithPooledQuant(q_rope_idx, pq_arr.?, ps_arr.?, offset, ratio, .float16, s)
+        else
+            try tnx.qsa.qsaScoreFusedI8Causal(q_rope_idx, pv, offset, ratio, .float16, s))
+    else
+        try tnx.qsa.qsaScoreFused(q_rope_idx, pv, s);
+    defer _ = mlx.mlx_array_free(scores);
+    return try tnx.qsa.qsaSelectTopBlocks(scores, offset, seq_len, nb, ratio, block_topk, s);
+}
+
+/// Runs the stateful QSA + KV cache append + SDPA + o_proj tail using Region C's pre-prepped tensors (`M <= 32`).
+pub fn attnFromPrePrep(
+    m: *const load_mod.LoadedModel,
+    li: usize,
+    qi: u32,
+    qsa: *attn.QsaSlotLayer,
+    reg_c: *const RegionCOut,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    offset: c_int,
+    seq_len: c_int,
+) !Array {
+    const s = m.s;
+    const c = m.config;
+    const aw = &m.layers[li].attn.full;
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const kv_h: c_int = @intCast(c.num_key_value_heads);
+    const hd: c_int = @intCast(c.head_dim);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
+    const kv: c_int = offset + seq_len;
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    if (qsa.pending_k_len > 0) try attn.flushQsaPending(c, aw, qsa, s);
+    const qsa_blocks = try qsaUpdateFromPrepared(c, aw, qsa, reg_c.k_raw, reg_c.q_idx, offset, seq_len, s);
+    defer if (qsa_blocks.ctx != null) {
+        _ = mlx.mlx_array_free(qsa_blocks);
+    };
+
+    var kv_view: abi.KvView = .{};
+    const v_app = cache_ops.append(cache, qi, .{ .ctx = reg_c.k_rope.ctx }, .{ .ctx = reg_c.v_t.ctx }, 0, .{ .ctx = s.ctx }, &kv_view);
+    if (!v_app.isOk()) return error.CacheAppendFailed;
+    defer cache_ops.release(&kv_view);
+
+    const full_k = Array{ .ctx = kv_view.k.ctx };
+    const full_v = Array{ .ctx = kv_view.v.ctx };
+    var attn_core: Array = .{ .ctx = null };
+    defer cmm.freeArr(&attn_core);
+    const none_mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(none_mask);
+
+    if (qsa_blocks.ctx != null) {
+        if (seq_len <= 8) {
+            qsa.kv_preq.deinit();
+            attn_core = try tnx.qsa.qsaGatherSdpaDecode(reg_c.q_rope, full_k, full_v, qsa_blocks, kv, ratio, attn_scale, s);
+        } else if (seq_len >= 32 and attn.qsaPrefillI8Enabled()) {
+            attn_core = try tnx.qsa.qsaGatherSdpaPrefillI8Cached(reg_c.q_rope, full_k, full_v, qsa_blocks, offset, ratio, attn_scale, &qsa.kv_preq, s);
+        } else {
+            qsa.kv_preq.deinit();
+            attn_core = try tnx.qsa.qsaGatherSdpaPrefill(reg_c.q_rope, full_k, full_v, qsa_blocks, offset, ratio, attn_scale, s);
+        }
+    } else if (seq_len > 1) {
+        qsa.kv_preq.deinit();
+        if (try attn256.fusedSdpa256Prefill(s, reg_c.q_rope, full_k, full_v, attn_scale, 0)) |fused| {
+            attn_core = fused;
+        } else if (try sdpa.splitCausalSdpa(s, reg_c.q_rope, full_k, full_v, attn_scale)) |split_out| {
+            attn_core = split_out;
+        } else {
+            attn_core = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_core, reg_c.q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpa.sdpaForceFused(reg_c.q_rope, full_k), s));
+        }
+    } else {
+        attn_core = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_core, reg_c.q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
+    }
+
+    const q_w = h_count * hd * 2;
+    const k_w = kv_h * hd;
+    const i_w: c_int = @intCast((c.indexer_n_heads + 1) * c.indexer_head_dim);
+    var q_proj = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_proj);
+    try mlx.check(mlx.mlx_slice(&q_proj, reg_c.j_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq_len, q_w }, 3, &st3, 3, s));
+
+    const use_joined = attnEpiJoinedEnabledLocal();
+    const q_epi = if (use_joined) reg_c.j_all else q_proj;
+    const q_epi_stride: c_int = if (use_joined) (q_w + 2 * k_w + i_w) else q_w;
+    return attn.finishAttnOutStrided(aw, attn_core, q_proj, q_epi, q_epi_stride, .{ .ctx = null }, h_count, hd, 1, seq_len, s);
+}
+
+/// Executes one trunk layer (`M <= 32`) using compiled Region B/C -> GDN/Attn cache ops -> compiled Region A
+/// (or eager fallback when `MLX_SERVE_QWEN4_COMPILE_DECODE != 1` or unsupported).
+pub fn forwardCompiledDecodeLayer(
+    m: *load_mod.LoadedModel,
+    slot: *SlotState,
+    li: usize,
+    qi: u32,
+    h: *Array,
+    pending: *?hc.HcPending,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    offset: c_int,
+    seq_len: c_int,
+    angles_opt: ?Array,
+) !void {
+    const c = m.config;
+    const s = m.s;
+    const ly = &m.layers[li];
+    const prev_out_opt: ?Array = if (pending.*) |pd| (if (!pd.hasDeferredMoe()) pd.out else null) else null;
+    const prev_inj_opt: ?Array = if (pending.*) |pd| (if (!pd.hasDeferredMoe()) pd.inj else null) else null;
+
+    var attn_out: Array = .{ .ctx = null };
+    defer cmm.freeArr(&attn_out);
+    var pre_a_inj: Array = .{ .ctx = null };
+    defer cmm.freeArr(&pre_a_inj);
+
+    switch (ly.attn) {
+        .linear => {
+            var reg_b = try runRegionB(m, li, h.*, prev_out_opt, prev_inj_opt, seq_len);
+            defer reg_b.deinit();
+            if (pending.*) |*pd| {
+                pd.deinit();
+                pending.* = null;
+            }
+            cmm.freeArr(h);
+            h.* = reg_b.h_next;
+            reg_b.h_next = .{ .ctx = null };
+            attn_out = try gdnFromPreProj(m, li, &reg_b, cache_ops, cache, seq_len);
+            pre_a_inj = reg_b.pre_a_inj;
+            reg_b.pre_a_inj = .{ .ctx = null };
+        },
+        .full => {
+            var reg_c = try runRegionC(m, li, h.*, prev_out_opt, prev_inj_opt, angles_opt, seq_len);
+            defer reg_c.deinit();
+            if (pending.*) |*pd| {
+                pd.deinit();
+                pending.* = null;
+            }
+            cmm.freeArr(h);
+            h.* = reg_c.h_next;
+            reg_c.h_next = .{ .ctx = null };
+            attn_out = try attnFromPrePrep(m, li, qi, &slot.qsa_layers[li], &reg_c, cache_ops, cache, offset, seq_len);
+            pre_a_inj = reg_c.pre_a_inj;
+            reg_c.pre_a_inj = .{ .ctx = null };
+        },
+    }
+
+    var reg_a = try runRegionA(m, li, h.*, attn_out, pre_a_inj, seq_len);
+    defer reg_a.deinit();
+    cmm.freeArr(h);
+    h.* = reg_a.h_next;
+    reg_a.h_next = .{ .ctx = null };
+
+    if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+        try hc.hcWriteOrDefer(c, h, reg_a.mlp_out, reg_a.pre_m_inj, 1, seq_len, &m.layers[li + 1].hc_attn, pending, s);
+    } else {
+        const next_h = try hc.hcWrite(c, h.*, reg_a.mlp_out, reg_a.pre_m_inj, 1, seq_len, s);
+        cmm.freeArr(h);
+        h.* = next_h;
+    }
+}
+
+/// Synthetic 0-ULP parity smoke test for compiled Region A, Region B, and Region C (`M=1` and `M=4`,
+/// with and without deferred `pending` inputs) requiring zero GGUF files on disk.
+pub fn runWave5cCompileSmoke(allocator: std.mem.Allocator, s: Stream) !void {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+
+    const prev_flag = setCompileDecodeOverrideForTest(1); // start eager
+    defer _ = setCompileDecodeOverrideForTest(prev_flag);
+
+    const hidden: c_int = 2048;
+    const hc_cnt: c_int = 4;
+    const hc_w: c_int = hc_cnt * hidden;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const conv_dim: c_int = (2 * hk + hv) * dk;
+    const value_dim: c_int = hv * dv;
+    const n_e: c_int = 16;
+    const inter: c_int = 512;
+
+    var cfg: cfg_mod.Config = .{
+        .vocab_size = 64,
+        .hidden_size = @intCast(hidden),
+        .num_hidden_layers = 2,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .num_experts = @intCast(n_e),
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = @intCast(inter),
+        .shared_expert_intermediate_size = @intCast(inter),
+        .linear_num_key_heads = @intCast(hk),
+        .linear_num_value_heads = @intCast(hv),
+        .linear_key_head_dim = @intCast(dk),
+        .linear_value_head_dim = @intCast(dv),
+        .hc_count = @intCast(hc_cnt),
+        .hc_lowrank = 256,
+        .ple_layer_idx = -1,
+        .full_attention_interval = 2,
+    };
+
+    const helper = struct {
+        fn detArr(seed: u64, shape_sl: []const c_int, scale: f32, st: Stream) !Array {
+            var prng = std.Random.DefaultPrng.init(seed);
+            const rnd = prng.random();
+            var total: usize = 1;
+            for (shape_sl) |d| total *= @intCast(d);
+            const buf = try std.heap.c_allocator.alloc(f32, total);
+            defer std.heap.c_allocator.free(buf);
+            for (buf) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+            const f_arr = mlx.mlx_array_new_data(buf.ptr, shape_sl.ptr, @intCast(shape_sl.len), .float32);
+            defer _ = mlx.mlx_array_free(f_arr);
+            var bf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, f_arr, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(bf));
+            return bf;
+        }
+
+        fn makeH8(seed: u64, rows: c_int, cols: c_int, scale: f32, st: Stream) !h8l.LinearWeight {
+            const w_bf = try detArr(seed, &[_]c_int{ rows, cols }, scale, st);
+            defer _ = mlx.mlx_array_free(w_bf);
+            const fmt = tnx.hint8Format(@intCast(cols)) orelse return error.InvalidHint8Shape;
+            const qw = try tnx.quantizeI8(w_bf, fmt, .w, st);
+            return .{ .hint8 = .{
+                .q = qw.q,
+                .s = qw.s,
+                .fmt = fmt,
+                .rows = @intCast(rows),
+                .cols = @intCast(cols),
+            } };
+        }
+
+        fn makeHc(seed: u64, with_inj: bool, st: Stream) !hc.HcWeights {
+            const nw = try detArr(seed + 1, &[_]c_int{ hc_cnt, hidden }, 0.5, st);
+            errdefer _ = mlx.mlx_array_free(nw);
+            var dn = try makeH8(seed + 2, 256, hc_w, 0.04, st);
+            errdefer dn.deinit();
+            var up = try makeH8(seed + 3, hc_w, 256, 0.04, st);
+            errdefer up.deinit();
+            const inj: ?h8l.LinearWeight = if (with_inj) .{ .bf16 = try detArr(seed + 4, &[_]c_int{ hc_w, hc_cnt }, 0.05, st) } else null;
+            var out_hc: hc.HcWeights = .{ .norm_w = nw, .down = dn, .up = up, .inject = inj };
+            try hc.prepareUpJhs(&out_hc, @intCast(hc_cnt), @intCast(hidden), st);
+            syncArrs(&.{ out_hc.norm_w, out_hc.up_jhs_q, out_hc.up_jhs_s });
+            return out_hc;
+        }
+
+        fn assertEqualArr(a_arr: Array, b_arr: Array, st: Stream) !void {
+            if ((a_arr.ctx == null) != (b_arr.ctx == null)) return error.SmokeParityMismatch;
+            if (a_arr.ctx == null) return;
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_equal(&eq, a_arr, b_arr, st));
+            var all_eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(all_eq);
+            try mlx.check(mlx.mlx_all(&all_eq, eq, false, st));
+            try mlx.check(mlx.mlx_array_eval(all_eq));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, all_eq));
+            if (!same) return error.SmokeParityMismatch;
+        }
+    };
+
+    const empty_lw: h8l.LinearWeight = .{ .bf16 = .{ .ctx = null } };
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+
+    const embed_w = try helper.detArr(101, &[_]c_int{ 64, hidden }, 0.1, s);
+    defer _ = mlx.mlx_array_free(embed_w);
+    const lm_w = try helper.detArr(102, &[_]c_int{ hidden, 64 }, 0.05, s);
+    defer _ = mlx.mlx_array_free(lm_w);
+
+    var hc_a0 = try helper.makeHc(1000, true, s);
+    defer hc_a0.deinit();
+    var hc_m0 = try helper.makeHc(2000, true, s);
+    defer hc_m0.deinit();
+    var hc_a1 = try helper.makeHc(3000, true, s);
+    defer hc_a1.deinit();
+    var hc_m1 = try helper.makeHc(4000, true, s);
+    defer hc_m1.deinit();
+    var mix_hc = try helper.makeHc(5000, false, s);
+    defer mix_hc.deinit();
+
+    var a_log_bf = try helper.detArr(6000, &[_]c_int{hv}, 0.2, s);
+    defer cmm.freeArr(&a_log_bf);
+    var a_log = mlx.mlx_array_new();
+    defer cmm.freeArr(&a_log);
+    try mlx.check(mlx.mlx_astype(&a_log, a_log_bf, .float32, s));
+    var jqkvz = try helper.makeH8(6100, conv_dim + value_dim, hidden, 0.04, s);
+    defer jqkvz.deinit();
+    var jab_w: h8l.LinearWeight = .{ .bf16 = try helper.detArr(6200, &[_]c_int{ hidden, 2 * hv }, 0.05, s) };
+    defer jab_w.deinit();
+    var gdn_out_w = try helper.makeH8(6300, hidden, value_dim, 0.04, s);
+    defer gdn_out_w.deinit();
+    var conv1d_w = try helper.detArr(6400, &[_]c_int{ conv_dim, 4, 1 }, 0.05, s);
+    defer cmm.freeArr(&conv1d_w);
+    var dt_bias = try helper.detArr(6500, &[_]c_int{hv}, 0.1, s);
+    defer cmm.freeArr(&dt_bias);
+    var gdn_norm_w = try helper.detArr(6600, &[_]c_int{dv}, 0.5, s);
+    defer cmm.freeArr(&gdn_norm_w);
+
+    const gdn_w: gdn.GdnWeights = .{
+        .in_proj_qkv = empty_lw,
+        .in_proj_z = empty_lw,
+        .in_proj_a = empty_lw,
+        .in_proj_b = empty_lw,
+        .joined_qkvz = jqkvz,
+        .joined_ab = jab_w,
+        .out_proj = gdn_out_w,
+        .conv1d_w = conv1d_w,
+        .a_log = a_log,
+        .a_log_bf16 = a_log_bf,
+        .dt_bias = dt_bias,
+        .norm_w = gdn_norm_w,
+    };
+
+    var attn_o = try helper.makeH8(7000, hidden, 4096, 0.04, s);
+    defer attn_o.deinit();
+    var attn_qn = try helper.detArr(7100, &[_]c_int{256}, 0.5, s);
+    defer cmm.freeArr(&attn_qn);
+    var attn_kn = try helper.detArr(7200, &[_]c_int{256}, 0.5, s);
+    defer cmm.freeArr(&attn_kn);
+    var attn_iqn = try helper.detArr(7300, &[_]c_int{128}, 0.5, s);
+    defer cmm.freeArr(&attn_iqn);
+    var attn_ikn = try helper.detArr(7400, &[_]c_int{128}, 0.5, s);
+    defer cmm.freeArr(&attn_ikn);
+    var attn_jqkvi = try helper.makeH8(7500, 9856, hidden, 0.04, s);
+    defer attn_jqkvi.deinit();
+
+    const attn_w: attn.FullAttnWeights = .{
+        .q_proj = empty_lw,
+        .k_proj = empty_lw,
+        .v_proj = empty_lw,
+        .o_proj = attn_o,
+        .q_norm = attn_qn,
+        .k_norm = attn_kn,
+        .idx_qk = empty_lw,
+        .idx_q_norm = attn_iqn,
+        .idx_k_norm = attn_ikn,
+        .joined_qkvi = attn_jqkvi,
+    };
+
+    const gu_bf = try helper.detArr(8000, &[_]c_int{ n_e * 2 * inter, hidden }, 0.04, s);
+    defer _ = mlx.mlx_array_free(gu_bf);
+    var q_gu = try tnx.quantizeI8(gu_bf, tnx.hint8Format(@intCast(hidden)).?, .w, s);
+    defer q_gu.deinit();
+    const dn_bf = try helper.detArr(8100, &[_]c_int{ n_e * hidden, inter }, 0.04, s);
+    defer _ = mlx.mlx_array_free(dn_bf);
+    var q_dn = try tnx.quantizeI8(dn_bf, tnx.hint8Format(@intCast(inter)).?, .w, s);
+    defer q_dn.deinit();
+
+    var gu_q3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gu_q3);
+    var gu_s_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gu_s_t);
+    var gu_s3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gu_s3);
+    var dn_q3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dn_q3);
+    var dn_s_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dn_s_t);
+    var dn_s3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dn_s3);
+    try mlx.check(mlx.mlx_reshape(&gu_q3, q_gu.q, &[_]c_int{ n_e, 2 * inter, hidden }, 3, s));
+    try mlx.check(mlx.mlx_transpose(&gu_s_t, q_gu.s, s));
+    try mlx.check(mlx.mlx_reshape(&gu_s3, gu_s_t, &[_]c_int{ n_e, 2 * inter, @divExact(hidden, 256) }, 3, s));
+    try mlx.check(mlx.mlx_reshape(&dn_q3, q_dn.q, &[_]c_int{ n_e, hidden, inter }, 3, s));
+    try mlx.check(mlx.mlx_transpose(&dn_s_t, q_dn.s, s));
+    try mlx.check(mlx.mlx_reshape(&dn_s3, dn_s_t, &[_]c_int{ n_e, hidden, @divExact(inter, 256) }, 3, s));
+
+    var moe_w: h8m.MoeWeights = .{
+        .router = .{ .bf16 = try helper.detArr(8200, &[_]c_int{ hidden, n_e }, 0.05, s) },
+        .routed = .{ .hint8 = .{
+            .gate_up_q = try cmm.cloneArr(gu_q3),
+            .gate_up_s = try cmm.cloneArr(gu_s3),
+            .down_q = try cmm.cloneArr(dn_q3),
+            .down_s = try cmm.cloneArr(dn_s3),
+        } },
+        .shared_gate = empty_lw,
+        .shared_up = empty_lw,
+        .shared_gate_up = try helper.makeH8(8300, 2 * inter, hidden, 0.04, s),
+        .shared_down = try helper.makeH8(8400, hidden, inter, 0.04, s),
+        .shared_expert_gate = .{ .bf16 = try helper.detArr(8500, &[_]c_int{ hidden, 1 }, 0.05, s) },
+    };
+    defer moe_w.deinit();
+
+    var mdl_layers = [2]load_mod.Layer{
+        .{ .hc_attn = hc_a0, .hc_mlp = hc_m0, .ple = null, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a1, .hc_mlp = hc_m1, .ple = null, .attn = .{ .full = attn_w }, .moe = moe_w },
+    };
+    var mdl: load_mod.LoadedModel = .{
+        .allocator = allocator,
+        .config = &cfg,
+        .s = s,
+        .embed_w = try cmm.cloneArr(embed_w),
+        .lm_head = .{ .bf16 = try cmm.cloneArr(lm_w) },
+        .layers = &mdl_layers,
+        .mixer = mix_hc,
+        .ones_hidden = try cmm.cloneArr(ones_h),
+        .ple_hash = try ple_table.NgramHash.init(64, 3, 2, 128, 1, 777, 1, 0),
+        .ple_table = .{
+            .allocator = allocator,
+            .files = &.{},
+            .shards = &.{},
+            .rows = 0,
+            .dim = 0,
+            .payload_bytes = 0,
+        },
+    };
+    defer {
+        freeCompiledDecode(&mdl);
+        cmm.freeArr(&mdl.embed_w);
+        mdl.lm_head.deinit();
+        cmm.freeArr(&mdl.ones_hidden);
+        mdl.gdn_scratch.deinit();
+    }
+    try gdn.ensureScratch(&cfg, &mdl.gdn_scratch, s);
+    syncArrs(&.{ ones_h, mdl.gdn_scratch.eps_arr, gu_q3, gu_s3, dn_q3, dn_s3 });
+
+    for ([_]c_int{ 1, 4 }) |seq_m| {
+        const h_in = try helper.detArr(10000 + @as(u64, @intCast(seq_m)), &[_]c_int{ 1, seq_m, hc_w }, 0.2, s);
+        defer _ = mlx.mlx_array_free(h_in);
+        const prev_o = try helper.detArr(11000 + @as(u64, @intCast(seq_m)), &[_]c_int{ 1, seq_m, hidden }, 0.15, s);
+        defer _ = mlx.mlx_array_free(prev_o);
+        const prev_i = try helper.detArr(12000 + @as(u64, @intCast(seq_m)), &[_]c_int{ 1, seq_m, hc_cnt, 1 }, 0.2, s);
+        defer _ = mlx.mlx_array_free(prev_i);
+        const ang = try qk_norm_rope.ropeAngleRows(s, @intCast(cfg.rotaryDims()), .{ .value = cfg.rope_theta, .has_value = true }, .{ .ctx = null }, 7, seq_m, allocator, 1.0, 1.0);
+        defer _ = mlx.mlx_array_free(ang);
+        syncArrs(&.{ h_in, prev_o, prev_i, ang });
+
+        // Region B (no-prev and with-prev)
+        for ([_]bool{ false, true }) |with_p| {
+            const po_opt: ?Array = if (with_p) prev_o else null;
+            const pi_opt: ?Array = if (with_p) prev_i else null;
+            _ = setCompileDecodeOverrideForTest(1);
+            var rb_e = try runRegionB(&mdl, 0, h_in, po_opt, pi_opt, seq_m);
+            defer rb_e.deinit();
+            _ = setCompileDecodeOverrideForTest(2);
+            var rb_c = try runRegionB(&mdl, 0, h_in, po_opt, pi_opt, seq_m);
+            defer rb_c.deinit();
+            try helper.assertEqualArr(rb_e.h_next, rb_c.h_next, s);
+            try helper.assertEqualArr(rb_e.pre_a_mixed, rb_c.pre_a_mixed, s);
+            try helper.assertEqualArr(rb_e.pre_a_inj, rb_c.pre_a_inj, s);
+            try helper.assertEqualArr(rb_e.j_all, rb_c.j_all, s);
+            try helper.assertEqualArr(rb_e.ab_all, rb_c.ab_all, s);
+            try helper.assertEqualArr(rb_e.a_out, rb_c.a_out, s);
+            try helper.assertEqualArr(rb_e.b_out, rb_c.b_out, s);
+        }
+
+        // Region C (no-prev and with-prev)
+        for ([_]bool{ false, true }) |with_p| {
+            const po_opt: ?Array = if (with_p) prev_o else null;
+            const pi_opt: ?Array = if (with_p) prev_i else null;
+            _ = setCompileDecodeOverrideForTest(1);
+            var rc_e = try runRegionC(&mdl, 1, h_in, po_opt, pi_opt, ang, seq_m);
+            defer rc_e.deinit();
+            _ = setCompileDecodeOverrideForTest(2);
+            var rc_c = try runRegionC(&mdl, 1, h_in, po_opt, pi_opt, ang, seq_m);
+            defer rc_c.deinit();
+            try helper.assertEqualArr(rc_e.h_next, rc_c.h_next, s);
+            try helper.assertEqualArr(rc_e.pre_a_mixed, rc_c.pre_a_mixed, s);
+            try helper.assertEqualArr(rc_e.pre_a_inj, rc_c.pre_a_inj, s);
+            try helper.assertEqualArr(rc_e.j_all, rc_c.j_all, s);
+            try helper.assertEqualArr(rc_e.q_rope, rc_c.q_rope, s);
+            try helper.assertEqualArr(rc_e.k_rope, rc_c.k_rope, s);
+            try helper.assertEqualArr(rc_e.v_t, rc_c.v_t, s);
+            try helper.assertEqualArr(rc_e.k_raw, rc_c.k_raw, s);
+            try helper.assertEqualArr(rc_e.q_idx, rc_c.q_idx, s);
+        }
+
+        // Region B-verify & C-verify (no-prev and with-prev)
+        for ([_]bool{ false, true }) |with_p| {
+            const po_opt: ?Array = if (with_p) prev_o else null;
+            const pi_opt: ?Array = if (with_p) prev_i else null;
+            _ = setCompileDecodeOverrideForTest(1);
+            var rbv_e = try runRegionBVerify(&mdl, 0, h_in, po_opt, pi_opt, seq_m);
+            defer rbv_e.deinit();
+            var rcv_e = try runRegionCVerify(&mdl, 1, h_in, po_opt, pi_opt, seq_m);
+            defer rcv_e.deinit();
+            _ = setCompileDecodeOverrideForTest(2);
+            var rbv_c = try runRegionBVerify(&mdl, 0, h_in, po_opt, pi_opt, seq_m);
+            defer rbv_c.deinit();
+            var rcv_c = try runRegionCVerify(&mdl, 1, h_in, po_opt, pi_opt, seq_m);
+            defer rcv_c.deinit();
+            try helper.assertEqualArr(rbv_e.h_next, rbv_c.h_next, s);
+            try helper.assertEqualArr(rbv_e.pre_a_mixed, rbv_c.pre_a_mixed, s);
+            try helper.assertEqualArr(rbv_e.pre_a_inj, rbv_c.pre_a_inj, s);
+            try helper.assertEqualArr(rbv_e.j_all, rbv_c.j_all, s);
+            try helper.assertEqualArr(rcv_e.h_next, rcv_c.h_next, s);
+            try helper.assertEqualArr(rcv_e.pre_a_mixed, rcv_c.pre_a_mixed, s);
+            try helper.assertEqualArr(rcv_e.pre_a_inj, rcv_c.pre_a_inj, s);
+            try helper.assertEqualArr(rcv_e.j_all, rcv_c.j_all, s);
+        }
+
+        // Region A (layer 0 and layer 1)
+        for ([_]usize{ 0, 1 }) |li_idx| {
+            _ = setCompileDecodeOverrideForTest(1);
+            var ra_e = try runRegionA(&mdl, li_idx, h_in, prev_o, prev_i, seq_m);
+            defer ra_e.deinit();
+            _ = setCompileDecodeOverrideForTest(2);
+            var ra_c = try runRegionA(&mdl, li_idx, h_in, prev_o, prev_i, seq_m);
+            defer ra_c.deinit();
+            try helper.assertEqualArr(ra_e.h_next, ra_c.h_next, s);
+            try helper.assertEqualArr(ra_e.mlp_out, ra_c.mlp_out, s);
+            try helper.assertEqualArr(ra_e.pre_m_inj, ra_c.pre_m_inj, s);
+        }
+    }
 }

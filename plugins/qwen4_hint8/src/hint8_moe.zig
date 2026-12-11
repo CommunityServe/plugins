@@ -34,11 +34,137 @@ pub const Hint4lI8Cache = struct {
     ready: std.atomic.Value(bool) = .init(false),
     gu_i8: Array = .{ .ctx = null },
     dn_i8: Array = .{ .ctx = null },
+    gu_v: Array = .{ .ctx = null },
+    dn_v: Array = .{ .ctx = null },
 
     pub fn deinit(self: *Hint4lI8Cache) void {
+        cmm.freeArr(&self.gu_v);
+        cmm.freeArr(&self.dn_v);
         cmm.freeArr(&self.gu_i8);
         cmm.freeArr(&self.dn_i8);
         _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+};
+
+pub const Hint8OneExpView = struct {
+    gu_v: Array = .{ .ctx = null },
+    gus_v: Array = .{ .ctx = null },
+    dn_v: Array = .{ .ctx = null },
+    dns_v: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *Hint8OneExpView) void {
+        cmm.freeArr(&self.gu_v);
+        cmm.freeArr(&self.gus_v);
+        cmm.freeArr(&self.dn_v);
+        cmm.freeArr(&self.dns_v);
+    }
+};
+
+pub const Hint4lOneExpView = struct {
+    gu_v: Array = .{ .ctx = null },
+    gum_v: Array = .{ .ctx = null },
+    gus_v: Array = .{ .ctx = null },
+    dn_v: Array = .{ .ctx = null },
+    dnm_v: Array = .{ .ctx = null },
+    dns_v: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *Hint4lOneExpView) void {
+        cmm.freeArr(&self.gu_v);
+        cmm.freeArr(&self.gum_v);
+        cmm.freeArr(&self.gus_v);
+        cmm.freeArr(&self.dn_v);
+        cmm.freeArr(&self.dnm_v);
+        cmm.freeArr(&self.dns_v);
+    }
+};
+
+pub const Hint8Experts = struct {
+    gate_up_q: Array, // [E, 2*I, K] int8
+    gate_up_s: Array, // [E, 2*I, K/256] f32
+    down_q: Array, // [E, K, I] int8
+    down_s: Array, // [E, K, I/256] f32
+    one_exp: ?Hint8OneExpView = null,
+
+    pub inline fn decodeGuQ(self: *const Hint8Experts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.gu_v.ctx != null) return ov.gu_v;
+        }
+        return self.gate_up_q;
+    }
+
+    pub inline fn decodeGuS(self: *const Hint8Experts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.gus_v.ctx != null) return ov.gus_v;
+        }
+        return self.gate_up_s;
+    }
+
+    pub inline fn decodeDnQ(self: *const Hint8Experts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.dn_v.ctx != null) return ov.dn_v;
+        }
+        return self.down_q;
+    }
+
+    pub inline fn decodeDnS(self: *const Hint8Experts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.dns_v.ctx != null) return ov.dns_v;
+        }
+        return self.down_s;
+    }
+};
+
+pub const Hint4lExperts = struct {
+    gate_up_q: Array, // [E, 2*I, K/2] uint8
+    gate_up_m: Array, // [E, 2*I, K/256] uint64 (G16) or uint32 (G32)
+    gate_up_s: Array, // [E, 2*I, K/256] f32
+    down_q: Array, // [E, K, I/2] uint8
+    down_m: Array, // [E, K, I/256] uint64 (G16) or uint32 (G32)
+    down_s: Array, // [E, K, I/256] f32
+    group_size: u32, // 16 or 32
+    cache: ?*Hint4lI8Cache = null,
+    one_exp: ?Hint4lOneExpView = null,
+
+    pub inline fn decodeGuQ(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.gu_v.ctx != null) return ov.gu_v;
+        }
+        return self.gate_up_q;
+    }
+
+    pub inline fn decodeGuM(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.gum_v.ctx != null) return ov.gum_v;
+        }
+        return self.gate_up_m;
+    }
+
+    pub inline fn decodeGuS(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.gus_v.ctx != null) return ov.gus_v;
+        }
+        return self.gate_up_s;
+    }
+
+    pub inline fn decodeDnQ(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.dn_v.ctx != null) return ov.dn_v;
+        }
+        return self.down_q;
+    }
+
+    pub inline fn decodeDnM(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.dnm_v.ctx != null) return ov.dnm_v;
+        }
+        return self.down_m;
+    }
+
+    pub inline fn decodeDnS(self: *const Hint4lExperts) Array {
+        if (moe1ExpViewEnabled()) {
+            if (self.one_exp) |*ov| if (ov.dns_v.ctx != null) return ov.dns_v;
+        }
+        return self.down_s;
     }
 };
 
@@ -47,22 +173,8 @@ pub const RoutedExperts = union(enum) {
         gate_up_nk: Array, // [E, 2*I, K]
         down_nk: Array, // [E, K, I]
     },
-    hint8: struct {
-        gate_up_q: Array, // [E, 2*I, K] int8
-        gate_up_s: Array, // [E, 2*I, K/256] f32
-        down_q: Array, // [E, K, I] int8
-        down_s: Array, // [E, K, I/256] f32
-    },
-    hint4l: struct {
-        gate_up_q: Array, // [E, 2*I, K/2] uint8
-        gate_up_m: Array, // [E, 2*I, K/256] uint64 (G16) or uint32 (G32)
-        gate_up_s: Array, // [E, 2*I, K/256] f32
-        down_q: Array, // [E, K, I/2] uint8
-        down_m: Array, // [E, K, I/256] uint64 (G16) or uint32 (G32)
-        down_s: Array, // [E, K, I/256] f32
-        group_size: u32, // 16 or 32
-        cache: ?*Hint4lI8Cache = null,
-    },
+    hint8: Hint8Experts,
+    hint4l: Hint4lExperts,
     q4: struct {
         gate_up_w: Array,
         gate_up_s: Array,
@@ -81,12 +193,20 @@ pub const RoutedExperts = union(enum) {
                 cmm.freeArr(&b.down_nk);
             },
             .hint8 => |*h| {
+                if (h.one_exp) |*ov| {
+                    ov.deinit();
+                    h.one_exp = null;
+                }
                 cmm.freeArr(&h.gate_up_q);
                 cmm.freeArr(&h.gate_up_s);
                 cmm.freeArr(&h.down_q);
                 cmm.freeArr(&h.down_s);
             },
             .hint4l => |*h| {
+                if (h.one_exp) |*ov| {
+                    ov.deinit();
+                    h.one_exp = null;
+                }
                 cmm.freeArr(&h.gate_up_q);
                 cmm.freeArr(&h.gate_up_m);
                 cmm.freeArr(&h.gate_up_s);
@@ -239,6 +359,7 @@ var g_moe_gemv_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_hint4l_gemm_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_hint4l_gemv_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_grouped_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=v1, 3=v2_full, 4=v2_s1only
+var g_moe_group_s2_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(0), 2=mode1(swiglu+rot+wsum), 3=mode2(wsum)
 var g_moe_grouped_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_ustats_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_moe_ustats_calls: std.atomic.Value(u32) = .init(0);
@@ -252,12 +373,73 @@ var g_h4l_unpack_min_m: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=disabl
 var g_h4l_unpack_logged: std.atomic.Value(bool) = .init(false);
 var g_h4l_direct_nax_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off(0)
 var g_h4l_direct_logged: std.atomic.Value(bool) = .init(false);
+var g_h4l_pairm_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
+var g_h4l_pairm_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_prefill_chunk: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=unchunked(default), >0=max tokens/chunk
 var g_h4l_i8_cache_mode: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=lazy, 3=eager
 var g_h4l_i8_cache_min_m: std.atomic.Value(i32) = .init(-1); // -1=unset
 var g_h4l_i8_cache_decode_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on(default when cache mode != .off)
 var g_h4l_keep_packed_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
 var g_h4l_i8_cache_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_1exp_view_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off('0')
+
+/// Whether decode GEMV paths bind zero-copy `[1, ...]` axis-0 views over `[E, ...]` expert banks (`MLX_SERVE_QWEN4_MOE_1EXP_VIEW`, default `true`).
+pub fn moe1ExpViewEnabled() bool {
+    const cached = g_moe_1exp_view_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_1EXP_VIEW")) |v| v[0] != '0' else true;
+    g_moe_1exp_view_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_moe_1exp_view_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
+pub fn setMoe1ExpViewOverrideForTest(val: u8) u8 {
+    return g_moe_1exp_view_flag.swap(val, .monotonic);
+}
+
+fn sliceOneExpert(arr: Array, s: Stream) !Array {
+    if (arr.ctx == null) return .{ .ctx = null };
+    const sh = mlx.getShape(arr);
+    if (sh.len != 3 or sh[0] < 1) return error.InvalidMoeShape;
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(
+        &view,
+        arr,
+        &[_]c_int{ 0, 0, 0 },
+        3,
+        &[_]c_int{ 1, sh[1], sh[2] },
+        3,
+        &[_]c_int{ 1, 1, 1 },
+        3,
+        s,
+    ));
+    return view;
+}
+
+pub fn initHint8OneExpView(w: *Hint8Experts, s: Stream) !void {
+    if (w.one_exp != null) return;
+    var ov: Hint8OneExpView = .{};
+    errdefer ov.deinit();
+    ov.gu_v = try sliceOneExpert(w.gate_up_q, s);
+    ov.gus_v = try sliceOneExpert(w.gate_up_s, s);
+    ov.dn_v = try sliceOneExpert(w.down_q, s);
+    ov.dns_v = try sliceOneExpert(w.down_s, s);
+    w.one_exp = ov;
+}
+
+pub fn initHint4lOneExpView(w: *Hint4lExperts, s: Stream) !void {
+    if (w.one_exp != null) return;
+    var ov: Hint4lOneExpView = .{};
+    errdefer ov.deinit();
+    ov.gu_v = try sliceOneExpert(w.gate_up_q, s);
+    ov.gum_v = try sliceOneExpert(w.gate_up_m, s);
+    ov.gus_v = try sliceOneExpert(w.gate_up_s, s);
+    ov.dn_v = try sliceOneExpert(w.down_q, s);
+    ov.dnm_v = try sliceOneExpert(w.down_m, s);
+    ov.dns_v = try sliceOneExpert(w.down_s, s);
+    w.one_exp = ov;
+}
 
 pub const H4lI8CacheMode = enum(u8) {
     off = 0,
@@ -314,7 +496,7 @@ fn resolveH4lI8CacheDecode(mode: H4lI8CacheMode, raw_opt: ?[]const u8) bool {
         if (std.mem.eql(u8, sp, "0")) return false;
         if (std.mem.eql(u8, sp, "1")) return true;
     }
-    return true;
+    return false;
 }
 
 pub fn h4lI8CacheDecodeEnabled() bool {
@@ -346,6 +528,20 @@ pub fn shouldReclaimHint4lPacked() bool {
     return h4lI8CacheMode() == .eager and h4lI8CacheDecodeEnabled() and !h4lKeepPackedEnabled();
 }
 
+pub const H4lCacheFlagsSnapshot = struct {
+    mode: u8,
+    decode_flag: u8,
+    keep_packed_flag: u8,
+};
+
+pub fn swapH4lCacheFlagsForTest(mode: u8, decode_flag: u8, keep_packed_flag: u8) H4lCacheFlagsSnapshot {
+    return .{
+        .mode = g_h4l_i8_cache_mode.swap(mode, .monotonic),
+        .decode_flag = g_h4l_i8_cache_decode_flag.swap(decode_flag, .monotonic),
+        .keep_packed_flag = g_h4l_keep_packed_flag.swap(keep_packed_flag, .monotonic),
+    };
+}
+
 fn ensureHint4lI8Cache(
     w: *const @FieldType(RoutedExperts, "hint4l"),
     e: c_int,
@@ -367,6 +563,18 @@ fn ensureHint4lI8Cache(
 
     try mlx.check(mlx.mlx_array_eval(gu));
     try mlx.check(mlx.mlx_array_eval(dn));
+
+    if (moe1ExpViewEnabled()) {
+        const gu_v = try sliceOneExpert(gu, s);
+        errdefer _ = mlx.mlx_array_free(gu_v);
+        const dn_v = try sliceOneExpert(dn, s);
+        errdefer _ = mlx.mlx_array_free(dn_v);
+        const ev_v = mlx.mlx_vector_array_new_data(&[_]Array{ gu_v, dn_v }, 2);
+        defer _ = mlx.mlx_vector_array_free(ev_v);
+        try mlx.check(mlx.mlx_eval(ev_v));
+        cp.gu_v = gu_v;
+        cp.dn_v = dn_v;
+    }
 
     cp.gu_i8 = gu;
     cp.dn_i8 = dn;
@@ -392,6 +600,7 @@ fn flushHint4lI8WarmBatch(
     try mlx.check(mlx.mlx_eval(ev));
     try mlx.check(mlx.mlx_synchronize(s));
 
+    const make_1exp = moe1ExpViewEnabled();
     for (batch) |item| {
         var ready_already = false;
         {
@@ -418,6 +627,10 @@ fn flushHint4lI8WarmBatch(
             const dn_s = h4.down_s;
             const gu_q = item.cp.gu_i8;
             const dn_q = item.cp.dn_i8;
+            if (h4.one_exp) |*ov| {
+                ov.deinit();
+                h4.one_exp = null;
+            }
             reclaimed_bytes.* += cmm.arrayNbytes(h4.gate_up_q) +
                 cmm.arrayNbytes(h4.gate_up_m) +
                 cmm.arrayNbytes(h4.down_q) +
@@ -433,28 +646,57 @@ fn flushHint4lI8WarmBatch(
             item.cp.deinit();
             std.heap.c_allocator.destroy(item.cp);
             h4.cache = null;
-            item.routed.* = .{ .hint8 = .{
-                .gate_up_q = gu_q,
-                .gate_up_s = gu_s,
-                .down_q = dn_q,
-                .down_s = dn_s,
-            } };
+            item.routed.* = try hint8Routed(gu_q, gu_s, dn_q, dn_s, s);
+            if (item.routed.hint8.one_exp) |*ov| {
+                const ev_v = mlx.mlx_vector_array_new_data(&[_]Array{ ov.gu_v, ov.gus_v, ov.dn_v, ov.dns_v }, 4);
+                defer _ = mlx.mlx_vector_array_free(ev_v);
+                try mlx.check(mlx.mlx_eval(ev_v));
+            }
             converted_layers.* += 1;
+        } else if (make_1exp and item.cp.gu_v.ctx == null) {
+            const gu_v = try sliceOneExpert(item.cp.gu_i8, s);
+            errdefer _ = mlx.mlx_array_free(gu_v);
+            const dn_v = try sliceOneExpert(item.cp.dn_i8, s);
+            errdefer _ = mlx.mlx_array_free(dn_v);
+            const ev_v = mlx.mlx_vector_array_new_data(&[_]Array{ gu_v, dn_v }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev_v);
+            try mlx.check(mlx.mlx_eval(ev_v));
+            item.cp.gu_v = gu_v;
+            item.cp.dn_v = dn_v;
         }
     }
+}
+
+/// Construct a `RoutedExperts.hint8` and initialize its zero-copy 1-expert decode views when `moe1ExpViewEnabled()`.
+pub fn hint8Routed(gu: Array, gu_s: Array, dn: Array, dn_s: Array, s: Stream) !RoutedExperts {
+    var h8: Hint8Experts = .{
+        .gate_up_q = gu,
+        .gate_up_s = gu_s,
+        .down_q = dn,
+        .down_s = dn_s,
+    };
+    if (moe1ExpViewEnabled()) {
+        errdefer if (h8.one_exp) |*ov| ov.deinit();
+        try initHint8OneExpView(&h8, s);
+    }
+    return .{ .hint8 = h8 };
 }
 
 /// The one constructor of a served HINT4L MoE (`RoutedExperts.hint4l`): the trunk's and the MTP head's loaders both call
 /// it, so every HINT4L MoE gets the int8 expert cache that `h4lI8CacheMode` asks for, and `warmHint4lI8Cache` then warms
 /// (and in eager mode converts to `.hint8`) each one. A HINT4L MoE without the cache would serve the HINT4L kernels and
 /// their float-atomic Stage-2 scatter. Takes ownership of the six arrays.
-pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array, dn_s: Array, group_size: u32) !RoutedExperts {
+pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array, dn_s: Array, group_size: u32, s: Stream) !RoutedExperts {
     const cache_ptr: ?*Hint4lI8Cache = if (h4lI8CacheMode() != .off) blk_c: {
         const cp = try std.heap.c_allocator.create(Hint4lI8Cache);
         cp.* = .{};
         break :blk_c cp;
     } else null;
-    return .{ .hint4l = .{
+    errdefer if (cache_ptr) |cp| {
+        cp.deinit();
+        std.heap.c_allocator.destroy(cp);
+    };
+    var h4: Hint4lExperts = .{
         .gate_up_q = gu,
         .gate_up_m = gu_m,
         .gate_up_s = gu_s,
@@ -463,7 +705,12 @@ pub fn hint4lRouted(gu: Array, gu_m: Array, gu_s: Array, dn: Array, dn_m: Array,
         .down_s = dn_s,
         .group_size = group_size,
         .cache = cache_ptr,
-    } };
+    };
+    if (moe1ExpViewEnabled()) {
+        errdefer if (h4.one_exp) |*ov| ov.deinit();
+        try initHint4lOneExpView(&h4, s);
+    }
+    return .{ .hint4l = h4 };
 }
 
 /// Warms the int8 expert cache of every HINT4L MoE in `routed` (the trunk's layers and the MTP head), converting each to
@@ -554,6 +801,34 @@ fn h4lDirectNaxEnabled() bool {
     return enabled;
 }
 
+/// Whether direct unpack-free HINT4L PairM (`BM=128`) prefill MoE is enabled (`MLX_SERVE_QWEN4_H4L_PAIRM=1|true`, default `false`).
+pub fn h4lPairMEnabled() bool {
+    const cached = g_h4l_pairm_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_PAIRM")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_h4l_pairm_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+fn hint4lNLut(w: *const @FieldType(RoutedExperts, "hint4l")) u32 {
+    const gu_dt = mlx.mlx_array_dtype(w.gate_up_m);
+    const dn_dt = mlx.mlx_array_dtype(w.down_m);
+    if (w.group_size == 16 and gu_dt == .uint8 and dn_dt == .uint8) return 256;
+    if (w.group_size == 16 and gu_dt == .uint64 and dn_dt == .uint64) return 16;
+    if (w.group_size == 32 and gu_dt == .uint32 and dn_dt == .uint32) return 16;
+    return 0;
+}
+
+fn canUseHint4lPairM(w: *const @FieldType(RoutedExperts, "hint4l"), m: c_int, k: c_int, inter: c_int) bool {
+    if (!h4lPairMEnabled() or m < 64 or w.group_size != 16) return false;
+    const n_lut = hint4lNLut(w);
+    if (n_lut != 16 and n_lut != 256) return false;
+    return @rem(inter, 256) == 0 and @rem(k, 256) == 0;
+}
+
 fn moePrefillChunk() c_int {
     const cached = g_moe_prefill_chunk.load(.monotonic);
     if (cached >= 0) return cached;
@@ -597,6 +872,32 @@ pub fn groupedMoeEnabled() bool {
     return groupedMoeMode() != 0;
 }
 
+/// Test-only override for `g_moe_grouped_flag` (`0`=unset, `1`=off, `2`=v1, `3`=v2_full, `4`=v2_s1only); returns previous raw state.
+pub fn setMoeGroupedOverrideForTest(val: u8) u8 {
+    return g_moe_grouped_flag.swap(val, .monotonic);
+}
+
+/// Hybrid grouped-Stage-1 + fused-Stage-2 mode (`MLX_SERVE_QWEN4_MOE_GROUP_S2_FUSE`):
+///   `0` = off (default), `1` = grouped S1 -> `moeGemvHint4lStage2SwigluRotWsum*`,
+///   `2` = grouped S1 -> `swigluRotHint8` -> `moeGemvHint4lStage2WeightedSum*`.
+pub fn moeGroupS2FuseMode() u8 {
+    const cached = g_moe_group_s2_fuse_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_GROUP_S2_FUSE")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1")) break :blk 1;
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        break :blk 0;
+    } else 0;
+    g_moe_group_s2_fuse_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+/// Test-only override for `g_moe_group_s2_fuse_flag` (`0`=unset, `1`=off, `2`=mode1, `3`=mode2); returns previous raw state.
+pub fn setMoeGroupS2FuseOverrideForTest(val: u8) u8 {
+    return g_moe_group_s2_fuse_flag.swap(val, .monotonic);
+}
+
 fn moeUstatsEnabled() bool {
     const cached = g_moe_ustats_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -615,7 +916,7 @@ pub fn moeDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 32), raw_v));
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 64), raw_v));
     g_moe_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -654,13 +955,45 @@ fn sharedSwfusEnabled() bool {
     return on;
 }
 
-var g_moe_megafuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off(0)
+var g_moe_megafuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=5-disp(default), 2=off(0), 3=4-disp(2)
 var g_moe_megafuse_logged: std.atomic.Value(bool) = .init(false);
-pub fn moeMegafuseEnabled() bool {
+var g_moe_megafuse2_logged: std.atomic.Value(bool) = .init(false);
+
+/// Returns MoE megafuse mode from `MLX_SERVE_QWEN4_MOE_MEGAFUSE`:
+///   0 = off ("0"), 1 = 5-dispatch (default / "1"), 2 = 4-dispatch ("2").
+pub fn moeMegafuseMode() u8 {
     const cached = g_moe_megafuse_flag.load(.monotonic);
+    if (cached != 0) return switch (cached) {
+        2 => 0,
+        3 => 2,
+        else => 1,
+    };
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_MEGAFUSE")) |v| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        if (sp.len > 0 and sp[0] == '0') break :blk 0;
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        break :blk 1;
+    } else 1;
+    const enc: u8 = switch (mode) {
+        0 => 2,
+        2 => 3,
+        else => 1,
+    };
+    g_moe_megafuse_flag.store(enc, .monotonic);
+    return mode;
+}
+
+pub fn moeMegafuseEnabled() bool {
+    return moeMegafuseMode() != 0;
+}
+
+var g_moe_megafuse3_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(1), 2=off(default)
+var g_moe_megafuse3_logged: std.atomic.Value(bool) = .init(false);
+pub fn moeMegafuse3Enabled() bool {
+    const cached = g_moe_megafuse3_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_MEGAFUSE")) |v| v[0] != '0' else true;
-    g_moe_megafuse_flag.store(if (enabled) 1 else 2, .monotonic);
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_MEGAFUSE3")) |v| v[0] == '1' else false;
+    g_moe_megafuse3_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
 
@@ -735,6 +1068,193 @@ fn sharedGpuStream() Stream {
         g_shared_stream = mlx.mlx_stream_new_device(dev);
     }
     return g_shared_stream;
+}
+
+var g_h4l_async_unpack_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=mode1('1'), 3=mode2('2'), 4=mode3('3'), 5=mode4('4'), 6=mode5('5')
+var g_h4l_async_unpack_logged: std.atomic.Value(bool) = .init(false);
+var g_h4l_async_sync_depth: std.atomic.Value(u8) = .init(0); // 0=unset, cached 1..8
+var g_h4l_unpack_split2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_h4l_unpack_split2_logged: std.atomic.Value(bool) = .init(false);
+var g_h4l_unpack_strip_val: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(0), else strip+1
+var g_h4l_unpack_strip_logged: std.atomic.Value(bool) = .init(false);
+var g_h4l_inline_s1_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=tile_pair1('1'), 3=tile_pair2('2')
+var g_h4l_inline_s2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=mode1('1'), 3=mode2(quad=2), 4=mode3(quad=4)
+var g_h4l_inline_logged: std.atomic.Value(bool) = .init(false);
+
+/// Inline HINT4L-G16 Stage-1 SwiGLU+quant mode (`MLX_SERVE_QWEN4_H4L_INLINE_S1`: `0`=off [default], `1`=tile_pair=1, `2`=tile_pair=2).
+pub fn h4lInlineS1Mode() u8 {
+    const cached = g_h4l_inline_s1_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        if (std.mem.eql(u8, sp, "1")) break :blk 1;
+        break :blk 0;
+    } else 0;
+    g_h4l_inline_s1_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+/// Inline HINT4L-G16 Stage-2 `DET_I32=5` mode (`MLX_SERVE_QWEN4_H4L_INLINE_S2`: `0`=off [default], `1`=M18 pair, `2`=quad=2, `3`=quad=4).
+pub fn h4lInlineS2Mode() u8 {
+    const cached = g_h4l_inline_s2_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S2")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (sp.len == 0) break :blk 0;
+        const v = std.fmt.parseInt(i32, sp, 10) catch break :blk 0;
+        if (v == 0) break :blk 0;
+        if (v == 2) break :blk 2;
+        if (v == 3) break :blk 3;
+        break :blk 1;
+    } else 0;
+    g_h4l_inline_s2_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+/// Whether inline HINT4L-G16 Stage-2 `DET_I32=5` is enabled (`h4lInlineS2Mode() != 0`).
+pub fn h4lInlineS2Enabled() bool {
+    return h4lInlineS2Mode() != 0;
+}
+
+/// Expert-strip size (`8`, `16`, `32`, or `0` = disabled) for SLC-resident HINT4L prefill unpack+S1/S2
+/// (`MLX_SERVE_QWEN4_H4L_UNPACK_STRIP=<0|8|16|32>`, default `0`).
+pub fn h4lUnpackStripSize() c_int {
+    const cached = g_h4l_unpack_strip_val.load(.monotonic);
+    if (cached != 0) return @as(c_int, cached) - 1;
+    const val: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_STRIP")) |raw| blk_us: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "8")) break :blk_us 8;
+        if (std.mem.eql(u8, sp, "16")) break :blk_us 16;
+        if (std.mem.eql(u8, sp, "32")) break :blk_us 32;
+        break :blk_us 0;
+    } else 0;
+    g_h4l_unpack_strip_val.store(val + 1, .monotonic);
+    return @intCast(val);
+}
+
+/// Whether HINT4L Stage-1 prefill unpacks `gate_up` as two 128-expert `i8` halves (`w_lo`, `w_hi`)
+/// and dispatches `coopGemmStage1SwigluQuantB256SplitW` (`MLX_SERVE_QWEN4_H4L_UNPACK_SPLIT2=1`).
+pub fn h4lUnpackSplit2Enabled() bool {
+    const cached = g_h4l_unpack_split2_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_UNPACK_SPLIT2")) |v| v[0] == '1' else false;
+    g_h4l_unpack_split2_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+/// Async 2nd-stream (`sharedGpuStream()`) HINT4L unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7`).
+pub fn h4lAsyncUnpackMode() u8 {
+    const cached = g_h4l_async_unpack_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "7")) break :blk 7;
+        if (std.mem.eql(u8, sp, "6")) break :blk 6;
+        if (std.mem.eql(u8, sp, "5")) break :blk 5;
+        if (std.mem.eql(u8, sp, "4")) break :blk 4;
+        if (std.mem.eql(u8, sp, "3")) break :blk 3;
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        if (std.mem.eql(u8, sp, "1")) break :blk 1;
+        break :blk 0;
+    } else 0;
+    g_h4l_async_unpack_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+/// Opt-in 2nd-stream (`sharedGpuStream()`) async/DEP-paced `unpackHint4lMoeToI8` for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=1..7`).
+pub fn h4lAsyncUnpackEnabled() bool {
+    return h4lAsyncUnpackMode() != 0;
+}
+
+/// Ring depth (layers) for deferred MoE output synchronization under `MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=2` (`1..8`, default `2`).
+pub fn h4lAsyncSyncDepth() usize {
+    const cached = g_h4l_async_sync_depth.load(.monotonic);
+    if (cached > 0) return @intCast(cached);
+    const raw_v: usize = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH")) |raw| blk_d: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_d std.fmt.parseInt(usize, sp, 10) catch 2;
+    } else 2;
+    const val: u8 = @intCast(@max(@as(usize, 1), @min(@as(usize, 8), raw_v)));
+    g_h4l_async_sync_depth.store(val, .monotonic);
+    return @intCast(val);
+}
+
+pub fn asyncEvalArrs(arrs: []const Array) !void {
+    const ev = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev);
+    for (arrs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, a);
+    }
+    if (mlx.mlx_vector_array_size(ev) > 0) {
+        try mlx.check(mlx.mlx_async_eval(ev));
+    }
+}
+
+pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
+    const async_m = h4lAsyncUnpackMode();
+    if (!h4lAsyncUnpackEnabled() or (h4lUnpackSplit2Enabled() and async_m != 6 and async_m != 7) or h4lUnpackStripSize() > 0 or !mlx.streamIsGpu(s)) return false;
+    if (mw.routed != .hint4l) return false;
+    if (mw.routed.hint4l.cache != null) return false;
+    if (h4lInlineS1Mode() > 0 and comptime @hasDecl(tnx.hint8_moe_fused, "coopGemmStage1Hint4lInlineSwigluQuantB256")) {
+        const h4 = &mw.routed.hint4l;
+        if (h4.group_size == 16 and mlx.mlx_array_dtype(h4.gate_up_m) == .uint64 and mlx.mlx_array_dtype(h4.down_m) == .uint64) return false;
+    }
+    const m = batch * seq_len;
+    if (canUseHint4lPairM(&mw.routed.hint4l, m, @intCast(c.hidden_size), @intCast(c.moe_intermediate_size))) return false;
+    const min_unpack_m = unpackPrefillMinM();
+    if (m <= moeDecodeMaxM() or min_unpack_m <= 0 or (h4lDirectNaxEnabled() and m < min_unpack_m)) return false;
+    return c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0 and
+        c.hidden_size > 0 and @rem(c.hidden_size, 256) == 0;
+}
+
+pub fn kickHint4lUnpackGateUpAsync(c: *const cfg_mod.Config, h4: *const Hint4lExperts) !Array {
+    const s2 = sharedGpuStream();
+    const e: c_int = @intCast(c.num_experts);
+    const inter: c_int = @intCast(c.moe_intermediate_size);
+    const k: c_int = @intCast(c.hidden_size);
+    const gu_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(h4.gate_up_q, h4.gate_up_m, e, inter * 2, k, h4.group_size, s2);
+    errdefer _ = mlx.mlx_array_free(gu_i8);
+    try asyncEvalArrs(&.{gu_i8});
+    return gu_i8;
+}
+
+pub fn kickHint4lUnpackGateUpWithDep(c: *const cfg_mod.Config, h4: *const Hint4lExperts, dep: Array) !Array {
+    const s2 = sharedGpuStream();
+    const e: c_int = @intCast(c.num_experts);
+    const inter: c_int = @intCast(c.moe_intermediate_size);
+    const k: c_int = @intCast(c.hidden_size);
+    return try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(h4.gate_up_q, h4.gate_up_m, dep, e, inter * 2, k, h4.group_size, s2);
+}
+
+pub const PreUnpackSplit2 = struct {
+    w_lo: Array = .{ .ctx = null },
+    w_hi: Array = .{ .ctx = null },
+    dn_i8: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *PreUnpackSplit2) void {
+        cmm.freeArr(&self.w_lo);
+        cmm.freeArr(&self.w_hi);
+        cmm.freeArr(&self.dn_i8);
+    }
+};
+
+pub fn kickHint4lUnpackSplit2WithDep(c: *const cfg_mod.Config, h4: *const Hint4lExperts, dep: Array, also_dn: bool) !PreUnpackSplit2 {
+    if (comptime !@hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8")) return .{};
+    const e: c_int = @intCast(c.num_experts);
+    if (e < 2 or @rem(e, 2) != 0) return .{};
+    const s2 = sharedGpuStream();
+    const e_half = @divExact(e, 2);
+    const inter: c_int = @intCast(c.moe_intermediate_size);
+    const k: c_int = @intCast(c.hidden_size);
+    var out: PreUnpackSplit2 = .{};
+    errdefer out.deinit();
+    out.w_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(h4.gate_up_q, h4.gate_up_m, dep, 0, e_half, inter * 2, k, h4.group_size, s2);
+    out.w_hi = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(h4.gate_up_q, h4.gate_up_m, dep, e_half, e - e_half, inter * 2, k, h4.group_size, s2);
+    if (also_dn) {
+        out.dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(h4.down_q, h4.down_m, dep, e, k, inter, h4.group_size, s2);
+    }
+    return out;
 }
 
 var g_moe_fused_router_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -819,14 +1339,62 @@ fn prefillPrewarmEnabled() bool {
     return if (std.c.getenv("MLX_SERVE_QWEN4_PREWARM_PREFILL")) |v| v[0] == '1' else false;
 }
 
+fn prewarmHint4lUnpack(s: Stream) !void {
+    const e: c_int = 256;
+    const cases = [_]struct { n: c_int, k: c_int }{
+        .{ .n = 1024, .k = 2048 }, // gate_up (K=2048)
+        .{ .n = 2048, .k = 512 },  // down (K=512)
+    };
+    const ms_variants = [_]struct { gs: u32, dt: mlx.mlx_dtype, div: c_int }{
+        .{ .gs = 16, .dt = .uint64, .div = 256 }, // hint4l-g16
+        .{ .gs = 16, .dt = .uint8, .div = 16 },   // hint4l-g16-m8
+        .{ .gs = 32, .dt = .uint32, .div = 256 }, // hint4l-g32
+    };
+    for (cases) |cs| {
+        var w_zero = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_zero);
+        try mlx.check(mlx.mlx_zeros(&w_zero, &[_]c_int{ e, cs.n, @divExact(cs.k, 2) }, 3, .uint8, s));
+        if (comptime @hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8")) {
+            if (h4lUnpackSplit2Enabled() and cs.n == 1024 and cs.k == 2048) {
+                var ms_zero = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ms_zero);
+                try mlx.check(mlx.mlx_zeros(&ms_zero, &[_]c_int{ e, cs.n, @divExact(cs.k, 256) }, 3, .uint64, s));
+                const e_half = @divExact(e, 2);
+                const q_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w_zero, ms_zero, null, 0, e_half, cs.n, cs.k, 16, s);
+                defer _ = mlx.mlx_array_free(q_lo);
+                const q_hi = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w_zero, ms_zero, null, e_half, e_half, cs.n, cs.k, 16, s);
+                defer _ = mlx.mlx_array_free(q_hi);
+                const ev = mlx.mlx_vector_array_new_data(&[_]Array{ q_lo, q_hi }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                continue;
+            }
+        }
+        for (ms_variants) |mv| {
+            var ms_zero = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ms_zero);
+            try mlx.check(mlx.mlx_zeros(&ms_zero, &[_]c_int{ e, cs.n, @divExact(cs.k, mv.div) }, 3, mv.dt, s));
+            const q_out = try tnx.hint4l.moe.unpackHint4lMoeToI8(w_zero, ms_zero, e, cs.n, cs.k, mv.gs, s);
+            defer _ = mlx.mlx_array_free(q_out);
+            try mlx.check(mlx.mlx_array_eval(q_out));
+        }
+    }
+}
+
 /// Prewarm MoE prefill PSOs (route sort `MODE 8/9/10`, Stage-1 `MODE 20` + `MODE 25/26` if split,
-/// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, and shared `gemmI8Block`) when `MLX_SERVE_QWEN4_PREWARM_PREFILL=1`.
+/// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, shared `gemmI8Block`, and HINT4L `unpackHint4lMoeToI8`
+/// for `K=2048` and `K=512` when `h4lI8CacheMode() != .eager`) when `MLX_SERVE_QWEN4_PREWARM_PREFILL=1`.
 pub fn prewarmIfEnabled(s: Stream) void {
     if (!prefillPrewarmEnabled() or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable()) return;
     if (g_moe_prefill_prewarmed.swap(true, .acq_rel)) return;
     tnx.hint8_moe_fused.prewarmPrefillPsos(s) catch |e| {
         log.warn("[qwen4_hint8] MoE prefill prewarm failed: {s}\n", .{@errorName(e)});
     };
+    if (h4lI8CacheMode() != .eager) {
+        prewarmHint4lUnpack(s) catch |e| {
+            log.warn("[qwen4_hint8] HINT4L unpack prewarm failed: {s}\n", .{@errorName(e)});
+        };
+    }
 }
 
 pub fn stats() struct { gemm: u64, gemv: u64 } {
@@ -929,11 +1497,13 @@ const PrefillRouting = struct {
     order: Array,
     rmap: Array,
     tiles: gather_qmm_nax.Tiles,
+    expert_off: Array = .{ .ctx = null },
 
     fn deinit(self: *PrefillRouting) void {
         _ = mlx.mlx_array_free(self.order);
         _ = mlx.mlx_array_free(self.rmap);
         self.tiles.deinit();
+        cmm.freeArr(&self.expert_off);
     }
 };
 
@@ -981,6 +1551,16 @@ fn preparePrefillRoutingHint8(inds_u32: Array, total_pairs: c_int, e: c_int, top
 
 fn preparePrefillRouting(inds_u32: Array, total_pairs: c_int, e: c_int, topk: c_int, s: Stream) !PrefillRouting {
     return preparePrefillRoutingHint8(inds_u32, total_pairs, e, topk, 64, s);
+}
+
+fn preparePrefillRoutingHint8ExpertOff(inds_u32: Array, total_pairs: c_int, e: c_int, topk: c_int, bm_tile: c_int, s: Stream) !PrefillRouting {
+    const rt = try tnx.hint8_moe_fused.moeRouteTilesB256BmWithExpertOff(inds_u32, total_pairs, e, topk, bm_tile, s);
+    return .{
+        .order = rt.order,
+        .rmap = rt.rmap,
+        .tiles = .{ .tiles = rt.tiles, .count = rt.count, .max_tiles = rt.max_tiles },
+        .expert_off = rt.expert_off,
+    };
 }
 
 pub const SharedFuse = struct {
@@ -1090,6 +1670,10 @@ fn forwardRoutedHint8WithSharedDeferred(
     const gmode = groupedMoeMode();
     const min_grouped_m: c_int = groupedMinM();
     if (x_2d.ctx != null and gmode != 0 and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+        const gu_q_dec = w.decodeGuQ();
+        const gu_s_dec = w.decodeGuS();
+        const dn_q_dec = w.decodeDnQ();
+        const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
@@ -1099,11 +1683,11 @@ fn forwardRoutedHint8WithSharedDeferred(
             if (!g_moe_grouped_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged expert-grouped HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
-            const y1 = try tnx.hint8_moe_fused.moeGroupedGemvB256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
+            const y1 = try tnx.hint8_moe_fused.moeGroupedGemvB256(x_rot, gu_q_dec, gu_s_dec, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
             defer _ = mlx.mlx_array_free(y1);
             const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
             defer _ = mlx.mlx_array_free(act_rot);
-            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvB256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
+            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvB256(act_rot, dn_q_dec, dn_s_dec, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
             defer _ = mlx.mlx_array_free(y2_p);
             if (shared_fuse) |sf| {
                 if (@rem(k, 4) == 0) {
@@ -1113,7 +1697,7 @@ fn forwardRoutedHint8WithSharedDeferred(
             }
             return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
         }
-        const y1 = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(x_rot, w.gate_up_q, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
+        const y1 = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(x_rot, gu_q_dec, gu_s_dec, &grp, null, total_pairs, inter * 2, k, topk, true, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
         const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
         defer _ = mlx.mlx_array_free(act_rot);
@@ -1122,7 +1706,7 @@ fn forwardRoutedHint8WithSharedDeferred(
             if (!g_moe_grouped_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged expert-grouped V2-Full HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d}, shared_fuse={any})\n", .{ m, e, topk, inter, fuse_sh });
             }
-            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(act_rot, w.down_q, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
+            const y2_p = try tnx.hint8_moe_fused.moeGroupedGemvV2B256(act_rot, dn_q_dec, dn_s_dec, &grp, scores, total_pairs, k, inter, topk, false, out_dt, s);
             defer _ = mlx.mlx_array_free(y2_p);
             if (shared_fuse) |sf| {
                 if (@rem(k, 4) == 0) {
@@ -1139,30 +1723,34 @@ fn forwardRoutedHint8WithSharedDeferred(
             if (shared_fuse) |sf| {
                 if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
                     shared_fused_out.* = true;
-                    return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumShared(act_rot, w.down_q, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
+                    return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumShared(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
                 }
             }
-            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSum(act_rot, w.down_q, w.down_s, inds_u32, scores, m, k, inter, topk, out_dt, s);
+            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSum(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, out_dt, s);
         }
     }
 
     if (x_2d.ctx != null and m <= moeDecodeMaxM() and @rem(k, 512) == 0 and @rem(inter, 256) == 0) {
+        const gu_q_dec = w.decodeGuQ();
+        const gu_s_dec = w.decodeGuS();
+        const dn_q_dec = w.decodeDnQ();
+        const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (m <= tnx.hint8_gemv.max_m and w8a8MoeDecodeEnabled() and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged W8A8 HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
             const qx = try ac.getQuantSmallB256(x_2d.ctx, x_2d, s);
-            const y1 = try tnx.hint8_moe_fused.moeGemvB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
+            const y1 = try tnx.hint8_moe_fused.moeGemvB256I8(qx.q, qx.s, gu_q_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
             defer _ = mlx.mlx_array_free(y1);
             const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
             var q_act = try tnx.hint8_moe_fused.swigluQuantHint8(y1, fmt_i, s);
             defer q_act.deinit();
             if (shared_fuse) |sf| {
                 shared_fused_out.* = true;
-                return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumSharedI8(q_act.q, q_act.s, w.down_q, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
+                return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumSharedI8(q_act.q, q_act.s, dn_q_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
             }
-            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumI8(q_act.q, q_act.s, w.down_q, w.down_s, inds_u32, scores, m, k, inter, topk, out_dt, s);
+            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumI8(q_act.q, q_act.s, dn_q_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, out_dt, s);
         }
         if (!g_moe_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged high-occ HINT8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
@@ -1172,41 +1760,45 @@ fn forwardRoutedHint8WithSharedDeferred(
         const x_rot = if (use_s1_b16) try ac.getRotBf16(x_2d.ctx, x_2d, s) else try ac.getRotF32(x_2d.ctx, x_2d, s);
         const dedup_ok = mlx.streamIsGpu(s) and m >= 2 and m <= 8 and total_pairs <= 64;
         const y1 = if (dedup_ok and moeDedupS1Enabled())
-            try tnx.hint8_moe_fused.moeGemvStage1DedupB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, m, k, inter * 2, topk, out_dt, s)
+            try tnx.hint8_moe_fused.moeGemvStage1DedupB256(x_rot, gu_q_dec, gu_s_dec, inds_u32, m, k, inter * 2, topk, out_dt, s)
         else if (mlx.streamIsGpu(s))
-            try tnx.hint8_moe_fused.moeGemvStage1B256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, m, k, inter * 2, topk, out_dt, s)
+            try tnx.hint8_moe_fused.moeGemvStage1B256(x_rot, gu_q_dec, gu_s_dec, inds_u32, m, k, inter * 2, topk, out_dt, s)
         else
-            try tnx.hint8_moe.moeGemvB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
+            try tnx.hint8_moe.moeGemvB256(x_rot, gu_q_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
         const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, if (use_s1_b16) xrot_dt else .float32, s);
         defer _ = mlx.mlx_array_free(act_rot);
         if (shared_fuse) |sf| {
             shared_fused_out.* = true;
             if (dedup_ok and moeDedupS2Enabled()) {
-                return try tnx.hint8_moe_fused.moeGemvStage2DedupWeightedSumShared(act_rot, w.down_q, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
+                return try tnx.hint8_moe_fused.moeGemvStage2DedupWeightedSumShared(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
             }
-            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumShared(act_rot, w.down_q, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
+            return try tnx.hint8_moe_fused.moeGemvStage2WeightedSumShared(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
         }
         if (dedup_ok and moeDedupS2Enabled()) {
-            return try tnx.hint8_moe_fused.moeGemvStage2DedupWeightedSum(act_rot, w.down_q, w.down_s, inds_u32, scores, m, k, inter, topk, out_dt, s);
+            return try tnx.hint8_moe_fused.moeGemvStage2DedupWeightedSum(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, out_dt, s);
         }
-        return try tnx.hint8_moe_fused.moeGemvStage2WeightedSum(act_rot, w.down_q, w.down_s, inds_u32, scores, m, k, inter, topk, out_dt, s);
+        return try tnx.hint8_moe_fused.moeGemvStage2WeightedSum(act_rot, dn_q_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, out_dt, s);
     }
 
     var y_pairs: Array = undefined;
     if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m) {
+        const gu_q_dec = w.decodeGuQ();
+        const gu_s_dec = w.decodeGuS();
+        const dn_q_dec = w.decodeDnQ();
+        const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT8 MoE decode gather-GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
         }
         const x_rot = try ac.getRotF32(x_2d.ctx, x_2d, s);
-        const y1 = try tnx.hint8_moe.moeGemvB256(x_rot, w.gate_up_q, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
+        const y1 = try tnx.hint8_moe.moeGemvB256(x_rot, gu_q_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
         const act = try splitAndSwiglu2D(y1, total_pairs, inter, s);
         defer _ = mlx.mlx_array_free(act);
         const act_rot = try tnx.rotateHint8(act, 256, .float32, s);
         defer _ = mlx.mlx_array_free(act_rot);
-        y_pairs = try tnx.hint8_moe.moeGemvB256(act_rot, w.down_q, w.down_s, inds_u32, total_pairs, k, inter, topk, false, out_dt, s);
+        y_pairs = try tnx.hint8_moe.moeGemvB256(act_rot, dn_q_dec, dn_s_dec, inds_u32, total_pairs, k, inter, topk, false, out_dt, s);
     } else {
         _ = g_moe_gemm_calls.fetchAdd(1, .monotonic);
         if (!g_moe_gemm_logged.swap(true, .monotonic)) {
@@ -1295,7 +1887,7 @@ pub fn forwardRoutedHint4l(
     return forwardRoutedHint4lWithShared(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, null, &fused_unused, s);
 }
 
-fn forwardRoutedHint4lWithShared(
+pub fn forwardRoutedHint4lWithShared(
     x_2d: Array,
     inds: Array, // [M, topk]
     scores: Array, // [M, topk]
@@ -1310,7 +1902,7 @@ fn forwardRoutedHint4lWithShared(
     shared_fused_out: *bool,
     s: Stream,
 ) !Array {
-    return forwardRoutedHint4lWithSharedDeferred(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, null, s);
+    return forwardRoutedHint4lWithSharedDeferred(x_2d, inds, scores, w, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, null, null, null, &.{}, s);
 }
 
 fn forwardRoutedHint4lWithSharedDeferred(
@@ -1327,6 +1919,9 @@ fn forwardRoutedHint4lWithSharedDeferred(
     shared_fuse: ?SharedFuse,
     shared_fused_out: *bool,
     det5_defer_opt: ?*tnx.hint8_moe_fused.Det5Deferred,
+    pre_gu_i8_opt: ?*Array,
+    pre_split2_opt: ?*PreUnpackSplit2,
+    phase_a_extra: []const Array,
     s: Stream,
 ) !Array {
     const m = if (x_2d.ctx != null) mlx.getShape(x_2d)[0] else ac.m;
@@ -1343,11 +1938,17 @@ fn forwardRoutedHint4lWithSharedDeferred(
                 inter,
             });
         }
-        const h8: @FieldType(RoutedExperts, "hint8") = .{
+        const h8: Hint8Experts = .{
             .gate_up_q = cp.gu_i8,
             .gate_up_s = w.gate_up_s,
             .down_q = cp.dn_i8,
             .down_s = w.down_s,
+            .one_exp = if (moe1ExpViewEnabled() and cp.gu_v.ctx != null and cp.dn_v.ctx != null) .{
+                .gu_v = cp.gu_v,
+                .gus_v = if (w.one_exp) |*ov| ov.gus_v else .{ .ctx = null },
+                .dn_v = cp.dn_v,
+                .dns_v = if (w.one_exp) |*ov| ov.dns_v else .{ .ctx = null },
+            } else null,
         };
         return forwardRoutedHint8WithShared(x_2d, inds, scores, &h8, ac, e, topk, k, inter, out_dt, shared_fuse, shared_fused_out, s);
     }
@@ -1357,7 +1958,13 @@ fn forwardRoutedHint4lWithSharedDeferred(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 512 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+        const gu_q_dec = w.decodeGuQ();
+        const gu_m_dec = w.decodeGuM();
+        const gu_s_dec = w.decodeGuS();
+        const dn_q_dec = w.decodeDnQ();
+        const dn_m_dec = w.decodeDnM();
+        const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
@@ -1365,58 +1972,90 @@ fn forwardRoutedHint4lWithSharedDeferred(
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         var grp = try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e, s);
         defer grp.deinit();
-        const y1 = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, &grp, null, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+        const y1 = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &grp, null, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
+        const grp_s2_fuse = moeGroupS2FuseMode();
+        const dn_m_dt = mlx.mlx_array_dtype(dn_m_dec);
+        if (grp_s2_fuse == 1 and w.group_size == 16 and (dn_m_dt == .uint64 or dn_m_dt == .uint8) and inter == 512 and topk <= 8) {
+            if (shared_fuse) |sf| {
+                shared_fused_out.* = true;
+                return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsumShared(y1, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
+            }
+            return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsum(y1, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
+        }
         const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
         defer _ = mlx.mlx_array_free(act_rot);
-        const y2_p = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(act_rot, w.down_q, w.down_m, w.down_s, &grp, scores, total_pairs, k, inter, topk, false, w.group_size, out_dt, s);
+        if (grp_s2_fuse == 2) {
+            if (shared_fuse) |sf| {
+                shared_fused_out.* = true;
+                return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumShared(act_rot, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
+            }
+            return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSum(act_rot, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
+        }
+        const y2_p = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(act_rot, dn_q_dec, dn_m_dec, dn_s_dec, &grp, scores, total_pairs, k, inter, topk, false, w.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y2_p);
+        if (shared_fuse) |sf| {
+            shared_fused_out.* = true;
+            return try tnx.hint8_moe_fused.moeSumTopKWithShared(y2_p, sf.s_down, sf.gate, m, k, topk, out_dt, s);
+        }
         return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
     }
 
-    if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m) {
+    if (x_2d.ctx != null and m <= moeDecodeMaxM()) {
+        const gu_q_dec = w.decodeGuQ();
+        const gu_m_dec = w.decodeGuM();
+        const gu_s_dec = w.decodeGuS();
+        const dn_q_dec = w.decodeDnQ();
+        const dn_m_dec = w.decodeDnM();
+        const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
         if (w8a8MoeDecodeEnabled() and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and tnx.refusalQuantActSmallM(x_2d) == null) {
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged W8A8 HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
             }
             const qx = try ac.getQuantSmallB256(x_2d.ctx, x_2d, s);
-            const y1 = try tnx.hint4l.moe.moeGemvHint4lB256I8(qx.q, qx.s, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+            const y1 = try tnx.hint4l.moe.moeGemvHint4lB256I8(qx.q, qx.s, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
             defer _ = mlx.mlx_array_free(y1);
             const fmt_i = tnx.hint8Format(@intCast(inter)) orelse return error.InvalidHint8Shape;
             var q_act = try tnx.hint8_moe_fused.swigluQuantHint8(y1, fmt_i, s);
             defer q_act.deinit();
             if (shared_fuse) |sf| {
                 shared_fused_out.* = true;
-                return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumSharedI8(q_act.q, q_act.s, w.down_q, w.down_m, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
+                return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumSharedI8(q_act.q, q_act.s, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
             }
-            return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumI8(q_act.q, q_act.s, w.down_q, w.down_m, w.down_s, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
+            return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumI8(q_act.q, q_act.s, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
         }
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
-        if (moeM2FusEnabled() and w.group_size == 16 and mlx.mlx_array_dtype(w.gate_up_m) == .uint8 and mlx.mlx_array_dtype(w.down_m) == .uint8 and inter == 512 and topk <= 8 and @rem(k, 256) == 0) {
+        const gu_m_dt = mlx.mlx_array_dtype(w.gate_up_m);
+        const dn_m_dt = mlx.mlx_array_dtype(w.down_m);
+        if (moeM2FusEnabled() and w.group_size == 16 and
+            (gu_m_dt == .uint64 or gu_m_dt == .uint8) and
+            (dn_m_dt == .uint64 or dn_m_dt == .uint8) and
+            inter == 512 and topk <= 8 and @rem(k, 256) == 0)
+        {
             if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged fused 2-launch m2fus HINT4L-M8 MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
             }
-            const y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+            const y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
             defer _ = mlx.mlx_array_free(y1_gu);
             if (shared_fuse) |sf| {
                 shared_fused_out.* = true;
-                return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsumShared(y1_gu, w.down_q, w.down_m, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
+                return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsumShared(y1_gu, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
             }
-            return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsum(y1_gu, w.down_q, w.down_m, w.down_s, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
+            return try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotWsum(y1_gu, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
         }
         if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L-G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
-        const y1 = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, w.gate_up_q, w.gate_up_m, w.gate_up_s, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
+        const y1 = try tnx.hint4l.moe.moeGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, inds_u32, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
         const act_rot = try tnx.hint8_moe_fused.swigluRotHint8(y1, xrot_dt, s);
         defer _ = mlx.mlx_array_free(act_rot);
         if (shared_fuse) |sf| {
             shared_fused_out.* = true;
-            return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumShared(act_rot, w.down_q, w.down_m, w.down_s, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
+            return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumShared(act_rot, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, sf.s_down, sf.gate, m, k, inter, topk, w.group_size, out_dt, s);
         }
-        return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSum(act_rot, w.down_q, w.down_m, w.down_s, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
+        return try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSum(act_rot, dn_q_dec, dn_m_dec, dn_s_dec, inds_u32, scores, m, k, inter, topk, w.group_size, out_dt, s);
     }
 
     _ = g_moe_gemm_calls.fetchAdd(1, .monotonic);
@@ -1443,11 +2082,94 @@ fn forwardRoutedHint4lWithSharedDeferred(
             d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, 64, s);
             return .{ .ctx = null };
         }
+        if (shared_fuse) |sf| {
+            if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
+                shared_fused_out.* = true;
+                return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, sf.s_down, sf.gate, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, out_dt, 64, s);
+            }
+        }
         return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act_cache.q, cp.dn_i8, q_act_cache.s, w.down_s, pr_cache.tiles.tiles, pr_cache.tiles.count, pr_cache.order, scores, total_pairs, pr_cache.tiles.max_tiles, k, inter, m, topk, out_dt, s);
     }
 
     if (!g_moe_hint4l_gemm_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] engaged HINT4L-G{d} MoE prefill NAX GEMM (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
+    }
+
+    if (canUseHint4lPairM(w, m, k, inter)) {
+        if (!g_h4l_pairm_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged direct HINT4L PairM (BM=128) unpack-free MoE\n", .{});
+        }
+        var pr_pm = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
+        defer pr_pm.deinit();
+        var pt = try tnx.hint4l.moe.routePairTilesHint4l(pr_pm.tiles.tiles, pr_pm.tiles.count, pr_pm.tiles.max_tiles, s);
+        defer pt.deinit();
+        var q_act_pm = try tnx.hint4l.moe.coopGemmHint4lStage1SwigluQuantPairM(
+            qx.q,
+            w.gate_up_q,
+            w.gate_up_m,
+            qx.s,
+            w.gate_up_s,
+            pt.ptiles,
+            pt.pcount,
+            pr_pm.rmap,
+            total_pairs,
+            pt.max_ptiles,
+            inter,
+            k,
+            true,
+            w.group_size,
+            s,
+        );
+        defer q_act_pm.deinit();
+        if (comptime @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2ScatterPairMWithShared")) {
+            if (shared_fuse) |sf| {
+                if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
+                    shared_fused_out.* = true;
+                    return try tnx.hint4l.moe.coopGemmHint4lStage2ScatterPairMWithShared(
+                        q_act_pm.q,
+                        w.down_q,
+                        w.down_m,
+                        q_act_pm.s,
+                        w.down_s,
+                        pt.ptiles,
+                        pt.pcount,
+                        pr_pm.order,
+                        scores,
+                        sf.s_down,
+                        sf.gate,
+                        total_pairs,
+                        pt.max_ptiles,
+                        k,
+                        inter,
+                        m,
+                        topk,
+                        w.group_size,
+                        out_dt,
+                        s,
+                    );
+                }
+            }
+        }
+        return try tnx.hint4l.moe.coopGemmHint4lStage2ScatterPairM(
+            q_act_pm.q,
+            w.down_q,
+            w.down_m,
+            q_act_pm.s,
+            w.down_s,
+            pt.ptiles,
+            pt.pcount,
+            pr_pm.order,
+            scores,
+            total_pairs,
+            pt.max_ptiles,
+            k,
+            inter,
+            m,
+            topk,
+            w.group_size,
+            out_dt,
+            s,
+        );
     }
 
     const direct_nax = h4lDirectNaxEnabled();
@@ -1526,26 +2248,292 @@ fn forwardRoutedHint4lWithSharedDeferred(
         return try tnx.hint4l.moe.coopGemmHint4lStage2ScatterB256(q_act_d.q, w.down_q, w.down_m, q_act_d.s, w.down_s, pr_d.tiles.tiles, pr_d.tiles.count, pr_d.order, scores, total_pairs, pr_d.tiles.max_tiles, k, inter, m, topk, w.group_size, out_dt, s);
     }
 
-    var pr = try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
+    const strip_sz = h4lUnpackStripSize();
+    const will_unpack = min_unpack_m > 0 and (!direct_nax or m >= min_unpack_m) and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
+    const use_unpack_strip = will_unpack and strip_sz > 0 and mlx.streamIsGpu(s) and
+        e >= 1 and e <= 256 and topk >= 1 and topk <= 15 and m * topk == total_pairs and
+        m > moeDecodeMaxM() and @as(i64, m) * @as(i64, k) <= 0x7FFFFFFE and
+        comptime (@hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8") and @hasDecl(tnx.hint8_moe_fused, "stripedStage1Init"));
+
+    var pr = if (use_unpack_strip)
+        try preparePrefillRoutingHint8ExpertOff(inds_u32, total_pairs, e, topk, 64, s)
+    else
+        try preparePrefillRouting(inds_u32, total_pairs, e, topk, s);
     defer pr.deinit();
 
-    if (min_unpack_m > 0 and (!direct_nax or m >= min_unpack_m) and @rem(inter, 256) == 0 and @rem(k, 256) == 0) {
-        if (!g_h4l_unpack_logged.swap(true, .monotonic)) {
+    if (will_unpack) {
+        if (use_unpack_strip) {
+            if (!g_h4l_unpack_strip_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged HINT4L-G{d} expert-striped SLC unpack (strip={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, strip_sz, m, e, topk, inter });
+            }
+            _ = phase_a_extra;
+            const n_strips: c_int = @divTrunc(e + strip_sz - 1, strip_sz);
+            var s1_st = try tnx.hint8_moe_fused.stripedStage1Init(pr.tiles.count, total_pairs, inter, s);
+            defer s1_st.deinit();
+            var e_lo: c_int = 0;
+            while (e_lo < e) : (e_lo += strip_sz) {
+                const e_cnt = @min(strip_sz, e - e_lo);
+                const dep_s1: Array = if (e_lo == 0) qx.s else s1_st.sync;
+                const gu_s = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w.gate_up_q, w.gate_up_m, dep_s1, e_lo, e_cnt, inter * 2, k, w.group_size, s);
+                defer _ = mlx.mlx_array_free(gu_s);
+                try tnx.hint8_moe_fused.stripedStage1Step(&s1_st, qx.q, gu_s, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, pr.expert_off, e_lo, e_lo + e_cnt, n_strips, total_pairs, pr.tiles.max_tiles, inter, k, s);
+            }
+            var q_act_st = try tnx.hint8_moe_fused.stripedStage1Finish(&s1_st, total_pairs, inter, s);
+            defer q_act_st.deinit();
+
+            var s2_st = try tnx.hint8_moe_fused.stripedStage2Init(pr.tiles.count, m, k, s);
+            defer s2_st.deinit();
+            var e2_lo: c_int = 0;
+            while (e2_lo < e) : (e2_lo += strip_sz) {
+                const e2_cnt = @min(strip_sz, e - e2_lo);
+                const dep_s2: Array = if (e2_lo == 0) q_act_st.s else s2_st.sync;
+                const dn_s = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w.down_q, w.down_m, dep_s2, e2_lo, e2_cnt, k, inter, w.group_size, s);
+                defer _ = mlx.mlx_array_free(dn_s);
+                try tnx.hint8_moe_fused.stripedStage2Step(&s2_st, q_act_st.q, dn_s, q_act_st.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, pr.expert_off, e2_lo, e2_lo + e2_cnt, n_strips, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, 64, s);
+            }
+            if (det5_defer_opt) |d5| {
+                d5.* = try tnx.hint8_moe_fused.stripedStage2FinishDet5(&s2_st, s);
+                return .{ .ctx = null };
+            }
+            if (shared_fuse) |sf| {
+                if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
+                    shared_fused_out.* = true;
+                    return try tnx.hint8_moe_fused.stripedStage2Finish(&s2_st, sf.s_down, sf.gate, m, k, out_dt, s);
+                }
+            }
+            return try tnx.hint8_moe_fused.stripedStage2Finish(&s2_st, null, null, m, k, out_dt, s);
+        }
+        const can_inline_h4l = w.group_size == 16 and
+            mlx.mlx_array_dtype(w.gate_up_m) == .uint64 and
+            mlx.mlx_array_dtype(w.down_m) == .uint64 and
+            m > moeDecodeMaxM() and
+            @rem(inter, 256) == 0 and
+            @rem(k, 256) == 0;
+        const has_inline_s1 = comptime @hasDecl(tnx.hint8_moe_fused, "coopGemmStage1Hint4lInlineSwigluQuantB256");
+        const has_inline_s2 = comptime (@hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineB256") and @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineDeferredB256"));
+        const has_inline_s2_quad = comptime (@hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineQuadB256") and @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineQuadDeferredB256"));
+        const inline_s1: u8 = if (can_inline_h4l and has_inline_s1)
+            h4lInlineS1Mode()
+        else
+            0;
+        const req_inline_s2: u8 = if (can_inline_h4l) h4lInlineS2Mode() else 0;
+        const inline_s2_mode: u8 = if (req_inline_s2 >= 2 and has_inline_s2_quad)
+            req_inline_s2
+        else if (req_inline_s2 >= 1 and has_inline_s2)
+            1
+        else
+            0;
+        const inline_s2: bool = inline_s2_mode > 0;
+        if (inline_s1 > 0 or inline_s2) {
+            if (!g_h4l_inline_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged inline HINT4L-G16 MoE prefill (inline_s1={d}, inline_s2={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ inline_s1, inline_s2_mode, m, e, topk, inter });
+            }
+        }
+        if ((inline_s1 == 0 or !inline_s2) and !g_h4l_unpack_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT4L-G{d} unpack+HINT8 fused NAX prefill (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
-        const gu_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, s);
-        var gu_freed = false;
-        defer if (!gu_freed) {
-            _ = mlx.mlx_array_free(gu_i8);
-        };
-        var q_act = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, gu_i8, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, s);
-        defer q_act.deinit();
-        _ = mlx.mlx_array_free(gu_i8);
-        gu_freed = true;
+        _ = phase_a_extra;
+        const async_unpack = !(inline_s1 > 0 and inline_s2) and mlx.streamIsGpu(s) and h4lAsyncUnpackEnabled() and m > moeDecodeMaxM();
+        const async_mode: u8 = if (async_unpack) h4lAsyncUnpackMode() else 0;
+        const dep_mode = async_mode == 3 or async_mode == 4 or async_mode == 6 or async_mode == 7;
+        const async_dn_mode = async_mode == 5;
+        if (async_unpack) {
+            if (!g_h4l_async_unpack_logged.swap(true, .monotonic)) {
+                if (async_dn_mode) {
+                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced Async-DN HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                } else if (dep_mode) {
+                    log.info("[qwen4_hint8] engaged 2-stream DEP-paced HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                } else {
+                    log.info("[qwen4_hint8] engaged 2-stream async ping-pong HINT4L unpack (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ async_mode, m, e, topk, inter });
+                }
+            }
+        }
+        const use_split2 = inline_s1 == 0 and h4lUnpackSplit2Enabled() and @rem(e, 2) == 0 and e >= 2 and
+            comptime @hasDecl(tnx.hint8_moe_fused, "coopGemmStage1SwigluQuantB256SplitW");
 
-        const dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
-        defer _ = mlx.mlx_array_free(dn_i8);
-        return try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act.q, dn_i8, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, s);
+        var gu_i8: Array = .{ .ctx = null };
+        defer cmm.freeArr(&gu_i8);
+        var w_lo: Array = .{ .ctx = null };
+        defer cmm.freeArr(&w_lo);
+        var w_hi: Array = .{ .ctx = null };
+        defer cmm.freeArr(&w_hi);
+
+        if (inline_s1 == 0) {
+            if (use_split2) {
+                if (!g_h4l_unpack_split2_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged HINT4L-G{d} split-2 gate_up unpack (e_half={d}) + coopGemmStage1SwigluQuantB256SplitW\n", .{ w.group_size, @divExact(e, 2) });
+                }
+                if (pre_split2_opt) |p| {
+                    if (p.w_lo.ctx != null and p.w_hi.ctx != null) {
+                        w_lo = p.w_lo;
+                        p.w_lo = .{ .ctx = null };
+                        w_hi = p.w_hi;
+                        p.w_hi = .{ .ctx = null };
+                    }
+                }
+                if (w_lo.ctx == null) {
+                    const e_half = @divExact(e, 2);
+                    const unpack_s = if (async_unpack and !async_dn_mode) sharedGpuStream() else s;
+                    const dep_arr: ?Array = if (dep_mode) qx.s else null;
+                    if (comptime @hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8")) {
+                        w_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w.gate_up_q, w.gate_up_m, dep_arr, 0, e_half, inter * 2, k, w.group_size, unpack_s);
+                        w_hi = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8(w.gate_up_q, w.gate_up_m, dep_arr, e_half, e - e_half, inter * 2, k, w.group_size, unpack_s);
+                    } else {
+                        const st3 = [_]c_int{ 1, 1, 1 };
+                        const qsh = mlx.getShape(w.gate_up_q);
+                        const msh = mlx.getShape(w.gate_up_m);
+
+                        var gu_q_lo = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(gu_q_lo);
+                        try mlx.check(mlx.mlx_slice(&gu_q_lo, w.gate_up_q, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ e_half, qsh[1], qsh[2] }, 3, &st3, 3, s));
+                        var gu_q_hi = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(gu_q_hi);
+                        try mlx.check(mlx.mlx_slice(&gu_q_hi, w.gate_up_q, &[_]c_int{ e_half, 0, 0 }, 3, &[_]c_int{ e, qsh[1], qsh[2] }, 3, &st3, 3, s));
+
+                        var gu_m_lo = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(gu_m_lo);
+                        try mlx.check(mlx.mlx_slice(&gu_m_lo, w.gate_up_m, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ e_half, msh[1], msh[2] }, 3, &st3, 3, s));
+                        var gu_m_hi = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(gu_m_hi);
+                        try mlx.check(mlx.mlx_slice(&gu_m_hi, w.gate_up_m, &[_]c_int{ e_half, 0, 0 }, 3, &[_]c_int{ e, msh[1], msh[2] }, 3, &st3, 3, s));
+
+                        if (dep_mode) {
+                            w_lo = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(gu_q_lo, gu_m_lo, qx.s, e_half, inter * 2, k, w.group_size, unpack_s);
+                            w_hi = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(gu_q_hi, gu_m_hi, qx.s, e - e_half, inter * 2, k, w.group_size, unpack_s);
+                        } else {
+                            w_lo = try tnx.hint4l.moe.unpackHint4lMoeToI8(gu_q_lo, gu_m_lo, e_half, inter * 2, k, w.group_size, unpack_s);
+                            w_hi = try tnx.hint4l.moe.unpackHint4lMoeToI8(gu_q_hi, gu_m_hi, e - e_half, inter * 2, k, w.group_size, unpack_s);
+                        }
+                    }
+                    if (async_unpack and !dep_mode and !async_dn_mode) try asyncEvalArrs(&.{ w_lo, w_hi });
+                }
+            } else {
+                gu_i8 = if (async_unpack and !async_dn_mode and pre_gu_i8_opt != null and pre_gu_i8_opt.?.*.ctx != null) blk_pre: {
+                    const arr = pre_gu_i8_opt.?.*;
+                    pre_gu_i8_opt.?.* = .{ .ctx = null };
+                    break :blk_pre arr;
+                } else blk_sync_gu: {
+                    if (async_mode == 4) {
+                        break :blk_sync_gu try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(w.gate_up_q, w.gate_up_m, qx.s, e, inter * 2, k, w.group_size, sharedGpuStream());
+                    }
+                    const unpack_s = if (async_mode == 1 or async_mode == 2) sharedGpuStream() else s;
+                    const arr = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.gate_up_q, w.gate_up_m, e, inter * 2, k, w.group_size, unpack_s);
+                    if (async_mode == 1 or async_mode == 2) {
+                        errdefer _ = mlx.mlx_array_free(arr);
+                        try asyncEvalArrs(&.{arr});
+                    }
+                    break :blk_sync_gu arr;
+                };
+            }
+        }
+
+        var dn_i8: Array = .{ .ctx = null };
+        defer cmm.freeArr(&dn_i8);
+        if (!inline_s2) {
+            if (pre_split2_opt) |p| {
+                if (p.dn_i8.ctx != null) {
+                    dn_i8 = p.dn_i8;
+                    p.dn_i8 = .{ .ctx = null };
+                }
+            }
+            if (dn_i8.ctx == null) {
+                if (dep_mode or async_dn_mode) {
+                    dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8WithDep(w.down_q, w.down_m, qx.s, e, k, inter, w.group_size, sharedGpuStream());
+                } else if (async_unpack) {
+                    dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, sharedGpuStream());
+                    try asyncEvalArrs(&.{dn_i8});
+                }
+            }
+        }
+
+        var q_act = blk_s1: {
+            if (comptime @hasDecl(tnx.hint8_moe_fused, "coopGemmStage1Hint4lInlineSwigluQuantB256")) {
+                if (inline_s1 > 0) {
+                    break :blk_s1 try tnx.hint8_moe_fused.coopGemmStage1Hint4lInlineSwigluQuantB256(qx.q, w.gate_up_q, w.gate_up_m, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, inline_s1, s);
+                }
+            }
+            if (use_split2) {
+                break :blk_s1 try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256SplitW(qx.q, w_lo, w_hi, qx.s, w.gate_up_s, @divExact(e, 2), pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, s);
+            }
+            break :blk_s1 try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256(qx.q, gu_i8, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter, k, true, s);
+        };
+        defer q_act.deinit();
+        if (async_mode == 1) {
+            try asyncEvalArrs(&.{ q_act.q, q_act.s });
+        }
+        cmm.freeArr(&gu_i8);
+        cmm.freeArr(&w_lo);
+        cmm.freeArr(&w_hi);
+
+        if (inline_s2) {
+            if (det5_defer_opt) |d5| {
+                d5.* = blk_d5: {
+                    if (comptime @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineQuadDeferredB256")) {
+                        if (inline_s2_mode >= 2) {
+                            const tile_quad: c_int = if (inline_s2_mode == 3) 4 else 2;
+                            break :blk_d5 try tnx.hint4l.moe.coopGemmHint4lStage2Det5InlineQuadDeferredB256(q_act.q, w.down_q, w.down_m, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, tile_quad, s);
+                        }
+                    }
+                    if (comptime @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineDeferredB256")) {
+                        break :blk_d5 try tnx.hint4l.moe.coopGemmHint4lStage2Det5InlineDeferredB256(q_act.q, w.down_q, w.down_m, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, s);
+                    }
+                    unreachable;
+                };
+                if (async_mode == 1) {
+                    try asyncEvalArrs(&.{ d5.y_acc, d5.ht_key, d5.ht_val, d5.ovf_bloom, d5.ht_stat });
+                }
+                return .{ .ctx = null };
+            }
+            const use_sh_s2 = shared_fuse != null and moeS2FuseSharedEnabled() and @rem(k, 4) == 0;
+            const sh_down: ?Array = if (use_sh_s2) shared_fuse.?.s_down else null;
+            const sh_gate: ?Array = if (use_sh_s2) shared_fuse.?.gate else null;
+            const s2_out: Array = blk_s2_in: {
+                if (comptime @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineQuadB256")) {
+                    if (inline_s2_mode >= 2) {
+                        const tile_quad: c_int = if (inline_s2_mode == 3) 4 else 2;
+                        break :blk_s2_in try tnx.hint4l.moe.coopGemmHint4lStage2Det5InlineQuadB256(q_act.q, w.down_q, w.down_m, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, sh_down, sh_gate, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, tile_quad, s);
+                    }
+                }
+                if (comptime @hasDecl(tnx.hint4l.moe, "coopGemmHint4lStage2Det5InlineB256")) {
+                    break :blk_s2_in try tnx.hint4l.moe.coopGemmHint4lStage2Det5InlineB256(q_act.q, w.down_q, w.down_m, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, sh_down, sh_gate, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, s);
+                }
+                unreachable;
+            };
+            if (use_sh_s2) shared_fused_out.* = true;
+            if (async_mode == 1) {
+                errdefer _ = mlx.mlx_array_free(s2_out);
+                try asyncEvalArrs(&.{s2_out});
+            }
+            return s2_out;
+        }
+
+        if (!async_unpack) {
+            dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(w.down_q, w.down_m, e, k, inter, w.group_size, s);
+        }
+        if (det5_defer_opt) |d5| {
+            d5.* = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(q_act.q, dn_i8, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, 64, s);
+            if (async_mode == 1) {
+                try asyncEvalArrs(&.{ d5.y_acc, d5.ht_key, d5.ht_val, d5.ovf_bloom, d5.ht_stat });
+            }
+            return .{ .ctx = null };
+        }
+        if (shared_fuse) |sf| {
+            if (moeS2FuseSharedEnabled() and @rem(k, 4) == 0) {
+                shared_fused_out.* = true;
+                const s2_out = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(q_act.q, dn_i8, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, sf.s_down, sf.gate, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, 64, s);
+                if (async_mode == 1) {
+                    errdefer _ = mlx.mlx_array_free(s2_out);
+                    try asyncEvalArrs(&.{s2_out});
+                }
+                return s2_out;
+            }
+        }
+        const s2_out = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256(q_act.q, dn_i8, q_act.s, w.down_s, pr.tiles.tiles, pr.tiles.count, pr.order, scores, total_pairs, pr.tiles.max_tiles, k, inter, m, topk, out_dt, s);
+        if (async_mode == 1) {
+            errdefer _ = mlx.mlx_array_free(s2_out);
+            try asyncEvalArrs(&.{s2_out});
+        }
+        return s2_out;
     }
 
     const y1_sorted = try tnx.hint4l.moe.coopGemmHint4lB256(qx.q, w.gate_up_q, w.gate_up_m, qx.s, w.gate_up_s, pr.tiles.tiles, pr.tiles.count, pr.rmap, total_pairs, pr.tiles.max_tiles, inter * 2, k, true, w.group_size, .float32, s);
@@ -1794,19 +2782,19 @@ pub const MoeForwardOut = union(enum) {
 };
 
 pub fn forward(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, null, null, null, null, .none, s)).merged;
+    return (try forwardAtLayer(c, mw, x, null, null, null, null, .none, null, null, s)).merged;
 }
 
 pub fn forwardWithRot(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, x_rot_opt: ?Array, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, null, .none, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, null, .none, null, null, s)).merged;
 }
 
 pub fn forwardLayer(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, layer_idx: u32, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, null, null, null, layer_idx, .none, s)).merged;
+    return (try forwardAtLayer(c, mw, x, null, null, null, layer_idx, .none, null, null, s)).merged;
 }
 
 pub fn forwardLayerWithRot(c: *const cfg_mod.Config, mw: *const MoeWeights, x: Array, x_rot_opt: ?Array, layer_idx: u32, s: Stream) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, layer_idx, .none, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, null, null, layer_idx, .none, null, null, s)).merged;
 }
 
 pub fn forwardLayerWithPreQuant(
@@ -1819,7 +2807,7 @@ pub fn forwardLayerWithPreQuant(
     layer_idx: u32,
     s: Stream,
 ) !Array {
-    return (try forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, .none, s)).merged;
+    return (try forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, .none, null, null, s)).merged;
 }
 
 pub fn forwardLayerWithPreQuantDeferred(
@@ -1833,7 +2821,38 @@ pub fn forwardLayerWithPreQuantDeferred(
     defer_mode: MoeDeferMode,
     s: Stream,
 ) !MoeForwardOut {
-    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, defer_mode, s);
+    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, defer_mode, null, null, s);
+}
+
+pub fn forwardLayerWithPreQuantDeferredAsync(
+    c: *const cfg_mod.Config,
+    mw: *const MoeWeights,
+    x: Array,
+    x_rot_opt: ?Array,
+    x_q_opt: ?Array,
+    x_s_opt: ?Array,
+    layer_idx: u32,
+    defer_mode: MoeDeferMode,
+    pre_gu_i8_opt: ?*Array,
+    s: Stream,
+) !MoeForwardOut {
+    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, defer_mode, pre_gu_i8_opt, null, s);
+}
+
+pub fn forwardLayerWithPreQuantDeferredAsyncSplit2(
+    c: *const cfg_mod.Config,
+    mw: *const MoeWeights,
+    x: Array,
+    x_rot_opt: ?Array,
+    x_q_opt: ?Array,
+    x_s_opt: ?Array,
+    layer_idx: u32,
+    defer_mode: MoeDeferMode,
+    pre_gu_i8_opt: ?*Array,
+    pre_split2_opt: ?*PreUnpackSplit2,
+    s: Stream,
+) !MoeForwardOut {
+    return forwardAtLayer(c, mw, x, x_rot_opt, x_q_opt, x_s_opt, layer_idx, defer_mode, pre_gu_i8_opt, pre_split2_opt, s);
 }
 
 pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
@@ -1866,6 +2885,8 @@ fn forwardAtLayer(
     x_s_opt: ?Array,
     layer_idx_opt: ?u32,
     defer_mode: MoeDeferMode,
+    pre_gu_i8_opt: ?*Array,
+    pre_split2_opt: ?*PreUnpackSplit2,
     s: Stream,
 ) !MoeForwardOut {
     const k: c_int = @intCast(c.hidden_size);
@@ -1887,22 +2908,63 @@ fn forwardAtLayer(
         try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ m, k }, 2, s));
     }
 
-    // 5-dispatch decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT4L routed + HINT8 shared + BF16 router/gate):
-    //   1. moeRotRouterGate (rotates X + router GEMV + shared_expert_gate dot)
-    //   2. moeRouterTopK    (softmax + topk + renormalize)
-    //   3. moeGemvHint4lB256WithShared (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])
-    //   4. swigluRotHint8   (routed + shared SwiGLU + FWHT256 -> [M*topk + M, inter])
-    //   5. moeGemvHint4lStage2WeightedSumInlineShared (routed Stage-2 wsum + shared down * sigmoid(gate))
-    if (moeMegafuseEnabled() and mlx.streamIsGpu(s) and !hessian.isActive() and
+    const h4l_megafuse_ok = mlx.streamIsGpu(s) and !hessian.isActive() and
         x.ctx != null and
-        m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
+        m >= 1 and m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
         !w8a8MoeDecodeEnabled() and !moeM2FusEnabled() and
         x_rot_opt == null and x_dt == .bfloat16 and
         mw.routed == .hint4l and !(h4lI8CacheDecodeEnabled() and mw.routed.hint4l.cache != null) and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         mw.shared_gate_up != null and mw.shared_gate_up.? == .hint8 and mw.shared_down == .hint8 and
         mw.shared_gate_up.?.hint8.fmt.scale == .block and mw.shared_down.hint8.fmt.scale == .block and
         c.shared_expert_intermediate_size == c.moe_intermediate_size and
-        @rem(k, 256) == 0 and k <= 4096 and @rem(inter, 256) == 0 and @rem(e, 16) == 0)
+        @rem(k, 256) == 0 and k <= 4096 and @rem(inter, 256) == 0 and @rem(e, 16) == 0;
+
+    // 3-dispatch decode MoE mega-fusion (MLX_SERVE_QWEN4_MOE_MEGAFUSE3=1, HINT4L routed + HINT8 shared + BF16 router/gate):
+    //   1. moeRotRouterTopKGate                      (rotates X + router GEMV + shared_expert_gate dot + softmax + topk)
+    //   2. moeGemvHint4lB256WithShared               (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])
+    //   3. moeGemvHint4lStage2SwigluRotInlineShared  (SwiGLU + FWHT256 + routed Stage-2 wsum + shared down * sigmoid(gate))
+    if (moeMegafuse3Enabled() and h4l_megafuse_ok and inter == 512 and topk == 8 and e <= 256) {
+        const h4 = &mw.routed.hint4l;
+        const sgu = &mw.shared_gate_up.?.hint8;
+        const sdn = &mw.shared_down.hint8;
+        const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
+        const gu_q_dec = h4.decodeGuQ();
+        const gu_m_dec = h4.decodeGuM();
+        const gu_s_dec = h4.decodeGuS();
+        const dn_q_dec = h4.decodeDnQ();
+        const dn_m_dec = h4.decodeDnM();
+        const dn_s_dec = h4.decodeDnS();
+
+        _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
+        if (!g_moe_megafuse3_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged 3-dispatch MoE mega-fusion (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
+        }
+
+        var rrg = try tnx.hint8_moe_fused.moeRotRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, xrot_dt, out_dt, s);
+        defer rrg.deinit();
+
+        const y1_gu = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, gu_q_dec, gu_m_dec, gu_s_dec, rrg.inds, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
+        defer _ = mlx.mlx_array_free(y1_gu);
+
+        const tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2SwigluRotInlineShared(y1_gu, dn_q_dec, dn_m_dec, dn_s_dec, rrg.inds, rrg.scores, sdn.q, sdn.s, rrg.s_gate, m, k, inter, topk, h4.group_size, out_dt, s);
+        defer _ = mlx.mlx_array_free(tot_2d);
+
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
+        return .{ .merged = out };
+    }
+
+    // 4/5-dispatch decode MoE mega-fusion (M=1..16 unless groupedMoeEnabled and M >= groupedMinM, HINT4L routed + HINT8 shared + BF16 router/gate):
+    //   mode=2 (4-dispatch):
+    //     1. moeRotRouterTopKGate (rotates X + router GEMV + shared_expert_gate dot + softmax + topk + renorm)
+    //     2. moeGemvHint4lB256WithShared (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])
+    //     3. swigluRotHint8 (routed + shared SwiGLU + FWHT256 -> [M*topk + M, inter])
+    //     4. moeGemvHint4lStage2WeightedSumInlineShared (routed Stage-2 wsum + shared down * sigmoid(gate))
+    //   mode=1 (5-dispatch, default):
+    //     1. moeRotRouterGate -> 2. routeTopK -> 3. moeGemvHint4lB256WithShared -> 4. swigluRotHint8 -> 5. moeGemvHint4lStage2WeightedSumInlineShared
+    const mf_mode = moeMegafuseMode();
+    if (mf_mode != 0 and h4l_megafuse_ok)
     {
         const h4 = &mw.routed.hint4l;
         const sgu = &mw.shared_gate_up.?.hint8;
@@ -1910,6 +2972,29 @@ fn forwardAtLayer(
         const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
 
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
+        if (mf_mode == 2 and topk == 8 and e <= 256) {
+            if (!g_moe_megafuse2_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged 4-dispatch MoE mega-fusion (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
+            }
+
+            var rrg = try tnx.hint8_moe_fused.moeRotRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, xrot_dt, out_dt, s);
+            defer rrg.deinit();
+
+            const y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, h4.decodeGuQ(), h4.decodeGuM(), h4.decodeGuS(), rrg.inds, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
+            defer _ = mlx.mlx_array_free(y1_all);
+
+            const act_rot_all = try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
+            defer _ = mlx.mlx_array_free(act_rot_all);
+
+            const tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumInlineShared(act_rot_all, h4.decodeDnQ(), h4.decodeDnM(), h4.decodeDnS(), rrg.inds, rrg.scores, sdn.q, sdn.s, rrg.s_gate, m, k, inter, topk, h4.group_size, out_dt, s);
+            defer _ = mlx.mlx_array_free(tot_2d);
+
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
+            return .{ .merged = out };
+        }
+
         if (!g_moe_megafuse_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged 5-dispatch MoE mega-fusion (M={d}, E={d}, topk={d}, I={d})\n", .{ m, e, topk, inter });
         }
@@ -1927,13 +3012,13 @@ fn forwardAtLayer(
         const inds_u32 = try flattenIndsU32(routed.inds, m * topk, s);
         defer _ = mlx.mlx_array_free(inds_u32);
 
-        const y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, h4.gate_up_q, h4.gate_up_m, h4.gate_up_s, inds_u32, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
+        const y1_all = try tnx.hint4l.moe.moeGemvHint4lB256WithShared(rrg.x_rot, h4.decodeGuQ(), h4.decodeGuM(), h4.decodeGuS(), inds_u32, sgu.q, sgu.s, m, inter * 2, k, topk, h4.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y1_all);
 
         const act_rot_all = try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
         defer _ = mlx.mlx_array_free(act_rot_all);
 
-        const tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumInlineShared(act_rot_all, h4.down_q, h4.down_m, h4.down_s, inds_u32, routed.scores, sdn.q, sdn.s, rrg.sg_logit, m, k, inter, topk, h4.group_size, out_dt, s);
+        const tot_2d = try tnx.hint4l.moe.moeGemvHint4lStage2WeightedSumInlineShared(act_rot_all, h4.decodeDnQ(), h4.decodeDnM(), h4.decodeDnS(), inds_u32, routed.scores, sdn.q, sdn.s, rrg.sg_logit, m, k, inter, topk, h4.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(tot_2d);
 
         var out = mlx.mlx_array_new();
@@ -2054,11 +3139,15 @@ fn forwardAtLayer(
             routed.scores = .{ .ctx = null };
         }
 
+        const gu_q_dec = hw.decodeGuQ();
+        const gu_s_dec = hw.decodeGuS();
+        const dn_q_dec = hw.decodeDnQ();
+        const dn_s_dec = hw.decodeDnS();
         const act_rot_all = if (h8_mega5_v2) blk_s1_5v2: {
             const y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithSharedM(
                 x_rot,
-                hw.gate_up_q,
-                hw.gate_up_s,
+                gu_q_dec,
+                gu_s_dec,
                 inds_u32,
                 sgu.q,
                 sgu.s,
@@ -2074,8 +3163,8 @@ fn forwardAtLayer(
         } else if (h8_mega5) blk_s1_5: {
             const y1_all = try tnx.hint8_moe_fused.moeGemvStage1WithShared(
                 x_rot,
-                hw.gate_up_q,
-                hw.gate_up_s,
+                gu_q_dec,
+                gu_s_dec,
                 inds_u32,
                 sgu.q,
                 sgu.s,
@@ -2090,8 +3179,8 @@ fn forwardAtLayer(
             break :blk_s1_5 try tnx.hint8_moe_fused.swigluRotHint8(y1_all, xrot_dt, s);
         } else try tnx.hint8_moe_fused.moeGemvStage1SwigluRotWithShared(
             x_rot,
-            hw.gate_up_q,
-            hw.gate_up_s,
+            gu_q_dec,
+            gu_s_dec,
             inds_u32,
             sgu.q,
             sgu.s,
@@ -2106,8 +3195,8 @@ fn forwardAtLayer(
 
         const tot_2d = try tnx.hint8_moe_fused.moeGemvStage2WeightedSumInlineShared(
             act_rot_all,
-            hw.down_q,
-            hw.down_s,
+            dn_q_dec,
+            dn_s_dec,
             inds_u32,
             scores,
             sdn.q,
@@ -2282,15 +3371,20 @@ fn forwardAtLayer(
         mlx.mlx_array_dtype(mw.routed.bf16.gate_up_nk) == .bfloat16 and mlx.mlx_array_dtype(mw.routed.bf16.down_nk) == .bfloat16 and
         @rem(k, 256) == 0 and @rem(inter, 256) == 0);
     const use_fused_add_shared = mlx.streamIsGpu(s) and @rem(k, 4) == 0 and (mw.routed == .hint8 or mw.routed == .hint4l or mw.routed == .q4 or use_fused_bf16_shared);
+    const min_unpack_m = unpackPrefillMinM();
+    const h4_pairm = switch (mw.routed) {
+        .hint4l => |*h4| !(h4.cache != null and m >= h4lI8CacheMinM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0) and canUseHint4lPairM(h4, m, k, inter),
+        else => false,
+    };
     const can_det5_routed = switch (mw.routed) {
         .hint8 => true,
-        .hint4l => |*h4| h4.cache != null and m >= h4lI8CacheMinM(),
+        .hint4l => |*h4| !h4_pairm and ((h4.cache != null and m >= h4lI8CacheMinM()) or (min_unpack_m > 0 and (!h4lDirectNaxEnabled() or m >= min_unpack_m))),
         else => false,
     };
     const want_det5_defer = defer_mode == .det5 and can_det5_routed and tnx.hint8_moe_fused.isDet5Active() and
         use_fused_add_shared and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16 and
         m > moeDecodeMaxM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
-    const s2_fuse_shared = !want_det5_defer and moeS2FuseSharedEnabled() and mw.routed == .hint8;
+    const s2_fuse_shared = !want_det5_defer and moeS2FuseSharedEnabled() and (can_det5_routed or h4_pairm);
     const routed_dt: mlx.mlx_dtype = if (!s2_fuse_shared and use_fused_add_shared and mw.routed != .bf16 and mw.routed != .q4 and m > moeDecodeMaxM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0)
         .float32
     else
@@ -2321,7 +3415,7 @@ fn forwardAtLayer(
             break :blk_bf16 try forwardRoutedBf16WithShared(x_2d, inds_use, scores_use, bw, k, inter, e, layer_idx_opt, @intCast(c.num_hidden_layers), shared_fuse, &shared_fused, s);
         },
         .hint8 => |*hw| try forwardRoutedHint8WithSharedDeferred(x_2d, inds_use, scores_use, hw, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, det5_defer_ptr, s),
-        .hint4l => |*h4| try forwardRoutedHint4lWithSharedDeferred(x_2d, inds_use, scores_use, h4, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, det5_defer_ptr, s),
+        .hint4l => |*h4| try forwardRoutedHint4lWithSharedDeferred(x_2d, inds_use, scores_use, h4, &x_cache, e, topk, k, inter, routed_dt, shared_fuse, &shared_fused, det5_defer_ptr, pre_gu_i8_opt, pre_split2_opt, &.{ s_down, sg_for_fuse }, s),
         .q4 => |*qw| blk_q4: {
             if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
             if (!g_moe_gemv_logged.swap(true, .monotonic)) {
@@ -2403,6 +3497,9 @@ fn forwardAtLayer(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, tot_2d, &[_]c_int{ b, seq, k }, 3, s));
+    if (canAsyncUnpackHint4l(c, mw, b, seq, s) and h4lAsyncUnpackMode() == 1) {
+        try asyncEvalArrs(&.{out});
+    }
     return .{ .merged = out };
 }
 
@@ -2421,17 +3518,17 @@ test "qwen4_hint8: resolveH4lI8CacheMode respects env overrides and RAM budget t
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
-test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults true when cache enabled and respects =0/=1 overrides" {
+test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults false when cache enabled and respects =0/=1 overrides" {
     try std.testing.expect(!resolveH4lI8CacheDecode(.off, null));
     try std.testing.expect(!resolveH4lI8CacheDecode(.off, "1"));
     try std.testing.expect(!resolveH4lI8CacheDecode(.off, "0"));
 
-    try std.testing.expect(resolveH4lI8CacheDecode(.lazy, null));
+    try std.testing.expect(!resolveH4lI8CacheDecode(.lazy, null));
     try std.testing.expect(resolveH4lI8CacheDecode(.lazy, "1"));
     try std.testing.expect(!resolveH4lI8CacheDecode(.lazy, "0"));
     try std.testing.expect(!resolveH4lI8CacheDecode(.lazy, " 0 "));
 
-    try std.testing.expect(resolveH4lI8CacheDecode(.eager, null));
+    try std.testing.expect(!resolveH4lI8CacheDecode(.eager, null));
     try std.testing.expect(resolveH4lI8CacheDecode(.eager, "1"));
     try std.testing.expect(!resolveH4lI8CacheDecode(.eager, "0"));
 
@@ -2465,8 +3562,8 @@ test "qwen4_hint8: h4lI8CacheDecodeEnabled defaults true when cache enabled and 
     _ = unsetenv("MLX_SERVE_QWEN4_H4L_I8_CACHE_DECODE");
     g_h4l_i8_cache_decode_flag.store(0, .monotonic);
     g_h4l_keep_packed_flag.store(1, .monotonic);
-    try std.testing.expect(h4lI8CacheDecodeEnabled());
-    try std.testing.expect(shouldReclaimHint4lPacked());
+    try std.testing.expect(!h4lI8CacheDecodeEnabled());
+    try std.testing.expect(!shouldReclaimHint4lPacked());
 
     _ = setenv("MLX_SERVE_QWEN4_H4L_I8_CACHE_DECODE", "0", 1);
     g_h4l_i8_cache_decode_flag.store(0, .monotonic);
@@ -2549,6 +3646,163 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S2", &g_moe_dedup_s2_flag, &moeDedupS2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_H8_MEGAFUSE5_V2", &g_h8_megafuse5_v2_flag, &h8Megafuse5V2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_SHARED_STREAM", &g_moe_shared_stream_flag, &moeSharedStreamEnabled, false);
+    try testEnvBool("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", &g_h4l_async_unpack_flag, &h4lAsyncUnpackEnabled, false);
+    try testEnvBool("MLX_SERVE_QWEN4_H4L_INLINE_S2", &g_h4l_inline_s2_flag, &h4lInlineS2Enabled, false);
+}
+
+test "qwen4_hint8: h4lInlineS1Mode and h4lInlineS2Enabled parse env overrides" {
+    const prev_s1_flag = g_h4l_inline_s1_flag.load(.monotonic);
+    const prev_s2_flag = g_h4l_inline_s2_flag.load(.monotonic);
+    const prev_s1_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S1")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    const prev_s2_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_INLINE_S2")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_s1_env) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S1", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_H4L_INLINE_S1");
+        }
+        if (prev_s2_env) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_H4L_INLINE_S2");
+        }
+        g_h4l_inline_s1_flag.store(prev_s1_flag, .monotonic);
+        g_h4l_inline_s2_flag.store(prev_s2_flag, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_H4L_INLINE_S1");
+    g_h4l_inline_s1_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lInlineS1Mode());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S1", "0", 1);
+    g_h4l_inline_s1_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lInlineS1Mode());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S1", "1", 1);
+    g_h4l_inline_s1_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 1), h4lInlineS1Mode());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S1", " 2 ", 1);
+    g_h4l_inline_s1_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 2), h4lInlineS1Mode());
+
+    _ = unsetenv("MLX_SERVE_QWEN4_H4L_INLINE_S2");
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lInlineS2Mode());
+    try std.testing.expect(!h4lInlineS2Enabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", "0", 1);
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lInlineS2Mode());
+    try std.testing.expect(!h4lInlineS2Enabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", "1", 1);
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 1), h4lInlineS2Mode());
+    try std.testing.expect(h4lInlineS2Enabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", "2", 1);
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 2), h4lInlineS2Mode());
+    try std.testing.expect(h4lInlineS2Enabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", " 3 ", 1);
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 3), h4lInlineS2Mode());
+    try std.testing.expect(h4lInlineS2Enabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_INLINE_S2", "5", 1);
+    g_h4l_inline_s2_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 1), h4lInlineS2Mode());
+    try std.testing.expect(h4lInlineS2Enabled());
+}
+
+test "qwen4_hint8: h4lAsyncUnpackMode and h4lAsyncSyncDepth parse and clamp env overrides" {
+    const prev_mode_flag = g_h4l_async_unpack_flag.load(.monotonic);
+    const prev_depth_flag = g_h4l_async_sync_depth.load(.monotonic);
+    const prev_mode_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    const prev_depth_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_mode_env) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK");
+        }
+        if (prev_depth_env) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH");
+        }
+        g_h4l_async_unpack_flag.store(prev_mode_flag, .monotonic);
+        g_h4l_async_sync_depth.store(prev_depth_flag, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK");
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lAsyncUnpackMode());
+    try std.testing.expect(!h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", "0", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), h4lAsyncUnpackMode());
+    try std.testing.expect(!h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", "1", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 1), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", " 2 ", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 2), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", "3", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 3), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", " 4 ", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 4), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", "5", 1);
+    g_h4l_async_unpack_flag.store(0, .monotonic);
+    try std.testing.expectEqual(@as(u8, 5), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH");
+    g_h4l_async_sync_depth.store(0, .monotonic);
+    try std.testing.expectEqual(@as(usize, 2), h4lAsyncSyncDepth());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH", "0", 1);
+    g_h4l_async_sync_depth.store(0, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), h4lAsyncSyncDepth());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH", "4", 1);
+    g_h4l_async_sync_depth.store(0, .monotonic);
+    try std.testing.expectEqual(@as(usize, 4), h4lAsyncSyncDepth());
+
+    _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH", "16", 1);
+    g_h4l_async_sync_depth.store(0, .monotonic);
+    try std.testing.expectEqual(@as(usize, 8), h4lAsyncSyncDepth());
 }
 
 test "qwen4_hint8: hint8PrefillBm parses 32, 64, 128 and defaults to 64" {

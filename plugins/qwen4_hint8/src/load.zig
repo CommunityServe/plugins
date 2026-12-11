@@ -79,6 +79,7 @@ pub const LoadedModel = struct {
     hint4l_moe_count: u32 = 0,
 
     pub fn deinit(self: *LoadedModel) void {
+        @import("model.zig").freeCompiledDecode(self);
         cmm.freeArr(&self.embed_w);
         self.lm_head.deinit();
         if (self.draft_lm_head_q4) |*qw| qw.deinit();
@@ -377,7 +378,15 @@ const Reader = struct {
             if (self.hint4l_packed_src) |list| {
                 try list.appendSlice(self.allocator, &.{ gu_b.src_arr, gu_m_b.src_arr, dn_b.src_arr, dn_m_b.src_arr });
             }
-            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size);
+            const routed = try h8m.hint4lRouted(gu, gu_m, gu_s, dn, dn_m, dn_s, group_size, self.s);
+            if (routed.hint4l.one_exp) |ov| {
+                try self.track(ov.gu_v);
+                try self.track(ov.gum_v);
+                try self.track(ov.gus_v);
+                try self.track(ov.dn_v);
+                try self.track(ov.dnm_v);
+                try self.track(ov.dns_v);
+            }
             self.hint4l_moes += 1;
             return routed;
         }
@@ -397,8 +406,15 @@ const Reader = struct {
             try self.track(gu_s);
             try self.track(dn);
             try self.track(dn_s);
+            const routed = try h8m.hint8Routed(gu, gu_s, dn, dn_s, self.s);
+            if (routed.hint8.one_exp) |ov| {
+                try self.track(ov.gu_v);
+                try self.track(ov.gus_v);
+                try self.track(ov.dn_v);
+                try self.track(ov.dns_v);
+            }
             self.hint8_moes += 1;
-            return .{ .hint8 = .{ .gate_up_q = gu, .gate_up_s = gu_s, .down_q = dn, .down_s = dn_s } };
+            return routed;
         }
 
         var gu_nk = mlx.mlx_array_new();

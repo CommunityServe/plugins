@@ -189,6 +189,10 @@ fn configuredDflash2TreeW() u32 {
     return parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
 }
 
+pub fn dflash2SampleDraftEnabled() bool {
+    return parseEnvBoolOpt("MLX_SERVE_QWEN4_DFLASH2_SAMPLE_DRAFT") orelse true;
+}
+
 pub const NormConvention = enum { delta, folded };
 
 pub const Hint8QuantMeta = struct {
@@ -580,6 +584,7 @@ pub fn facts(c: *Config) abi.Parsed {
         p.spec = .{
             .native_stages = 1,
             .native_block = 1 + drafts,
+            .policy = if (df2_on and dflash2SampleDraftEnabled()) .{ .draft_temperature = 1.0 } else .{},
         };
     }
     return p;

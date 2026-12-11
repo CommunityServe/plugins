@@ -12,6 +12,7 @@ const load_mod = @import("load.zig");
 const model_mod = @import("model.zig");
 const mtp_mod = @import("mtp.zig");
 const hessian = @import("hessian.zig");
+const wide_reserve = @import("wide_reserve.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -69,6 +70,7 @@ pub const Served = struct {
         }
         self.mtp_slots.deinit(gpa);
         self.loaded.deinit();
+        wide_reserve.releaseAndDisarmIfLast();
     }
 };
 
@@ -134,6 +136,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
             }
         }
     }
+    wide_reserve.acquireAndArmIfEnabled();
     @import("attn.zig").prewarmIfEnabled(s);
     @import("gdn.zig").prewarmIfEnabled(s);
     @import("hint8_moe.zig").prewarmIfEnabled(s);
@@ -141,10 +144,12 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     @import("ple.zig").prewarmIfEnabled(s);
     @import("mtp.zig").prewarmIfEnabled(s);
     @import("mtp.zig").prewarmVerifyDecodeIfEnabled(&loaded, s);
+    @import("model.zig").prewarmIfEnabled(&loaded, s);
 
     const sv = gpa.create(Served) catch {
         var l = loaded;
         l.deinit();
+        wide_reserve.releaseAndDisarmIfLast();
         out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory");
         return null;
     };
@@ -279,7 +284,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no dflash2 drafter");
     if (n == 0) return .ok;
-    if (n < 2 or n > mtp_mod.max_group_lanes) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: unsupported group size");
+    if (n < 1 or n > mtp_mod.max_group_lanes) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: unsupported group size");
     if (sv.open_verify_slot) |prev_sid| {
         if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
         sv.open_verify_slot = null;

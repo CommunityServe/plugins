@@ -20,6 +20,7 @@ pub const model = @import("src/model.zig");
 pub const mtp = @import("src/mtp.zig");
 pub const dflash2 = @import("src/dflash2.zig");
 pub const passes = @import("src/passes.zig");
+pub const wide_reserve = @import("src/wide_reserve.zig");
 
 pub const version = "0.1.0";
 pub const plugin = config.plugin;
@@ -66,6 +67,7 @@ comptime {
         _ = @import("src/hint8_linear.zig");
         _ = @import("src/hint8_moe.zig");
         _ = @import("src/mtp.zig");
+        _ = wide_reserve;
     }
     _ = @import("src/gpu_tests.zig");
 }

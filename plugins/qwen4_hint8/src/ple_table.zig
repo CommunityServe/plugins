@@ -25,12 +25,27 @@ pub const MAX_HEADS: usize = 32;
 pub const MAX_NGRAM_SIZE: usize = 8;
 
 var g_ple_workers: std.atomic.Value(u8) = .init(0); // 0=unset
+var g_ple_fast_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_ple_superpage_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_ngram_offload_fast: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off('0')
 var g_ngram_cache_mb: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset
 var g_ngram_io_threads: std.atomic.Value(u8) = .init(0); // 0=unset
 var g_ngram_nocache: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_offload_init_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_ple_pool_init_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+
+pub fn pleFastEnabled() bool {
+    const cached = g_ple_fast_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_PLE_FAST")) |v| v[0] == '1' else false;
+    g_ple_fast_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+pub fn pleFastWorkers() usize {
+    if (std.c.getenv("TNX_PLE_WORKERS") != null) return pleGatherWorkers();
+    return 16;
+}
 
 pub fn pleGatherWorkers() usize {
     const cached = g_ple_workers.load(.monotonic);
@@ -671,6 +686,501 @@ pub fn totalRamBytes() u64 {
     return mem;
 }
 
+/// Persistent 16 KB page-aligned mmap slot for zero-copy MLX array wrapping across async GPU execution.
+pub const PleMmapSlot = struct {
+    mem: []align(std.heap.page_size_min) u8 = &.{},
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    cond: std.c.pthread_cond_t = .{},
+    in_use_by_gpu: bool = false,
+    dtor_fired_cur: bool = false,
+    pool_alive: bool = true,
+
+    pub fn create() !*PleMmapSlot {
+        const s = try std.heap.c_allocator.create(PleMmapSlot);
+        s.* = .{};
+        return s;
+    }
+
+    pub fn releaseFromPool(self: *PleMmapSlot) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.pool_alive = false;
+        const can_free = !self.in_use_by_gpu;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (can_free) {
+            if (self.mem.len > 0) std.posix.munmap(self.mem);
+            _ = std.c.pthread_cond_destroy(&self.cond);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    pub fn waitAndAcquire(self: *PleMmapSlot, need_bytes: usize) !void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (self.in_use_by_gpu) {
+            _ = std.c.pthread_cond_wait(&self.cond, &self.mu);
+        }
+        self.in_use_by_gpu = true;
+        self.dtor_fired_cur = false;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        if (need_bytes > self.mem.len) {
+            if (self.mem.len > 0) {
+                std.posix.munmap(self.mem);
+                self.mem = &.{};
+            }
+            const page = std.heap.pageSize();
+            const cap = std.mem.alignForward(usize, @max(need_bytes, page), page);
+            self.mem = std.posix.mmap(null, cap, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch |err| {
+                self.releaseUnused();
+                return err;
+            };
+        }
+    }
+
+    pub fn releaseUnused(self: *PleMmapSlot) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.in_use_by_gpu = false;
+        _ = std.c.pthread_cond_broadcast(&self.cond);
+        const should_destroy = !self.pool_alive;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (should_destroy) {
+            if (self.mem.len > 0) std.posix.munmap(self.mem);
+            _ = std.c.pthread_cond_destroy(&self.cond);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    pub fn releaseIfNotFired(self: *PleMmapSlot) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        const need_rel = self.in_use_by_gpu and !self.dtor_fired_cur;
+        if (need_rel) {
+            self.in_use_by_gpu = false;
+            _ = std.c.pthread_cond_broadcast(&self.cond);
+        }
+        const should_destroy = !self.pool_alive and !self.in_use_by_gpu;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (should_destroy) {
+            if (self.mem.len > 0) std.posix.munmap(self.mem);
+            _ = std.c.pthread_cond_destroy(&self.cond);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    pub fn onMlxRelease(payload: ?*anyopaque) callconv(.c) void {
+        const slot: *PleMmapSlot = @ptrCast(@alignCast(payload orelse return));
+        _ = std.c.pthread_mutex_lock(&slot.mu);
+        slot.dtor_fired_cur = true;
+        slot.in_use_by_gpu = false;
+        _ = std.c.pthread_cond_broadcast(&slot.cond);
+        const should_destroy = !slot.pool_alive;
+        _ = std.c.pthread_mutex_unlock(&slot.mu);
+        if (should_destroy) {
+            if (slot.mem.len > 0) std.posix.munmap(slot.mem);
+            _ = std.c.pthread_cond_destroy(&slot.cond);
+            _ = std.c.pthread_mutex_destroy(&slot.mu);
+            std.heap.c_allocator.destroy(slot);
+        }
+    }
+};
+
+/// Persistent 16-worker pool for fast PLE n-gram hash + BF16 row gather with ring-buffered prefetch
+/// (`PREF_DIST=16`), per-worker local `eos_dist` scan (zero cross-thread atomics), aligned `@Vector(8, u16)`
+/// row copies, and a double-buffered 16 KB-page-aligned `mmap` slot pair.
+pub const PleGatherPool = struct {
+    pub const PREF_DIST: usize = 16;
+
+    pub const Job = struct {
+        held: []const u8,
+        hash: *const NgramHash,
+        prev: [MAX_NGRAM_SIZE]u32,
+        ids: []const u32,
+        out_u16: []u16,
+        dim: usize,
+        row_bytes: usize,
+        ctx_len: usize,
+        worker_count: usize,
+        gather_ns: i64 = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    threads: []std.Thread = &.{},
+    n_threads_active: usize = 0,
+    slots: [2]*PleMmapSlot,
+    next_slot: usize = 0,
+    exec_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    work_cond: std.c.pthread_cond_t = .{},
+    done_cond: std.c.pthread_cond_t = .{},
+    shutdown: bool = false,
+    job_gen: u64 = 0,
+    workers_pending: usize = 0,
+    active_job: ?*Job = null,
+    job_storage: Job = undefined,
+
+    pub fn create(allocator: std.mem.Allocator, num_workers: usize) !*PleGatherPool {
+        const self = try allocator.create(PleGatherPool);
+        errdefer allocator.destroy(self);
+
+        const s0 = try PleMmapSlot.create();
+        errdefer s0.releaseFromPool();
+        const s1 = try PleMmapSlot.create();
+        errdefer s1.releaseFromPool();
+
+        const count = std.math.clamp(num_workers, 1, 32);
+        const threads = try allocator.alloc(std.Thread, count);
+        errdefer allocator.free(threads);
+
+        self.* = .{
+            .allocator = allocator,
+            .threads = threads,
+            .slots = .{ s0, s1 },
+        };
+
+        var made: usize = 0;
+        errdefer {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.shutdown = true;
+            _ = std.c.pthread_cond_broadcast(&self.work_cond);
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+            for (self.threads[0..made]) |th| th.join();
+            _ = std.c.pthread_cond_destroy(&self.work_cond);
+            _ = std.c.pthread_cond_destroy(&self.done_cond);
+            _ = std.c.pthread_mutex_destroy(&self.mu);
+            _ = std.c.pthread_mutex_destroy(&self.exec_mu);
+        }
+        for (self.threads, 0..) |*th, wid| {
+            th.* = std.Thread.spawn(.{}, workerMain, .{ self, wid }) catch break;
+            made += 1;
+        }
+        self.n_threads_active = made;
+        return self;
+    }
+
+    pub fn deinit(self: *PleGatherPool) void {
+        _ = std.c.pthread_mutex_lock(&self.exec_mu);
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.shutdown = true;
+        _ = std.c.pthread_cond_broadcast(&self.work_cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+        for (self.threads[0..self.n_threads_active]) |th| th.join();
+        if (self.threads.len > 0) self.allocator.free(self.threads);
+        self.threads = &.{};
+        self.n_threads_active = 0;
+        self.slots[0].releaseFromPool();
+        self.slots[1].releaseFromPool();
+        _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+        _ = std.c.pthread_cond_destroy(&self.work_cond);
+        _ = std.c.pthread_cond_destroy(&self.done_cond);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        _ = std.c.pthread_mutex_destroy(&self.exec_mu);
+        self.allocator.destroy(self);
+    }
+
+    inline fn computeTokRowsLocal(job: *const Job, tok_i: usize, last_eos: *i64, row_offs_out: []usize) void {
+        const h = job.hash;
+        const ctx_l = job.ctx_len;
+        const t = ctx_l + tok_i;
+        const tok = job.ids[tok_i];
+        const seg_pos: i64 = @as(i64, @intCast(t)) - (last_eos.* + 1);
+        const dist: usize = @intCast(@min(@max(seg_pos, 0), @as(i64, @intCast(h.ngram_size))));
+        const rb = job.row_bytes;
+        var mixed: i64 = @as(i64, tok) *% h.multipliers[0];
+        var n: usize = 2;
+        var pos: usize = 1;
+        while (n <= h.ngram_size) : (n += 1) {
+            while (pos < n) : (pos += 1) {
+                const shifted: u32 = if (dist >= pos and t >= pos)
+                    (if (t - pos < ctx_l) job.prev[t - pos] else job.ids[(t - pos) - ctx_l])
+                else
+                    h.eos;
+                mixed ^= @as(i64, shifted) *% h.multipliers[pos];
+            }
+            const h0 = (n - 2) * h.heads_per_ngram;
+            for (h0..h0 + h.heads_per_ngram) |hh| {
+                const row_id = @mod(mixed, h.vocab[hh]) + h.offsets[hh];
+                row_offs_out[hh] = @as(usize, @intCast(row_id)) * rb;
+            }
+        }
+        if (tok == h.eos) last_eos.* = @intCast(t);
+    }
+
+    inline fn prefetchRowSlice(held_ptr: [*]const u8, rb: usize, offs: []const usize) void {
+        for (offs) |off| {
+            @prefetch(held_ptr + off, .{ .rw = .read, .locality = 0, .cache = .data });
+            if (rb > 128) {
+                @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data });
+            }
+        }
+    }
+
+    inline fn copyTokenRows(held_ptr: [*]const u8, rb: usize, dim_u: usize, offs: []const usize, dst_tok_u16: []u16) void {
+        const V8 = @Vector(8, u16);
+        const can_vec16 = (dim_u >= 8 and (dim_u & 7) == 0 and (rb & 15) == 0 and
+            (@intFromPtr(dst_tok_u16.ptr) & 15) == 0 and (@intFromPtr(held_ptr) & 15) == 0);
+        if (can_vec16) {
+            const n_vec = dim_u >> 3;
+            for (offs, 0..) |src_off, hh| {
+                const src_v: [*]align(16) const V8 = @ptrCast(@alignCast(held_ptr + src_off));
+                const dst_v: [*]align(16) V8 = @ptrCast(@alignCast(dst_tok_u16.ptr + hh * dim_u));
+                for (0..n_vec) |vi| {
+                    dst_v[vi] = src_v[vi];
+                }
+            }
+        } else {
+            for (offs, 0..) |src_off, hh| {
+                const dst_bytes = std.mem.sliceAsBytes(dst_tok_u16[hh * dim_u ..][0..dim_u]);
+                @memcpy(dst_bytes, held_ptr[src_off .. src_off + rb]);
+            }
+        }
+    }
+
+    fn processWorker(job: *const Job, wid: usize) void {
+        const n_toks = job.ids.len;
+        if (wid >= job.worker_count) return;
+        const lo = (n_toks * wid) / job.worker_count;
+        const hi = (n_toks * (wid + 1)) / job.worker_count;
+        if (lo >= hi) return;
+
+        const ctx_l = job.ctx_len;
+        const h = job.hash;
+        const nh_u: usize = h.n_heads;
+        const dim_u = job.dim;
+        const rb = job.row_bytes;
+        const held_ptr = job.held.ptr;
+
+        // Per-worker local eos_dist initialization: look back up to ctx_len tokens with zero atomics.
+        var last_eos: i64 = @as(i64, @intCast(lo)) - 1;
+        for (lo..ctx_l + lo) |t_prev| {
+            const ptok = if (t_prev < ctx_l) job.prev[t_prev] else job.ids[t_prev - ctx_l];
+            if (ptok == h.eos) last_eos = @intCast(t_prev);
+        }
+
+        var ring: [PREF_DIST][MAX_HEADS]usize = undefined;
+        const count0 = @min(PREF_DIST, hi - lo);
+        for (0..count0) |ri| {
+            computeTokRowsLocal(job, lo + ri, &last_eos, ring[ri][0..nh_u]);
+            prefetchRowSlice(held_ptr, rb, ring[ri][0..nh_u]);
+        }
+
+        var tok_i: usize = lo;
+        while (tok_i < hi) : (tok_i += 1) {
+            const slot_i = (tok_i - lo) & (PREF_DIST - 1);
+            const offs = ring[slot_i][0..nh_u];
+            const base_dst = tok_i * nh_u * dim_u;
+            copyTokenRows(held_ptr, rb, dim_u, offs, job.out_u16[base_dst .. base_dst + nh_u * dim_u]);
+            const nxt_tok = tok_i + PREF_DIST;
+            if (nxt_tok < hi) {
+                computeTokRowsLocal(job, nxt_tok, &last_eos, ring[slot_i][0..nh_u]);
+                prefetchRowSlice(held_ptr, rb, ring[slot_i][0..nh_u]);
+            }
+        }
+    }
+
+    fn workerMain(self: *PleGatherPool, wid: usize) void {
+        var seen_gen: u64 = 0;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        while (true) {
+            while (!self.shutdown and (self.active_job == null or self.job_gen == seen_gen)) {
+                _ = std.c.pthread_cond_wait(&self.work_cond, &self.mu);
+            }
+            if (self.shutdown and self.active_job == null) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            }
+            const job = self.active_job.?;
+            seen_gen = self.job_gen;
+            _ = std.c.pthread_mutex_unlock(&self.mu);
+
+            processWorker(job, wid);
+
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            self.workers_pending -= 1;
+            if (self.workers_pending == 0) {
+                self.active_job = null;
+                _ = std.c.pthread_cond_signal(&self.done_cond);
+            }
+            if (self.shutdown and self.active_job == null) {
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            }
+        }
+    }
+
+    pub fn execSync(
+        self: *PleGatherPool,
+        held: []const u8,
+        hash: *const NgramHash,
+        prev: []const u32,
+        ids: []const u32,
+        out_u16: []u16,
+        dim: usize,
+    ) void {
+        if (ids.len == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.exec_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+
+        const nw = if (self.n_threads_active > 0) self.n_threads_active else 1;
+        var prev_copy: [MAX_NGRAM_SIZE]u32 = @splat(0);
+        @memcpy(prev_copy[0..prev.len], prev);
+        self.job_storage = .{
+            .held = held,
+            .hash = hash,
+            .prev = prev_copy,
+            .ids = ids,
+            .out_u16 = out_u16,
+            .dim = dim,
+            .row_bytes = dim * 2,
+            .ctx_len = hash.ngram_size - 1,
+            .worker_count = nw,
+        };
+        if (self.n_threads_active == 0) {
+            processWorker(&self.job_storage, 0);
+            return;
+        }
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.active_job = &self.job_storage;
+        self.job_gen +%= 1;
+        self.workers_pending = self.n_threads_active;
+        _ = std.c.pthread_cond_broadcast(&self.work_cond);
+        while (self.workers_pending > 0) {
+            _ = std.c.pthread_cond_wait(&self.done_cond, &self.mu);
+        }
+        self.active_job = null;
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+    }
+
+    pub fn acquireMmapSlot(self: *PleGatherPool, need_bytes: usize) !*PleMmapSlot {
+        _ = std.c.pthread_mutex_lock(&self.exec_mu);
+        errdefer _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+        const slot = self.slots[self.next_slot];
+        self.next_slot ^= 1;
+        _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+        try slot.waitAndAcquire(need_bytes);
+        return slot;
+    }
+
+    pub const AsyncHandle = struct {
+        pool: *PleGatherPool,
+        slot: *PleMmapSlot,
+        out_u16: []u16,
+        n_heads: usize,
+        dim: u32,
+        seq_len: usize,
+        waited: bool = false,
+        slot_consumed: bool = false,
+        start_ns: i64 = 0,
+        gather_ns: i64 = 0,
+
+        pub fn wait(self: *AsyncHandle) void {
+            if (self.waited) return;
+            self.waited = true;
+            if (self.pool.n_threads_active > 0) {
+                _ = std.c.pthread_mutex_lock(&self.pool.mu);
+                while (self.pool.workers_pending > 0) {
+                    _ = std.c.pthread_cond_wait(&self.pool.done_cond, &self.pool.mu);
+                }
+                self.pool.active_job = null;
+                _ = std.c.pthread_mutex_unlock(&self.pool.mu);
+            }
+            if (self.start_ns != 0) {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &ts);
+                const now = @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+                self.gather_ns = now - self.start_ns;
+            }
+            _ = std.c.pthread_mutex_unlock(&self.pool.exec_mu);
+        }
+
+        pub fn deinit(self: *AsyncHandle) void {
+            if (!self.waited) self.wait();
+            if (!self.slot_consumed) {
+                self.slot.releaseUnused();
+                self.slot_consumed = true;
+            }
+        }
+    };
+
+    pub fn submitAsync(
+        self: *PleGatherPool,
+        held: []const u8,
+        hash: *const NgramHash,
+        prev: []const u32,
+        ids: []const u32,
+        dim: u32,
+        do_timing: bool,
+    ) !AsyncHandle {
+        const nh: usize = hash.n_heads;
+        const emb_dim: usize = @as(usize, dim) * nh;
+        const n_u16: usize = ids.len * emb_dim;
+        const need_bytes: usize = n_u16 * 2;
+        const slot = try self.acquireMmapSlot(need_bytes);
+        errdefer slot.releaseUnused();
+
+        const out_u16: []u16 = @as([*]u16, @ptrCast(@alignCast(slot.mem.ptr)))[0..n_u16];
+        var t0: i64 = 0;
+        if (do_timing) {
+            var ts: std.c.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &ts);
+            t0 = @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+        }
+
+        _ = std.c.pthread_mutex_lock(&self.exec_mu);
+        const nw = if (self.n_threads_active > 0) self.n_threads_active else 1;
+        var prev_copy: [MAX_NGRAM_SIZE]u32 = @splat(0);
+        @memcpy(prev_copy[0..prev.len], prev);
+        self.job_storage = .{
+            .held = held,
+            .hash = hash,
+            .prev = prev_copy,
+            .ids = ids,
+            .out_u16 = out_u16,
+            .dim = dim,
+            .row_bytes = @as(usize, dim) * 2,
+            .ctx_len = hash.ngram_size - 1,
+            .worker_count = nw,
+        };
+        if (self.n_threads_active == 0) {
+            processWorker(&self.job_storage, 0);
+            _ = std.c.pthread_mutex_unlock(&self.exec_mu);
+            var h = AsyncHandle{
+                .pool = self,
+                .slot = slot,
+                .out_u16 = out_u16,
+                .n_heads = nh,
+                .dim = dim,
+                .seq_len = ids.len,
+                .waited = true,
+                .start_ns = t0,
+            };
+            if (do_timing) {
+                var ts: std.c.timespec = undefined;
+                _ = std.c.clock_gettime(.MONOTONIC, &ts);
+                const now = @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
+                h.gather_ns = now - t0;
+            }
+            return h;
+        }
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        self.active_job = &self.job_storage;
+        self.job_gen +%= 1;
+        self.workers_pending = self.n_threads_active;
+        _ = std.c.pthread_cond_broadcast(&self.work_cond);
+        _ = std.c.pthread_mutex_unlock(&self.mu);
+
+        return .{
+            .pool = self,
+            .slot = slot,
+            .out_u16 = out_u16,
+            .n_heads = nh,
+            .dim = dim,
+            .seq_len = ids.len,
+            .start_ns = t0,
+        };
+    }
+};
+
 /// Embedded BF16 n-gram table split across `split_ngram_parts` safetensors shard tensors.
 pub const EmbeddedBf16Table = struct {
     allocator: std.mem.Allocator,
@@ -683,6 +1193,7 @@ pub const EmbeddedBf16Table = struct {
     held_wired: bool = false,
     held_superpage: bool = false,
     offload: std.atomic.Value(?*OffloadState) = .init(null),
+    ple_pool: std.atomic.Value(?*PleGatherPool) = .init(null),
 
     pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, layer_idx: u32, num_shards: u32) !EmbeddedBf16Table {
         if (num_shards == 0 or num_shards > 1024) return error.InvalidEmbeddedPleShards;
@@ -871,12 +1382,30 @@ pub const EmbeddedBf16Table = struct {
     }
 
     pub fn unhold(self: *EmbeddedBf16Table) void {
+        self.destroyPlePool();
         if (self.held.len > 0) {
             std.posix.munmap(self.held);
             self.held = &.{};
             self.held_wired = false;
             self.held_superpage = false;
         }
+    }
+
+    pub fn ensurePlePool(self: *const EmbeddedBf16Table) !*PleGatherPool {
+        if (self.ple_pool.load(.acquire)) |p| return p;
+        _ = std.c.pthread_mutex_lock(&g_ple_pool_init_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_ple_pool_init_mu);
+        if (self.ple_pool.load(.monotonic)) |p| return p;
+        const pool = try PleGatherPool.create(self.allocator, pleFastWorkers());
+        @constCast(self).ple_pool.store(pool, .release);
+        return pool;
+    }
+
+    pub fn destroyPlePool(self: *EmbeddedBf16Table) void {
+        _ = std.c.pthread_mutex_lock(&g_ple_pool_init_mu);
+        const old = self.ple_pool.swap(null, .acq_rel);
+        _ = std.c.pthread_mutex_unlock(&g_ple_pool_init_mu);
+        if (old) |p| p.deinit();
     }
 
     /// Read all table rows once into a contiguous anonymous memory mapping (`threads` parallel preads).
@@ -1001,6 +1530,9 @@ pub const EmbeddedBf16Table = struct {
         self.held_wired = wire;
         self.held_superpage = used_superpage;
         self.disableOffload();
+        if (pleFastEnabled()) {
+            _ = self.ensurePlePool() catch {};
+        }
     }
 
     fn locate(self: *const EmbeddedBf16Table, row: u64) LocatedSlice {
@@ -1210,6 +1742,25 @@ pub const EmbeddedBf16Table = struct {
         }
     }
 
+    /// Fast persistent-pool hashed BF16 gather (`PleGatherPool` with 16 workers, `PREF_DIST=16`,
+    /// local per-worker `eos_dist` scan, and aligned 128-bit `@Vector(8, u16)` copies).
+    pub fn gatherHashedBf16Fast(
+        self: *const EmbeddedBf16Table,
+        hash: *const NgramHash,
+        prev: []const u32,
+        ids: []const u32,
+        out_u16: []u16,
+    ) !void {
+        const ctx_len: usize = hash.ngram_size - 1;
+        const d: usize = self.dim;
+        const nh: usize = hash.n_heads;
+        std.debug.assert(prev.len == ctx_len and out_u16.len == ids.len * nh * d);
+        if (self.held.len == 0) return error.PleTableNotHeld;
+        if (ids.len == 0) return;
+        const pool = try self.ensurePlePool();
+        pool.execSync(self.held, hash, prev, ids, out_u16, d);
+    }
+
     /// Fused parallel n-gram hash + BF16 row gather using mini-batch dual-cacheline prefetching.
     pub fn gatherHashedBf16Parallel(
         self: *const EmbeddedBf16Table,
@@ -1223,6 +1774,11 @@ pub const EmbeddedBf16Table = struct {
         const d: usize = self.dim;
         const nh: usize = hash.n_heads;
         std.debug.assert(prev.len == ctx_len and out_u16.len == ids.len * nh * d);
+
+        if (pleFastEnabled() and self.held.len > 0 and ids.len >= 256) {
+            try self.gatherHashedBf16Fast(hash, prev, ids, out_u16);
+            return;
+        }
 
         if (ids.len < 256 or (self.held.len == 0 and !offloadFastEnabled())) {
             const rows = try allocator.alloc(i64, ids.len * nh);
