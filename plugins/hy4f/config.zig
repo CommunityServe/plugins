@@ -1204,7 +1204,7 @@ fn attnPieces(heads: u64, rows: u64, keys: u64) u64 {
 /// heads' broadcast).
 fn foldedBytes(heads: u64, rows: u64, keys: u64, window: ?u64) u64 {
     const span = if (window) |w| sparse_rows + w else keys;
-    const n = @min(rows, @min(sparse_rows, pieceRows(heads, span + 1, attn_piece_bytes)));
+    const n: u64 = @min(rows, @min(sparse_rows, pieceRows(heads, span + 1, attn_piece_bytes)));
     const l = if (window) |w| @min(keys, w - 1 + n) else keys;
     return 6 * alloc(heads * n * (l + 1) * 4) + alloc(n * l * 4) + alloc(n * l) + alloc(heads * n * l);
 }
@@ -2317,7 +2317,7 @@ test "hy4f config: price: the selection depth's pieces exactly" {
     var cd = c.*;
     for ([_]u8{ 1, 2, 4, 8 }) |d| {
         cd.sw.sel_depth = d;
-        const live = @min(@as(u64, d) + 1, 5);
+        const live: u64 = @min(@as(u64, d) + 1, 5);
         try testing.expectEqual(selectionBytes(c, 512, seq) + (live - 2) * piece, selectionBytes(&cd, 512, seq));
     }
     // without the host's pieces: one composed piece

@@ -201,7 +201,7 @@ pub const KVCache = struct {
     /// superseded buffer in its pool.
     pub fn nextCapacity(current_cap: usize, needed: usize) usize {
         if (needed <= current_cap) return current_cap;
-        const grow_by = @min(@max(current_cap / 4, chunk_step), max_grow_tokens);
+        const grow_by: usize = @min(@max(current_cap / 4, chunk_step), max_grow_tokens);
         const target = @max(needed, current_cap + grow_by);
         return (target + chunk_step - 1) / chunk_step * chunk_step;
     }

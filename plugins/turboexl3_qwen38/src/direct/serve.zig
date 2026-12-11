@@ -164,7 +164,8 @@ fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callc
     if (q_rows < 16) return 4 * q_rows * seq * 5 / 4;
     const nb = seq / c.indexer_compress_ratio;
     const rows: u64 = if (nb == 0) q_rows else @max(16, @min(q_rows, (256 << 20) / (nb * 4)));
-    return rows * nb * 4 + q_rows * @min(nb, 512) * 4;
+    const sel_blocks: u64 = @min(nb, 512);
+    return rows * nb * 4 + q_rows * sel_blocks * 4;
 }
 
 /// The keys a batched tick reads per slot: past the gather floor, the indexer's budget and its open block.

@@ -580,9 +580,10 @@ pub fn facts(c: *Config) abi.Parsed {
     if (df2_on or draft_depth > 0) {
         const df2_tw = configuredDflash2TreeW();
         const block_d = if (df2_on) @max(@as(u32, 7), df2_tw -| 1) else if (adaptiveEnabled()) @max(draft_depth, adaptiveMaxDepth()) else draft_depth;
+        const drafts: u32 = @min(block_d, abi.max_round_tokens - 1);
         p.spec = .{
             .native_stages = 1,
-            .native_block = 1 + @as(u32, @min(block_d, abi.max_round_tokens - 1)),
+            .native_block = 1 + drafts,
             .policy = if (df2_on and dflash2SampleDraftEnabled()) .{ .draft_temperature = 1.0 } else .{},
         };
     }
@@ -682,6 +683,34 @@ test "qwen4_hint8: parses hint4l_quant metadata block" {
     try std.testing.expectEqual(@as(u32, 256), c.hint8.block_size);
     try std.testing.expectEqual(@as(u32, 256), c.hint8.hadamard);
     try std.testing.expect(facts(&c).caps.batches_decode);
+}
+
+test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 31, 32 and 32" {
+    const sample =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}}
+    ;
+    var c: Config = .{};
+    try parseInto(&c, null, sample, true);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", "/nonexistent/dflash2", 1));
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
+    // The width is clamped to max_round_tokens (32); the block is the root plus at most 31 drafts.
+    const Case = struct { tree_w: [*:0]const u8, block: u32 };
+    for ([_]Case{ .{ .tree_w = "31", .block = 31 }, .{ .tree_w = "32", .block = 32 }, .{ .tree_w = "33", .block = 32 } }) |case| {
+        try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", case.tree_w, 1));
+        const p = facts(&c);
+        try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
+        try std.testing.expectEqual(case.block, p.spec.native_block);
+    }
 }
 
 test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the loader would decode wrongly" {

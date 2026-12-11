@@ -57,7 +57,8 @@ pub fn dumpTap(gpa: std.mem.Allocator, tap: *dsv.StreamTap, dir: []const u8, seq
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     try line.writer.print("{{\"seq\":{d},\"file\":\"{s}\",\"ablated\":{},\"prompt_tokens\":{d},\"rows\":{d},\"tail_ids\":[", .{ seq, name, ablated, ids.len, shape[1] });
-    const tail = ids[ids.len - @min(ids.len, 8) ..];
+    const tail_n: usize = @min(ids.len, 8);
+    const tail = ids[ids.len - tail_n ..];
     for (tail, 0..) |t, i| try line.writer.print("{s}{d}", .{ if (i == 0) "" else ",", t });
     try line.writer.writeAll("]}\n");
     var idx = d.openFile(io, "index.jsonl", .{ .mode = .write_only }) catch |e| switch (e) {

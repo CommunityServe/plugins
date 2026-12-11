@@ -86,12 +86,12 @@ pub fn setHistory(cops: *const abi.CacheOps, cache: abi.Handle, prev: []const u3
         all[n] = x;
         n += 1;
     }
-    const tail_n = @min(ids.len, 2);
+    const tail_n: usize = @min(ids.len, 2);
     for (ids[ids.len - tail_n ..]) |x| {
         all[n] = x;
         n += 1;
     }
-    const keep = @min(n, 2);
+    const keep: usize = @min(n, 2);
     var row: [3]f32 = .{ @floatFromInt(keep), 0, 0 };
     for (0..keep) |i| row[3 - keep + i] = @floatFromInt(all[n - keep + i]);
     const shape = [_]c_int{ 1, 3 };

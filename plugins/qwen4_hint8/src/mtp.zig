@@ -6971,7 +6971,7 @@ fn openRound(
 
     var tree: TreeSpec = undefined;
     if (use_tree) {
-        const max_levels = @min(@as(u32, 8), @min(cap, depth));
+        const max_levels: u32 = @min(@as(u32, 8), @min(cap, depth));
         const widths = configuredTreeWidths();
         if (max_levels >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
             const rd: c_int = @intCast(c.rotaryDims());

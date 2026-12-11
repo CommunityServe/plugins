@@ -269,7 +269,7 @@ fn nextDecides(d: *const dsv41.DsparkDraft, drafted: usize, accepted: usize, nex
 }
 
 fn write(out: *abi.ForwardOut, r: *const dsv41.DsparkRound, rows: usize, position: usize) void {
-    const n = @min(r.tokens.len, abi.max_round_tokens);
+    const n: usize = @min(r.tokens.len, abi.max_round_tokens);
     out.round.n = @intCast(n);
     out.round.accepted = r.accepted;
     out.round.next_token = r.next_token;

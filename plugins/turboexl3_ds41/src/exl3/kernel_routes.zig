@@ -707,7 +707,7 @@ pub fn IndexTopk(comptime G: type) type {
             const n: u64 = @intCast(sh.d[1]);
             std.debug.assert(!(rows < 1));
             std.debug.assert(!(n < 1));
-            const k = @min(index_topk, n);
+            const k: u64 = @min(index_topk, n);
             var vars: Vars = .initFill(0);
             vars.set(.rows, rows);
             vars.set(.ncomp, n);

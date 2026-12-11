@@ -160,7 +160,7 @@ pub const RfTensor = struct { w: Array, s: Array };
 
 fn factsOf(a: Array, shape_buf: *[4]i64) hint8_rf.Facts {
     const sh = mlx.getShape(a);
-    const n = @min(sh.len, shape_buf.len);
+    const n: usize = @min(sh.len, shape_buf.len);
     for (sh[0..n], shape_buf[0..n]) |d, *o| o.* = d;
     const dt = mlx.mlx_array_dtype(a);
     return .{ .int8 = dt == .int8, .float32 = dt == .float32, .shape = shape_buf[0..n] };

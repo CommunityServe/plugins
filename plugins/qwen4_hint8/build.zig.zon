@@ -6,10 +6,10 @@
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/2efcfe1a80dbe474148b5a6e9924089043e127fb.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxJV0VADjfD_9OVpOy-gcdz7Q_c8j9_qi31GkdhCC",
+            .url = "https://github.com/davidtai/turbonax/archive/31aa2cae85432e484ebe5cc91cc5aa5fbeb4fba8.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxFuBZQAlrRud_6UKZRglOB20K8nJJaOFQ2P2Yr92",
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "load_env.sh" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "load_env.sh" },
 }

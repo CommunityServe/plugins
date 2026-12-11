@@ -115,7 +115,7 @@ pub fn recordDraft(i: u1, build_ns: u64, wait_ns: u64, before: [2]u64, after: [2
 pub fn tailRecord(layer: u32, ids: []const u16, n: u32, k: u32) void {
     if (comptime !enabled) return;
     if (phase != .prompt or layer >= max_layers or n == 0) return;
-    const r = @min(n, tail_rows);
+    const r: u32 = @min(n, tail_rows);
     tail[layer] = .empty;
     for (ids[(n - r) * k .. n * k]) |e| {
         if (e < max_experts) tail[layer].set(e);

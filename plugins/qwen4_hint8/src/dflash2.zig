@@ -2545,8 +2545,8 @@ pub const Dflash2State = struct {
     ) !TreeResult {
         const s = w.s;
         const cfg = &w.config;
-        const target_w = @min(@max(tree_w, 1), max_block_size);
-        const eff_drafts = @min(@min(maxDraftTokens(cfg.draftCount()), max_depth), target_w -| 1);
+        const target_w: usize = @min(@max(tree_w, 1), max_block_size);
+        const eff_drafts: usize = @min(@min(maxDraftTokens(cfg.draftCount()), max_depth), target_w -| 1);
         if (eff_drafts == 0 or target_w <= 1) {
             var res: TreeResult = .{ .len = 1 };
             res.tokens[0] = anchor_token;

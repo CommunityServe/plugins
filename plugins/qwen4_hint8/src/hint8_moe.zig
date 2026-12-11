@@ -484,7 +484,7 @@ pub fn h4lI8CacheMinM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_mm std.fmt.parseInt(c_int, sp, 10) catch 17;
     } else 17;
-    const norm = @max(@as(c_int, 1), val);
+    const norm: c_int = @max(@as(c_int, 1), val);
     g_h4l_i8_cache_min_m.store(norm, .monotonic);
     return norm;
 }
@@ -772,7 +772,7 @@ pub fn warmHint4lI8Cache(routed: []const *RoutedExperts, c: *const cfg_mod.Confi
         var ts1: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.MONOTONIC, &ts1);
         const t1_ms = @as(i64, @intCast(ts1.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts1.nsec)), 1_000_000);
-        const elapsed_ms = @max(@as(i64, 0), t1_ms - t0_ms);
+        const elapsed_ms: i64 = @max(@as(i64, 0), t1_ms - t0_ms);
         const gib = @as(f64, @floatFromInt(total_bytes)) / (1024.0 * 1024.0 * 1024.0);
         if (converted_layers > 0) {
             const reclaimed_gib = @as(f64, @floatFromInt(reclaimed_bytes)) / (1024.0 * 1024.0 * 1024.0);
@@ -836,7 +836,7 @@ fn moePrefillChunk() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_c std.fmt.parseInt(c_int, sp, 10) catch 0;
     } else 0;
-    const norm = @max(@as(c_int, 0), val);
+    const norm: c_int = @max(@as(c_int, 0), val);
     g_moe_prefill_chunk.store(norm, .monotonic);
     return norm;
 }
@@ -848,7 +848,7 @@ fn unpackPrefillMinM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_p std.fmt.parseInt(c_int, sp, 10) catch 4096;
     } else 4096;
-    const norm = @max(@as(c_int, 0), val);
+    const norm: c_int = @max(@as(c_int, 0), val);
     g_h4l_unpack_min_m.store(norm, .monotonic);
     return norm;
 }
@@ -932,7 +932,7 @@ pub fn groupedMinM() c_int {
         (if (v[0] == '1') 3 else 4)
     else
         4;
-    const norm = @max(@as(c_int, 1), val);
+    const norm: c_int = @max(@as(c_int, 1), val);
     g_moe_grouped_min_m.store(norm, .monotonic);
     return norm;
 }

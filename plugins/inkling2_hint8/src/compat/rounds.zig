@@ -122,7 +122,7 @@ pub const CopyStats = struct {
 /// The copy round that pays most, of a copy `len` tokens long that agreed `suffix` tokens back, under `costs`.
 pub fn copyChoice(copy: *const CopyStats, suffix: u32, len: usize, costs: *const Costs) Choice {
     var p: [MAX_DRAFTS]f32 = undefined;
-    const n = @min(len, MAX_DRAFTS);
+    const n: usize = @min(len, MAX_DRAFTS);
     @memset(p[0..n], copy.probability(suffix));
     return chooseRows(p[0..n], costs);
 }
@@ -161,7 +161,7 @@ pub const Acceptance = struct {
 
     /// A round that verified `drafts` drafts and kept the first `accepted`: it tested them and the first one refused.
     pub fn observe(self: *Acceptance, drafts: u32, accepted: u32) void {
-        const tested = @min(drafts, accepted + 1, MAX_DRAFTS);
+        const tested: u32 = @min(drafts, accepted + 1, MAX_DRAFTS);
         const kept = @min(accepted, tested);
         for (self.hit[0..tested], self.tries[0..tested], 0..) |*h, *t, k| {
             h.* = h.* * KEEP + @as(f32, if (k < kept) 1 else 0);
@@ -291,7 +291,7 @@ pub const Controller = struct {
     /// The drafted round that pays most, of at most `cap` drafts; one row = a plain step pays more.
     pub fn drafted(c: *const Controller, cap: u32) Choice {
         var p: [MAX_DRAFTS]f32 = undefined;
-        const n = @min(cap, c.ladder.block, MAX_DRAFTS);
+        const n: u32 = @min(cap, c.ladder.block, MAX_DRAFTS);
         c.acc.fill(p[0..n]);
         return chooseRows(p[0..n], &c.ladder.draftCosts());
     }
