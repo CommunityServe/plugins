@@ -28,6 +28,8 @@ pub const Config = struct {
     rope_original_max: u32,
     rope_beta_fast: f32,
     rope_beta_slow: f32,
+    /// The resolved rope_scaling kind ("yarn"/"deepseek_yarn") when YaRN is enabled, null otherwise.
+    yarn_kind: ?[]const u8,
 
     q_lora_rank: u32,
     o_groups: u32,
@@ -192,6 +194,8 @@ const Raw = struct {
         original_max_position_embeddings: u32 = 0,
         beta_fast: f32 = 32,
         beta_slow: f32 = 1,
+        type: ?[]const u8 = null,
+        rope_type: ?[]const u8 = null,
     } = null,
 
     q_lora_rank: u32 = 0,
@@ -396,6 +400,15 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         return abi.Verdict.refuse(.failed, "ernie55: out of memory");
     };
     const rs = r.rope_scaling;
+    // The reference enables YaRN only for rope_scaling.type == "yarn" (or "deepseek_yarn");
+    // a factor without the type key is plain rope.
+    const scaling_kind = if (rs) |x| (x.type orelse x.rope_type) else null;
+    const yarn_kind: ?[]const u8 = if (scaling_kind) |k| blk: {
+        if (std.mem.eql(u8, k, "yarn") or std.mem.eql(u8, k, "deepseek_yarn")) break :blk k;
+        if (std.mem.eql(u8, k, "default")) break :blk null;
+        return abi.Verdict.refuse(.failed, "ernie55: unsupported rope_scaling type");
+    } else null;
+    const yarn_on = yarn_kind != null;
     cfg.* = .{
         .vocab_size = r.vocab_size,
         .hidden_size = r.hidden_size,
@@ -407,10 +420,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .rope_theta = r.rope_theta,
         .compress_rope_theta = r.compress_rope_theta,
         .max_position_embeddings = r.max_position_embeddings,
-        .rope_factor = if (rs) |x| x.factor else 1,
-        .rope_original_max = if (rs) |x| x.original_max_position_embeddings else 0,
-        .rope_beta_fast = if (rs) |x| x.beta_fast else 32,
-        .rope_beta_slow = if (rs) |x| x.beta_slow else 1,
+        .rope_factor = if (yarn_on) rs.?.factor else 1,
+        .rope_original_max = if (yarn_on) rs.?.original_max_position_embeddings else 0,
+        .rope_beta_fast = if (yarn_on) rs.?.beta_fast else 32,
+        .rope_beta_slow = if (yarn_on) rs.?.beta_slow else 1,
+        .yarn_kind = yarn_kind,
         .q_lora_rank = r.q_lora_rank,
         .o_groups = r.o_groups,
         .o_lora_rank = r.o_lora_rank,
@@ -514,6 +528,34 @@ test "ernie55 config: the real shape parses; per-layer kinds come from compress_
 
 test {
     _ = @import("policy.zig");
+}
+
+test "ernie55 config: rope_scaling gates YaRN on the type key" {
+    const base =
+        "{\"model_type\":\"ernie5_5_moe\",\"vocab_size\":64,\"hidden_size\":32,\"intermediate_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"head_dim\":16,\"q_lora_rank\":16,\"o_groups\":2,\"o_lora_rank\":8,\"sliding_window\":8,\"compress_ratios\":[128,-2],\"hc_mult\":4,\"hc_sinkhorn_iters\":2,\"moe_intermediate_size\":16,\"moe_latent_size\":8,\"n_routed_experts\":8,\"n_shared_experts\":1,\"num_experts_per_tok\":2,\"hybrid_mla_num_attention_heads\":4,\"hybrid_mla_kv_lora_rank\":8,\"hybrid_mla_qk_nope_head_dim\":8,\"hybrid_mla_qk_rope_head_dim\":8,\"hybrid_mla_v_head_dim\":16,\"index_n_heads\":4,\"index_head_dim\":8,\"index_topk\":4,\"rope_theta\":10000,\"compress_rope_theta\":10000,\"max_position_embeddings\":1024,\"eos_token_id\":2}"
+    ;
+    const with_ys = base[0..base.len - 1] ++ ",\"rope_scaling\":{\"factor\":16,\"original_max_position_embeddings\":65536,\"beta_fast\":32,\"beta_slow\":1,\"type\":\"yarn\"}}";
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(with_ys, true, &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expectEqualStrings("yarn", c.yarn_kind.?);
+    try testing.expectEqual(@as(f32, 16), c.rope_factor);
+    try testing.expectEqual(@as(u32, 65536), c.rope_original_max);
+    // factor without the type key is plain rope
+    const no_type = base[0..base.len - 1] ++ ",\"rope_scaling\":{\"factor\":16,\"original_max_position_embeddings\":65536,\"beta_fast\":32,\"beta_slow\":1}}";
+    var p2: abi.Parsed = .{};
+    try testing.expect(parseJson(no_type, true, &p2).isOk());
+    defer freeParsed(&p2);
+    const c2 = of(&p2);
+    try testing.expect(c2.yarn_kind == null);
+    try testing.expectEqual(@as(f32, 1), c2.rope_factor);
+    try testing.expectEqual(@as(u32, 0), c2.rope_original_max);
+    // an unsupported type is refused
+    const bad = base[0..base.len - 1] ++ ",\"rope_scaling\":{\"factor\":16,\"original_max_position_embeddings\":65536,\"type\":\"linear\"}}";
+    var p3: abi.Parsed = .{};
+    try testing.expect(!parseJson(bad, true, &p3).isOk());
+    try testing.expect(p3.private == null);
 }
 
 test "ernie55 config: malformed shapes are refused (ratios, tied embeddings, dspark targets)" {

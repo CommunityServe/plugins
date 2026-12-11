@@ -343,6 +343,9 @@ pub fn load(cfg: config_mod.Config, src: anytype, stream: c.mlx_stream) !Model {
     var dg = ops.Graph.init(stream);
     defer dg.deinit();
     var buf: [256]u8 = undefined;
+    // Always built: with plain rope cfg zeroes factor/orig_max and rope.zig's correction is
+    // the identity at orig_max == 0 (the external-freqs path matches the toy oracle bit-close;
+    // MLX's internal-base fast_rope path diverges past the parity gate).
     const yarn: ?rope_mod.Yarn = .{ .factor = cfg.rope_factor, .orig_max = cfg.rope_original_max, .beta_fast = cfg.rope_beta_fast, .beta_slow = cfg.rope_beta_slow };
 
     var m: Model = .{

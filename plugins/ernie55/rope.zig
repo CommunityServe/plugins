@@ -78,7 +78,7 @@ fn fill(base: f32, dims: u32, head_dim: u32, yarn: ?Yarn, freq_scale: u32, inver
         const e: f64 = @as(f64, @floatFromInt(2 * j)) / d;
         v.* = 1.0 / std.math.pow(f64, b, e);
     }
-    if (yarn) |y| {
+    if (yarn) |y| if (y.orig_max != 0) {
         const orig: f64 = @floatFromInt(y.orig_max);
         const corr = struct {
             fn f(base_: f64, dims_: f64, orig_: f64, n: f64) f64 {
@@ -96,7 +96,7 @@ fn fill(base: f32, dims: u32, head_dim: u32, yarn: ?Yarn, freq_scale: u32, inver
             const smooth = 1.0 - std.math.clamp(ramp, 0.0, 1.0);
             v.* = v.* / factor * (1.0 - smooth) + v.* * smooth;
         }
-    }
+    };
     const nope_pairs = (head_dim - dims) / 2;
     for (out, 0..) |*o, j| {
         if (j < nope_pairs) {
