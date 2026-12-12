@@ -1,5 +1,5 @@
 //! The Metal tests of the directional ablation's write sites (`dsv41_model.ablate`, `ablateExpanded`,
-//! `ablateEngramValue`): run under `zig build gpu-test` (rooted at `gpu_test.zig`).
+//! `ablateValueWith`): run under `zig build gpu-test` (rooted at `gpu_test.zig`).
 const std = @import("std");
 const mlx = @import("sushi/mlx.zig");
 const sc_mod = @import("sushi/dsv41/dsv41_scope.zig");
@@ -99,6 +99,22 @@ test "sushi_ds41 gpu: the Engram ablation leaves the gate's keys and clears the 
     const before = maxAbs(try along(&sc, try sc.slice(kv, -1, HC * D, (HC + 1) * D), r));
     const after = maxAbs(try along(&sc, try sc.slice(out, -1, HC * D, (HC + 1) * D), r));
     try testing.expect(before > 0.1 and after < before / 10);
+}
+
+test "sushi_ds41 gpu: fused Engram value ablation matches the projected bf16 write on a partial span" {
+    try skipNoGpu();
+    const kernels = @import("sushi/dsv41/dsv41_kernels.zig");
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const ab = try armed(&sc, 0.5);
+    const x = try sc.astype(try randn(&sc, &.{ 33, HC, D }, 40), .bfloat16);
+    const kv = try sc.astype(try randn(&sc, &.{ 33, (HC + 1) * D }, 41), .bfloat16);
+    const qk = try randn(&sc, &.{ HC, D }, 42);
+    const v = try sc.slice(kv, -1, HC * D, (HC + 1) * D);
+    const proj = try sc.mul(try sc.matmul(try sc.astype(v, .float32), ab.col), ab.s);
+    const want = try kernels.engramGate(&sc, x, try dsv.ablateValueWith(&sc, ab, kv, HC * D), qk, 1e-6);
+    const got = try kernels.engramGateWith(&sc, x, kv, qk, 1e-6, .{ .dir = ab.r, .projection = proj });
+    try testing.expectEqualSlices(f32, try sc_mod.hostF32(try sc.astype(want, .float32)), try sc_mod.hostF32(try sc.astype(got, .float32)));
 }
 
 test "sushi_ds41 gpu: the stream tap keeps the hc mean of each pass's last rows and frees them on clear" {

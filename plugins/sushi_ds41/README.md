@@ -17,8 +17,14 @@ Needs an mlx-serve with the native drafter round (`NativeDrafter.step`, `verify`
 The slice is sushi ec2f5a29 (main, past v1.4.1; NOTICE). The numbers below were measured on the slice of sushi 3fc47d8a
 and later ones. Against the cc1981df slice, ec2f5a29 measured prefill +1.5-2.4% (8k-64k) and decode +1.2-4.6% on an
 M5 Ultra, output byte-identical (https://github.com/CommunityServe/plugins/pull/28). This repo's edits to the slice are `patches/index-nax.patch`,
-`patches/prefill-pipeline.patch`, `patches/shared-expert-ane.patch`, `patches/stream-ablation.patch` and
-`patches/tensor-parallel.patch`, applied in that order by `scripts/sync-sushi.sh`.
+`patches/prefill-pipeline.patch`, `patches/shared-expert-ane.patch`, `patches/stream-ablation.patch`,
+`patches/tensor-parallel.patch` and `patches/wide-prefill.patch`, applied in that order by `scripts/sync-sushi.sh`.
+The last patch also preserves the plugin’s existing `SUSHI_DS41_PREFILL_TOP_K` setting on sync.
+
+The wide-prefill patch ports the Metal attention, FP4 indexer, router, HC expand, Engram and EXL3 kernels from
+sushi 45ccca64 to the MLX path. On supported layouts, `SUSHI_EXL3_INT8_PREFILL=1` enables dense INT8 prefill
+and `SUSHI_EXL3_INT8_MOE=1` enables routed INT8 prefill. Both default off and change intermediate precision.
+The measurements below predate this patch.
 
 Measured on M4 Max 128 GB, Sushi-STQ-1.75bpw, greedy:
 
@@ -87,7 +93,7 @@ DSpark on or off.
   each attention output, each FFN output (in the fused decode kernel's expanded stream through its component formula)
   and each Engram value. Armed per call on `forward`, `NativeDrafter.step` and `verify`; a request without one runs
   the graphs unchanged. An armed request does not take the slice's decode fold of the hyper-connection expand, so its
-  FFN output is ablated before the expand. The slice edit is `patches/stream-ablation.patch` (applied last).
+  FFN output is ablated before the expand. The slice edit is `patches/stream-ablation.patch` (applied before the tensor-parallel and wide-prefill patches).
 - Tensor parallel across Macs, off by default (`SUSHI_DS41_TP=jaccl|ring`, `src/tp.zig`, `patches/tensor-parallel.patch`):
   rank 0 serves and every other rank replays its model calls. Each rank loads its own pack, cut by
   `scripts/stq-tp-split.py <pack> <dst> <rank> <size>` in whole grains (attention output groups, 128-wide expert

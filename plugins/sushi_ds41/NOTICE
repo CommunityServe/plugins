@@ -3,3 +3,4 @@ sushi-ds41 vendors a slice of sushi (MIT, Theinruj Toranavikrai and David Dalcu)
 model.zig, transformer.zig, status.zig, scheduler.zig, test_models.zig, tokenizer.zig, dflash.zig, model_load.zig,
 pair_major_pack_test.zig, dsv41/transient_peak.zig and dsv41/repack.zig there are this repo's own cut edges. It is built against the mlx-serve plugin kit.
 The sync then applies this repo's edits to the copy: patches/*.patch.
+patches/wide-prefill.patch adapts Metal and Zig code from beamivalice/sushi commit 45ccca644bbda5a9c71f39bb0514855fe1ae978f to the pinned MLX implementation.
