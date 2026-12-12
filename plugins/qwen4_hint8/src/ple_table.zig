@@ -121,6 +121,10 @@ pub const RowFormat = enum {
 fn sha256Hex(bytes: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return hexOf(digest);
+}
+
+fn hexOf(digest: [32]u8) [64]u8 {
     const hex = "0123456789abcdef";
     var out: [64]u8 = undefined;
     for (digest, 0..) |byte, i| {
@@ -861,20 +865,124 @@ pub fn resolveResidentMode(raw: ?[]const u8, format: RowFormat) !ResidentSetting
     return .{ .mode = mode, .from_env = true };
 }
 
-/// The bytes of a pack's safetensors that `residentBytes` (serve.zig) leaves out of the resident weights: the vision
-/// tower, and the n-gram table unless it is held in memory. A BF16 table keeps the earlier fixed 44 GiB (its 40.96 GB
-/// plus the vision tower) whatever the mode. A HINT4L or HINT4XL table leaves out the same vision share, plus the table itself only
-/// when it stays on disk (`off`); held resident (its default), it is part of what the planner must see.
-pub fn nonResidentPackBytes(format: RowFormat, mode: ResidentMode, table_rows: u64) u64 {
+/// The resident weight bytes `residentBytes` (serve.zig) reports for a pack whose safetensors total `shards` bytes: the
+/// total less the vision tower and, unless held in memory, the n-gram table. A BF16 table keeps the earlier rule, the total
+/// less a fixed 44 GiB (its 40.96 GB plus the vision tower) whatever the mode. A HINT4L or HINT4XL table in the pack leaves
+/// out the same vision share, and the table only when it stays on disk (`off`). A table in its own directory
+/// (`external`, resolveTableDir) is not in `shards`, so it is added when held.
+pub fn residentPackBytes(shards: u64, format: RowFormat, mode: ResidentMode, table_rows: u64, external: bool) u64 {
     const bf16_table_and_vision: u64 = 44 * 1024 * 1024 * 1024;
+    const held = mode != .off;
     return switch (format) {
-        .bf16 => bf16_table_and_vision,
+        .bf16 => if (shards > bf16_table_and_vision) shards - bf16_table_and_vision else shards,
         .hint4l_g16_b128f, .hint4xl_g16m8_b128f => blk: {
             const vision = bf16_table_and_vision -| table_rows *| RowFormat.bf16.rowBytes(RowFormat.hint4l_row_width);
             const table = table_rows *| format.rowBytes(RowFormat.hint4l_row_width);
-            break :blk vision + if (mode == .off) table else 0;
+            if (external) break :blk (shards -| vision) +| (if (held) table else 0);
+            const cap = vision + if (held) 0 else table;
+            break :blk if (shards > cap) shards - cap else shards;
         },
     };
+}
+
+/// A pack's `ple_ngram_table` block (config.zig): the n-gram table lives in its own directory (and HF repo), not in the
+/// pack. `dir` is the directory's name, looked for next to the pack; `sha256` the digest of the table's
+/// `ple_ngram_table.json`, which names its format and files.
+pub const ExternalTable = struct {
+    present: bool = false,
+    repo_buf: [128]u8 = undefined,
+    repo_len: usize = 0,
+    dir_buf: [128]u8 = undefined,
+    dir_len: usize = 0,
+    sha256: [64]u8 = undefined,
+
+    pub fn repo(self: *const ExternalTable) []const u8 {
+        return self.repo_buf[0..self.repo_len];
+    }
+
+    pub fn dir(self: *const ExternalTable) []const u8 {
+        return self.dir_buf[0..self.dir_len];
+    }
+};
+
+/// The file a table directory carries: its format (the `ple_ngram_quant` marker), rows, shards and files.
+pub const table_manifest = "ple_ngram_table.json";
+
+pub const TableKind = enum {
+    /// MLX_SERVE_QWEN4_NGRAM_TABLE named the directory.
+    env,
+    /// The pack holds the shard tensors itself (every pack before the table had its own repo).
+    in_pack,
+    /// The directory the pack's `ple_ngram_table` names, next to the pack.
+    sibling,
+};
+
+pub const TableLocation = struct { kind: TableKind, dir: []const u8 };
+
+/// The one owner of where the PLE n-gram table's files are. In order: `env_dir` (MLX_SERVE_QWEN4_NGRAM_TABLE), the pack
+/// itself when its index names the shard tensors, then `<the pack's parent>/<ext.dir>` when the pack names an external
+/// table. `buf` holds a sibling path. None: error.NgramTableNotFound (load.zig logs the repo to download and both ways to
+/// point at it).
+pub fn resolveTableDir(allocator: std.mem.Allocator, buf: []u8, model_dir: []const u8, env_dir: ?[]const u8, ext: *const ExternalTable) !TableLocation {
+    if (env_dir) |d| if (d.len > 0) return .{ .kind = .env, .dir = d };
+    if (try packHasShards(allocator, model_dir)) return .{ .kind = .in_pack, .dir = model_dir };
+    if (!ext.present) return error.NgramTableNotFound;
+    var end = model_dir.len;
+    while (end > 1 and model_dir[end - 1] == '/') end -= 1;
+    const parent = if (std.mem.lastIndexOfScalar(u8, model_dir[0..end], '/')) |i| (if (i == 0) "/" else model_dir[0..i]) else ".";
+    const sib = try std.fmt.bufPrint(buf, "{s}/{s}", .{ parent, ext.dir() });
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var d = std.Io.Dir.cwd().openDir(io, sib, .{}) catch return error.NgramTableNotFound;
+    d.close(io);
+    return .{ .kind = .sibling, .dir = sib };
+}
+
+fn packHasShards(allocator: std.mem.Allocator, model_dir: []const u8) !bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
+    defer dir.close(io);
+    const idx = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024));
+    defer allocator.free(idx);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSafetensorsIndex;
+    const wm = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
+    if (wm != .object) return error.InvalidSafetensorsIndex;
+    var it = wm.object.iterator();
+    while (it.next()) |e| if (embeddedShardName(e.key_ptr.*) != null) return true;
+    return false;
+}
+
+/// Check a table directory outside the pack (`loc.kind` env or sibling) against what the pack expects: its
+/// `ple_ngram_table.json` names the pack's row format (format, row bytes, table digest), and, when the pack names a
+/// table, the file's sha256 is the pack's `ple_ngram_table.sha256`. A table in the pack is the pack's own: no check.
+pub fn checkTableDir(allocator: std.mem.Allocator, loc: TableLocation, format: RowFormat, ext: *const ExternalTable) !void {
+    if (loc.kind == .in_pack) return;
+    if (format == .bf16) return error.NgramTableFormatMismatch; // only a quantized table lives outside a pack
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, loc.dir, .{}) catch return error.NgramTableNotFound;
+    defer dir.close(io);
+    const bytes = dir.readFileAlloc(io, table_manifest, allocator, .limited(1024 * 1024)) catch return error.NgramTableNotFound;
+    defer allocator.free(bytes);
+    if (ext.present) {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const hex = hexOf(digest);
+        if (!std.mem.eql(u8, &hex, &ext.sha256)) return error.NgramTableShaMismatch;
+    }
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return error.NgramTableFormatMismatch;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.NgramTableFormatMismatch;
+    const fv = parsed.value.object.get("format") orelse return error.NgramTableFormatMismatch;
+    if (fv != .object) return error.NgramTableFormatMismatch;
+    const name = fv.object.get("format") orelse return error.NgramTableFormatMismatch;
+    const lut_sha = fv.object.get("lut_sha256") orelse return error.NgramTableFormatMismatch;
+    const rb = fv.object.get("row_bytes") orelse return error.NgramTableFormatMismatch;
+    const want_lut = format.lutSha256Hex();
+    if (name != .string or !std.mem.eql(u8, name.string, format.markerFormat().?) or
+        lut_sha != .string or !std.mem.eql(u8, lut_sha.string, &want_lut) or
+        rb != .integer or rb.integer != @as(i64, @intCast(format.rowBytes(RowFormat.hint4l_row_width))))
+        return error.NgramTableFormatMismatch;
 }
 
 pub fn residentFits(other_bytes: u64, table_bytes: u64, total_ram: u64) bool {
@@ -2306,20 +2414,114 @@ test "qwen4_hint8: resolveResidentMode: unset is offload for a BF16 table and re
     try std.testing.expect(!residentFits(0, 1024, 0));
 }
 
-test "qwen4_hint8: nonResidentPackBytes: BF16 keeps 44 GiB; a HINT4L or HINT4XL table is billed when held and left out when offloaded" {
+test "qwen4_hint8: residentPackBytes: BF16 keeps the 44 GiB rule; a quantized table is billed when held, in the pack or in its own directory" {
     const t = std.testing;
     // Qwen4-35B-A3B's table: the hash's row count is the 160,003,584 rows of the released shards.
     const h = try NgramHash.init(248320, 3, 8, 10_000_000, 512, 1234, 0, 248044);
     try t.expectEqual(@as(u64, 160_003_584), h.total_rows);
-    const gib44: u64 = 44 * 1024 * 1024 * 1024;
-    for ([_]ResidentMode{ .off, .auto, .wired }) |m| try t.expectEqual(gib44, nonResidentPackBytes(.bf16, m, h.total_rows));
-    const vision: u64 = gib44 - 160_003_584 * 256; // 6,283,722,752 B beside the 40,960,917,504 B BF16 table
-    try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .auto, h.total_rows));
-    try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .wired, h.total_rows));
-    try t.expectEqual(vision + 160_003_584 * 72, nonResidentPackBytes(.hint4l_g16_b128f, .off, h.total_rows));
-    try t.expectEqual(vision, nonResidentPackBytes(.hint4xl_g16m8_b128f, .auto, h.total_rows));
-    try t.expectEqual(vision, nonResidentPackBytes(.hint4xl_g16m8_b128f, .wired, h.total_rows));
-    try t.expectEqual(vision + 160_003_584 * 76, nonResidentPackBytes(.hint4xl_g16m8_b128f, .off, h.total_rows));
+    const gib: u64 = 1024 * 1024 * 1024;
+    const shards: u64 = 100 * gib;
+    for ([_]ResidentMode{ .off, .auto, .wired }) |m| try t.expectEqual(shards - 44 * gib, residentPackBytes(shards, .bf16, m, h.total_rows, false));
+    const vision: u64 = 44 * gib - 160_003_584 * 256; // 6,283,722,752 B beside the 40,960,917,504 B BF16 table
+    for ([_]struct { RowFormat, u64 }{ .{ .hint4l_g16_b128f, 72 }, .{ .hint4xl_g16m8_b128f, 76 } }) |fb| {
+        const table = 160_003_584 * fb[1];
+        // In the pack: the table is part of `shards`; it leaves only when it stays on disk.
+        try t.expectEqual(shards - vision, residentPackBytes(shards, fb[0], .auto, h.total_rows, false));
+        try t.expectEqual(shards - vision, residentPackBytes(shards, fb[0], .wired, h.total_rows, false));
+        try t.expectEqual(shards - vision - table, residentPackBytes(shards, fb[0], .off, h.total_rows, false));
+        // In its own directory: not part of `shards`; it is added when held.
+        try t.expectEqual(shards - vision + table, residentPackBytes(shards, fb[0], .auto, h.total_rows, true));
+        try t.expectEqual(shards - vision, residentPackBytes(shards, fb[0], .off, h.total_rows, true));
+    }
+}
+
+/// A test fixture: a directory holding a model.safetensors.index.json that names (or not) an n-gram shard tensor, and,
+/// when `manifest` is given, a ple_ngram_table.json with those bytes.
+fn writeTableFixture(dir: std.Io.Dir, io: std.Io, sub: []const u8, with_shard: bool, manifest: ?[]const u8) !void {
+    try dir.createDirPath(io, sub);
+    var nb: [256]u8 = undefined;
+    const key = if (with_shard) "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" else "model.language_model.norm.weight";
+    const idx = try std.fmt.bufPrint(&nb, "{{\"weight_map\":{{\"{s}\":\"m.safetensors\"}}}}", .{key});
+    var pb: [512]u8 = undefined;
+    try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/model.safetensors.index.json", .{sub}), .data = idx });
+    if (manifest) |m| try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/" ++ table_manifest, .{sub}), .data = m });
+}
+
+fn externalTable(repo_id: []const u8, dir_name: []const u8, sha_hex: []const u8) ExternalTable {
+    var e: ExternalTable = .{ .present = true };
+    @memcpy(e.repo_buf[0..repo_id.len], repo_id);
+    e.repo_len = repo_id.len;
+    @memcpy(e.dir_buf[0..dir_name.len], dir_name);
+    e.dir_len = dir_name.len;
+    @memcpy(&e.sha256, sha_hex[0..64]);
+    return e;
+}
+
+test "qwen4_hint8: resolveTableDir: the environment, then the pack, then the named directory next to the pack; none is NgramTableNotFound" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeTableFixture(td.dir, io, "inpack", true, null);
+    try writeTableFixture(td.dir, io, "tableless", false, null);
+    try writeTableFixture(td.dir, io, "Qwen4-35B-A3B-NGRAM-HINT4XL", false, "{}");
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rb[0..try td.dir.realPath(io, &rb)];
+    var pa: [std.fs.max_path_bytes]u8 = undefined;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const inpack = try std.fmt.bufPrint(&pa, "{s}/inpack", .{root});
+    const tableless = try std.fmt.bufPrint(&pb, "{s}/tableless/", .{root}); // a trailing slash, as a CLI path may have
+    const none: ExternalTable = .{};
+    const ext = externalTable("OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", "Qwen4-35B-A3B-NGRAM-HINT4XL", "0000000000000000000000000000000000000000000000000000000000000000");
+
+    // A pack with the shard tensors: the pack itself (every pack before the table had its own repo).
+    const l1 = try resolveTableDir(alloc, &buf, inpack, null, &none);
+    try std.testing.expectEqual(TableKind.in_pack, l1.kind);
+    try std.testing.expectEqualStrings(inpack, l1.dir);
+    // The environment wins, even over a pack that holds its table.
+    const l2 = try resolveTableDir(alloc, &buf, inpack, "/elsewhere/table", &none);
+    try std.testing.expectEqual(TableKind.env, l2.kind);
+    try std.testing.expectEqualStrings("/elsewhere/table", l2.dir);
+    // A table-less pack that names its table: the directory of that name next to it.
+    const l3 = try resolveTableDir(alloc, &buf, tableless, null, &ext);
+    try std.testing.expectEqual(TableKind.sibling, l3.kind);
+    var pc: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&pc, "{s}/Qwen4-35B-A3B-NGRAM-HINT4XL", .{root}), l3.dir);
+    // A table-less pack whose named table is not there, or that names none: NgramTableNotFound.
+    const missing = externalTable("OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4L", "Qwen4-35B-A3B-NGRAM-HINT4L", "0000000000000000000000000000000000000000000000000000000000000000");
+    try std.testing.expectError(error.NgramTableNotFound, resolveTableDir(alloc, &buf, tableless, null, &missing));
+    try std.testing.expectError(error.NgramTableNotFound, resolveTableDir(alloc, &buf, tableless, null, &none));
+}
+
+test "qwen4_hint8: checkTableDir: a table outside the pack must carry the pack's format and digest; the pack's own table needs neither" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const fmt: RowFormat = .hint4xl_g16m8_b128f;
+    const lut = fmt.lutSha256Hex();
+    var mb: [512]u8 = undefined;
+    const manifest = try std.fmt.bufPrint(&mb, "{{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL\",\"format\":{{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"lut_sha256\":\"{s}\",\"rotation\":\"none\"}},\"rows\":160003584}}", .{&lut});
+    try writeTableFixture(td.dir, io, "tbl", false, manifest);
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rb[0..try td.dir.realPath(io, &rb)];
+    var pa: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&pa, "{s}/tbl", .{root});
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(manifest, &digest, .{});
+    const digest_hex = hexOf(digest);
+    const good = externalTable("OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", "tbl", &digest_hex);
+    const bad_sha = externalTable("OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", "tbl", "abababababababababababababababababababababababababababababababab");
+    const none: ExternalTable = .{};
+
+    try checkTableDir(alloc, .{ .kind = .sibling, .dir = dir }, fmt, &good);
+    try checkTableDir(alloc, .{ .kind = .env, .dir = dir }, fmt, &none); // no digest named: the format alone
+    try std.testing.expectError(error.NgramTableShaMismatch, checkTableDir(alloc, .{ .kind = .sibling, .dir = dir }, fmt, &bad_sha));
+    try std.testing.expectError(error.NgramTableFormatMismatch, checkTableDir(alloc, .{ .kind = .sibling, .dir = dir }, .hint4l_g16_b128f, &none));
+    try std.testing.expectError(error.NgramTableFormatMismatch, checkTableDir(alloc, .{ .kind = .env, .dir = dir }, .bf16, &none));
+    // The pack's own table: no manifest to check.
+    try checkTableDir(alloc, .{ .kind = .in_pack, .dir = "/no/such/dir" }, fmt, &bad_sha);
 }
 
 test "qwen4_hint8: bf16Rne rounds to nearest, ties to even" {

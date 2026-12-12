@@ -102,7 +102,19 @@ each row by GPTQ on the PLE projection's Gram matrix; other fields record the ro
 
 A HINT4XL table's block has `"format": "L4G16M8-B128F"`, `"row_bytes": 76`, `"lut": "HINT4_LUT_G16_M8"` and that table's
 sha256 (5cce5a5b…). The plugin requires each format's own values, the sha256 of the table it decodes with, and
-`ple_embed_dim` = 128 × the n-gram heads. Anything else is refused with `UnsupportedPleNgramFormat`. Without the block, the table must
+`ple_embed_dim` = 128 × the n-gram heads.
+
+A pack whose table ships in its own repo leaves the shard tensors out and adds a block naming it:
+
+```json
+"ple_ngram_table": { "repo": "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", "dir": "Qwen4-35B-A3B-NGRAM-HINT4XL",
+  "sha256": "<sha256 of the table's ple_ngram_table.json>" }
+```
+
+The table directory holds the shard tensors (with their own `model.safetensors.index.json`) and `ple_ngram_table.json`,
+whose `format` object is the `ple_ngram_quant` marker of its rows. The plugin looks for the directory in
+`MLX_SERVE_QWEN4_NGRAM_TABLE`, then in the pack, then next to the pack under `dir`. A table outside the pack must match
+the pack's `ple_ngram_quant` format and, when the pack names one, its `sha256`; otherwise the load stops by name. Anything else is refused with `UnsupportedPleNgramFormat`. Without the block, the table must
 be BF16.
 
 ## 4. Activations

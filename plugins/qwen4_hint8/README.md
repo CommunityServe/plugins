@@ -85,6 +85,11 @@ deterministic: the same request gives the same bytes on every run. Its server fl
 (`--ctx-size 32768 --wired-margin-gib 2 --no-pld --prefix-cache-entries 0 --prefill-chunk 18432`). The settings a user
 needs:
 
+- `MLX_SERVE_QWEN4_NGRAM_TABLE=<dir>` loads the PLE n-gram table from that directory. Without it, the plugin reads the
+  table from the pack when the pack holds it, or else from the directory the pack's `ple_ngram_table` block names, next
+  to the pack (for example `Qwen4-35B-A3B-NGRAM-HINT4XL/` beside `Qwen4-35B-A3B-HINT4L/`; one table serves every pack). A
+  table outside the pack must be the format and digest the pack names; a pack whose table is missing stops the load and
+  names the repo to download (`src/ple_table.zig` resolveTableDir, checkTableDir).
 - `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chooses where the PLE n-gram table lives. Unset or empty, it takes the table's
   default: a BF16 table (about 38 GiB) stays on disk (`off`), and a HINT4L or HINT4XL table (about 10.7 or 11.3 GiB)
   is held in memory (`auto`).

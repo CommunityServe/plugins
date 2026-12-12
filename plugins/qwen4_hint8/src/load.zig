@@ -958,7 +958,30 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     var hash = try ple_table.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     try overrideHashFromCheckpoint(src, try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ prefix, ple_idx }), &hash);
 
-    var table = try ple_table.EmbeddedBf16Table.open(allocator, model_dir, ple_idx, config.split_ngram_parts, config.ple_ngram_format);
+    // Where the table is (ple_table.resolveTableDir): MLX_SERVE_QWEN4_NGRAM_TABLE, the pack itself, or the directory the
+    // pack's ple_ngram_table names next to it; a table outside the pack must be the format (and digest) the pack expects.
+    const env_table: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |p| std.mem.span(p) else null;
+    var table_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ext = &config.ple_ngram_table;
+    const table_loc = ple_table.resolveTableDir(allocator, &table_dir_buf, model_dir, env_table, ext) catch |e| {
+        if (e == error.NgramTableNotFound) {
+            if (ext.present) {
+                log.err("[qwen4_hint8] this pack's PLE n-gram table is the repo {s}: download it as {s}/ next to the pack (or set MLX_SERVE_QWEN4_NGRAM_TABLE=<its directory>); not found beside {s}\n", .{ ext.repo(), ext.dir(), model_dir });
+            } else {
+                log.err("[qwen4_hint8] {s} holds no PLE n-gram table and names none: set MLX_SERVE_QWEN4_NGRAM_TABLE=<the table directory>\n", .{model_dir});
+            }
+        }
+        return e;
+    };
+    ple_table.checkTableDir(allocator, table_loc, config.ple_ngram_format, ext) catch |e| {
+        log.err("[qwen4_hint8] the PLE n-gram table at {s} ({s}) is not the one this pack expects ({s}{s}{s}): {s}\n", .{
+            table_loc.dir, @tagName(table_loc.kind), config.ple_ngram_format.label(), if (ext.present) ", sha256 " else "", if (ext.present) ext.sha256[0..16] else "", @errorName(e),
+        });
+        return e;
+    };
+    log.info("[qwen4_hint8] PLE n-gram table: {s} at {s} ({s})\n", .{ @tagName(table_loc.kind), table_loc.dir, config.ple_ngram_format.label() });
+
+    var table = try ple_table.EmbeddedBf16Table.open(allocator, table_loc.dir, ple_idx, config.split_ngram_parts, config.ple_ngram_format);
     errdefer table.close();
 
     var gpu_bytes: u64 = cmm.arrayNbytes(emb_w);
