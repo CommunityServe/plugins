@@ -67,34 +67,50 @@ fn pleSuperpageEnabled() bool {
     return enabled;
 }
 
+fn envSpan(name: [*:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+}
+
+/// `MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST` (`raw`, null when unset): on unless the value starts with 0.
+pub fn parseOffloadFast(raw: ?[]const u8) bool {
+    const val = raw orelse return true;
+    return !(val.len > 0 and val[0] == '0');
+}
+
 pub fn offloadFastEnabled() bool {
     const cached = g_ngram_offload_fast.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const disabled = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST")) |v| v[0] == '0' else false;
-    g_ngram_offload_fast.store(if (disabled) 2 else 1, .monotonic);
-    return !disabled;
+    const enabled = parseOffloadFast(envSpan("MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST"));
+    g_ngram_offload_fast.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// `MLX_SERVE_QWEN4_NGRAM_CACHE_MB` (`raw`, null when unset): the offload LRU cache size, 256 MB by default, at most 4096.
+pub fn parseNgramCacheMb(raw: ?[]const u8) u32 {
+    const val = raw orelse return 256;
+    const parsed = std.fmt.parseInt(u32, std.mem.trim(u8, val, " \t\r\n"), 10) catch 256;
+    return @min(parsed, 4096);
 }
 
 pub fn ngramCacheMb() u32 {
     const cached = g_ngram_cache_mb.load(.monotonic);
     if (cached != std.math.maxInt(u32)) return cached;
-    const val: u32 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_CACHE_MB")) |raw| blk: {
-        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        const parsed = std.fmt.parseInt(u32, trimmed, 10) catch 256;
-        break :blk @min(parsed, 4096);
-    } else 256;
+    const val = parseNgramCacheMb(envSpan("MLX_SERVE_QWEN4_NGRAM_CACHE_MB"));
     g_ngram_cache_mb.store(val, .monotonic);
     return val;
+}
+
+/// `MLX_SERVE_QWEN4_NGRAM_IO_THREADS` (`raw`, null when unset): the offload read threads, 32 by default, 1 to 64.
+pub fn parseNgramIoThreads(raw: ?[]const u8) usize {
+    const val = raw orelse return 32;
+    const parsed = std.fmt.parseInt(usize, std.mem.trim(u8, val, " \t\r\n"), 10) catch 32;
+    return std.math.clamp(parsed, 1, 64);
 }
 
 pub fn ngramIoThreads() usize {
     const cached = g_ngram_io_threads.load(.monotonic);
     if (cached != 0) return @intCast(cached);
-    const val: usize = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_IO_THREADS")) |raw| blk: {
-        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        const parsed = std.fmt.parseInt(usize, trimmed, 10) catch 32;
-        break :blk std.math.clamp(parsed, 1, 64);
-    } else 32;
+    const val = parseNgramIoThreads(envSpan("MLX_SERVE_QWEN4_NGRAM_IO_THREADS"));
     g_ngram_io_threads.store(@intCast(val), .monotonic);
     return val;
 }
@@ -663,14 +679,45 @@ fn applyOffloadFileHints(files: []const MappedFile) void {
     }
 }
 
-pub const ResidentMode = enum { off, auto, wired };
+/// Where the PLE n-gram table lives. `off`: on disk, rows read per lookup (through the offload LRU cache when
+/// `offloadFastEnabled`). `auto`: read into memory once at load where it fits (`residentFits`). `wired`: `auto`, then
+/// the copy is mlock'd.
+pub const ResidentMode = enum {
+    off,
+    auto,
+    wired,
 
-pub fn parseResidentMode(raw: ?[]const u8) !ResidentMode {
-    const val = raw orelse return .auto;
-    if (val.len == 0 or std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "1")) return .auto;
-    if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "off")) return .off;
-    if (std.mem.eql(u8, val, "wired")) return .wired;
-    return error.InvalidNgramResidentSetting;
+    /// The mode's name in the load log.
+    pub fn label(self: ResidentMode) []const u8 {
+        return switch (self) {
+            .off => "offload",
+            .auto => "resident",
+            .wired => "wired",
+        };
+    }
+};
+
+pub const ResidentSetting = struct {
+    mode: ResidentMode,
+    /// True when `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chose the mode, false when the default chose it.
+    from_env: bool,
+};
+
+/// The one owner of the PLE n-gram table's placement. `raw` is `MLX_SERVE_QWEN4_NGRAM_RESIDENT`, null when unset.
+/// Unset or empty: the default, `off` (the table stays on disk and only the offload cache is held in memory).
+/// `1` or `auto`: resident; `wired`: resident and mlock'd; `0` or `off`: off. Any other value refuses the load.
+pub fn resolveResidentMode(raw: ?[]const u8) !ResidentSetting {
+    const val = raw orelse "";
+    if (val.len == 0) return .{ .mode = .off, .from_env = false };
+    const mode: ResidentMode = if (std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "1"))
+        .auto
+    else if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "off"))
+        .off
+    else if (std.mem.eql(u8, val, "wired"))
+        .wired
+    else
+        return error.InvalidNgramResidentSetting;
+    return .{ .mode = mode, .from_env = true };
 }
 
 pub fn residentFits(other_bytes: u64, table_bytes: u64, total_ram: u64) bool {
@@ -2041,15 +2088,30 @@ pub const EmbeddedBf16Table = struct {
     }
 };
 
-test "qwen4_hint8: parseResidentMode and residentFits handle all settings and 7/8 RAM cap" {
-    try std.testing.expectEqual(ResidentMode.auto, try parseResidentMode(null));
-    try std.testing.expectEqual(ResidentMode.auto, try parseResidentMode(""));
-    try std.testing.expectEqual(ResidentMode.auto, try parseResidentMode("auto"));
-    try std.testing.expectEqual(ResidentMode.auto, try parseResidentMode("1"));
-    try std.testing.expectEqual(ResidentMode.off, try parseResidentMode("0"));
-    try std.testing.expectEqual(ResidentMode.off, try parseResidentMode("off"));
-    try std.testing.expectEqual(ResidentMode.wired, try parseResidentMode("wired"));
-    try std.testing.expectError(error.InvalidNgramResidentSetting, parseResidentMode("bogus"));
+test "qwen4_hint8: resolveResidentMode defaults to offload and residentFits holds the 7/8 RAM cap" {
+    const t = std.testing;
+    // Unset or empty: the default, offload, with the offload settings' own defaults (256 MB cache, fast path, 32 threads).
+    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = false }, try resolveResidentMode(null));
+    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = false }, try resolveResidentMode(""));
+    try t.expectEqual(@as(u32, 256), parseNgramCacheMb(null));
+    try t.expect(parseOffloadFast(null));
+    try t.expectEqual(@as(usize, 32), parseNgramIoThreads(null));
+    // Explicit settings.
+    try t.expectEqual(ResidentSetting{ .mode = .auto, .from_env = true }, try resolveResidentMode("1"));
+    try t.expectEqual(ResidentSetting{ .mode = .auto, .from_env = true }, try resolveResidentMode("auto"));
+    try t.expectEqual(ResidentSetting{ .mode = .wired, .from_env = true }, try resolveResidentMode("wired"));
+    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = true }, try resolveResidentMode("0"));
+    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = true }, try resolveResidentMode("off"));
+    try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("bogus"));
+    try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("2"));
+    // The offload settings at their bounds.
+    try t.expectEqual(@as(u32, 4096), parseNgramCacheMb("4097"));
+    try t.expectEqual(@as(u32, 256), parseNgramCacheMb("x"));
+    try t.expectEqual(@as(u32, 64), parseNgramCacheMb(" 64\n"));
+    try t.expect(!parseOffloadFast("0"));
+    try t.expect(parseOffloadFast("1"));
+    try t.expectEqual(@as(usize, 1), parseNgramIoThreads("0"));
+    try t.expectEqual(@as(usize, 64), parseNgramIoThreads("65"));
 
     const total: u64 = 512 * 1024 * 1024 * 1024;
     try std.testing.expect(residentFits(20 * 1024 * 1024 * 1024, 41 * 1024 * 1024 * 1024, total));
