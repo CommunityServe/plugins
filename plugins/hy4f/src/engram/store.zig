@@ -351,6 +351,8 @@ pub const Store = struct {
     last_io_ns: i128 = 0,
     last_fwd_ns: i128 = 0,
     warm_reads: u64 = 0,
+    /// Under the lock: the times the warm thread has parked to wait for a forward (the tests see the window's end by it).
+    warm_parks: u64 = 0,
 
     /// Takes `tmap` and `tables`. An LRU of `lru_bytes` and the pool's form `opts` (`Options{}` in the server:
     /// `pool_threads` readers).
@@ -816,6 +818,7 @@ pub const Store = struct {
         while (!s.wstop) {
             const now = nowNs();
             if (s.last_fwd_ns == 0 or now - s.last_fwd_ns >= @as(i128, s.warm_active_ns)) {
+                s.warm_parks += 1;
                 _ = std.c.pthread_cond_wait(&s.wcond, &s.lock.m);
                 continue;
             }
@@ -1199,6 +1202,16 @@ fn expectRows(s: *Store, b: *Batch, segs: []const Segment) !void {
 }
 
 /// The two stores' LRUs hold the same rows with the same bytes.
+/// Blocks until the read-ahead's reads are all in (under `Options.adopt`, its build done too); no forward adopts it.
+fn waitAheadReads(s: *Store) void {
+    s.lock.lock();
+    defer s.lock.unlock();
+    while (s.ahead) |a| {
+        if (a.built and a.left == 0) break;
+        _ = std.c.pthread_cond_wait(&s.done, &s.lock.m);
+    }
+}
+
 fn expectSameLru(x: *Store, y: *Store) !void {
     try testing.expectEqual(x.lru.used, y.lru.used);
     var wx: [row_bytes]u8 = undefined;
@@ -1459,6 +1472,10 @@ test "hy4f engram store: ahead_readers bounds the read-ahead's reads in flight; 
         try testing.expect(try s.readAhead(&next, b1));
         try expectRows(s, b1, &first);
         s.finish(b1);
+        // An adopted read-ahead's reads not yet started become the forward's own (`Batch.urgent`), so the bound is
+        // seen only on reads done before the adoption: wait for them all, or the next forward can take every one
+        // before a reader starts and `ahead_busy_max` stays 0.
+        waitAheadReads(s);
         const b2 = try s.prefetch(&next);
         try expectRows(s, b2, &next);
         s.finish(b2);
@@ -1532,13 +1549,54 @@ fn sleepMs(ms: u64) void {
     _ = std.c.nanosleep(&ts, null);
 }
 
-/// Waits (at most 2 s) until `s` has done `n` keep-warm reads.
+/// The active window of the keep-warm tests' stores: longer than any of their waits, so no CPU load closes it before
+/// the test does (`closeWarmWindow`).
+const warm_test_active_ms: u32 = 600_000;
+
+/// Waits until `s` has done `n` keep-warm reads. Its stores' window stays open, so the bound (60000 polls of 1 ms, a
+/// minute or more) only stops a warm thread that never reads.
 fn waitWarm(s: *Store, n: u64) !void {
     var i: usize = 0;
     while (s.warmReads() < n) : (i += 1) {
-        if (i == 2000) return error.TestNoWarmRead;
+        if (i == 60_000) return error.TestNoWarmRead;
         sleepMs(1);
     }
+}
+
+/// Waits until `s`'s warm thread has parked more than `parks` times. The bound (as `waitWarm`'s) only stops a warm
+/// thread that never parks.
+fn waitParked(s: *Store, parks: u64) !void {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        s.lock.lock();
+        const parked = s.warm_parks > parks;
+        s.lock.unlock();
+        if (parked) return;
+        if (i == 60_000) return error.TestWarmNotParked;
+        sleepMs(1);
+    }
+}
+
+/// Ends `s`'s active window now (its last forward moved back by the window, so the warm thread's own test finds the
+/// window passed) and waits until the warm thread parks; then wakes it with no forward and waits until it parks again.
+/// Returns the keep-warm reads done past the window's end (at most the one it had begun); a read after it parked is
+/// an error.
+fn closeWarmWindow(s: *Store) !u64 {
+    s.lock.lock();
+    s.last_fwd_ns -= @as(i128, s.warm_active_ns);
+    const reads = s.warm_reads;
+    const parks = s.warm_parks;
+    broadcast(&s.wcond);
+    s.lock.unlock();
+    try waitParked(s, parks);
+    s.lock.lock();
+    const parked = s.warm_reads;
+    const again = s.warm_parks;
+    broadcast(&s.wcond);
+    s.lock.unlock();
+    try waitParked(s, again);
+    if (s.warmReads() != parked) return error.TestWarmReadPastWindow;
+    return parked - reads;
 }
 
 test "hy4f engram store: keep-warm: rows read while the store idles after a forward, none into a batch or the LRU (the forwards' rows, counts, preads and LRU those of the store without it); none past the active window; a warm read written into the LRU is caught" {
@@ -1547,7 +1605,7 @@ test "hy4f engram store: keep-warm: rows read while the store idles after a forw
     const segs = [_]Segment{.{ .ids = &ids, .history = &.{} }};
     var off = try Small.open("warm-off", 1 << 20);
     defer off.close();
-    var on = try Small.openWith("warm-on", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = 50 });
+    var on = try Small.openWith("warm-on", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = warm_test_active_ms });
     defer on.close();
     try testing.expect(on.s.warm != null and off.s.warm == null);
     // two forwards of the same segment (the second all hits), the warm thread reading while the store idles after each
@@ -1569,13 +1627,11 @@ test "hy4f engram store: keep-warm: rows read while the store idles after a forw
     }
     for (0..2) |l| try testing.expectEqual(off.s.preadsOf(l), on.s.preadsOf(l));
     try expectSameLru(off.s, on.s);
-    // past the active window (50 ms after the last forward began) the warm thread parks
-    sleepMs(120);
-    const parked = on.s.warmReads();
-    sleepMs(60);
-    try testing.expectEqual(parked, on.s.warmReads());
+    // past the active window the warm thread parks (and reads no more until a forward): at most the read it had begun
+    // lands after the window's end
+    try testing.expect(try closeWarmWindow(on.s) <= 1);
     // red: a warm read written into the LRU (every slot) serves wrong rows to the next forward
-    var red = try Small.openWith("warm-red", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = 1000 });
+    var red = try Small.openWith("warm-red", 1 << 20, .{ .readers = 4, .ahead_readers = 4, .warm_us = 200, .warm_active_ms = warm_test_active_ms });
     defer red.close();
     {
         const b = try red.s.prefetch(&segs);
