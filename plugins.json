@@ -1,5 +1,5 @@
 {
-  "kit": "26.11.4",
+  "kit": "26.12.3",
   "plugins": [
     {
       "name": "hy4f",
@@ -79,7 +79,7 @@
         "Qwen4-35B-A3B-HINT8 (uniform HINT8; config.json hint8_quant block)",
         "Qwen4-35B-A3B as a HINT8-trunk pack with HINT4L-G16-M8 or HINT4L-G32 experts (config.json hint4l_quant block, expert_format hint4l-g16-m8 or hint4l-g32)"
       ],
-      "requires_mlx_serve": ">=26.11.4",
+      "requires_mlx_serve": ">=26.12.3",
       "fixture": "none"
     },
     {

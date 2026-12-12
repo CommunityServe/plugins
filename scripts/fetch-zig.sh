@@ -2,7 +2,7 @@
 # Stage the pinned Zig at .zig-toolchain/ (the same pin and path as mlx-serve). Idempotent.
 set -euo pipefail
 
-ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
+ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$ROOT/.zig-toolchain"
 
