@@ -15944,3 +15944,370 @@ test "gpu-q4h8: wave5c sampled fast verify, group gdn batcache, and group ple fu
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     try runWave5cSampledParity(mlx.gpuStream());
 }
+
+// ── Round write set: every array a commit leaves in slot state is evaluated (round_writes.zig) ──
+
+/// The 2-layer test cache (the wave5c group test's): K/V for the full layer, conv/ssm for the GDN layer.
+const RwTestCache = struct {
+    stream: Stream,
+    len_val: usize,
+    k: Array,
+    v: Array,
+    conv: Array,
+    ssm: Array,
+
+    fn deinit(self: *@This()) void {
+        cmm.freeArr(&self.k);
+        cmm.freeArr(&self.v);
+        cmm.freeArr(&self.conv);
+        cmm.freeArr(&self.ssm);
+    }
+    fn of(h_ptr: abi.Handle) *@This() {
+        return @ptrCast(@alignCast(h_ptr));
+    }
+    fn opLen(h_ptr: abi.Handle, _: u32) callconv(.c) u64 {
+        return of(h_ptr).len_val;
+    }
+    fn opAppend(h_ptr: abi.Handle, layer_i: u32, k_new: abi.Array, v_new: abi.Array, _: u32, st_raw: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        const sl = of(h_ptr);
+        const ms = mlx.mlx_stream{ .ctx = st_raw.ctx };
+        if (layer_i == 0 and k_new.ctx != null and v_new.ctx != null) {
+            const ks = mlx.getShape(.{ .ctx = k_new.ctx });
+            const kc = concatSeq(sl.k, .{ .ctx = k_new.ctx }, 2, ms) catch return abi.Verdict.refuse(.failed, "append k");
+            const vc = concatSeq(sl.v, .{ .ctx = v_new.ctx }, 2, ms) catch {
+                _ = mlx.mlx_array_free(kc);
+                return abi.Verdict.refuse(.failed, "append v");
+            };
+            cmm.freeArr(&sl.k);
+            cmm.freeArr(&sl.v);
+            sl.k = kc;
+            sl.v = vc;
+            sl.len_val += @intCast(ks[2]);
+        }
+        out.* = .{
+            .size = @sizeOf(abi.KvView),
+            .k = .{ .ctx = sl.k.ctx },
+            .v = .{ .ctx = sl.v.ctx },
+            .capacity = @intCast(sl.len_val),
+            .owned = false,
+        };
+        return .ok;
+    }
+    fn opAppendRing(h_ptr: abi.Handle, l: u32, k_new: abi.Array, v_new: abi.Array, keep: u32, _: u32, _: u32, st_raw: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        return opAppend(h_ptr, l, k_new, v_new, keep, st_raw, out);
+    }
+    fn opView(h_ptr: abi.Handle, _: u32, _: abi.Stream, view: *abi.KvView) callconv(.c) abi.Verdict {
+        const sl = of(h_ptr);
+        view.* = .{
+            .size = @sizeOf(abi.KvView),
+            .k = .{ .ctx = sl.k.ctx },
+            .v = .{ .ctx = sl.v.ctx },
+            .capacity = @intCast(sl.len_val),
+            .owned = false,
+        };
+        return .ok;
+    }
+    fn opRelease(view: *abi.KvView) callconv(.c) void {
+        if (view.owned) {
+            if (view.k.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = view.k.ctx });
+            if (view.v.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = view.v.ctx });
+        }
+        view.* = .{};
+    }
+    fn opAppendRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.Array, _: abi.Array, _: u32, _: abi.Stream) callconv(.c) abi.Verdict {
+        return .ok;
+    }
+    fn opState(h_ptr: abi.Handle, _: u32, slot: abi.StateSlot) callconv(.c) abi.Array {
+        const sl = of(h_ptr);
+        return switch (slot) {
+            .conv => .{ .ctx = sl.conv.ctx },
+            .ssm => .{ .ctx = sl.ssm.ctx },
+            else => .{},
+        };
+    }
+    fn opSetState(h_ptr: abi.Handle, _: u32, slot: abi.StateSlot, val: abi.Array) callconv(.c) abi.Verdict {
+        const sl = of(h_ptr);
+        var cloned = mlx.mlx_array_new();
+        if (val.ctx != null) {
+            if (mlx.mlx_array_set(&cloned, .{ .ctx = val.ctx }) != 0) {
+                _ = mlx.mlx_array_free(cloned);
+                return abi.Verdict.refuse(.failed, "set_state failed");
+            }
+        }
+        switch (slot) {
+            .conv => {
+                cmm.freeArr(&sl.conv);
+                sl.conv = cloned;
+            },
+            .ssm => {
+                cmm.freeArr(&sl.ssm);
+                sl.ssm = cloned;
+            },
+            else => _ = mlx.mlx_array_free(cloned),
+        }
+        return .ok;
+    }
+    fn opStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Stream) callconv(.c) abi.Array {
+        return .{};
+    }
+    fn opSetStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Array, _: abi.Stream) callconv(.c) abi.Verdict {
+        return .ok;
+    }
+    const ops: abi.CacheOps = .{
+        .len = &opLen,
+        .append = &opAppend,
+        .append_ring = &opAppendRing,
+        .view = &opView,
+        .release = &opRelease,
+        .append_rows = &opAppendRows,
+        .state = &opState,
+        .set_state = &opSetState,
+        .state_rows = &opStateRows,
+        .set_state_rows = &opSetStateRows,
+    };
+};
+
+test "gpu-q4h8: every array a commit leaves in slot state is evaluated by the next verify (2,000 rounds)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try runRoundWritesInvariant(mlx.gpuStream());
+}
+
+/// An unevaluated array in slot state is a lazy graph that pins the MLX event of every array it reaches until the slot
+/// resets; at ~2.2 events per token the served decode reached the process's MTLSharedEvent cap near 31K tokens. This
+/// runs 2,000 real verify + commit rounds on a 2-layer model (GDN + full attention with QSA, budget 256, so most rounds
+/// are past it), 1,000 with no drafter (the commit evaluates its writes) and 1,000 with a drafter and
+/// DEFER_COMMIT=2 (the served mode: the next verify's first step evaluates them). After every verify, on a
+/// synchronized stream, every array the slot and its cache hold must be evaluated.
+fn runRoundWritesInvariant(st: Stream) !void {
+    const alloc = std.heap.c_allocator;
+    const vocab_g: c_int = 256;
+    const hidden_g: c_int = 2048;
+    const hc_g: c_int = 4;
+    const hk_g: c_int = 16;
+    const hv_g: c_int = 32;
+    const dk_g: c_int = 128;
+    const dv_g: c_int = 128;
+    const conv_dim_g: c_int = 2 * hk_g * dk_g + hv_g * dv_g;
+
+    const ple_hash = try ple_table.NgramHash.init(@intCast(vocab_g), 3, 2, 128, 1, 777, 1, 0);
+    const ple_dim_u: u32 = 128;
+    const total_rows: usize = @intCast(ple_hash.offsets[ple_hash.n_heads - 1] + ple_hash.vocab[ple_hash.n_heads - 1]);
+    const row_bytes: usize = @as(usize, ple_dim_u) * 2;
+    const map_len = std.mem.alignForward(usize, total_rows * row_bytes, std.heap.pageSize());
+    const mem_map = try std.posix.mmap(null, map_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var ple_tbl: ple_table.EmbeddedBf16Table = .{
+        .allocator = alloc,
+        .files = &.{},
+        .shards = &.{},
+        .rows = total_rows,
+        .dim = ple_dim_u,
+        .payload_bytes = total_rows * row_bytes,
+        .held = mem_map,
+    };
+    defer ple_tbl.unhold();
+    const tbl_u16 = std.mem.bytesAsSlice(u16, mem_map[0 .. total_rows * row_bytes]);
+    for (tbl_u16, 0..) |*v_slot, idx| {
+        const fv: f32 = (@as(f32, @floatFromInt(@mod(idx * 17 + 3, 97))) - 48.0) / 128.0;
+        const bits: u32 = @bitCast(fv);
+        v_slot.* = @intCast(bits >> 16);
+    }
+
+    const cfg_g: cfg_mod.Config = .{
+        .vocab_size = @intCast(vocab_g),
+        .hidden_size = @intCast(hidden_g),
+        .hc_count = @intCast(hc_g),
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .linear_num_key_heads = @intCast(hk_g),
+        .linear_num_value_heads = @intCast(hv_g),
+        .linear_key_head_dim = @intCast(dk_g),
+        .linear_value_head_dim = @intCast(dv_g),
+        .linear_conv_kernel_dim = 4,
+        .num_experts = 16,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 256,
+        .num_hidden_layers = 2,
+        .ple_layer_idx = 0,
+        .ple_conv_kernel = 4,
+        .ngram_size = 3,
+        .ngram_eos = 0,
+    };
+
+    var gsc_g: gdn.GdnScratch = .{};
+    defer gsc_g.deinit();
+    try gdn.ensureScratch(&cfg_g, &gsc_g, st);
+
+    const embed_w = try mtp_test_c.makeBf16(0x7A10, &[_]c_int{ vocab_g, hidden_g }, 0.2, st);
+    defer _ = mlx.mlx_array_free(embed_w);
+    var lm_head = try mtp_test_c.makeHint8(0x7A11, vocab_g, hidden_g, 0.04, st);
+    defer lm_head.deinit();
+    var ones_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_hidden);
+    try mlx.check(mlx.mlx_ones(&ones_hidden, &[_]c_int{hidden_g}, 1, .bfloat16, st));
+    try mlx.check(mlx.mlx_array_eval(ones_hidden));
+
+    var hc_a = try mtp_test_c.makeHc(0x7A20, true, st);
+    defer hc_a.deinit();
+    var hc_m = try mtp_test_c.makeHc(0x7A30, true, st);
+    defer hc_m.deinit();
+    var mix_hc = try mtp_test_c.makeHc(0x7A40, false, st);
+    defer mix_hc.deinit();
+
+    const empty_lw: LinearWeight = .{ .bf16 = .{ .ctx = null } };
+    const ple_emb_c: c_int = @intCast(ple_hash.n_heads * ple_dim_u);
+    var pw_g: ple.PleWeights = .{
+        .key_proj = empty_lw,
+        .value_proj = empty_lw,
+        .joined_kv = try mtp_test_c.makeHint8(0x7A50, 5 * hidden_g, ple_emb_c, 0.03, st),
+        .norm_key = try mtp_test_c.makeBf16(0x7A51, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .norm_query = try mtp_test_c.makeBf16(0x7A52, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .norm_conv = try mtp_test_c.makeBf16(0x7A53, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .conv_w = try mtp_test_c.makeBf16(0x7A54, &[_]c_int{ 8192, 4, 1 }, 0.15, st),
+    };
+    defer pw_g.deinit();
+    var gdn_w = try mtp_test_c.makeGdn(0x7A60, st);
+    defer gdn_w.deinit();
+    var attn_w = try mtp_test_c.makeFullAttn(0x7A70, st);
+    defer attn_w.deinit();
+    var moe_w = try mtp_test_c.makeMoe(0x7A80, 16, st);
+    defer moe_w.deinit();
+
+    var mdl_layers: [2]load_mod.Layer = .{
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = pw_g, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = null, .attn = .{ .full = attn_w }, .moe = moe_w },
+    };
+    var mdl: load_mod.LoadedModel = .{
+        .allocator = alloc,
+        .config = &cfg_g,
+        .s = st,
+        .embed_w = embed_w,
+        .lm_head = lm_head,
+        .layers = &mdl_layers,
+        .mixer = mix_hc,
+        .ones_hidden = ones_hidden,
+        .ple_hash = ple_hash,
+        .ple_table = ple_tbl,
+        .gdn_scratch = gsc_g,
+    };
+    defer gsc_g = mdl.gdn_scratch;
+
+    // A drafter whose target layers this 2-layer model does not have: the commit takes the drafter's branch (and its
+    // DEFER_COMMIT mode) but captures nothing, so none of its weights are read.
+    const drafter: dflash2_mod.Dflash2Weights = .{
+        .allocator = alloc,
+        .config = .{},
+        .s = st,
+        .fc = empty_lw,
+        .hidden_norm = .{ .ctx = null },
+        .norm = .{ .ctx = null },
+        .layers = @constCast(&[_]dflash2_mod.Dflash2Layer{}),
+    };
+
+    const rounds_per_arm: usize = 1000;
+    const hist_len_init: c_int = 32;
+    for ([_]bool{ false, true }) |with_drafter| {
+        const prev_defer = g_df2_defer_commit_flag.swap(if (with_drafter) 3 else 1, .monotonic);
+        defer g_df2_defer_commit_flag.store(prev_defer, .monotonic);
+        mdl.dflash2 = if (with_drafter) drafter else null;
+        defer mdl.dflash2 = null;
+
+        var slot = try model_mod.SlotState.init(alloc, 2);
+        defer slot.deinit();
+        var mtp_slot: MtpSlotState = .{};
+        defer mtp_slot.deinit();
+        var cache: RwTestCache = .{
+            .stream = st,
+            .len_val = @intCast(hist_len_init),
+            .k = try mtp_test_c.makeBf16(0x7AA0, &[_]c_int{ 1, 2, hist_len_init, 256 }, 0.25, st),
+            .v = try mtp_test_c.makeBf16(0x7AB0, &[_]c_int{ 1, 2, hist_len_init, 256 }, 0.25, st),
+            .conv = try mtp_test_c.makeBf16(0x7AC0, &[_]c_int{ 1, 3, conv_dim_g }, 0.2, st),
+            .ssm = try mtp_test_c.makeBf16(0x7AD0, &[_]c_int{ 1, hv_g, dv_g, dk_g }, 0.1, st),
+        };
+        defer cache.deinit();
+        slot.ple_state.prev = .{ 5, 9, 0, 0, 0, 0, 0, 0 };
+        slot.ple_state.prev_valid = true;
+        slot.ple_state.conv_state = try mtp_test_c.makeBf16(0x7AE0, &[_]c_int{ 1, 9, 8192 }, 0.15, st);
+        slot.qsa_layers[1].hist_len = hist_len_init;
+        slot.qsa_layers[1].pooled = try mtp_test_c.makeBf16(0x7AF0, &[_]c_int{ 1, @divTrunc(hist_len_init, 4), 128 }, 0.3, st);
+        try mlx.check(mlx.mlx_synchronize(st));
+
+        var offset: c_int = hist_len_init;
+        var r: usize = 0;
+        while (true) : (r += 1) {
+            const t0: u32 = @intCast(1 + (r * 7) % 250);
+            const tree = TreeSpec.initLinear(&[_]u32{ t0, 1 + (t0 + 3) % 250, 1 + (t0 + 11) % 250 });
+            var cap: VerifyCapture = undefined;
+            try cap.initInPlace(1, 1);
+            defer cap.deinit();
+            var logits: Array = .{ .ctx = null };
+            defer cmm.freeArr(&logits);
+            var vstream: Array = .{ .ctx = null };
+            defer cmm.freeArr(&vstream);
+            try trunkVerifyForward(&mdl, &slot, &RwTestCache.ops, &cache, &tree, offset, false, .{}, null, null, &cap, &logits, &vstream);
+            // Serving reads the logits (sampling), which evaluates the verify's last layers.
+            try mlx.check(mlx.mlx_array_eval(logits));
+            try mlx.check(mlx.mlx_synchronize(st));
+            try expectSlotEvaluated(&slot, &cache, with_drafter, r);
+            if (r == rounds_per_arm) break;
+
+            const path = [_]i32{ 0, 1, 2 };
+            var open = OpenRound{
+                .p0 = @intCast(offset),
+                .tree = tree,
+                .verify_stream = vstream,
+                .verify_cap = cap,
+                .cache = &cache,
+                .cache_ops = &RwTestCache.ops,
+            };
+            vstream = .{ .ctx = null };
+            try cap.initInPlace(0, 0);
+            defer open.deinit();
+            try commitRoundWithEvalBatchOpts(&mdl, null, &slot, &mtp_slot, &open, &path, null, false);
+            offset += 3;
+        }
+    }
+}
+
+fn expectSlotEvaluated(slot: *const model_mod.SlotState, cache: *const RwTestCache, with_drafter: bool, round: usize) !void {
+    const Named = struct { name: []const u8, arr: Array };
+    var list: [48]Named = undefined;
+    var n: usize = 0;
+    const ql = &slot.qsa_layers[1];
+    for ([_]Named{
+        .{ .name = "qsa raw_tail", .arr = ql.raw_tail },
+        .{ .name = "qsa prev_block_raw", .arr = ql.prev_block_raw },
+        .{ .name = "qsa pooled", .arr = ql.pooled },
+        .{ .name = "qsa pooled_buf", .arr = ql.pooled_buf },
+        .{ .name = "qsa pooled_q_buf", .arr = ql.pooled_q_buf },
+        .{ .name = "qsa pooled_s_buf", .arr = ql.pooled_s_buf },
+        .{ .name = "ple conv_state", .arr = slot.ple_state.conv_state },
+        .{ .name = "cache k", .arr = cache.k },
+        .{ .name = "cache v", .arr = cache.v },
+        .{ .name = "cache conv", .arr = cache.conv },
+        .{ .name = "cache ssm", .arr = cache.ssm },
+    }) |e| {
+        list[n] = e;
+        n += 1;
+    }
+    for (ql.pending_k[0..ql.pending_k_len]) |pk| {
+        list[n] = .{ .name = "qsa pending_k", .arr = pk };
+        n += 1;
+    }
+    for (list[0..n]) |e| {
+        if (e.arr.ctx == null) continue;
+        var avail = false;
+        try mlx.check(mlx._mlx_array_is_available(&avail, e.arr));
+        if (!avail) {
+            std.debug.print("  [round writes] drafter={} round {d}: {s} is an unevaluated graph after the verify\n", .{ with_drafter, round, e.name });
+            return error.UnevaluatedSlotArray;
+        }
+    }
+}
+
