@@ -1,0 +1,3149 @@
+diff --git a/src/sushi/dsv41/dsv41_config.zig b/src/sushi/dsv41/dsv41_config.zig
+index 63a080f..7abafb5 100644
+--- a/src/sushi/dsv41/dsv41_config.zig
++++ b/src/sushi/dsv41/dsv41_config.zig
+@@ -13,6 +13,8 @@ pub const max_block = 16;
+ /// Rows a backbone window ring keeps past the window while DSpark is on, so a verify chunk writes its rows and
+ /// still rolls back to any accepted prefix.
+ pub const ring_slack: u32 = 16;
++/// Most compressed rows the wide prefill dequantizes into one bf16 table before attention; the cap bills it.
++pub const dequant_table_max_rows = 131072;
+ 
+ pub const Engram = struct {
+     n: u32 = 0,
+@@ -97,6 +99,7 @@ pub const Config = struct {
+     swiglu_limit: f32 = 0,
+     route_scale: f32 = 1,
+     norm_topk: bool = true,
++    prefill_top_k: u32 = 0,
+ 
+     rope_theta: f64 = 10000,
+     compress_rope_theta: f64 = 10000,
+@@ -228,7 +231,45 @@ pub const Config = struct {
+         const ctx = @max(seq, 1);
+         const by_rows = if (rows > verify_rows) rows *| self.dim *| cap_row_bytes_per_dim else narrow_rows * ctx * 4 * score_copies;
+         const growth = ctx * (self.stateBytesPerToken() / rows_grow_div + self.worstLayerBytesPerToken());
+-        return (by_rows +| growth) *| 5 / 4 +| cap_slack_bytes;
++        const dequant_bytes = self.dequantTableRows(rows, ctx) *| self.head_dim *| act_bytes;
++        const dense_bytes: u64 = if (rows >= sushi_exl3.kernels.dense_i8_min_rows and sushi_exl3.kernels.int8Requested("SUSHI_EXL3_INT8_PREFILL")) self.int8DenseTableBytes() else 0;
++        return (by_rows +| growth +| dequant_bytes +| dense_bytes) *| 5 / 4 +| cap_slack_bytes;
++    }
++
++    /// Rows of the bf16 table `attnFusedPacked` decodes a compressed store into: only past `narrow_rows`, only while
++    /// some store at `ctx` still fits `dequant_table_max_rows`, and only when the picks read each row four times.
++    fn dequantTableRows(self: *const Config, rows: u64, ctx: u64) u64 {
++        if (rows <= narrow_rows) return 0;
++        const fits = for (0..self.layers) |l| {
++            if (self.isKvSource(l) and self.ratios[l] > 0 and ctx / self.ratios[l] <= dequant_table_max_rows) break true;
++        } else false;
++        return if (fits) @min(ctx, dequant_table_max_rows, rows *| self.index_topk / 4) else 0;
++    }
++
++    /// The largest INT8 table `SUSHI_EXL3_INT8_PREFILL` decodes for one STQ trunk linear: `in * out` bytes, for each
++    /// linear whose table fits `decoded_weight_limit` (a larger one keeps the FP16 GEMM).
++    fn int8DenseTableBytes(self: *const Config) u64 {
++        if (self.trunk_dec == null) return 0;
++        const d: u64 = self.dim;
++        const attn = @as(u64, self.heads) * self.head_dim;
++        const sizes = [_]u64{
++            d * self.q_lora,
++            self.q_lora * attn,
++            d * self.head_dim,
++            attn * self.o_lora,
++            @as(u64, self.o_groups) * self.o_lora * d,
++            d * self.moe_inter,
++            @as(u64, self.q_lora) * self.index_heads * self.index_head_dim,
++            d * self.index_heads,
++            d * self.index_head_dim,
++            @as(u64, self.dspark.n_targets) * d * d,
++            d * self.vocab,
++        };
++        var most: u64 = 0;
++        for (sizes) |b| if (b <= sushi_exl3.kernels.decoded_weight_limit) {
++            most = @max(most, b);
++        };
++        return most;
+     }
+ 
+     /// `forwardCap` of a prefill chunk of `chunk` rows ending at `seq`: the last chunk of a prompt absorbs a tail of
+@@ -279,6 +320,11 @@ fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
+     return if (v == .null) null else v;
+ }
+ 
++fn envU32(name: [*:0]const u8) !u32 {
++    const raw = std.c.getenv(name) orelse return 0;
++    return std.fmt.parseInt(u32, std.mem.span(raw), 10) catch refuse("{s} is not a whole number", .{name});
++}
++
+ fn uint(comptime T: type, obj: std.json.ObjectMap, key: []const u8) !T {
+     const v = field(obj, key) orelse return refuse("missing {s}", .{key});
+     if (v != .integer) return refuse("{s} is not an integer", .{key});
+@@ -375,6 +421,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
+     c.swiglu_limit = @floatCast(try num(text, "swiglu_limit"));
+     c.route_scale = @floatCast(try num(text, "routed_scaling_factor"));
+     c.norm_topk = if (field(text, "norm_topk_prob")) |v| (v == .bool and v.bool) else true;
++    c.prefill_top_k = try envU32("SUSHI_DS41_PREFILL_TOP_K");
+     c.rope_theta = try num(text, "rope_theta");
+     c.compress_rope_theta = try num(text, "compress_rope_theta");
+     const rs_val = field(text, "rope_scaling") orelse return refuse("missing rope_scaling", .{});
+@@ -392,6 +439,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
+     if ((try uint(u32, text, "n_shared_experts")) != 1) return refuse("n_shared_experts is not 1", .{});
+     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
+     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
++    if (c.prefill_top_k == 1 or c.prefill_top_k > c.experts) return refuse("SUSHI_DS41_PREFILL_TOP_K {d} is outside 2..{d}", .{ c.prefill_top_k, c.experts });
+ 
+     if (c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
+         c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
+@@ -574,6 +622,17 @@ test "dsv41 forward cap: grows with the rows and the context, a chunk's tail mer
+     try testing.expect(c.chunkCap(2048, m) < 8_800_000_000);
+ }
+ 
++test "dsv41 forward cap: the wide prefill's dequant table is billed only for the rows its hoist can decode" {
++    const c = try parseText(release_config);
++    try testing.expectEqual(0, c.dequantTableRows(narrow_rows, 100_000));
++    try testing.expectEqual(verify_rows * c.index_topk / 4, c.dequantTableRows(verify_rows, 100_000));
++    try testing.expectEqual(dequant_table_max_rows, c.dequantTableRows(2048, dequant_table_max_rows));
++    try testing.expectEqual(2048, c.dequantTableRows(2048, 2048));
++    // Past 2 x the table no store fits it (the release's widest ratio is 2), so attention reads the packed rows.
++    try testing.expectEqual(0, c.dequantTableRows(2048, 2 * dequant_table_max_rows + 2));
++    try testing.expectEqual(0, c.int8DenseTableBytes());
++}
++
+ /// The V4.1-Flash release's `config.json`.
+ pub const release_config =
+     \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "dtype": "bfloat16",
+diff --git a/src/sushi/dsv41/dsv41_kernels.zig b/src/sushi/dsv41/dsv41_kernels.zig
+index db425d6..d885345 100644
+--- a/src/sushi/dsv41/dsv41_kernels.zig
++++ b/src/sushi/dsv41/dsv41_kernels.zig
+@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
+ const sc_mod = @import("dsv41_scope.zig");
+ const qat_mod = @import("dsv41_qat.zig");
+ const nax_gate = @import("../nax_gate.zig");
++const dequant_table_max_rows = @import("dsv41_config.zig").dequant_table_max_rows;
+ 
+ const A = sc_mod.A;
+ const Scope = sc_mod.Scope;
+@@ -27,6 +28,8 @@ pub const Def = struct {
+     source: [:0]const u8,
+     header: [:0]const u8 = "",
+     built: ?mlx.mlx_fast_metal_kernel = null,
++    /// The fused attention kernels' `KT` template int.
++    kt: c_int = fused_kt,
+ };
+ 
+ const Grid = [3]usize;
+@@ -436,6 +439,110 @@ const ROUTE_SPLIT_SOURCE =
+     \\}
+ ++ ROUTE_SOURCE;
+ 
++pub const VEC_LOAD_HEADER: [:0]const u8 =
++    \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const device V* p) { return *(const device metal::vec<V, 4>*)p; }
++    \\template <typename V> inline metal::vec<V, 4> dsv41_ld4(const constant V* p) { return *(const constant metal::vec<V, 4>*)p; }
++    \\template <typename V> inline metal::vec<V, 8> dsv41_ld8(const device V* p) { return *(const device metal::vec<V, 8>*)p; }
++    \\inline uint dsv41_ld_u32(const device uchar* p) { return *(const device uint*)p; }
++    \\inline uint dsv41_ld_u32(const constant uchar* p) { return *(const constant uint*)p; }
++    \\
++;
++
++pub const GATE_LOGITS_NAX_SOURCE: [:0]const u8 =
++    \\constexpr int BM = 64, BN = 64, BK = 64;
++    \\const uint tid = thread_index_in_threadgroup;
++    \\const uint sg = simdgroup_index_in_threadgroup;
++    \\const int e0 = int(threadgroup_position_in_grid.x) * BN;
++    \\const int l0 = int(threadgroup_position_in_grid.y) * BM;
++    \\const int L = x_shape[0], D = x_shape[1], E = w_shape[0];
++    \\const int sg_m = int(sg >> 1), sg_n = int(sg & 1);
++    \\constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
++    \\    32, 32, BK, false, true, false,
++    \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++    \\mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
++    \\if (l0 + BM <= L && e0 + BN <= E && (D & (BK - 1)) == 0) {
++    \\  auto dev_x = metal::tensor((device bfloat*)(x + size_t(l0 + sg_m * 32) * D), metal::dextents<int, 2>{D, 32}, metal::array<int, 2>{1, D});
++    \\  auto dev_w = metal::tensor((device bfloat*)(w + size_t(e0 + sg_n * 32) * D), metal::dextents<int, 2>{D, 32}, metal::array<int, 2>{1, D});
++    \\  using DT = metal::tensor<device bfloat, metal::extents<int, BK, 32>, metal::tensor_inline>;
++    \\  auto acc = op.template get_destination_cooperative_tensor<DT, DT, float>();
++    \\  #pragma clang loop unroll(full)
++    \\  for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
++    \\  for (int k = 0; k < D; k += BK) {
++    \\    auto sa = dev_x.template slice<BK, 32>(k, 0);
++    \\    auto sb = dev_w.template slice<BK, 32>(k, 0);
++    \\    op.run(sa, sb, acc);
++    \\  }
++    \\  auto dev_out = metal::tensor(logits + size_t(l0 + sg_m * 32) * E + e0 + sg_n * 32, metal::dextents<int, 2>{E, 32}, metal::array<int, 2>{1, E});
++    \\  acc.store(dev_out.template slice<32, 32>(0, 0));
++    \\  return;
++    \\}
++    \\union GateTg {
++    \\  struct {
++    \\    bfloat a[BM * BK];
++    \\    bfloat b[BN * BK];
++    \\  } ab;
++    \\  float out[BM * BN];
++    \\};
++    \\alignas(16) threadgroup GateTg tg;
++    \\auto ta_base = metal::tensor(tg.ab.a + sg_m * 32 * BK, metal::dextents<int, 2>{BK, 32}, metal::array<int, 2>{1, BK});
++    \\auto tb_base = metal::tensor(tg.ab.b + sg_n * 32 * BK, metal::dextents<int, 2>{BK, 32}, metal::array<int, 2>{1, BK});
++    \\auto sa = ta_base.template slice<BK, 32>(0, 0);
++    \\auto sb = tb_base.template slice<BK, 32>(0, 0);
++    \\auto acc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(sa)>, metal::remove_addrspace_t<decltype(sb)>, float>();
++    \\#pragma clang loop unroll(full)
++    \\for (uint16_t i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
++    \\const int row_l = int(tid >> 3);
++    \\const int col_v = int(tid & 7) * 8;
++    \\for (int k = 0; k < D; k += BK) {
++    \\  const int gc = k + col_v;
++    \\  const bool col_ok = (gc + 8 <= D);
++    \\  #pragma clang loop unroll(full)
++    \\  for (int rr = 0; rr < 4; ++rr) {
++    \\    const int r = row_l + rr * 16;
++    \\    const int gr = l0 + r;
++    \\    if (gr < L && col_ok) {
++    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = *(const device uint4*)(x + size_t(gr) * D + gc);
++    \\    } else {
++    \\      *(threadgroup uint4*)(tg.ab.a + r * BK + col_v) = uint4(0u);
++    \\    }
++    \\    const int ge = e0 + r;
++    \\    if (ge < E && col_ok) {
++    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = *(const device uint4*)(w + size_t(ge) * D + gc);
++    \\    } else {
++    \\      *(threadgroup uint4*)(tg.ab.b + r * BK + col_v) = uint4(0u);
++    \\    }
++    \\  }
++    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\  op.run(sa, sb, acc);
++    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\}
++    \\auto ot = metal::tensor(tg.out + sg_m * 32 * BN + sg_n * 32, metal::dextents<int, 2>{BN, 32}, metal::array<int, 2>{1, BN});
++    \\acc.store(ot.template slice<32, 32>(0, 0));
++    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\for (int idx = int(tid); idx < BM * BN; idx += 128) {
++    \\  const int r = idx / BN, c = idx % BN;
++    \\  if (l0 + r < L && e0 + c < E) logits[size_t(l0 + r) * E + e0 + c] = tg.out[idx];
++    \\}
++;
++
++var gate_logits_nax_def = Def{ .name = "dsv41_gate_logits_nax", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_LOGITS_NAX_SOURCE, .header = ATTN_NAX_HEADER };
++/// Whether `gateLogitsNax` serves `x` `[L, D]` and `w` `[E, D]` on NAX hardware with exact bf16*bf16->f32 precision.
++pub fn gateLogitsNaxFits(x: A, w: A) bool {
++    return mlx.getShape(x).len == 2 and mlx.getShape(w).len == 2 and dim(x, 1) == dim(w, 1) and
++        nax_gate.verifyQmmNaxAvailable() and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16 and
++        dim(x, 0) > 0 and dim(x, 1) > 0 and dim(w, 0) > 0 and dim(x, 1) % 8 == 0;
++}
++
++/// Wide NAX router logits `[L, E]` f32 from `x` `[L, D]` bf16 and `w` `[E, D]` bf16.
++pub fn gateLogitsNax(sc: *Scope, x: A, w: A) !A {
++    if (!gateLogitsNaxFits(x, w)) return error.TensorShape;
++    const L = dim(x, 0);
++    const E = dim(w, 0);
++    var o: [1]A = undefined;
++    try launch(sc, &gate_logits_nax_def, &.{ x, w }, &.{.{ .shape = &.{ ci(L), ci(E) }, .dt = .float32 }}, .{ ((E + 63) / 64) * 128, (L + 63) / 64, 1 }, .{ 128, 1, 1 }, &.{}, &.{}, &o);
++    return o[0];
++}
++
+ var gate_def = Def{ .name = "dsv41_gate", .ins = &.{ "x", "w" }, .outs = &.{"logits"}, .source = GATE_SOURCE };
+ var route_def = Def{ .name = "dsv41_route", .ins = &.{ "logits", "bias", "scal" }, .outs = &.{ "idx", "wts" }, .source = ROUTE_SOURCE };
+ var route_split_def = Def{ .name = "dsv41_route_split", .ins = &.{ "logits", "bias", "scal", "z", "eps" }, .outs = &.{ "idx", "wts", "pre", "post", "comb" }, .source = ROUTE_SPLIT_SOURCE };
+@@ -1253,6 +1360,25 @@ const ATTN_EPI_HEADER = qat_mod.QAT_HEADER ++
+     \\  b = float(T(x1 * sn + x2 * cs));
+     \\}
+     \\
++    \\inline void dsv41_qat_scale0_pair(float amax, thread float& sc, thread float& inv_sc) {
++    \\  const float v = metal::max(amax, 1e-4f) * (1.0f / 448.0f);
++    \\  const uint b = as_type<uint>(v);
++    \\  const int e = metal::clamp(int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0) + 127, 1, 254);
++    \\  sc = as_type<float>(uint(e) << 23);
++    \\  inv_sc = (e < 254) ? as_type<float>(uint(254 - e) << 23) : (1.0f / sc);
++    \\}
++    \\template <typename OT>
++    \\inline metal::vec<OT, 4> dsv41_qat_round0_vec4(float4 v, float s, float inv_s) {
++    \\  const float4 t = metal::clamp(v * inv_s, float4(-448.0f), float4(448.0f));
++    \\  const float4 a = metal::fabs(t);
++    \\  const int4 e = metal::max(int4((as_type<uint4>(a) >> uint4(23)) & uint4(0xFFu)) - int4(127), int4(-6));
++    \\  const float4 step = as_type<float4>(uint4(e + int4(124)) << uint4(23));
++    \\  const float4 inv_step = as_type<float4>(uint4(int4(130) - e) << uint4(23));
++    \\  const float4 r = metal::select(metal::min(metal::rint(a * inv_step) * step, float4(448.0f)), float4(0.0f), a == float4(0.0f));
++    \\  const float4 o = metal::copysign(r, t) * s;
++    \\  return metal::vec<OT, 4>(static_cast<OT>(o[0]), static_cast<OT>(o[1]), static_cast<OT>(o[2]), static_cast<OT>(o[3]));
++    \\}
++    \\
+ ;
+ 
+ /// Fragments of the matrix units (MetalPerformancePrimitives `matmul2d`, as MLX's `steel/attn/nax.h`): a simdgroup
+@@ -1447,6 +1573,377 @@ var attn_fused_fp4_def = Def{ .name = "dsv41_attn_fused_fp4", .ins = &.{ "q", "k
+ var attn_nax_def = Def{ .name = "dsv41_attn_nax", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER };
+ var attn_nax_fp4_def = Def{ .name = "dsv41_attn_nax_fp4", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_SOURCE, .header = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER ++ qat_mod.PACK_HEADER };
+ 
++const ATTN_NAX_FP4_HELPER =
++    \\inline half dsv41_e4m3_half(uint b) {
++    \\  const uint e = (b >> 3) & 15u, m = b & 7u;
++    \\  return e == 0u ? half(m) * half(0.001953125f) : as_type<half>(ushort(((e + 8u) << 10) | (m << 7)));
++    \\}
++    \\inline half4 dsv41_e2m1_half4(ushort p) {
++    \\  const ushort4 nib = ushort4(p, p >> 4, p >> 8, p >> 12);
++    \\  const ushort4 mag = nib & ushort4(7u);
++    \\  const ushort4 lo = metal::select(ushort4(0x3800u) + (mag << ushort4(9u)), mag * ushort4(0x3800u), mag < ushort4(2u));
++    \\  return as_type<half4>(lo | ((nib & ushort4(8u)) << ushort4(12u)));
++    \\}
++;
++pub const ATTN_NAX_FP4_PACK_HEADER: [:0]const u8 = qat_mod.PACK_HEADER ++ "\n" ++ ATTN_NAX_FP4_HELPER ++ "\n" ++
++    \\template <typename T, int MODE>
++    \\inline metal::vec<T, 8> dsv41_fp4_dec8(uint w, uint sb) {
++    \\  const half4 q0 = dsv41_e2m1_half4(ushort(w & 0xffffu));
++    \\  const half4 q1 = dsv41_e2m1_half4(ushort(w >> 16));
++    \\  if (MODE == 2) {
++    \\    const half sc = dsv41_e4m3_half(sb);
++    \\    const half4 h0 = q0 * sc, h1 = q1 * sc;
++    \\    return metal::vec<T, 8>(
++    \\      static_cast<T>(h0[0]), static_cast<T>(h0[1]), static_cast<T>(h0[2]), static_cast<T>(h0[3]),
++    \\      static_cast<T>(h1[0]), static_cast<T>(h1[1]), static_cast<T>(h1[2]), static_cast<T>(h1[3]));
++    \\  }
++    \\  const float sc = scale_of(sb, MODE);
++    \\  const float4 f0 = float4(q0) * sc, f1 = float4(q1) * sc;
++    \\  return metal::vec<T, 8>(
++    \\    static_cast<T>(f0[0]), static_cast<T>(f0[1]), static_cast<T>(f0[2]), static_cast<T>(f0[3]),
++    \\    static_cast<T>(f1[0]), static_cast<T>(f1[1]), static_cast<T>(f1[2]), static_cast<T>(f1[3]));
++    \\}
++    \\
++;
++pub const DEQUANT_COMP_FP4_SOURCE: [:0]const u8 =
++    \\const uint gid = thread_position_in_grid.x;
++    \\const uint nc = uint(ccodes_shape[0]);
++    \\const uint chunks = uint(D / 32);
++    \\const uint total = nc * chunks;
++    \\if (gid >= total) return;
++    \\const uint row = gid / chunks;
++    \\const uint ch = gid % chunks;
++    \\const uint4 pk = *(const device uint4*)(ccodes + size_t(row) * (D / 2) + ch * 16);
++    \\uint sb0, sb1, sb2, sb3;
++    \\if (G >= 32) {
++    \\  sb0 = uint(cscales[size_t(row) * (D / G) + (ch * 32) / G]);
++    \\  sb1 = sb0; sb2 = sb0; sb3 = sb0;
++    \\} else {
++    \\  const ushort sc2 = *(const device ushort*)(cscales + size_t(row) * (D / 16) + ch * 2);
++    \\  sb0 = sc2 & 255u; sb1 = sb0;
++    \\  sb2 = sc2 >> 8; sb3 = sb2;
++    \\}
++    \\device metal::vec<T, 8>* dst = (device metal::vec<T, 8>*)(out + size_t(row) * D + ch * 32);
++    \\dst[0] = dsv41_fp4_dec8<T, MODE>(pk.x, sb0);
++    \\dst[1] = dsv41_fp4_dec8<T, MODE>(pk.y, sb1);
++    \\dst[2] = dsv41_fp4_dec8<T, MODE>(pk.z, sb2);
++    \\dst[3] = dsv41_fp4_dec8<T, MODE>(pk.w, sb3);
++;
++
++var dequant_comp_fp4_def = Def{ .name = "dsv41_dequant_comp_fp4", .ins = &.{ "ccodes", "cscales" }, .outs = &.{"out"}, .source = DEQUANT_COMP_FP4_SOURCE, .header = ATTN_NAX_FP4_PACK_HEADER };
++fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
++    return
++    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const int l = int(threadgroup_position_in_grid.y), h0 = int(threadgroup_position_in_grid.x) * HB;
++    \\const int wp = meta[0], window = meta[1], K = meta[2], nc = meta[3];
++    \\const int H = q_shape[1];
++    \\const int c1 = wp + l, c0 = metal::max(0, c1 - window + 1), nw = c1 - c0 + 1;
++    \\constexpr int NT = NSG * 32, TPH = NT / HB, NJ = KT / TPH;
++    \\const int DS = D / NSG, QS = DS / 32;
++    \\const int d0 = int(sg) * DS;
++    \\auto sw = [](int r) { return (r & 1) << 4; };
++    \\alignas(16) threadgroup float sp[NSG * HB * KT];
++    \\alignas(16) threadgroup metal::vec<T, 2> phl[HB * KT];
++    \\threadgroup float cr[HB], rl[HB];
++    \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
++    \\constexpr float LOG2E = 1.4426950408889634f;
++    \\float m = float(sink[h0 + hh]) * LOG2E, lsum = 1.0f;
++    \\const float scale = scal[0] * LOG2E;
++    \\const short nr0 = dsv41_nax_r(lane, 0), nc0 = dsv41_nax_c(lane, 0);
++    \\const short fcol = short(nc0 * 2);
++    \\constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++    \\mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
++    \\constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++    \\mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
++    \\auto qk_a0 = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
++    \\auto qk_a1 = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
++    \\auto qk_b = qk_op.template get_right_input_cooperative_tensor<T, T, float>();
++    \\using qk_at = metal::remove_addrspace_t<decltype(qk_a0)>;
++    \\using qk_bt = metal::remove_addrspace_t<decltype(qk_b)>;
++    \\auto pv_a = pv_op.template get_left_input_cooperative_tensor<T, T, float>();
++    \\auto pv_b = pv_op.template get_right_input_cooperative_tensor<T, T, float>();
++    \\using pv_at = metal::remove_addrspace_t<decltype(pv_a)>;
++    \\using pv_bt = metal::remove_addrspace_t<decltype(pv_b)>;
++    \\auto of0 = pv_op.template get_destination_cooperative_tensor<pv_at, pv_bt, float>();
++    \\auto of1 = pv_op.template get_destination_cooperative_tensor<pv_at, pv_bt, float>();
++    \\#pragma clang loop unroll(full)
++    \\for (int i = 0; i < 16; ++i) {
++    \\  of0[i] = 0.0f;
++    \\  if (QS > 1) of1[i] = 0.0f;
++    \\}
++    \\{
++    \\  const auto q_b0 = q + (size_t(l) * H + h0 + int(nr0)) * D + d0 + int(fcol);
++    \\  const auto q_b1 = q + (size_t(l) * H + h0 + int(nr0) + 8) * D + d0 + int(fcol);
++    \\  const auto qa0 = dsv41_ld8(q_b0), qb0 = dsv41_ld8(q_b1);
++    \\  #pragma clang loop unroll(full)
++    \\  for (int j = 0; j < 4; ++j) {
++    \\    qk_a0[j] = qa0[j]; qk_a0[4 + j] = qb0[j]; qk_a0[8 + j] = qa0[4 + j]; qk_a0[12 + j] = qb0[4 + j];
++    \\  }
++    \\  if (QS > 1) {
++    \\    const auto qa1 = dsv41_ld8(q_b0 + 32), qb1 = dsv41_ld8(q_b1 + 32);
++    \\    #pragma clang loop unroll(full)
++    \\    for (int j = 0; j < 4; ++j) {
++    \\      qk_a1[j] = qa1[j]; qk_a1[4 + j] = qb1[j]; qk_a1[8 + j] = qa1[4 + j]; qk_a1[12 + j] = qb1[4 + j];
++    \\    }
++    \\  }
++    \\}
++    \\const auto z8 = metal::vec<T, 8>(T(0));
++    \\const int kd0 = d0 + int(fcol), kd1 = d0 + 32 + int(fcol);
++    \\
++    \\auto do_qk_softmax = [&](metal::vec<T, 8> u00, metal::vec<T, 8> u01, metal::vec<T, 8> u02, metal::vec<T, 8> u03,
++    \\                         metal::vec<T, 8> u10, metal::vec<T, 8> u11, metal::vec<T, 8> u12, metal::vec<T, 8> u13,
++    \\                         uint valid_mask) {
++    \\  auto s_ct = qk_op.template get_destination_cooperative_tensor<qk_at, qk_bt, float>();
++    \\  #pragma clang loop unroll(full)
++    \\  for (int i = 0; i < 16; ++i) s_ct[i] = 0.0f;
++    \\  #pragma clang loop unroll(full)
++    \\  for (int j = 0; j < 4; ++j) {
++    \\    qk_b[j] = u00[j]; qk_b[4 + j] = u01[j]; qk_b[8 + j] = u02[j]; qk_b[12 + j] = u03[j];
++    \\    qk_b[16 + j] = u00[4 + j]; qk_b[20 + j] = u01[4 + j]; qk_b[24 + j] = u02[4 + j]; qk_b[28 + j] = u03[4 + j];
++    \\  }
++    \\  qk_op.run(qk_a0, qk_b, s_ct);
++    \\  if (QS > 1) {
++    \\    #pragma clang loop unroll(full)
++    \\    for (int j = 0; j < 4; ++j) {
++    \\      qk_b[j] = u10[j]; qk_b[4 + j] = u11[j]; qk_b[8 + j] = u12[j]; qk_b[12 + j] = u13[j];
++    \\      qk_b[16 + j] = u10[4 + j]; qk_b[20 + j] = u11[4 + j]; qk_b[24 + j] = u12[4 + j]; qk_b[28 + j] = u13[4 + j];
++    \\    }
++    \\    qk_op.run(qk_a1, qk_b, s_ct);
++    \\  }
++    \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0)) * KT + (int(nc0) ^ sw(int(nr0)))) = float4(s_ct[0], s_ct[1], s_ct[2], s_ct[3]);
++    \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0) + 8) * KT + (int(nc0) ^ sw(int(nr0)))) = float4(s_ct[4], s_ct[5], s_ct[6], s_ct[7]);
++    \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0)) * KT + ((16 + int(nc0)) ^ sw(int(nr0)))) = float4(s_ct[8], s_ct[9], s_ct[10], s_ct[11]);
++    \\  *(threadgroup float4*)(sp + (int(sg) * HB + int(nr0) + 8) * KT + ((16 + int(nc0)) ^ sw(int(nr0)))) = float4(s_ct[12], s_ct[13], s_ct[14], s_ct[15]);
++    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\  float sv[NJ], tmax = -INFINITY;
++    \\  #pragma clang loop unroll(full)
++    \\  for (int jj = 0; jj < NJ; ++jj) {
++    \\    const int j = sub + jj * TPH;
++    \\    float v = -INFINITY;
++    \\    if (((valid_mask >> j) & 1u) != 0u) {
++    \\      float a = 0.0f;
++    \\      #pragma clang loop unroll(full)
++    \\      for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + (j ^ sw(hh))];
++    \\      v = a * scale;
++    \\    }
++    \\    sv[jj] = v;
++    \\    tmax = metal::max(tmax, v);
++    \\  }
++    \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
++    \\  const float mn = metal::max(m, tmax);
++    \\  const float corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
++    \\  float psum = 0.0f;
++    \\  #pragma clang loop unroll(full)
++    \\  for (int jj = 0; jj < NJ; ++jj) {
++    \\    const int j = sub + jj * TPH;
++    \\    const float p = (sv[jj] > -INFINITY) ? metal::exp2(sv[jj] - mn) : 0.0f;
++    \\    psum += p;
++    \\    const T hi = T(p);
++    \\    phl[hh * KT + (j ^ sw(hh))] = metal::vec<T, 2>(T(p - float(hi)), hi);
++    \\  }
++    \\  for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
++    \\  lsum = lsum * corr + psum;
++    \\  m = mn;
++    \\  if (sub == 0) cr[hh] = corr;
++    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\  const float cr0 = cr[int(nr0)], cr1 = cr[int(nr0) + 8];
++    \\  if (metal::simd_any(cr0 != 1.0f || cr1 != 1.0f)) {
++    \\    #pragma clang loop unroll(full)
++    \\    for (int h = 0; h < 2; ++h) {
++    \\      #pragma clang loop unroll(full)
++    \\      for (int j = 0; j < 4; ++j) {
++    \\        of0[8 * h + j] *= cr0; of0[8 * h + 4 + j] *= cr1;
++    \\        if (QS > 1) { of1[8 * h + j] *= cr0; of1[8 * h + 4 + j] *= cr1; }
++    \\      }
++    \\    }
++    \\  }
++    \\};
++    \\
++    \\auto do_pv_half = [&](int f, metal::vec<T, 8> w0, metal::vec<T, 8> w1, metal::vec<T, 8> w2, metal::vec<T, 8> w3) {
++    \\  const metal::vec<T, 8> r0 = *(const threadgroup metal::vec<T, 8>*)(phl + int(nr0) * KT + ((f * 16 + int(nc0)) ^ sw(int(nr0))));
++    \\  const metal::vec<T, 8> r1 = *(const threadgroup metal::vec<T, 8>*)(phl + (int(nr0) + 8) * KT + ((f * 16 + int(nc0)) ^ sw(int(nr0))));
++    \\  #pragma clang loop unroll(full)
++    \\  for (int j = 0; j < 4; ++j) {
++    \\    pv_a[j] = r0[2 * j]; pv_a[4 + j] = r1[2 * j];
++    \\    pv_a[8 + j] = r0[2 * j + 1]; pv_a[12 + j] = r1[2 * j + 1];
++    \\  }
++    \\  #pragma clang loop unroll(full)
++    \\  for (int j = 0; j < 4; ++j) {
++    \\    pv_b[j] = w0[j]; pv_b[4 + j] = w1[j]; pv_b[8 + j] = w0[4 + j]; pv_b[12 + j] = w1[4 + j];
++    \\    pv_b[16 + j] = w0[j]; pv_b[20 + j] = w1[j]; pv_b[24 + j] = w0[4 + j]; pv_b[28 + j] = w1[4 + j];
++    \\  }
++    \\  pv_op.run(pv_a, pv_b, of0);
++    \\  if (QS > 1) {
++    \\    #pragma clang loop unroll(full)
++    \\    for (int j = 0; j < 4; ++j) {
++    \\      pv_b[j] = w2[j]; pv_b[4 + j] = w3[j]; pv_b[8 + j] = w2[4 + j]; pv_b[12 + j] = w3[4 + j];
++    \\      pv_b[16 + j] = w2[j]; pv_b[20 + j] = w3[j]; pv_b[24 + j] = w2[4 + j]; pv_b[28 + j] = w3[4 + j];
++    \\    }
++    \\    pv_op.run(pv_a, pv_b, of1);
++    \\  }
++    \\};
++    \\
++    \\auto do_pv = [&](metal::vec<T, 8> u00, metal::vec<T, 8> u01, metal::vec<T, 8> u02, metal::vec<T, 8> u03,
++    \\                 metal::vec<T, 8> u10, metal::vec<T, 8> u11, metal::vec<T, 8> u12, metal::vec<T, 8> u13) {
++    \\  do_pv_half(0, u00, u01, u10, u11);
++    \\  do_pv_half(1, u02, u03, u12, u13);
++    \\};
++    \\
++    \\// Phase 1: contiguous sliding window [c0, c0 + nw)
++    \\for (int t0 = 0; t0 < nw; t0 += KT) {
++    \\  const int rem = nw - t0;
++    \\  const uint valid_mask = rem >= KT ? 0xffffffffu : ((1u << uint(rem)) - 1u);
++    \\  const int k0 = t0 + int(nr0), k1 = k0 + 8, k2 = k0 + 16, k3 = k0 + 24;
++    \\  const auto u00 = k0 < nw ? dsv41_ld8(keys + size_t(c0 + k0) * D + kd0) : z8;
++    \\  const auto u01 = k1 < nw ? dsv41_ld8(keys + size_t(c0 + k1) * D + kd0) : z8;
++    \\  const auto u02 = k2 < nw ? dsv41_ld8(keys + size_t(c0 + k2) * D + kd0) : z8;
++    \\  const auto u03 = k3 < nw ? dsv41_ld8(keys + size_t(c0 + k3) * D + kd0) : z8;
++    \\  const auto u10 = (QS > 1 && k0 < nw) ? dsv41_ld8(keys + size_t(c0 + k0) * D + kd1) : z8;
++    \\  const auto u11 = (QS > 1 && k1 < nw) ? dsv41_ld8(keys + size_t(c0 + k1) * D + kd1) : z8;
++    \\  const auto u12 = (QS > 1 && k2 < nw) ? dsv41_ld8(keys + size_t(c0 + k2) * D + kd1) : z8;
++    \\  const auto u13 = (QS > 1 && k3 < nw) ? dsv41_ld8(keys + size_t(c0 + k3) * D + kd1) : z8;
++    \\  do_qk_softmax(u00, u01, u02, u03, u10, u11, u12, u13, valid_mask);
++    \\  do_pv(u00, u01, u02, u03, u10, u11, u12, u13);
++    \\}
++    \\
++    \\// Phase 2: selected compressed rows [0, K)
++    \\for (int t0 = 0; t0 < K; t0 += KT) {
++    \\  const int tk_idx = t0 + int(lane);
++    \\  int cid = -1;
++    \\  if (tk_idx < K) {
++    \\    const int c = topk[size_t(l) * K + tk_idx];
++    \\    if (c >= 0 && c < nc) cid = c;
++    \\  }
++    \\  const uint valid_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(cid >= 0)));
++    \\  if (valid_mask == 0u) continue;
++    \\  const int r0 = metal::simd_shuffle(cid, ushort(nr0));
++    \\  const int r1 = metal::simd_shuffle(cid, ushort(nr0 + 8));
++    \\  const int r2 = metal::simd_shuffle(cid, ushort(nr0 + 16));
++    \\  const int r3 = metal::simd_shuffle(cid, ushort(nr0 + 24));
++    \\
++    ++ (if (packed_comp)
++        \\  auto ld_fp4 = [&](int r, int kd) -> metal::vec<T, 8> {
++        \\    if (r < 0) return z8;
++        \\    const size_t row = size_t(r);
++        \\    return dsv41_fp4_dec8<T, MODE>(dsv41_ld_u32(ccodes + row * (D / 2) + kd / 2), uint(cscales[row * (D / G) + kd / G]));
++        \\  };
++        \\  const auto u00 = ld_fp4(r0, kd0), u01 = ld_fp4(r1, kd0), u02 = ld_fp4(r2, kd0), u03 = ld_fp4(r3, kd0);
++        \\  const auto u10 = (QS > 1) ? ld_fp4(r0, kd1) : z8;
++        \\  const auto u11 = (QS > 1) ? ld_fp4(r1, kd1) : z8;
++        \\  const auto u12 = (QS > 1) ? ld_fp4(r2, kd1) : z8;
++        \\  const auto u13 = (QS > 1) ? ld_fp4(r3, kd1) : z8;
++        \\
++    else
++        \\  const auto u00 = r0 >= 0 ? dsv41_ld8(comp + size_t(r0) * D + kd0) : z8;
++        \\  const auto u01 = r1 >= 0 ? dsv41_ld8(comp + size_t(r1) * D + kd0) : z8;
++        \\  const auto u02 = r2 >= 0 ? dsv41_ld8(comp + size_t(r2) * D + kd0) : z8;
++        \\  const auto u03 = r3 >= 0 ? dsv41_ld8(comp + size_t(r3) * D + kd0) : z8;
++        \\  const auto u10 = (QS > 1 && r0 >= 0) ? dsv41_ld8(comp + size_t(r0) * D + kd1) : z8;
++        \\  const auto u11 = (QS > 1 && r1 >= 0) ? dsv41_ld8(comp + size_t(r1) * D + kd1) : z8;
++        \\  const auto u12 = (QS > 1 && r2 >= 0) ? dsv41_ld8(comp + size_t(r2) * D + kd1) : z8;
++        \\  const auto u13 = (QS > 1 && r3 >= 0) ? dsv41_ld8(comp + size_t(r3) * D + kd1) : z8;
++        \\
++    ) ++
++        \\  do_qk_softmax(u00, u01, u02, u03, u10, u11, u12, u13, valid_mask);
++        \\  do_pv(u00, u01, u02, u03, u10, u11, u12, u13);
++        \\}
++        \\
++        \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
++        \\// Inverse-RoPE (cos, -sin) once per threadgroup into the dead `sp`: RD <= D <= 512, so RD/2 <= NT = 256 is one pass.
++        \\if (EPI && RD > 0 && int(tid) < RD / 2) {
++        \\  #pragma clang fp contract(off)
++        \\  const float theta = float(meta[4] + l) * freqs[tid];
++        \\  sp[tid] = metal::precise::cos(theta);
++        \\  sp[256 + tid] = -metal::precise::sin(theta);
++        \\}
++        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++        \\if (EPI) {
++        \\  const bool sg_rope = (RD > 0) && (d0 + DS > D - RD);
++        \\  const int out_stride = q_shape[0], out_off = l;
++        \\  auto emit_epi = [&](int ks, const thread auto& acc) {
++        \\    #pragma clang loop unroll(full)
++        \\    for (int hs = 0; hs < 2; ++hs) {
++        \\      const int row = int(nr0) + hs * 8;
++        \\      const float inv = rl[row];
++        \\      const int head = h0 + row;
++        \\      float v[8];
++        \\      #pragma clang loop unroll(full)
++        \\      for (int j = 0; j < 4; ++j) {
++        \\        v[j] = float(OT(acc[hs * 4 + j] * inv));
++        \\        v[4 + j] = float(OT(acc[8 + hs * 4 + j] * inv));
++        \\      }
++        \\      if (sg_rope) {
++        \\        #pragma clang fp contract(off)
++        \\        #pragma clang loop unroll(full)
++        \\        for (int p = 0; p < 4; ++p) {
++        \\          const int c = d0 + ks * 32 + int(fcol) + p * 2;
++        \\          if (c >= D - RD) {
++        \\            const float x1 = v[p * 2], x2 = v[p * 2 + 1];
++        \\            const int rp = (c - (D - RD)) / 2;
++        \\            const float cs = sp[rp], sn = sp[256 + rp];
++        \\            v[p * 2] = float(OT(x1 * cs - x2 * sn));
++        \\            v[p * 2 + 1] = float(OT(x1 * sn + x2 * cs));
++        \\          }
++        \\        }
++        \\      }
++        \\      metal::vec<OT, 4> b0, b1;
++        \\      if (QAT) {
++        \\        float amax = 0.0f;
++        \\        #pragma clang loop unroll(full)
++        \\        for (int j = 0; j < 8; ++j) amax = metal::max(amax, metal::abs(v[j]));
++        \\        amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(1)));
++        \\        amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(8)));
++        \\        float sc, inv_sc;
++        \\        dsv41_qat_scale0_pair(amax, sc, inv_sc);
++        \\        b0 = dsv41_qat_round0_vec4<OT>(float4(v[0], v[1], v[2], v[3]), sc, inv_sc);
++        \\        b1 = dsv41_qat_round0_vec4<OT>(float4(v[4], v[5], v[6], v[7]), sc, inv_sc);
++        \\      } else {
++        \\        b0 = metal::vec<OT, 4>(OT(v[0]), OT(v[1]), OT(v[2]), OT(v[3]));
++        \\        b1 = metal::vec<OT, 4>(OT(v[4]), OT(v[5]), OT(v[6]), OT(v[7]));
++        \\      }
++        \\      const int flat = head * D + d0 + ks * 32 + int(fcol);
++        \\      const int rem = flat % GIN;
++        \\      if ((GIN & 7) == 0 && (rem & 7) == 0 && rem + 8 <= GIN) {
++        \\        device OT* dst = out + (size_t(flat / GIN) * out_stride + out_off) * GIN + rem;
++        \\        *(device metal::vec<OT, 8>*)dst = metal::vec<OT, 8>(b0[0], b0[1], b0[2], b0[3], b1[0], b1[1], b1[2], b1[3]);
++        \\      } else {
++        \\        const int flat1 = flat + 4;
++        \\        device OT* dst0 = out + (size_t(flat / GIN) * out_stride + out_off) * GIN + rem;
++        \\        device OT* dst1 = out + (size_t(flat1 / GIN) * out_stride + out_off) * GIN + flat1 % GIN;
++        \\        *(device metal::vec<OT, 4>*)dst0 = b0;
++        \\        *(device metal::vec<OT, 4>*)dst1 = b1;
++        \\      }
++        \\    }
++        \\  };
++        \\  emit_epi(0, of0);
++        \\  if (QS > 1) emit_epi(1, of1);
++        \\} else {
++        \\  auto emit_plain = [&](int ks, const thread auto& acc) {
++        \\    #pragma clang loop unroll(full)
++        \\    for (int hs = 0; hs < 2; ++hs) {
++        \\      const int row = int(nr0) + hs * 8;
++        \\      const float inv = rl[row];
++        \\      const int head = h0 + row;
++        \\      device OT* dst = out + (size_t(l) * H + head) * D + d0 + ks * 32 + int(fcol);
++        \\      *(device metal::vec<OT, 8>*)dst = metal::vec<OT, 8>(
++        \\        OT(acc[hs * 4 + 0] * inv), OT(acc[hs * 4 + 1] * inv),
++        \\        OT(acc[hs * 4 + 2] * inv), OT(acc[hs * 4 + 3] * inv),
++        \\        OT(acc[8 + hs * 4 + 0] * inv), OT(acc[8 + hs * 4 + 1] * inv),
++        \\        OT(acc[8 + hs * 4 + 2] * inv), OT(acc[8 + hs * 4 + 3] * inv));
++        \\    }
++        \\  };
++        \\  emit_plain(0, of0);
++        \\  if (QS > 1) emit_plain(1, of1);
++        \\}
++    ;
++}
++
++pub const ATTN_NAX_KT32_SOURCE: [:0]const u8 = attnNaxKt32Source(false);
++pub const ATTN_NAX_FP4_KT32_SOURCE: [:0]const u8 = attnNaxKt32Source(true);
++var attn_nax_kt32_def = Def{ .name = "dsv41_attn_nax_kt32", .ins = &.{ "q", "keys", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER, .kt = 32 };
++var attn_nax_fp4_kt32_def = Def{ .name = "dsv41_attn_nax_fp4_kt32", .ins = &.{ "q", "keys", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_NAX_FP4_KT32_SOURCE, .header = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_EPI_HEADER ++ ATTN_NAX_FP4_PACK_HEADER, .kt = 32 };
++
+ const fused_hb = 16;
+ const fused_nsg = 8;
+ const fused_kt = 16;
+@@ -1481,17 +1978,59 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
+     const keys = try sc.astype(keys_w, dt);
+     const comp = if (K > 0) try sc.astype(comp_rows, dt) else keys;
+     const picks = if (K > 0) try sc.astype(topk, .int32) else sc_mod.none;
+-    return attnFusedLaunch(sc, if (nax) &attn_nax_def else &attn_fused_def, sink, q, keys, &.{comp}, wp, window, K, if (K > 0) dim(comp_rows, 0) else 0, picks, scale, out_dt, &.{}, epi);
++    return attnFusedLaunch(sc, if (nax and useKt32(q)) &attn_nax_kt32_def else if (nax) &attn_nax_def else &attn_fused_def, sink, q, keys, &.{comp}, wp, window, K, if (K > 0) dim(comp_rows, 0) else 0, picks, scale, out_dt, &.{}, epi);
++}
++
++pub fn dequantCompFp4(sc: *Scope, codes: A, scales: A, d: usize, group: usize, mode: qat_mod.Qat, dt: mlx.mlx_dtype) !A {
++    if (mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or
++        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
++    const nc = dim(codes, 0);
++    if (nc == 0 or d == 0 or d > std.math.maxInt(c_int) or d % 32 != 0 or (group != 16 and group != 32) or
++        dim(codes, 1) != d / 2 or dim(scales, 0) != nc or dim(scales, 1) != d / group) return error.TensorShape;
++    const total = try std.math.mul(usize, nc, d / 32);
++    if (total > std.math.maxInt(c_int)) return error.TensorShape;
++    var comp_bf: [1]A = undefined;
++    try launch(sc, &dequant_comp_fp4_def, &.{ codes, scales }, &.{.{ .shape = &.{ ci(nc), ci(d) }, .dt = dt }}, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 }, &.{
++        .{ .name = "D", .v = ci(d) },
++        .{ .name = "G", .v = ci(group) },
++        .{ .name = "MODE", .v = qat_mod.packMode(mode) },
++    }, &.{.{ .name = "T", .dt = dt }}, &comp_bf);
++    return comp_bf[0];
++}
++
++fn useKt32(q: A) bool {
++    const d = dim(q, 2);
++    return mlx.mlx_array_dtype(q) == .bfloat16 and (d == 256 or d == 512);
+ }
+ 
+ /// `attnFused` with the picked rows read where the compressed store keeps them: `codes` `[rows, D / 2]` and
+ /// `scales` `[rows, D / group]` (`qat_mod.packFp4`'s form), `topk` the ids into them. Each row is decoded as
+ /// `qat_mod.unpackFp4` does, so the heads are the bytes `attnFused` gives for the unpacked rows.
+ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, scale: f32, out_dt: mlx.mlx_dtype, epi: ?Epilogue, nax: bool) !A {
+-    std.debug.assert(group % 8 == 0 and dim(codes, 1) * 2 == dim(q, 2));
++    try checkPackedAttn(q, codes, scales, mode, group, topk, epi);
++    const d = dim(q, 2);
++    const nc = dim(codes, 0);
++    const n = dim(topk, 1);
++    const kt32 = nax and useKt32(q) and (group == 16 or group == 32);
++    if (kt32 and dim(q, 0) > 16 and n > 0 and nc > 0 and nc <= dequant_table_max_rows and dim(q, 0) * n >= 4 * nc) {
++        const table = try dequantCompFp4(sc, codes, scales, d, group, mode, .bfloat16);
++        return attnFused(sc, sink, q, keys_w, wp, window, table, topk, scale, out_dt, epi, true);
++    }
+     const keys = try sc.astype(keys_w, mlx.mlx_array_dtype(q));
+     const extra = [_]Tmpl{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = qat_mod.packMode(mode) } };
+-    return attnFusedLaunch(sc, if (nax) &attn_nax_fp4_def else &attn_fused_fp4_def, sink, q, keys, &.{ codes, scales }, wp, window, dim(topk, 1), dim(codes, 0), try sc.astype(topk, .int32), scale, out_dt, &extra, epi);
++    return attnFusedLaunch(sc, if (kt32) &attn_nax_fp4_kt32_def else if (nax) &attn_nax_fp4_def else &attn_fused_fp4_def, sink, q, keys, &.{ codes, scales }, wp, window, dim(topk, 1), dim(codes, 0), try sc.astype(topk, .int32), scale, out_dt, &extra, epi);
++}
++
++/// `attnFusedPacked`'s operands as both its arms read them: an FP4 store of `uint8` codes `[nc, D / 2]` and scales
++/// `[nc, D / group]`, and at least one `topk` row for each query row.
++fn checkPackedAttn(q: A, codes: A, scales: A, mode: qat_mod.Qat, group: usize, topk: A, epi: ?Epilogue) !void {
++    if (mlx.getShape(q).len != 3 or mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or mlx.getShape(topk).len != 2 or
++        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or mode == .fp8_ue8m0) return error.TensorShape;
++    const d = dim(q, 2);
++    const nc = dim(codes, 0);
++    if (d == 0 or group == 0 or group % 8 != 0 or d % group != 0 or dim(codes, 1) * 2 != d or
++        dim(scales, 0) != nc or dim(scales, 1) != d / group or dim(topk, 0) < dim(q, 0)) return error.TensorShape;
++    if (epi) |e| if (e.og == 0 or (dim(q, 1) * d) % e.og != 0 or e.rd > d) return error.TensorShape;
+ }
+ 
+ /// `comp`: the picked rows' arrays, as `def` takes them; `picks`: `topk` as int32, none without picks.
+@@ -1516,7 +2055,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const
+         .{ .name = "D", .v = ci(D) },
+         .{ .name = "HB", .v = fused_hb },
+         .{ .name = "NSG", .v = fused_nsg },
+-        .{ .name = "KT", .v = fused_kt },
++        .{ .name = "KT", .v = def.kt },
+         .{ .name = "EPI", .v = @intFromBool(epi != null) },
+         .{ .name = "RD", .v = if (epi) |e| ci(e.rd) else 0 },
+         .{ .name = "QAT", .v = if (epi) |e| @intFromBool(e.qat) else 0 },
+@@ -1586,12 +2125,19 @@ fn attnNaxTrial(a: std.mem.Allocator, h: usize, d: usize, rd: usize, og: usize,
+     qat_mod.invFreqs(f[0 .. rd / 2], rd, 65536, 160000, 16, 32, 1);
+     const freqs = try sc.floats(f[0 .. rd / 2], &.{ci(rd / 2)});
+     const epi: Epilogue = .{ .freqs = freqs, .rd = rd, .pos0 = 30720, .qat = true, .og = og };
+-    var packed_heads: [2][]const f32 = undefined;
+-    for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
+-        const y = try attnFusedPacked(&sc, sink, q, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, topk, scale, .bfloat16, epi, nax);
+-        out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
++    // All L rows take the hoisted table; the first `inline_rows` decode the store inside the kernel.
++    const inline_rows = 4;
++    for ([_]usize{ L, inline_rows }) |rows| {
++        const qr = try sc.slice(q, 0, 0, rows);
++        const tr = try sc.slice(topk, 0, 0, rows);
++        var packed_heads: [2][]const f32 = undefined;
++        for (&packed_heads, [_]bool{ false, true }) |*out, nax| {
++            const y = try attnFusedPacked(&sc, sink, qr, keys, wp, window, pk.codes, pk.scales, .fp4_e4m3, 16, tr, scale, .bfloat16, epi, nax);
++            out.* = try sc_mod.hostF32(try sc.astype(y, .float32));
++        }
++        if (!(maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000)) return false;
+     }
+-    return maxRelDiff(packed_heads[1], packed_heads[0]) <= bar * 5000;
++    return true;
+ }
+ 
+ // ── indexer ──────────────────────────────────────────────────────────────
+@@ -2069,6 +2615,342 @@ const IDX_NAX_GATHER_SOURCE: [:0]const u8 =
+ ++ IDX_NAX_COMMON;
+ 
+ var idx_nax_prep_def = Def{ .name = "dsv41_index_qprep", .ins = &.{ "q", "w", "wsc" }, .outs = &.{ "qa", "pq", "sqr" }, .source = IDX_NAX_PREP_SOURCE };
++pub const IDX_NAX_WIDE_SOURCE: [:0]const u8 =
++    \\using B4 = metal::vec<bfloat, 4>;
++    \\constexpr int KN = 32, KSTR = 128, R_PER_SG = 3, RB = 8 * R_PER_SG;
++    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const int L = q_shape[0], nb = codes_shape[0];
++    \\const int l0 = int(threadgroup_position_in_grid.y) * RB;
++    \\const int l_max = metal::min(l0 + RB - 1, L - 1);
++    \\const int it_n = meta[3];
++    \\const int tile0 = int(threadgroup_position_in_grid.x) * (it_n * KN);
++    \\const int max_seen = (meta[0] + l_max + 1) / meta[1] - meta[2];
++    \\const short fm = dsv41_nax_r(lane, 0), fn = dsv41_nax_c(lane, 0);
++    \\const float sc = wsc[0];
++    \\int lr[R_PER_SG], seen[R_PER_SG];
++    \\float w0[R_PER_SG], w1[R_PER_SG], w2[R_PER_SG], w3[R_PER_SG];
++    \\#pragma clang loop unroll(full)
++    \\for (int rr = 0; rr < R_PER_SG; ++rr) {
++    \\  lr[rr] = l0 + int(sg) + rr * 8;
++    \\  if (lr[rr] < L) {
++    \\    seen[rr] = (meta[0] + lr[rr] + 1) / meta[1] - meta[2];
++    \\    const size_t wb = size_t(lr[rr]) * 32;
++    \\    w0[rr] = float(w[wb + fm]) * sc;
++    \\    w1[rr] = float(w[wb + fm + 8]) * sc;
++    \\    w2[rr] = float(w[wb + fm + 16]) * sc;
++    \\    w3[rr] = float(w[wb + fm + 24]) * sc;
++    \\  } else {
++    \\    seen[rr] = 0;
++    \\    w0[rr] = 0.0f; w1[rr] = 0.0f; w2[rr] = 0.0f; w3[rr] = 0.0f;
++    \\  }
++    \\}
++    \\constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
++    \\mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
++    \\alignas(16) threadgroup bfloat kt[2][KN * KSTR];
++    \\const int k_local = int(tid) >> 3;
++    \\const int c_sub = int(tid) & 7;
++    \\const int g_sc = c_sub >> 1;
++    \\auto load_raw = [&](int n0, thread uint& pk0, thread uint& pk1, thread uint& sb) {
++    \\  const int kn = n0 + k_local;
++    \\  if (kn < nb) {
++    \\    const auto cp = codes + size_t(kn) * 64 + c_sub * 8;
++    \\    pk0 = dsv41_ld_u32(cp);
++    \\    pk1 = dsv41_ld_u32(cp + 4);
++    \\    sb = uint(scales[size_t(kn) * 4 + g_sc]);
++    \\  } else {
++    \\    pk0 = 0u; pk1 = 0u; sb = 127u;
++    \\  }
++    \\};
++    \\auto store_kt = [&](int buf, uint pk0, uint pk1, uint sb) {
++    \\  threadgroup B4* dst = (threadgroup B4*)(kt[buf] + k_local * KSTR + c_sub * 16);
++    \\  const float kf = as_type<float>(clamp(sb, 1u, 254u) << 23);
++    \\  dst[0] = B4(float4(dsv41_e2m1_half4(ushort(pk0 & 0xffffu))) * kf);
++    \\  dst[1] = B4(float4(dsv41_e2m1_half4(ushort(pk0 >> 16))) * kf);
++    \\  dst[2] = B4(float4(dsv41_e2m1_half4(ushort(pk1 & 0xffffu))) * kf);
++    \\  dst[3] = B4(float4(dsv41_e2m1_half4(ushort(pk1 >> 16))) * kf);
++    \\};
++    \\uint npk0 = 0u, npk1 = 0u, nsb = 127u;
++    \\if (tile0 < nb && tile0 < max_seen) {
++    \\  load_raw(tile0, npk0, npk1, nsb);
++    \\  store_kt(0, npk0, npk1, nsb);
++    \\}
++    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\for (int it = 0; it < it_n; ++it) {
++    \\  const int n0 = tile0 + it * KN;
++    \\  if (n0 >= nb) break;
++    \\  if (n0 >= max_seen) {
++    \\    const int end = metal::min(nb, tile0 + it_n * KN);
++    \\    for (int rr = l0; rr <= l_max; ++rr)
++    \\      for (int n = n0 + int(tid); n < end; n += 256) scores[size_t(rr) * nb + n] = -INFINITY;
++    \\    break;
++    \\  }
++    \\  const int buf = it & 1;
++    \\  const bool has_next = (it + 1 < it_n) && (n0 + KN < nb) && (n0 + KN < max_seen);
++    \\  if (has_next) load_raw(n0 + KN, npk0, npk1, nsb);
++    \\  auto kt_t = metal::tensor(kt[buf], metal::dextents<int, 2>{128, 32}, metal::array<int, 2>{1, KSTR});
++    \\  auto k0 = kt_t.template slice<128, 32>(0, 0);
++    \\  #pragma clang loop unroll(full)
++    \\  for (int rr = 0; rr < R_PER_SG; ++rr) {
++    \\    const int l = lr[rr];
++    \\    if (l < L) {
++    \\      if (n0 >= seen[rr]) {
++    \\        const int n = n0 + int(lane);
++    \\        if (n < nb) scores[size_t(l) * nb + n] = -INFINITY;
++    \\      } else {
++    \\        auto qt_t = metal::tensor((device bfloat*)(q + size_t(l) * 32 * 128), metal::dextents<int, 2>{128, 32}, metal::array<int, 2>{1, 128});
++    \\        auto q0 = qt_t.template slice<128, 32>(0, 0);
++    \\        auto c = qk_op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(q0)>, metal::remove_addrspace_t<decltype(k0)>, float>();
++    \\        qk_op.run(q0, k0, c);
++    \\        #pragma clang loop unroll(full)
++    \\        for (int u = 0; u < 2; ++u) {
++    \\          float4 sv;
++    \\          #pragma clang loop unroll(full)
++    \\          for (int j = 0; j < 4; ++j) {
++    \\            float acc = metal::max(c[u * 8 + j], 0.0f) * w0[rr]
++    \\                      + metal::max(c[u * 8 + 4 + j], 0.0f) * w1[rr]
++    \\                      + metal::max(c[16 + u * 8 + j], 0.0f) * w2[rr]
++    \\                      + metal::max(c[16 + u * 8 + 4 + j], 0.0f) * w3[rr];
++    \\            acc += metal::simd_shuffle_xor(acc, ushort(2));
++    \\            acc += metal::simd_shuffle_xor(acc, ushort(4));
++    \\            acc += metal::simd_shuffle_xor(acc, ushort(16));
++    \\            sv[j] = acc;
++    \\          }
++    \\          if (fm == 0) {
++    \\            const int base_n = n0 + u * 16 + int(fn);
++    \\            const size_t out_off = size_t(l) * nb + base_n;
++    \\            if (base_n + 4 <= seen[rr] && base_n + 4 <= nb && (out_off & 3u) == 0u) {
++    \\              *(device float4*)(scores + out_off) = sv;
++    \\            } else {
++    \\              #pragma clang loop unroll(full)
++    \\              for (int j = 0; j < 4; ++j) {
++    \\                const int n = base_n + j;
++    \\                if (n < nb) scores[size_t(l) * nb + n] = n < seen[rr] ? sv[j] : -INFINITY;
++    \\              }
++    \\            }
++    \\          }
++    \\        }
++    \\      }
++    \\    }
++    \\  }
++    \\  if (has_next) store_kt(buf ^ 1, npk0, npk1, nsb);
++    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++    \\}
++;
++
++/// Each of eight independent simdgroups scores one query row against its gathered FP4 keys.
++pub const IDX_NAX_WIDE_GATHER_SOURCE: [:0]const u8 =
++    \\using B4 = metal::vec<bfloat, 4>;
++    \\using B8 = metal::vec<bfloat, 8>;
++    \\constexpr int KN = 32;
++    \\const uint sg = simdgroup_index_in_threadgroup;
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const int L = q_shape[0], nb = codes_shape[0], KB = blocks_shape[1], NC = KB * BS;
++    \\const int l = int(threadgroup_position_in_grid.y) * 8 + int(sg);
++    \\if (l >= L) return;
++    \\const int seen = (meta[0] + l + 1) / meta[1];
++    \\const int it_n = meta[2];
++    \\const int tile0 = int(threadgroup_position_in_grid.x) * (it_n * KN);
++    \\const short fm = dsv41_nax_r(lane, 0), fn = dsv41_nax_c(lane, 0);
++    \\const short fcol = short(fn * 2);
++    \\const float sc_w = wsc[0];
++    \\const size_t wb = size_t(l) * 32;
++    \\const float w0 = float(w[wb + fm]) * sc_w;
++    \\const float w1 = float(w[wb + fm + 8]) * sc_w;
++    \\const float w2 = float(w[wb + fm + 16]) * sc_w;
++    \\const float w3 = float(w[wb + fm + 24]) * sc_w;
++    \\const device bfloat* qr = q + size_t(l) * 32 * 128 + int(fcol);
++    \\const device bfloat* qh0 = qr + size_t(fm) * 128;
++    \\const device bfloat* qh1 = qr + size_t(fm + 8) * 128;
++    \\const device bfloat* qh2 = qr + size_t(fm + 16) * 128;
++    \\const device bfloat* qh3 = qr + size_t(fm + 24) * 128;
++    \\constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++    \\mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
++    \\auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
++    \\auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
++    \\using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
++    \\using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
++    \\const int byte_off = int(fcol) >> 1;
++    \\for (int it = 0; it < it_n; ++it) {
++    \\  const int n0 = tile0 + it * KN;
++    \\  if (n0 >= NC) break;
++    \\  const int n_lane = n0 + int(lane);
++    \\  int mykey = 0;
++    \\  bool vis = false;
++    \\  if (n_lane < NC) {
++    \\    const int blk = blocks[size_t(l) * KB + n_lane / BS];
++    \\    const size_t raw_k = size_t(uint(blk)) * size_t(BS) + size_t(n_lane % BS);
++    \\    vis = blk >= 0 && raw_k < size_t(seen) && raw_k < size_t(nb);
++    \\    mykey = vis ? int(raw_k) : 0;
++    \\  }
++    \\  const uint vis_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(vis)));
++    \\  if (vis_mask == 0u) {
++    \\    if (n_lane < NC) scores[size_t(l) * NC + n_lane] = -INFINITY;
++    \\    continue;
++    \\  }
++    \\  const int k0 = metal::simd_shuffle(mykey, ushort(fm));
++    \\  const int k1 = metal::simd_shuffle(mykey, ushort(fm + 8));
++    \\  const int k2 = metal::simd_shuffle(mykey, ushort(fm + 16));
++    \\  const int k3 = metal::simd_shuffle(mykey, ushort(fm + 24));
++    \\  const uint sc_w0 = dsv41_ld_u32(scales + size_t(k0) * 4);
++    \\  const uint sc_w1 = dsv41_ld_u32(scales + size_t(k1) * 4);
++    \\  const uint sc_w2 = dsv41_ld_u32(scales + size_t(k2) * 4);
++    \\  const uint sc_w3 = dsv41_ld_u32(scales + size_t(k3) * 4);
++    \\  auto c0 = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
++    \\  auto c1 = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
++    \\  #pragma clang loop unroll(full)
++    \\  for (int i = 0; i < 16; ++i) { c0[i] = 0.0f; c1[i] = 0.0f; }
++    \\  #pragma clang loop unroll(full)
++    \\  for (int g = 0; g < 4; ++g) {
++    \\    const int goff = byte_off + g * 16;
++    \\    {
++    \\      const uint pk0 = dsv41_ld_u32(codes + size_t(k0) * 64 + goff);
++    \\      const uint pk1 = dsv41_ld_u32(codes + size_t(k1) * 64 + goff);
++    \\      const uint sb0 = (sc_w0 >> uint(g * 8)) & 255u;
++    \\      const uint sb1 = (sc_w1 >> uint(g * 8)) & 255u;
++    \\      const float kf0 = as_type<float>(clamp(sb0, 1u, 254u) << 23);
++    \\      const float kf1 = as_type<float>(clamp(sb1, 1u, 254u) << 23);
++    \\      const B4 r0a = B4(float4(dsv41_e2m1_half4(ushort(pk0 & 0xffffu))) * kf0);
++    \\      const B4 r0b = B4(float4(dsv41_e2m1_half4(ushort(pk0 >> 16))) * kf0);
++    \\      const B4 r1a = B4(float4(dsv41_e2m1_half4(ushort(pk1 & 0xffffu))) * kf1);
++    \\      const B4 r1b = B4(float4(dsv41_e2m1_half4(ushort(pk1 >> 16))) * kf1);
++    \\      #pragma clang loop unroll(full)
++    \\      for (int j = 0; j < 4; ++j) {
++    \\        kb_ct[j] = r0a[j];      kb_ct[4 + j] = r1a[j];
++    \\        kb_ct[16 + j] = r0b[j]; kb_ct[20 + j] = r1b[j];
++    \\      }
++    \\    }
++    \\    {
++    \\      const uint pk2 = dsv41_ld_u32(codes + size_t(k2) * 64 + goff);
++    \\      const uint pk3 = dsv41_ld_u32(codes + size_t(k3) * 64 + goff);
++    \\      const uint sb2 = (sc_w2 >> uint(g * 8)) & 255u;
++    \\      const uint sb3 = (sc_w3 >> uint(g * 8)) & 255u;
++    \\      const float kf2 = as_type<float>(clamp(sb2, 1u, 254u) << 23);
++    \\      const float kf3 = as_type<float>(clamp(sb3, 1u, 254u) << 23);
++    \\      const B4 r2a = B4(float4(dsv41_e2m1_half4(ushort(pk2 & 0xffffu))) * kf2);
++    \\      const B4 r2b = B4(float4(dsv41_e2m1_half4(ushort(pk2 >> 16))) * kf2);
++    \\      const B4 r3a = B4(float4(dsv41_e2m1_half4(ushort(pk3 & 0xffffu))) * kf3);
++    \\      const B4 r3b = B4(float4(dsv41_e2m1_half4(ushort(pk3 >> 16))) * kf3);
++    \\      #pragma clang loop unroll(full)
++    \\      for (int j = 0; j < 4; ++j) {
++    \\        kb_ct[8 + j] = r2a[j];  kb_ct[12 + j] = r3a[j];
++    \\        kb_ct[24 + j] = r2b[j]; kb_ct[28 + j] = r3b[j];
++    \\      }
++    \\    }
++    \\    {
++    \\      const B8 v0 = *(const device B8*)(qh0 + g * 32);
++    \\      const B8 v1 = *(const device B8*)(qh1 + g * 32);
++    \\      qa_ct[0] = v0[0]; qa_ct[1] = v0[1]; qa_ct[2] = v0[2]; qa_ct[3] = v0[3];
++    \\      qa_ct[4] = v1[0]; qa_ct[5] = v1[1]; qa_ct[6] = v1[2]; qa_ct[7] = v1[3];
++    \\      qa_ct[8] = v0[4]; qa_ct[9] = v0[5]; qa_ct[10] = v0[6]; qa_ct[11] = v0[7];
++    \\      qa_ct[12] = v1[4]; qa_ct[13] = v1[5]; qa_ct[14] = v1[6]; qa_ct[15] = v1[7];
++    \\      qk_op.run(qa_ct, kb_ct, c0);
++    \\    }
++    \\    {
++    \\      const B8 v0 = *(const device B8*)(qh2 + g * 32);
++    \\      const B8 v1 = *(const device B8*)(qh3 + g * 32);
++    \\      qa_ct[0] = v0[0]; qa_ct[1] = v0[1]; qa_ct[2] = v0[2]; qa_ct[3] = v0[3];
++    \\      qa_ct[4] = v1[0]; qa_ct[5] = v1[1]; qa_ct[6] = v1[2]; qa_ct[7] = v1[3];
++    \\      qa_ct[8] = v0[4]; qa_ct[9] = v0[5]; qa_ct[10] = v0[6]; qa_ct[11] = v0[7];
++    \\      qa_ct[12] = v1[4]; qa_ct[13] = v1[5]; qa_ct[14] = v1[6]; qa_ct[15] = v1[7];
++    \\      qk_op.run(qa_ct, kb_ct, c1);
++    \\    }
++    \\  }
++    \\  #pragma clang loop unroll(full)
++    \\  for (int u = 0; u < 2; ++u) {
++    \\    float4 sv;
++    \\    #pragma clang loop unroll(full)
++    \\    for (int j = 0; j < 4; ++j) {
++    \\      float acc = metal::max(c0[u * 8 + j], 0.0f) * w0
++    \\                + metal::max(c0[u * 8 + 4 + j], 0.0f) * w1
++    \\                + metal::max(c1[u * 8 + j], 0.0f) * w2
++    \\                + metal::max(c1[u * 8 + 4 + j], 0.0f) * w3;
++    \\      acc += metal::simd_shuffle_xor(acc, ushort(2));
++    \\      acc += metal::simd_shuffle_xor(acc, ushort(4));
++    \\      acc += metal::simd_shuffle_xor(acc, ushort(16));
++    \\      sv[j] = acc;
++    \\    }
++    \\    if (fm == 0) {
++    \\      const int base_n = n0 + u * 16 + int(fn);
++    \\      const uint nib = (vis_mask >> (u * 16 + int(fn))) & 15u;
++    \\      const size_t out_off = size_t(l) * NC + base_n;
++    \\      if (nib == 15u && base_n + 4 <= NC && (out_off & 3u) == 0u) {
++    \\        *(device float4*)(scores + out_off) = sv;
++    \\      } else {
++    \\        #pragma clang loop unroll(full)
++    \\        for (int j = 0; j < 4; ++j) {
++    \\          const int n = base_n + j;
++    \\          if (n < NC) scores[size_t(l) * NC + n] = ((nib >> j) & 1u) ? sv[j] : -INFINITY;
++    \\        }
++    \\      }
++    \\    }
++    \\  }
++    \\}
++;
++
++pub const IDX_NAX_WIDE_HEADER: [:0]const u8 = ATTN_NAX_HEADER ++ VEC_LOAD_HEADER ++ ATTN_NAX_FP4_HELPER;
++var idx_nax_wide_def = Def{ .name = "dsv41_index_nax_wide", .ins = &.{ "q", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_WIDE_SOURCE, .header = IDX_NAX_WIDE_HEADER };
++var idx_nax_wide_gather_def = Def{ .name = "dsv41_index_nax_wide_gather", .ins = &.{ "q", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_WIDE_GATHER_SOURCE, .header = IDX_NAX_WIDE_HEADER };
++fn checkWideIndex(q: A, codes: A, scales: A, w: A, p0: usize, ratio: usize) !void {
++    if (mlx.getShape(q).len != 3 or mlx.getShape(codes).len != 2 or mlx.getShape(scales).len != 2 or mlx.getShape(w).len != 2 or
++        mlx.mlx_array_dtype(codes) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8 or
++        dim(q, 0) == 0 or dim(q, 1) != 32 or dim(q, 2) != 128 or dim(codes, 0) == 0 or dim(codes, 1) != 64 or
++        dim(scales, 0) != dim(codes, 0) or dim(scales, 1) != 4 or dim(w, 0) != dim(q, 0) or dim(w, 1) != 32 or
++        ratio == 0 or ratio > std.math.maxInt(c_int) or p0 > std.math.maxInt(c_int) - dim(q, 0)) return error.TensorShape;
++}
++
++/// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`), scoring `codes`/`scales` starting
++/// at `key0` directly with `8` SGs (`RB = 24` rows/TG), double-buffered `16 KiB` TG `kt`, and `matmul2d(32, 32, 128)`.
++pub fn indexScoresWideNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, key0: usize) !A {
++    try checkWideIndex(q, codes, scales, w, p0, ratio);
++    const L = dim(q, 0);
++    const nb = dim(codes, 0);
++    if (key0 > std.math.maxInt(c_int) - nb) return error.TensorShape;
++    const q_bf = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
++    const row_blocks = (L + 23) / 24;
++    const it: usize = blk: {
++        var step: usize = 8;
++        while (step > 1) {
++            const nt = (nb + step * 32 - 1) / (step * 32);
++            if (nt * row_blocks >= 160) break;
++            step /= 2;
++        }
++        break :blk step;
++    };
++    const meta = try sc.ints(&.{ ci(p0), ci(ratio), ci(key0), ci(it) }, &.{4});
++    const wsc = try f32Const(sc, &.{wscale});
++    const tiles = (nb + it * 32 - 1) / (it * 32);
++    var o: [1]A = undefined;
++    try launch(sc, &idx_nax_wide_def, &.{ q_bf, codes, scales, w, meta, wsc }, &.{.{ .shape = &.{ ci(L), ci(nb) }, .dt = .float32 }}, .{ tiles * 256, row_blocks, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &o);
++    return o[0];
++}
++
++/// Direct-FP4 wide NAX prefill gather indexer over candidate `blocks` `[L, KB]` (`bs` keys per block).
++pub fn indexScoresWideGatherNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, blocks: A, bs: usize) !A {
++    try checkWideIndex(q, codes, scales, w, p0, ratio);
++    const L = dim(q, 0);
++    if (mlx.getShape(blocks).len != 2 or mlx.mlx_array_dtype(blocks) != .int32 or dim(blocks, 0) != L or
++        bs == 0 or dim(blocks, 1) == 0 or bs > std.math.maxInt(c_int) / dim(blocks, 1)) return error.TensorShape;
++    const nc = dim(blocks, 1) * bs;
++    const q_bf = if (mlx.mlx_array_dtype(q) == .bfloat16) q else try sc.astype(q, .bfloat16);
++    const row_blocks = (L + 7) / 8;
++    const it: usize = blk: {
++        var step: usize = 16;
++        while (step > 1) {
++            const nt = (nc + step * 32 - 1) / (step * 32);
++            if (nt * row_blocks >= 320) break;
++            step /= 2;
++        }
++        break :blk step;
++    };
++    const meta = try sc.ints(&.{ ci(p0), ci(ratio), ci(it) }, &.{3});
++    const wsc = try f32Const(sc, &.{wscale});
++    const tiles = (nc + it * 32 - 1) / (it * 32);
++    var o: [1]A = undefined;
++    try launch(sc, &idx_nax_wide_gather_def, &.{ q_bf, codes, scales, w, meta, wsc, blocks }, &.{.{ .shape = &.{ ci(L), ci(nc) }, .dt = .float32 }}, .{ tiles * 256, row_blocks, 1 }, .{ 256, 1, 1 }, &.{.{ .name = "BS", .v = ci(bs) }}, &.{}, &o);
++    return o[0];
++}
++
+ var idx_nax_def = Def{ .name = "dsv41_index_scores_nax", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
+ var idx_nax_gather_def = Def{ .name = "dsv41_index_scores_nax_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_GATHER_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
+ 
+@@ -2592,13 +3474,17 @@ pub fn hcNorm(sc: *Scope, z: A, x: A, cpre: A, norm_w: A, iters: usize, eps: A)
+ 
+ /// Whether `hcExpandFused` reproduces this GPU's `hcExpandOps` byte for byte; set by `probeHc`.
+ var hc_expand_tf32 = false;
++var hc_expand_fp32 = false;
+ 
+-pub fn hcExpandProbed() bool {
+-    return hc_expand_tf32;
++/// The arm `hcExpandFused` serves with, null while the op chain serves every expand.
++pub fn hcExpandArm() ?[]const u8 {
++    if (hc_expand_tf32) return "tf32";
++    if (hc_expand_fp32) return "fp32";
++    return null;
+ }
+ 
+ pub fn hcExpandServes(x: A) bool {
+-    return hc_expand_tf32 and dim(x, 1) == 4;
++    return dim(x, 1) == 4 and (hc_expand_tf32 or (hc_expand_fp32 and dim(x, 0) > 16 and fp32ExpandFits(x)));
+ }
+ 
+ /// `hcExpand`'s op chain as one pass: `out[k] = post[k] * y + sum_j comb[j, k] * x[j]`. The chain's f32 matmul is
+@@ -2624,12 +3510,106 @@ const HC_EXPAND_SOURCE =
+ 
+ var hc_expand_def = Def{ .name = "dsv41_hc_expand", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_SOURCE };
+ 
+-/// `hcExpand` of four copies in one kernel, in `x`'s dtype, one thread an output element; valid only where
+-/// `hcExpandServes`.
++/// `hcExpand` in true f32 (the GPUs that fail the TF32 probe): a thread writes 8 columns of all four copies.
++pub const HC_EXPAND_V4_FP32_SOURCE: [:0]const u8 =
++    \\#pragma clang fp contract(off)
++    \\const int d0 = int(thread_position_in_grid.x) * 8, l = int(thread_position_in_grid.y);
++    \\const int D = x_shape[2];
++    \\if (d0 >= D) return;
++    \\const float4 pv = dsv41_ld4(post + size_t(l) * 4);
++    \\const float4 c0 = dsv41_ld4(comb + size_t(l) * 16 + 0);
++    \\const float4 c1 = dsv41_ld4(comb + size_t(l) * 16 + 4);
++    \\const float4 c2 = dsv41_ld4(comb + size_t(l) * 16 + 8);
++    \\const float4 c3 = dsv41_ld4(comb + size_t(l) * 16 + 12);
++    \\if (sizeof(T) == 2 && (D & 7) == 0 && d0 + 8 <= D) {
++    \\  const size_t xo = size_t(l) * 4 * D + d0;
++    \\  const uint4 r0 = *(const device uint4*)(x + xo);
++    \\  const uint4 r1 = *(const device uint4*)(x + xo + D);
++    \\  const uint4 r2 = *(const device uint4*)(x + xo + 2 * D);
++    \\  const uint4 r3 = *(const device uint4*)(x + xo + 3 * D);
++    \\  const uint4 ry = *(const device uint4*)(y + size_t(l) * D + d0);
++    \\  const uint w0[4] = { r0.x, r0.y, r0.z, r0.w };
++    \\  const uint w1[4] = { r1.x, r1.y, r1.z, r1.w };
++    \\  const uint w2[4] = { r2.x, r2.y, r2.z, r2.w };
++    \\  const uint w3[4] = { r3.x, r3.y, r3.z, r3.w };
++    \\  const uint wy[4] = { ry.x, ry.y, ry.z, ry.w };
++    \\  uint oq[4][4];
++    \\  #pragma clang loop unroll(full)
++    \\  for (int p = 0; p < 4; ++p) {
++    \\    const float2 fx0 = float2(as_type<float>(w0[p] << 16), as_type<float>(w0[p] & 0xffff0000u));
++    \\    const float2 fx1 = float2(as_type<float>(w1[p] << 16), as_type<float>(w1[p] & 0xffff0000u));
++    \\    const float2 fx2 = float2(as_type<float>(w2[p] << 16), as_type<float>(w2[p] & 0xffff0000u));
++    \\    const float2 fx3 = float2(as_type<float>(w3[p] << 16), as_type<float>(w3[p] & 0xffff0000u));
++    \\    const float2 fy  = float2(as_type<float>(wy[p] << 16), as_type<float>(wy[p] & 0xffff0000u));
++    \\    #pragma clang loop unroll(full)
++    \\    for (int k = 0; k < 4; ++k) {
++    \\      const float2 p0 = c0[k] * fx0;
++    \\      const float2 p1 = c1[k] * fx1;
++    \\      const float2 p2 = c2[k] * fx2;
++    \\      const float2 p3 = c3[k] * fx3;
++    \\      const float2 res = pv[k] * fy + ((p0 + p1) + (p2 + p3));
++    \\      const bfloat b0 = bfloat(res.x), b1 = bfloat(res.y);
++    \\      oq[k][p] = uint(as_type<ushort>(b0)) | (uint(as_type<ushort>(b1)) << 16);
++    \\    }
++    \\  }
++    \\  #pragma clang loop unroll(full)
++    \\  for (int k = 0; k < 4; ++k) {
++    \\    *(device uint4*)(out + xo + size_t(k) * D) = uint4(oq[k][0], oq[k][1], oq[k][2], oq[k][3]);
++    \\  }
++    \\  return;
++    \\}
++    \\#pragma clang loop unroll(full)
++    \\for (int half_i = 0; half_i < 2; ++half_i) {
++    \\  const int dc = d0 + half_i * 4;
++    \\  if (dc < D) {
++    \\    const size_t xo = size_t(l) * 4 * D + dc;
++    \\    const auto x0 = dsv41_ld4(x + xo);
++    \\    const auto x1 = dsv41_ld4(x + xo + D);
++    \\    const auto x2 = dsv41_ld4(x + xo + 2 * D);
++    \\    const auto x3 = dsv41_ld4(x + xo + 3 * D);
++    \\    const auto yv = dsv41_ld4(y + size_t(l) * D + dc);
++    \\    const float4 fx0 = float4(float(x0[0]), float(x0[1]), float(x0[2]), float(x0[3]));
++    \\    const float4 fx1 = float4(float(x1[0]), float(x1[1]), float(x1[2]), float(x1[3]));
++    \\    const float4 fx2 = float4(float(x2[0]), float(x2[1]), float(x2[2]), float(x2[3]));
++    \\    const float4 fx3 = float4(float(x3[0]), float(x3[1]), float(x3[2]), float(x3[3]));
++    \\    const float4 fy  = float4(float(yv[0]), float(yv[1]), float(yv[2]), float(yv[3]));
++    \\    #pragma clang loop unroll(full)
++    \\    for (int k = 0; k < 4; ++k) {
++    \\      const float4 p0 = c0[k] * fx0;
++    \\      const float4 p1 = c1[k] * fx1;
++    \\      const float4 p2 = c2[k] * fx2;
++    \\      const float4 p3 = c3[k] * fx3;
++    \\      const float4 res = pv[k] * fy + ((p0 + p1) + (p2 + p3));
++    \\      *(device metal::vec<T, 4>*)(out + xo + size_t(k) * D) = metal::vec<T, 4>(T(res.x), T(res.y), T(res.z), T(res.w));
++    \\    }
++    \\  }
++    \\}
++;
++
++var hc_expand_v4_fp32_def = Def{ .name = "dsv41_hc_expand_v4_fp32", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_V4_FP32_SOURCE, .header = VEC_LOAD_HEADER };
++
++fn fp32ExpandFits(x: A) bool {
++    const dt = mlx.mlx_array_dtype(x);
++    return dim(x, 2) % 4 == 0 and (dt == .bfloat16 or dt == .float32);
++}
++
++/// `hcExpand` of four copies in one kernel, in `x`'s dtype; valid only where `hcExpandServes`.
+ pub fn hcExpandFused(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
++    if (hc_expand_fp32) {
++        if (fp32ExpandFits(x) and mlx.mlx_array_dtype(x) == mlx.mlx_array_dtype(y)) return hcExpandFp32(sc, x, y, post, comb);
++        return model.hcExpandOps(sc, x, y, post, comb);
++    }
+     return hcExpandLaunch(sc, x, y, post, comb, true);
+ }
+ 
++fn hcExpandFp32(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
++    const dt = mlx.mlx_array_dtype(x);
++    const chunks = (dim(x, 2) + 7) / 8;
++    var o: [1]A = undefined;
++    try launch(sc, &hc_expand_v4_fp32_def, &.{ x, y, post, comb }, &.{.{ .shape = mlx.getShape(x), .dt = dt }}, .{ (chunks + 255) / 256 * 256, dim(x, 0), 1 }, .{ 256, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
++    return o[0];
++}
++
+ /// The same bytes with a thread a column writing all four copies: the previous grid, kept for the microbench.
+ pub fn hcExpandPerColumn(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
+     return hcExpandLaunch(sc, x, y, post, comb, false);
+@@ -2677,21 +3657,22 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
+         };
+         break;
+     }
+-    hc_expand_tf32 = hc == 4 and probeHcExpand(gpa, s, D);
++    hc_expand_tf32 = hc == 4 and probeHcExpand(gpa, s, D, false);
++    hc_expand_fp32 = hc == 4 and D % 4 == 0 and !hc_expand_tf32 and probeHcExpand(gpa, s, D, true);
+ }
+ 
+ /// The fused expand against the chain on random streams of both dtypes at a wide and a narrow row count.
+-fn probeHcExpand(gpa: std.mem.Allocator, s: mlx.mlx_stream, D: usize) bool {
++fn probeHcExpand(gpa: std.mem.Allocator, s: mlx.mlx_stream, D: usize, fp32: bool) bool {
+     var sc = Scope.init(gpa, s);
+     defer sc.deinit();
+-    return probeHcExpandIn(&sc, D) catch blk: {
++    return probeHcExpandIn(&sc, D, fp32) catch blk: {
+         var buf: [512]u8 = undefined;
+         _ = mlx.takeError(&buf);
+         break :blk false;
+     };
+ }
+ 
+-fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
++fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
+     for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| for ([_]c_int{ 5, 48 }) |L| {
+         const d: c_int = ci(D);
+         const x = try sc.astype(try randn(sc, &.{ L, 4, d }, .float32, 171, 1.5), dt);
+@@ -2699,7 +3680,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
+         const post = try randn(sc, &.{ L, 4 }, .float32, 173, 0.7);
+         const comb = try randn(sc, &.{ L, 4, 4 }, .float32, 174, 0.5);
+         const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
+-        const got = try sc_mod.hostF32(try sc.astype(try hcExpandFused(sc, x, y, post, comb), .float32));
++        const got = try sc_mod.hostF32(try sc.astype(if (fp32) try hcExpandFp32(sc, x, y, post, comb) else try hcExpandLaunch(sc, x, y, post, comb, true), .float32));
+         if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
+     };
+     return true;
+@@ -2741,73 +3722,127 @@ fn mlxRowReduceThreads(n: usize) usize {
+ /// three row sums in MLX's order (`mlxRowReduceThreads`: each thread its 4-wide blocks then its tail, simd sums, then
+ /// the simdgroup partials), then every op of the chain in its order, uncontracted, so the bits are the chain's.
+ /// cst = {1 / D, eps, 1 / sqrt(D)}.
+-const ENGRAM_SOURCE =
++fn engramSource(comptime ablated: bool) [:0]const u8 {
++    return
+     \\#pragma clang fp contract(off)
+     \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+     \\const int TG = threads_per_threadgroup.x, j = threadgroup_position_in_grid.y, l = threadgroup_position_in_grid.z;
+     \\const int HC = qk_shape[0], D = qk_shape[1];
+     \\const size_t xo = (size_t(l) * HC + j) * D, ko = size_t(l) * (HC + 1) * D + size_t(j) * D, vo = size_t(l) * (HC + 1) * D + size_t(HC) * D;
+-    \\threadgroup float part[3][32];
+-    \\threadgroup float gate_s;
+-    \\float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+-    \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
+-    \\for (int b = 0; b <= blocks; ++b) {
+-    \\  const int c0 = b * TG * 4 + int(t) * 4;
+-    \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
+-    \\  for (int i = 0; i < n; ++i) {
+-    \\    const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
+-    \\    const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
+-    \\    const float p = hq * kk;
+-    \\    sh = h2 + sh;
+-    \\    sk = k2 + sk;
+-    \\    sd = p + sd;
+-    \\  }
+-    \\}
+-    \\if (TG > 1) {
+-    \\  sh = metal::simd_sum(sh);
+-    \\  sk = metal::simd_sum(sk);
+-    \\  sd = metal::simd_sum(sd);
+-    \\}
+-    \\if (TG > 32) {
+-    \\  if (lane == 0) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; }
+-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+-    \\  const bool own = int(t) < TG / 32;
+-    \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
+-    \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
+-    \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
+-    \\}
+-    \\if (t == 0) {
+-    \\  const float mh = sh * cst[0], mk = sk * cst[0];
+-    \\  const float eh = mh + cst[1], ek = mk + cst[1];
+-    \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
+-    \\  const float rr = rh * rk;
+-    \\  const float d1 = sd * rr;
+-    \\  const float dot = d1 * cst[2];
+-    \\  const float ad = metal::abs(dot);
+-    \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
+-    \\  const float s = dot < 0.0f ? -mg : mg;
+-    \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
+-    \\  gate_s = s < 0.0f ? y : 1.0f - y;
+-    \\}
+-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+-    \\const float g = gate_s;
+-    \\for (int c = t; c < D; c += TG) {
+-    \\  const float gv = g * float(kv[vo + c]);
+-    \\  out[xo + c] = OT(float(x[xo + c]) + gv);
+-    \\}
+-;
+-
+-var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_SOURCE };
+-
++    \\using KElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(kv[0])>>>;
++    \\
++    ++ (if (ablated)
++        \\auto value = [&](float v, int c) { return float(KElem(v - projection[l] * dir[c])); };
++        \\
++    else
++        \\auto value = [&](float v, int c) { return v; };
++        \\
++    ) ++
++        \\threadgroup float part[3][32];
++        \\threadgroup float gate_s;
++        \\float sh = 0.0f, sk = 0.0f, sd = 0.0f;
++        \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
++        \\const bool cached = (D <= TG * 8);
++        \\float h_buf[8];
++        \\for (int b = 0; b <= blocks; ++b) {
++        \\  const int c0 = b * TG * 4 + int(t) * 4;
++        \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
++        \\  if (n == 4 && (D & 3) == 0) {
++        \\    const metal::vec<OT, 4> xv = dsv41_ld4(x + xo + c0);
++        \\    const metal::vec<KElem, 4> kv4 = dsv41_ld4(kv + ko + c0);
++        \\    const float4 qv = dsv41_ld4(qk + size_t(j) * D + c0);
++        \\    #pragma clang loop unroll(full)
++        \\    for (int i = 0; i < 4; ++i) {
++        \\      const float hv = float(xv[i]), kk = float(kv4[i]);
++        \\      if (cached) h_buf[b * 4 + i] = hv;
++        \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qv[i];
++        \\      const float p = hq * kk;
++        \\      sh = h2 + sh;
++        \\      sk = k2 + sk;
++        \\      sd = p + sd;
++        \\    }
++        \\  } else {
++        \\    for (int i = 0; i < n; ++i) {
++        \\      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
++        \\      if (cached) h_buf[b * 4 + i] = hv;
++        \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
++        \\      const float p = hq * kk;
++        \\      sh = h2 + sh;
++        \\      sk = k2 + sk;
++        \\      sd = p + sd;
++        \\    }
++        \\  }
++        \\}
++        \\if (TG > 1) {
++        \\  sh = metal::simd_sum(sh);
++        \\  sk = metal::simd_sum(sk);
++        \\  sd = metal::simd_sum(sd);
++        \\}
++        \\if (TG > 32) {
++        \\  if (lane == 0) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; }
++        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++        \\  const bool own = int(t) < TG / 32;
++        \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
++        \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
++        \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
++        \\}
++        \\if (t == 0) {
++        \\  const float mh = sh * cst[0], mk = sk * cst[0];
++        \\  const float eh = mh + cst[1], ek = mk + cst[1];
++        \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
++        \\  const float rr = rh * rk;
++        \\  const float d1 = sd * rr;
++        \\  const float dot = d1 * cst[2];
++        \\  const float ad = metal::abs(dot);
++        \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
++        \\  const float s = dot < 0.0f ? -mg : mg;
++        \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
++        \\  gate_s = s < 0.0f ? y : 1.0f - y;
++        \\}
++        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
++        \\const float g = gate_s;
++        \\if (cached) {
++        \\  for (int b = 0; b <= blocks; ++b) {
++        \\    const int c0 = b * TG * 4 + int(t) * 4;
++        \\    const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
++        \\    if (n == 4 && (D & 3) == 0) {
++        \\      const metal::vec<KElem, 4> vv = dsv41_ld4(kv + vo + c0);
++        \\      metal::vec<OT, 4> ov;
++        \\      #pragma clang loop unroll(full)
++        \\      for (int i = 0; i < 4; ++i) ov[i] = OT(h_buf[b * 4 + i] + g * value(float(vv[i]), c0 + i));
++        \\      *(device metal::vec<OT, 4>*)(out + xo + c0) = ov;
++        \\    } else {
++        \\      for (int i = 0; i < n; ++i) {
++        \\        const float gv = g * value(float(kv[vo + c0 + i]), c0 + i);
++        \\        out[xo + c0 + i] = OT(h_buf[b * 4 + i] + gv);
++        \\      }
++        \\    }
++        \\  }
++        \\} else {
++        \\  for (int c = t; c < D; c += TG) {
++        \\    const float gv = g * value(float(kv[vo + c]), c);
++        \\    out[xo + c] = OT(float(x[xo + c]) + gv);
++        \\  }
++        \\}
++    ;
++}
++
++var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = engramSource(false), .header = VEC_LOAD_HEADER };
++var engram_abl_def = Def{ .name = "dsv41_engram_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir", "projection" }, .outs = &.{"out"}, .source = engramSource(true), .header = VEC_LOAD_HEADER };
+ /// The Engram gate on the stream `x` `[L, hc, D]` from the `wkv` rows `kv` and `qk` `[hc, D]` (f32): the stream plus
+ /// the gated shared value, in `x`'s dtype.
+ pub fn engramGate(sc: *Scope, x: A, kv: A, qk: A, eps: f32) !A {
++    return engramGateWith(sc, x, kv, qk, eps, null);
++}
++
++pub fn engramGateWith(sc: *Scope, x: A, kv: A, qk: A, eps: f32, ab: ?struct { dir: A, projection: A }) !A {
+     const D = dim(x, 2);
+     const tg = mlxRowReduceThreads(D);
+     const dt = mlx.mlx_array_dtype(x);
+     const cst = try f32Const(sc, &.{ @floatCast(1.0 / @as(f64, @floatFromInt(D))), eps, 1.0 / @sqrt(@as(f32, @floatFromInt(D))) });
+     var o: [1]A = undefined;
+-    try launch(sc, &engram_def, &.{ x, kv, qk, cst }, &.{.{ .shape = mlx.getShape(x), .dt = dt }}, .{ tg, dim(x, 1), dim(x, 0) }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "OT", .dt = dt }}, &o);
++    const inputs = [_]A{ x, kv, qk, cst, if (ab) |a| a.dir else qk, if (ab) |a| a.projection else cst };
++    try launch(sc, if (ab != null) &engram_abl_def else &engram_def, inputs[0..if (ab != null) @as(usize, 6) else 4], &.{.{ .shape = mlx.getShape(x), .dt = dt }}, .{ tg, dim(x, 1), dim(x, 0) }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "OT", .dt = dt }}, &o);
+     return o[0];
+ }
+ 
+@@ -3973,7 +5008,7 @@ test "dsv41 hc expand: a thread an element writes the bytes of a thread a column
+             const post = try randn(&cs, &.{ L, 4 }, .float32, 193, 0.7);
+             const comb = try randn(&cs, &.{ L, 4, 4 }, .float32, 194, 0.5);
+             const want = try hostOf(&cs, try hcExpandPerColumn(&cs, x, y, post, comb));
+-            const got = try hostOf(&cs, try hcExpandFused(&cs, x, y, post, comb));
++            const got = try hostOf(&cs, try hcExpandLaunch(&cs, x, y, post, comb, true));
+             try expectBitEqual("hc expand grid", got, want);
+         }
+     };
+diff --git a/src/sushi/dsv41/dsv41_model.zig b/src/sushi/dsv41/dsv41_model.zig
+index 2e7e816..9b98cd4 100644
+--- a/src/sushi/dsv41/dsv41_model.zig
++++ b/src/sushi/dsv41/dsv41_model.zig
+@@ -1711,18 +1711,26 @@ const Running = struct {
+ /// mask or none) keeps only its blocks of `bs` keys. With `kb` > 0 it also returns this layer's candidate mask, the
+ /// same fold over the block maxima (`lens` pins each query's newest block as `candidateMask` does).
+ pub fn indexStream(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, tile: usize, mask: A, bs: usize, kb: usize, lens: A) !Streamed {
++    return indexStreamImpl(sc, rows, nb, q, w, wscale, p0, r, k, tile, mask, bs, kb, lens, false);
++}
++
++fn indexStreamImpl(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, tile: usize, mask: A, bs: usize, kb: usize, lens: A, wide: bool) !Streamed {
+     std.debug.assert(tile % kernels.indexKeyTile(rows.dtype) == 0 and (bs == 0 or tile % bs == 0));
+     const n_blocks = if (bs > 0) (nb + bs - 1) / bs else 0;
+     var picks = Running{};
+     defer picks.free();
+     var blocks = Running{};
+     defer blocks.free();
++    const query = if (wide) try sc.astype(q, .bfloat16) else q;
+     var t0: usize = 0;
+     while (t0 < nb) : (t0 += tile) {
+         const t1 = @min(nb, t0 + tile);
+         var ts = Scope.init(sc.a, sc.s);
+         defer ts.deinit();
+-        var scores = try indexScoresWide(&ts, q, try rows.rowsIn(&ts, t0, t1), w, wscale, p0, r, t0);
++        var scores = if (wide)
++            try kernels.indexScoresWideNax(&ts, query, try ts.slice(rows.buf, 0, t0, t1), try ts.slice(rows.sbuf, 0, t0, t1), w, wscale, p0, r, t0)
++        else
++            try indexScoresWide(&ts, q, try rows.rowsIn(&ts, t0, t1), w, wscale, p0, r, t0);
+         var next_blocks = Running{};
+         errdefer next_blocks.free();
+         if (kb > 0) {
+@@ -1782,11 +1790,12 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0:
+     const is_source = cs >= 0 and li == @as(usize, @intCast(cs));
+     const masked = cs >= 0 and li > @as(usize, @intCast(cs)) and cand.ctx != null;
+     const bs = if (cs >= 0) c.cand_block_size else 0;
++    const wide = if (rows.pack) |pk| nb > 0 and Ls > NARROW_ROWS and fusedOn(sc, m) and m.index_nax and m.qat_on and kernels.indexNaxFits(pk.mode, pk.group, ih, ihd) else false;
+     var idx: A = undefined;
+     if (streamsIndex(sc, m, Ls, nb)) {
+         _ = index_streams.fetchAdd(1, .monotonic);
+         const kb = if (is_source and (nb + bs - 1) / bs > c.cand_blocks) c.cand_blocks else 0;
+-        const got = try indexStream(sc, rows, nb, q, wts, wscale, p0, r, kk, m.index_stream_tile, if (masked) cand.* else none, bs, kb, lens);
++        const got = try indexStreamImpl(sc, rows, nb, q, wts, wscale, p0, r, kk, m.index_stream_tile, if (masked) cand.* else none, bs, kb, lens, wide);
+         if (is_source) {
+             if (cand.ctx != null) _ = mlx.mlx_array_free(cand.*);
+             cand.* = if (kb > 0) sc.out(got.cand) else none;
+@@ -1796,23 +1805,26 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0:
+         const pk = rows.pack.?;
+         const keys = try sc.slice(rows.buf, 0, 0, nb);
+         const key_scales = try sc.slice(rows.sbuf, 0, 0, nb);
+-        const scores = if (indexNaxOn(m, pk, q, nb, true))
++        const scores = if (wide)
++            try kernels.indexScoresWideGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, cand.*, bs)
++        else if (indexNaxOn(m, pk, q, nb, true))
+             try kernels.indexScoresGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs)
+         else
+             try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
+         idx = try kernels.candidateKeys(sc, try topkRows(sc, m, scores, kk), cand.*, bs);
+     } else {
+-        const packed_scan = rows.pack != null and narrowIndex(sc, m, Ls, nb);
++        const packed_scan = wide or (rows.pack != null and narrowIndex(sc, m, Ls, nb));
+         var scores = if (packed_scan) blk: { // [Ls, nb]
+             const pk = rows.pack.?;
+             const keys = try sc.slice(rows.buf, 0, 0, nb);
+             const key_scales = try sc.slice(rows.sbuf, 0, 0, nb);
+-            break :blk if (indexNaxOn(m, pk, q, nb, false))
++            break :blk if (wide)
++                try kernels.indexScoresWideNax(sc, q, keys, key_scales, wts, wscale, p0, r, 0)
++            else if (indexNaxOn(m, pk, q, nb, false))
+                 try kernels.indexScoresPackedNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group)
+             else
+                 try kernels.indexScoresPacked(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group);
+-        } else
+-            try indexScores(sc, m, q, try rows.rows(sc, nb), wts, wscale, p0, r);
++        } else try indexScores(sc, m, q, try rows.rows(sc, nb), wts, wscale, p0, r);
+         if (is_source) {
+             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
+             // masked whole scan's while the blocks hold more reachable keys than a query keeps.
+@@ -2005,7 +2017,6 @@ pub fn packedPicksOps(sc: *Scope, comp: *const Rows, topk: A) !Picks {
+     return .{ .topk = try sc.where(try sc.ge(topk, try sc.i(0)), order, topk), .comp_rows = picked };
+ }
+ 
+-
+ /// The window rows of layer `ly` for `proj` (`wkv` of the normed input, `[L, head_dim]`) at `pos`: rms-normed, the tail
+ /// rotated, and with the QAT round trips on the fp8 round trip.
+ fn windowRow(sc: *Scope, m: *const Model, ly: *const Layer, proj: A, rope: A, pos: A) !A {
+@@ -2221,18 +2232,26 @@ fn fusedOn(sc: *const Scope, m: *const Model) bool {
+     return m.fused and mlx.streamIsGpu(sc.s);
+ }
+ 
++/// A trunk layer's routed experts a row: `prefill_top_k` on prefill-width forwards when set, else the layer's own.
++fn routedK(m: *const Model, li: usize, rows: usize) usize {
++    if (li >= m.cfg.layers or m.cfg.prefill_top_k == 0 or rows <= NARROW_ROWS) return m.layers[li].top_k;
++    return m.cfg.prefill_top_k;
++}
++
+ /// The router's picks `idx` (`[L, k]` ids) and their weights `wts` (`[L, k]` f32): sqrt-softplus scores, the f32
+ /// bias picks only, normalized, times the routed scale.
+ fn router(sc: *Scope, m: *const Model, li: usize, h: A, img: A, mix: ?*HcMix) !kernels.Routes {
+     const c = &m.cfg;
+     const ly = &m.layers[li];
+-    const K = ly.top_k;
++    const K = routedK(m, li, dim(h, 0));
+     const norm = c.norm_topk and K > 1;
+     // `img` rows pick by the image bias; the kernel reads a `[L, E]` bias row by row.
+     const bias = if (img.ctx != null and ly.gate_bias_vl.ctx != null) try sc.where(try sc.expand(img, -1), ly.gate_bias_vl, ly.gate_bias) else ly.gate_bias;
+     if (fusedOn(sc, m) and c.experts <= 1024) {
+         const logits = if (dim(h, 0) <= NARROW_ROWS and c.dim % 8 == 0)
+             try kernels.gateLogits(sc, h, ly.gate_w)
++        else if (dim(h, 0) > NARROW_ROWS and kernels.gateLogitsNaxFits(h, ly.gate_w))
++            try kernels.gateLogitsNax(sc, h, ly.gate_w)
+         else
+             try sc.matmul(try sc.astype(h, .float32), try sc.t2(try sc.astype(ly.gate_w, .float32)));
+         var r = if (mix) |mx| blk: {
+@@ -2323,7 +2342,7 @@ fn ffnDecode(sc: *Scope, m: *const Model, li: usize, h: A, x1: A, mix: *HcMix) !
+ fn moeWide(sc: *Scope, m: *const Model, li: usize, h: A, r: kernels.Routes, sy: A) !A {
+     const c = &m.cfg;
+     const L = dim(h, 0);
+-    const k = m.layers[li].top_k;
++    const k = dim(r.idx, 1);
+     const n = L * k;
+     const lease = try leaseBanks(sc, m, li, r.idx);
+     defer releaseBanks(m, li);
+@@ -2367,7 +2386,7 @@ pub const Expand = struct { x: A, post: A, comb: A };
+ /// expert into its own launches, so it is built only where that chain does not apply.
+ pub const SharedOp = union(enum) {
+     array: A,
+-    layer: struct { m: *const Model, li: usize, expand: ?Expand = null },
++    layer: struct { m: *const Model, li: usize, expand: ?Expand = null, prefill_dtype: mlx.mlx_dtype = .float32 },
+     none,
+ 
+     pub fn value(self: SharedOp, sc: *Scope, x: A) !A {
+@@ -2391,9 +2410,9 @@ fn routedWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.
+     return try sc.keep(y);
+ }
+ 
+-fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
++fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes, dt: mlx.mlx_dtype) !?A {
+     const se = sharedBank(ly) orelse return null;
+-    const y = try exl3.rate_groups.moePrefillSharedFusedEarly(sc.s, x, rb, flat, scores, k, limit, se, early) orelse return null;
++    const y = try exl3.rate_groups.moePrefillSharedFusedTo(sc.s, x, rb, flat, scores, k, limit, se, early, dt) orelse return null;
+     return try sc.keep(y);
+ }
+ 
+@@ -2446,7 +2465,7 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
+         return if (expand) |e| hcExpand(sc, shared.layer.m, e.x, try sc.astype(y, shared.layer.m.act), e.post, e.comb) else y;
+     }
+     if (shared == .layer) {
+-        if (try prefillWithShared(sc, &shared.layer.m.layers[shared.layer.li], limit, rb, x, flat, scores, k, early)) |y| return y;
++        if (try prefillWithShared(sc, &shared.layer.m.layers[shared.layer.li], limit, rb, x, flat, scores, k, early, shared.layer.prefill_dtype)) |y| return y;
+     }
+     if (shared == .none) {
+         exl3.kernels.setDecodeParams(dec);
+@@ -2642,7 +2661,7 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
+         if (early) try submitWith(r.idx, ride);
+         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there.
+         const wide = m.tap == null and m.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
+-        const sy: SharedOp = if (wide) .{ .layer = .{ .m = m, .li = li } } else .{ .array = try sharedExpert(sc, m, li, ly, h) };
++        const sy: SharedOp = if (wide) .{ .layer = .{ .m = m, .li = li, .prefill_dtype = m.act } } else .{ .array = try sharedExpert(sc, m, li, ly, h) };
+         if (!wide) {
+             if (early) try submit(sy.array);
+             if (pf) |p| try p.mark(.shared, &.{sy.array});
+@@ -2671,16 +2690,19 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
+ fn engramApply(sc: *Scope, m: *const Model, e: *const EngramLayer, x: A, rows: A) !A {
+     const wkv_in = try sc.astype(try sc.reshape(rows, &.{ ci(dim(x, 0)), -1 }), m.act);
+     try tapInput(m, e.layer, .engram_in, wkv_in);
+-    const kv = try ablateEngramValue(sc, m, try e.wkv.apply(sc, wkv_in));
+-    if (fusedOn(sc, m) and dim(x, 0) <= NARROW_ROWS) return kernels.engramGate(sc, x, kv, e.qk, m.cfg.eps);
++    const kv = try e.wkv.apply(sc, wkv_in);
++    if (m.ablation) |ab| {
++        if (fusedOn(sc, m)) {
++            const v = try sc.slice(kv, -1, m.cfg.hc_mult * m.cfg.dim, dim(kv, -1));
++            const projection = try sc.mul(try sc.matmul(try sc.astype(v, .float32), ab.col), ab.s);
++            return kernels.engramGateWith(sc, x, kv, e.qk, m.cfg.eps, .{ .dir = ab.r, .projection = projection });
++        }
++        return engramGateOps(sc, &m.cfg, e.qk, x, try ablateValueWith(sc, ab, kv, m.cfg.hc_mult * m.cfg.dim));
++    }
++    if (fusedOn(sc, m)) return kernels.engramGate(sc, x, kv, e.qk, m.cfg.eps);
+     return engramGateOps(sc, &m.cfg, e.qk, x, kv);
+ }
+ 
+-/// `ablate` of the value slice of the Engram `wkv` rows `[L, (hc + 1) * dim]`; the per-copy keys only feed the gate.
+-fn ablateEngramValue(sc: *Scope, m: *const Model, kv: A) !A {
+-    return if (m.ablation) |ab| ablateValueWith(sc, ab, kv, m.cfg.hc_mult * m.cfg.dim) else kv;
+-}
+-
+ /// `ablateWith` of the columns of `kv` past `split` (the value), the rest as they are.
+ pub fn ablateValueWith(sc: *Scope, ab: Ablation, kv: A, split: usize) !A {
+     const value = try ablateWith(sc, ab, try sc.slice(kv, -1, split, dim(kv, -1)));
+@@ -3126,7 +3148,7 @@ pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot)
+ /// Sets the kernels off (the diagnostic `SUSHI_DSV41_COMPOSED`, the KLD A/B's teacher arm) or on, and says which.
+ pub fn setFused(m: *Model, composed: bool) void {
+     m.fused = !composed;
+-    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused and kernels.hcExpandProbed()) "on" else "off" });
++    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused) kernels.hcExpandArm() orelse "off" else "off" });
+ }
+ 
+ /// Keeps the matrix-unit attention arm only if its trial against the SIMD kernel at this model's head shape is within
+diff --git a/src/sushi/exl3/expert_exl3.zig b/src/sushi/exl3/expert_exl3.zig
+index 26632c5..8576d86 100644
+--- a/src/sushi/exl3/expert_exl3.zig
++++ b/src/sushi/exl3/expert_exl3.zig
+@@ -356,6 +356,66 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
+     }
+ }
+ 
++const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
++const n_pair1_rates: usize = (64 - 24) / 2 + 1;
++
++var max_abs_scalar_cache: [2][Window.count]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
++var max_abs_pair1_cache: [Window.count][n_pair1_rates]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
++var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rates]std.atomic.Value(u32) = @splat(@splat(@splat(std.atomic.Value(u32).init(0))));
++
++fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
++    if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
++    const wi = dec.window.index();
++    return switch (dec.codebook) {
++        .mul1 => &max_abs_scalar_cache[0][wi],
++        .mcg => &max_abs_scalar_cache[1][wi],
++        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
++        .spec1, .std1 => blk: {
++            const tid = dec.table orelse return null;
++            if (tid >= codebook_tables.tables.len or codebook_tables.tables[tid].codebook != dec.codebook) return null;
++            break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
++        },
++    };
++}
++
++/// Hard algebraic ceiling `max |w|` over all masked codewords for `(dec, rate)`.
++/// Returns null if `dec`/`rate` has no valid decode (e.g. missing table row).
++pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
++    const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
++    const cached = slot.load(.acquire);
++    if (cached != 0) return @bitCast(cached);
++    const limit: u32 = @as(u32, dec.window.mask()) + 1;
++    var mx: f32 = 0;
++    if (dec.codebook.pair(rate)) |p| {
++        for (0..limit) |cw| {
++            const w = decodePair(@intCast(cw), p);
++            mx = @max(mx, @abs(f16BitsToF32(w[0])));
++            mx = @max(mx, @abs(f16BitsToF32(w[1])));
++        }
++    } else if (dec.codebook.tabledHashMask()) {
++        const hm = dec.hashMask(rate) orelse return null;
++        for (0..limit) |cw| {
++            mx = @max(mx, @abs(f16BitsToF32(decodeHashMask(@intCast(cw), hm))));
++        }
++    } else {
++        for (0..limit) |cw| {
++            mx = @max(mx, @abs(f16BitsToF32(decodeCodeword(@intCast(cw), dec.codebook))));
++        }
++    }
++    const safe_mx = @max(mx, 1e-6);
++    slot.store(@bitCast(safe_mx), .release);
++    return safe_mx;
++}
++
++/// FP16 bits of the weight multiplier used by the INT8 Metal kernels: null when `127 / max |w|` is no finite
++/// positive half, so the bank keeps the FP16 kernels.
++pub fn int8WeightScale(dec: Decode, rate: Rate) ?u16 {
++    const mx = maxAbsWeight(dec, rate) orelse return null;
++    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
++    if (!std.math.isFinite(inv_h) or inv_h <= 0) return null;
++    return @bitCast(inv_h);
++}
++
+ /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's
+ /// half bits low and weight 2j+1's high. The first codeword whose pair differs, or 0 for a rate with no row.
+ pub fn firstPair1PairMismatch(rate: Rate, got: []const u32) ?usize {
+@@ -636,6 +696,26 @@ fn asU16(view: TensorView) []const u16 {
+     return @alignCast(std.mem.bytesAsSlice(u16, view.bytes));
+ }
+ 
++test "exl3 int8 weight scale maps every shipped table's largest weight inside 127, and refuses a foreign table" {
++    for (codebook_tables.tables, 0..) |t, tid| {
++        const dec: Decode = .{ .codebook = t.codebook, .window = t.window, .table = @intCast(tid) };
++        var n: u32 = 24;
++        while (n <= 64) : (n += 8) {
++            const rate: Rate = .{ .n = n };
++            const mx = maxAbsWeight(dec, rate) orelse continue;
++            const bits = int8WeightScale(dec, rate) orelse continue;
++            const inv: f32 = @as(f16, @bitCast(bits));
++            try std.testing.expect(std.math.isFinite(inv) and inv > 0);
++            try std.testing.expect(mx * inv <= 127.5);
++        }
++    }
++    const pair1_table = codebook_tables.indexOf("pair1-w16-v1");
++    const foreign: Decode = .{ .codebook = .spec1, .window = .w16, .table = pair1_table };
++    try std.testing.expectEqual(null, maxAbsWeight(foreign, .{ .n = 24 }));
++    try std.testing.expectEqual(null, int8WeightScale(foreign, .{ .n = 24 }));
++    try std.testing.expect(int8WeightScale(Decode.mul1, .{ .n = 32 }) != null);
++}
++
+ test "exl3 packed dim is an even halfword count from K1 to K8 and prints as a rate" {
+     const t = std.testing;
+     var buf: [8]u8 = undefined;
+diff --git a/src/sushi/exl3/expert_exl3_kernels.zig b/src/sushi/exl3/expert_exl3_kernels.zig
+index feb8ff4..f68e321 100644
+--- a/src/sushi/exl3/expert_exl3_kernels.zig
++++ b/src/sushi/exl3/expert_exl3_kernels.zig
+@@ -693,7 +693,8 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
+         \\
+     ;
+     break :blk
+-    \\uint win = uint(threadgroup_position_in_grid.y);
++    \\const bool grid_yx = WIN >= 65536;
++    \\uint win = grid_yx ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+     \\uint sg = uint(simdgroup_index_in_threadgroup);
+     \\uint lane = uint(thread_index_in_simdgroup);
+     \\constexpr uint TILE = 16u;
+@@ -704,7 +705,7 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
+     \\constexpr uint OT = uint(ODIM) / TILE;
+     \\const uint start = wstarts[win];
+     \\const uint n = wnlive[win];
+-    \\if (n == 0u || n > uint(WIN)) return;
++    \\if (n == 0u || n > uint(WIN & 65535)) return;
+     \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+     \\matmul2d<desc, execution_simdgroup> op;
+     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+@@ -712,7 +713,7 @@ const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
+     \\auto destination = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+     \\auto dest_hi = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+     \\const short2 origin = nax_origin(lane);
+-    \\const uint output_base = uint(threadgroup_position_in_grid.x) * 128u + sg * 32u;
++    \\const uint output_base = (grid_yx ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * 128u + sg * 32u;
+     \\const uint last_row = uint(x_shape[0]) - 1u;
+     \\uint row = start;
+     \\const uint end = start + n;
+@@ -900,73 +901,83 @@ const TOKEN_REDUCE_SOURCE: [:0]const u8 =
+ ;
+ 
+ const PREPARE_SOURCE: [:0]const u8 =
+-    \\uint block = uint(threadgroup_position_in_grid.x);
+-    \\uint slot = uint(threadgroup_position_in_grid.y);
+-    \\ushort lane = thread_index_in_simdgroup;
+-    \\const uint eid = uint(slots[slot]);
++    \\const uint block = uint(threadgroup_position_in_grid.x);
++    \\const uint sg = uint(simdgroup_index_in_threadgroup);
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const uint nslots = uint(slots_shape[0]);
+     \\const uint base = block * 128u;
+-    \\const size_t xb = (size_t)slot * (size_t)(IDIM) + base;
+-    \\const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
+-    \\float4 v = float4(
+-    \\  float(x[xb + lane]) * float(suh[sb + lane]),
+-    \\  float(x[xb + lane + 32u]) * float(suh[sb + lane + 32u]),
+-    \\  float(x[xb + lane + 64u]) * float(suh[sb + lane + 64u]),
+-    \\  float(x[xb + lane + 96u]) * float(suh[sb + lane + 96u]));
+-    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+-    \\  const bool lower = (lane & bit) == 0u;
+-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+-    \\}
+-    \\const float s0 = v.x + v.y;
+-    \\const float s1 = v.x - v.y;
+-    \\const float s2 = v.z + v.w;
+-    \\const float s3 = v.z - v.w;
++    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+     \\const float sc = 0.08838834764831845f;
+-    \\y[xb + lane] = half((s0 + s2) * sc);
+-    \\y[xb + lane + 32u] = half((s1 + s3) * sc);
+-    \\y[xb + lane + 64u] = half((s0 - s2) * sc);
+-    \\y[xb + lane + 96u] = half((s1 - s3) * sc);
++    \\uint prev_eid = 0xffffffffu;
++    \\float4 sh = 0.0f;
++    \\for (uint r = 0u; r < 8u; r++) {
++    \\  const uint slot = slot0 + r * 4u;
++    \\  if (slot >= nslots) break;
++    \\  const uint eid = uint(slots[slot]);
++    \\  if (eid != prev_eid) {
++    \\    prev_eid = eid;
++    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
++    \\    sh = float4(float(suh[sb + lane]), float(suh[sb + lane + 32u]), float(suh[sb + lane + 64u]), float(suh[sb + lane + 96u]));
++    \\  }
++    \\  const size_t xb = (size_t)slot * (size_t)(IDIM) + base;
++    \\  float4 v = float4(
++    \\    float(x[xb + lane]) * sh.x,
++    \\    float(x[xb + lane + 32u]) * sh.y,
++    \\    float(x[xb + lane + 64u]) * sh.z,
++    \\    float(x[xb + lane + 96u]) * sh.w);
++    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++    \\    const float p0 = simd_shuffle_xor(v.x, bit);
++    \\    const float p1 = simd_shuffle_xor(v.y, bit);
++    \\    const float p2 = simd_shuffle_xor(v.z, bit);
++    \\    const float p3 = simd_shuffle_xor(v.w, bit);
++    \\    const bool lower = (lane & bit) == 0u;
++    \\    v.x = lower ? v.x + p0 : p0 - v.x;
++    \\    v.y = lower ? v.y + p1 : p1 - v.y;
++    \\    v.z = lower ? v.z + p2 : p2 - v.z;
++    \\    v.w = lower ? v.w + p3 : p3 - v.w;
++    \\  }
++    \\  const float s0 = v.x + v.y;
++    \\  const float s1 = v.x - v.y;
++    \\  const float s2 = v.z + v.w;
++    \\  const float s3 = v.z - v.w;
++    \\  y[xb + lane] = half((s0 + s2) * sc);
++    \\  y[xb + lane + 32u] = half((s1 + s3) * sc);
++    \\  y[xb + lane + 64u] = half((s0 - s2) * sc);
++    \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
++    \\}
+ ;
+ 
+ const FINISH_SOURCE: [:0]const u8 =
+-    \\uint block = uint(threadgroup_position_in_grid.x);
+-    \\uint slot = uint(threadgroup_position_in_grid.y);
+-    \\ushort lane = thread_index_in_simdgroup;
+-    \\const uint eid = uint(slots[slot]);
+-    \\const uint base = block * 128u;
+-    \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
+-    \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
+-    \\float4 v = float4(
+-    \\  float(inner[xb + lane]),
+-    \\  float(inner[xb + lane + 32u]),
+-    \\  float(inner[xb + lane + 64u]),
+-    \\  float(inner[xb + lane + 96u]));
+-    \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
+-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
+-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
+-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+-    \\  const bool lower = (lane & bit) == 0u;
+-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
+-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
+-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
+-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+-    \\}
+-    \\const float s0 = v.x + v.y;
+-    \\const float s1 = v.x - v.y;
+-    \\const float s2 = v.z + v.w;
+-    \\const float s3 = v.z - v.w;
++    \\const uint block = uint(threadgroup_position_in_grid.x);
++    \\const uint sg = uint(simdgroup_index_in_threadgroup);
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const uint nslots = uint(slots_shape[0]);
++    \\const uint base = block * 128u + (uint)lane * 4u;
++    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+     \\const float sc = 0.08838834764831845f;
+-    \\y[xb + lane] = OutT((s0 + s2) * sc * float(svh[sb + lane]));
+-    \\y[xb + lane + 32u] = OutT((s1 + s3) * sc * float(svh[sb + lane + 32u]));
+-    \\y[xb + lane + 64u] = OutT((s0 - s2) * sc * float(svh[sb + lane + 64u]));
+-    \\y[xb + lane + 96u] = OutT((s1 - s3) * sc * float(svh[sb + lane + 96u]));
++    \\uint prev_eid = 0xffffffffu;
++    \\float4 sh = 0.0f;
++    \\using Out4 = vec<OutT, 4>;
++    \\for (uint r = 0u; r < 8u; r++) {
++    \\  const uint slot = slot0 + r * 4u;
++    \\  if (slot >= nslots) break;
++    \\  const uint eid = uint(slots[slot]);
++    \\  if (eid != prev_eid) {
++    \\    prev_eid = eid;
++    \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
++    \\    sh = float4(svh[sb], svh[sb + 1], svh[sb + 2], svh[sb + 3]);
++    \\  }
++    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
++    \\  float4 v = float4(inner[xb], inner[xb + 1], inner[xb + 2], inner[xb + 3]);
++    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
++    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
++    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++    \\    const float4 p = simd_shuffle_xor(v, bit);
++    \\    const bool lower = (lane & bit) == 0u;
++    \\    v = lower ? (v + p) : (p - v);
++    \\  }
++    \\  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);
++    \\}
+ ;
+ 
+ var gemm_sorted_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+@@ -1491,8 +1502,15 @@ pub fn innerGemmSortedTableOrdered(
+         // decode tick's `MlxFailure`.
+         const had_error = mlx.errorPending();
+         if (getGemmNaxKernelFor(order)) |nk| {
+-            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, key);
+-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
++            const grid_yx = !nax_reference_override and windowGridYx(in_dim, out_dim, tab.nwin, win);
++            var nax_key = key;
++            if (grid_yx) nax_key.win += 65536;
++            const ncfg = try sortedGemmCfg(&gemm_nax_cfgs, nax_key);
++            if (grid_yx) {
++                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, tab.nwin * 128, @divExact(out_dim, 128), 1));
++            } else {
++                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(ncfg, out_dim, tab.nwin, 1));
++            }
+             const ninputs = [_]mlx.mlx_array{ x, trellis, eids, tab.starts, tab.nlives };
+             const ninputs_vec = mlx.mlx_vector_array_new_data(&ninputs, ninputs.len);
+             defer _ = mlx.mlx_vector_array_free(ninputs_vec);
+@@ -1528,6 +1546,207 @@ pub fn innerGemmSortedTableOrdered(
+     return applySortedGemm(s, try getGemmSortedKernel(order), cfg, x, trellis, eids, tab);
+ }
+ 
++const src_i8 = @import("kernels_source_i8.zig");
++var prepare_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
++var prepare_i8_cfgs: kernel_src.CfgCache(UnaryKey, 8) = .{};
++var i8_decode: kernel_src.KernelSlots = kernel_src.no_kernels;
++var i8_routed: kernel_src.KernelSlots = kernel_src.no_kernels;
++var i8_dense: ?mlx.mlx_fast_metal_kernel = null;
++
++pub fn int8Requested(comptime name: [:0]const u8) bool {
++    const raw = std.c.getenv(name) orelse return false;
++    return std.mem.eql(u8, std.mem.span(raw), "1");
++}
++
++pub const decoded_weight_limit: u64 = 128 << 20;
++/// Rows a bank needs before `denseI8` decodes its weight table: one tile of the dense kernel. A decode or verify
++/// forward keeps the FP16 path.
++pub const dense_i8_min_rows: u64 = src_i8.dense_i8_fused_tile.bm();
++
++var i8_nax_cached: ?bool = null;
++
++/// The INT8 kernels' gate: the FP16 NAX arm is on and one int8 MMA (`NAX_I8_PROBE_SOURCE`) compiled and summed right
++/// on this GPU, checked once.
++pub fn int8NaxOn() bool {
++    if (!gemmNaxOn()) return false;
++    if (i8_nax_cached) |v| return v;
++    const had_error = mlx.errorPending();
++    const ok = probeNaxI8() catch false;
++    mlx.dropLatchedErrorUnless(had_error);
++    if (!ok) log.info("[exl3-gemm] INT8 NAX declined (probe failed); the FP16 kernels serve prefill\n", .{});
++    i8_nax_cached = ok;
++    return ok;
++}
++
++fn probeNaxI8() !bool {
++    var slot: ?mlx.mlx_fast_metal_kernel = null;
++    const kernel = try getNamedKernel(&slot, "sushi_ds41_i8_nax_probe", &.{"x"}, &.{"y"}, src_i8.NAX_I8_PROBE_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
++    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
++    const cfg = mlx.mlx_fast_metal_kernel_config_new();
++    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{32}, 1, .int32));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 1, 1));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
++    const ones: [8]u32 = @splat(0x01010101);
++    const x = mlx.mlx_array_new_data(&ones, &[_]c_int{ones.len}, 1, .uint32);
++    defer _ = mlx.mlx_array_free(x);
++    const y = try applyUnary(mlx.gpuStream(), kernel, &.{x}, cfg);
++    defer _ = mlx.mlx_array_free(y);
++    try mlx.check(mlx.mlx_array_eval(y));
++    if (mlx.errorPending()) return false;
++    const got = mlx.mlx_array_data_int32(y) orelse return false;
++    for (got[0..32]) |v| if (v != 32) return false;
++    return true;
++}
++
++/// `[groups * rows]` bank ids, row r in bank `r / rows`: the order a dense projection's rows come in.
++pub fn contiguousSlots(groups: usize, rows: usize) !mlx.mlx_array {
++    const alloc = std.heap.page_allocator;
++    const ids = try alloc.alloc(u32, groups * rows);
++    defer alloc.free(ids);
++    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
++    return mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
++}
++
++fn i8TrellisDims(trellis: mlx.mlx_array) !struct { idim: c_int, odim: c_int } {
++    const ts = mlx.getShape(trellis);
++    if (ts.len != 4 or ts[0] <= 0 or ts[1] <= 0 or ts[2] <= 0 or mlx.mlx_array_dtype(trellis) != .uint16) return error.BadExl3Shape;
++    return .{
++        .idim = std.math.mul(c_int, ts[1], 16) catch return error.BadExl3Shape,
++        .odim = std.math.mul(c_int, ts[2], 16) catch return error.BadExl3Shape,
++    };
++}
++
++fn i8ArrayFits(arr: mlx.mlx_array, shape: []const c_int, dtype: mlx.mlx_dtype) bool {
++    return mlx.mlx_array_dtype(arr) == dtype and std.mem.eql(c_int, mlx.getShape(arr), shape);
++}
++
++/// `x` `[groups * rows, in]`, bank g's rows contiguous, through the bank's weights decoded once to INT8: null when the
++/// INT8 path is off or declines the shape, so the caller runs the FP16 GEMM.
++pub fn denseI8(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array) !?mlx.mlx_array {
++    if (!int8Requested("SUSHI_EXL3_INT8_PREFILL")) return null;
++    const dims = try i8TrellisDims(trellis);
++    const ts = mlx.getShape(trellis);
++    const sh = mlx.getShape(x);
++    const idim = dims.idim;
++    const odim = dims.odim;
++    if (sh.len != 2 or sh[0] <= 0 or @rem(sh[0], ts[0]) != 0 or sh[1] != idim) return error.BadExl3Shape;
++    const rows = @divExact(sh[0], ts[0]);
++    const dt = mlx.mlx_array_dtype(x);
++    if (rows < @as(c_int, @intCast(dense_i8_min_rows)) or (dt != .float16 and dt != .bfloat16 and dt != .float32) or
++        !i8ArrayFits(suh, &.{ ts[0], idim }, .float16) or !i8ArrayFits(svh, &.{ ts[0], odim }, .float16) or
++        @rem(idim, 128) != 0 or @rem(odim, 128) != 0) return null;
++    if (@as(u64, @intCast(ts[0])) *| @as(u64, @intCast(idim)) *| @as(u64, @intCast(odim)) > decoded_weight_limit) return null;
++    const rate = try packedRate(ts[3]);
++    const inv_sw_h_bits = exl3.int8WeightScale(active_decode, rate) orelse return null;
++    if (!int8NaxOn()) return null;
++    const slots = try contiguousSlots(@intCast(ts[0]), @intCast(rows));
++    defer _ = mlx.mlx_array_free(slots);
++    var prepared = try prepareIndexedI8(s, x, suh, slots);
++    defer prepared.deinit();
++
++    const decode = try kernel_src.codebookKernelWith(&i8_decode, "sushi_ds41_i8_decode", &.{"trellis"}, &.{"y"}, src_i8.DENSE_I8_DECODE_SOURCE, src_i8.decode_header);
++    const dc = mlx.mlx_fast_metal_kernel_config_new();
++    defer _ = mlx.mlx_fast_metal_kernel_config_free(dc);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(dc, &.{ ts[0], odim, idim }, 3, .int8));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(dc, odim, @divExact(idim, 32), ts[0]));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(dc, 128, 1, 1));
++    inline for (.{ "IDIM", "ODIM", "NHW", "INV_SW_H" }, .{ idim, odim, ts[3], inv_sw_h_bits }) |key, v|
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(dc, key, v));
++    const w = try applyUnary(s, decode, &.{trellis}, dc);
++    defer _ = mlx.mlx_array_free(w);
++    const fused = try getNamedKernel(&i8_dense, "sushi_ds41_i8_dense_finish", &.{ "x", "xs", "w", "svh" }, &.{"y"}, src_i8.GEMM_NAX_I8_FAST_FUSED_SOURCE, src_i8.GEMM_NAX_I8_HEADER);
++    const fc = mlx.mlx_fast_metal_kernel_config_new();
++    defer _ = mlx.mlx_fast_metal_kernel_config_free(fc);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(fc, &.{ sh[0], odim }, 2, dt));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fc, "OutT", dt));
++    inline for (.{ "IDIM", "ODIM", "INV_SW_H" }, .{ idim, odim, inv_sw_h_bits }) |key, v|
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fc, key, v));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fc, odim, try gridSlotsY(rows), ts[0]));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fc, 128, 1, 1));
++    return try applyUnary(s, fused, &.{ prepared.q, prepared.scales, w, svh }, fc);
++}
++
++pub fn routedI8(s: mlx.mlx_stream, x: mlx.mlx_array, xs: mlx.mlx_array, trellis: mlx.mlx_array, eids: mlx.mlx_array, win: c_int, tab: WindowTable) !mlx.mlx_array {
++    const dims = try i8TrellisDims(trellis);
++    const ts = mlx.getShape(trellis);
++    const sh = mlx.getShape(x);
++    const idim = dims.idim;
++    const odim = dims.odim;
++    if (sh.len != 2 or sh[0] <= 0 or sh[1] != idim or mlx.mlx_array_dtype(x) != .int8 or
++        win <= 0 or win > 64 or tab.nwin <= 0 or @rem(idim, 128) != 0 or @rem(odim, 64) != 0) return error.BadExl3Shape;
++    const rows = sh[0];
++    if (!i8ArrayFits(xs, &.{ rows, @divExact(idim, 128) }, .float32) or !i8ArrayFits(eids, &.{rows}, .uint32) or
++        !i8ArrayFits(tab.starts, &.{tab.nwin}, .uint32) or !i8ArrayFits(tab.nlives, &.{tab.nwin}, .uint32)) return error.BadExl3Shape;
++    const inv_sw_h_bits = exl3.int8WeightScale(active_decode, try packedRate(ts[3])) orelse return error.BadExl3Shape;
++    const yx = windowGridYx(idim, odim, tab.nwin, win);
++    const kernel = try kernel_src.codebookKernelWith(&i8_routed, "sushi_ds41_i8_moe_bn64", &.{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" }, &.{"y"}, src_i8.MOE_GEMM_I8_BN64_SOURCE, src_i8.routed_header);
++    const cfg = mlx.mlx_fast_metal_kernel_config_new();
++    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ rows, odim }, 2, .float16));
++    inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "INV_SW_H" }, .{ ts[3], idim, odim, if (yx) win + 65536 else win, inv_sw_h_bits }) |key, v|
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, key, v));
++    const cols = @divExact(odim, 64);
++    const gx = try std.math.mul(c_int, if (yx) tab.nwin else cols, 128);
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (yx) cols else tab.nwin, 1));
++    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
++    return applyUnary(s, kernel, &.{ x, xs, trellis, eids, tab.starts, tab.nlives }, cfg);
++}
++
++fn windowGridYx(idim: c_int, odim: c_int, windows: c_int, win: c_int) bool {
++    return windows > 1 and (odim >= idim or @as(i64, windows) * win < 32768);
++}
++
++const PreparedI8 = struct {
++    q: mlx.mlx_array,
++    scales: mlx.mlx_array,
++
++    fn deinit(self: *PreparedI8) void {
++        _ = mlx.mlx_array_free(self.q);
++        _ = mlx.mlx_array_free(self.scales);
++    }
++};
++
++fn gridSlotsY(rows: c_int) !c_int {
++    if (rows <= 0) return error.BadExl3Shape;
++    return std.math.cast(c_int, @divFloor(@as(i64, rows) + 31, 32)) orelse error.BadExl3Shape;
++}
++
++fn prepareIndexedI8(s: mlx.mlx_stream, x: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !PreparedI8 {
++    const ssh = mlx.getShape(slots);
++    if (ssh.len != 1) return error.BadExl3Shape;
++    const topk = ssh[0];
++    const xsh = mlx.getShape(x);
++    if (xsh.len != 2 or xsh[0] != topk) return error.BadExl3Shape;
++    const in_dim = xsh[1];
++    if (in_dim <= 0 or @rem(in_dim, 128) != 0) return error.BadExl3Shape;
++    const grid_y = try gridSlotsY(topk);
++    const blocks = @divExact(in_dim, 128);
++    const key = UnaryKey{ .dim = in_dim, .topk = topk };
++    const cfg = prepare_i8_cfgs.get(key) orelse blk: {
++        const c = mlx.mlx_fast_metal_kernel_config_new();
++        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
++        const q_shape = [_]c_int{ topk, in_dim };
++        const s_shape = [_]c_int{ topk, blocks };
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_shape, 2, .int8));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &s_shape, 2, .float32));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, in_dim, grid_y, 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
++        prepare_i8_cfgs.put(key, c);
++        break :blk c;
++    };
++    const outputs_vec = try applyOuts(s, try getNamedKernel(&prepare_i8_kernel, "sushi_exl3_prepare_h128_i8", &.{ "x", "suh", "slots" }, &.{ "y", "scales" }, src_i8.PREPARE_I8_SOURCE, ""), &.{ x, suh, slots }, cfg, 2);
++    defer _ = mlx.mlx_vector_array_free(outputs_vec);
++    var q = mlx.mlx_array_new();
++    errdefer _ = mlx.mlx_array_free(q);
++    var scales = mlx.mlx_array_new();
++    errdefer _ = mlx.mlx_array_free(scales);
++    try mlx.check(mlx.mlx_vector_array_get(&q, outputs_vec, 0));
++    try mlx.check(mlx.mlx_vector_array_get(&scales, outputs_vec, 1));
++    return .{ .q = q, .scales = scales };
++}
++
+ fn getPrepareKernel() !mlx.mlx_fast_metal_kernel {
+     if (prepare_kernel) |k| return k;
+     const input_names = [_][*:0]const u8{ "x", "suh", "slots" };
+@@ -1593,6 +1812,7 @@ fn applyUnary(
+ pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
+     const topk = mlx.getShape(slots)[0];
+     const xsh = mlx.getShape(x_in);
++    if (xsh.len == 0) return error.BadExl3Shape;
+     const in_dim = xsh[xsh.len - 1];
+     // The kernel reads `topk` rows of x, so a rank-2 x must already carry them.
+     if (xsh.len > 2 or (xsh.len == 2 and xsh[0] != topk)) return error.BadExl3Shape;
+@@ -1615,8 +1835,8 @@ pub fn prepareIndexed(s: mlx.mlx_stream, x_in: mlx.mlx_array, suh: mlx.mlx_array
+         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+         const out_shape = [_]c_int{ topk, in_dim };
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float16));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, topk, 1));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, try gridSlotsY(topk), 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+         prepare_cfgs.put(key, c);
+         break :blk c;
+@@ -1641,8 +1861,8 @@ pub fn finishIndexedAs(s: mlx.mlx_stream, inner: mlx.mlx_array, svh: mlx.mlx_arr
+         const out_shape = [_]c_int{ topk, out_dim };
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, out_dt));
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, topk, 1));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, try gridSlotsY(topk), 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+         finish_cfgs.put(key, c);
+         break :blk c;
+diff --git a/src/sushi/exl3/glm_prefill_grid.zig b/src/sushi/exl3/glm_prefill_grid.zig
+index 3aee611..8e4c019 100644
+--- a/src/sushi/exl3/glm_prefill_grid.zig
++++ b/src/sushi/exl3/glm_prefill_grid.zig
+@@ -19,7 +19,7 @@ fn replace(comptime source: []const u8, comptime old: []const u8, comptime value
+     const at = comptime std.mem.indexOf(u8, source, old).?;
+     return source[0..at] ++ value ++ source[at + old.len ..] ++ "";
+ }
+-const SOURCE = replace(replace(support.source, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
++const SOURCE = replace(support.source, "const bool grid_yx = WIN >= 65536;", "const bool grid_yx = true;");
+ var kernels: [kernel_src.SLOT_ROWS][api.format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
+ var failed: [kernel_src.SLOT_ROWS][api.format.Window.count]bool = @splat(@splat(false));
+ var build_attempts: usize = 0;
+diff --git a/src/sushi/exl3/kernels_source_i8.zig b/src/sushi/exl3/kernels_source_i8.zig
+new file mode 100644
+index 0000000..6390862
+--- /dev/null
++++ b/src/sushi/exl3/kernels_source_i8.zig
+@@ -0,0 +1,535 @@
++const std = @import("std");
++const kernels = @import("expert_exl3_kernels.zig");
++
++/// Loads `[xb + lane + {0,32,64,96}]` into `float x0..x3` without Metal fast-math FTZ losing BF16 subnormals
++/// or tiny normals (`max_ab < 0x0E00u`), setting `pre_var` true when scaled up by `2^64`.
++pub fn i8Load4Block(comptime pre_var: []const u8) []const u8 {
++    return "  float x0, x1, x2, x3;\n" ++
++        "  bool " ++ pre_var ++ " = false;\n" ++
++        "  if constexpr (sizeof(x[0]) == 2) {\n" ++
++        "    auto x_val = x[0];\n" ++
++        "    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {\n" ++
++        "      const device ushort *xp = (const device ushort *)x;\n" ++
++        "      const uint u0 = xp[xb + lane];\n" ++
++        "      const uint u1 = xp[xb + lane + 32u];\n" ++
++        "      const uint u2 = xp[xb + lane + 64u];\n" ++
++        "      const uint u3 = xp[xb + lane + 96u];\n" ++
++        "      const uint a0 = u0 & 0x7FFFu, a1 = u1 & 0x7FFFu, a2 = u2 & 0x7FFFu, a3 = u3 & 0x7FFFu;\n" ++
++        "      const uint max_ab = simd_max(max(max(a0, a1), max(a2, a3)));\n" ++
++        "      " ++ pre_var ++ " = (max_ab > 0u) && (max_ab < 0x0E00u);\n" ++
++        "      if (" ++ pre_var ++ ") {\n" ++
++        "        x0 = (a0 == 0u) ? 0.0f : ((a0 < 0x0080u) ? (((u0 & 0x8000u) ? -1.0f : 1.0f) * float(a0) * 0x1.0p-69f) : as_type<float>(((u0 & 0x8000u) << 16u) | ((a0 + 0x2000u) << 16u)));\n" ++
++        "        x1 = (a1 == 0u) ? 0.0f : ((a1 < 0x0080u) ? (((u1 & 0x8000u) ? -1.0f : 1.0f) * float(a1) * 0x1.0p-69f) : as_type<float>(((u1 & 0x8000u) << 16u) | ((a1 + 0x2000u) << 16u)));\n" ++
++        "        x2 = (a2 == 0u) ? 0.0f : ((a2 < 0x0080u) ? (((u2 & 0x8000u) ? -1.0f : 1.0f) * float(a2) * 0x1.0p-69f) : as_type<float>(((u2 & 0x8000u) << 16u) | ((a2 + 0x2000u) << 16u)));\n" ++
++        "        x3 = (a3 == 0u) ? 0.0f : ((a3 < 0x0080u) ? (((u3 & 0x8000u) ? -1.0f : 1.0f) * float(a3) * 0x1.0p-69f) : as_type<float>(((u3 & 0x8000u) << 16u) | ((a3 + 0x2000u) << 16u)));\n" ++
++        "      } else {\n" ++
++        "        x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
++        "      }\n" ++
++        "    } else {\n" ++
++        "      x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
++        "    }\n" ++
++        "  } else {\n" ++
++        "    x0 = float(x[xb + lane]); x1 = float(x[xb + lane + 32u]); x2 = float(x[xb + lane + 64u]); x3 = float(x[xb + lane + 96u]);\n" ++
++        "  }";
++}
++
++/// Shared per-128-element Hadamard -> INT8 quantization snippet (tiny normal overflow safe, clamped, NaN/Inf safe).
++pub fn i8QuantBlock(
++    comptime out_name: []const u8,
++    comptime scale_name: []const u8,
++    comptime prefix: []const u8,
++    comptime dim: []const u8,
++    comptime base_var: []const u8,
++    comptime pre_scaled_expr: []const u8,
++) []const u8 {
++    return "  const float " ++ prefix ++ "0 = s0 + s2, " ++ prefix ++ "1 = s1 + s3, " ++ prefix ++ "2 = s0 - s2, " ++ prefix ++ "3 = s1 - s3;\n" ++
++        "  const float " ++ prefix ++ "a = max(max(metal::abs(" ++ prefix ++ "0), metal::abs(" ++ prefix ++ "1)), max(metal::abs(" ++ prefix ++ "2), metal::abs(" ++ prefix ++ "3)));\n" ++
++        "  const bool " ++ prefix ++ "fin = (simd_sum(uint(!metal::isfinite(" ++ prefix ++ "a))) == 0u);\n" ++
++        "  const float " ++ prefix ++ "m = simd_max(" ++ prefix ++ "a);\n" ++
++        "  const bool " ++ prefix ++ "pre = " ++ pre_scaled_expr ++ ";\n" ++
++        "  const bool " ++ prefix ++ "tiny = " ++ prefix ++ "fin && !" ++ prefix ++ "pre && (" ++ prefix ++ "m > 0.0f) && (" ++ prefix ++ "m < 0x1.0p-110f);\n" ++
++        "  const float " ++ prefix ++ "mu = " ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "m, 64) : " ++ prefix ++ "m;\n" ++
++        "  const float " ++ prefix ++ "i = (" ++ prefix ++ "fin && " ++ prefix ++ "mu > 0.0f) ? (127.0f / " ++ prefix ++ "mu) : 0.0f;\n" ++
++        "  " ++ out_name ++ "[" ++ base_var ++ " + lane] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "0, 64) : " ++ prefix ++ "0) * " ++ prefix ++ "i)), -127, 127));\n" ++
++        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 32u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "1, 64) : " ++ prefix ++ "1) * " ++ prefix ++ "i)), -127, 127));\n" ++
++        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 64u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "2, 64) : " ++ prefix ++ "2) * " ++ prefix ++ "i)), -127, 127));\n" ++
++        "  " ++ out_name ++ "[" ++ base_var ++ " + lane + 96u] = char(clamp(int(metal::rint((" ++ prefix ++ "tiny ? ldexp(" ++ prefix ++ "3, 64) : " ++ prefix ++ "3) * " ++ prefix ++ "i)), -127, 127));\n" ++
++        "  if (lane == 0u) {\n" ++
++        "    const float " ++ prefix ++ "st = " ++ prefix ++ "mu * (sc / 127.0f);\n" ++
++        "    " ++ scale_name ++ "[(size_t)slot * (size_t)(uint(" ++ dim ++ ") / 128u) + block] = " ++ prefix ++ "fin ? ((" ++ prefix ++ "mu > 0.0f && (" ++ prefix ++ "pre || " ++ prefix ++ "tiny)) ? -" ++ prefix ++ "st : " ++ prefix ++ "st) : NAN;\n" ++
++        "  }";
++}
++pub const PREPARE_I8_SOURCE: [:0]const u8 =
++    \\const uint block = uint(threadgroup_position_in_grid.x);
++    \\const uint sg = uint(simdgroup_index_in_threadgroup);
++    \\const ushort lane = thread_index_in_simdgroup;
++    \\const uint nslots = uint(slots_shape[0]);
++    \\const uint base = block * 128u;
++    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
++    \\const float sc = 0.08838834764831845f;
++    \\uint prev_eid = 0xffffffffu;
++    \\float4 sh = 0.0f;
++    \\for (uint r = 0u; r < 8u; r++) {
++    \\  const uint slot = slot0 + r * 4u;
++    \\  if (slot >= nslots) break;
++    \\  const uint eid = uint(slots[slot]);
++    \\  if (eid != prev_eid) {
++    \\    prev_eid = eid;
++    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;
++    \\    sh = float4(*(const device half4 *)(suh + sb));
++    \\  }
++    \\  const size_t xb = (size_t)slot * (size_t)(IDIM) + base + (size_t)lane * 4u;
++    \\  float4 x4;
++    \\  bool x_pre = false;
++    \\  if constexpr (sizeof(x[0]) == 2) {
++    \\    auto x_val = x[0];
++    \\    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {
++    \\      const ushort4 u = *(const device ushort4 *)((const device ushort *)x + xb);
++    \\      const uint4 uu = uint4(u);
++    \\      const uint4 a = uu & 0x7FFFu;
++    \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
++    \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
++    \\      if (x_pre) {
++    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
++    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
++    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
++    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
++    \\      } else {
++    \\        x4 = as_type<float4>(uu << 16u);
++    \\      }
++    \\    } else {
++    \\      x4 = float4(*(const device half4 *)(x + xb));
++    \\    }
++    \\  } else {
++    \\    x4 = float4(*(const device float4 *)(x + xb));
++    \\  }
++    \\  float4 v = x4 * sh;
++    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
++    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
++    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++    \\    const float4 p = simd_shuffle_xor(v, bit);
++    \\    const bool lower = (lane & bit) == 0u;
++    \\    v = lower ? (v + p) : (p - v);
++    \\  }
++    \\  const float4 va = metal::abs(v);
++    \\  const float oa = max(max(va.x, va.y), max(va.z, va.w));
++    \\  const bool ofin = (simd_sum(uint(!metal::isfinite(oa))) == 0u);
++    \\  const float om = simd_max(oa);
++    \\  const bool otiny = ofin && !x_pre && (om > 0.0f) && (om < 0x1.0p-110f);
++    \\  const float omu = otiny ? ldexp(om, 64) : om;
++    \\  const float oi = (ofin && omu > 0.0f) ? (127.0f / omu) : 0.0f;
++    \\  float4 vq = v;
++    \\  if (otiny) vq = float4(ldexp(v.x, 64), ldexp(v.y, 64), ldexp(v.z, 64), ldexp(v.w, 64));
++    \\  *(device char4 *)(y + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
++    \\  if (lane == 0u) {
++    \\    const float ost = omu * (sc / 127.0f);
++    \\    scales[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
++    \\  }
++    \\}
++;
++
++const NAX_I8_DEQ =
++    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
++    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
++    \\}
++;
++
++pub const GEMM_NAX_I8_HEADER: [:0]const u8 = kernels.GEMM_NAX_INCLUDES ++
++    \\__attribute__((always_inline)) static inline short2 nax_origin(uint lane) {
++    \\  const short qid = short(lane >> 2u);
++    \\  return short2(short(((qid & 2) | short(lane & 1u)) * 4), short((qid & 4) | short((lane >> 1u) & 3u)));
++    \\}
++    \\
++++ NAX_I8_DEQ;
++
++/// `[G, ODIM/32, IDIM/32, 32 lane, 2 half, 16 B]` (same byte count as `[G, ODIM, IDIM]`): the `32 x 32` tile one SG's
++/// `16x32x32` MMA reads as its `right` fragment is one contiguous 1 KiB (`uint4` x 2 per lane). Each SG decodes two
++/// 16-wide K tiles, so a lane stores 32 contiguous bytes. Bit-exact with `nax_wfrag_i8_k<N>` in `GEMM_NAX_I8_DENSE_SOURCE`.
++pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
++    \\constexpr uint N = uint(NHW);
++    \\constexpr uint PACKED_W = N / 2u;
++    \\const uint OT_S = uint(ODIM) / 16u;
++    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
++    \\const uint lane = uint(thread_index_in_simdgroup);
++    \\const uint pair = uint(threadgroup_position_in_grid.x) * 4u + uint(simdgroup_index_in_threadgroup);
++    \\if (pair >= uint(ODIM) / 32u) return;
++    \\const uint ks = uint(threadgroup_position_in_grid.y);
++    \\const size_t grp = size_t(threadgroup_position_in_grid.z);
++    \\const size_t bank_t = grp * (size_t(IDIM) / 16u) * (size_t)OT_S * PACKED_W;
++    \\uint4 tl[2];
++    \\for (uint h = 0u; h < 2u; h++) {
++    \\  const size_t tk = (size_t)ks * 2u + h;
++    \\  const device uint *words = (const device uint *)trellis + bank_t + (tk * (size_t)OT_S + pair * 2u) * PACKED_W;
++    \\  const uint2 t0 = nax_wfrag_i8_k<N>(words, lane, inv_sw_h);
++    \\  const uint2 t1 = nax_wfrag_i8_k<N>(words + PACKED_W, lane, inv_sw_h);
++    \\  tl[h] = uint4(t0.x, t0.y, t1.x, t1.y);
++    \\}
++    \\const size_t tile = ((grp * (size_t(ODIM) / 32u) + pair) * (size_t(IDIM) / 32u) + ks) * 1024u + (size_t)lane * 32u;
++    \\*(device uint4 *)(y + tile) = tl[0];
++    \\*(device uint4 *)(y + tile + 16u) = tl[1];
++;
++
++/// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
++/// A 32-row SG runs its two 16-row `16x32x32` MMAs one after the other (`cT[16]` live, B reloaded from L1), which keeps
++/// the accumulators at ~56 GPRs a lane.
++/// Floats of padding on an `ep_tg` row, so one SG's fragment writes do not share banks.
++const ep_pad: u32 = 4;
++
++pub const DenseI8Tile = struct {
++    sgm: u32,
++    sgn: u32,
++    rps: u32,
++
++    pub fn bm(t: DenseI8Tile) u32 {
++        return t.sgm * t.rps;
++    }
++    pub fn bn(t: DenseI8Tile) u32 {
++        return t.sgn * 32;
++    }
++};
++
++fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]const u8 {
++    const defs = std.fmt.comptimePrint(
++        \\constexpr uint SGM = {d}u;
++        \\constexpr uint SGN = {d}u;
++        \\constexpr uint RPS = {d}u;
++        \\constexpr uint NP = RPS / 16u;
++        \\constexpr uint BM = SGM * RPS;
++        \\constexpr uint BN = SGN * 32u;
++        \\constexpr uint NSG = SGM * SGN;
++        \\
++    , .{ t.sgm, t.sgn, t.rps });
++    return defs ++
++        \\const uint sg = uint(simdgroup_index_in_threadgroup);
++        \\const uint lane = uint(thread_index_in_simdgroup);
++        \\const uint KB = uint(IDIM) / 128u;
++        \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
++        \\const float sw_f32 = 1.0f / float(inv_sw_h);
++        \\const short2 origin = nax_origin(lane);
++        \\const uint grp = uint(threadgroup_position_in_grid.z);
++        \\const uint groups = uint(threadgroups_per_grid.z);
++        \\const uint rows = uint(x_shape[0]) / groups;
++        \\const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
++        \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * BM;
++        \\const uint sg_m = sg / SGN;
++        \\const uint sg_n = sg % SGN;
++        \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
++        \\const bool active = sg_row_in_grp < rows;
++        \\const uint nlive = active ? min(RPS, rows - sg_row_in_grp) : 0u;
++        \\const uint row0 = grp * rows + sg_row_in_grp;
++        \\const uint rem_rows = active ? (rows - 1u - sg_row_in_grp) : 0u;
++        \\uint x_off[2u * NP];
++        \\size_t xsb[2u * NP];
++        \\#pragma clang loop unroll(full)
++        \\for (uint j = 0u; j < 2u * NP; j++) {
++        \\  const uint r_off = min(uint(origin.y) + (j & 1u) * 8u + (j >> 1u) * 16u, rem_rows);
++        \\  x_off[j] = r_off * uint(IDIM);
++        \\  xsb[j] = (size_t)(row0 + r_off) * (size_t)KB;
++        \\}
++        \\const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
++        \\const device int8_t *w_lane = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
++        \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++        \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++        \\matmul2d<desc_mul, execution_simdgroup> op_mul;
++        \\matmul2d<desc_acc, execution_simdgroup> op_acc;
++        \\float acc[16u * NP];
++        \\for (uint s = 0u; s < 16u * NP; s++) acc[s] = 0.0f;
++        \\if (active) {
++        \\  for (uint kb = 0u; kb < KB; kb++) {
++        \\    #pragma clang loop unroll(full)
++        \\    for (uint ps = 0u; ps < NP; ps++) {
++        \\      const float s0 = xs[xsb[2u * ps] + kb], s1 = xs[xsb[2u * ps + 1u] + kb];
++        \\      const bool neg_s = __builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0);
++        \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++        \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++        \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
++        \\      thread uint *ap = (thread uint *)&left;
++        \\      thread uint *bp = (thread uint *)&right;
++        \\      #pragma clang loop unroll(full)
++        \\      for (uint sub = 0u; sub < 4u; sub++) {
++        \\        const uint k_off = kb * 128u + sub * 32u;
++        \\        ap[0] = *(const device uint *)(x_base + x_off[2u * ps] + k_off);
++        \\        ap[1] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off);
++        \\        ap[2] = *(const device uint *)(x_base + x_off[2u * ps] + k_off + 16u);
++        \\        ap[3] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off + 16u);
++        \\        const device int8_t *wk = w_lane + (size_t)(kb * 4u + sub) * 1024u;
++        \\        const uint4 b0 = *(const device uint4 *)(wk);
++        \\        const uint4 b1 = *(const device uint4 *)(wk + 16u);
++        \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
++        \\        bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
++        \\        if (sub == 0u) op_mul.run(left, right, cT);
++        \\        else op_acc.run(left, right, cT);
++        \\      }
++        \\      const uint ao = ps * 16u;
++        \\      if (neg_s) {
++        \\        for (uint c = 0u; c < 4u; c++) {
++        \\          acc[ao + 0u + c] = nax_i8_deq(cT[0u + c], s0, acc[ao + 0u + c]);
++        \\          acc[ao + 4u + c] = nax_i8_deq(cT[4u + c], s1, acc[ao + 4u + c]);
++        \\          acc[ao + 8u + c] = nax_i8_deq(cT[8u + c], s0, acc[ao + 8u + c]);
++        \\          acc[ao + 12u + c] = nax_i8_deq(cT[12u + c], s1, acc[ao + 12u + c]);
++        \\        }
++        \\      } else {
++        \\        #pragma clang loop unroll(full)
++        \\        for (uint c = 0u; c < 4u; c++) {
++        \\          acc[ao + 0u + c] = fma(float(cT[0u + c]), s0, acc[ao + 0u + c]);
++        \\          acc[ao + 4u + c] = fma(float(cT[4u + c]), s1, acc[ao + 4u + c]);
++        \\          acc[ao + 8u + c] = fma(float(cT[8u + c]), s0, acc[ao + 8u + c]);
++        \\          acc[ao + 12u + c] = fma(float(cT[12u + c]), s1, acc[ao + 12u + c]);
++        \\        }
++        \\      }
++        \\    }
++        \\  }
++        \\}
++    ++ "\n" ++ epilogue;
++}
++/// `denseI8FastSource` plus the fused `H128 * svh` epilogue in f32 (`BN == 128`): the accumulators go through a
++/// threadgroup tile of `EPR` rows at a time, each row's Walsh-Hadamard butterfly runs in one SG.
++pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
++    if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
++    const epr: u32 = if (t.bm() <= 32) t.bm() else 16;
++    const defs = std.fmt.comptimePrint(
++        \\constexpr uint EPR = {d}u;
++        \\threadgroup float ep_tg[EPR][{d}];
++        \\
++    , .{ epr, 128 + ep_pad });
++    return denseI8FastBody(t, defs ++
++        \\const float sc = 0.08838834764831845f;
++        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
++        \\const uint col_base = output_base + lane * 4u;
++        \\using Out4 = vec<OutT, 4>;
++        \\constexpr uint NPASS = BM / EPR;
++        \\for (uint m_pass = 0u; m_pass < NPASS; m_pass++) {
++        \\  if (active) {
++        \\    #pragma clang loop unroll(full)
++        \\    for (uint h = 0u; h < NP; h++) {
++        \\      const uint blk = sg_m * NP + h;
++        \\      if (blk / (EPR / 16u) != m_pass) continue;
++        \\      const uint rb = (blk % (EPR / 16u)) * 16u;
++        \\      const uint half_live = (nlive > 16u * h) ? min(16u, nlive - 16u * h) : 0u;
++        \\      const bool l0 = uint(origin.y) < half_live;
++        \\      const bool l1 = uint(origin.y) + 8u < half_live;
++        \\      #pragma clang loop unroll(full)
++        \\      for (uint ct = 0u; ct < 2u; ct++) {
++        \\        const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
++        \\        const uint aoff = h * 16u + ct * 8u;
++        \\        if (l0) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y)][col] = float4(half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32));
++        \\        if (l1) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y) + 8u][col] = float4(half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32));
++        \\      }
++        \\    }
++        \\  }
++        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
++        \\  const uint row_base_m = row_in_grp + m_pass * EPR;
++        \\  if (row_base_m < rows) {
++        \\    const uint m_live = min(EPR, rows - row_base_m);
++        \\    for (uint r = sg; r < m_live; r += NSG) {
++        \\      float4 v = *(const threadgroup float4 *)&ep_tg[r][lane * 4u];
++        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
++        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
++        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++        \\        const float4 p = simd_shuffle_xor(v, bit);
++        \\        const bool lower = (lane & bit) == 0u;
++        \\        v = lower ? (v + p) : (p - v);
++        \\      }
++        \\      const uint out_row = grp * rows + row_base_m + r;
++        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)ODIM + col_base) = Out4((v * sc) * sh);
++        \\    }
++        \\  }
++        \\  if (m_pass + 1u < NPASS) threadgroup_barrier(mem_flags::mem_threadgroup);
++        \\}
++    );
++}
++/// One `16x32x32` int8 MMA in one SIMD group, every input byte 1 (`x` holds `0x01010101` words): each lane's first
++/// accumulator must come back 32. The INT8 kernels run only after it compiles and does.
++pub const NAX_I8_PROBE_SOURCE: [:0]const u8 =
++    \\const uint lane = uint(thread_index_in_simdgroup);
++    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++    \\matmul2d<desc, execution_simdgroup> op;
++    \\auto left = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\auto right = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\auto cT = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
++    \\thread uint *ap = (thread uint *)&left;
++    \\thread uint *bp = (thread uint *)&right;
++    \\for (uint i = 0u; i < 4u; i++) ap[i] = x[i];
++    \\for (uint i = 0u; i < 8u; i++) bp[i] = x[i];
++    \\op.run(left, right, cT);
++    \\y[lane] = cT[0];
++;
++pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
++pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);
++pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
++    \\const bool grid_yx = (WIN >= 65536);
++    \\const uint max_win = uint(WIN & 65535);
++    \\uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
++    \\uint sg = uint(simdgroup_index_in_threadgroup);
++    \\uint lane = uint(thread_index_in_simdgroup);
++    \\constexpr uint TILE = 16u;
++    \\constexpr uint N = uint(NHW);
++    \\constexpr uint PACKED_HW = N;
++    \\constexpr uint PACKED_W = N / 2u;
++    \\constexpr uint KB = uint(IDIM) / 128u;
++    \\constexpr uint IT = uint(IDIM) / TILE;
++    \\constexpr uint OT = uint(ODIM) / TILE;
++    \\const uint start = wstarts[win];
++    \\const uint n = wnlive[win];
++    \\if (n == 0u || n > max_win) return;
++    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
++    \\const float sw_f32 = 1.0f / float(inv_sw_h);
++    \\const short2 origin = nax_origin(lane);
++    \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 64u;
++    \\const uint last_row = uint(x_shape[0]) - 1u;
++    \\const uint dec_pair = sg >> 1u;
++    \\const uint dec_k = sg & 1u;
++    \\const uint dec_slot = dec_pair * 4u + dec_k * 2u;
++    \\threadgroup uint bT_tg[2][4][8][2][32];
++    \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
++    \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
++    \\matmul2d<desc_mul, execution_simdgroup> op_mul;
++    \\matmul2d<desc_acc, execution_simdgroup> op_acc;
++    \\uint row = start;
++    \\const uint end = start + n;
++    \\while (row < end) {
++    \\  const uint run0 = row;
++    \\  const uint eid = uint(eids[row]);
++    \\  uint run_end = row + 1u;
++    \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
++    \\  const uint nlive = run_end - row;
++    \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
++    \\  const device uint *wp = trellis_e + ((size_t)(output_base / (2u * TILE) + dec_pair) * (size_t)IT * 2u + (size_t)dec_k * 2u) * PACKED_W;
++    \\  const uint sg_row = sg * 16u;
++    \\  const bool active = sg_row < nlive;
++    \\  const uint sg_nlive = active ? min(16u, nlive - sg_row) : 0u;
++    \\  const uint row0 = run0 + sg_row;
++    \\  const uint r0 = min(row0 + uint(origin.y), last_row);
++    \\  const uint r1 = min(row0 + uint(origin.y) + 8u, last_row);
++    \\  const device int8_t *x0 = x + (size_t)r0 * (size_t)IDIM + uint(origin.x);
++    \\  const device int8_t *x1 = x + (size_t)r1 * (size_t)IDIM + uint(origin.x);
++    \\  const size_t xsb0 = (size_t)r0 * (size_t)KB;
++    \\  const size_t xsb1 = (size_t)r1 * (size_t)KB;
++    \\  float acc[32];
++    \\  for (uint s = 0u; s < 32u; s++) acc[s] = 0.0f;
++    \\  #pragma clang loop unroll(full)
++    \\  for (uint sub = 0u; sub < 4u; sub++) {
++    \\    const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
++    \\    const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
++    \\    wp += 4u * PACKED_W;
++    \\    bT_tg[0][sub][dec_slot][0][lane] = t0.x;
++    \\    bT_tg[0][sub][dec_slot][1][lane] = t0.y;
++    \\    bT_tg[0][sub][dec_slot + 1u][0][lane] = t1.x;
++    \\    bT_tg[0][sub][dec_slot + 1u][1][lane] = t1.y;
++    \\  }
++    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\  for (uint kb = 0u; kb < KB; kb++) {
++    \\    const uint buf = kb & 1u;
++    \\    const uint nxt = buf ^ 1u;
++    \\    if (active) {
++    \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++    \\      auto cT0 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
++    \\      auto cT1 = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
++    \\      thread uint *ap = (thread uint *)&left;
++    \\      thread uint *bp = (thread uint *)&right;
++    \\      #pragma clang loop unroll(full)
++    \\      for (uint sub = 0u; sub < 4u; sub++) {
++    \\        const uint k_off = kb * 128u + sub * 32u;
++    \\        ap[0] = *(const device uint *)(x0 + k_off);
++    \\        ap[1] = *(const device uint *)(x1 + k_off);
++    \\        ap[2] = *(const device uint *)(x0 + k_off + 16u);
++    \\        ap[3] = *(const device uint *)(x1 + k_off + 16u);
++    \\        bp[0] = bT_tg[buf][sub][0][0][lane]; bp[1] = bT_tg[buf][sub][0][1][lane];
++    \\        bp[2] = bT_tg[buf][sub][1][0][lane]; bp[3] = bT_tg[buf][sub][1][1][lane];
++    \\        bp[4] = bT_tg[buf][sub][2][0][lane]; bp[5] = bT_tg[buf][sub][2][1][lane];
++    \\        bp[6] = bT_tg[buf][sub][3][0][lane]; bp[7] = bT_tg[buf][sub][3][1][lane];
++    \\        if (sub == 0u) op_mul.run(left, right, cT0);
++    \\        else op_acc.run(left, right, cT0);
++    \\        bp[0] = bT_tg[buf][sub][4][0][lane]; bp[1] = bT_tg[buf][sub][4][1][lane];
++    \\        bp[2] = bT_tg[buf][sub][5][0][lane]; bp[3] = bT_tg[buf][sub][5][1][lane];
++    \\        bp[4] = bT_tg[buf][sub][6][0][lane]; bp[5] = bT_tg[buf][sub][6][1][lane];
++    \\        bp[6] = bT_tg[buf][sub][7][0][lane]; bp[7] = bT_tg[buf][sub][7][1][lane];
++    \\        if (sub == 0u) op_mul.run(left, right, cT1);
++    \\        else op_acc.run(left, right, cT1);
++    \\      }
++    \\      const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
++    \\      if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
++    \\        for (uint c = 0u; c < 4u; c++) {
++    \\          acc[0u + c] = nax_i8_deq(cT0[0u + c], s0, acc[0u + c]);
++    \\          acc[4u + c] = nax_i8_deq(cT0[4u + c], s1, acc[4u + c]);
++    \\          acc[8u + c] = nax_i8_deq(cT0[8u + c], s0, acc[8u + c]);
++    \\          acc[12u + c] = nax_i8_deq(cT0[12u + c], s1, acc[12u + c]);
++    \\          acc[16u + c] = nax_i8_deq(cT1[0u + c], s0, acc[16u + c]);
++    \\          acc[20u + c] = nax_i8_deq(cT1[4u + c], s1, acc[20u + c]);
++    \\          acc[24u + c] = nax_i8_deq(cT1[8u + c], s0, acc[24u + c]);
++    \\          acc[28u + c] = nax_i8_deq(cT1[12u + c], s1, acc[28u + c]);
++    \\        }
++    \\      } else {
++    \\        #pragma clang loop unroll(full)
++    \\        for (uint c = 0u; c < 4u; c++) {
++    \\          acc[0u + c] = fma(float(cT0[0u + c]), s0, acc[0u + c]);
++    \\          acc[4u + c] = fma(float(cT0[4u + c]), s1, acc[4u + c]);
++    \\          acc[8u + c] = fma(float(cT0[8u + c]), s0, acc[8u + c]);
++    \\          acc[12u + c] = fma(float(cT0[12u + c]), s1, acc[12u + c]);
++    \\          acc[16u + c] = fma(float(cT1[0u + c]), s0, acc[16u + c]);
++    \\          acc[20u + c] = fma(float(cT1[4u + c]), s1, acc[20u + c]);
++    \\          acc[24u + c] = fma(float(cT1[8u + c]), s0, acc[24u + c]);
++    \\          acc[28u + c] = fma(float(cT1[12u + c]), s1, acc[28u + c]);
++    \\        }
++    \\      }
++    \\    }
++    \\    if (kb + 1u < KB) {
++    \\      #pragma clang loop unroll(full)
++    \\      for (uint sub = 0u; sub < 4u; sub++) {
++    \\        const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
++    \\        const uint2 t1 = nax_wfrag_i8_k<N>(wp + PACKED_W, lane, inv_sw_h);
++    \\        wp += 4u * PACKED_W;
++    \\        bT_tg[nxt][sub][dec_slot][0][lane] = t0.x;
++    \\        bT_tg[nxt][sub][dec_slot][1][lane] = t0.y;
++    \\        bT_tg[nxt][sub][dec_slot + 1u][0][lane] = t1.x;
++    \\        bT_tg[nxt][sub][dec_slot + 1u][1][lane] = t1.y;
++    \\      }
++    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\    }
++    \\  }
++    \\  if (active) {
++    \\    nax_i8_store16(acc, y, row0, uint(ODIM), output_base, origin, sg_nlive, sw_f32);
++    \\    nax_i8_store16(acc + 16u, y, row0, uint(ODIM), output_base + 32u, origin, sg_nlive, sw_f32);
++    \\  }
++    \\  if (run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
++    \\  row = run_end;
++    \\}
++;
++
++const PACK_I8 =
++    \\__attribute__((always_inline)) static inline uint nax_pack_i8_4(half2 a, half2 b) {
++    \\  const uchar4 c0 = as_type<uchar4>(a);
++    \\  const uchar4 c1 = as_type<uchar4>(b);
++    \\  return as_type<uint>(uchar4(c0.x, c0.z, c1.x, c1.z));
++    \\}
++    \\template<uint N>
++    \\__attribute__((always_inline)) static inline uint2 nax_wfrag_i8_k(const device uint *words, uint lane, half inv_sw_h) {
++    \\  const half2 inv2 = half2(inv_sw_h);
++    \\  const nfrag w = nax_wfrag_k<N>(words, lane);
++    \\  const half2 bias = half2(1536.0h);
++    \\  const half2 q0 = metal::fma(half2(w[0], w[1]), inv2, bias);
++    \\  const half2 q1 = metal::fma(half2(w[2], w[3]), inv2, bias);
++    \\  const half2 q2 = metal::fma(half2(w[4], w[5]), inv2, bias);
++    \\  const half2 q3 = metal::fma(half2(w[6], w[7]), inv2, bias);
++    \\  return uint2(nax_pack_i8_4(q0, q1), nax_pack_i8_4(q2, q3));
++    \\}
++;
++
++pub const decode_header = kernels.GEMM_NAX_INCLUDES ++ kernels.GEMM_NAX_FRAGS ++ "\n" ++ PACK_I8;
++pub const routed_header = decode_header ++ "\n" ++ NAX_I8_DEQ ++ "\n" ++
++    \\template <typename Y>
++    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
++    \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
++    \\  const size_t o1 = o0 + 8u * (size_t)odim;
++    \\  const bool l0 = uint(origin.y) < rem;
++    \\  const bool l1 = uint(origin.y) + 8u < rem;
++    \\  using y4 = vec<Y, 4>;
++    \\  for (uint ct = 0u; ct < 2u; ct++) {
++    \\    const uint col0 = obase + ct * 16u + uint(origin.x);
++    \\    if (col0 >= odim) continue;
++    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
++    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
++    \\  }
++    \\}
++;
+diff --git a/src/sushi/exl3/linear.zig b/src/sushi/exl3/linear.zig
+index 6ca4a8e..853d79d 100644
+--- a/src/sushi/exl3/linear.zig
++++ b/src/sushi/exl3/linear.zig
+@@ -81,11 +81,10 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
+     kernels.setDecodeParams(dec);
+     if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
+         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
+-    const alloc = std.heap.page_allocator;
+-    const ids = try alloc.alloc(u32, groups * rows);
+-    defer alloc.free(ids);
+-    for (ids, 0..) |*v, i| v.* = @intCast(i / rows);
+-    const slots = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{@intCast(ids.len)}, 1, .uint32);
++    if ((force_arm orelse .gemm) == .gemm) {
++        if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh)) |out| return out;
++    }
++    const slots = try kernels.contiguousSlots(groups, rows);
+     defer _ = mlx.mlx_array_free(slots);
+     const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
+     defer _ = mlx.mlx_array_free(prepared);
+diff --git a/src/sushi/exl3/rate_groups.zig b/src/sushi/exl3/rate_groups.zig
+index dd49294..f76ec02 100644
+--- a/src/sushi/exl3/rate_groups.zig
++++ b/src/sushi/exl3/rate_groups.zig
+@@ -811,7 +811,7 @@ const FuseKey = struct {
+ const FusedStage = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config };
+ var fused_stages: std.AutoHashMapUnmanaged(FuseKey, FusedStage) = .empty;
+ var fused_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
+-const ReduceKey = struct { hidden: c_int, rows: c_int, topk: c_int, expand_dt: ?mlx.mlx_dtype = null };
++const ReduceKey = struct { out_dtype: mlx.mlx_dtype = .float32, hidden: c_int, rows: c_int, topk: c_int, expand_dt: ?mlx.mlx_dtype = null };
+ var fused_reduce_cfgs: kernel_src.CfgCache(ReduceKey, 16) = .{};
+ var fused_reduce_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+ 
+@@ -1821,7 +1821,7 @@ const GroupPlanes = struct {
+ 
+ /// One projection's GEMM, once per group over the group's own window segment and bank view. `keep` takes a handle to
+ /// each group's plane.
+-fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
++fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, scales: ?mlx.mlx_array, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
+     var planes: GroupPlanes = .{};
+     errdefer planes.deinit();
+     for (0..rb.count) |g| {
+@@ -1835,7 +1835,7 @@ fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize,
+         try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
+         const bank = rb.views[g];
+         const trellis = projOf(bank, pi).trellis;
+-        planes.arr[g] = try kernels.innerGemmSortedTableOrdered(s, x, trellis, w.local, win, true, .{ .starts = starts, .nlives = nlives, .nwin = len }, if (rb.tile_major) .tile_major else .pack);
++        planes.arr[g] = if (scales) |xs| try kernels.routedI8(s, x, xs, trellis, w.local, win, .{ .starts = starts, .nlives = nlives, .nwin = len }) else try kernels.innerGemmSortedTableOrdered(s, x, trellis, w.local, win, true, .{ .starts = starts, .nlives = nlives, .nwin = len }, if (rb.tile_major) .tile_major else .pack);
+         planes.made += 1;
+         if (keep) |k| {
+             k[g] = mlx.mlx_array_new();
+@@ -1847,7 +1847,7 @@ fn gemmPlanes(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize,
+ 
+ /// `gemmPlanes` combined into one plane.
+ fn groupedGemm(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
+-    var planes = try gemmPlanes(s, x, rb, pi, w, win, keep);
++    var planes = try gemmPlanes(s, x, null, rb, pi, w, win, keep);
+     defer planes.deinit();
+     if (planes.made == 1) {
+         planes.made = 0;
+@@ -1948,20 +1948,12 @@ const SHARED_MID_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalR
+ 
+ const SHARED_PREPARE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+ 
+-/// `REDUCE_FUSED_SOURCE` over a sorted down plane: the routed slot's row is `inverse[slot]`, and the sum is the f32 add
+-/// of the routed bf16 sum and the shared bf16 result, stored f32 (the add the forward makes after both).
+-const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(
++/// Sum the separately rounded routed and shared results in f32, then store in the caller's output dtype.
++const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(
+     REDUCE_FUSED_SOURCE,
+     "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
+-    "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;"),
+-    "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));",
+-    "y[yb + lane] = float(T(a0)) + float(ST(b0));"),
+-    "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));",
+-    "y[yb + lane + 32u] = float(T(a1)) + float(ST(b1));"),
+-    "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));",
+-    "y[yb + lane + 64u] = float(T(a2)) + float(ST(b2));"),
+-    "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));",
+-    "y[yb + lane + 96u] = float(T(a3)) + float(ST(b3));");
++    "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;",
++), "] = T(float(T(a", "] = OutT(float(T(a");
+ 
+ /// `PREFILL_REDUCE_SOURCE` reading a routed row from the plane of its rate group (`inner0..`).
+ const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
+@@ -1970,30 +1962,128 @@ const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
+     "const uint pg = own ? 0u : meta[uint(slots[slot]) * 8u + 3u];\nconst device half *inner;\n" ++ planePick("inner", "inner") ++ "const device half *rows_in = own ? s_inner : inner;",
+ );
+ 
++const PREFILL_REDUCE_VEC_SOURCE: [:0]const u8 =
++    \\  const uint sg = uint(simdgroup_index_in_threadgroup);
++    \\  const ushort lane = thread_index_in_simdgroup;
++    \\  const uint row = uint(threadgroup_position_in_grid.x) * 4u + sg;
++    \\  if (row >= uint(s_inner_shape[0])) return;
++    \\  const uint block = uint(threadgroup_position_in_grid.y);
++    \\  const uint base = block * 128u + uint(lane) * 4u;
++    \\  const float scv = 0.08838834764831845f;
++    \\  const uint nexp = uint(svh_shape[0]);
++    \\  const bool multi = (inner0 != inner1);
++    \\  float4 routed = float4(0.0f);
++    \\  for (uint k = 0u; k < uint(TOPK); k++) {
++    \\    const uint slot = row * uint(TOPK) + k;
++    \\    const float w = float(sc[slot]);
++    \\    const uint eid = uint(slots[slot]);
++    \\    if (eid >= nexp) continue;
++    \\    const device half *inner = inner0;
++    \\    if (multi) {
++    \\      const uint pg = meta[eid * 8u + 3u];
++    \\
++++ planePick("inner", "inner") ++
++    \\    }
++    \\    const size_t xb = (size_t)inverse[slot] * (size_t)ODIM + base;
++    \\    const size_t sb = (size_t)eid * (size_t)ODIM + base;
++    \\    float4 v = float4(*(const device half4 *)(inner + xb));
++    \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
++    \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
++    \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++    \\      const float p0 = simd_shuffle_xor(v.x, bit);
++    \\      const float p1 = simd_shuffle_xor(v.y, bit);
++    \\      const float p2 = simd_shuffle_xor(v.z, bit);
++    \\      const float p3 = simd_shuffle_xor(v.w, bit);
++    \\      const bool lower = (lane & bit) == 0u;
++    \\      v.x = lower ? v.x + p0 : p0 - v.x;
++    \\      v.y = lower ? v.y + p1 : p1 - v.y;
++    \\      v.z = lower ? v.z + p2 : p2 - v.z;
++    \\      v.w = lower ? v.w + p3 : p3 - v.w;
++    \\    }
++    \\    const float4 sv = float4(*(const device half4 *)(svh + sb));
++    \\    routed += (v * scv * sv) * w;
++    \\  }
++    \\  float4 v = float4(*(const device half4 *)(s_inner + (size_t)row * (size_t)ODIM + base));
++    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
++    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
++    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
++    \\    const float p0 = simd_shuffle_xor(v.x, bit);
++    \\    const float p1 = simd_shuffle_xor(v.y, bit);
++    \\    const float p2 = simd_shuffle_xor(v.z, bit);
++    \\    const float p3 = simd_shuffle_xor(v.w, bit);
++    \\    const bool lower = (lane & bit) == 0u;
++    \\    v.x = lower ? v.x + p0 : p0 - v.x;
++    \\    v.y = lower ? v.y + p1 : p1 - v.y;
++    \\    v.z = lower ? v.z + p2 : p2 - v.z;
++    \\    v.w = lower ? v.w + p3 : p3 - v.w;
++    \\  }
++    \\  const float4 ssv = float4(*(const device half4 *)(s_svh + base));
++    \\  const float4 shared = (v * scv * ssv) * float(unit[0]);
++    \\  *(device metal::vec<OutT, 4> *)(y + (size_t)row * (size_t)ODIM + base) = metal::vec<OutT, 4>(
++    \\    OutT(float(T(routed.x)) + float(ST(shared.x))),
++    \\    OutT(float(T(routed.y)) + float(ST(shared.y))),
++    \\    OutT(float(T(routed.z)) + float(ST(shared.z))),
++    \\    OutT(float(T(routed.w)) + float(ST(shared.w))));
++;
++
+ const MID_PLANES_INS = planeNames("ig") ++ planeNames("iu") ++ [_][*:0]const u8{ "svhg", "svhu", "suhd", "slots", "meta" };
+ const REDUCE_PLANES_INS = planeNames("inner") ++ [_][*:0]const u8{ "svh", "slots", "sc", "s_inner", "s_svh", "unit", "inverse", "meta" };
+ 
+ const PrefillStage = enum { prep, mid };
+ 
+ /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
+-const PrefillGeo = struct { hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
++const PrefillGeo = struct { int8: bool = false, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
+ 
+ const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
+ 
+-var prefill_fused_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
++var prefill_fused_kernels: [2][2]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
++var prefill_reduce_vec_kernel: ?mlx.mlx_fast_metal_kernel = null;
+ var prefill_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
+ var prefill_reduce_cfgs: kernel_src.CfgCache(ReduceKey, 8) = .{};
+ 
++const i8_src = @import("kernels_source_i8.zig");
++const I8_PAIR_SOURCE = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.TOKEN_PAIR_PREPARE_SOURCE,
++    \\const float x0 = float(x[xb + lane]);
++    \\const float x1 = float(x[xb + lane + 32u]);
++    \\const float x2 = float(x[xb + lane + 64u]);
++    \\const float x3 = float(x[xb + lane + 96u]);
++, i8_src.i8Load4Block("x_pre")),
++    \\yg[yb + lane] = half((s0 + s2) * sc);
++    \\yg[yb + lane + 32u] = half((s1 + s3) * sc);
++    \\yg[yb + lane + 64u] = half((s0 - s2) * sc);
++    \\yg[yb + lane + 96u] = half((s1 - s3) * sc);
++, i8_src.i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre")),
++    \\yu[yb + lane] = half((s0 + s2) * sc);
++    \\yu[yb + lane + 32u] = half((s1 + s3) * sc);
++    \\yu[yb + lane + 64u] = half((s0 - s2) * sc);
++    \\yu[yb + lane + 96u] = half((s1 - s3) * sc);
++, i8_src.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"));
++const I8_MID_SOURCE = kernels.metalReplaceFound(MID_PLANES_SOURCE,
++    \\yd[xb + lane] = half((s0 + s2) * sc);
++    \\yd[xb + lane + 32u] = half((s1 + s3) * sc);
++    \\yd[xb + lane + 64u] = half((s0 - s2) * sc);
++    \\yd[xb + lane + 96u] = half((s1 - s3) * sc);
++, i8_src.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
++
++fn routedI8Outs(alloc: std.mem.Allocator, rows: c_int, dim: c_int, count: usize) ![]const fuse.Out {
++    const outs = try alloc.alloc(fuse.Out, 2 * count);
++    const q: fuse.Out = .{ .shape = try alloc.dupe(c_int, &.{ rows, dim }), .dtype = .int8 };
++    const scales: fuse.Out = .{ .shape = try alloc.dupe(c_int, &.{ rows, @divExact(dim, 128) }), .dtype = .float32 };
++    @memset(outs[0..count], q);
++    @memset(outs[count..], scales);
++    return outs;
++}
++
+ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !struct { a: fuse.Part, b: fuse.Part } {
+     switch (stage) {
+         .prep => {
+             const tgs = @divExact(g.hidden, 128);
+             return .{
+                 .a = .{
+-                    .launch = .{ .tgs = .{ tgs, g.n, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
+-                    .body = kernels.TOKEN_PAIR_PREPARE_SOURCE,
++                    .launch = .{ .tgs = .{ tgs, g.n, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = if (g.int8) try routedI8Outs(alloc, g.n, g.hidden, 2) else try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
++                    .body = if (g.int8) I8_PAIR_SOURCE else kernels.TOKEN_PAIR_PREPARE_SOURCE,
+                     .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
+-                    .outs = &.{ "yg", "yu" },
++                    .outs = if (g.int8) &.{ "yg", "yu", "yg_s", "yu_s" } else &.{ "yg", "yu" },
+                 },
+                 .b = .{
+                     .launch = .{ .tgs = .{ tgs, g.rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", 1 } }), .outs = try outs2(alloc, try halfOut(alloc, g.rows, g.hidden), try halfOut(alloc, g.rows, g.hidden)) },
+@@ -2007,10 +2097,10 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
+             const tgs = @divExact(g.inter, 128);
+             return .{
+                 .a = .{
+-                    .launch = .{ .tgs = .{ tgs, g.n, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+-                    .body = MID_PLANES_SOURCE,
++                    .launch = .{ .tgs = .{ tgs, g.n, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = if (g.int8) try routedI8Outs(alloc, g.n, g.inter, 1) else try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
++                    .body = if (g.int8) I8_MID_SOURCE else MID_PLANES_SOURCE,
+                     .ins = &MID_PLANES_INS,
+-                    .outs = &.{"yd"},
++                    .outs = if (g.int8) &.{ "yd", "yd_s" } else &.{"yd"},
+                 },
+                 .b = .{
+                     .launch = .{ .tgs = .{ tgs, g.rows, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", g.limit } }), .outs = try outs1(alloc, try halfOut(alloc, g.rows, g.inter)) },
+@@ -2029,11 +2119,11 @@ fn prefillFused(stage: PrefillStage, g: PrefillGeo) !PrefillFused {
+     defer arena.deinit();
+     const alloc = arena.allocator();
+     const p = try prefillParts(alloc, stage, g);
+-    const slot = &prefill_fused_kernels[@intFromEnum(stage)];
++    const slot = &prefill_fused_kernels[@intFromBool(g.int8)][@intFromEnum(stage)];
+     const kernel = slot.* orelse blk: {
+         const src = try fuse.sourceRuntime(alloc, p.a, p.b);
+         const head = try fuse.header(alloc, p.a, p.b);
+-        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_fz_prefill_{s}", .{@tagName(stage)}, 0);
++        const name = try std.fmt.allocPrintSentinel(alloc, "sushi_exl3_fz_prefill_{s}{s}", .{ @tagName(stage), if (g.int8) "_i8" else "" }, 0);
+         break :blk try kernels.getNamedKernel(slot, name.ptr, try fuse.insOfRuntime(alloc, p.a, p.b), try fuse.outsOf(alloc, p.a, p.b), src, head);
+     };
+     return .{ .kernel = kernel, .cfg = try fuse.configRuntime(alloc, p.a.launch, p.b.launch, false), .grid = fuse.gridValues(p.a.launch, p.b.launch, false) };
+@@ -2089,6 +2179,10 @@ pub fn moePrefillClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *co
+ /// `moePrefillClampedSharedFused`, keeping each pool's gate and up planes in `early` (null where the layer does not
+ /// apply, with `early` untouched).
+ pub fn moePrefillSharedFusedEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes) !?mlx.mlx_array {
++    return moePrefillSharedFusedTo(s, x, rb, slots, scores, topk, limit, se, early, .float32);
++}
++
++pub fn moePrefillSharedFusedTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
+     if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < 0) return null;
+     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
+     try se.dec.requireTable();
+@@ -2107,17 +2201,34 @@ pub fn moePrefillSharedFusedEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
+     try mlx.check(mlx.mlx_take_axis(&sorted, slots, order, 0, s));
+     const zeros = try zerosU32(s, rows);
+     defer _ = mlx.mlx_array_free(zeros);
+-    const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
++    const int8 = useRoutedI8: {
++        if (!rb.tile_major or !kernels.int8Requested("SUSHI_EXL3_INT8_MOE") or !kernels.int8NaxOn() or kernels.gemmWindowRows() > 64) break :useRoutedI8 false;
++        for (rb.rates[0..rb.count]) |rates| {
++            for (rates) |nwords| {
++                if (exl3.int8WeightScale(routed_dec, try kernels.packedRate(@intCast(nwords))) == null) break :useRoutedI8 false;
++            }
++        }
++        break :useRoutedI8 true;
++    };
++    const geo: PrefillGeo = .{ .int8 = int8, .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
+ 
+-    const prep_ov = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sorted, order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
++    const prep_ov = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sorted, order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, if (int8) 6 else 4);
+     defer _ = mlx.mlx_vector_array_free(prep_ov);
+     const prep_g = try getOut(prep_ov, 0);
+     defer _ = mlx.mlx_array_free(prep_g);
+     const prep_u = try getOut(prep_ov, 1);
+     defer _ = mlx.mlx_array_free(prep_u);
+-    const sprep_g = try getOut(prep_ov, 2);
++    const gs = if (int8) try getOut(prep_ov, 2) else null;
++    defer if (gs) |a| {
++        _ = mlx.mlx_array_free(a);
++    };
++    const us = if (int8) try getOut(prep_ov, 3) else null;
++    defer if (us) |a| {
++        _ = mlx.mlx_array_free(a);
++    };
++    const sprep_g = try getOut(prep_ov, if (int8) 4 else 2);
+     defer _ = mlx.mlx_array_free(sprep_g);
+-    const sprep_u = try getOut(prep_ov, 3);
++    const sprep_u = try getOut(prep_ov, if (int8) 5 else 3);
+     defer _ = mlx.mlx_array_free(sprep_u);
+ 
+     const sg = try sharedGemm(s, sprep_g, se.bank.gate, se.dec, routed_dec, zeros, rows);
+@@ -2130,25 +2241,29 @@ pub fn moePrefillSharedFusedEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
+     defer for ([_]mlx.mlx_array{ w.starts, w.nlives, w.inverse, w.local }) |a| {
+         _ = mlx.mlx_array_free(a);
+     };
+-    var gp = try gemmPlanes(s, prep_g, rb, 0, &w, win, if (early) |e| &e.gate else null);
++    var gp = try gemmPlanes(s, prep_g, gs, rb, 0, &w, win, if (early) |e| &e.gate else null);
+     defer gp.deinit();
+-    var up = try gemmPlanes(s, prep_u, rb, 1, &w, win, if (early) |e| &e.up else null);
++    var up = try gemmPlanes(s, prep_u, us, rb, 1, &w, win, if (early) |e| &e.up else null);
+     defer up.deinit();
+ 
+     const gb = gp.bound();
+     const ub = up.bound();
+-    const mid_ov = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sorted, rb.meta }), &.{ sg, su, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
++    const mid_ov = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sorted, rb.meta }), &.{ sg, su, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, if (int8) 3 else 2);
+     defer _ = mlx.mlx_vector_array_free(mid_ov);
+     const mid = try getOut(mid_ov, 0);
+     defer _ = mlx.mlx_array_free(mid);
+-    const smid = try getOut(mid_ov, 1);
++    const ds = if (int8) try getOut(mid_ov, 1) else null;
++    defer if (ds) |a| {
++        _ = mlx.mlx_array_free(a);
++    };
++    const smid = try getOut(mid_ov, if (int8) 2 else 1);
+     defer _ = mlx.mlx_array_free(smid);
+ 
+     const sd = try sharedGemm(s, smid, se.bank.down, se.dec, routed_dec, zeros, rows);
+     defer _ = mlx.mlx_array_free(sd);
+-    var dp = try gemmPlanes(s, mid, rb, 2, &w, win, null);
++    var dp = try gemmPlanes(s, mid, ds, rb, 2, &w, win, null);
+     defer dp.deinit();
+-    const out = try prefillReduce(s, dp.bound(), w.inverse, rb, slots, scores, sd, se, rows, topk);
++    const out = try prefillReduce(s, dp.bound(), w.inverse, rb, slots, scores, sd, se, rows, topk, out_dtype);
+     prefill_folded += 1;
+     return out;
+ }
+@@ -2160,14 +2275,22 @@ pub fn prefillFoldedCount() usize {
+     return prefill_folded;
+ }
+ 
+-fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int) !mlx.mlx_array {
+-    const key: ReduceKey = .{ .hidden = rb.hidden, .rows = rows, .topk = topk };
++fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype) !mlx.mlx_array {
++    const fast = rows >= 32;
++    const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
++    const key: ReduceKey = .{ .out_dtype = dt, .hidden = rb.hidden, .rows = rows, .topk = topk };
+     const cfg = prefill_reduce_cfgs.get(key) orelse blk: {
+         const c = mlx.mlx_fast_metal_kernel_config_new();
+         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, .float32));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
+-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, dt));
++        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", dt));
++        if (fast) {
++            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * @divFloor(rows + 3, 4), @divExact(rb.hidden, 128), 1));
++            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
++        } else {
++            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
++            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
++        }
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", .bfloat16));
+         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", rb.hidden));
+@@ -2175,7 +2298,7 @@ fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse:
+         prefill_reduce_cfgs.put(key, c);
+         break :blk c;
+     };
+-    const kernel = try kernels.getNamedKernel(&prefill_reduce_kernel, "sushi_exl3_prefill_reduce_fused_shared_planes", &REDUCE_PLANES_INS, &.{"y"}, PREFILL_REDUCE_PLANES_SOURCE, "");
++    const kernel = if (fast) try kernels.getNamedKernel(&prefill_reduce_vec_kernel, "sushi_exl3_prefill_reduce_vec", &REDUCE_PLANES_INS, &.{"y"}, PREFILL_REDUCE_VEC_SOURCE, "") else try kernels.getNamedKernel(&prefill_reduce_kernel, "sushi_exl3_prefill_reduce_fused_shared_planes", &REDUCE_PLANES_INS, &.{"y"}, PREFILL_REDUCE_PLANES_SOURCE, "");
+     const ov = try kernels.applyOuts(s, kernel, &(down ++ [_]mlx.mlx_array{ rb.svh[2], slots, scores, sdown, se.bank.down.svh, unitScore(), inverse, rb.meta }), cfg, 1);
+     defer _ = mlx.mlx_vector_array_free(ov);
+     return getOut(ov, 0);
+@@ -3070,7 +3193,7 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
+     for ([_]usize{ 1, 2, 4, 16 }) |rows| try redoCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 0xe5 + rows);
+ }
+ 
+-fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, inter: usize, rates: []const [3]u32, experts: []const u32, rows: usize, topk: usize, x_scale: f32, seed: u64) !void {
++pub fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, inter: usize, rates: []const [3]u32, experts: []const u32, rows: usize, topk: usize, x_scale: f32, seed: u64, out_dtype: mlx.mlx_dtype) !void {
+     const limit: c_int = 10;
+     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+     const sdec = exl3.Decode.tabled(.spec1, .w15);
+@@ -3100,14 +3223,19 @@ fn sharedPrefillCase(t: std.mem.Allocator, s: mlx.mlx_stream, hidden: usize, int
+     kernels.setDecodeParams(dec);
+     kernels.resetFusedDispatchCount();
+     const combines_before = combineCount();
+-    const got = (try moePrefillClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se)) orelse return error.TestUnexpectedResult;
++    const got = (try moePrefillSharedFusedTo(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se, null, out_dtype)) orelse return error.TestUnexpectedResult;
+     defer _ = mlx.mlx_array_free(got);
+     var cg = mlx.mlx_array_new();
+     defer _ = mlx.mlx_array_free(cg);
+     const got_bytes = try bytesOf(s, got, &cg);
+     try std.testing.expectEqual(combines_before, combineCount());
+     try std.testing.expectEqual(dec, kernels.activeDecode());
+-    try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
++    try std.testing.expectEqual(out_dtype, mlx.mlx_array_dtype(got));
++    const expected = try cast(s, want, out_dtype);
++    defer _ = mlx.mlx_array_free(expected);
++    var contiguous = mlx.mlx_array_new();
++    defer _ = mlx.mlx_array_free(contiguous);
++    try std.testing.expectEqualSlices(u8, try bytesOf(s, expected, &contiguous), got_bytes);
+ }
+ 
+ test "exl3 rate groups: the shared expert riding the prefill launches writes the forward's two-step sum, 17 to 600 rows" {
+@@ -3118,7 +3246,7 @@ test "exl3 rate groups: the shared expert riding the prefill launches writes the
+     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
+     const experts = [_]u32{ 20, 12, 16, 8 };
+     // 4000 pushes the gate and up past the clamp, 400 stays inside it.
+-    for ([_]f32{ 400, 4000 }) |x_scale| for ([_]usize{ 17, 33, 128, 600, 2500 }) |rows| try sharedPrefillCase(t.allocator, s, 512, 256, &rates, &experts, rows, 6, x_scale, 0x91 + rows);
++    for ([_]f32{ 400, 4000 }) |x_scale| for ([_]usize{ 17, 33, 128, 600, 2500 }) |rows| try sharedPrefillCase(t.allocator, s, 512, 256, &rates, &experts, rows, 6, x_scale, 0x91 + rows, .float32);
+ }
+ 
+ test "exl3 rate groups: the shared expert riding the prefill launches at 5120x2304 with 384 experts in five groups, 17 to 2048 rows" {
+@@ -3129,7 +3257,7 @@ test "exl3 rate groups: the shared expert riding the prefill launches at 5120x23
+     // The plan's layer 23: 384 experts in five groups, one with a mixed class.
+     const rates = [_][3]u32{ .{ 40, 40, 40 }, .{ 32, 32, 32 }, .{ 32, 32, 26 }, .{ 26, 26, 26 }, .{ 24, 24, 24 } };
+     const experts = [_]u32{ 51, 75, 1, 109, 148 };
+-    for ([_]usize{ 17, 128, 512, 2048 }) |rows| try sharedPrefillCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 400, 0xd7 + rows);
++    for ([_]usize{ 17, 128, 512, 2048 }) |rows| try sharedPrefillCase(t.allocator, s, 5120, 2304, &rates, &experts, rows, 6, 400, 0xd7 + rows, .float32);
+ }
+ 
+ test "exl3 rate groups: groups sharing one rate equal the uniform layer to the byte at n40 and K4, shared tail folded" {

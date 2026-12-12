@@ -1,0 +1,8 @@
+.{
+    .name = .startlux,
+    .version = "0.1.1",
+    .fingerprint = 0xb666a340c1de5b5b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "decide.zig", "fixtures" },
+}

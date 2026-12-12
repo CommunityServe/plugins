@@ -1,0 +1,3 @@
+src/mlx_serve/
+__pycache__/
+.mlx-serve-src/

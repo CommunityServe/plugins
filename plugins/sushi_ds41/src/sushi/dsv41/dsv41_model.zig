@@ -21,6 +21,7 @@ const exl3 = @import("sushi_exl3");
 const expert_usage = @import("expert_usage.zig");
 const transient_peak = @import("transient_peak.zig");
 const ane_mod = @import("../../ane_shared.zig");
+const tp = @import("../../tp.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -1711,18 +1712,26 @@ const Running = struct {
 /// mask or none) keeps only its blocks of `bs` keys. With `kb` > 0 it also returns this layer's candidate mask, the
 /// same fold over the block maxima (`lens` pins each query's newest block as `candidateMask` does).
 pub fn indexStream(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, tile: usize, mask: A, bs: usize, kb: usize, lens: A) !Streamed {
+    return indexStreamImpl(sc, rows, nb, q, w, wscale, p0, r, k, tile, mask, bs, kb, lens, false);
+}
+
+fn indexStreamImpl(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale: f32, p0: usize, r: usize, k: usize, tile: usize, mask: A, bs: usize, kb: usize, lens: A, wide: bool) !Streamed {
     std.debug.assert(tile % kernels.indexKeyTile(rows.dtype) == 0 and (bs == 0 or tile % bs == 0));
     const n_blocks = if (bs > 0) (nb + bs - 1) / bs else 0;
     var picks = Running{};
     defer picks.free();
     var blocks = Running{};
     defer blocks.free();
+    const query = if (wide) try sc.astype(q, .bfloat16) else q;
     var t0: usize = 0;
     while (t0 < nb) : (t0 += tile) {
         const t1 = @min(nb, t0 + tile);
         var ts = Scope.init(sc.a, sc.s);
         defer ts.deinit();
-        var scores = try indexScoresWide(&ts, q, try rows.rowsIn(&ts, t0, t1), w, wscale, p0, r, t0);
+        var scores = if (wide)
+            try kernels.indexScoresWideNax(&ts, query, try ts.slice(rows.buf, 0, t0, t1), try ts.slice(rows.sbuf, 0, t0, t1), w, wscale, p0, r, t0)
+        else
+            try indexScoresWide(&ts, q, try rows.rowsIn(&ts, t0, t1), w, wscale, p0, r, t0);
         var next_blocks = Running{};
         errdefer next_blocks.free();
         if (kb > 0) {
@@ -1782,11 +1791,12 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0: 
     const is_source = cs >= 0 and li == @as(usize, @intCast(cs));
     const masked = cs >= 0 and li > @as(usize, @intCast(cs)) and cand.ctx != null;
     const bs = if (cs >= 0) c.cand_block_size else 0;
+    const wide = if (rows.pack) |pk| nb > 0 and Ls > NARROW_ROWS and fusedOn(sc, m) and m.index_nax and m.qat_on and kernels.indexNaxFits(pk.mode, pk.group, ih, ihd) else false;
     var idx: A = undefined;
     if (streamsIndex(sc, m, Ls, nb)) {
         _ = index_streams.fetchAdd(1, .monotonic);
         const kb = if (is_source and (nb + bs - 1) / bs > c.cand_blocks) c.cand_blocks else 0;
-        const got = try indexStream(sc, rows, nb, q, wts, wscale, p0, r, kk, m.index_stream_tile, if (masked) cand.* else none, bs, kb, lens);
+        const got = try indexStreamImpl(sc, rows, nb, q, wts, wscale, p0, r, kk, m.index_stream_tile, if (masked) cand.* else none, bs, kb, lens, wide);
         if (is_source) {
             if (cand.ctx != null) _ = mlx.mlx_array_free(cand.*);
             cand.* = if (kb > 0) sc.out(got.cand) else none;
@@ -1796,23 +1806,26 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0: 
         const pk = rows.pack.?;
         const keys = try sc.slice(rows.buf, 0, 0, nb);
         const key_scales = try sc.slice(rows.sbuf, 0, 0, nb);
-        const scores = if (indexNaxOn(m, pk, q, nb, true))
+        const scores = if (wide)
+            try kernels.indexScoresWideGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, cand.*, bs)
+        else if (indexNaxOn(m, pk, q, nb, true))
             try kernels.indexScoresGatherNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs)
         else
             try kernels.indexScoresGather(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group, cand.*, bs);
         idx = try kernels.candidateKeys(sc, try topkRows(sc, m, scores, kk), cand.*, bs);
     } else {
-        const packed_scan = rows.pack != null and narrowIndex(sc, m, Ls, nb);
+        const packed_scan = wide or (rows.pack != null and narrowIndex(sc, m, Ls, nb));
         var scores = if (packed_scan) blk: { // [Ls, nb]
             const pk = rows.pack.?;
             const keys = try sc.slice(rows.buf, 0, 0, nb);
             const key_scales = try sc.slice(rows.sbuf, 0, 0, nb);
-            break :blk if (indexNaxOn(m, pk, q, nb, false))
+            break :blk if (wide)
+                try kernels.indexScoresWideNax(sc, q, keys, key_scales, wts, wscale, p0, r, 0)
+            else if (indexNaxOn(m, pk, q, nb, false))
                 try kernels.indexScoresPackedNax(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group)
             else
                 try kernels.indexScoresPacked(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group);
-        } else
-            try indexScores(sc, m, q, try rows.rows(sc, nb), wts, wscale, p0, r);
+        } else try indexScores(sc, m, q, try rows.rows(sc, nb), wts, wscale, p0, r);
         if (is_source) {
             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
             // masked whole scan's while the blocks hold more reachable keys than a query keeps.
@@ -2004,7 +2017,6 @@ pub fn packedPicksOps(sc: *Scope, comp: *const Rows, topk: A) !Picks {
     const order = try sc.astype(try sc.reshape(try sc.arange(0, n), mlx.getShape(topk)), mlx.mlx_array_dtype(topk));
     return .{ .topk = try sc.where(try sc.ge(topk, try sc.i(0)), order, topk), .comp_rows = picked };
 }
-
 
 /// The window rows of layer `ly` for `proj` (`wkv` of the normed input, `[L, head_dim]`) at `pos`: rms-normed, the tail
 /// rotated, and with the QAT round trips on the fp8 round trip.
@@ -2239,6 +2251,8 @@ fn router(sc: *Scope, m: *const Model, li: usize, h: A, img: A, mix: ?*HcMix) !k
     if (fusedOn(sc, m) and c.experts <= 1024) {
         const logits = if (dim(h, 0) <= NARROW_ROWS and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
+        else if (dim(h, 0) > NARROW_ROWS and kernels.gateLogitsNaxFits(h, ly.gate_w))
+            try kernels.gateLogitsNax(sc, h, ly.gate_w)
         else
             try sc.matmul(try sc.astype(h, .float32), try sc.t2(try sc.astype(ly.gate_w, .float32)));
         var r = if (mix) |mx| blk: {
@@ -2308,7 +2322,7 @@ fn sharedQuant(ly: *const Layer) ?kernels.SharedLins {
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
 fn ffnDecode(sc: *Scope, m: *const Model, li: usize, h: A, x1: A, mix: *HcMix) !?A {
     const c = &m.cfg;
-    if (c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
+    if (tp.on() or c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
     const sh = sharedQuant(&m.layers[li]) orelse return null;
     const r = try router(sc, m, li, h, none, mix);
     const sf = try mix.splitOnce(sc, m);
@@ -2373,7 +2387,7 @@ pub const Expand = struct { x: A, post: A, comb: A };
 /// expert into its own launches, so it is built only where that chain does not apply.
 pub const SharedOp = union(enum) {
     array: A,
-    layer: struct { m: *const Model, li: usize, expand: ?Expand = null },
+    layer: struct { m: *const Model, li: usize, expand: ?Expand = null, prefill_dtype: mlx.mlx_dtype = .float32 },
     none,
 
     pub fn value(self: SharedOp, sc: *Scope, x: A) !A {
@@ -2397,9 +2411,9 @@ fn routedWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.
     return try sc.keep(y);
 }
 
-fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
+fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes, dt: mlx.mlx_dtype) !?A {
     const se = sharedBank(ly) orelse return null;
-    const y = try exl3.rate_groups.moePrefillSharedFusedEarly(sc.s, x, rb, flat, scores, k, limit, se, early) orelse return null;
+    const y = try exl3.rate_groups.moePrefillSharedFusedTo(sc.s, x, rb, flat, scores, k, limit, se, early, dt) orelse return null;
     return try sc.keep(y);
 }
 
@@ -2452,7 +2466,7 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         return if (expand) |e| hcExpand(sc, shared.layer.m, e.x, try sc.astype(y, shared.layer.m.act), e.post, e.comb) else y;
     }
     if (shared == .layer) {
-        if (try prefillWithShared(sc, &shared.layer.m.layers[shared.layer.li], limit, rb, x, flat, scores, k, early)) |y| return y;
+        if (try prefillWithShared(sc, &shared.layer.m.layers[shared.layer.li], limit, rb, x, flat, scores, k, early, shared.layer.prefill_dtype)) |y| return y;
     }
     if (shared == .none) {
         exl3.kernels.setDecodeParams(dec);
@@ -2597,7 +2611,7 @@ pub fn sharedExpert(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, h:
 /// layer of the backbone at decode width, where `hcExpand` is the kernel and nothing reads the sum.
 fn foldsExpand(m: *const Model, sh: *const Shared, li: usize, x1: A) bool {
     const rows = dim(x1, 0);
-    return m.fused and mlx.streamIsGpu(m.s) and sh.spec_on and sh.img.ctx == null and m.experts == .hook and m.cfg.expert_dec != null and
+    return !tp.on() and m.fused and mlx.streamIsGpu(m.s) and sh.spec_on and sh.img.ctx == null and m.experts == .hook and m.cfg.expert_dec != null and
         li < m.cfg.layers and rows <= exl3.kernels.DECODE_ROWS_MAX and m.trace == null and m.tap == null and m.ablation == null and prof(m, rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == m.act;
 }
@@ -2648,7 +2662,7 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early) try submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there.
         const wide = m.tap == null and m.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
-        const sy: SharedOp = if (wide) .{ .layer = .{ .m = m, .li = li } } else .{ .array = try sharedExpert(sc, m, li, ly, h) };
+        const sy: SharedOp = if (wide) .{ .layer = .{ .m = m, .li = li, .prefill_dtype = m.act } } else .{ .array = try sharedExpert(sc, m, li, ly, h) };
         if (!wide) {
             if (early) try submit(sy.array);
             if (pf) |p| try p.mark(.shared, &.{sy.array});
@@ -2677,14 +2691,17 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
 fn engramApply(sc: *Scope, m: *const Model, e: *const EngramLayer, x: A, rows: A) !A {
     const wkv_in = try sc.astype(try sc.reshape(rows, &.{ ci(dim(x, 0)), -1 }), m.act);
     try tapInput(m, e.layer, .engram_in, wkv_in);
-    const kv = try ablateEngramValue(sc, m, try e.wkv.apply(sc, wkv_in));
-    if (fusedOn(sc, m) and dim(x, 0) <= NARROW_ROWS) return kernels.engramGate(sc, x, kv, e.qk, m.cfg.eps);
+    const kv = try e.wkv.apply(sc, wkv_in);
+    if (m.ablation) |ab| {
+        if (fusedOn(sc, m)) {
+            const v = try sc.slice(kv, -1, m.cfg.hc_mult * m.cfg.dim, dim(kv, -1));
+            const projection = try sc.mul(try sc.matmul(try sc.astype(v, .float32), ab.col), ab.s);
+            return kernels.engramGateWith(sc, x, kv, e.qk, m.cfg.eps, .{ .dir = ab.r, .projection = projection });
+        }
+        return engramGateOps(sc, &m.cfg, e.qk, x, try ablateValueWith(sc, ab, kv, m.cfg.hc_mult * m.cfg.dim));
+    }
+    if (fusedOn(sc, m)) return kernels.engramGate(sc, x, kv, e.qk, m.cfg.eps);
     return engramGateOps(sc, &m.cfg, e.qk, x, kv);
-}
-
-/// `ablate` of the value slice of the Engram `wkv` rows `[L, (hc + 1) * dim]`; the per-copy keys only feed the gate.
-fn ablateEngramValue(sc: *Scope, m: *const Model, kv: A) !A {
-    return if (m.ablation) |ab| ablateValueWith(sc, ab, kv, m.cfg.hc_mult * m.cfg.dim) else kv;
 }
 
 /// `ablateWith` of the columns of `kv` past `split` (the value), the rest as they are.
@@ -2791,7 +2808,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
         var asc = Scope.init(sc.a, sc.s);
         defer asc.deinit();
         const o = if (ds) |d| try dsparkAttention(&asc, m, li, h, d, p0) else try attention(&asc, m, st, li, h, p0, sh, span);
-        break :blk try ablate(sc, m, try sc.keep(asc.out(o)));
+        break :blk try ablate(sc, m, try tp.sum(sc, try sc.keep(asc.out(o))));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (width_probe) |t| try t.put("attn_{d}", .{li}, a);
@@ -2817,7 +2834,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
         const expand: ?Expand = if (folded) .{ .x = x1, .post = sf.post, .comb = sf.comb } else null;
         const out = try sc.keep(fsc.out(try moe(&fsc, m, li, h2, sh, r, &.{ sf.pre, sf.post, sf.comb }, expand)));
         // A folded expand is the new stream, not the FFN output; `foldsExpand` keeps it off while an ablation is armed.
-        break :blk if (folded) out else try ablate(sc, m, out);
+        break :blk if (folded) out else try ablate(sc, m, try tp.sum(sc, out));
     };
     if (sh.spec) |*u| {
         u.x1 = sc.out(x1);
@@ -3132,7 +3149,7 @@ pub fn captureLiveShared(m: *Model, fixed: []const Slot, n: usize, out: []Slot) 
 /// Sets the kernels off (the diagnostic `SUSHI_DSV41_COMPOSED`, the KLD A/B's teacher arm) or on, and says which.
 pub fn setFused(m: *Model, composed: bool) void {
     m.fused = !composed;
-    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused and kernels.hcExpandProbed()) "on" else "off" });
+    log.info("[dsv41] fused kernels {s}{s}, hc expand kernel {s}\n", .{ if (m.fused) "on" else "off", if (composed) " (diag)" else "", if (m.fused) kernels.hcExpandArm() orelse "off" else "off" });
 }
 
 /// Keeps the matrix-unit attention arm only if its trial against the SIMD kernel at this model's head shape is within

@@ -1,11 +1,83 @@
 #!/usr/bin/env bash
 # Repo rules a script can check; CI runs it first. Exit 1 lists every violation.
+# Usage: scripts/lint.sh                  every rule, over the tracked files
+#        scripts/lint.sh --decls <dir>... the kit-declarations rule alone, over every .zig file under <dir> (a plugin's
+#                                         generated source: its prepare script runs it)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-python3 - "$ROOT" <<'P'
+python3 - "$ROOT" "$@" <<'P'
 import json, pathlib, re, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 bad = []
+
+# A plugin's mlx-c, MLX and mlx-serve declarations come from its kit: mlx-c's through the kit's `mlx_c` module
+# (translate-c of the kit's headers), so a kit whose mlx-c changes one fails the build instead of the load. Refused in
+# plugin source: a hand-written extern of an mlx-c function, a hand copy (extern or packed struct) of an mlx_* type, and
+# a @ptrCast or @bitCast into an mlx_c type. HALF_ACCESSORS are what translate-c cannot declare (float16_t, bfloat16_t).
+HALF_ACCESSORS = {"mlx_array_data_float16", "mlx_array_data_bfloat16", "mlx_array_item_float16", "mlx_array_item_bfloat16"}
+# Copies that predate the rule, known debt (each plugin's maintainers move them to the kit's mlx_c). A file here must
+# still hold one; no file joins the list.
+DECLS_DEBT = {
+    "plugins/sushi_ds41/src/ane_shared.zig",
+    "plugins/sushi_ds41/src/sushi/mlx.zig",
+    "plugins/sushi_ds41/src/sushi/mlx_kernel_keys.zig",
+    "plugins/qwen4_hint8/src/hint8_linear.zig",
+    "plugins/qwen4_hint8/src/load.zig",
+    "plugins/qwen4_hint8/src/ple.zig",
+    "plugins/sushi_ds41/src/tp.zig",
+    "plugins/turboexl3_ds41/src/streamed/sdk_ext/metal_launch.zig",
+    "plugins/breeze_tts/vendored/mimi_codec.zig",
+    "plugins/minimax_m3/overlay/mlx_serve/mlx/ffi.zig",
+    "plugins/minimax_m3/overlay/mlx_serve/plugins/minimax_m3/q8_cache.zig",
+    "plugins/turboexl3_glm53f/src/host_shims.zig",
+    "plugins/turboexl3_glm53f/src/streamed/sdk_ext/metal_launch.zig",
+    "plugins/turboexl3_ling/src/host_shims.zig",
+}
+EXTERN_FN = re.compile(r'\bextern\b(?:\s+"[^"]*")?\s+fn\s+(_?mlx_\w+)')
+COPY = re.compile(r'\bconst\s+(_?mlx_\w+)\s*(?::\s*type\s*)?=\s*(?:extern|packed)\s+(?:struct|union)\b')
+MLX_C = re.compile(r'\bconst\s+(\w+)\s*=\s*@import\("mlx_c"\)')
+CAST_TO = (re.compile(r':\s*([^=;]*?)=\s*@(?:ptrCast|bitCast)\('), re.compile(r'@as\(\s*([^,]*?),\s*@(?:ptrCast|bitCast)\('))
+
+def code(line):
+    """`line` without its comment and with its string and char literals blanked."""
+    out, i = [], 0
+    while i < len(line):
+        if line.startswith("//", i):
+            break
+        m = re.match(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', line[i:])
+        if m:
+            out.append('""'); i += len(m.group(0)); continue
+        out.append(line[i]); i += 1
+    return "".join(out)
+
+def decls(name, text):
+    """Each hand declaration in `text` the rule refuses, as `name:line: why`."""
+    raw = text.split("\n")
+    lines = ["" if l.lstrip().startswith("\\\\") else code(l) for l in raw]  # a multiline string's line is text
+    aliases = {m.group(1) for l in raw for m in MLX_C.finditer(l)}
+    c_type = re.compile(r'(?:\b(?:%s)|\b\w+\.c)\.(_?mlx_\w+)' % "|".join(sorted(aliases) or ["mlx_c"]))
+    found = []
+    for n, l in enumerate(lines, 1):
+        for m in EXTERN_FN.finditer(l):
+            if m.group(1) not in HALF_ACCESSORS:
+                found.append(f"{name}:{n}: extern fn {m.group(1)} is mlx-c's: call it through the kit's mlx_c")
+        for m in COPY.finditer(l):
+            found.append(f"{name}:{n}: {m.group(1)} copies an mlx-c type: use the kit's mlx_c.{m.group(1)}")
+        for rx in CAST_TO:
+            for m in rx.finditer(l):
+                t = c_type.search(m.group(1))
+                if t:
+                    found.append(f"{name}:{n}: a cast into mlx_c's {t.group(1)}: take the kit's type, or the callbacks' types from it")
+    return found
+
+if sys.argv[2:3] == ["--decls"]:
+    for d in sys.argv[3:]:
+        for f in sorted(pathlib.Path(d).rglob("*.zig")):
+            bad += decls(str(f), f.read_text())
+    if bad:
+        print("\n".join(bad), file=sys.stderr); sys.exit(1)
+    print("lint --decls: ok")
+    sys.exit(0)
 kit = (root / "KIT_VERSION").read_text().strip()
 if not re.fullmatch(r"\d+\.\d+\.\d+", kit):
     bad.append(f"KIT_VERSION {kit!r} is not a release version")
@@ -63,7 +135,8 @@ for d in sorted((root / "plugins").glob("*/")):
 # page cache beside the MLX buffer that keeps it: up to twice the pack at the load's peak. Tests and fixtures may read
 # cached. PENDING_KIT_READER lists the reads that move to the kit reader once MLX_SERVE_REF includes it (mlx-serve
 # weights/load.zig readSafetensors); delete a line when its read moves, never add one.
-FFI_DECLS = {"plugins/sushi_ds41/src/sushi/mlx.zig", "plugins/turboexl3_qwen38/overlay/mlx_serve/mlx/ffi.zig"}
+FFI_DECLS = {"plugins/sushi_ds41/src/sushi/mlx.zig", "plugins/turboexl3_qwen38/overlay/mlx_serve/mlx/ffi.zig",
+             "plugins/minimax_m3/overlay/mlx_serve/mlx/ffi.zig"}
 PENDING_KIT_READER = {
     "plugins/looped_qwen38/mtp.zig": "the MTP head",
     "plugins/looped_qwen38/plugin.zig": "the loop adapter",
@@ -91,6 +164,17 @@ for f in tracked:
         depth += c.count("{") - c.count("}")
         if depth <= 0:
             depth, in_test = 0, False
+for f in tracked:
+    if not (f.startswith("plugins/") and f.endswith(".zig")):
+        continue
+    found = decls(f, (root / f).read_text())
+    if f in DECLS_DEBT:
+        if not found:
+            bad.append(f"{f}: holds no hand mlx-c declaration now: take it off lint.sh's DECLS_DEBT")
+        continue
+    bad += found
+for f in sorted(DECLS_DEBT - set(tracked)):
+    bad.append(f"{f}: in lint.sh's DECLS_DEBT but not in the repository: take it off the list")
 if bad:
     print("\n".join(bad), file=sys.stderr); sys.exit(1)
 print("lint: ok")

@@ -76,8 +76,8 @@ fn wire(b: *std.Build, root: *std.Build.Module, dep: *std.Build.Dependency) void
 /// The tests `mlx-free-test` runs rooted at the plugin, by name: the MTP round's pure parts (src/spec/drafter.zig),
 /// the server's flags as the plugin reads them (src/host_flags.zig), the disk tier's snapshot header
 /// (src/cache/codec.zig), #1005's trunk_quant block lookup (block_test.zig), and the direct model's trellis n-gram
-/// table, its warm, the resident bill and the attention kernels' Metal helpers (src/direct). The kit's test step runs
-/// config.zig's and the EXL3 tests of the copies that build from there.
+/// table, its warm, the resident bill, the attention kernels' Metal helpers and the nocache reader's mlx-c types
+/// (src/direct). The kit's test step runs config.zig's and the EXL3 tests of the copies that build from there.
 const mlx_free_filters = [_][]const u8{
     "drafter:",
     "host flags:",
@@ -87,13 +87,16 @@ const mlx_free_filters = [_][]const u8{
     "direct load: an EXL3 trunk pack warms",
     "direct serve:",
     "direct attn:",
+    "direct load: the nocache reader's callbacks have the kit's mlx_io_vtable types",
 };
 
 /// The tests `zig build gpu-test` runs, by name: #1005's tests of the EXL3 path the direct model still calls in the
-/// copies, in the files src/gpu_tests.zig imports, and the direct load's trellis head bias (an MLX array). The copies
-/// keep no other named test (scripts/sync-mlx-serve.sh takes them out).
+/// copies, in the files src/gpu_tests.zig imports, the direct load's trellis head bias (an MLX array) and its nocache
+/// reader's load of a safetensors file through mlx-c (on the CPU stream). The copies keep no other named test
+/// (scripts/sync-mlx-serve.sh takes them out).
 const gpu_filters = [_][]const u8{
     "direct load: a trellis n-gram table takes its per-head bias",
+    "direct load: the nocache reader loads a safetensors file",
     "pack keys: trunk_quant is a format's block",
     "qwen4_exp formats: the numerics are reordered on the EXL3 trunk profile",
     "qwen4_exp formats: an unclaimed trunk block",

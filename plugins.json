@@ -1,6 +1,75 @@
 {
-  "kit": "26.11.4",
+  "kit": "26.12.3",
   "plugins": [
+    {
+      "name": "breeze_tts",
+      "title": "Breeze TTS 2 - Text to Speech",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "Breeze-TTS-2 speech on /v1/audio/speech: instruction voice design, S0..S9 speaker slots, zero-shot cloning; dense BF16 and 4/8-bit (mxfp4, mxfp8, affine) packs.",
+      "models": [
+        "mlx-community/Breeze-TTS-2-mlx (bf16, 8-bit, 4-bit)",
+        "Shoof/Gust-Breeze-TTS-2-MLX-Realtime"
+      ],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "kit",
+      "homepage": "https://github.com/ddalcu/mlx-serve",
+      "icon": "plugins/breeze_tts/icon.png"
+    },
+    {
+      "name": "ergo",
+      "title": "Amazon Ergo (ErgoForCausalLM)",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Amazon Ergo (ErgoForCausalLM): FP32 spherical gated residuals, 3:1 SWA-512 FP64-angle/FP32-table interleaved RoPE + global NoPE, OCP MXFP4 and ergoq-1 EXL3 (mul1) ReLU^2 MoE, DSpark sidecar drafting, and N-rank ModelTable.dist pipeline/tensor parallelism.",
+      "models": [
+        "Amazon-FMR/Ergo (55B active / ~1T total, 583.1 GiB MXFP4, 64 layers across 3-4 Macs via --dist pipeline/tensor)",
+        "HawkBearPig/Ergo-EXL3-3.23bpw (424.9 GiB ergoq-1 EXL3 mul1 K2-K6, 64 layers via --dist tensor + Ergo-dspark)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://huggingface.co/Amazon-FMR/Ergo"
+    },
+    {
+      "name": "ergo_iq",
+      "title": "Amazon Ergo 1.1T (MLX iQ packs)",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Amazon Ergo 1.1T MoE (256 routed relu2 experts + shared expert, hybrid sliding/global attention) from MLX iQ packs, with batched decode and DSpark drafter support.",
+      "models": [
+        "Amazon Ergo MLX packs (model_type ergo), e.g. Ergo-1.1T-MLX-iQ458"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/Teejer/mlx-serve/tree/ergo-plugin/src/plugins/ergo"
+    },
+    {
+      "name": "ernie55",
+      "title": "ERNIE 5.5 Flash Preview",
+      "kind": "model",
+      "version": "0.2.0",
+      "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE, DSpark MTP.",
+      "models": [
+        "baidu/ERNIE-5.5-Flash-Preview (FP8 blockwise + FP4 experts, DSpark head)",
+        "teejer/ERNIE-5.5-Flash-Preview-MLX-mixed-4-8 (MLX mxfp8 group 32, routed experts mxfp4)",
+        "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero"
+      ],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "none"
+    },
+    {
+      "name": "glm53f",
+      "title": "GLM 5.3 Flash - EXL3 streaming runner",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "GLM-5.3-Flash's runner for the turboexl3 EXL3 streaming repacks, with mlx-serve #1196's speed changes, over the kit's KDA-hybrid trunk; the pack's EXL3 linears and routed bank stay the turboexl3_glm53f quant plugin's. M5-class Macs (NAX).",
+      "models": [
+        "glm5_next with an exllamav3 quantization_config and a turboexl3 expert_streaming bank (OpensourceWTF/GLM-5.3-Flash-streaming-repack-exl3: sc_2.10bpw, sc_2.60bpw, sc_3.10bpw, sc_4.10bpw), beside turboexl3_glm53f"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/davidtai/turboexl3"
+    },
     {
       "name": "hy4f",
       "title": "Hy4-flash - text runner",
@@ -11,6 +80,19 @@
         "hy_v4_flash with an exllamav3 quantization_config, codebook mcg (OpensourceWTF/Hy4-flash-exl3) or mul1 (turboderp/Hy4-flash-exl3 sc_2.00bpw, repacked), beside turboexl3_hy4f"
       ],
       "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit"
+    },
+    {
+      "name": "hy_mt2_sherry",
+      "title": "Sherry - Hy-MT2 1.8B 1.25-bit",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Hy-MT2-1.8B 1.25-bit translation packs (Sherry/STQ1_0 in MLX): hunyuan_v1_dense with the STQ linear layout and a 6-bit affine embedding.",
+      "models": [
+        "Sube126/Hy-MT2-1.8B-1.25Bit-MLX",
+        "kuotient/Hy-MT2-1.8B-1.25Bit-MLX"
+      ],
+      "requires_mlx_serve": ">=26.11.1",
       "fixture": "kit"
     },
     {
@@ -54,6 +136,18 @@
       "icon": "plugins/looped_qwen38/icon.png"
     },
     {
+      "name": "minimax_m3",
+      "title": "MiniMax M3.1 Flash - streamed experts",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "MiniMax-M3.1-Flash text from prepared packs: residents in memory, the 128 routed experts streamed from experts.bin.",
+      "models": [
+        "minimax_m3_vl with an expert_streaming bank (a pack scripts/prepare_minimax_pack.py writes)"
+      ],
+      "requires_mlx_serve": ">=26.11.1",
+      "fixture": "in memory (conformanceFixture)"
+    },
+    {
       "name": "nvfp4_ds41",
       "title": "NVIDIA NVFP4 - DeepSeek 4.1 Flash",
       "kind": "model",
@@ -71,16 +165,29 @@
       "title": "Qwen4-35B-A3B - HINT8 TurboNAX",
       "kind": "model",
       "version": "0.1.0",
-      "summary": "Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) on its own runner, with HINT8 (Hadamard-rotated int8, f32 scales) trunk projections and HINT8 or HINT4L routed experts run on the M5 matrix units with TurboNAX. Two packs ship: Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G (GPTQ-rounded HINT8 trunk, HINT4L-G16 GPTQ experts), the default and smaller pack, and Qwen4-35B-A3B-HINT8 (uniform HINT8), the larger and more accurate pack. It also loads the BF16 release (the reference) and packs with HINT4L-G16-M8 or HINT4L-G32 experts, with a DFlash2 block drafter from its own pack (Qwen4-35B-A3B-Dflash2), or the in-checkpoint MTP head, as the drafter. Both shipped packs, and every HINT8 or HINT4L pack, are lossy against the BF16 release.",
+      "summary": "Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) on its own runner, with HINT8 (Hadamard-rotated int8, f32 scales) trunk projections and HINT8 or HINT4 routed experts run on the M5 matrix units with TurboNAX. Two packs ship: Qwen4-35B-A3B-HINT4L (GPTQ-rounded HINT8 trunk, HINT4L GPTQ experts), the default and smaller pack, and Qwen4-35B-A3B-HINT8 (uniform HINT8), the larger and more accurate pack. It also loads the BF16 release (the reference) and packs with HINT4XL or HINT4M experts, with a DFlash2 block drafter from its own pack (Qwen4-35B-A3B-Dflash2), or the in-checkpoint MTP head, as the drafter. Both shipped packs, and every HINT8 or HINT4 pack, are lossy against the BF16 release.",
       "models": [
         "Qwen/Qwen4-35B-A3B (BF16, qwen4_moe with the embedded PLE n-gram shards)",
-        "Qwen4-35B-A3B-HINT4L-GPTQ-RP-T8G (GPTQ-rounded HINT8 trunk, HINT4L-G16 GPTQ experts; config.json hint4l_quant block with hint8_rounding, expert_format hint4l-g16)",
-        "Qwen4-35B-A3B-HINT4L-GPTQ-RP (round-to-nearest HINT8 trunk, HINT4L-G16 GPTQ experts; config.json hint4l_quant block, expert_format hint4l-g16)",
+        "Qwen4-35B-A3B-HINT4L (GPTQ-rounded HINT8 trunk, HINT4L GPTQ experts; config.json hint4l_quant block with hint8_rounding, expert_format hint4l-g16)",
+        "Qwen4-35B-A3B-HINT4L, earlier build (round-to-nearest HINT8 trunk, HINT4L GPTQ experts; config.json hint4l_quant block, expert_format hint4l-g16)",
         "Qwen4-35B-A3B-HINT8 (uniform HINT8; config.json hint8_quant block)",
-        "Qwen4-35B-A3B as a HINT8-trunk pack with HINT4L-G16-M8 or HINT4L-G32 experts (config.json hint4l_quant block, expert_format hint4l-g16-m8 or hint4l-g32)"
+        "Qwen4-35B-A3B-HINT4XL and Qwen4-35B-A3B-HINT4M (HINT8 trunk with HINT4XL or HINT4M experts; config.json hint4l_quant block, expert_format hint4l-g16-m8 or hint4l-g32)"
       ],
-      "requires_mlx_serve": ">=26.11.4",
+      "requires_mlx_serve": ">=26.12.3",
       "fixture": "none"
+    },
+    {
+      "name": "startlux",
+      "title": "StartLux Decision - Instant",
+      "kind": "media",
+      "version": "0.1.1",
+      "summary": "Typed decisions (choice, yes/no, score) from StartLux-Decision Instant packs on /v1/decisions: the server's own qwen3_5 trunk read both ways, the answer read from the letters A-Z.",
+      "models": [
+        "StartLux-Decision v1.1 Instant MLX packs (9B, 27B) with decision_config.json"
+      ],
+      "requires_mlx_serve": ">=26.11.5",
+      "fixture": "kit",
+      "homepage": "https://github.com/StartLuxLabs/StartLux-Decision"
     },
     {
       "name": "sushi_ds41",
@@ -97,6 +204,33 @@
       "icon": "plugins/sushi_ds41/icon.png"
     },
     {
+      "name": "torchcast",
+      "title": "Torchcast Decision",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "Typed decisions (choice, yes/no, score) from Torchcast Decision packs on /v1/decisions: the server's own qwen3_5 trunk read both ways, the answer read from the letters A-Z.",
+      "models": [
+        "Torchcast Decision 4B v1.3 (torchcast-ai/torchcast-decision-4b), converted to MLX layout"
+      ],
+      "requires_mlx_serve": ">=26.11.5",
+      "fixture": "kit",
+      "homepage": "https://huggingface.co/torchcast-ai/torchcast-decision-4b"
+    },
+    {
+      "name": "tts_indextts25",
+      "title": "IndexTTS 2.5 - Text to Speech",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "IndexTTS 2.5 speech on /v1/audio/speech: zero-shot voice cloning from a base64 reference, optional Qwen text-to-emotion, GPT autoregressive mel codes, CFM diffusion + BigVGAN vocoder; 8-bit pack.",
+      "models": [
+        "vanch007/mlx-indextts2-2.5-8bit"
+      ],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "kit",
+      "homepage": "https://github.com/index-tts/index-tts",
+      "icon": "plugins/tts_indextts25/icon.png"
+    },
+    {
       "name": "turboexl3_ds41",
       "title": "TurboEXL3 - DeepSeek 4.1 Flash",
       "kind": "quant",
@@ -111,6 +245,20 @@
       "icon": "plugins/turboexl3_ds41/icon.png"
     },
     {
+      "name": "turboexl3_glm53f",
+      "title": "TurboEXL3 - GLM 5.3 Flash",
+      "kind": "quant",
+      "version": "0.4.0",
+      "summary": "GLM-5.3-Flash EXL3 streaming packs on mlx-serve's own glm5_next model: the trunk's EXL3 linears and the MTP layer's experts on turboexl3, the routed experts streamed from the pack's experts.bin by this plugin's GLM bank, on M5-class Macs (NAX).",
+      "models": [
+        "glm5_next with an exllamav3 quantization_config and a turboexl3 expert_streaming bank (the streaming repack of turboderp/GLM-5.3-Flash-exl3 sc_2.10bpw, sc_2.60bpw, sc_3.10bpw, sc_4.10bpw)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/davidtai/turboexl3",
+      "icon": "plugins/turboexl3_glm53f/icon.png"
+    },
+    {
       "name": "turboexl3_hy4f",
       "title": "TurboEXL3 - Hy4 Flash",
       "kind": "quant",
@@ -123,6 +271,20 @@
       "requires_mlx_serve": ">=26.11.3",
       "fixture": "kit",
       "homepage": "https://github.com/davidtai/turboexl3"
+    },
+    {
+      "name": "turboexl3_ling",
+      "title": "TurboEXL3 - Ling 3.1 Flash",
+      "kind": "quant",
+      "version": "0.2.0",
+      "summary": "Ling-3.1-flash EXL3 packs on mlx-serve's own Ling (bailing_hybrid) model: the trunk's EXL3 math in turboexl3, the routed experts streamed from the pack's experts.bin over the plugin kit's expert stream, on M5-class Macs (NAX).",
+      "models": [
+        "bailing_hybrid with an exllamav3 quantization_config and an experts.bin bank (turboderp/Ling-3.1-flash-exl3 2.60bpw and 2.10bpw, repacked by mlx-serve-streaming-pack-converters/ling31/scripts/ling_exl3_to_streaming.py)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/davidtai/turboexl3",
+      "icon": "plugins/turboexl3_ling/icon.png"
     },
     {
       "name": "turboexl3_qwen38",

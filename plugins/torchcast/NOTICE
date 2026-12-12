@@ -1,0 +1,5 @@
+torchcast ports the decision pipeline of Torchcast Decision (torchcast-ai/torchcast-decision-4b v1.3, Apache License
+2.0): the jev_render_v3 prompt, letter read-out, knock-out of long choice lists, yes/no floor and confidence formulas
+of torchcast_decision/{render,model}.py, rewritten in Zig. The prompt renders as StartLux-Decision's does
+(github.com/StartLuxLabs/StartLux-Decision, commit f081ff14, Apache License 2.0), whose startlux_decide/prompt.py
+this port follows line by line. The model weights it serves are not part of this package; their own license applies.

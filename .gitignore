@@ -4,3 +4,20 @@
 zig-out/
 *.dylib
 .kit-src/
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.AppleDB
+.AppleDesktop
+.localized
+.VolumeIcon.icns
+.com.apple.timemachine.supported
+.Spotlight-V100
+.fseventsd
+.Trashes
+.TemporaryItems
+.DocumentRevisions-V100
+.PKInstallSandboxManager-SystemSoftware
+.vol
+zig-pkg/

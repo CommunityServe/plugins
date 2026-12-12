@@ -21,7 +21,7 @@ cat > "$dest/build.zig.zon" <<Z
     .name = .$name,
     .version = "0.0.0",
     .fingerprint = $fingerprint,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
     .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig" },
 }

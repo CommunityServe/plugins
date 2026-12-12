@@ -1,0 +1,12 @@
+.{
+    .name = .ernie55,
+    .version = "0.0.0",
+    .fingerprint = 0xd8ba6e0d575ae3ac,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{
+        "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "README.md", "plugin.json", "NOTICE", "LICENSE-APACHE-2.0", "parity.sh",
+        "ops.zig", "rope.zig", "weights.zig", "hc.zig", "attn.zig", "dsa.zig", "state.zig",
+        "moe.zig", "dspark.zig", "model.zig", "parity.zig",
+    },
+}

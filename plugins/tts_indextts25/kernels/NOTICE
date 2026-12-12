@@ -1,0 +1,16 @@
+tts_indextts25's vocoder runs every anti-aliased activation (Activation1d: UpSample1d, Snakeβ, DownSample1d)
+through two Metal kernels (on a stream that runs Metal kernels; the reference's ops on any other stream) that are
+realAllenSong/indextts-mlx's (https://github.com/realAllenSong/indextts-mlx), MIT (Copyright (c) 2026 Didi;
+ae6ec24353270a18864d2e6686e90db6e82963fe: mlx_indextts/models/alias_free_metal.py, its `_UP_SOURCE` and
+`_DOWN_SOURCE` (sha256 718ccdf29c03bfa61d093ffecd7cdc82583066de75cb28bf352a3356bb953753).
+
+kernels/ holds the two kernel bodies as that checkout spells them, byte for byte, written by kernels/gen.py and
+embedded by bigvgan.zig:
+
+  alias_free_up_snake.metal   `_UP_SOURCE`, ratio-2 12-tap interpolation and Snakeβ in one kernel
+                              sha256 efe56c0ba116725e64d4de38a39672754173659d96947ce9d043c08b2a3ef22f
+  alias_free_down.metal       `_DOWN_SOURCE`, the matching 12-tap decimation
+                              sha256 2ecfd1eecdf84b3d63200525ffd55b746e9d6faa60e799ef48c9e57c7be7748c
+
+Sync: `python kernels/gen.py --checkout <indextts-mlx at that commit>` rewrites them and prints the digests;
+`--check` exits non-zero when a committed file differs from the checkout's.

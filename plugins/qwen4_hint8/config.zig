@@ -14,7 +14,7 @@ pub const model_types = [_][]const u8{ "qwen4_moe", "qwen4_moe_text" };
 /// `MLX_SERVE_QWEN4_CLAIM=all` (from the process environment; the host claims before the env file loads) claims every
 /// qwen4_moe pack, the BF16 release included, by marker, so the plugin serves a pack that the host's built-in
 /// `qwen4_exp` also claims. A KLD reference on the plugin's exact path sets it. Without it the plugin claims only
-/// HINT8 and HINT4L packs, and the built-in keeps the release.
+/// HINT8 and HINT4 packs, and the built-in keeps the release.
 pub fn claimAll() bool {
     const v = std.c.getenv("MLX_SERVE_QWEN4_CLAIM") orelse return false;
     return std.mem.eql(u8, std.mem.span(v), "all");
@@ -324,7 +324,7 @@ pub const ParseError = error{
 
 /// The `hint4l_quant` formats this loader decodes (docs/FORMATS.md section 1). The tensors' dtypes pick the decoder, and
 /// a `hint4l-g16-m6` or `hint4l-g16b` expert bank passes that check yet decodes wrongly (m6's U8 selectors through the
-/// M8 table; g16b's biases never read), as would a HINT4L trunk (cast to bf16). So the marker refuses every other format.
+/// M8 table; g16b's biases never read), as would a HINT4 trunk (cast to bf16). So the marker refuses every other format.
 /// `emit_as_hint8: true` packs store every quantized tensor as HINT8 and load whatever format the quantizer rounded.
 const hint4l_expert_formats = [_][]const u8{ "hint4l-g16", "hint4l-g16-m8", "hint4l-g32", "hint8", "raw" };
 const hint4l_trunk_formats = [_][]const u8{ "hint8", "raw" };
@@ -727,12 +727,12 @@ test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the lo
     ;
     const Case = struct { quant: []const u8, err: ?ParseError, is_hint4l: bool = false };
     const cases = [_]Case{
-        // The shipped pack's marker (HINT4L-GPTQ-RP), and the other forms the loader decodes.
+        // The marker of the round-to-nearest build of Qwen4-35B-A3B-HINT4L, and the other forms the loader decodes.
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16\",\"emit_as_hint8\":false,\"hadamard\":256,\"block_size\":256}}", .err = null, .is_hint4l = true },
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m8\",\"hadamard\":256,\"block_size\":256}}", .err = null, .is_hint4l = true },
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g32\"}}", .err = null, .is_hint4l = true },
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint8\"}}", .err = null, .is_hint4l = false },
-        // Selectors the shape check accepts but the loader decodes another way, and a HINT4L trunk.
+        // Selectors the shape check accepts but the loader decodes another way, and a HINT4 trunk.
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16-m6\"}}", .err = error.UnsupportedHint4lFormat },
         .{ .quant = "{\"trunk_format\":\"hint8\",\"expert_format\":\"hint4l-g16b\"}}", .err = error.UnsupportedHint4lFormat },
         .{ .quant = "{\"trunk_format\":\"hint4l-g16\",\"expert_format\":\"hint4l-g16\"}}", .err = error.UnsupportedHint4lFormat },

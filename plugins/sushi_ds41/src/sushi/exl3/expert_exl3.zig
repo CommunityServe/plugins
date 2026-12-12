@@ -356,6 +356,66 @@ pub fn decodeTile(words: []const u16, rate: Rate, dec: Decode, out: *[TILE_VALUE
     }
 }
 
+const n_even_rates: usize = (Rate.max_n - Rate.min_n) / 2 + 1;
+const n_pair1_rates: usize = (64 - 24) / 2 + 1;
+
+var max_abs_scalar_cache: [2][Window.count]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_pair1_cache: [Window.count][n_pair1_rates]std.atomic.Value(u32) = @splat(@splat(std.atomic.Value(u32).init(0)));
+var max_abs_tabled_cache: [codebook_tables.tables.len][Window.count][n_even_rates]std.atomic.Value(u32) = @splat(@splat(@splat(std.atomic.Value(u32).init(0))));
+
+fn cacheSlotForMaxAbs(dec: Decode, rate: Rate) ?*std.atomic.Value(u32) {
+    if (rate.n % 2 != 0 or rate.n < Rate.min_n or rate.n > Rate.max_n) return null;
+    const wi = dec.window.index();
+    return switch (dec.codebook) {
+        .mul1 => &max_abs_scalar_cache[0][wi],
+        .mcg => &max_abs_scalar_cache[1][wi],
+        .pair1 => if (rate.n >= 24 and rate.n <= 64) &max_abs_pair1_cache[wi][(rate.n - 24) / 2] else null,
+        .spec1, .std1 => blk: {
+            const tid = dec.table orelse return null;
+            if (tid >= codebook_tables.tables.len or codebook_tables.tables[tid].codebook != dec.codebook) return null;
+            break :blk &max_abs_tabled_cache[tid][wi][(rate.n - Rate.min_n) / 2];
+        },
+    };
+}
+
+/// Hard algebraic ceiling `max |w|` over all masked codewords for `(dec, rate)`.
+/// Returns null if `dec`/`rate` has no valid decode (e.g. missing table row).
+pub fn maxAbsWeight(dec: Decode, rate: Rate) ?f32 {
+    const slot = cacheSlotForMaxAbs(dec, rate) orelse return null;
+    const cached = slot.load(.acquire);
+    if (cached != 0) return @bitCast(cached);
+    const limit: u32 = @as(u32, dec.window.mask()) + 1;
+    var mx: f32 = 0;
+    if (dec.codebook.pair(rate)) |p| {
+        for (0..limit) |cw| {
+            const w = decodePair(@intCast(cw), p);
+            mx = @max(mx, @abs(f16BitsToF32(w[0])));
+            mx = @max(mx, @abs(f16BitsToF32(w[1])));
+        }
+    } else if (dec.codebook.tabledHashMask()) {
+        const hm = dec.hashMask(rate) orelse return null;
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeHashMask(@intCast(cw), hm))));
+        }
+    } else {
+        for (0..limit) |cw| {
+            mx = @max(mx, @abs(f16BitsToF32(decodeCodeword(@intCast(cw), dec.codebook))));
+        }
+    }
+    const safe_mx = @max(mx, 1e-6);
+    slot.store(@bitCast(safe_mx), .release);
+    return safe_mx;
+}
+
+/// FP16 bits of the weight multiplier used by the INT8 Metal kernels: null when `127 / max |w|` is no finite
+/// positive half, so the bank keeps the FP16 kernels.
+pub fn int8WeightScale(dec: Decode, rate: Rate) ?u16 {
+    const mx = maxAbsWeight(dec, rate) orelse return null;
+    const inv_h: f16 = @floatCast(@as(f64, 127.0) / @as(f64, mx));
+    if (!std.math.isFinite(inv_h) or inv_h <= 0) return null;
+    return @bitCast(inv_h);
+}
+
 /// Host truth for a Metal PAIR1 pair decode run over all 65536 codewords at `rate`: `got[cw]` holds weight 2j's
 /// half bits low and weight 2j+1's high. The first codeword whose pair differs, or 0 for a rate with no row.
 pub fn firstPair1PairMismatch(rate: Rate, got: []const u32) ?usize {
@@ -634,6 +694,26 @@ fn parseSafetensors(allocator: std.mem.Allocator, raw: []const u8) !std.StringHa
 
 fn asU16(view: TensorView) []const u16 {
     return @alignCast(std.mem.bytesAsSlice(u16, view.bytes));
+}
+
+test "exl3 int8 weight scale maps every shipped table's largest weight inside 127, and refuses a foreign table" {
+    for (codebook_tables.tables, 0..) |t, tid| {
+        const dec: Decode = .{ .codebook = t.codebook, .window = t.window, .table = @intCast(tid) };
+        var n: u32 = 24;
+        while (n <= 64) : (n += 8) {
+            const rate: Rate = .{ .n = n };
+            const mx = maxAbsWeight(dec, rate) orelse continue;
+            const bits = int8WeightScale(dec, rate) orelse continue;
+            const inv: f32 = @as(f16, @bitCast(bits));
+            try std.testing.expect(std.math.isFinite(inv) and inv > 0);
+            try std.testing.expect(mx * inv <= 127.5);
+        }
+    }
+    const pair1_table = codebook_tables.indexOf("pair1-w16-v1");
+    const foreign: Decode = .{ .codebook = .spec1, .window = .w16, .table = pair1_table };
+    try std.testing.expectEqual(null, maxAbsWeight(foreign, .{ .n = 24 }));
+    try std.testing.expectEqual(null, int8WeightScale(foreign, .{ .n = 24 }));
+    try std.testing.expect(int8WeightScale(Decode.mul1, .{ .n = 32 }) != null);
 }
 
 test "exl3 packed dim is an even halfword count from K1 to K8 and prints as a rate" {

@@ -1,0 +1,8 @@
+.{
+    .name = .tts_indextts25,
+    .version = "0.1.0",
+    .fingerprint = 0x36d129d161471737,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "common.zig", "config.zig", "engine.zig", "gpt.zig", "s2mel.zig", "emo_vec.zig", "bigvgan.zig", "codec_dec.zig", "frontend.zig", "npz.zig", "fixture.zig", "request_keys.zig", "ref_audio.zig", "ref_fe.zig", "gpu_harness.zig", "ref_fe", "kernels" },
+}
