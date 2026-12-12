@@ -34,14 +34,23 @@ pub const RowFormat = enum {
     /// codes (value k in byte k / 2, even k in the low nibble), bytes 64..67 a little-endian u32 whose nibble g picks the
     /// HINT4_LUT_G16 row of values 16g..16g+15, bytes 68..71 the f32 scale s. Value k = bf16_rne(s * LUT[row][code]).
     hint4l_g16_b128f,
+    /// L4G16M8-B128F (the same tool, --format hint4xl; the HINT4XL experts' 256-row table g16-m8-v1): 128 values in 76
+    /// bytes. Bytes 0..63 hold the codes as above, byte 64 + g is the HINT4_LUT_G16_M8 row of values 16g..16g+15,
+    /// bytes 72..75 the f32 scale s. Value k = bf16_rne(s * LUT_M8[row][code]).
+    hint4xl_g16m8_b128f,
 
+    /// Values per row of a quantized table (one block per row).
     pub const hint4l_row_width: u32 = 128;
     pub const hint4l_row_bytes: usize = 72;
+    pub const hint4xl_row_bytes: usize = 76;
+    /// The quantized formats a pack's `ple_ngram_quant` marker may name.
+    pub const quantized = [_]RowFormat{ .hint4l_g16_b128f, .hint4xl_g16m8_b128f };
 
     pub fn label(self: RowFormat) []const u8 {
         return switch (self) {
             .bf16 => "BF16",
             .hint4l_g16_b128f => "HINT4L L4G16-B128F",
+            .hint4xl_g16m8_b128f => "HINT4XL L4G16M8-B128F",
         };
     }
 
@@ -49,15 +58,44 @@ pub const RowFormat = enum {
     pub fn dtype(self: RowFormat) []const u8 {
         return switch (self) {
             .bf16 => "BF16",
-            .hint4l_g16_b128f => "U8",
+            .hint4l_g16_b128f, .hint4xl_g16m8_b128f => "U8",
         };
+    }
+
+    /// The marker's `format` value (TurboNAX quantize_ple_ngram.py Fmt.marker); null for BF16, which has no marker.
+    pub fn markerFormat(self: RowFormat) ?[]const u8 {
+        return switch (self) {
+            .bf16 => null,
+            .hint4l_g16_b128f => "L4G16-B128F",
+            .hint4xl_g16m8_b128f => "L4G16M8-B128F",
+        };
+    }
+
+    /// The marker's `lut` value: the TurboNAX table the rows decode with.
+    pub fn lutName(self: RowFormat) []const u8 {
+        return switch (self) {
+            .bf16 => "",
+            .hint4l_g16_b128f => "HINT4_LUT_G16",
+            .hint4xl_g16m8_b128f => "HINT4_LUT_G16_M8",
+        };
+    }
+
+    /// sha256 (hex) of the table's bytes as the decoder reads it; the marker names the table the rows were rounded
+    /// against by the same digest (`lut_sha256`), so a pack made against another table is refused.
+    pub fn lutSha256Hex(self: RowFormat) [64]u8 {
+        const bytes: []const u8 = switch (self) {
+            .bf16 => &.{},
+            .hint4l_g16_b128f => std.mem.asBytes(&tnx.hint4l.moe.HINT4_LUT_G16),
+            .hint4xl_g16m8_b128f => std.mem.asBytes(&tnx.hint4l.moe.HINT4_LUT_G16_M8),
+        };
+        return sha256Hex(bytes);
     }
 
     /// Decoded values per row for a stored tensor of shape [rows, `shape1`], or null when the shape is not this format's.
     pub fn dimOf(self: RowFormat, shape1: u64) ?u32 {
         return switch (self) {
             .bf16 => if (shape1 == 0 or shape1 > 1 << 16) null else @as(u32, @intCast(shape1)),
-            .hint4l_g16_b128f => if (shape1 == hint4l_row_bytes) hint4l_row_width else null,
+            .hint4l_g16_b128f, .hint4xl_g16m8_b128f => if (shape1 == self.rowBytes(hint4l_row_width)) hint4l_row_width else null,
         };
     }
 
@@ -66,6 +104,7 @@ pub const RowFormat = enum {
         return switch (self) {
             .bf16 => @as(usize, dim) * 2,
             .hint4l_g16_b128f => hint4l_row_bytes,
+            .hint4xl_g16m8_b128f => hint4xl_row_bytes,
         };
     }
 
@@ -74,15 +113,14 @@ pub const RowFormat = enum {
         switch (self) {
             .bf16 => @memcpy(std.mem.sliceAsBytes(dst), src),
             .hint4l_g16_b128f => decodeHint4lRow(src[0..hint4l_row_bytes], dst[0..hint4l_row_width]),
+            .hint4xl_g16m8_b128f => decodeHint4xlRow(src[0..hint4xl_row_bytes], dst[0..hint4l_row_width]),
         }
     }
 };
 
-/// sha256 (hex) of the 256 bytes of HINT4_LUT_G16 as the decoder reads it; a HINT4L table's marker names the table it was
-/// rounded against by the same digest (`lut_sha256`), so a pack made against another table is refused.
-pub fn hint4lLutSha256Hex() [64]u8 {
+fn sha256Hex(bytes: []const u8) [64]u8 {
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&tnx.hint4l.moe.HINT4_LUT_G16), &digest, .{});
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     const hex = "0123456789abcdef";
     var out: [64]u8 = undefined;
     for (digest, 0..) |byte, i| {
@@ -98,20 +136,27 @@ pub inline fn bf16Rne(v: f32) u16 {
     return @intCast((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
 }
 
+/// One group of 16 values: the 16 levels of table row `row` times `scale`, rounded to bf16, picked by 8 bytes of codes.
+inline fn decodeGroup(row: *const [16]i8, scale: f32, codes: *const [8]u8, dst: *[16]u16) void {
+    var vals: [16]u16 = undefined;
+    for (0..16) |c_i| vals[c_i] = bf16Rne(scale * @as(f32, @floatFromInt(row[c_i])));
+    for (0..8) |b_i| {
+        dst[2 * b_i] = vals[codes[b_i] & 15];
+        dst[2 * b_i + 1] = vals[codes[b_i] >> 4];
+    }
+}
+
 fn decodeHint4lRow(src: *const [72]u8, dst: *[128]u16) void {
     const lut = &tnx.hint4l.moe.HINT4_LUT_G16;
     const sel = std.mem.readInt(u32, src[64..68], .little);
     const scale: f32 = @bitCast(std.mem.readInt(u32, src[68..72], .little));
-    for (0..8) |g| {
-        const row = &lut[(sel >> @intCast(4 * g)) & 15];
-        var vals: [16]u16 = undefined;
-        for (0..16) |c_i| vals[c_i] = bf16Rne(scale * @as(f32, @floatFromInt(row[c_i])));
-        for (0..8) |b_i| {
-            const byte = src[g * 8 + b_i];
-            dst[g * 16 + 2 * b_i] = vals[byte & 15];
-            dst[g * 16 + 2 * b_i + 1] = vals[byte >> 4];
-        }
-    }
+    for (0..8) |g| decodeGroup(&lut[(sel >> @intCast(4 * g)) & 15], scale, src[g * 8 ..][0..8], dst[g * 16 ..][0..16]);
+}
+
+fn decodeHint4xlRow(src: *const [76]u8, dst: *[128]u16) void {
+    const lut = &tnx.hint4l.moe.HINT4_LUT_G16_M8;
+    const scale: f32 = @bitCast(std.mem.readInt(u32, src[72..76], .little));
+    for (0..8) |g| decodeGroup(&lut[src[64 + g]], scale, src[g * 8 ..][0..8], dst[g * 16 ..][0..16]);
 }
 
 var g_ple_workers: std.atomic.Value(u8) = .init(0); // 0=unset
@@ -796,14 +841,14 @@ pub const ResidentSetting = struct {
 
 /// The one owner of the PLE n-gram table's placement. `raw` is `MLX_SERVE_QWEN4_NGRAM_RESIDENT`, null when unset;
 /// `format` is the table's row format. Unset or empty: the format's default. A BF16 table (41 GB) stays on disk and only
-/// the offload cache is held in memory (`off`); a HINT4L table (11.5 GB, the size of stock's in-memory 4-bit table) is
-/// held resident (`auto`). `1` or `auto`: resident; `wired`: resident and mlock'd; `0` or `off`: off. Any other value
+/// the offload cache is held in memory (`off`); a HINT4L or HINT4XL table (11.5 or 12.2 GB, the size of stock's in-memory
+/// 4-bit table) is held resident (`auto`). `1` or `auto`: resident; `wired`: resident and mlock'd; `0` or `off`: off. Any other value
 /// refuses the load.
 pub fn resolveResidentMode(raw: ?[]const u8, format: RowFormat) !ResidentSetting {
     const val = raw orelse "";
     if (val.len == 0) return .{ .mode = switch (format) {
         .bf16 => .off,
-        .hint4l_g16_b128f => .auto,
+        .hint4l_g16_b128f, .hint4xl_g16m8_b128f => .auto,
     }, .from_env = false };
     const mode: ResidentMode = if (std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "1"))
         .auto
@@ -818,15 +863,15 @@ pub fn resolveResidentMode(raw: ?[]const u8, format: RowFormat) !ResidentSetting
 
 /// The bytes of a pack's safetensors that `residentBytes` (serve.zig) leaves out of the resident weights: the vision
 /// tower, and the n-gram table unless it is held in memory. A BF16 table keeps the earlier fixed 44 GiB (its 40.96 GB
-/// plus the vision tower) whatever the mode. A HINT4L table leaves out the same vision share, plus the table itself only
+/// plus the vision tower) whatever the mode. A HINT4L or HINT4XL table leaves out the same vision share, plus the table itself only
 /// when it stays on disk (`off`); held resident (its default), it is part of what the planner must see.
 pub fn nonResidentPackBytes(format: RowFormat, mode: ResidentMode, table_rows: u64) u64 {
     const bf16_table_and_vision: u64 = 44 * 1024 * 1024 * 1024;
     return switch (format) {
         .bf16 => bf16_table_and_vision,
-        .hint4l_g16_b128f => blk: {
+        .hint4l_g16_b128f, .hint4xl_g16m8_b128f => blk: {
             const vision = bf16_table_and_vision -| table_rows *| RowFormat.bf16.rowBytes(RowFormat.hint4l_row_width);
-            const table = table_rows *| RowFormat.hint4l_row_bytes;
+            const table = table_rows *| format.rowBytes(RowFormat.hint4l_row_width);
             break :blk vision + if (mode == .off) table else 0;
         },
     };
@@ -2224,16 +2269,17 @@ pub const EmbeddedBf16Table = struct {
     }
 };
 
-test "qwen4_hint8: resolveResidentMode: unset is offload for a BF16 table and resident for a HINT4L table; set values win" {
+test "qwen4_hint8: resolveResidentMode: unset is offload for a BF16 table and resident for a HINT4L or HINT4XL table; set values win" {
     const t = std.testing;
     const S = ResidentSetting;
     // Unset or empty: the table format's default.
     for ([_]?[]const u8{ null, "" }) |raw| {
         try t.expectEqual(S{ .mode = .off, .from_env = false }, try resolveResidentMode(raw, .bf16));
         try t.expectEqual(S{ .mode = .auto, .from_env = false }, try resolveResidentMode(raw, .hint4l_g16_b128f));
+        try t.expectEqual(S{ .mode = .auto, .from_env = false }, try resolveResidentMode(raw, .hint4xl_g16m8_b128f));
     }
     // Explicit settings win for both formats; anything else refuses the load.
-    for ([_]RowFormat{ .bf16, .hint4l_g16_b128f }) |f| {
+    for ([_]RowFormat{ .bf16, .hint4l_g16_b128f, .hint4xl_g16m8_b128f }) |f| {
         try t.expectEqual(S{ .mode = .auto, .from_env = true }, try resolveResidentMode("1", f));
         try t.expectEqual(S{ .mode = .auto, .from_env = true }, try resolveResidentMode("auto", f));
         try t.expectEqual(S{ .mode = .wired, .from_env = true }, try resolveResidentMode("wired", f));
@@ -2260,7 +2306,7 @@ test "qwen4_hint8: resolveResidentMode: unset is offload for a BF16 table and re
     try std.testing.expect(!residentFits(0, 1024, 0));
 }
 
-test "qwen4_hint8: nonResidentPackBytes: BF16 keeps 44 GiB; a HINT4L table is billed when held and left out when offloaded" {
+test "qwen4_hint8: nonResidentPackBytes: BF16 keeps 44 GiB; a HINT4L or HINT4XL table is billed when held and left out when offloaded" {
     const t = std.testing;
     // Qwen4-35B-A3B's table: the hash's row count is the 160,003,584 rows of the released shards.
     const h = try NgramHash.init(248320, 3, 8, 10_000_000, 512, 1234, 0, 248044);
@@ -2271,6 +2317,9 @@ test "qwen4_hint8: nonResidentPackBytes: BF16 keeps 44 GiB; a HINT4L table is bi
     try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .auto, h.total_rows));
     try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .wired, h.total_rows));
     try t.expectEqual(vision + 160_003_584 * 72, nonResidentPackBytes(.hint4l_g16_b128f, .off, h.total_rows));
+    try t.expectEqual(vision, nonResidentPackBytes(.hint4xl_g16m8_b128f, .auto, h.total_rows));
+    try t.expectEqual(vision, nonResidentPackBytes(.hint4xl_g16m8_b128f, .wired, h.total_rows));
+    try t.expectEqual(vision + 160_003_584 * 76, nonResidentPackBytes(.hint4xl_g16m8_b128f, .off, h.total_rows));
 }
 
 test "qwen4_hint8: bf16Rne rounds to nearest, ties to even" {
@@ -2319,14 +2368,52 @@ test "qwen4_hint8: a HINT4L row decodes to scale x HINT4_LUT_G16[selector][code]
     try t.expectEqual(@as(usize, 256), RowFormat.bf16.rowBytes(128));
 }
 
+test "qwen4_hint8: a HINT4XL row decodes to scale x HINT4_LUT_G16_M8[selector byte][code]" {
+    const t = std.testing;
+    const lut = &tnx.hint4l.moe.HINT4_LUT_G16_M8;
+    const code = struct {
+        fn of(k: usize) u8 {
+            return @intCast((k * 11 + 5) % 16);
+        }
+        fn sel(g: usize) u8 {
+            return @intCast((g * 37 + 200) % 256); // rows past 15, which a nibble selector cannot name
+        }
+    };
+    var row: [76]u8 = undefined;
+    for (0..64) |b_i| row[b_i] = code.of(2 * b_i) | (code.of(2 * b_i + 1) << 4);
+    for (0..8) |g| row[64 + g] = code.sel(g);
+    const scale: f32 = 0.03125; // 2^-5: every scale x level (|level| <= 127) is exact in bf16
+    std.mem.writeInt(u32, row[72..76], @bitCast(scale), .little);
+    var out: [128]u16 = undefined;
+    RowFormat.hint4xl_g16m8_b128f.decodeRow(&row, &out);
+    for (0..128) |k| {
+        const want: f32 = scale * @as(f32, @floatFromInt(lut[code.sel(k / 16)][code.of(k)]));
+        const bits: u32 = @bitCast(want);
+        try t.expectEqual(@as(u32, 0), bits & 0xFFFF);
+        try t.expectEqual(@as(u16, @intCast(bits >> 16)), out[k]);
+    }
+    try t.expectEqual(@as(usize, 76), RowFormat.hint4xl_g16m8_b128f.rowBytes(128));
+    try t.expectEqual(@as(?u32, 128), RowFormat.hint4xl_g16m8_b128f.dimOf(76));
+    try t.expectEqual(@as(?u32, null), RowFormat.hint4xl_g16m8_b128f.dimOf(72));
+}
+
 test "qwen4_hint8: a HINT4L table returns the same decoded rows from disk, the offload cache, held memory and the gather pool" {
+    try expectReadersAgree(.hint4l_g16_b128f);
+}
+
+test "qwen4_hint8: a HINT4XL table returns the same decoded rows from disk, the offload cache, held memory and the gather pool" {
+    try expectReadersAgree(.hint4xl_g16m8_b128f);
+}
+
+/// A two-shard table of `fmt` rows (random codes and selectors, finite scales): every reader returns each row as the
+/// format's own decode of its stored bytes.
+fn expectReadersAgree(fmt: RowFormat) !void {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = std.testing.tmpDir(.{});
     defer td.cleanup();
 
-    const fmt: RowFormat = .hint4l_g16_b128f;
-    const rb = RowFormat.hint4l_row_bytes;
+    const rb = fmt.rowBytes(RowFormat.hint4l_row_width);
     const dim_u: usize = RowFormat.hint4l_row_width;
     const eos_tok: u32 = 999;
     const hash = try NgramHash.init(1000, 3, 8, 17, 16, 42, 0, eos_tok);
@@ -2341,7 +2428,7 @@ test "qwen4_hint8: a HINT4L table returns the same decoded rows from disk, the o
     prng.random().bytes(raw);
     for (0..total_rows) |r| {
         const sc: f32 = 0.0007 * @as(f32, @floatFromInt(1 + r % 13));
-        std.mem.writeInt(u32, raw[r * rb + 68 ..][0..4], @bitCast(sc), .little);
+        std.mem.writeInt(u32, raw[r * rb + rb - 4 ..][0..4], @bitCast(sc), .little);
     }
 
     const names = [_][]const u8{

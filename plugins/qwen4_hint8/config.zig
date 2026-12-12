@@ -343,11 +343,20 @@ fn checkHint4lFormat(obj: std.json.ObjectMap, key: []const u8, allowed: []const 
     return error.UnsupportedHint4lFormat;
 }
 
-/// The `ple_ngram_quant` marker (TurboNAX tools/quantize/quantize_ple_ngram.py) of the one quantized n-gram table this
-/// loader decodes, L4G16-B128F. Any other value of a field below is refused by name: the loader would read the rows wrong.
+/// The `ple_ngram_quant` marker (TurboNAX tools/quantize/quantize_ple_ngram.py) of a quantized n-gram table: its `format`
+/// names one of `ple_table.RowFormat.quantized` (L4G16-B128F or L4G16M8-B128F), and every other field must be that
+/// format's own (RowFormat owns the values). Any other value is refused by name: the loader would read the rows wrong.
 fn parsePleNgramQuant(v: std.json.Value) ParseError!ple_table.RowFormat {
     if (v != .object) return error.InvalidConfigField;
-    const strings = [_][2][]const u8{ .{ "format", "L4G16-B128F" }, .{ "lut", "HINT4_LUT_G16" }, .{ "rotation", "none" } };
+    const fv = field(v.object, "format") orelse return error.UnsupportedPleNgramFormat;
+    if (fv != .string) return error.UnsupportedPleNgramFormat;
+    const fmt: ple_table.RowFormat = for (ple_table.RowFormat.quantized) |q| {
+        if (std.mem.eql(u8, fv.string, q.markerFormat().?)) break q;
+    } else {
+        kit.log.err("qwen4_hint8: ple_ngram_quant.format \"{s}\" is not an n-gram table format this plugin decodes\n", .{fv.string});
+        return error.UnsupportedPleNgramFormat;
+    };
+    const strings = [_][2][]const u8{ .{ "lut", fmt.lutName() }, .{ "rotation", "none" } };
     for (strings) |kv| {
         const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
         if (got != .string or !std.mem.eql(u8, got.string, kv[1])) {
@@ -357,7 +366,7 @@ fn parsePleNgramQuant(v: std.json.Value) ParseError!ple_table.RowFormat {
     }
     const ints = [_]struct { []const u8, u64 }{
         .{ "row_width", ple_table.RowFormat.hint4l_row_width },
-        .{ "row_bytes", ple_table.RowFormat.hint4l_row_bytes },
+        .{ "row_bytes", fmt.rowBytes(ple_table.RowFormat.hint4l_row_width) },
     };
     for (ints) |kv| {
         const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
@@ -366,13 +375,13 @@ fn parsePleNgramQuant(v: std.json.Value) ParseError!ple_table.RowFormat {
             return error.UnsupportedPleNgramFormat;
         }
     }
-    const want_sha = ple_table.hint4lLutSha256Hex();
+    const want_sha = fmt.lutSha256Hex();
     const sha = field(v.object, "lut_sha256") orelse return error.UnsupportedPleNgramFormat;
     if (sha != .string or !std.mem.eql(u8, sha.string, &want_sha)) {
-        kit.log.err("qwen4_hint8: ple_ngram_quant.lut_sha256 is not {s}, the HINT4_LUT_G16 this plugin decodes with\n", .{&want_sha});
+        kit.log.err("qwen4_hint8: ple_ngram_quant.lut_sha256 is not {s}, the {s} this plugin decodes with\n", .{ &want_sha, fmt.lutName() });
         return error.UnsupportedPleNgramFormat;
     }
-    return .hint4l_g16_b128f;
+    return fmt;
 }
 
 fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
@@ -547,10 +556,10 @@ pub fn parseJson(c: *Config, root: std.json.ObjectMap) ParseError!void {
     if (c.hidden_size == 0 or c.head_dim == 0 or c.num_attention_heads == 0 or c.num_key_value_heads == 0) return error.InvalidConfigField;
     if (c.ngram_size < 2 or c.ngram_size > max_ngram_size) return error.InvalidConfigField;
     if (c.heads_per_ngram == 0 or (c.ngram_size - 1) * c.heads_per_ngram > max_heads) return error.InvalidConfigField;
-    if (c.ple_ngram_format == .hint4l_g16_b128f and
+    if (c.ple_ngram_format != .bf16 and
         c.ple_embed_dim != (c.ngram_size - 1) * c.heads_per_ngram * ple_table.RowFormat.hint4l_row_width)
     {
-        kit.log.err("qwen4_hint8: a HINT4L n-gram table needs ple_embed_dim = heads x 128, got {d}\n", .{c.ple_embed_dim});
+        kit.log.err("qwen4_hint8: a quantized n-gram table needs ple_embed_dim = heads x 128, got {d}\n", .{c.ple_embed_dim});
         return error.UnsupportedPleNgramFormat;
     }
 }
@@ -757,7 +766,7 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
     }
 }
 
-test "qwen4_hint8: ple_ngram_quant selects the HINT4L n-gram table and refuses by name any other table format" {
+test "qwen4_hint8: ple_ngram_quant selects the HINT4L or HINT4XL n-gram table and refuses by name any other table format" {
     const head =
         \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
         \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
@@ -772,10 +781,14 @@ test "qwen4_hint8: ple_ngram_quant selects the HINT4L n-gram table and refuses b
         \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
         \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}
     ;
-    const sha = ple_table.hint4lLutSha256Hex();
+    const sha = ple_table.RowFormat.hint4l_g16_b128f.lutSha256Hex();
     // The digest of the 256 table bytes, as TurboNAX's quantizer records it (hashlib.sha256(HINT4_LUT_G16.tobytes())).
     try std.testing.expectEqualStrings("3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444", &sha);
+    // The M8 table's 4,096 bytes: g16-m8-v1 (TurboNAX docs/formats/hint4.md, src/hint4l/lut_g16_m8_v1.npy).
+    const sha_m8 = ple_table.RowFormat.hint4xl_g16m8_b128f.lutSha256Hex();
+    try std.testing.expectEqualStrings("5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc", &sha_m8);
     const Case = struct { dim: []const u8, marker: []const u8, want: ParseError!ple_table.RowFormat };
+    const good_xl = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\",\"rounding\":\"gptq\"}";
     const good = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\",\"rounding\":\"gptq\"}";
     const cases = [_]Case{
         .{ .dim = "2048", .marker = "", .want = .bf16 },
@@ -788,6 +801,12 @@ test "qwen4_hint8: ple_ngram_quant selects the HINT4L n-gram table and refuses b
         .{ .dim = "2048", .marker = "7", .want = error.InvalidConfigField },
         // 16 heads x 128 values must be the embedding width.
         .{ .dim = "1024", .marker = good, .want = error.UnsupportedPleNgramFormat },
+        // HINT4XL: its own table name, row size and table digest, and none of HINT4L's.
+        .{ .dim = "2048", .marker = good_xl, .want = .hint4xl_g16m8_b128f },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "1024", .marker = good_xl, .want = error.UnsupportedPleNgramFormat },
     };
     for (cases) |k| {
         const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.dim, mid, if (k.marker.len > 0) ",\"ple_ngram_quant\":" else "", k.marker, "}" });

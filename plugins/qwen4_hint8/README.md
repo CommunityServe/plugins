@@ -57,8 +57,9 @@ that the plugin computes the reference logits.
   load and serve as HINT8. The down projection's weighted scatter adds in int32 fixed point, so its sum does not depend
   on the order the GPU adds in (`TNX_MOE_S2_DET_I32=2`).
 - **PLE n-gram table.** The table has 160,003,584 rows of 128 values in 128 shards: 41 GB of BF16 rows in the
-  release, or 11.5 GB of HINT4L rows (L4G16-B128F, 72 bytes a row) in a pack with the `ple_ngram_quant` marker. The
-  plugin holds it in memory or reads rows from the files, and decodes HINT4L rows to BF16 as it gathers them
+  release, or 11.5 GB of HINT4L rows (L4G16-B128F, 72 bytes a row) or 12.2 GB of HINT4XL rows (L4G16M8-B128F, 76 bytes)
+  in a pack with the `ple_ngram_quant` marker. The plugin holds it in memory or reads rows from the files, and decodes
+  quantized rows to BF16 as it gathers them
   (`src/ple_table.zig`, `src/load.zig`; the format is in docs/FORMATS.md).
 - **Attention.** Full-attention layers use gated GQA with QK-norm, partial RoPE and the QSA sparse indexer
   (`src/attn.zig`). GatedDeltaNet layers use the kit's recurrence and TurboNAX's chunked kernels (`src/gdn.zig`).
@@ -85,8 +86,8 @@ deterministic: the same request gives the same bytes on every run. Its server fl
 needs:
 
 - `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chooses where the PLE n-gram table lives. Unset or empty, it takes the table's
-  default: a BF16 table (about 38 GiB) stays on disk (`off`), and a HINT4L table (about 10.7 GiB) is held in memory
-  (`auto`).
+  default: a BF16 table (about 38 GiB) stays on disk (`off`), and a HINT4L or HINT4XL table (about 10.7 or 11.3 GiB)
+  is held in memory (`auto`).
   - `0` or `off` keeps the table on disk, with no copy in memory. Rows are read from the
     shard files with `pread` through an LRU cache of `MLX_SERVE_QWEN4_NGRAM_CACHE_MB` megabytes (default 256, at most
     4096) on `MLX_SERVE_QWEN4_NGRAM_IO_THREADS` threads (default 32). `MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST=0` reads
