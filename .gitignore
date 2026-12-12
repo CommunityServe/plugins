@@ -20,3 +20,4 @@ zig-out/
 .DocumentRevisions-V100
 .PKInstallSandboxManager-SystemSoftware
 .vol
+zig-pkg/

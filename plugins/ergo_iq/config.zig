@@ -34,7 +34,7 @@ const sdk = kit.sdk;
 pub const model_types = [_][]const u8{"ergo"};
 
 pub const plugin = sdk.plugin.Plugin{
-    .name = "ergo",
+    .name = "ergo_iq",
     .kind = .model,
     .claims = &model_types,
 };
