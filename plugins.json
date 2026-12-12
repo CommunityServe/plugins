@@ -30,6 +30,20 @@
       "homepage": "https://github.com/Teejer/mlx-serve/tree/ergo-plugin/src/plugins/ergo"
     },
     {
+      "name": "ernie55",
+      "title": "ERNIE 5.5 Flash Preview",
+      "kind": "model",
+      "version": "0.2.0",
+      "summary": "ERNIE 5.5 Flash Preview (ernie5_5_moe): mHC hyper-connections, HCA/DSA hybrid attention, latent MoE, DSpark MTP.",
+      "models": [
+        "baidu/ERNIE-5.5-Flash-Preview (FP8 blockwise + FP4 experts, DSpark head)",
+        "teejer/ERNIE-5.5-Flash-Preview-MLX-mixed-4-8 (MLX mxfp8 group 32, routed experts mxfp4)",
+        "Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero"
+      ],
+      "requires_mlx_serve": ">=26.11.4",
+      "fixture": "none"
+    },
+    {
       "name": "hy4f",
       "title": "Hy4-flash - text runner",
       "kind": "model",

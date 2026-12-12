@@ -1,0 +1,26 @@
+ernie55 plugin — provenance and third-party notices
+====================================================
+
+This plugin is an original Zig port written for mlx-serve's plugin ABI. It
+was ported against the Apache-2.0 MLX reference implementation in
+`Mihai-LeanZero/ERNIE-5.5-Flash-Preview-MLX-LeanZero`
+(`ernie5_5_mlx/ernie5_5_moe.py`, fork of Rapid-MLX at commit
+6dc4a7afeba9aa74568b41ab7437a48a4bc09f36), licensed under the Apache
+License, Version 2.0 (text in LICENSE-APACHE-2.0).
+
+That reference is itself a port of:
+- Baidu's vLLM-ERNIE plugin, github.com/baidu/vLLM-ERNIE @ ba322a56
+  (2026-11-24), plus the vLLM 0.32.0 DeepSeek-V4 pieces it subclasses
+  (compressor, mHC kernels, SituAndMul) — Apache License, Version 2.0.
+- The DSpark block draft, adapted from jundot/omlx @ f6921d00
+  (omlx/patches/ernie5_5/dspark.py and mtp.py) — Apache License, Version
+  2.0, Copyright 2025 oMLX contributors.
+
+The plugin builds on Apple's MLX (MIT License, Copyright © 2023 Apple
+Inc.) through mlx-serve's plugin kit; MLX is a declared dependency
+provided by the host process, not vendored here.
+
+No model weights are distributed with this plugin. Packs are covered by
+their own licenses: the ERNIE 5.5 Flash Preview weights are Apache-2.0
+(Copyright © 2026 Baidu; the license covers the Preview weights only —
+ERNIE 5.5 Flash Base remains under its own license).
