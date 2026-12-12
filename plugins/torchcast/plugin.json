@@ -1,0 +1,16 @@
+{
+  "name": "torchcast",
+  "title": "Torchcast Decision",
+  "kind": "media",
+  "version": "0.1.0",
+  "summary": "Typed decisions (choice, yes/no, score) from Torchcast Decision packs on /v1/decisions: the server's own qwen3_5 trunk read both ways, the answer read from the letters A-Z.",
+  "models": [
+    "Torchcast Decision 4B v1.3 (torchcast-ai/torchcast-decision-4b), converted to MLX layout"
+  ],
+  "requires_mlx_serve": ">=26.11.5",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": [],
+  "license": "Apache-2.0",
+  "homepage": "https://huggingface.co/torchcast-ai/torchcast-decision-4b"
+}
