@@ -18,6 +18,7 @@ long form and is written to be handed to an agent as is.
 - Tests for what can regress, and `plugin check` passes (or `"fixture": "none"` with a stated reason).
 - A README with what it serves, what it does not, and measured numbers with hardware (decode and prefill tok/s first).
 - Vendored code is unchanged, with provenance in `NOTICE` and a license that allows it.
+- mlx-c and mlx-serve declarations come from the kit (`mlx_c`, `mlx_serve`), never a hand copy (`scripts/lint.sh`).
 - No binaries, no generated files except `plugins.json`.
 - Type any @min/@max result before arithmetic: a comptime bound narrows it.
 

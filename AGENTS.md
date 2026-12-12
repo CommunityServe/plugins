@@ -19,6 +19,10 @@ Never use a system Zig and never edit `.zig-toolchain/` or `.kit/`. The kit is m
 2. **Compile from source.** Never download, commit or run a prebuilt dylib. `scripts/install.sh <name>` builds the
    source you can read, then installs it. Release binaries are a convenience for people without Zig, never the truth.
 3. **Pinned toolchain only** (`scripts/setup.sh`). No system Zig, no other kit version.
+   **Declarations come from the kit.** mlx-c's types and functions through the kit's `mlx_c` module, mlx-serve's through
+   its `mlx_serve` module: no hand-written extern of an mlx-c function, no copy of an `mlx_*` struct, no cast into an
+   `mlx_c` type, so a kit that changes one fails the build, not the load. `scripts/lint.sh` refuses them, in a
+   plugin's generated source too (`scripts/lint.sh --decls <dir>`).
 4. **One plugin per PR.** Touch another plugin's folder or the shared scripts only to fix a bug, and say why.
 5. **Narrow claim, MLX-free parse.** `claims` and `parse` run with no GPU. Claim a pack by `model_type` alone only if
    the plugin should replace the built-in for every such pack; otherwise claim by marker so the built-in keeps the rest.

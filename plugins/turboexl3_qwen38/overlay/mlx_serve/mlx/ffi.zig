@@ -25,28 +25,11 @@ pub const mlx_fast_metal_kernel = c.mlx_fast_metal_kernel;
 pub const mlx_fast_metal_kernel_config = c.mlx_fast_metal_kernel_config;
 pub const mlx_io_reader = c.mlx_io_reader;
 
-/// A custom reader's callbacks over its own descriptor, with the Zig types the copies' readers are written with
-/// (mlx-c's `mlx_io_vtable`, field for field).
-pub const mlx_io_vtable = extern struct {
-    is_open: *const fn (?*anyopaque) callconv(.c) bool,
-    good: *const fn (?*anyopaque) callconv(.c) bool,
-    tell: *const fn (?*anyopaque) callconv(.c) usize,
-    seek: *const fn (?*anyopaque, i64, c_int) callconv(.c) void,
-    read: *const fn (?*anyopaque, [*]u8, usize) callconv(.c) void,
-    read_at_offset: *const fn (?*anyopaque, [*]u8, usize, usize) callconv(.c) void,
-    write: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void,
-    label: *const fn (?*anyopaque) callconv(.c) [*:0]const u8,
-    free: *const fn (?*anyopaque) callconv(.c) void,
-};
-
-comptime {
-    if (@sizeOf(mlx_io_vtable) != @sizeOf(c.mlx_io_vtable)) @compileError("mlx_io_vtable differs from mlx-c's");
-}
-
-pub fn mlx_io_reader_new(desc: ?*anyopaque, vtable: mlx_io_vtable) mlx_io_reader {
-    const v: *const c.mlx_io_vtable = @ptrCast(&vtable);
-    return c.mlx_io_reader_new(desc, v.*);
-}
+/// A custom reader's callbacks over its own descriptor: mlx-c's own `mlx_io_vtable`, from the kit's header. A reader
+/// takes its callbacks' types from it, so one written for another mlx-c does not compile (0.8.0 reads what `read`
+/// returns as the bytes read, and refuses a short read).
+pub const mlx_io_vtable = c.mlx_io_vtable;
+pub const mlx_io_reader_new = c.mlx_io_reader_new;
 
 /// A closure over `fun(outputs, inputs, payload)` (`mlx_compile`'s input), with the Zig types the copies write it with;
 /// `dtor(payload)` runs when MLX drops it.
@@ -60,6 +43,9 @@ pub extern "c" fn mlx_array_data_float16(arr: mlx_array) ?[*]const f16;
 pub extern "c" fn mlx_array_data_bfloat16(arr: mlx_array) ?[*]const u16;
 
 // ── enums and optionals ──
+
+// The optionals are the copies' builders (`some`, `none`), not mlx-c's structs: every call hands mlx-c its own
+// optional, built field by field in the generated wrappers below, so no C layout is copied here.
 
 pub const mlx_dtype = enum(c_int) {
     bool_ = c.MLX_BOOL,
@@ -78,7 +64,7 @@ pub const mlx_dtype = enum(c_int) {
     complex64 = c.MLX_COMPLEX64,
 };
 
-pub const mlx_optional_int = extern struct {
+pub const mlx_optional_int = struct {
     value: c_int = 0,
     has_value: bool = false,
 
@@ -90,7 +76,7 @@ pub const mlx_optional_int = extern struct {
     }
 };
 
-pub const mlx_optional_float = extern struct {
+pub const mlx_optional_float = struct {
     value: f32 = 0,
     has_value: bool = false,
 
@@ -102,7 +88,7 @@ pub const mlx_optional_float = extern struct {
     }
 };
 
-pub const mlx_optional_dtype = extern struct {
+pub const mlx_optional_dtype = struct {
     value: mlx_dtype = .float32,
     has_value: bool = false,
 

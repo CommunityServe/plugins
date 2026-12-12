@@ -24,4 +24,7 @@ if [ ! -f "$dst/.generated" ] || [ "$(cat "$dst/.generated")" != "$stamp" ]; the
   cp -R "$here/overlay/mlx_serve/." "$dst/"
   echo "$stamp" > "$dst/.generated"
 fi
+# The copies' mlx-c declarations come from the kit, as the plugin's own do (the repository's lint rule): the slice may sit
+# at another mlx-serve than the kit, so none of it may declare mlx-c by hand.
+bash "$root/scripts/lint.sh" --decls "$dst"
 exec bash "$here/scripts/check-mlx-serve.sh"
