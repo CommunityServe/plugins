@@ -1,4 +1,4 @@
-//! copied_from: src/plugins/minimax_m3/affine_layout.zig@37e90382b439f163474f99d3c78522ae88caaf12
+//! copied_from: src/plugins/minimax_m3/affine_layout.zig@9df2c52b504cce5bbf22f074dab168fd8584f961
 const std = @import("std");
 const sdk_ext = @import("mlx_stream").sdk_ext;
 const mlx = @import("mlx_stream").sdk.mlx;
