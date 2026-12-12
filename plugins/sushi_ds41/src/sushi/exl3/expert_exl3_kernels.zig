@@ -5,6 +5,7 @@ const io_util = @import("mlx_host").io_util;
 const exl3 = @import("expert_exl3.zig");
 const codebook_tables = @import("codebook_tables.zig");
 const kernel_src = @import("kernel_source.zig");
+pub const CfgCache = kernel_src.CfgCache;
 const project_rows = @import("project_rows.zig");
 const sorted_windows = @import("sorted_windows.zig");
 
@@ -3321,7 +3322,7 @@ pub fn moeSwigluClampedWithShared(
                 const prepared = try downLanePrepare(s, gate, up, gate_svh, up_svh, down_suh, slots, mlx.getShape(gate)[1], nslots, limit);
                 defer _ = mlx.mlx_array_free(prepared);
                 lane_decode_dispatches += 1;
-                break :blk try downLaneCoopWith(s, prepared, down_t, slots, rows == 1 and oneRowCoopServes(ds[1], ds[2]));
+                break :blk try downLaneCoopOrdered(s, prepared, down_t, slots, if (rows == 1 and oneRowCoopServes(ds[1], ds[2])) .one_row else .lane_coop);
             }
             const prepared = try midSwigluPrepWithLimit(s, gate, up, gate_svh, up_svh, down_suh, slots, mlx.getShape(gate)[1], nslots, limit);
             defer _ = mlx.mlx_array_free(prepared);
@@ -9731,7 +9732,7 @@ pub const DOWN_LANE_MID_SOURCE = metalReplaceAll(MID_SOURCE, "yd[xb + lane", "yd
 pub const DOWN_LANE_COOP_SOURCE = downLaneReads(INDEXED_COOP_SOURCE, "device");
 var down_lane_mid_cfgs: kernel_src.CfgCache(MidKey, 8) = .{};
 var down_lane_mid_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+var down_lane_coop_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
 var down_lane_coop_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 fn getDownLaneCoopKernel() !mlx.mlx_fast_metal_kernel {
     return kernel_src.codebookKernel(&down_lane_coop_kernel, "sushi_glm_down_lane_coop", &.{ "x", "trellis", "slots" }, &.{"y"}, DOWN_LANE_COOP_SOURCE);
@@ -9790,8 +9791,10 @@ pub const ONE_ROW_COOP_SOURCE: [:0]const u8 =
     \\pos[6] = (prow + 8u) * 16u + pcol + 8u;
     \\pos[7] = (prow + 9u) * 16u + pcol + 8u;
     \\float acc[2][8] = {};
+    \\const uint raw_eid = uint(slots[slot]);
+    \\if (raw_eid == 0xffffffffu) return;
     \\const size_t expert_stride = (size_t)IT * (size_t)OT * (size_t)N;
-    \\const device uint* wp = (const device uint*)(trellis + (size_t)uint(slots[slot]) * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
+    \\const device uint* wp = (const device uint*)(trellis + (size_t)raw_eid * expert_stride) + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
     \\const device half* xp = x + (size_t)slot * (size_t)(IDIM) + sg * TILE + (lane & 3u) * 4u;
     \\constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
     \\for (uint tk = sg; tk < IT; tk += 2u * SGS) {
@@ -9843,8 +9846,22 @@ pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 =
 ++ ONE_ROW_COOP_SOURCE;
 var lane_pair_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
 var lane_pair_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
-var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 8) = .{};
+var down_one_cfgs: kernel_src.CfgCache(IndexedKey, 16) = .{};
 var down_one_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+var down_one_tm_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
+pub const ONE_ROW_COOP_TM_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(
+        metalReplaceFound(
+            ONE_ROW_COOP_SOURCE,
+            "((size_t)sg * (size_t)OT + ot) * PACKED_W;",
+            "((size_t)(ot >> 1u) * (size_t)IT + (size_t)sg) * 2u * PACKED_W;",
+        ),
+        "wp + u * SGS * OT * PACKED_W + o * PACKED_W",
+        "wp + (u * SGS * 2u + o) * PACKED_W",
+    ),
+    "wp += 2u * SGS * OT * PACKED_W;",
+    "wp += 2u * SGS * 2u * PACKED_W;",
+);
 /// Dispatches of the one-row kernels; a test seam, like the other engagement counters.
 var one_row_coop_dispatches: usize = 0;
 pub var one_row_coop_off: bool = false;
@@ -9859,10 +9876,11 @@ fn countOneRow(n: u32) void {
 pub fn oneRowCoopServes(in_tiles: c_int, out_tiles: c_int) bool {
     return !one_row_coop_off and in_tiles > 0 and out_tiles > 0 and @mod(in_tiles, 8) == 0 and @mod(out_tiles, 2) == 0;
 }
+pub const DownLaneMode = enum { lane_coop, one_row, one_row_tile_major };
 fn downLaneCoop(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array) !mlx.mlx_array {
-    return downLaneCoopWith(s, x, trellis, slots, false);
+    return downLaneCoopOrdered(s, x, trellis, slots, .lane_coop);
 }
-pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, one_row: bool) !mlx.mlx_array {
+pub fn downLaneCoopOrdered(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, slots: mlx.mlx_array, mode: DownLaneMode) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
     const tsh = mlx.getShape(trellis);
     const ssh = mlx.getShape(slots);
@@ -9872,16 +9890,17 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const out_tiles = tsh[2];
     const topk = ssh[0];
     const rate = try packedRate(tsh[3]);
+    const is_one_row = mode != .lane_coop;
     if (tsh[1] * 16 != in_dim) return error.BadExl3Shape;
-    if (one_row and !oneRowCoopServes(tsh[1], tsh[2])) return error.BadExl3Shape;
+    if (is_one_row and !oneRowCoopServes(tsh[1], tsh[2])) return error.BadExl3Shape;
     const key = IndexedKey{ .in_dim = in_dim, .out_dim = out_dim, .topk = topk, .n = rate.n };
-    const cache = if (one_row) &down_one_cfgs else &down_lane_coop_cfgs;
+    const cache = if (is_one_row) &down_one_cfgs else &down_lane_coop_cfgs;
     const cfg = cache.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         const out_shape = [_]c_int{ topk, out_dim };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, out_tiles * (if (one_row) @as(c_int, 64) else 128), topk, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, out_tiles * (if (is_one_row) @as(c_int, 64) else 128), topk, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
@@ -9892,11 +9911,12 @@ pub fn downLaneCoopWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_ar
     const inputs_arr = [_]mlx.mlx_array{ x, trellis, slots };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
-    const kernel = if (one_row)
-        try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE)
-    else
-        try getDownLaneCoopKernel();
-    if (one_row) countOneRow(rate.n);
+    const kernel = switch (mode) {
+        .lane_coop => try getDownLaneCoopKernel(),
+        .one_row => try kernel_src.codebookKernel(&down_one_kernel, "sushi_glm_down_one", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_SOURCE),
+        .one_row_tile_major => try kernel_src.codebookKernel(&down_one_tm_kernel, "sushi_glm_down_one_tm", &.{ "x", "trellis", "slots" }, &.{"y"}, ONE_ROW_COOP_TM_SOURCE),
+    };
+    if (is_one_row) countOneRow(rate.n);
     var outputs_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, cfg, s));
@@ -9946,7 +9966,7 @@ fn downLaneArm(a: DownLaneArgs, arm: usize) !mlx.mlx_array {
     if (arm == 1) return (try clampedMiddleDownCoop(a.s, a.g, a.u, a.v[2], a.v[4], a.up_scale, a.v[5], a.v[7], 10, a.tiles)) orelse error.TestExpectedMiddleDownFusion;
     const mid = if (arm >= 2) try downLanePrepare(a.s, a.g, a.u, a.v[4], a.up_scale, a.v[5], a.v[7], a.inter, a.slots, 10) else try midSwigluPrepWithLimit(a.s, a.g, a.u, a.v[4], a.up_scale, a.v[5], a.v[7], a.inter, a.slots, 10);
     defer _ = mlx.mlx_array_free(mid);
-    return if (arm >= 2) try downLaneCoopWith(a.s, mid, a.v[2], a.v[7], arm == 3) else try indexedGemvCoopF16(a.s, mid, a.v[2], a.v[7]);
+    return if (arm >= 2) try downLaneCoopOrdered(a.s, mid, a.v[2], a.v[7], if (arm == 3) .one_row else .lane_coop) else try indexedGemvCoopF16(a.s, mid, a.v[2], a.v[7]);
 }
 test "exl3 GLM down lane exact staged and fused bytes" {
     try mlx.requireGpu();

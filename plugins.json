@@ -17,6 +17,20 @@
       "icon": "plugins/breeze_tts/icon.png"
     },
     {
+      "name": "ergo",
+      "title": "Amazon Ergo (ErgoForCausalLM)",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "Amazon Ergo (ErgoForCausalLM): FP32 spherical gated residuals, 3:1 SWA-512 FP64-angle/FP32-table interleaved RoPE + global NoPE, OCP MXFP4 and ergoq-1 EXL3 (mul1) ReLU^2 MoE, DSpark sidecar drafting, and N-rank ModelTable.dist pipeline/tensor parallelism.",
+      "models": [
+        "Amazon-FMR/Ergo (55B active / ~1T total, 583.1 GiB MXFP4, 64 layers across 3-4 Macs via --dist pipeline/tensor)",
+        "HawkBearPig/Ergo-EXL3-3.23bpw (424.9 GiB ergoq-1 EXL3 mul1 K2-K6, 64 layers via --dist tensor + Ergo-dspark)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://huggingface.co/Amazon-FMR/Ergo"
+    },
+    {
       "name": "ergo_iq",
       "title": "Amazon Ergo 1.1T (MLX iQ packs)",
       "kind": "model",

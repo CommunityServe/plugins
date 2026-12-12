@@ -7,6 +7,7 @@ const mlx = @import("mlx_host").mlx;
 pub const format = @import("expert_exl3.zig");
 pub const kernels = @import("expert_exl3_kernels.zig");
 pub const project_rows = @import("project_rows.zig");
+pub const sorted_windows = @import("sorted_windows.zig");
 pub const glm_group2 = @import("glm_group2.zig");
 pub const glm_fold = @import("glm_fold.zig");
 pub const qwen_riders = @import("qwen_riders.zig");

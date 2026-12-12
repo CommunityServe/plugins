@@ -1,5 +1,5 @@
 //! Dense trellis linears: a trunk weight stored as a one-bank (or, for a grouped projection, G-bank) EXL3/STQ
-//! projection and served by the expert kernels. Up to `PROJECT_ROWS_MAX` rows ride the multi-row kernel (two
+//! projection and served by the expert kernels. Up to `maxRowsFor` rows ride the multi-row kernel (two
 //! dispatches, each weight decoded once for every row); wider chunks the sorted GEMM over a window table built on the
 //! host from the known row order, so no GPU drain.
 const std = @import("std");
@@ -10,7 +10,7 @@ const kernels = @import("expert_exl3_kernels.zig");
 const project_rows = @import("project_rows.zig");
 const root = @import("root.zig");
 
-/// Tests and the trunk bench: `rows` is the served arm up to `PROJECT_ROWS_MAX`, `gemm` the sorted GEMM at any width,
+/// Tests and the trunk bench: `rows` is the served arm up to `maxRowsFor`, `gemm` the sorted GEMM at any width,
 /// `gemv` the indexed GEMV (one row per bank).
 pub const Arm = enum { rows, gemm, gemv };
 
@@ -79,7 +79,9 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
     kernels.setDecodeParams(dec);
-    if ((force_arm orelse if (rows <= project_rows.PROJECT_ROWS_MAX) Arm.rows else Arm.gemm) == .rows)
+    const fits = rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_NAX_MAX)) and
+        rows <= @as(usize, @intCast(project_rows.maxRowsFor(project_rows.rowsGeometry(tsh[1] * 16, tsh[2] * 16, @intCast(rows), @intCast(groups)))));
+    if ((force_arm orelse if (fits) Arm.rows else Arm.gemm) == .rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh);
     if ((force_arm orelse .gemm) == .gemm) {
         if (try kernels.denseI8(s, x, p.trellis, p.suh, p.svh)) |out| return out;
