@@ -25,6 +25,7 @@ const load_mod = @import("load.zig");
 const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
 const wide_reserve = @import("wide_reserve.zig");
+const round_writes = @import("round_writes.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -33,6 +34,9 @@ pub const SlotState = struct {
     ple_state: ple.PleSlotState = .{},
     qsa_layers: []attn.QsaSlotLayer,
     allocator: std.mem.Allocator,
+    /// The persistent writes of the last committed decode round (`round_writes.zig`), owned here so the next verify's
+    /// first step, or the next plain forward, evaluates what the commit deferred.
+    round_writes: round_writes.RoundWrites = .{},
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -41,6 +45,7 @@ pub const SlotState = struct {
     }
 
     pub fn reset(self: *SlotState) void {
+        self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();
     }
@@ -339,6 +344,8 @@ pub fn forward(
             ms.open_verify = null;
         }
     }
+    // A plain forward after a deferred commit: evaluate what the commit left for the next verify.
+    slot.round_writes.flushNext();
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
@@ -3326,7 +3333,7 @@ fn qsaUpdateFromPrepared(
                 _ = mlx.mlx_array_free(fp.pooled_q);
                 _ = mlx.mlx_array_free(fp.pooled_s);
             }
-            try qsa.appendPooledWithQuant(fp.pooled, fp.pooled_q, fp.pooled_s, s);
+            try qsa.appendPooledWithQuant(fp.pooled, fp.pooled_q, fp.pooled_s, seq_len > attn.quant_reader_min_rows, s);
         } else {
             var kb4 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(kb4);
@@ -3422,7 +3429,7 @@ fn qsaUpdateFromPrepared(
 
     var pv = try qsa.pooledView(s);
     defer cmm.freeArr(&pv);
-    const pq_opt = if (seq_len > 8 and attn.qsaScoreI8Enabled()) try qsa.pooledQuantView(s) else null;
+    const pq_opt = if (seq_len > attn.quant_reader_min_rows and attn.qsaScoreI8Enabled()) try qsa.pooledQuantView(s) else null;
     defer if (pq_opt) |pq| {
         _ = mlx.mlx_array_free(pq[0]);
         _ = mlx.mlx_array_free(pq[1]);
