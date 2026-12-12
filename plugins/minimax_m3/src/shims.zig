@@ -109,7 +109,7 @@ fn gather_qmm_nvfp4(res: *c.mlx_array, x: c.mlx_array, w: c.mlx_array, scales: c
     defer _ = c.mlx_array_free(enc);
     const none = c.mlx_array{ .ctx = null };
     const ok = c.mlx_astype(&t[0], x, c.MLX_FLOAT32, s) == 0 and
-        c.mlx_gather_qmm(&t[1], t[0], w, scales, none, none, rhs_indices, true, .{ .value = 16, .has_value = true }, .{ .value = 4, .has_value = true }, "nvfp4", sorted, s) == 0 and
+        c.mlx_gather_qmm(&t[1], t[0], w, scales, none, none, rhs_indices, true, .{ .value = 16, .has_value = true }, .{ .value = 4, .has_value = true }, "nvfp4", none, sorted, s) == 0 and
         c.mlx_take_axis(&t[2], global_scale, rhs_indices, 0, s) == 0 and
         c.mlx_divide(&t[3], t[2], enc, s) == 0 and
         reshapeRows(&t[4], t[3], s) and

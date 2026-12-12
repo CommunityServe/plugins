@@ -1136,7 +1136,7 @@ pub fn mlx_gather_mm(res: *mlx_array, a: mlx_array, b: mlx_array, lhs_indices: m
     return c.mlx_gather_mm(res, a, b, lhs_indices, rhs_indices, sorted_indices, s);
 }
 pub fn mlx_gather_qmm(res: *mlx_array, x: mlx_array, w: mlx_array, scales: mlx_array, biases: mlx_array, lhs_indices: mlx_array, rhs_indices: mlx_array, transpose: bool, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, s: mlx_stream) c_int {
-    return c.mlx_gather_qmm(res, x, w, scales, biases, lhs_indices, rhs_indices, transpose, .{ .value = group_size.value, .has_value = group_size.has_value }, .{ .value = bits.value, .has_value = bits.has_value }, mode, sorted_indices, s);
+    return c.mlx_gather_qmm(res, x, w, scales, biases, lhs_indices, rhs_indices, transpose, .{ .value = group_size.value, .has_value = group_size.has_value }, .{ .value = bits.value, .has_value = bits.has_value }, mode, .{ .ctx = null }, sorted_indices, s);
 }
 pub fn mlx_greater(res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) c_int {
     return c.mlx_greater(res, a, b, s);

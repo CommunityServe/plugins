@@ -9,7 +9,15 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.quant;
 const t3 = @import("turboexl3");
 const tkit = @import("turboexl3_kit");
-const shims = @import("src/host_shims.zig");
+/// The server's MLX shims by name (src/host_shims.zig), on a kit whose expert streamer still calls them by name
+/// (mlx-serve before #1481, whose `streamed.expert.event` has `abi_version`). A kit with #1481 reaches the host table
+/// itself, so there the load only checks the server handed it one.
+const shims = if (@hasDecl(kit.streamed.expert.event, "abi_version")) @import("src/host_shims.zig") else struct {
+    fn install(raw: ?*const anyopaque) bool {
+        _ = kit.host.Host.of(raw) catch return false;
+        return true;
+    }
+};
 const clamps = @import("src/clamps.zig");
 const ling_math = @import("src/ling_math.zig");
 const log = @import("src/host/log.zig");

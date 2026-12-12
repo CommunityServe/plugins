@@ -44,7 +44,7 @@ if edges & set(files):
     sys.exit(f"a cut edge is also in the slice: {sorted(edges & set(files))}")
 kit = {  # mlx-serve path -> what the kit's `mlx_serve` module calls it
     "abi/plugin.zig": "abi.plugin", "abi/common.zig": "abi.common",
-    "abi/host.zig": "abi.host", "abi/dylib.zig": "abi.dylib", "sdk/plugin.zig": "sdk.plugin", "sdk/root.zig": "sdk",
+    "abi/host.zig": "abi.host", "abi/dylib.zig": "abi.dylib", "abi/quant.zig": "abi.quant", "sdk/plugin.zig": "sdk.plugin", "sdk/root.zig": "sdk",
     "sdk/config/generation.zig": "generation", "sdk/testing/fixture.zig": "sdk.fixture",
 }
 handles = "mlx_array|mlx_stream|mlx_device|mlx_device_info|mlx_string|mlx_vector_array|mlx_vector_int|mlx_vector_string|" \
