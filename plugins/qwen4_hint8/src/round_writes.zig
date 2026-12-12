@@ -1,0 +1,117 @@
+//! The one owner of a decode round's persistent writes.
+//!
+//! An MLX `async_eval` attaches its Metal shared event to every array it evaluates, and an array holds that event
+//! until the array is freed or read again. A persistent slot array written lazily and never evaluated keeps its whole
+//! graph, and every event in it, alive until the slot resets; long generations then run out of MTLSharedEvents
+//! (about 65,535 per process) and abort with "Failed to create Metal shared event".
+//!
+//! The rule this type keeps: every array a round leaves in persistent slot state is evaluated by the end of the next
+//! verify. The commit hands each such array to `put`; `seal` evaluates the `.now` set at the end of the commit (through
+//! the commit's batch when it has one); the `.next_verify` set (`MLX_SERVE_QWEN4_DFLASH2_DEFER_COMMIT=1/2`) rides the
+//! next verify's last async step (`evalWithNext`), when the layers before it have already scheduled the ones they read,
+//! or is evaluated at the next plain forward's start, whichever comes first. The slot frees what is left when it resets.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+const cmm = @import("common.zig");
+
+const Array = cmm.Array;
+
+pub const When = enum {
+    /// Evaluated when the commit seals the round.
+    now,
+    /// Evaluated with the next verify's last async step (or at the next plain forward's start).
+    next_verify,
+};
+
+pub const RoundWrites = struct {
+    now: std.ArrayList(Array) = .empty,
+    next: std.ArrayList(Array) = .empty,
+
+    /// Record a persistent array. Null handles and arrays already evaluated (no graph, no event to pin) are skipped;
+    /// the set holds its own handle to the rest.
+    pub fn put(self: *RoundWrites, alloc: std.mem.Allocator, a: Array, when: When) !void {
+        if (a.ctx == null) return;
+        var avail = false;
+        if (mlx._mlx_array_is_available(&avail, a) == 0 and avail) return;
+        const list = switch (when) {
+            .now => &self.now,
+            .next_verify => &self.next,
+        };
+        try list.ensureUnusedCapacity(alloc, 1);
+        list.appendAssumeCapacity(try cmm.cloneArr(a));
+    }
+
+    pub fn putAll(self: *RoundWrites, alloc: std.mem.Allocator, arrs: []const Array, when: When) !void {
+        for (arrs) |a| try self.put(alloc, a, when);
+    }
+
+    /// End of the commit: the `.now` set is evaluated in this round. With `batch_items` (a group commit's batch, flushed
+    /// once after every lane commits) the handles move into it; otherwise they are evaluated here.
+    pub fn seal(self: *RoundWrites, alloc: std.mem.Allocator, batch_items: ?*std.ArrayList(Array)) !void {
+        if (self.now.items.len == 0) return;
+        if (batch_items) |b| {
+            try b.ensureUnusedCapacity(alloc, self.now.items.len);
+            b.appendSliceAssumeCapacity(self.now.items);
+            self.now.clearRetainingCapacity();
+            return;
+        }
+        evalAsync(self.now.items);
+        freeAll(&self.now);
+    }
+
+    /// Evaluate the deferred set: an `async_eval` that encodes only the arrays not yet scheduled, then release them.
+    pub fn flushNext(self: *RoundWrites) void {
+        if (self.next.items.len == 0) return;
+        evalAsync(self.next.items);
+        freeAll(&self.next);
+    }
+
+    pub fn deinit(self: *RoundWrites, alloc: std.mem.Allocator) void {
+        freeAll(&self.now);
+        freeAll(&self.next);
+        self.now.deinit(alloc);
+        self.next.deinit(alloc);
+        self.* = .{};
+    }
+};
+
+/// A verify's last async step for the slots it verifies: `step` (that step's own outputs) and every slot's deferred
+/// set in ONE `async_eval`, from a fixed buffer (no allocation); the deferred handles are released after it. Arrays the
+/// verify's earlier steps already scheduled cost only a status check there.
+pub fn evalWithNext(writes: []const *RoundWrites, step: []const Array) void {
+    var buf: [384]Array = undefined;
+    var n: usize = step.len;
+    for (writes) |wr| n += wr.next.items.len;
+    if (n == step.len) {
+        evalAsync(step);
+        return;
+    }
+    if (n <= buf.len) {
+        @memcpy(buf[0..step.len], step);
+        var at: usize = step.len;
+        for (writes) |wr| {
+            @memcpy(buf[at .. at + wr.next.items.len], wr.next.items);
+            at += wr.next.items.len;
+        }
+        evalAsync(buf[0..n]);
+    } else {
+        evalAsync(step);
+        for (writes) |wr| evalAsync(wr.next.items);
+    }
+    for (writes) |wr| freeAll(&wr.next);
+}
+
+fn freeAll(list: *std.ArrayList(Array)) void {
+    for (list.items) |a| _ = mlx.mlx_array_free(a);
+    list.clearRetainingCapacity();
+}
+
+fn evalAsync(arrs: []const Array) void {
+    if (arrs.len == 0) return;
+    const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    const rc = mlx.mlx_async_eval(vec);
+    if (rc != 0) kit.log.warn("[qwen4_hint8] mlx_async_eval returned rc={d}\n", .{rc});
+}

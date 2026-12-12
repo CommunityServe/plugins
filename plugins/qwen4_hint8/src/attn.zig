@@ -11,6 +11,7 @@ const gates = kit.blocks.attention.gates;
 const qk_norm_rope = kit.blocks.rope.qk_norm_rope;
 const tnx = @import("turbonax");
 const cmm = @import("common.zig");
+const round_writes = @import("round_writes.zig");
 const h8l = @import("hint8_linear.zig");
 const hessian = @import("hessian.zig");
 const cfg_mod = @import("../config.zig");
@@ -79,6 +80,10 @@ pub const QsaSlotLayer = struct {
     pending_k_toks: c_int = 0,
     pooled_len: c_int = 0,
     pooled_cap: c_int = 0,
+    /// Rows `[0, pooled_q_len)` of `pooled_q_buf`/`pooled_s_buf` are current; the rest is built by the INT8 reader
+    /// (`pooledQuantView`) from `pooled_buf`. Decode-width appends never write the INT8 cache: nothing reads it at those
+    /// widths, and an unread lazy write pins an MLX event per block until the slot resets.
+    pooled_q_len: c_int = 0,
     hist_len: c_int = 0,
 
     pub fn deinit(self: *QsaSlotLayer) void {
@@ -94,6 +99,7 @@ pub const QsaSlotLayer = struct {
         self.kv_preq.deinit();
         self.pooled_len = 0;
         self.pooled_cap = 0;
+        self.pooled_q_len = 0;
         self.hist_len = 0;
     }
 
@@ -103,8 +109,16 @@ pub const QsaSlotLayer = struct {
         return 0;
     }
 
-    pub fn pooledEvalArr(self: *const QsaSlotLayer) Array {
-        return if (self.pooled_buf.ctx != null) self.pooled_buf else self.pooled;
+    /// Every array this layer keeps across rounds, for the round's write set (`round_writes.zig`): a commit puts them
+    /// all, so none is left as an unevaluated graph.
+    pub fn putHeld(self: *const QsaSlotLayer, writes: *round_writes.RoundWrites, alloc: std.mem.Allocator, when: round_writes.When) !void {
+        try writes.putAll(alloc, &.{ self.raw_tail, self.prev_block_raw, self.pooled, self.pooled_buf, self.pooled_q_buf, self.pooled_s_buf }, when);
+        try writes.putAll(alloc, self.pending_k[0..self.pending_k_len], when);
+    }
+
+    /// Every held array as a list, for a caller that evaluates them itself (prefill / plain-decode observation).
+    pub fn heldArrays(self: *const QsaSlotLayer) [6]Array {
+        return .{ self.raw_tail, self.prev_block_raw, self.pooled, self.pooled_buf, self.pooled_q_buf, self.pooled_s_buf };
     }
 
     pub fn pooledView(self: *const QsaSlotLayer, s: Stream) !Array {
@@ -121,8 +135,12 @@ pub const QsaSlotLayer = struct {
         return .{ .ctx = null };
     }
 
-    pub fn pooledQuantView(self: *const QsaSlotLayer, s: Stream) !?[2]Array {
+    /// The INT8 pooled keys and their scales, rows `[0, pooled_len)`. The rows a decode-width append left out are
+    /// quantized here first, from `pooled_buf`, with the same row-wise `qsaQuantPooledK` an eager append used, so the
+    /// values are the eager ones bit for bit.
+    pub fn pooledQuantView(self: *QsaSlotLayer, s: Stream) !?[2]Array {
         if (self.pooled_buf.ctx == null or self.pooled_q_buf.ctx == null or self.pooled_s_buf.ctx == null or self.pooled_len <= 0) return null;
+        try self.syncQuant(s);
         const sh = mlx.getShape(self.pooled_q_buf);
         const st3 = [_]c_int{ 1, 1, 1 };
         const st1 = [_]c_int{1};
@@ -135,6 +153,36 @@ pub const QsaSlotLayer = struct {
         return .{ q_sl, s_sl };
     }
 
+    /// Quantize rows `[pooled_q_len, pooled_len)` of `pooled_buf` into the INT8 cache.
+    fn syncQuant(self: *QsaSlotLayer, s: Stream) !void {
+        if (self.pooled_q_buf.ctx == null or self.pooled_s_buf.ctx == null) return;
+        const lo = self.pooled_q_len;
+        const hi = self.pooled_len;
+        if (lo >= hi) return;
+        const idx_hd = mlx.getShape(self.pooled_buf)[2];
+        const st3 = [_]c_int{ 1, 1, 1 };
+        const st1 = [_]c_int{1};
+        var rows = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rows);
+        try mlx.check(mlx.mlx_slice(&rows, self.pooled_buf, &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, idx_hd }, 3, &st3, 3, s));
+        const pq = try tnx.qsa.qsaQuantPooledK(rows, s);
+        defer {
+            _ = mlx.mlx_array_free(pq[0]);
+            _ = mlx.mlx_array_free(pq[1]);
+        }
+        var qupd = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(qupd);
+        var supd = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(supd);
+        try mlx.check(mlx.mlx_slice_update(&qupd, self.pooled_q_buf, pq[0], &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, idx_hd }, 3, &st3, 3, s));
+        try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, pq[1], &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, &st1, 1, s));
+        _ = mlx.mlx_array_free(self.pooled_q_buf);
+        self.pooled_q_buf = qupd;
+        _ = mlx.mlx_array_free(self.pooled_s_buf);
+        self.pooled_s_buf = supd;
+        self.pooled_q_len = hi;
+    }
+
     pub fn truncatePooled(self: *QsaSlotLayer, keep_nb: c_int, batch: c_int, idx_hd: c_int, s: Stream) !void {
         if (keep_nb <= 0) {
             cmm.freeArr(&self.pooled);
@@ -143,10 +191,12 @@ pub const QsaSlotLayer = struct {
             cmm.freeArr(&self.pooled_s_buf);
             self.pooled_len = 0;
             self.pooled_cap = 0;
+            self.pooled_q_len = 0;
             return;
         }
         if (self.pooled_buf.ctx != null) {
             self.pooled_len = @min(self.pooled_len, keep_nb);
+            self.pooled_q_len = @min(self.pooled_q_len, self.pooled_len);
             cmm.freeArr(&self.pooled);
             return;
         }
@@ -167,11 +217,16 @@ pub const QsaSlotLayer = struct {
         }
     }
 
+    /// Append pooled keys. The INT8 cache is not written: its reader quantizes the new rows when it next runs.
     pub fn appendPooled(self: *QsaSlotLayer, new_pooled: Array, s: Stream) !void {
         return self.appendPooledImpl(new_pooled, null, null, s);
     }
 
-    pub fn appendPooledWithQuant(self: *QsaSlotLayer, new_pooled: Array, new_q: Array, new_s: Array, s: Stream) !void {
+    /// Append pooled keys with their INT8 rows from a fused prefill kernel. `wide` is the pass's width test
+    /// (`rows > quant_reader_min_rows`): only a pass as wide as the INT8 reader's keeps the fused rows; a decode-width
+    /// pass appends the keys alone, like `appendPooled`.
+    pub fn appendPooledWithQuant(self: *QsaSlotLayer, new_pooled: Array, new_q: Array, new_s: Array, wide: bool, s: Stream) !void {
+        if (!wide) return self.appendPooledImpl(new_pooled, null, null, s);
         return self.appendPooledImpl(new_pooled, new_q, new_s, s);
     }
 
@@ -207,25 +262,6 @@ pub const QsaSlotLayer = struct {
                 errdefer _ = mlx.mlx_array_free(sbuf);
                 try mlx.check(mlx.mlx_zeros(&qbuf, &[_]c_int{ 1, init_cap, idx_hd }, 3, .int8, s));
                 try mlx.check(mlx.mlx_zeros(&sbuf, &[_]c_int{init_cap}, 1, .float32, s));
-                if (cur_nb > 0) {
-                    const pq = try tnx.qsa.qsaQuantPooledK(self.pooled, s);
-                    defer {
-                        _ = mlx.mlx_array_free(pq[0]);
-                        _ = mlx.mlx_array_free(pq[1]);
-                    }
-                    // Run both fallible updates before transferring ownership into `qbuf`/`sbuf` so no
-                    // handle is ever covered by two active errdefers (double free on the second `try`).
-                    var qb_c = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(qb_c);
-                    var sb_c = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(sb_c);
-                    try mlx.check(mlx.mlx_slice_update(&qb_c, qbuf, pq[0], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, cur_nb, idx_hd }, 3, &st3, 3, s));
-                    try mlx.check(mlx.mlx_slice_update(&sb_c, sbuf, pq[1], &[_]c_int{0}, 1, &[_]c_int{cur_nb}, 1, &st1, 1, s));
-                    _ = mlx.mlx_array_free(qbuf);
-                    qbuf = qb_c;
-                    _ = mlx.mlx_array_free(sbuf);
-                    sbuf = sb_c;
-                }
                 cmm.freeArr(&self.pooled_q_buf);
                 cmm.freeArr(&self.pooled_s_buf);
                 self.pooled_q_buf = qbuf;
@@ -237,6 +273,7 @@ pub const QsaSlotLayer = struct {
             cmm.freeArr(&self.pooled);
             self.pooled_buf = buf;
             self.pooled_len = cur_nb;
+            self.pooled_q_len = 0; // the reader quantizes rows [0, cur_nb) from `pooled_buf`
             self.pooled_cap = init_cap;
         } else if (self.pooled_len + add > self.pooled_cap) {
             const new_cap: c_int = @max(@max(self.pooled_cap * 2, self.pooled_len + add + 1024), 1024);
@@ -260,19 +297,20 @@ pub const QsaSlotLayer = struct {
                 errdefer _ = mlx.mlx_array_free(n_sb);
                 try mlx.check(mlx.mlx_zeros(&n_qb, &[_]c_int{ 1, new_cap, idx_hd }, 3, .int8, s));
                 try mlx.check(mlx.mlx_zeros(&n_sb, &[_]c_int{new_cap}, 1, .float32, s));
-                if (self.pooled_len > 0) {
+                const q_len = self.pooled_q_len;
+                if (q_len > 0) {
                     var o_qsl = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(o_qsl);
                     var o_ssl = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(o_ssl);
-                    try mlx.check(mlx.mlx_slice(&o_qsl, self.pooled_q_buf, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, self.pooled_len, idx_hd }, 3, &st3, 3, s));
-                    try mlx.check(mlx.mlx_slice(&o_ssl, self.pooled_s_buf, &[_]c_int{0}, 1, &[_]c_int{self.pooled_len}, 1, &st1, 1, s));
+                    try mlx.check(mlx.mlx_slice(&o_qsl, self.pooled_q_buf, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, q_len, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice(&o_ssl, self.pooled_s_buf, &[_]c_int{0}, 1, &[_]c_int{q_len}, 1, &st1, 1, s));
                     var n_qc = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(n_qc);
                     var n_sc = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(n_sc);
-                    try mlx.check(mlx.mlx_slice_update(&n_qc, n_qb, o_qsl, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, self.pooled_len, idx_hd }, 3, &st3, 3, s));
-                    try mlx.check(mlx.mlx_slice_update(&n_sc, n_sb, o_ssl, &[_]c_int{0}, 1, &[_]c_int{self.pooled_len}, 1, &st1, 1, s));
+                    try mlx.check(mlx.mlx_slice_update(&n_qc, n_qb, o_qsl, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, q_len, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice_update(&n_sc, n_sb, o_ssl, &[_]c_int{0}, 1, &[_]c_int{q_len}, 1, &st1, 1, s));
                     _ = mlx.mlx_array_free(n_qb);
                     n_qb = n_qc;
                     _ = mlx.mlx_array_free(n_sb);
@@ -298,28 +336,19 @@ pub const QsaSlotLayer = struct {
             _ = mlx.mlx_array_free(self.pooled_buf);
             self.pooled_buf = upd;
         }
-        if (cache_q and self.pooled_q_buf.ctx != null and self.pooled_s_buf.ctx != null) {
-            var owned_q: Array = .{ .ctx = null };
-            var owned_s: Array = .{ .ctx = null };
+        if (cache_q and self.pooled_q_buf.ctx != null and self.pooled_s_buf.ctx != null and pre_q_opt != null and pre_s_opt != null) {
+            // A wide pass's fused INT8 rows: bring the cache up to the rows before them, then write them.
+            try self.syncQuant(s);
             var s_reshaped: Array = .{ .ctx = null };
-            defer {
-                cmm.freeArr(&owned_q);
-                cmm.freeArr(&owned_s);
-                cmm.freeArr(&s_reshaped);
-            }
-            const q_add: Array = if (pre_q_opt != null and pre_s_opt != null) pre_q_opt.? else blk_pq: {
-                const pq_add = try tnx.qsa.qsaQuantPooledK(new_pooled, s);
-                owned_q = pq_add[0];
-                owned_s = pq_add[1];
-                break :blk_pq owned_q;
-            };
-            const s_add: Array = if (pre_q_opt != null and pre_s_opt != null) blk_ps: {
+            defer cmm.freeArr(&s_reshaped);
+            const q_add: Array = pre_q_opt.?;
+            const s_add: Array = blk_ps: {
                 const ps_in = pre_s_opt.?;
                 if (mlx.mlx_array_ndim(ps_in) == 1) break :blk_ps ps_in;
                 s_reshaped = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_reshape(&s_reshaped, ps_in, &[_]c_int{add}, 1, s));
                 break :blk_ps s_reshaped;
-            } else owned_s;
+            };
             var qupd = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(qupd);
             var supd = mlx.mlx_array_new();
@@ -330,6 +359,7 @@ pub const QsaSlotLayer = struct {
             self.pooled_q_buf = qupd;
             _ = mlx.mlx_array_free(self.pooled_s_buf);
             self.pooled_s_buf = supd;
+            self.pooled_q_len = self.pooled_len + add;
         }
         self.pooled_len += add;
     }
@@ -878,12 +908,17 @@ fn concatSeq(a: Array, b: Array, axis: c_int, s: Stream) !Array {
     return out;
 }
 
+/// The INT8 pooled-key reader runs only for passes wider than this many query rows (prefill); decode verify widths
+/// (at most 8 rows) score the bf16 pooled keys.
+pub const quant_reader_min_rows: c_int = 8;
+
 fn poolAndUpdateQsaTail(
     c: *const cfg_mod.Config,
     aw: *const FullAttnWeights,
     qsa: *QsaSlotLayer,
     cat_k: Array,
     batch: c_int,
+    wide: bool,
     s: Stream,
 ) !void {
     const idx_hd: c_int = @intCast(c.indexer_head_dim);
@@ -914,7 +949,7 @@ fn poolAndUpdateQsaTail(
                 _ = mlx.mlx_array_free(fp.pooled_q);
                 _ = mlx.mlx_array_free(fp.pooled_s);
             }
-            try qsa.appendPooledWithQuant(fp.pooled, fp.pooled_q, fp.pooled_s, s);
+            try qsa.appendPooledWithQuant(fp.pooled, fp.pooled_q, fp.pooled_s, wide, s);
         } else {
             var kb4 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(kb4);
@@ -1005,7 +1040,7 @@ pub fn flushQsaPending(c: *const cfg_mod.Config, aw: *const FullAttnWeights, qsa
     for (qsa.pending_k[0..n_pend]) |*pk| cmm.freeArr(pk);
     qsa.pending_k_len = 0;
     qsa.pending_k_toks = 0;
-    try poolAndUpdateQsaTail(c, aw, qsa, cat_k, batch, s);
+    try poolAndUpdateQsaTail(c, aw, qsa, cat_k, batch, false, s);
 }
 
 /// Update per-layer QSA history and return top-k sorted block indices `[1, S, kb]` (int32)
@@ -1169,7 +1204,7 @@ pub fn qsaUpdateAndSelectWithStart(
     qsa.pending_k_len = 0;
     qsa.pending_k_toks = 0;
 
-    try poolAndUpdateQsaTail(c, aw, qsa, cat_k, batch, s);
+    try poolAndUpdateQsaTail(c, aw, qsa, cat_k, batch, seq_len > quant_reader_min_rows, s);
     qsa.hist_len = offset + seq_len;
 
     const kv = offset + seq_len;
@@ -1230,7 +1265,7 @@ pub fn qsaUpdateAndSelectWithStart(
 
     var pv = try qsa.pooledView(s);
     defer cmm.freeArr(&pv);
-    const pq_opt = if (batch == 1 and q_sel_len > 8 and qsaScoreI8Enabled()) try qsa.pooledQuantView(s) else null;
+    const pq_opt = if (batch == 1 and q_sel_len > quant_reader_min_rows and qsaScoreI8Enabled()) try qsa.pooledQuantView(s) else null;
     defer if (pq_opt) |pq| {
         _ = mlx.mlx_array_free(pq[0]);
         _ = mlx.mlx_array_free(pq[1]);
@@ -1238,17 +1273,17 @@ pub fn qsaUpdateAndSelectWithStart(
     const pq_arr: ?Array = if (pq_opt) |pq| pq[0] else null;
     const ps_arr: ?Array = if (pq_opt) |pq| pq[1] else null;
 
-    if (batch == 1 and q_sel_len > 8 and qsaScoreI8Enabled() and qsaScoreSelectFusedEnabled() and nb <= 8192) {
+    if (batch == 1 and q_sel_len > quant_reader_min_rows and qsaScoreI8Enabled() and qsaScoreSelectFusedEnabled() and nb <= 8192) {
         return try tnx.qsa.qsaScoreSelectFusedI8PreQuant(q_rope, pv, pq_arr, ps_arr, q_sel_offset, ratio, block_topk, s);
     }
     const env_chunk = qsaScoreChunkSize();
-    if (batch == 1 and q_sel_len > 8 and qsaScoreI8Enabled() and nb > 8192 and block_topk <= 512 and qsaScoreSelectSplitEnabled()) {
+    if (batch == 1 and q_sel_len > quant_reader_min_rows and qsaScoreI8Enabled() and nb > 8192 and block_topk <= 512 and qsaScoreSelectSplitEnabled()) {
         const sp_chunk: c_int = if (env_chunk > 0) env_chunk else 4096;
         return try tnx.qsa.qsaScoreSelectSplitI8PreQuant(q_rope, pv, pq_arr, ps_arr, q_sel_offset, ratio, block_topk, sp_chunk, s);
     }
     const auto_chunk: c_int = if (env_chunk > 0)
         env_chunk
-    else if (batch == 1 and q_sel_len > 8 and qsaScoreI8Enabled() and (@as(u64, @intCast(q_sel_len)) * @as(u64, @intCast(nb)) > 134_217_728 or nb > 8192)) blk_ac: {
+    else if (batch == 1 and q_sel_len > quant_reader_min_rows and qsaScoreI8Enabled() and (@as(u64, @intCast(q_sel_len)) * @as(u64, @intCast(nb)) > 134_217_728 or nb > 8192)) blk_ac: {
         const cap_rows: u64 = 134_217_728 / @max(@as(u64, 1), @as(u64, @intCast(nb)));
         const aligned: u64 = cap_rows & ~@as(u64, 255);
         break :blk_ac @max(@as(c_int, 512), @min(@min(q_sel_len, @as(c_int, 4096)), @as(c_int, @intCast(@min(aligned, 4096)))));
