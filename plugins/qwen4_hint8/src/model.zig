@@ -296,7 +296,9 @@ fn kickPreUnpackForLayer(
     pre_gu_i8: *Array,
     pre_split2: *h8m.PreUnpackSplit2,
 ) !void {
-    if ((async_unpack_mode == 6 or async_unpack_mode == 7) and h8m.h4lUnpackSplit2Enabled()) {
+    if (async_unpack_mode >= 8 and h8m.h4lUnpackSplit2Enabled()) {
+        pre_split2.* = try h8m.kickAttentionSplit2(c, h4, dep, async_unpack_mode);
+    } else if ((async_unpack_mode == 6 or async_unpack_mode == 7) and h8m.h4lUnpackSplit2Enabled()) {
         pre_split2.* = try h8m.kickHint4lUnpackSplit2WithDep(c, h4, dep, async_unpack_mode == 7);
     } else if (async_unpack_mode == 4) {
         pre_gu_i8.* = try h8m.kickHint4lUnpackGateUpWithDep(c, h4, dep);
@@ -644,7 +646,8 @@ pub fn forward(
             h = next_h;
         }
 
-        const async_unpack = h8m.canAsyncUnpackHint4l(c, &l.moe, batch, seq_len, s);
+        const async_unpack = h8m.unpackLayerEnabled(async_unpack_mode, l.attn == .full) and
+            h8m.canAsyncUnpackHint4l(c, &l.moe, batch, seq_len, s);
         var pre_gu_i8: Array = .{ .ctx = null };
         defer cmm.freeArr(&pre_gu_i8);
         var pre_split2: h8m.PreUnpackSplit2 = .{};
