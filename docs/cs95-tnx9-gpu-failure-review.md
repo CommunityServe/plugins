@@ -1,0 +1,25 @@
+# Review of the five GPU failures reported for CS95 / TNX9
+
+The reported full-suite failure is valid. The previous bugfix qualification used targeted GPU filters and did not establish that all105 GPU tests passed. Optimization work is paused while this gap is resolved. No production rollback or tolerance relaxation is justified by the evidence below.
+
+All five have pre-existing causes. The changed deterministic default additionally makes the slot-scatter fixture fail in a clean process; the old suite could already fail it through leaked environment state. None of the three reported numerical disagreements was introduced by these PRs.
+
+## Findings
+
+| Failure | Attribution and evidence | Correction/status |
+|---|---|---|
+| W13B slot-scatter refusal | The failing assertion is invalid `SLOT_F32=2`, not OT64. TNX9 changes the unset DET_I32 default from0 to2; deterministic scatter takes precedence. However, job257 proves old code already fails with ambient DET2 and passes with DET unset. Old h4l-slc-slice leaks DET2 before W13B. The PR additionally exposes the fixture in isolation; OT64 refusal still works. | Test explicitly scopes DET_I32=0. Job255 passes all three refusal cases and eight repeats, starting with ambient DET2. Serving default remains2. |
+| w17j DET5 HC fuse | Fixture allocates131072 hash entries, while the guard and Metal hash mask require524288. Guard predates TNX9 (aa85acf); fixture predates CS95. Bloom4096 was already correct. | Fixture now524288. Job255 exact parity passes M64/513, overflow0/1, injection0/1. No kernel change. |
+| QSA K-rope | Relevant Metal source is unchanged across TNX9. Old CS71ffb68b + TNX31aa2ca already fails against the report's stock3834a064 kit/MLX in job993; merged code fails identically in994. K31 retains MLX-style intermediate bf16 rounding; K26 uses a different rounding path. | Test K31 against the existing composed MLX reference at the unchanged1e-4 absolute/relative tolerance. Job256 passes. Production rounding is unchanged; the earlier K31 experiment regressed live output/acceptance. |
+| w17g2 batch2 | Job250 passes old/new in isolation with identical cosine0.9999999985. Job252 adds only PREGATHER=1 and both fail identically at0.9999847755. Earlier h4l-slc-slice leaves PREGATHER and six other environment values set. This selects MODE36 with a bf16 intermediate versus MODE37's f32 intermediate. | Explicitly select MODE36 and matching f32 intermediate; retain tolerance. Jobs254/256 pass with cosine1.0 and scale difference0, including hostile ambient path settings. Restore both tests' environment from owned copies. |
+| Wave5B inline stage1 | Old and merged code both produce exactly31 int8 and30 scale differences in all eight comparisons on the reported kit/MLX (jobs993/994). MODE36 and49 sections are unchanged across TNX9. MODE49 accumulates integer products across256 elements before scaling; MODE36 PIPE2 folds each64-element partial into f32. | MODE49 now folds each64-element partial in the same order. Job995 passes the unchanged exact q/scale comparisons and repeats for both tile-pair modes. MODE49 remains opt-in/default-off; MODE36 and serving defaults are unchanged. |
+
+## Scope and evidence
+
+- Main isolated branches: CS `review-cs95-gpu` at0ffd0893 and TNX `review-tnx9-gpu` at13e349fc. CS changes are test-only. TNX changes the QSA test reference, MODE49 accumulation order, and its source digest.
+- m1 `~/qwen4-work/cs95-gpu-review/`: jobs250,252,254 compare the batch2 test and its correction. Only a diagnostic print differs in the old/new source reproductions.
+- m1 `~/qwen4-work/cs95-fixtures12-review/`: jobs251 and255 reproduce/fix the two fixture failures. Job253 was a compile-only failure from an unavailable allocator helper;255 uses the existing compatible allocation pattern.
+- m2 review uses the exact reported stock3834a064 kit/MLX. Job993 completed both old-code failures;994 completed both merged-code failures.995 verifies the MODE49 correction. Preserve individual logs rather than treating the wrapper status as a test result.
+- The existing w17g2 contract checks cross-arm q cosine>=0.99999 and candidate scale repeat bits. The printed scale difference is diagnostic; it is not a general enforced cross-arm0ULP contract. The new exact results above describe the measured case.
+- Full combined validation passed on m1 in job258 at 2026-12-12 00:41 UTC: TNX, CS and mlx-free unit suites passed; the GPU suite reported 97 passed, 8 skipped, 0 failed (105 total). The run verified the stock3834 runtime libraries and all 2,310 source/runtime manifest entries. Evidence is under `~/qwen4-work/latency-prefill-audit/combined-gate-m1-20261212a/results/`.
+- The earlier m2 job996 was intentionally interrupted during migration and is incomplete, not a passing gate. Live qualification job259 was started but is being stopped as unnecessary for this correction scope: four fixes are test-only and the only arithmetic edit is the default-off MODE49 path, covered by unchanged exact parity tests and the full suite. No new live performance, KLD or task-accuracy result is claimed.
