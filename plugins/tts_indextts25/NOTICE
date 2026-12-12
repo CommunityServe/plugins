@@ -1,0 +1,53 @@
+tts_indextts25
+
+IndexTTS 2.5 model architecture: the IndexTTS authors (https://github.com/index-tts/index-tts),
+Apache-2.0.
+
+IndexTTS 2.5 weights are not Apache-2.0. The official weights (IndexTeam/IndexTTS-2.5, which the pack
+`vanch007/mlx-indextts2-2.5-8bit` converts) are under the bilibili Model Use License Agreement, shipped
+as the pack's LICENSE file, with its commercial thresholds, downstream notice obligations and use
+restrictions. This plugin loads those weights and grants no license to them.
+
+MLX conversion and reference runtime this plugin was ported against (weight names, quantization layout,
+request fields and defaults, the speaker cache format): vanch007/mlx-indextts2
+(https://github.com/vanch007/mlx-indextts2), MIT, Copyright (c) 2026 Didi, at commit
+a7666367b8551656a2029ad75f259cb5e4936b3b.
+
+BigVGAN vocoder: NVIDIA, MIT (https://github.com/NVIDIA/BigVGAN).
+
+Vocoder anti-aliased activation (`kernels/`): the two Metal kernels `bigvgan.zig` runs every Activation1d through
+on a Metal stream (the reference's ops on any other stream) are realAllenSong/indextts-mlx
+(https://github.com/realAllenSong/indextts-mlx), MIT (Copyright (c) 2026 Didi;
+Copyright (c) 2026 Zhiyuan Song, changes in indextts-mlx), at commit
+ae6ec24353270a18864d2e6686e90db6e82963fe: `mlx_indextts/models/alias_free_metal.py`, its `_UP_SOURCE` and
+`_DOWN_SOURCE`. Their vendored texts are listed with their digests in kernels/NOTICE; `python kernels/gen.py
+--checkout <indextts-mlx>` rewrites them.
+
+Reference-audio front end (`ref_fe/`): a port of baicai-1145/WIndexTTS
+(https://github.com/baicai-1145/WIndexTTS), Apache-2.0, at commit
+eafb98c1b2ba46f6a608f29d8831208b89047681: windextts_mlx/frontend.py, ops.py,
+models/w2v2_bert.py, models/campplus.py and models/length_regulator.py. Its vendored arrays
+(`ref_fe/tables/`, that checkout's windextts/data/*.npz) are listed with their digests in
+ref_fe/tables/NOTICE; `python ref_fe/tables/gen.py --checkout <WIndexTTS>` rewrites them.
+
+Text-to-emotion (`qwen3.zig`, `qwen_emo.zig`): the Qwen3 op sequence is an original Zig port of
+baicai-1145/WIndexTTS `windextts_mlx/models/qwen3.py`, Apache-2.0, at commit
+eafb98c1b2ba46f6a608f29d8831208b89047681. The chat prompt, the emotion-output parse with its final total
+normalization, the request triggers and their exclusivity are ported from vanch007/mlx-indextts2 (MIT, the commit
+cited above): `src/mlx_indextts/qwen_emotion.py`, `runtime.py` and `generate_v25.py`.
+
+Plugin SDK excerpts (`vendored/`): mlx-serve (https://github.com/ddalcu/mlx-serve), MIT, Copyright (c) 2026
+David Dalcu, at commit 4fb09fe85b4a4b7950277dd1fc81b9ccfce70f29, kit 26.11.4. Each file is a verbatim excerpt of
+the kit file named below, with its imports rewritten to official `mlx_serve` exports, and records that source
+file's sha256 in its header:
+
+- `vendored/bill.zig`: `src/sdk/media/bill.zig`, sha256 69cad131be2a1f45b6294afe23b44bfa635cfbf541ecb2f61a176add281d43ea
+- `vendored/config_fields.zig`: `src/sdk/media/config_fields.zig`, sha256 862bd2e8fdf960c33c7de31592e2a05bf42ba9e10e9a402fdc1af862a77d96eb
+- `vendored/job.zig`: `src/sdk/media/job.zig`, sha256 f789efae8c77abe0e8d44fbc5ce5183b058cec07f87e99d8cfc1d91953b415c8
+- `vendored/pack_claims.zig`: `src/sdk/media/pack_claims.zig`, sha256 4e1f6e6ebf5b9ec3f03f61654adeb3266cde411aff81279907fa18335e7a7252
+
+The `Progress` struct and `progressOf`, `report` and `boundary` in `plugin.zig` are adapted from
+`src/sdk/media/job.zig` and `src/sdk/media/progress.zig` at that commit. `vendored/sync.sh` regenerates the
+excerpts; `vendored/sync.sh --check` confirms the kit ships none of those files.
+
+Plugin source: this repository, same license as the repository.

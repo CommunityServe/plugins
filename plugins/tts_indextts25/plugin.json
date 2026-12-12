@@ -1,0 +1,19 @@
+{
+  "name": "tts_indextts25",
+  "title": "IndexTTS 2.5 - Text to Speech",
+  "kind": "media",
+  "version": "0.1.0",
+  "summary": "IndexTTS 2.5 speech on /v1/audio/speech: zero-shot voice cloning from a base64 reference, optional Qwen text-to-emotion, GPT autoregressive mel codes, CFM diffusion + BigVGAN vocoder; 8-bit pack.",
+  "models": [
+    "vanch007/mlx-indextts2-2.5-8bit"
+  ],
+  "requires_mlx_serve": ">=26.11.4",
+  "fixture": "kit",
+  "test_step": "mlx-free-test",
+  "maintainers": [
+    "tsminhuang"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/index-tts/index-tts",
+  "icon": "icon.png"
+}
