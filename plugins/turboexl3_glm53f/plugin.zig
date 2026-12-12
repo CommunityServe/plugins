@@ -11,7 +11,15 @@ const t3 = @import("turboexl3");
 const tkit = @import("turboexl3_kit");
 const stream = @import("mlx_stream");
 const glm5n = stream.glm5n_source;
-const shims = @import("src/host_shims.zig");
+/// The server's MLX shims by name (src/host_shims.zig), on a kit whose expert streamer still calls them by name
+/// (mlx-serve before #1481, whose `streamed.expert.event` has `abi_version`). A kit with #1481 reaches the host table
+/// itself, so there the load only checks the server handed it one.
+const shims = if (@hasDecl(kit.streamed.expert.event, "abi_version")) @import("src/host_shims.zig") else struct {
+    fn install(raw: ?*const anyopaque) bool {
+        _ = kit.host.Host.of(raw) catch return false;
+        return true;
+    }
+};
 const mtp_bank = @import("src/mtp_bank.zig");
 const bank_rows = @import("src/bank_rows.zig");
 const bank_layers = @import("src/bank_layers.zig");
@@ -92,6 +100,8 @@ fn open(ctx: *abi.LoadCtx) callconv(.c) Verdict {
     if (!shims.install(ctx.host)) return Verdict.refuse(.unsupported, "turboexl3_glm53f: the server's host table is older than this plugin's kit");
     tkit.bind(h.t);
     log.use(h);
+    // The bank's kernels (the launch cache) and the in-place combine's GPU addresses, through the server's table.
+    stream.sdk.host.use(h);
     if (!tkit.nax.available()) return no_nax;
     configure(.{ .ctx = ctx.stream.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;

@@ -18,7 +18,8 @@
 //! expert (config.zig refuses `n_shared_experts`), so there is no shared term.
 const std = @import("std");
 const env = @import("mlx_host").env;
-const mlx = @import("sdk").mlx;
+const sdk = @import("sdk");
+const mlx = sdk.mlx;
 /// MLX custom kernels through the plugin's launch cache (sdk_ext/metal_launch.zig).
 const mtl = @import("../sdk_ext/metal_launch.zig");
 const ops = @import("../ops.zig");
@@ -104,10 +105,6 @@ fn tableText(comptime text: []const u8) [:0]const u8 {
 /// The table form's buffers: the sources' GPU addresses, then the text's own.
 const inplace_input_names = [_][*:0]const u8{ "tbl", "loc", "w" };
 
-/// P7 `inplace` (csrc/mimo_gpu_address.inc): each evaluated source's GPU address (its MTLBuffer's plus its offset).
-extern fn mimo_gpu_addresses(arrs: [*]const T, n: usize, out: [*]u64) c_int;
-extern fn dsv41_alloc_last_error() [*:0]const u8;
-
 const input_names = blk: {
     var names: [sources + 2][*:0]const u8 = undefined;
     for (0..sources) |i| names[i] = std.fmt.comptimePrint("s{d}", .{i});
@@ -159,9 +156,12 @@ pub const Kernel = struct {
     /// output is evaluated (`Source.forward`: `releaseParts` after it).
     pub fn callInplace(self: *const Kernel, g: *ops.MlxOps, outs: []const T, loc: T, weights: T, nt: u32) !T {
         std.debug.assert(outs.len > 0 and outs.len <= inplace_sources);
+        // Each evaluated source's GPU address (its MTLBuffer's plus its offset), from the server's `buffer_addresses`.
         var addr: [inplace_sources]u64 = undefined;
-        if (mimo_gpu_addresses(outs.ptr, outs.len, &addr) != 0) {
-            std.log.err("MiMo prefill_combine=inplace: {s}", .{dsv41_alloc_last_error()});
+        const hg = sdk.host.gpu() orelse return error.MimoPrefillCombineNoHost;
+        const v = hg.buffer_addresses(hg.ctx, @ptrCast(outs.ptr), outs.len, &addr);
+        if (!v.isOk()) {
+            std.log.err("MiMo prefill_combine=inplace: buffer_addresses: {s}", .{v.why.slice()});
             return error.MimoPrefillCombineSource;
         }
         const table = paddedTable(&addr, outs.len);

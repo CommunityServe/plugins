@@ -17,14 +17,15 @@ pub fn build(b: *std.Build) void {
     const steel = kit.import_table.get("mlx_steel_sources").?;
     const dep = b.dependency("turboexl3", .{ .target = target, .optimize = optimize });
 
-    // GLM-5.3-Flash's EXL3 bank over the kit's expert stream and its own `sdk`: MLX's event, alloc and address shims are
-    // this plugin's, over the host's GPU table (src/host_shims.zig).
+    // GLM-5.3-Flash's EXL3 bank over the kit's expert stream and its own `sdk`: MLX's internals (the launch cache, GPU
+    // addresses) come through the host table the plugin keeps at its load (src/streamed/sdk/host.zig; on a kit before
+    // mlx-serve #1481, the kit's stream names its shims, src/host_shims.zig).
     const ssdk = b.createModule(.{
         .root_source_file = b.path("src/streamed/sdk/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "mlx_host", .module = root }},
+        .imports = &.{ .{ .name = "mlx_host", .module = root }, .{ .name = "mlx_serve", .module = kit } },
     });
     const stream = b.createModule(.{
         .root_source_file = b.path("src/mlx_stream.zig"),

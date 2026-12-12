@@ -30,6 +30,7 @@ DECLS_DEBT = {
     "plugins/minimax_m3/overlay/mlx_serve/mlx/ffi.zig",
     "plugins/minimax_m3/overlay/mlx_serve/plugins/minimax_m3/q8_cache.zig",
     "plugins/turboexl3_glm53f/src/host_shims.zig",
+    "plugins/turboexl3_glm53f/src/streamed/sdk_ext/metal_launch.zig",
     "plugins/turboexl3_ling/src/host_shims.zig",
 }
 EXTERN_FN = re.compile(r'\bextern\b(?:\s+"[^"]*")?\s+fn\s+(_?mlx_\w+)')
