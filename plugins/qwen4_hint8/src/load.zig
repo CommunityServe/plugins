@@ -991,14 +991,22 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     if (dflash2_w) |*dw| gpu_bytes += dw.residentBytes();
 
     const resident_raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |p| std.mem.span(p) else null;
-    const resident_mode = try ple_table.parseResidentMode(resident_raw);
+    const resident = try ple_table.resolveResidentMode(resident_raw);
+    const resident_mode = resident.mode;
+    // "(default)" or "(MLX_SERVE_QWEN4_NGRAM_RESIDENT=<value>)": where the mode came from.
+    const mode_src: [2][]const u8 = if (resident.from_env) .{ "MLX_SERVE_QWEN4_NGRAM_RESIDENT=", resident_raw.? } else .{ "default", "" };
     const total_ram = ple_table.totalRamBytes();
     const ple_gib = @as(f64, @floatFromInt(table.payload_bytes)) / (1024.0 * 1024.0 * 1024.0);
     if (resident_mode == .off) {
-        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB) reads from disk per lookup (MLX_SERVE_QWEN4_NGRAM_RESIDENT=0)\n", .{ple_gib});
+        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}), rows read from disk per lookup\n", .{
+            ple_gib, resident_mode.label(), mode_src[0], mode_src[1],
+        });
     } else if (!ple_table.residentFits(gpu_bytes, table.payload_bytes, total_ram)) {
-        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB) reads from disk per lookup (beside {d:.2} GiB weights / {d:.2} GiB RAM)\n", .{
+        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}) does not fit beside {d:.2} GiB weights / {d:.2} GiB RAM, rows read from disk per lookup\n", .{
             ple_gib,
+            resident_mode.label(),
+            mode_src[0],
+            mode_src[1],
             @as(f64, @floatFromInt(gpu_bytes)) / (1024.0 * 1024.0 * 1024.0),
             @as(f64, @floatFromInt(total_ram)) / (1024.0 * 1024.0 * 1024.0),
         });
@@ -1010,10 +1018,12 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
             var ts1: std.c.timespec = undefined;
             _ = std.c.clock_gettime(.MONOTONIC, &ts1);
             const t1_ms = @as(i64, @intCast(ts1.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts1.nsec)), 1_000_000);
-            log.info("[qwen4_hint8] PLE n-gram table held in memory: {d:.2} GiB read in {d} ms{s}\n", .{
+            log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}), held in memory, read in {d} ms\n", .{
                 ple_gib,
+                resident_mode.label(),
+                mode_src[0],
+                mode_src[1],
                 @max(@as(i64, 0), t1_ms - t0_ms),
-                if (resident_mode == .wired) ", wired" else "",
             });
         } else |err| {
             log.warn("[qwen4_hint8] PLE n-gram table hold failed ({s}); reading from disk per lookup\n", .{@errorName(err)});
