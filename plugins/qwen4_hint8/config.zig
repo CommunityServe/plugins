@@ -8,6 +8,7 @@ const abi = kit.abi.plugin;
 const sdk = kit.sdk;
 const generation = kit.generation;
 const env_file = @import("src/env_file.zig");
+const ple_table = @import("src/ple_table.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_moe", "qwen4_moe_text" };
 
@@ -257,6 +258,8 @@ pub const Config = struct {
     norm_convention: NormConvention = .delta,
     hint8: Hint8QuantMeta = .{},
     embedded_ngram: bool = false,
+    /// The PLE n-gram table's row format: BF16 unless the pack carries a `ple_ngram_quant` marker.
+    ple_ngram_format: ple_table.RowFormat = .bf16,
 
     pub fn isLinearLayer(self: *const Config, layer_idx: u32) bool {
         if (self.has_explicit_layer_types and layer_idx < self.layer_is_global.len) {
@@ -317,6 +320,7 @@ pub const ParseError = error{
     Unsupported,
     UnsupportedHint8Config,
     UnsupportedHint4lFormat,
+    UnsupportedPleNgramFormat,
     InvalidNormConvention,
     InvalidPleLayer,
     OutOfMemory,
@@ -337,6 +341,38 @@ fn checkHint4lFormat(obj: std.json.ObjectMap, key: []const u8, allowed: []const 
     }
     kit.log.err("qwen4_hint8: hint4l_quant.{s} \"{s}\" is not a format this plugin decodes (docs/FORMATS.md section 1)\n", .{ key, v.string });
     return error.UnsupportedHint4lFormat;
+}
+
+/// The `ple_ngram_quant` marker (TurboNAX tools/quantize/quantize_ple_ngram.py) of the one quantized n-gram table this
+/// loader decodes, L4G16-B128F. Any other value of a field below is refused by name: the loader would read the rows wrong.
+fn parsePleNgramQuant(v: std.json.Value) ParseError!ple_table.RowFormat {
+    if (v != .object) return error.InvalidConfigField;
+    const strings = [_][2][]const u8{ .{ "format", "L4G16-B128F" }, .{ "lut", "HINT4_LUT_G16" }, .{ "rotation", "none" } };
+    for (strings) |kv| {
+        const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
+        if (got != .string or !std.mem.eql(u8, got.string, kv[1])) {
+            kit.log.err("qwen4_hint8: ple_ngram_quant.{s} is not \"{s}\", the n-gram table format this plugin decodes\n", .{ kv[0], kv[1] });
+            return error.UnsupportedPleNgramFormat;
+        }
+    }
+    const ints = [_]struct { []const u8, u64 }{
+        .{ "row_width", ple_table.RowFormat.hint4l_row_width },
+        .{ "row_bytes", ple_table.RowFormat.hint4l_row_bytes },
+    };
+    for (ints) |kv| {
+        const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
+        if (try u64Of(got) != kv[1]) {
+            kit.log.err("qwen4_hint8: ple_ngram_quant.{s} is not {d}\n", .{ kv[0], kv[1] });
+            return error.UnsupportedPleNgramFormat;
+        }
+    }
+    const want_sha = ple_table.hint4lLutSha256Hex();
+    const sha = field(v.object, "lut_sha256") orelse return error.UnsupportedPleNgramFormat;
+    if (sha != .string or !std.mem.eql(u8, sha.string, &want_sha)) {
+        kit.log.err("qwen4_hint8: ple_ngram_quant.lut_sha256 is not {s}, the HINT4_LUT_G16 this plugin decodes with\n", .{&want_sha});
+        return error.UnsupportedPleNgramFormat;
+    }
+    return .hint4l_g16_b128f;
 }
 
 fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
@@ -505,10 +541,18 @@ pub fn parseJson(c: *Config, root: std.json.ObjectMap) ParseError!void {
         if (c.hint8.block_size != 256 or c.hint8.hadamard != 256) return error.UnsupportedHint8Config;
     }
 
+    if (field(root, "ple_ngram_quant")) |pq| c.ple_ngram_format = try parsePleNgramQuant(pq);
+
     if (c.num_hidden_layers == 0 or c.num_hidden_layers > 128) return error.InvalidConfigField;
     if (c.hidden_size == 0 or c.head_dim == 0 or c.num_attention_heads == 0 or c.num_key_value_heads == 0) return error.InvalidConfigField;
     if (c.ngram_size < 2 or c.ngram_size > max_ngram_size) return error.InvalidConfigField;
     if (c.heads_per_ngram == 0 or (c.ngram_size - 1) * c.heads_per_ngram > max_heads) return error.InvalidConfigField;
+    if (c.ple_ngram_format == .hint4l_g16_b128f and
+        c.ple_embed_dim != (c.ngram_size - 1) * c.heads_per_ngram * ple_table.RowFormat.hint4l_row_width)
+    {
+        kit.log.err("qwen4_hint8: a HINT4L n-gram table needs ple_embed_dim = heads x 128, got {d}\n", .{c.ple_embed_dim});
+        return error.UnsupportedPleNgramFormat;
+    }
 }
 
 const gpa = std.heap.c_allocator;
@@ -710,6 +754,51 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
         const p = facts(&c);
         try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
         try std.testing.expectEqual(case.block, p.spec.native_block);
+    }
+}
+
+test "qwen4_hint8: ple_ngram_quant selects the HINT4L n-gram table and refuses by name any other table format" {
+    const head =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ple_embed_dim":
+    ;
+    const mid =
+        \\,"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}
+    ;
+    const sha = ple_table.hint4lLutSha256Hex();
+    // The digest of the 256 table bytes, as TurboNAX's quantizer records it (hashlib.sha256(HINT4_LUT_G16.tobytes())).
+    try std.testing.expectEqualStrings("3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444", &sha);
+    const Case = struct { dim: []const u8, marker: []const u8, want: ParseError!ple_table.RowFormat };
+    const good = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\",\"rounding\":\"gptq\"}";
+    const cases = [_]Case{
+        .{ .dim = "2048", .marker = "", .want = .bf16 },
+        .{ .dim = "2048", .marker = good, .want = .hint4l_g16_b128f },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-H256-B256F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"h128\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":70,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"00\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "7", .want = error.InvalidConfigField },
+        // 16 heads x 128 values must be the embedding width.
+        .{ .dim = "1024", .marker = good, .want = error.UnsupportedPleNgramFormat },
+    };
+    for (cases) |k| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.dim, mid, if (k.marker.len > 0) ",\"ple_ngram_quant\":" else "", k.marker, "}" });
+        defer std.testing.allocator.free(json);
+        var c: Config = .{};
+        if (k.want) |fmt| {
+            try parseInto(&c, null, json, true);
+            try std.testing.expectEqual(fmt, c.ple_ngram_format);
+        } else |err| {
+            try std.testing.expectError(err, parseInto(&c, null, json, true));
+        }
     }
 }
 

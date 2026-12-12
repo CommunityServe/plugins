@@ -298,7 +298,7 @@ pub fn startFastGatherAsync(
     const pool = try table.ensurePlePool();
     const prev = prevOf(state, hash.eos);
     const ctx_len: usize = hash.ngram_size - 1;
-    return try pool.submitAsync(table.held, hash, prev[0..ctx_len], ids, table.dim, do_timing);
+    return try pool.submitAsync(table.held, hash, prev[0..ctx_len], ids, table.dim, table.format, do_timing);
 }
 
 /// Advance `state.prev` after a fast async gather has completed.

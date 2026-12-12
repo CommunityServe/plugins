@@ -88,10 +88,12 @@ pub fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
 
 pub fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
     const c = cfg_mod.of(p);
-    _ = c;
-    // Exclude ~41 GB embedded PLE table and vision tower if engine passes total safetensors size:
-    // use conservative GPU-resident budget so host memory planner sees actual GPU footprint (~35-72 GB).
-    const cap_ple_vis: u64 = 44 * 1024 * 1024 * 1024;
+    // Leave the vision tower and the PLE n-gram table out of the total safetensors size, so the host memory planner sees
+    // the GPU footprint (~35-72 GB) plus the table when it is held in memory (ple_table.nonResidentPackBytes).
+    const raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |v| std.mem.span(v) else null;
+    const mode = (ple_table.resolveResidentMode(raw, c.ple_ngram_format) catch ple_table.ResidentSetting{ .mode = .off, .from_env = true }).mode;
+    const rows: u64 = if (ple_table.NgramHash.init(c.vocab_size, c.ngram_size, c.heads_per_ngram, c.ngram_vocab_base, c.ngram_vocab_divisor, c.ngram_seed, 0, c.ngram_eos)) |h| h.total_rows else |_| 0;
+    const cap_ple_vis = ple_table.nonResidentPackBytes(c.ple_ngram_format, mode, rows);
     out.* = if (shards > cap_ple_vis) shards - cap_ple_vis else shards;
     return .ok;
 }

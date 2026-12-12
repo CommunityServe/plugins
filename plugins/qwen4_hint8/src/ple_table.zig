@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const tnx = @import("turbonax");
 
 const c = struct {
     extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
@@ -23,6 +24,95 @@ const PRIME_1: u64 = 10007;
 
 pub const MAX_HEADS: usize = 32;
 pub const MAX_NGRAM_SIZE: usize = 8;
+
+/// How the table stores one row: the one owner of a stored row's size and of its decode to BF16. The pack's
+/// `ple_ngram_quant` marker picks it (config.zig); `EmbeddedBf16Table.open` checks the tensors against it.
+pub const RowFormat = enum {
+    /// The checkpoint's own table: `dim` BF16 values, `dim * 2` bytes.
+    bf16,
+    /// L4G16-B128F (TurboNAX tools/quantize/quantize_ple_ngram.py): 128 values in 72 bytes. Bytes 0..63 hold the 4-bit
+    /// codes (value k in byte k / 2, even k in the low nibble), bytes 64..67 a little-endian u32 whose nibble g picks the
+    /// HINT4_LUT_G16 row of values 16g..16g+15, bytes 68..71 the f32 scale s. Value k = bf16_rne(s * LUT[row][code]).
+    hint4l_g16_b128f,
+
+    pub const hint4l_row_width: u32 = 128;
+    pub const hint4l_row_bytes: usize = 72;
+
+    pub fn label(self: RowFormat) []const u8 {
+        return switch (self) {
+            .bf16 => "BF16",
+            .hint4l_g16_b128f => "HINT4L L4G16-B128F",
+        };
+    }
+
+    /// The safetensors dtype of the stored shard tensors.
+    pub fn dtype(self: RowFormat) []const u8 {
+        return switch (self) {
+            .bf16 => "BF16",
+            .hint4l_g16_b128f => "U8",
+        };
+    }
+
+    /// Decoded values per row for a stored tensor of shape [rows, `shape1`], or null when the shape is not this format's.
+    pub fn dimOf(self: RowFormat, shape1: u64) ?u32 {
+        return switch (self) {
+            .bf16 => if (shape1 == 0 or shape1 > 1 << 16) null else @as(u32, @intCast(shape1)),
+            .hint4l_g16_b128f => if (shape1 == hint4l_row_bytes) hint4l_row_width else null,
+        };
+    }
+
+    /// Stored bytes of one row of `dim` decoded values.
+    pub fn rowBytes(self: RowFormat, dim: u32) usize {
+        return switch (self) {
+            .bf16 => @as(usize, dim) * 2,
+            .hint4l_g16_b128f => hint4l_row_bytes,
+        };
+    }
+
+    /// Decode one stored row `src` (`rowBytes` bytes) into `dst` (`dim` BF16 values).
+    pub inline fn decodeRow(self: RowFormat, src: []const u8, dst: []u16) void {
+        switch (self) {
+            .bf16 => @memcpy(std.mem.sliceAsBytes(dst), src),
+            .hint4l_g16_b128f => decodeHint4lRow(src[0..hint4l_row_bytes], dst[0..hint4l_row_width]),
+        }
+    }
+};
+
+/// sha256 (hex) of the 256 bytes of HINT4_LUT_G16 as the decoder reads it; a HINT4L table's marker names the table it was
+/// rounded against by the same digest (`lut_sha256`), so a pack made against another table is refused.
+pub fn hint4lLutSha256Hex() [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&tnx.hint4l.moe.HINT4_LUT_G16), &digest, .{});
+    const hex = "0123456789abcdef";
+    var out: [64]u8 = undefined;
+    for (digest, 0..) |byte, i| {
+        out[2 * i] = hex[byte >> 4];
+        out[2 * i + 1] = hex[byte & 15];
+    }
+    return out;
+}
+
+/// IEEE f32 -> bf16, round to nearest even (TurboNAX formats/common.py bf16_round).
+pub inline fn bf16Rne(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    return @intCast((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+}
+
+fn decodeHint4lRow(src: *const [72]u8, dst: *[128]u16) void {
+    const lut = &tnx.hint4l.moe.HINT4_LUT_G16;
+    const sel = std.mem.readInt(u32, src[64..68], .little);
+    const scale: f32 = @bitCast(std.mem.readInt(u32, src[68..72], .little));
+    for (0..8) |g| {
+        const row = &lut[(sel >> @intCast(4 * g)) & 15];
+        var vals: [16]u16 = undefined;
+        for (0..16) |c_i| vals[c_i] = bf16Rne(scale * @as(f32, @floatFromInt(row[c_i])));
+        for (0..8) |b_i| {
+            const byte = src[g * 8 + b_i];
+            dst[g * 16 + 2 * b_i] = vals[byte & 15];
+            dst[g * 16 + 2 * b_i + 1] = vals[byte >> 4];
+        }
+    }
+}
 
 var g_ple_workers: std.atomic.Value(u8) = .init(0); // 0=unset
 var g_ple_fast_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
@@ -440,6 +530,7 @@ const OffloadPool = struct {
         rows_total: u64,
         dim: usize,
         row_bytes: usize,
+        format: RowFormat,
         pairs: []const RowPosPair,
         miss_buf: []u8,
         out_u16: []u16,
@@ -524,8 +615,7 @@ const OffloadPool = struct {
                     @memcpy(dst_row, src);
                 }
                 for (job.pairs[item.run_start..item.run_end]) |pr| {
-                    const dst_bytes = std.mem.sliceAsBytes(job.out_u16[@as(usize, pr.pos) * job.dim ..][0..job.dim]);
-                    @memcpy(dst_bytes, dst_row);
+                    job.format.decodeRow(dst_row, job.out_u16[@as(usize, pr.pos) * job.dim ..][0..job.dim]);
                 }
             }
         }
@@ -569,6 +659,7 @@ const OffloadPool = struct {
         rows_total: u64,
         dim: usize,
         row_bytes: usize,
+        format: RowFormat,
         pairs: []const RowPosPair,
         miss_buf: []u8,
         out_u16: []u16,
@@ -583,6 +674,7 @@ const OffloadPool = struct {
             .rows_total = rows_total,
             .dim = dim,
             .row_bytes = row_bytes,
+            .format = format,
             .pairs = pairs,
             .miss_buf = miss_buf,
             .out_u16 = out_u16,
@@ -637,10 +729,9 @@ const OffloadState = struct {
     coalesced: std.atomic.Value(u64) = .init(0),
     disk_reads: std.atomic.Value(u64) = .init(0),
 
-    fn init(allocator: std.mem.Allocator, rows_total: u64, dim: u32, cache_mb: u32, io_threads: usize) !*OffloadState {
+    fn init(allocator: std.mem.Allocator, rows_total: u64, row_bytes: usize, cache_mb: u32, io_threads: usize) !*OffloadState {
         const st = try allocator.create(OffloadState);
         errdefer allocator.destroy(st);
-        const row_bytes: usize = @as(usize, dim) * 2;
         const req_budget: u64 = @as(u64, cache_mb) * 1024 * 1024;
         const max_useful_budget: u64 = rows_total *| (@as(u64, row_bytes) + OffloadLru.OVERHEAD);
         const budget: u64 = @min(req_budget, max_useful_budget);
@@ -703,12 +794,17 @@ pub const ResidentSetting = struct {
     from_env: bool,
 };
 
-/// The one owner of the PLE n-gram table's placement. `raw` is `MLX_SERVE_QWEN4_NGRAM_RESIDENT`, null when unset.
-/// Unset or empty: the default, `off` (the table stays on disk and only the offload cache is held in memory).
-/// `1` or `auto`: resident; `wired`: resident and mlock'd; `0` or `off`: off. Any other value refuses the load.
-pub fn resolveResidentMode(raw: ?[]const u8) !ResidentSetting {
+/// The one owner of the PLE n-gram table's placement. `raw` is `MLX_SERVE_QWEN4_NGRAM_RESIDENT`, null when unset;
+/// `format` is the table's row format. Unset or empty: the format's default. A BF16 table (41 GB) stays on disk and only
+/// the offload cache is held in memory (`off`); a HINT4L table (11.5 GB, the size of stock's in-memory 4-bit table) is
+/// held resident (`auto`). `1` or `auto`: resident; `wired`: resident and mlock'd; `0` or `off`: off. Any other value
+/// refuses the load.
+pub fn resolveResidentMode(raw: ?[]const u8, format: RowFormat) !ResidentSetting {
     const val = raw orelse "";
-    if (val.len == 0) return .{ .mode = .off, .from_env = false };
+    if (val.len == 0) return .{ .mode = switch (format) {
+        .bf16 => .off,
+        .hint4l_g16_b128f => .auto,
+    }, .from_env = false };
     const mode: ResidentMode = if (std.mem.eql(u8, val, "auto") or std.mem.eql(u8, val, "1"))
         .auto
     else if (std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "off"))
@@ -718,6 +814,22 @@ pub fn resolveResidentMode(raw: ?[]const u8) !ResidentSetting {
     else
         return error.InvalidNgramResidentSetting;
     return .{ .mode = mode, .from_env = true };
+}
+
+/// The bytes of a pack's safetensors that `residentBytes` (serve.zig) leaves out of the resident weights: the vision
+/// tower, and the n-gram table unless it is held in memory. A BF16 table keeps the earlier fixed 44 GiB (its 40.96 GB
+/// plus the vision tower) whatever the mode. A HINT4L table leaves out the same vision share, plus the table itself only
+/// when it stays on disk (`off`); held resident (its default), it is part of what the planner must see.
+pub fn nonResidentPackBytes(format: RowFormat, mode: ResidentMode, table_rows: u64) u64 {
+    const bf16_table_and_vision: u64 = 44 * 1024 * 1024 * 1024;
+    return switch (format) {
+        .bf16 => bf16_table_and_vision,
+        .hint4l_g16_b128f => blk: {
+            const vision = bf16_table_and_vision -| table_rows *| RowFormat.bf16.rowBytes(RowFormat.hint4l_row_width);
+            const table = table_rows *| RowFormat.hint4l_row_bytes;
+            break :blk vision + if (mode == .off) table else 0;
+        },
+    };
 }
 
 pub fn residentFits(other_bytes: u64, table_bytes: u64, total_ram: u64) bool {
@@ -846,6 +958,7 @@ pub const PleGatherPool = struct {
         out_u16: []u16,
         dim: usize,
         row_bytes: usize,
+        format: RowFormat,
         ctx_len: usize,
         worker_count: usize,
         gather_ns: i64 = 0,
@@ -958,11 +1071,18 @@ pub const PleGatherPool = struct {
             @prefetch(held_ptr + off, .{ .rw = .read, .locality = 0, .cache = .data });
             if (rb > 128) {
                 @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data });
+            } else {
+                // A short (HINT4L) row may cross into the next cache line.
+                @prefetch(held_ptr + off + rb - 1, .{ .rw = .read, .locality = 0, .cache = .data });
             }
         }
     }
 
-    inline fn copyTokenRows(held_ptr: [*]const u8, rb: usize, dim_u: usize, offs: []const usize, dst_tok_u16: []u16) void {
+    inline fn copyTokenRows(held_ptr: [*]const u8, rb: usize, dim_u: usize, format: RowFormat, offs: []const usize, dst_tok_u16: []u16) void {
+        if (format != .bf16) {
+            for (offs, 0..) |src_off, hh| format.decodeRow(held_ptr[src_off .. src_off + rb], dst_tok_u16[hh * dim_u ..][0..dim_u]);
+            return;
+        }
         const V8 = @Vector(8, u16);
         const can_vec16 = (dim_u >= 8 and (dim_u & 7) == 0 and (rb & 15) == 0 and
             (@intFromPtr(dst_tok_u16.ptr) & 15) == 0 and (@intFromPtr(held_ptr) & 15) == 0);
@@ -1016,7 +1136,7 @@ pub const PleGatherPool = struct {
             const slot_i = (tok_i - lo) & (PREF_DIST - 1);
             const offs = ring[slot_i][0..nh_u];
             const base_dst = tok_i * nh_u * dim_u;
-            copyTokenRows(held_ptr, rb, dim_u, offs, job.out_u16[base_dst .. base_dst + nh_u * dim_u]);
+            copyTokenRows(held_ptr, rb, dim_u, job.format, offs, job.out_u16[base_dst .. base_dst + nh_u * dim_u]);
             const nxt_tok = tok_i + PREF_DIST;
             if (nxt_tok < hi) {
                 computeTokRowsLocal(job, nxt_tok, &last_eos, ring[slot_i][0..nh_u]);
@@ -1063,6 +1183,7 @@ pub const PleGatherPool = struct {
         ids: []const u32,
         out_u16: []u16,
         dim: usize,
+        format: RowFormat,
     ) void {
         if (ids.len == 0) return;
         _ = std.c.pthread_mutex_lock(&self.exec_mu);
@@ -1078,7 +1199,8 @@ pub const PleGatherPool = struct {
             .ids = ids,
             .out_u16 = out_u16,
             .dim = dim,
-            .row_bytes = dim * 2,
+            .row_bytes = format.rowBytes(@intCast(dim)),
+            .format = format,
             .ctx_len = hash.ngram_size - 1,
             .worker_count = nw,
         };
@@ -1160,6 +1282,7 @@ pub const PleGatherPool = struct {
         prev: []const u32,
         ids: []const u32,
         dim: u32,
+        format: RowFormat,
         do_timing: bool,
     ) !AsyncHandle {
         const nh: usize = hash.n_heads;
@@ -1188,7 +1311,8 @@ pub const PleGatherPool = struct {
             .ids = ids,
             .out_u16 = out_u16,
             .dim = dim,
-            .row_bytes = @as(usize, dim) * 2,
+            .row_bytes = format.rowBytes(dim),
+            .format = format,
             .ctx_len = hash.ngram_size - 1,
             .worker_count = nw,
         };
@@ -1232,7 +1356,8 @@ pub const PleGatherPool = struct {
     }
 };
 
-/// Embedded BF16 n-gram table split across `split_ngram_parts` safetensors shard tensors.
+/// Embedded n-gram table split across `split_ngram_parts` safetensors shard tensors. Rows are stored in `format` (BF16,
+/// or HINT4L L4G16-B128F) and every reader returns them decoded to BF16, `dim` values per row.
 pub const EmbeddedBf16Table = struct {
     allocator: std.mem.Allocator,
     files: []MappedFile,
@@ -1240,13 +1365,20 @@ pub const EmbeddedBf16Table = struct {
     rows: u64,
     dim: u32,
     payload_bytes: u64,
+    format: RowFormat = .bf16,
     held: []align(std.heap.page_size_min) u8 = &.{},
     held_wired: bool = false,
     held_superpage: bool = false,
     offload: std.atomic.Value(?*OffloadState) = .init(null),
     ple_pool: std.atomic.Value(?*PleGatherPool) = .init(null),
 
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, layer_idx: u32, num_shards: u32) !EmbeddedBf16Table {
+    /// Stored bytes of one row (`format.rowBytes(dim)`).
+    pub fn rowBytes(self: *const EmbeddedBf16Table) usize {
+        return self.format.rowBytes(self.dim);
+    }
+
+    /// Open the shard tensors of `layer_idx`, each [rows, d] in `format`'s dtype and row shape (a named error otherwise).
+    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, layer_idx: u32, num_shards: u32, format: RowFormat) !EmbeddedBf16Table {
         if (num_shards == 0 or num_shards > 1024) return error.InvalidEmbeddedPleShards;
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
@@ -1336,15 +1468,17 @@ pub const EmbeddedBf16Table = struct {
             const tv = obj.get(tname) orelse return error.MissingEmbeddedPleTensor;
             if (tv != .object) return error.InvalidSafetensorsFile;
             const dt = tv.object.get("dtype") orelse return error.InvalidSafetensorsFile;
-            if (dt != .string or !std.mem.eql(u8, dt.string, "BF16")) return error.UnsupportedPleDtype;
+            if (dt != .string or !std.mem.eql(u8, dt.string, format.dtype())) return error.UnsupportedPleDtype;
             const sh = tv.object.get("shape") orelse return error.InvalidSafetensorsFile;
             const offs = tv.object.get("data_offsets") orelse return error.InvalidSafetensorsFile;
             if (sh != .array or sh.array.items.len != 2 or offs != .array or offs.array.items.len != 2) return error.InvalidSafetensorsFile;
+            if (sh.array.items[0] != .integer or sh.array.items[1] != .integer or sh.array.items[0].integer < 0 or
+                sh.array.items[1].integer < 0) return error.InvalidSafetensorsFile;
             const r_u: u64 = @intCast(sh.array.items[0].integer);
-            const d_u: u32 = @intCast(sh.array.items[1].integer);
+            const d_u: u32 = format.dimOf(@intCast(sh.array.items[1].integer)) orelse return error.PleRowShapeMismatch;
             const o0: usize = @intCast(offs.array.items[0].integer);
             const o1: usize = @intCast(offs.array.items[1].integer);
-            if (o1 - o0 != r_u * d_u * 2) return error.InvalidSafetensorsFile;
+            if (o1 < o0 or o1 - o0 != r_u * format.rowBytes(d_u)) return error.InvalidSafetensorsFile;
             if (i == 0) dim = d_u else if (d_u != dim) return error.EmbeddedPleShapeMismatch;
             const abs_off = data_offs.items[fid] + o0;
             if (abs_off + (o1 - o0) > files.items[fid].map.len) return error.InvalidSafetensorsFile;
@@ -1366,6 +1500,7 @@ pub const EmbeddedBf16Table = struct {
             .rows = first_row,
             .dim = dim,
             .payload_bytes = payload,
+            .format = format,
         };
     }
 
@@ -1390,7 +1525,7 @@ pub const EmbeddedBf16Table = struct {
         defer _ = std.c.pthread_mutex_unlock(&g_offload_init_mu);
         if (self.offload.swap(null, .acq_rel)) |old_st| old_st.deinit();
         applyOffloadFileHints(self.files);
-        const st = try OffloadState.init(self.allocator, self.rows, self.dim, cache_mb, ngramIoThreads());
+        const st = try OffloadState.init(self.allocator, self.rows, self.rowBytes(), cache_mb, ngramIoThreads());
         self.offload.store(st, .release);
     }
 
@@ -1408,7 +1543,7 @@ pub const EmbeddedBf16Table = struct {
         if (self.offload.load(.monotonic)) |st| return st;
         if (self.isHeld() or self.dim == 0 or self.files.len == 0) return error.OffloadNotAvailable;
         applyOffloadFileHints(self.files);
-        const st = try OffloadState.init(self.allocator, self.rows, self.dim, cache_mb, ngramIoThreads());
+        const st = try OffloadState.init(self.allocator, self.rows, self.rowBytes(), cache_mb, ngramIoThreads());
         self.offload.store(st, .release);
         return st;
     }
@@ -1484,7 +1619,7 @@ pub const EmbeddedBf16Table = struct {
         } else try std.posix.mmap(null, map_len, prot, map_flags, -1, 0);
         errdefer std.posix.munmap(mem);
 
-        const row_bytes: usize = @as(usize, self.dim) * 2;
+        const row_bytes: usize = self.rowBytes();
         const read_fds = try self.allocator.alloc(c_int, self.files.len);
         defer self.allocator.free(read_fds);
         const owns_fd = try self.allocator.alloc(bool, self.files.len);
@@ -1594,7 +1729,7 @@ pub const EmbeddedBf16Table = struct {
         if (self.files.len == 0 or self.shards.len == 0) return error.OffloadNotAvailable;
         const st = self.offload.load(.acquire) orelse try @constCast(self).ensureOffload(ngramCacheMb());
         const d: usize = self.dim;
-        const row_bytes: usize = d * 2;
+        const row_bytes: usize = self.rowBytes();
 
         var stack_pairs: [256]RowPosPair = undefined;
         const pairs: []RowPosPair = if (row_ids.len <= stack_pairs.len)
@@ -1636,8 +1771,7 @@ pub const EmbeddedBf16Table = struct {
                 n_coalesced += @intCast(re - rs - 1);
                 if (lru.getPtr(rid)) |cached_bytes| {
                     for (pairs[rs..re]) |pr| {
-                        const dst_bytes = std.mem.sliceAsBytes(out_u16[@as(usize, pr.pos) * d ..][0..d]);
-                        @memcpy(dst_bytes, cached_bytes);
+                        self.format.decodeRow(cached_bytes, out_u16[@as(usize, pr.pos) * d ..][0..d]);
                     }
                     n_hits += @intCast(re - rs);
                 } else {
@@ -1691,6 +1825,7 @@ pub const EmbeddedBf16Table = struct {
                 self.rows,
                 d,
                 row_bytes,
+                self.format,
                 pairs,
                 miss_buf,
                 out_u16,
@@ -1713,10 +1848,10 @@ pub const EmbeddedBf16Table = struct {
         if (n_misses > 0) _ = st.disk_reads.fetchAdd(@intCast(n_misses), .monotonic);
     }
 
-    /// Copy raw little-endian u16 BF16 row values for each requested row id.
+    /// Write each requested row, decoded to little-endian u16 BF16 values, into `out_u16` (`dim` values per row).
     pub fn gatherBf16(self: *const EmbeddedBf16Table, row_ids: []const i64, out_u16: []u16) void {
         const d: usize = self.dim;
-        const row_bytes = d * 2;
+        const row_bytes = self.rowBytes();
         std.debug.assert(out_u16.len == row_ids.len * d);
         if (row_ids.len == 0 or d == 0) return;
         if (self.held.len > 0) {
@@ -1728,6 +1863,7 @@ pub const EmbeddedBf16Table = struct {
                     out_u16: []u16,
                     dim: usize,
                     row_bytes: usize,
+                    format: RowFormat,
                     worker_count: usize,
 
                     fn runWorker(ctx: *const @This(), wid: usize) void {
@@ -1744,8 +1880,7 @@ pub const EmbeddedBf16Table = struct {
                                 @prefetch(held_ptr + pf_off, .{ .rw = .read, .locality = 0, .cache = .data });
                             }
                             const src_off = @as(usize, @intCast(ctx.row_ids[idx])) * rb;
-                            const dst_bytes = std.mem.sliceAsBytes(ctx.out_u16[idx * dim_u ..][0..dim_u]);
-                            @memcpy(dst_bytes, ctx.held[src_off .. src_off + rb]);
+                            ctx.format.decodeRow(ctx.held[src_off .. src_off + rb], ctx.out_u16[idx * dim_u ..][0..dim_u]);
                         }
                     }
                 };
@@ -1755,6 +1890,7 @@ pub const EmbeddedBf16Table = struct {
                     .out_u16 = out_u16,
                     .dim = d,
                     .row_bytes = row_bytes,
+                    .format = self.format,
                     .worker_count = max_workers,
                 };
                 var spawned: [31]std.Thread = undefined;
@@ -1774,8 +1910,7 @@ pub const EmbeddedBf16Table = struct {
             }
             for (row_ids, 0..) |r, idx| {
                 const src_off = @as(usize, @intCast(r)) * row_bytes;
-                const dst_bytes = std.mem.sliceAsBytes(out_u16[idx * d ..][0..d]);
-                @memcpy(dst_bytes, self.held[src_off .. src_off + row_bytes]);
+                self.format.decodeRow(self.held[src_off .. src_off + row_bytes], out_u16[idx * d ..][0..d]);
             }
             return;
         }
@@ -1788,8 +1923,7 @@ pub const EmbeddedBf16Table = struct {
             const where = self.locate(@intCast(r));
             const src_off = where.slice.data_off + @as(usize, @intCast(where.local)) * row_bytes;
             const src = self.files[where.slice.file_idx].map[src_off .. src_off + row_bytes];
-            const dst_bytes = std.mem.sliceAsBytes(out_u16[idx * d ..][0..d]);
-            @memcpy(dst_bytes, src);
+            self.format.decodeRow(src, out_u16[idx * d ..][0..d]);
         }
     }
 
@@ -1809,7 +1943,7 @@ pub const EmbeddedBf16Table = struct {
         if (self.held.len == 0) return error.PleTableNotHeld;
         if (ids.len == 0) return;
         const pool = try self.ensurePlePool();
-        pool.execSync(self.held, hash, prev, ids, out_u16, d);
+        pool.execSync(self.held, hash, prev, ids, out_u16, d, self.format);
     }
 
     /// Fused parallel n-gram hash + BF16 row gather using mini-batch dual-cacheline prefetching.
@@ -1945,7 +2079,7 @@ pub const EmbeddedBf16Table = struct {
             return;
         }
 
-        const row_bytes = d * 2;
+        const row_bytes = self.rowBytes();
         const GatherHashCtx = struct {
             held: []const u8,
             hash: *const NgramHash,
@@ -1955,6 +2089,7 @@ pub const EmbeddedBf16Table = struct {
             out_u16: []u16,
             dim: usize,
             row_bytes: usize,
+            format: RowFormat,
             ctx_len: usize,
             worker_count: usize,
 
@@ -2007,7 +2142,7 @@ pub const EmbeddedBf16Table = struct {
                     computeTokRows(ctx, lo + bi, off_slice);
                     for (off_slice) |off| {
                         @prefetch(held_ptr + off, .{ .rw = .read, .locality = 0, .cache = .data });
-                        if (rb > 128) @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data });
+                        if (rb > 128) @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data }) else @prefetch(held_ptr + off + rb - 1, .{ .rw = .read, .locality = 0, .cache = .data });
                     }
                 }
 
@@ -2022,7 +2157,7 @@ pub const EmbeddedBf16Table = struct {
                         computeTokRows(ctx, nxt_base + bi, off_slice);
                         for (off_slice) |off| {
                             @prefetch(held_ptr + off, .{ .rw = .read, .locality = 0, .cache = .data });
-                            if (rb > 128) @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data });
+                            if (rb > 128) @prefetch(held_ptr + off + 128, .{ .rw = .read, .locality = 0, .cache = .data }) else @prefetch(held_ptr + off + rb - 1, .{ .rw = .read, .locality = 0, .cache = .data });
                         }
                     }
 
@@ -2031,8 +2166,7 @@ pub const EmbeddedBf16Table = struct {
                         const off_slice = cur_offs[bi * nh_u ..][0..nh_u];
                         for (0..nh_u) |hh| {
                             const src_off = off_slice[hh];
-                            const dst_bytes = std.mem.sliceAsBytes(ctx.out_u16[(tok_idx * nh_u + hh) * dim_u ..][0..dim_u]);
-                            @memcpy(dst_bytes, ctx.held[src_off .. src_off + rb]);
+                            ctx.format.decodeRow(ctx.held[src_off .. src_off + rb], ctx.out_u16[(tok_idx * nh_u + hh) * dim_u ..][0..dim_u]);
                         }
                     }
 
@@ -2054,6 +2188,7 @@ pub const EmbeddedBf16Table = struct {
                 .out_u16 = out_u16,
                 .dim = d,
                 .row_bytes = row_bytes,
+                .format = self.format,
                 .ctx_len = ctx_len,
                 .worker_count = nw,
             };
@@ -2081,6 +2216,7 @@ pub const EmbeddedBf16Table = struct {
             .out_u16 = out_u16,
             .dim = d,
             .row_bytes = row_bytes,
+            .format = self.format,
             .ctx_len = ctx_len,
             .worker_count = 1,
         };
@@ -2088,23 +2224,28 @@ pub const EmbeddedBf16Table = struct {
     }
 };
 
-test "qwen4_hint8: resolveResidentMode defaults to offload and residentFits holds the 7/8 RAM cap" {
+test "qwen4_hint8: resolveResidentMode: unset is offload for a BF16 table and resident for a HINT4L table; set values win" {
     const t = std.testing;
-    // Unset or empty: the default, offload, with the offload settings' own defaults (256 MB cache, fast path, 32 threads).
-    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = false }, try resolveResidentMode(null));
-    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = false }, try resolveResidentMode(""));
+    const S = ResidentSetting;
+    // Unset or empty: the table format's default.
+    for ([_]?[]const u8{ null, "" }) |raw| {
+        try t.expectEqual(S{ .mode = .off, .from_env = false }, try resolveResidentMode(raw, .bf16));
+        try t.expectEqual(S{ .mode = .auto, .from_env = false }, try resolveResidentMode(raw, .hint4l_g16_b128f));
+    }
+    // Explicit settings win for both formats; anything else refuses the load.
+    for ([_]RowFormat{ .bf16, .hint4l_g16_b128f }) |f| {
+        try t.expectEqual(S{ .mode = .auto, .from_env = true }, try resolveResidentMode("1", f));
+        try t.expectEqual(S{ .mode = .auto, .from_env = true }, try resolveResidentMode("auto", f));
+        try t.expectEqual(S{ .mode = .wired, .from_env = true }, try resolveResidentMode("wired", f));
+        try t.expectEqual(S{ .mode = .off, .from_env = true }, try resolveResidentMode("0", f));
+        try t.expectEqual(S{ .mode = .off, .from_env = true }, try resolveResidentMode("off", f));
+        try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("bogus", f));
+        try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("2", f));
+    }
+    // The offload settings' defaults (256 MB cache, fast path, 32 threads) and bounds.
     try t.expectEqual(@as(u32, 256), parseNgramCacheMb(null));
     try t.expect(parseOffloadFast(null));
     try t.expectEqual(@as(usize, 32), parseNgramIoThreads(null));
-    // Explicit settings.
-    try t.expectEqual(ResidentSetting{ .mode = .auto, .from_env = true }, try resolveResidentMode("1"));
-    try t.expectEqual(ResidentSetting{ .mode = .auto, .from_env = true }, try resolveResidentMode("auto"));
-    try t.expectEqual(ResidentSetting{ .mode = .wired, .from_env = true }, try resolveResidentMode("wired"));
-    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = true }, try resolveResidentMode("0"));
-    try t.expectEqual(ResidentSetting{ .mode = .off, .from_env = true }, try resolveResidentMode("off"));
-    try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("bogus"));
-    try t.expectError(error.InvalidNgramResidentSetting, resolveResidentMode("2"));
-    // The offload settings at their bounds.
     try t.expectEqual(@as(u32, 4096), parseNgramCacheMb("4097"));
     try t.expectEqual(@as(u32, 256), parseNgramCacheMb("x"));
     try t.expectEqual(@as(u32, 64), parseNgramCacheMb(" 64\n"));
@@ -2117,6 +2258,177 @@ test "qwen4_hint8: resolveResidentMode defaults to offload and residentFits hold
     try std.testing.expect(residentFits(20 * 1024 * 1024 * 1024, 41 * 1024 * 1024 * 1024, total));
     try std.testing.expect(!residentFits(430 * 1024 * 1024 * 1024, 41 * 1024 * 1024 * 1024, total));
     try std.testing.expect(!residentFits(0, 1024, 0));
+}
+
+test "qwen4_hint8: nonResidentPackBytes: BF16 keeps 44 GiB; a HINT4L table is billed when held and left out when offloaded" {
+    const t = std.testing;
+    // Qwen4-35B-A3B's table: the hash's row count is the 160,003,584 rows of the released shards.
+    const h = try NgramHash.init(248320, 3, 8, 10_000_000, 512, 1234, 0, 248044);
+    try t.expectEqual(@as(u64, 160_003_584), h.total_rows);
+    const gib44: u64 = 44 * 1024 * 1024 * 1024;
+    for ([_]ResidentMode{ .off, .auto, .wired }) |m| try t.expectEqual(gib44, nonResidentPackBytes(.bf16, m, h.total_rows));
+    const vision: u64 = gib44 - 160_003_584 * 256; // 6,283,722,752 B beside the 40,960,917,504 B BF16 table
+    try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .auto, h.total_rows));
+    try t.expectEqual(vision, nonResidentPackBytes(.hint4l_g16_b128f, .wired, h.total_rows));
+    try t.expectEqual(vision + 160_003_584 * 72, nonResidentPackBytes(.hint4l_g16_b128f, .off, h.total_rows));
+}
+
+test "qwen4_hint8: bf16Rne rounds to nearest, ties to even" {
+    const t = std.testing;
+    try t.expectEqual(@as(u16, 0x3F80), bf16Rne(@bitCast(@as(u32, 0x3F808000)))); // tie, even stays
+    try t.expectEqual(@as(u16, 0x3F82), bf16Rne(@bitCast(@as(u32, 0x3F818000)))); // tie, odd rounds up
+    try t.expectEqual(@as(u16, 0x3F81), bf16Rne(@bitCast(@as(u32, 0x3F80C000)))); // above half
+    try t.expectEqual(@as(u16, 0x3F80), bf16Rne(@bitCast(@as(u32, 0x3F807FFF)))); // below half
+    try t.expectEqual(@as(u16, 0xBF81), bf16Rne(@bitCast(@as(u32, 0xBF80C000)))); // sign kept
+}
+
+test "qwen4_hint8: a HINT4L row decodes to scale x HINT4_LUT_G16[selector][code]; a BF16 row copies through" {
+    const t = std.testing;
+    const lut = &tnx.hint4l.moe.HINT4_LUT_G16;
+    const code = struct {
+        fn of(k: usize) u8 {
+            return @intCast((k * 7 + 3) % 16);
+        }
+        fn sel(g: usize) u32 {
+            return @intCast((g * 5 + 1) % 16);
+        }
+    };
+    var row: [72]u8 = undefined;
+    for (0..64) |b_i| row[b_i] = code.of(2 * b_i) | (code.of(2 * b_i + 1) << 4);
+    var word: u32 = 0;
+    for (0..8) |g| word |= code.sel(g) << @intCast(4 * g);
+    std.mem.writeInt(u32, row[64..68], word, .little);
+    const scale: f32 = 0.015625; // 2^-6: every scale x level (|level| <= 127) is exact in bf16
+    std.mem.writeInt(u32, row[68..72], @bitCast(scale), .little);
+    var out: [128]u16 = undefined;
+    RowFormat.hint4l_g16_b128f.decodeRow(&row, &out);
+    for (0..128) |k| {
+        const want: f32 = scale * @as(f32, @floatFromInt(lut[code.sel(k / 16)][code.of(k)]));
+        const bits: u32 = @bitCast(want);
+        try t.expectEqual(@as(u32, 0), bits & 0xFFFF);
+        try t.expectEqual(@as(u16, @intCast(bits >> 16)), out[k]);
+    }
+    try t.expectEqual(@as(usize, 72), RowFormat.hint4l_g16_b128f.rowBytes(128));
+    try t.expectEqual(@as(?u32, 128), RowFormat.hint4l_g16_b128f.dimOf(72));
+    try t.expectEqual(@as(?u32, null), RowFormat.hint4l_g16_b128f.dimOf(256));
+
+    const bf_src = [_]u16{ 0x3F80, 0xBF80, 0x0001, 0x7F7F };
+    var bf_out: [4]u16 = undefined;
+    RowFormat.bf16.decodeRow(std.mem.sliceAsBytes(&bf_src), &bf_out);
+    try t.expectEqualSlices(u16, &bf_src, &bf_out);
+    try t.expectEqual(@as(usize, 256), RowFormat.bf16.rowBytes(128));
+}
+
+test "qwen4_hint8: a HINT4L table returns the same decoded rows from disk, the offload cache, held memory and the gather pool" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+
+    const fmt: RowFormat = .hint4l_g16_b128f;
+    const rb = RowFormat.hint4l_row_bytes;
+    const dim_u: usize = RowFormat.hint4l_row_width;
+    const eos_tok: u32 = 999;
+    const hash = try NgramHash.init(1000, 3, 8, 17, 16, 42, 0, eos_tok);
+    const total_rows: usize = @intCast(hash.total_rows);
+    const rows0 = total_rows / 2;
+    const rows1 = total_rows - rows0;
+
+    // Random codes and selectors; finite scales.
+    const raw = try alloc.alloc(u8, total_rows * rb);
+    defer alloc.free(raw);
+    var prng = std.Random.DefaultPrng.init(1207);
+    prng.random().bytes(raw);
+    for (0..total_rows) |r| {
+        const sc: f32 = 0.0007 * @as(f32, @floatFromInt(1 + r % 13));
+        std.mem.writeInt(u32, raw[r * rb + 68 ..][0..4], @bitCast(sc), .little);
+    }
+
+    const names = [_][]const u8{
+        "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        "model.language_model.layers.2.ple.ple_embedding.ngram_embedding.shard_1.weight",
+    };
+    const parts = [_][]const u8{ raw[0 .. rows0 * rb], raw[rows0 * rb ..] };
+    const part_rows = [_]usize{ rows0, rows1 };
+    const files = [_][]const u8{ "s0.safetensors", "s1.safetensors" };
+    for (0..2) |i| {
+        const hdr = try std.fmt.allocPrint(alloc, "{{\"{s}\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ names[i], part_rows[i], rb, parts[i].len });
+        defer alloc.free(hdr);
+        const st = try alloc.alloc(u8, 8 + hdr.len + parts[i].len);
+        defer alloc.free(st);
+        std.mem.writeInt(u64, st[0..8], hdr.len, .little);
+        @memcpy(st[8..][0..hdr.len], hdr);
+        @memcpy(st[8 + hdr.len ..], parts[i]);
+        try td.dir.writeFile(io, .{ .sub_path = files[i], .data = st });
+    }
+    const idx_json = try std.fmt.allocPrint(alloc, "{{\"weight_map\":{{\"{s}\":\"s0.safetensors\",\"{s}\":\"s1.safetensors\"}}}}", .{ names[0], names[1] });
+    defer alloc.free(idx_json);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx_json });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    // A BF16 reader refuses the U8 shards; the HINT4L reader opens them.
+    try std.testing.expectError(error.UnsupportedPleDtype, EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2, .bf16));
+    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2, fmt);
+    defer table.close();
+    try std.testing.expectEqual(@as(u32, 128), table.dim);
+    try std.testing.expectEqual(@as(u64, total_rows * rb), table.payload_bytes);
+
+    // Row ids across both shards with duplicates, enough for the parallel held gather (>= 2048).
+    const row_ids = try alloc.alloc(i64, 4096);
+    defer alloc.free(row_ids);
+    for (row_ids, 0..) |*slot, i| slot.* = @intCast((i * 37 + (i % 5) * 13) % total_rows);
+    const ref = try alloc.alloc(u16, row_ids.len * dim_u);
+    defer alloc.free(ref);
+    for (row_ids, 0..) |r, i| {
+        const ru: usize = @intCast(r);
+        fmt.decodeRow(raw[ru * rb ..][0..rb], ref[i * dim_u ..][0..dim_u]);
+    }
+    var ids: [320]u32 = undefined;
+    for (&ids, 0..) |*tok, i| tok.* = if (i == 0 or i == 63 or i == 200 or i == 319) eos_tok else @intCast((i * 29 + 3) % 950);
+    const prev_case = [_]u32{ eos_tok, 12 };
+    const hashed_rows = try alloc.alloc(i64, ids.len * hash.n_heads);
+    defer alloc.free(hashed_rows);
+    hash.rowIds(&prev_case, &ids, hashed_rows);
+    const ref_hashed = try alloc.alloc(u16, hashed_rows.len * dim_u);
+    defer alloc.free(ref_hashed);
+    for (hashed_rows, 0..) |r, i| {
+        const ru: usize = @intCast(r);
+        fmt.decodeRow(raw[ru * rb ..][0..rb], ref_hashed[i * dim_u ..][0..dim_u]);
+    }
+    const got = try alloc.alloc(u16, row_ids.len * dim_u);
+    defer alloc.free(got);
+    const got_hashed = try alloc.alloc(u16, ref_hashed.len);
+    defer alloc.free(got_hashed);
+
+    // On disk through a 1 MiB offload cache: cold (reads), warm (cache hits), and the hashed gather.
+    try table.enableOffloadWithCacheMb(1);
+    for (0..2) |_| {
+        @memset(got, 0);
+        table.gatherBf16(row_ids, got);
+        try std.testing.expectEqualSlices(u16, ref, got);
+    }
+    @memset(got_hashed, 0);
+    try table.gatherHashedBf16Parallel(alloc, &hash, &prev_case, &ids, got_hashed);
+    try std.testing.expectEqualSlices(u16, ref_hashed, got_hashed);
+    try std.testing.expect(table.offloadInfo().lru_hits > 0 and table.offloadInfo().disk_reads > 0);
+
+    // Held in memory: the serial and parallel gathers, the hashed gather and the persistent gather pool.
+    table.disableOffload();
+    try table.hold(4, false);
+    try std.testing.expect(table.isHeld());
+    @memset(got, 0);
+    table.gatherBf16(row_ids[0..100], got[0 .. 100 * dim_u]);
+    try std.testing.expectEqualSlices(u16, ref[0 .. 100 * dim_u], got[0 .. 100 * dim_u]);
+    @memset(got, 0);
+    table.gatherBf16(row_ids, got);
+    try std.testing.expectEqualSlices(u16, ref, got);
+    @memset(got_hashed, 0);
+    try table.gatherHashedBf16Parallel(alloc, &hash, &prev_case, &ids, got_hashed);
+    try std.testing.expectEqualSlices(u16, ref_hashed, got_hashed);
+    @memset(got_hashed, 0);
+    try table.gatherHashedBf16Fast(&hash, &prev_case, &ids, got_hashed);
+    try std.testing.expectEqualSlices(u16, ref_hashed, got_hashed);
 }
 
 test "qwen4_hint8: EmbeddedBf16Table hold reads bit-identical rows to disk mmap" {
@@ -2155,7 +2467,7 @@ test "qwen4_hint8: EmbeddedBf16Table hold reads bit-identical rows to disk mmap"
 
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try td.dir.realPath(io, &pbuf);
-    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2);
+    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2, .bf16);
     defer table.close();
 
     const q_rows = [_]i64{ 4, 0, 2, 3, 1 };
@@ -2215,7 +2527,7 @@ test "qwen4_hint8: gatherHashedBf16Parallel matches rowIds + gatherBf16 bit-for-
 
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try td.dir.realPath(io, &pbuf);
-    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 1, 1);
+    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 1, 1, .bf16);
     defer table.close();
     try table.hold(4, false);
 
@@ -2341,7 +2653,7 @@ test "qwen4_hint8: EmbeddedBf16Table unheld fast offload matches held and ref bi
 
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try td.dir.realPath(io, &pbuf);
-    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2);
+    var table = try EmbeddedBf16Table.open(alloc, pbuf[0..root_len], 2, 2, .bf16);
     defer table.close();
 
     // Small decode batch with duplicate rows across both shards.

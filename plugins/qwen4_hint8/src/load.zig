@@ -958,7 +958,7 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     var hash = try ple_table.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     try overrideHashFromCheckpoint(src, try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ prefix, ple_idx }), &hash);
 
-    var table = try ple_table.EmbeddedBf16Table.open(allocator, model_dir, ple_idx, config.split_ngram_parts);
+    var table = try ple_table.EmbeddedBf16Table.open(allocator, model_dir, ple_idx, config.split_ngram_parts, config.ple_ngram_format);
     errdefer table.close();
 
     var gpu_bytes: u64 = cmm.arrayNbytes(emb_w);
@@ -991,10 +991,10 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     if (dflash2_w) |*dw| gpu_bytes += dw.residentBytes();
 
     const resident_raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |p| std.mem.span(p) else null;
-    const resident = try ple_table.resolveResidentMode(resident_raw);
+    const resident = try ple_table.resolveResidentMode(resident_raw, table.format);
     const resident_mode = resident.mode;
-    // "(default)" or "(MLX_SERVE_QWEN4_NGRAM_RESIDENT=<value>)": where the mode came from.
-    const mode_src: [2][]const u8 = if (resident.from_env) .{ "MLX_SERVE_QWEN4_NGRAM_RESIDENT=", resident_raw.? } else .{ "default", "" };
+    // "(default for a <format> table)" or "(MLX_SERVE_QWEN4_NGRAM_RESIDENT=<value>)": where the mode came from.
+    const mode_src: [2][]const u8 = if (resident.from_env) .{ "MLX_SERVE_QWEN4_NGRAM_RESIDENT=", resident_raw.? } else .{ "default for a table in ", table.format.label() };
     const total_ram = ple_table.totalRamBytes();
     const ple_gib = @as(f64, @floatFromInt(table.payload_bytes)) / (1024.0 * 1024.0 * 1024.0);
     if (resident_mode == .off) {
