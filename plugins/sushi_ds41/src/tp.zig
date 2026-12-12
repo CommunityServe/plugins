@@ -14,8 +14,8 @@ const Group = extern struct { ctx: ?*anyopaque = null };
 extern "c" fn mlx_distributed_group_new() Group;
 extern "c" fn mlx_distributed_is_available(bk: ?[*:0]const u8) bool;
 extern "c" fn mlx_distributed_init(res: *Group, strict: bool, bk: ?[*:0]const u8) c_int;
-extern "c" fn mlx_distributed_group_rank(group: Group) c_int;
-extern "c" fn mlx_distributed_group_size(group: Group) c_int;
+extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: Group) c_int;
+extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: Group) c_int;
 extern "c" fn mlx_distributed_all_sum(res: *A, x: A, group: Group, s: mlx.mlx_stream) c_int;
 
 var group: Group = .{};
@@ -45,8 +45,11 @@ pub fn init() !void {
     var g = mlx_distributed_group_new();
     try joinGroup(&g, raw);
     group = g;
-    rank = @intCast(mlx_distributed_group_rank(g));
-    size = @intCast(mlx_distributed_group_size(g));
+    var r: c_int = 0;
+    var n: c_int = 0;
+    if (mlx_distributed_group_get_rank(&r, g) != 0 or mlx_distributed_group_get_size(&n, g) != 0) return error.SushiTpGroup;
+    rank = @intCast(r);
+    size = @intCast(n);
     cpu = mlx.mlx_default_cpu_stream_new();
     try readSumPlace();
     log.info("[sushi_ds41] tensor parallel: rank {d} of {d} over {s}, layer sums on {s}\n", .{ rank, size, backend, @tagName(sum_place) });
