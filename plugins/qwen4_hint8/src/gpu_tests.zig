@@ -8093,7 +8093,35 @@ test "gpu-q4h8: gpu-nax h4l-slc-slice" {
 
     const EnvWrap = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
+    // This test also runs inside the full suite. Keep its prefill selectors from
+    // silently selecting a different reference kernel in later parity tests.
+    const env_names = [_][*:0]const u8{
+        "TNX_MOE_S1_SPLIT", "TNX_MOE_S1_SPLIT_DIRECT", "TNX_MOE_S1_SPLIT_PERSIST",
+        "TNX_MOE_S1_PREGATHER", "TNX_MOE_S1_SW_BF16", "TNX_MOE_S2_DET_I32",
+        "TNX_MOE_S2_DET5_ROWCHECK",
+    };
+    var saved: [env_names.len]?[]u8 = @splat(null);
+    var saved_count: usize = 0;
+    defer for (env_names[0..saved_count], saved[0..saved_count]) |name, value| {
+        if (value) |v| {
+            _ = EnvWrap.setenv(name, @ptrCast(v.ptr), 1);
+            alloc.free(v);
+        } else {
+            _ = EnvWrap.unsetenv(name);
+        }
+    };
+    for (env_names, 0..) |name, idx| {
+        saved[idx] = if (std.c.getenv(name)) |v| blk: {
+            const value = std.mem.span(v);
+            const copy = try alloc.alloc(u8, value.len + 1);
+            @memcpy(copy[0..value.len], value);
+            copy[value.len] = 0;
+            break :blk copy;
+        } else null;
+        saved_count += 1;
+    }
     _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT", "1", 1);
     _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT_DIRECT", "1", 1);
     _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT_PERSIST", "1", 1);
@@ -15562,6 +15590,23 @@ test "gpu-q4h8: W13B Stage-2 SLOT_SCATTER parity, repeat & S=17724 bench" {
 
     // Lossless Zero-Atomic Deterministic Slot-Scatter (TNX_MOE_S2_SLOT_SCATTER=1): parity, 8-rep bit-identity & S=17724 bench
     {
+        // DET2 is the default and takes precedence over the slot selector.
+        const prev_det_i32: ?[]u8 = if (std.c.getenv("TNX_MOE_S2_DET_I32")) |value| blk: {
+            const value_span = std.mem.span(value);
+            const saved = try alloc.alloc(u8, value_span.len + 1);
+            @memcpy(saved[0..value_span.len], value_span);
+            saved[value_span.len] = 0;
+            break :blk saved;
+        } else null;
+        defer {
+            if (prev_det_i32) |value| {
+                _ = EnvWrap.setenv("TNX_MOE_S2_DET_I32", @ptrCast(value.ptr), 1);
+                alloc.free(value);
+            } else {
+                _ = EnvWrap.unsetenv("TNX_MOE_S2_DET_I32");
+            }
+        }
+        _ = EnvWrap.setenv("TNX_MOE_S2_DET_I32", "0", 1);
         const s2_envs = [_][*:0]const u8{
             "TNX_MOE_S2_SLOT_SCATTER",
             "TNX_MOE_S2_SLOT_F32",
@@ -17866,21 +17911,40 @@ test "gpu-q4h8: w17g2_batch2 parity and repeat" {
         "TNX_HC_MEGA_1PASS",
         "TNX_HC_MEGA_PART_F16",
         "TNX_MOE_S1_DIRECT_FUSED",
+        "TNX_MOE_S1_PREGATHER",
         "TNX_MOE_S1_SPLIT",
+        "TNX_MOE_S1_SPLIT_MAX_PAIRS",
+        "TNX_MOE_S1_DIRECT_PIPE",
+        "TNX_MOE_S1_M36_OPA",
+        "TNX_MOE_S1_M36_OVERLAP",
         "TNX_MOE_S1_SPLIT_DIRECT",
         "TNX_MOE_EXPERT_PERSIST",
         "TNX_MOE_S1_SW_BF16",
+        "TNX_MOE_S1_SW_F16",
         "TNX_QSA_K21_MODE",
         "TNX_QSA_PAIRED_NAX",
         "TNX_QSA_ADAPTIVE_PAIR",
         "TNX_QSA_GROUP4",
     };
-    var prev: [envs.len]?[*:0]const u8 = undefined;
-    for (envs, 0..) |nm, idx| prev[idx] = std.c.getenv(nm);
-    defer {
-        for (envs, 0..) |nm, idx| {
-            if (prev[idx]) |v| _ = EnvWrap.setenv(nm, v, 1) else _ = EnvWrap.unsetenv(nm);
+    var prev: [envs.len]?[]u8 = @splat(null);
+    var saved_count: usize = 0;
+    defer for (envs[0..saved_count], prev[0..saved_count]) |nm, value| {
+        if (value) |v| {
+            _ = EnvWrap.setenv(nm, @ptrCast(v.ptr), 1);
+            alloc.free(v);
+        } else {
+            _ = EnvWrap.unsetenv(nm);
         }
+    };
+    for (envs, 0..) |nm, idx| {
+        prev[idx] = if (std.c.getenv(nm)) |v| blk: {
+            const value = std.mem.span(v);
+            const copy = try alloc.alloc(u8, value.len + 1);
+            @memcpy(copy[0..value.len], value);
+            copy[value.len] = 0;
+            break :blk copy;
+        } else null;
+        saved_count += 1;
     }
 
     // 1. HC_MODE=6 CFG=7 (16x256 NSG=8) & CFG=8 (32x256 NSG=8) vs CFG=0 parity & 8-rep
@@ -17992,10 +18056,18 @@ test "gpu-q4h8: w17g2_batch2 parity and repeat" {
         defer rt.deinit();
         try evalAllVec(&[_]mlx.mlx_array{ xq.q, xq.s, w_gu, ws_gu, rt.tiles, rt.count, rt.rmap });
 
+        // Force MODE36 for the reference, independent of earlier suite tests.
+        // MODE37 keeps SwiGLU in f32 before rotation; use the same precision here.
+        _ = EnvWrap.setenv("TNX_MOE_S1_PREGATHER", "1", 1);
         _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT", "1", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT_MAX_PAIRS", "0", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_DIRECT_PIPE", "0", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_M36_OPA", "0", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_M36_OVERLAP", "0", 1);
         _ = EnvWrap.setenv("TNX_MOE_S1_SPLIT_DIRECT", "1", 1);
         _ = EnvWrap.setenv("TNX_MOE_EXPERT_PERSIST", "0", 1);
-        _ = EnvWrap.setenv("TNX_MOE_S1_SW_BF16", "1", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_SW_BF16", "0", 1);
+        _ = EnvWrap.setenv("TNX_MOE_S1_SW_F16", "0", 1);
 
         _ = EnvWrap.setenv("TNX_MOE_S1_DIRECT_FUSED", "0", 1);
         var qa_ref = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256Bm(xq.q, w_gu, xq.s, ws_gu, rt.tiles, rt.count, rt.rmap, tp, rt.max_tiles, inter, k_dim, true, 64, s);
@@ -18016,6 +18088,7 @@ test "gpu-q4h8: w17g2_batch2 parity and repeat" {
         var s_diff_max: f32 = 0.0;
         for (0..n_sc) |i| s_diff_max = @max(s_diff_max, @abs(s_ref[i] - s_pipe[i]));
         const q_cos = cosine(q_rf, q_pf);
+        std.debug.print("  [M37_PIPE=2 diagnostic] q_cos={d:.10} max_s_diff={e:.6}\n", .{ q_cos, s_diff_max });
         try testing.expect(q_cos >= 0.99999);
 
         const s_ref0 = try alloc.dupe(u32, @as([*]const u32, @ptrCast(s_pipe.ptr))[0..n_sc]);
@@ -19266,7 +19339,7 @@ test "gpu-q4h8: w17j_det5_hc_fuse 0-ULP bit-exact parity (zero and forced overfl
     var down_lw = try makeHint8Linear(17903, 256, k_w, s);
     defer down_lw.deinit();
 
-    const ht_sz: usize = 131072;
+    const ht_sz: usize = 524288;
     const bl_sz: usize = 4096;
 
     for ([_]c_int{ 64, 513 }) |m| {
