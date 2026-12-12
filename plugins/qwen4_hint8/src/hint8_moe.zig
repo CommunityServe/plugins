@@ -1143,12 +1143,16 @@ pub fn h4lUnpackSplit2Enabled() bool {
     return enabled;
 }
 
-/// Async 2nd-stream (`sharedGpuStream()`) HINT4 unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7`).
+/// Async 2nd-stream (`sharedGpuStream()`) HINT4 unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7|8|9`).
+/// Modes 8 and 9 are confined to full-attention layers with split gate/up weights.
+/// Mode 8 leaves the dependency chain lazy. Mode 9 submits it before attention.
 pub fn h4lAsyncUnpackMode() u8 {
     const cached = g_h4l_async_unpack_flag.load(.monotonic);
     if (cached != 0) return cached - 1;
     const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK")) |raw| blk: {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "9")) break :blk 9;
+        if (std.mem.eql(u8, sp, "8")) break :blk 8;
         if (std.mem.eql(u8, sp, "7")) break :blk 7;
         if (std.mem.eql(u8, sp, "6")) break :blk 6;
         if (std.mem.eql(u8, sp, "5")) break :blk 5;
@@ -1162,7 +1166,10 @@ pub fn h4lAsyncUnpackMode() u8 {
     return mode;
 }
 
-/// Opt-in 2nd-stream (`sharedGpuStream()`) async/DEP-paced `unpackHint4lMoeToI8` for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=1..7`).
+pub fn unpackLayerEnabled(mode: u8, full_attention: bool) bool {
+    return mode != 0 and (mode < 8 or full_attention);
+}
+
 pub fn h4lAsyncUnpackEnabled() bool {
     return h4lAsyncUnpackMode() != 0;
 }
@@ -1193,8 +1200,10 @@ pub fn asyncEvalArrs(arrs: []const Array) !void {
 
 pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
     const async_m = h4lAsyncUnpackMode();
-    if (!h4lAsyncUnpackEnabled() or (h4lUnpackSplit2Enabled() and async_m != 6 and async_m != 7) or h4lUnpackStripSize() > 0 or !mlx.streamIsGpu(s)) return false;
+    if (!h4lAsyncUnpackEnabled() or (h4lUnpackSplit2Enabled() and async_m < 6) or h4lUnpackStripSize() > 0 or !mlx.streamIsGpu(s)) return false;
     if (mw.routed != .hint4l) return false;
+    if (async_m >= 8 and (!h4lUnpackSplit2Enabled() or mw.routed.hint4l.group_size != 16 or
+        mlx.mlx_array_dtype(mw.routed.hint4l.gate_up_m) != .uint64 or mlx.mlx_array_dtype(mw.routed.hint4l.down_m) != .uint64)) return false;
     if (mw.routed.hint4l.cache != null) return false;
     if (h4lInlineS1Mode() > 0 and comptime @hasDecl(tnx.hint8_moe_fused, "coopGemmStage1Hint4lInlineSwigluQuantB256")) {
         const h4 = &mw.routed.hint4l;
@@ -1238,6 +1247,13 @@ pub const PreUnpackSplit2 = struct {
         cmm.freeArr(&self.dn_i8);
     }
 };
+
+pub fn kickAttentionSplit2(c: *const cfg_mod.Config, h4: *const Hint4lExperts, dep: Array, mode: u8) !PreUnpackSplit2 {
+    var out = try kickHint4lUnpackSplit2WithDep(c, h4, dep, true);
+    errdefer out.deinit();
+    if (mode == 9 and out.dn_i8.ctx != null) try asyncEvalArrs(&.{ out.w_lo, out.w_hi, out.dn_i8 });
+    return out;
+}
 
 pub fn kickHint4lUnpackSplit2WithDep(c: *const cfg_mod.Config, h4: *const Hint4lExperts, dep: Array, also_dn: bool) !PreUnpackSplit2 {
     if (comptime !(@hasDecl(tnx.hint4l.moe, "unpackHint4lMoeSliceToI8V4") and @hasDecl(tnx.hint4l.moe, "unpackHint4lMoeToI8WithDepV4"))) return .{};
@@ -2334,9 +2350,10 @@ fn forwardRoutedHint4lWithSharedDeferred(
             log.info("[qwen4_hint8] engaged HINT4 L4G{d} unpack+HINT8 fused NAX prefill (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         _ = phase_a_extra;
-        const async_unpack = !(inline_s1 > 0 and inline_s2) and mlx.streamIsGpu(s) and h4lAsyncUnpackEnabled() and m > moeDecodeMaxM();
-        const async_mode: u8 = if (async_unpack) h4lAsyncUnpackMode() else 0;
-        const dep_mode = async_mode == 3 or async_mode == 4 or async_mode == 6 or async_mode == 7;
+        const selected_mode = h4lAsyncUnpackMode();
+        const async_unpack = !(inline_s1 > 0 and inline_s2) and mlx.streamIsGpu(s) and m > moeDecodeMaxM() and unpackLayerEnabled(selected_mode, pre_split2_opt != null);
+        const async_mode: u8 = if (async_unpack) selected_mode else 0;
+        const dep_mode = async_mode == 3 or async_mode == 4 or async_mode >= 6;
         const async_dn_mode = async_mode == 5;
         if (async_unpack) {
             if (!g_h4l_async_unpack_logged.swap(true, .monotonic)) {
@@ -3788,6 +3805,12 @@ test "qwen4_hint8: h4lAsyncUnpackMode and h4lAsyncSyncDepth parse and clamp env 
     g_h4l_async_unpack_flag.store(0, .monotonic);
     try std.testing.expectEqual(@as(u8, 5), h4lAsyncUnpackMode());
     try std.testing.expect(h4lAsyncUnpackEnabled());
+
+    for ([_][:0]const u8{ "8", "9" }, 8..) |value, expected| {
+        _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", value.ptr, 1);
+        g_h4l_async_unpack_flag.store(0, .monotonic);
+        try std.testing.expectEqual(@as(u8, @intCast(expected)), h4lAsyncUnpackMode());
+    }
 
     _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_DEPTH");
     g_h4l_async_sync_depth.store(0, .monotonic);

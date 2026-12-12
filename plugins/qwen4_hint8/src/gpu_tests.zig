@@ -27125,3 +27125,108 @@ test "gpu-q4h8: Bugfix parity" {
     try tnx.hint8_moe_fused.runBugfixMoeDecodeParity(st);
     std.debug.print("gpu-q4h8: Bugfix parity -> ok\n", .{});
 }
+
+test "gpu-q4h8: stacked P1 split unpack exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    const e: usize = 8;
+    const k_dim: usize = 512;
+    const inter: usize = 256;
+    const nb_k = k_dim / 256;
+    const nb_i = inter / 256;
+
+    var prng = std.Random.DefaultPrng.init(0x944B1);
+    const rnd = prng.random();
+    const cfg: cfg_mod.Config = .{ .num_experts = e, .hidden_size = k_dim, .moe_intermediate_size = inter };
+    const g_size: u32 = 16;
+    {
+        const gu_w_buf = try alloc.alloc(u8, e * 2 * inter * (k_dim / 2));
+        defer alloc.free(gu_w_buf);
+        const dn_w_buf = try alloc.alloc(u8, e * k_dim * (inter / 2));
+        defer alloc.free(dn_w_buf);
+        for (gu_w_buf) |*b| b.* = rnd.int(u8);
+        for (dn_w_buf) |*b| b.* = rnd.int(u8);
+
+        const gu_s_buf = try alloc.alloc(f32, e * 2 * inter * nb_k);
+        defer alloc.free(gu_s_buf);
+        const dn_s_buf = try alloc.alloc(f32, e * k_dim * nb_i);
+        defer alloc.free(dn_s_buf);
+        for (gu_s_buf) |*v| v.* = (0.4 + rnd.float(f32)) / 256.0;
+        for (dn_s_buf) |*v| v.* = (0.4 + rnd.float(f32)) / 256.0;
+
+        const gu_q = mlx.mlx_array_new_data(gu_w_buf.ptr, &[_]c_int{ e, 2 * inter, k_dim / 2 }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(gu_q);
+        const dn_q = mlx.mlx_array_new_data(dn_w_buf.ptr, &[_]c_int{ e, k_dim, inter / 2 }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(dn_q);
+        const gu_s = mlx.mlx_array_new_data(gu_s_buf.ptr, &[_]c_int{ e, 2 * inter, nb_k }, 3, .float32);
+        defer _ = mlx.mlx_array_free(gu_s);
+        const dn_s = mlx.mlx_array_new_data(dn_s_buf.ptr, &[_]c_int{ e, k_dim, nb_i }, 3, .float32);
+        defer _ = mlx.mlx_array_free(dn_s);
+
+        var gu_m = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gu_m);
+        var dn_m = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dn_m);
+        {
+            const gm = try alloc.alloc(u64, e * 2 * inter * nb_k);
+            defer alloc.free(gm);
+            const dm = try alloc.alloc(u64, e * k_dim * nb_i);
+            defer alloc.free(dm);
+            for (gm) |*v| v.* = rnd.int(u64);
+            for (dm) |*v| v.* = rnd.int(u64);
+            gu_m = mlx.mlx_array_new_data(gm.ptr, &[_]c_int{ e, 2 * inter, nb_k }, 3, .uint64);
+            dn_m = mlx.mlx_array_new_data(dm.ptr, &[_]c_int{ e, k_dim, nb_i }, 3, .uint64);
+        }
+
+        const got_g = try h8m.validateHint4lExperts(gu_q, gu_m, gu_s, dn_q, dn_m, dn_s, e, k_dim, inter);
+        try testing.expectEqual(g_size, got_g);
+
+        const gu_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(gu_q, gu_m, e, 2 * inter, k_dim, g_size, s);
+        defer _ = mlx.mlx_array_free(gu_i8);
+        const dn_i8 = try tnx.hint4l.moe.unpackHint4lMoeToI8(dn_q, dn_m, e, k_dim, inter, g_size, s);
+        defer _ = mlx.mlx_array_free(dn_i8);
+
+        const h4_w: @FieldType(h8m.RoutedExperts, "hint4l") = .{
+            .gate_up_q = gu_q,
+            .gate_up_m = gu_m,
+            .gate_up_s = gu_s,
+            .down_q = dn_q,
+            .down_m = dn_m,
+            .down_s = dn_s,
+            .group_size = g_size,
+        };
+        const gu = try readF32(gu_i8, s);
+        defer alloc.free(gu);
+        const dn = try readF32(dn_i8, s);
+        defer alloc.free(dn);
+        for ([_]u8{8, 9}) |mode| {
+            try testing.expect(!h8m.unpackLayerEnabled(mode, false));
+            try testing.expect(h8m.unpackLayerEnabled(mode, true));
+            for (0..3) |rep| {
+                var dep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(dep);
+                try mlx.check(mlx.mlx_astype(&dep, gu_q, .float32, s));
+                var pre = try h8m.kickAttentionSplit2(&cfg, &h4_w, dep, mode);
+                defer pre.deinit();
+                const got_dn = try readF32(pre.dn_i8, s);
+                defer alloc.free(got_dn);
+                const lo = try readF32(pre.w_lo, s);
+                defer alloc.free(lo);
+                const hi = try readF32(pre.w_hi, s);
+                defer alloc.free(hi);
+                try testing.expectEqualSlices(f32, gu[0 .. gu.len / 2], lo);
+                try testing.expectEqualSlices(f32, gu[gu.len / 2 ..], hi);
+                try testing.expectEqualSlices(f32, dn, got_dn);
+                std.debug.print("P1_EXACT mode={d} rep={d} gu={d} down={d}\n", .{ mode, rep, gu.len, dn.len });
+            }
+        }
+    }
+    std.debug.print("P1 split unpack exact PASS\n", .{});
+}
+
+test "gpu-q4h8: stacked S2 grouped reuse exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    try tnx.hint4l.moe.checkReuseS2(mlx.gpuStream());
+    std.debug.print("S2 grouped reuse exact PASS\n", .{});
+}
