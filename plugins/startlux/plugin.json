@@ -1,0 +1,16 @@
+{
+  "name": "startlux",
+  "title": "StartLux Decision - Instant",
+  "kind": "media",
+  "version": "0.1.1",
+  "summary": "Typed decisions (choice, yes/no, score) from StartLux-Decision Instant packs on /v1/decisions: the server's own qwen3_5 trunk read both ways, the answer read from the letters A-Z.",
+  "models": [
+    "StartLux-Decision v1.1 Instant MLX packs (9B, 27B) with decision_config.json"
+  ],
+  "requires_mlx_serve": ">=26.11.5",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": [],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/StartLuxLabs/StartLux-Decision"
+}
