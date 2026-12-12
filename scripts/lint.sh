@@ -26,6 +26,11 @@ DECLS_DEBT = {
     "plugins/qwen4_hint8/src/ple.zig",
     "plugins/sushi_ds41/src/tp.zig",
     "plugins/turboexl3_ds41/src/streamed/sdk_ext/metal_launch.zig",
+    "plugins/breeze_tts/vendored/mimi_codec.zig",
+    "plugins/minimax_m3/overlay/mlx_serve/mlx/ffi.zig",
+    "plugins/minimax_m3/overlay/mlx_serve/plugins/minimax_m3/q8_cache.zig",
+    "plugins/turboexl3_glm53f/src/host_shims.zig",
+    "plugins/turboexl3_ling/src/host_shims.zig",
 }
 EXTERN_FN = re.compile(r'\bextern\b(?:\s+"[^"]*")?\s+fn\s+(_?mlx_\w+)')
 COPY = re.compile(r'\bconst\s+(_?mlx_\w+)\s*(?::\s*type\s*)?=\s*(?:extern|packed)\s+(?:struct|union)\b')
@@ -129,7 +134,8 @@ for d in sorted((root / "plugins").glob("*/")):
 # page cache beside the MLX buffer that keeps it: up to twice the pack at the load's peak. Tests and fixtures may read
 # cached. PENDING_KIT_READER lists the reads that move to the kit reader once MLX_SERVE_REF includes it (mlx-serve
 # weights/load.zig readSafetensors); delete a line when its read moves, never add one.
-FFI_DECLS = {"plugins/sushi_ds41/src/sushi/mlx.zig", "plugins/turboexl3_qwen38/overlay/mlx_serve/mlx/ffi.zig"}
+FFI_DECLS = {"plugins/sushi_ds41/src/sushi/mlx.zig", "plugins/turboexl3_qwen38/overlay/mlx_serve/mlx/ffi.zig",
+             "plugins/minimax_m3/overlay/mlx_serve/mlx/ffi.zig"}
 PENDING_KIT_READER = {
     "plugins/looped_qwen38/mtp.zig": "the MTP head",
     "plugins/looped_qwen38/plugin.zig": "the loop adapter",

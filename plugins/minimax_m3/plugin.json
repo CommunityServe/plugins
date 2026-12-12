@@ -1,5 +1,6 @@
 {
   "name": "minimax_m3",
+  "title": "MiniMax M3.1 Flash - streamed experts",
   "kind": "model",
   "version": "0.1.0",
   "summary": "MiniMax-M3.1-Flash text from prepared packs: residents in memory, the 128 routed experts streamed from experts.bin.",
