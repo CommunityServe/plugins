@@ -27540,3 +27540,129 @@ test "gpu-q4h8: HC decode fuse exact" {
     }
     std.debug.print("gpu-q4h8: HC decode fuse exact -> ok\n", .{});
 }
+
+test "gpu-q4h8: stacked sparse decode lanes exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const A = mlx.mlx_array;
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    const st3 = [_]c_int{ 1, 1, 1 };
+    for ([_]c_int{ 2052, 17724 }) |base| {
+        const batch: c_int = if (base == 2052) 16 else 4;
+        const n: usize = @intCast(batch);
+        const q = try makeRandBf16(72, &[_]c_int{ 1, 16, batch, 256 }, 0.6, s);
+        defer _ = mlx.mlx_array_free(q);
+        const nk = try makeRandBf16(73, &[_]c_int{ 1, 2, batch, 256 }, 0.75, s);
+        defer _ = mlx.mlx_array_free(nk);
+        const nv = try makeRandBf16(74, &[_]c_int{ 1, 2, batch, 256 }, 0.9, s);
+        defer _ = mlx.mlx_array_free(nv);
+        var history: [32]A = @splat(.{ .ctx = null });
+        defer for (history) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
+        var lanes: [16]tnx.qsa.QsaTreeBatchLane = undefined;
+        var ids: [16 * 512]i32 = undefined;
+        for (0..n) |i| {
+            const pos = base - 1 + @as(c_int, @intCast(i));
+            history[i * 2] = try makeRandBf16(110 + i, &[_]c_int{ 1, 2, pos, 256 }, 0.7, s);
+            history[i * 2 + 1] = try makeRandBf16(210 + i, &[_]c_int{ 1, 2, pos, 256 }, 0.8, s);
+            lanes[i] = .{ .row_off = @intCast(i), .q_len = 1, .hist_k = history[i * 2], .hist_v = history[i * 2 + 1], .p0 = pos, .kv_cap = pos, .kb = 512, .nb_blk_limit = 0, .tree_mode = false };
+            const nb = @divTrunc(pos + 1, 4);
+            for (0..512) |j| ids[i * 512 + j] = nb - 512 + @as(i32, @intCast((j * 53) % 512));
+        }
+        const blocks = mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, batch, 512 }, 3, .int32);
+        defer _ = mlx.mlx_array_free(blocks);
+        const bat = try tnx.qsa.qsaGatherSdpaTreeBatch(q, nk, nv, blocks, null, lanes[0..n], 4, 0.0625, s);
+        defer _ = mlx.mlx_array_free(bat);
+        const data = try readF32(bat, s);
+        defer std.heap.c_allocator.free(data);
+        for (lanes[0..n], 0..) |lane, i| {
+            const ix: c_int = @intCast(i);
+            var single_q = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(single_q);
+            try mlx.check(mlx.mlx_slice(&single_q, q, &[_]c_int{ 0, 0, ix, 0 }, 4, &[_]c_int{ 1, 16, ix + 1, 256 }, 4, &st4, 4, s));
+            var single_blocks = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(single_blocks);
+            try mlx.check(mlx.mlx_slice(&single_blocks, blocks, &[_]c_int{ 0, ix, 0 }, 3, &[_]c_int{ 1, ix + 1, 512 }, 3, &st3, 3, s));
+            var kv = [_]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+            defer for (kv) |a| { _ = mlx.mlx_array_free(a); };
+            for ([_]A{ nk, nv }, 0..) |src, j| {
+                var row = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(row);
+                try mlx.check(mlx.mlx_slice(&row, src, &[_]c_int{ 0, 0, ix, 0 }, 4, &[_]c_int{ 1, 2, ix + 1, 256 }, 4, &st4, 4, s));
+                const vec = mlx.mlx_vector_array_new_data(&[_]A{ history[i * 2 + j], row }, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_concatenate_axis(&kv[j], vec, 2, s));
+            }
+            const ref = try tnx.qsa.qsaGatherSdpaDecode(single_q, kv[0], kv[1], single_blocks, lane.p0 + 1, 4, 0.0625, s);
+            defer _ = mlx.mlx_array_free(ref);
+            const expected = try readF32(ref, s);
+            defer std.heap.c_allocator.free(expected);
+            for (0..16) |h| {
+                const start = (h * n + i) * 256;
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected[h * 256 ..][0..256]), std.mem.sliceAsBytes(data[start..][0..256]));
+            }
+        }
+    }
+    std.debug.print("sparse decode lanes exact PASS\n", .{});
+}
+
+test "gpu-q4h8: stacked sparse selection exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const norm = try makeRandBf16(97, &[_]c_int{128}, 1, s);
+    defer _ = mlx.mlx_array_free(norm);
+    const kn = try makeRandBf16(98, &[_]c_int{128}, 1, s);
+    defer _ = mlx.mlx_array_free(kn);
+    const proj = try makeRandBf16(99, &[_]c_int{ 1, 16, 768 }, 0.5, s);
+    defer _ = mlx.mlx_array_free(proj);
+    var qk = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qk);
+    const st = [_]c_int{ 1, 1, 1 };
+    try mlx.check(mlx.mlx_slice(&qk, proj, &[_]c_int{ 0, 0, 128 }, 3, &[_]c_int{ 1, 16, 768 }, 3, &st, 3, s));
+    var pools: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (pools) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var padded: [16]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (padded) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    var offsets: [16]c_int = undefined;
+    for (&offsets, 0..) |*o, i| {
+        o.* = @as(c_int, if (i < 4) 2051 else 17724) + @as(c_int, @intCast(i));
+        padded[i] = try makeRandBf16(310 + i, &[_]c_int{ 1, @divTrunc(o.* + 1, 4) + 37, 128 }, 0.7, s);
+        pools[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&pools[i], padded[i], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @divTrunc(o.* + 1, 4), 128 }, 3, &st, 3, s));
+    }
+    const batch = try attn.selectSparseBatch(qk, norm, kn, &pools, &offsets, 64, 10000000, 1e-6, s);
+    defer _ = mlx.mlx_array_free(batch);
+    try evalSync(batch);
+    const got = mlx.mlx_array_data_int32(batch) orelse return error.Unreadable;
+    try testing.expectEqual(@as(usize, 16 * 512), mlx.mlx_array_size(batch));
+    const wide = try attn.selectSparseBatch(qk, norm, kn, &padded, &offsets, 64, 10000000, 1e-6, s);
+    defer _ = mlx.mlx_array_free(wide);
+    try evalSync(wide);
+    try testing.expectEqual(mlx.mlx_array_size(batch), mlx.mlx_array_size(wide));
+    const wids = mlx.mlx_array_data_int32(wide) orelse return error.Unreadable;
+    try testing.expectEqualSlices(i32, got[0..8192], wids[0..8192]);
+    std.debug.print("padded selector exact PASS\n", .{});
+    for (offsets, 0..) |off, i| {
+        var one = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(one);
+        const ix: c_int = @intCast(i);
+        try mlx.check(mlx.mlx_slice(&one, qk, &[_]c_int{ 0, ix, 0 }, 3, &[_]c_int{ 1, ix + 1, 640 }, 3, &st, 3, s));
+        const pos = mlx.mlx_array_new_data(&off, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pos);
+        const q = try tnx.qsa.qsaPrepIdxQ(one, norm, pos, 1, 64, 10000000, 1e-6, s);
+        defer _ = mlx.mlx_array_free(q);
+        const scores = try tnx.qsa.qsaScoreFused(q, pools[i], s);
+        defer _ = mlx.mlx_array_free(scores);
+        const ref = try tnx.qsa.qsaSelectTopBlocks(scores, off, 1, @divTrunc(off + 1, 4), 4, 512, s);
+        defer _ = mlx.mlx_array_free(ref);
+        try evalSync(ref);
+        const expected = mlx.mlx_array_data_int32(ref) orelse return error.Unreadable;
+        try testing.expectEqualSlices(i32, expected[0..512], got[i * 512 ..][0..512]);
+    }
+    std.debug.print("sparse selection exact PASS\n", .{});
+}
