@@ -569,7 +569,8 @@ pub const Key = struct {
     epoch: u64 = 0,
     p0: u64 = 0,
     anchor: u32 = 0,
-    suppress: ?*anyopaque = null,
+    /// The suppress mask's buffer (`maskKey`): 0 = no mask.
+    suppress: usize = 0,
     stops_hash: u64 = 0,
     max_d: usize = 0,
     tree_w: usize = 0,
@@ -580,6 +581,18 @@ pub const Key = struct {
             a.stops_hash == b.stops_hash and a.max_d == b.max_d and a.tree_w == b.tree_w and a.max_children == b.max_children;
     }
 };
+
+/// A suppress mask's identity: the address of its evaluated buffer (0 = no mask, 1 = not evaluated, which no sealed
+/// draft carries). A sealed draft holds its mask (`PreDraft.mask_hold`), so while it lives no other mask can have
+/// that buffer.
+pub fn maskKey(mask_ctx: ?*anyopaque) usize {
+    const ctx = mask_ctx orelse return 0;
+    const arr: Array = .{ .ctx = ctx };
+    var avail = false;
+    if (mlx._mlx_array_is_available(&avail, arr) != 0 or !avail) return 1;
+    const p = mlx.mlx_array_data_bool(arr) orelse return 1;
+    return @intFromPtr(p);
+}
 
 pub fn stopsHash(stops: []const u32) u64 {
     return std.hash.Wyhash.hash(0x5D2F, std.mem.sliceAsBytes(stops)) ^ @as(u64, stops.len);
@@ -592,10 +605,13 @@ pub const PreDraft = struct {
     /// Set by `seal` after the round's commit; until then the draft is not usable.
     key: Key = .{},
     sealed: bool = false,
+    /// The suppress mask the draft's top-k read, kept alive so its buffer address stays its identity.
+    mask_hold: Array = .{ .ctx = null },
 
     pub fn deinit(self: *PreDraft) void {
         self.cands.deinit();
         self.verdict.deinit();
+        cmm.freeArr(&self.mask_hold);
     }
 };
 
@@ -734,8 +750,11 @@ pub fn check(pd: *const PreDraft, walk: *const Walk) bool {
     return ok;
 }
 
-/// Step 5: the state the next round must find for this draft to be its own.
-pub fn seal(pd: *PreDraft, key: Key) void {
+/// Step 5: the state the next round must find for this draft to be its own. A mask that is not evaluated leaves the
+/// draft unsealed (it is then dropped).
+pub fn seal(pd: *PreDraft, key: Key, mask_ctx: ?*anyopaque) !void {
+    if (key.suppress == 1) return;
+    if (mask_ctx) |ctx| pd.mask_hold = try cmm.cloneArr(.{ .ctx = ctx });
     pd.key = key;
     pd.sealed = true;
 }

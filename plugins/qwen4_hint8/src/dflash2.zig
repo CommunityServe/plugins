@@ -1437,6 +1437,19 @@ pub const Dflash2State = struct {
     fn computeAppendRingGeom(self: *const Dflash2State, write_n: usize, rope_first_pos: usize) RingGeom {
         const win = self.sliding_window;
         if (write_n >= win) {
+            // A whole window of new rows. With the overlap's gap the ring keeps `capLimit()` rows: a fresh buffer
+            // with the rows at [0, win), so the next round can write its padded rows after them.
+            const cap_lim = self.capLimit();
+            if (cap_lim > win) return .{
+                .full_replace = false,
+                .need_realloc = true,
+                .next_cap = cap_lim,
+                .next_head = 0,
+                .next_len = win,
+                .next_base_pos = rope_first_pos,
+                .drop = self.ctx_len,
+                .old_keep = 0,
+            };
             return .{
                 .full_replace = true,
                 .need_realloc = false,

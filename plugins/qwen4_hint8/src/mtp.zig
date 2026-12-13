@@ -7058,7 +7058,7 @@ fn openRound(
                 .epoch = ds.epoch,
                 .p0 = p0,
                 .anchor = t1_tok,
-                .suppress = f.suppress_mask.ctx,
+                .suppress = draft_overlap.maskKey(f.suppress_mask.ctx),
                 .stops_hash = draft_overlap.stopsHash(stops),
                 .max_d = max_d,
                 .tree_w = tw,
@@ -8079,16 +8079,16 @@ pub fn draftStep(
     if (queued) |*qd| {
         if (open.df2_padded) {
             const ds = &mtp_slot.dflash2_state.?;
-            draft_overlap.seal(qd, .{
+            try draft_overlap.seal(qd, .{
                 .epoch = ds.epoch,
                 .p0 = open.p0 + path_len,
                 .anchor = next_token,
-                .suppress = f.suppress_mask.ctx,
+                .suppress = draft_overlap.maskKey(f.suppress_mask.ctx),
                 .stops_hash = draft_overlap.stopsHash(stops),
                 .max_d = open.df2_max_d,
                 .tree_w = open.df2_tree_w,
                 .max_children = dflash2_mod.treeMaxChildren(),
-            });
+            }, f.suppress_mask.ctx);
             draft_overlap.drop(&mtp_slot.pre_draft);
             mtp_slot.pre_draft = qd.*;
             queued = null;
