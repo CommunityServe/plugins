@@ -1224,6 +1224,7 @@ fn prepareFlatDraftInput(
     x: Array,
     k: c_int,
     vocab: c_int,
+    max_m_allowed: c_int,
     suppress_mask: ?Array,
     s: Stream,
 ) !?FlatDraftInput {
@@ -1235,7 +1236,7 @@ fn prepareFlatDraftInput(
     const out_dt: mlx.mlx_dtype = if (x_dt == .float32) .bfloat16 else x_dt;
     var m: c_int = 1;
     for (x_sh[0 .. ndim - 1]) |d| m *= d;
-    if (x_sh[ndim - 1] != k or m < 1 or m > tnx.hint8_gemv.max_m) return null;
+    if (x_sh[ndim - 1] != k or m < 1 or m > max_m_allowed) return null;
     if (k < 256 or @rem(k, 256) != 0) return null;
 
     if (suppress_mask) |sm| {
@@ -1258,7 +1259,7 @@ pub fn greedyArgmaxQ4G64(
     const qsh = mlx.getShape(qw.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 2;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_gemv.max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     const pmass = try tnx.hint8_decode.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
@@ -1279,13 +1280,13 @@ pub fn topKQ4G64(
     const qsh = mlx.getShape(qw.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 2;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_gemv.max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.gemvQ4G64TopK(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, top_k, suppress_mask, s);
 }
 
-/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..16`, `top_k = 1..8`).
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`).
 pub fn topKQ2G64RerankHint8(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
@@ -1302,7 +1303,7 @@ pub fn topKQ2G64RerankHint8(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8(
@@ -1320,7 +1321,7 @@ pub fn topKQ2G64RerankHint8(
     );
 }
 
-/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..16`, no LSE/reshape).
+/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..q2_max_m`, no LSE/reshape).
 pub fn greedyArgmaxQ2G64RerankHint8(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
@@ -1336,7 +1337,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64RerankHint8(
@@ -1353,7 +1354,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     );
 }
 
-/// Fast no-rerank Q2-G64 draft-only greedy argmax (`M = 1..16`, 0 HINT8 reads).
+/// Fast no-rerank Q2-G64 draft-only greedy argmax (`M = 1..q2_max_m`, 0 HINT8 reads).
 pub fn greedyArgmaxQ2G64Fast(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
@@ -1365,7 +1366,7 @@ pub fn greedyArgmaxQ2G64Fast(
     const qsh = mlx.getShape(q2w.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 4;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64Fast(

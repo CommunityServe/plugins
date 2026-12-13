@@ -27231,7 +27231,7 @@ test "gpu-q4h8: stacked S2 grouped reuse exact" {
     std.debug.print("S2 grouped reuse exact PASS\n", .{});
 }
 
-test "gpu-q4h8: HC decode fuse exact" {
+test "gpu-q4h8: HC small-M M=32,48,64,80 exact" {
     if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
     const st = mlx.gpuStream();
     const alloc = std.heap.c_allocator;
@@ -27240,7 +27240,7 @@ test "gpu-q4h8: HC decode fuse exact" {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const SavedEnvHcFuse = struct {
+    const SavedEnvHcSm = struct {
         name: [*:0]const u8,
         prev: ?[]u8,
 
@@ -27284,17 +27284,22 @@ test "gpu-q4h8: HC decode fuse exact" {
         }
     }.go;
 
-    const saved_env = [_]SavedEnvHcFuse{
-        try SavedEnvHcFuse.save(alloc, "TNX_HC_DEC_V2"),
-        try SavedEnvHcFuse.save(alloc, "TNX_HC_L1_FAST"),
-        try SavedEnvHcFuse.save(alloc, "TNX_HC_L2_U2V"),
-        try SavedEnvHcFuse.save(alloc, "TNX_HC_L2_U2V_WIDE"),
-        try SavedEnvHcFuse.save(alloc, "TNX_HC_DEC_FUSE"),
-        try SavedEnvHcFuse.save(alloc, "MLX_SERVE_QWEN4_HC_DEC_FUSE"),
+    const saved_env = [_]SavedEnvHcSm{
+        try SavedEnvHcSm.save(alloc, "TNX_HC_DEC_V2"),
+        try SavedEnvHcSm.save(alloc, "TNX_HC_L1_FAST"),
+        try SavedEnvHcSm.save(alloc, "TNX_HC_L2_U2V"),
+        try SavedEnvHcSm.save(alloc, "TNX_HC_L2_U2V_WIDE"),
+        try SavedEnvHcSm.save(alloc, "TNX_HC_MEGA_FAST"),
+        try SavedEnvHcSm.save(alloc, "TNX_HC_MEGA_1PASS"),
+        try SavedEnvHcSm.save(alloc, "MLX_SERVE_QWEN4_HC_DEC_MAX_M"),
+        try SavedEnvHcSm.save(alloc, "MLX_SERVE_QWEN4_HC_MEGA_DOWN"),
+        try SavedEnvHcSm.save(alloc, "MLX_SERVE_QWEN4_HC_MEGA_MIN_M"),
+        try SavedEnvHcSm.save(alloc, "MLX_SERVE_QWEN4_HC_SMALLM_NAX"),
     };
     defer {
         for (saved_env) |sv| sv.restore(alloc);
         tnx.qwen4.hc.reloadHcEnv();
+        hc.reloadHcEnvForTest();
     }
 
     const hc_cnt: c_int = 4;
@@ -27335,6 +27340,14 @@ test "gpu-q4h8: HC decode fuse exact" {
     defer hc_w.deinit();
     try hc.prepareUpJhs(&hc_w, @intCast(hc_cnt), @intCast(hidden), st);
 
+    var hc_w_noinj: hc.HcWeights = .{
+        .norm_w = try cmm.cloneArr(nw),
+        .down = .{ .hint8 = .{ .q = try cmm.cloneArr(q_dn.q), .s = try cmm.cloneArr(q_dn.s), .fmt = fmt_dn, .rows = @intCast(low), .cols = @intCast(k_w) } },
+        .up = .{ .hint8 = .{ .q = try cmm.cloneArr(q_up.q), .s = try cmm.cloneArr(q_up.s), .fmt = fmt_up, .rows = @intCast(k_w), .cols = @intCast(low) } },
+        .inject = null,
+    };
+    defer hc_w_noinj.deinit();
+
     const one = mlx.mlx_array_new_float(1.0);
     defer _ = mlx.mlx_array_free(one);
     var one_bf = mlx.mlx_array_new();
@@ -27345,8 +27358,8 @@ test "gpu-q4h8: HC decode fuse exact" {
     try mlx.check(mlx.mlx_full(&ones_h, &[_]c_int{hidden}, 1, one_bf, .bfloat16, st));
     try evalAll(&[_]mlx.mlx_array{ nw, q_dn.q, q_dn.s, q_up.q, q_up.s, hc_w.up_jhs_q, hc_w.up_jhs_s, iw_t, ones_h });
 
-    // 1. Direct kernel + CS hcReadPending 0-ULP bit-exact parity across M = 1, 2, 4, 5, 8, 16
-    for ([_]c_int{ 1, 2, 4, 5, 8, 16 }) |m_hc| {
+    // 1. Direct kernel + CS hcReadPending parity & 0-ULP repeat determinism across M = 17, 32, 48, 64, 80
+    for ([_]c_int{ 17, 32, 48, 64, 80 }) |m_hc| {
         const h0 = try makeRandBf16(@intCast(0x6C10 + m_hc * 16), &[_]c_int{ 1, m_hc, k_w }, 0.3, st);
         defer _ = mlx.mlx_array_free(h0);
         const pout = try makeRandBf16(@intCast(0x6C11 + m_hc * 16), &[_]c_int{ 1, m_hc, hidden }, 0.25, st);
@@ -27355,14 +27368,8 @@ test "gpu-q4h8: HC decode fuse exact" {
         defer _ = mlx.mlx_array_free(pinj);
         try evalAll(&[_]mlx.mlx_array{ h0, pout, pinj });
 
-        // Baseline: TNX_HC_DEC_V2=1 + L1_FAST=7 (HC_MODE 18 for M<=16, identical to L1_FAST=5 for M<=8) + L2_U2V=3 + U2V_WIDE=3
-        _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
-        _ = c_env.setenv("TNX_HC_L1_FAST", "7", 1);
-        _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
-        _ = c_env.setenv("TNX_HC_L2_U2V_WIDE", "3", 1);
-        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
-        _ = c_env.unsetenv("MLX_SERVE_QWEN4_HC_DEC_FUSE");
-        tnx.qwen4.hc.reloadHcEnv();
+        const h_written = try hc.hcWrite(&cfg, h0, pout, pinj, 1, m_hc, st);
+        defer _ = mlx.mlx_array_free(h_written);
 
         for ([_]struct { with_write: bool, with_inj: bool }{
             .{ .with_write = true, .with_inj = true },
@@ -27373,109 +27380,113 @@ test "gpu-q4h8: HC decode fuse exact" {
             const inj_opt: ?mlx.mlx_array = if (case.with_inj) iw_t else null;
             const po_opt: ?mlx.mlx_array = if (case.with_write) pout else null;
             const pi_opt: ?mlx.mlx_array = if (case.with_write) pinj else null;
+            const h_ref_in = if (case.with_write) h_written else h0;
+            const w_ref = if (case.with_inj) &hc_w else &hc_w_noinj;
 
-            var nd_ref = try tnx.qwen4.hc.hcNormRotDown(h0, nw, q_dn.q, q_dn.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
-            defer nd_ref.deinit();
-            var ref_mix: mlx.mlx_array = .{ .ctx = null };
-            defer cmm.freeArr(&ref_mix);
-            var ref_inj: mlx.mlx_array = .{ .ctx = null };
-            defer cmm.freeArr(&ref_inj);
-            if (case.with_inj) {
-                var um_ref = try tnx.qwen4.hc.hcSiluRotUpMix2JhsWithInj(nd_ref.down_part, hc_w.up_jhs_q, hc_w.up_jhs_s, nd_ref.n4, nd_ref.inj_part, hc_cnt, hidden, m_hc, st);
-                defer um_ref.deinit();
-                ref_mix = um_ref.mixed;
-                um_ref.mixed = .{ .ctx = null };
-                ref_inj = um_ref.inj;
-                um_ref.inj = .{ .ctx = null };
-            } else {
-                ref_mix = try tnx.qwen4.hc.hcSiluRotUpMix2Jhs(nd_ref.down_part, hc_w.up_jhs_q, hc_w.up_jhs_s, nd_ref.n4, hc_cnt, hidden, m_hc, st);
+            var rd_ref = try hc.hcRead(&cfg, w_ref, h_ref_in, ones_h, 1, m_hc, st);
+            defer rd_ref.deinit();
+
+            var sm_a = try tnx.qwen4.hc.hcSmallMNax(h0, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
+            defer sm_a.deinit();
+            var sm_b = try tnx.qwen4.hc.hcSmallMNax(h0, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
+            defer sm_b.deinit();
+
+            // Strict 0-ULP repeat determinism
+            try expectEqBf16(sm_a.mixed, sm_b.mixed, st);
+            if (case.with_write) try expectEqBf16(sm_a.h_next, sm_b.h_next, st);
+            if (case.with_inj) try expectEqBf16(sm_a.inj, sm_b.inj, st);
+
+            // Tight numerical parity against reference hcRead / hcWrite
+            const mx_got = try readF32(sm_a.mixed, st);
+            defer alloc.free(mx_got);
+            const mx_ref = try readF32(rd_ref.mixed, st);
+            defer alloc.free(mx_ref);
+            const cos_mx = cosine(mx_got, mx_ref);
+            if (!(cos_mx > 0.999)) {
+                std.debug.print("\nFAIL smallm_nax mixed M={d} wr={any} inj={any} cos={d:.6}\n", .{ m_hc, case.with_write, case.with_inj, cos_mx });
+                return error.TestUnexpectedResult;
             }
-
-            _ = c_env.setenv("TNX_HC_DEC_FUSE", "1", 1);
-            tnx.qwen4.hc.reloadHcEnv();
-
-            var f_a = try tnx.qwen4.hc.hcDecFused(h0, nw, q_dn.q, q_dn.s, hc_w.up_jhs_q, hc_w.up_jhs_s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, true, st);
-            defer f_a.deinit();
-            var f_b = try tnx.qwen4.hc.hcDecFused(h0, nw, q_dn.q, q_dn.s, hc_w.up_jhs_q, hc_w.up_jhs_s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, true, st);
-            defer f_b.deinit();
-
-            // Strict 0-ULP bit-for-bit equality vs baseline and repeat determinism
-            try expectEqBf16(f_a.mixed, ref_mix, st);
-            try expectEqBf16(f_a.mixed, f_b.mixed, st);
             if (case.with_write) {
-                try expectEqBf16(f_a.h_next, nd_ref.h_next, st);
-                try expectEqBf16(f_a.h_next, f_b.h_next, st);
+                const hn_got = try readF32(sm_a.h_next, st);
+                defer alloc.free(hn_got);
+                const hn_ref = try readF32(h_written, st);
+                defer alloc.free(hn_ref);
+                const cos_hn = cosine(hn_got, hn_ref);
+                if (!(cos_hn > 0.99999)) {
+                    std.debug.print("\nFAIL smallm_nax h_next M={d} cos={d:.6}\n", .{ m_hc, cos_hn });
+                    return error.TestUnexpectedResult;
+                }
             }
             if (case.with_inj) {
-                try expectEqBf16(f_a.inj, ref_inj, st);
-                try expectEqBf16(f_a.inj, f_b.inj, st);
+                const ij_got = try readF32(sm_a.inj, st);
+                defer alloc.free(ij_got);
+                const ij_ref = try readF32(rd_ref.inj, st);
+                defer alloc.free(ij_ref);
+                const cos_ij = cosine(ij_got, ij_ref);
+                if (!(cos_ij > 0.9999)) {
+                    std.debug.print("\nFAIL smallm_nax inj M={d} cos={d:.6}\n", .{ m_hc, cos_ij });
+                    return error.TestUnexpectedResult;
+                }
             }
-
-            // Restore baseline flag for next subcase
-            _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
-            tnx.qwen4.hc.reloadHcEnv();
-        }
-
-        // End-to-end CS hc.hcReadPending path parity (with deferred HcPending)
-        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
-        tnx.qwen4.hc.reloadHcEnv();
-        var h_base = try cmm.cloneArr(h0);
-        defer cmm.freeArr(&h_base);
-        var pend_base: ?hc.HcPending = .{ .out = try cmm.cloneArr(pout), .inj = try cmm.cloneArr(pinj) };
-        defer if (pend_base) |*pb| pb.deinit();
-        var rd_base = try hc.hcReadPending(&cfg, &h_base, &hc_w, ones_h, 1, m_hc, &pend_base, st);
-        defer rd_base.deinit();
-
-        _ = c_env.setenv("TNX_HC_DEC_FUSE", "1", 1);
-        tnx.qwen4.hc.reloadHcEnv();
-        var h_fuse = try cmm.cloneArr(h0);
-        defer cmm.freeArr(&h_fuse);
-        var pend_fuse: ?hc.HcPending = .{ .out = try cmm.cloneArr(pout), .inj = try cmm.cloneArr(pinj) };
-        defer if (pend_fuse) |*pf| pf.deinit();
-        var rd_fuse = try hc.hcReadPending(&cfg, &h_fuse, &hc_w, ones_h, 1, m_hc, &pend_fuse, st);
-        defer rd_fuse.deinit();
-
-        try expectEqBf16(rd_fuse.mixed, rd_base.mixed, st);
-        try expectEqBf16(rd_fuse.inj, rd_base.inj, st);
-        try expectEqBf16(h_fuse, h_base, st);
-    }
-
-    // 2. Non-JHS layout + all grid modes (TNX_HC_DEC_FUSE=2,3,4,5) 0-ULP bit-exact check at M=4
-    {
-        const m_chk: c_int = 4;
-        const h4 = try makeRandBf16(0x6C90, &[_]c_int{ 1, m_chk, k_w }, 0.3, st);
-        defer _ = mlx.mlx_array_free(h4);
-        const po4 = try makeRandBf16(0x6C91, &[_]c_int{ 1, m_chk, hidden }, 0.25, st);
-        defer _ = mlx.mlx_array_free(po4);
-        const pi4 = try makeRandBf16(0x6C92, &[_]c_int{ 1, m_chk, hc_cnt, 1 }, 0.5, st);
-        defer _ = mlx.mlx_array_free(pi4);
-
-        _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
-        _ = c_env.setenv("TNX_HC_L1_FAST", "5", 1);
-        _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
-        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
-        tnx.qwen4.hc.reloadHcEnv();
-
-        var nd_r = try tnx.qwen4.hc.hcNormRotDown(h4, nw, q_dn.q, q_dn.s, iw_t, po4, pi4, hc_cnt, hidden, low, m_chk, eps, st);
-        defer nd_r.deinit();
-        var um_r = try tnx.qwen4.hc.hcSiluRotUpMix2WithInj(nd_r.down_part, q_up.q, q_up.s, nd_r.n4, nd_r.inj_part, hc_cnt, hidden, m_chk, st);
-        defer um_r.deinit();
-
-        for ([_][:0]const u8{ "2", "3", "4", "5" }) |mode_s| {
-            _ = c_env.setenv("TNX_HC_DEC_FUSE", mode_s.ptr, 1);
-            tnx.qwen4.hc.reloadHcEnv();
-            var fnj = try tnx.qwen4.hc.hcDecFused(h4, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, po4, pi4, hc_cnt, hidden, low, m_chk, eps, false, st);
-            defer fnj.deinit();
-            try expectEqBf16(fnj.mixed, um_r.mixed, st);
-            try expectEqBf16(fnj.inj, um_r.inj, st);
-            try expectEqBf16(fnj.h_next, nd_r.h_next, st);
         }
     }
 
-    // 3. Timing comparison (80x batched HC sites: baseline 2L vs TNX_HC_DEC_FUSE=1,2,3,4 at M=1,4,8,16)
-    std.debug.print("\n  [HC Decode Fuse Exact: 0-ULP verified across M=1,2,4,5,8,16, all write/inj/jhs/grid modes]\n", .{});
+    // 2. End-to-end CS hc.hcReadPending parity with B=16 verify_group shapes (S=2,3,4,5 -> M=32,48,64,80)
+    for ([_]c_int{ 2, 3, 4, 5 }) |seq_v| {
+        const batch_v: c_int = 16;
+        const m_v: c_int = batch_v * seq_v;
+        const h_b = try makeRandBf16(@intCast(0x6C80 + m_v), &[_]c_int{ batch_v, seq_v, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h_b);
+        const po_b = try makeRandBf16(@intCast(0x6C90 + m_v), &[_]c_int{ batch_v, seq_v, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(po_b);
+        const pi_b = try makeRandBf16(@intCast(0x6CA0 + m_v), &[_]c_int{ batch_v, seq_v, hc_cnt, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pi_b);
+        try evalAll(&[_]mlx.mlx_array{ h_b, po_b, pi_b });
+
+        const h_ref_w = try hc.hcWrite(&cfg, h_b, po_b, pi_b, batch_v, seq_v, st);
+        defer _ = mlx.mlx_array_free(h_ref_w);
+        var rd_ref = try hc.hcRead(&cfg, &hc_w, h_ref_w, ones_h, batch_v, seq_v, st);
+        defer rd_ref.deinit();
+
+        _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "1", 1);
+        hc.reloadHcEnvForTest();
+        tnx.qwen4.hc.reloadHcEnv();
+
+        var h_sm1 = try cmm.cloneArr(h_b);
+        defer cmm.freeArr(&h_sm1);
+        var pend1: ?hc.HcPending = .{ .out = try cmm.cloneArr(po_b), .inj = try cmm.cloneArr(pi_b) };
+        defer if (pend1) |*p1| p1.deinit();
+        var rd_sm1 = try hc.hcReadPending(&cfg, &h_sm1, &hc_w, ones_h, batch_v, seq_v, &pend1, st);
+        defer rd_sm1.deinit();
+
+        var h_sm2 = try cmm.cloneArr(h_b);
+        defer cmm.freeArr(&h_sm2);
+        var pend2: ?hc.HcPending = .{ .out = try cmm.cloneArr(po_b), .inj = try cmm.cloneArr(pi_b) };
+        defer if (pend2) |*p2| p2.deinit();
+        var rd_sm2 = try hc.hcReadPending(&cfg, &h_sm2, &hc_w, ones_h, batch_v, seq_v, &pend2, st);
+        defer rd_sm2.deinit();
+
+        try expectEqBf16(rd_sm1.mixed, rd_sm2.mixed, st);
+        try expectEqBf16(rd_sm1.inj, rd_sm2.inj, st);
+        try expectEqBf16(h_sm1, h_sm2, st);
+
+        const mx1 = try readF32(rd_sm1.mixed, st);
+        defer alloc.free(mx1);
+        const mxr = try readF32(rd_ref.mixed, st);
+        defer alloc.free(mxr);
+        try testing.expect(cosine(mx1, mxr) > 0.999);
+
+        const ij1 = try readF32(rd_sm1.inj, st);
+        defer alloc.free(ij1);
+        const ijr = try readF32(rd_ref.inj, st);
+        defer alloc.free(ijr);
+        try testing.expect(cosine(ij1, ijr) > 0.9999);
+    }
+
+    // 3. 80x warm microbenchmark: base2L vs prefill_mega vs smallm_nax at M = 32, 48, 64, 80
+    std.debug.print("\n  [HC Small-M NAX Exact: 0-ULP repeat + parity verified across M=17,32,48,64,80, all write/inj + B=16 shapes]\n", .{});
     const n_sites: usize = 80;
-    for ([_]c_int{ 1, 4, 8, 16 }) |m_b| {
+    for ([_]c_int{ 32, 48, 64, 80 }) |m_b| {
         const hb = try makeRandBf16(@intCast(0x6D00 + m_b), &[_]c_int{ 1, m_b, k_w }, 0.3, st);
         defer _ = mlx.mlx_array_free(hb);
         const pob = try makeRandBf16(@intCast(0x6D10 + m_b), &[_]c_int{ 1, m_b, hidden }, 0.25, st);
@@ -27485,19 +27496,40 @@ test "gpu-q4h8: HC decode fuse exact" {
         try evalAll(&[_]mlx.mlx_array{ hb, pob, pib });
 
         std.debug.print("  M={d:2} (80x warm): ", .{m_b});
-        for ([_]struct { label: []const u8, fuse_flag: [:0]const u8 }{
-            .{ .label = "base2L", .fuse_flag = "0" },
-            .{ .label = "fuse1(auto)", .fuse_flag = "1" },
-            .{ .label = "fuse2(G8)", .fuse_flag = "2" },
-            .{ .label = "fuse3(G16)", .fuse_flag = "3" },
-            .{ .label = "fuse4(G32)", .fuse_flag = "4" },
+        const BenchArm = enum { base2l, prefill_mega, smallm_nax };
+        for ([_]struct { label: []const u8, kind: BenchArm }{
+            .{ .label = "base2L", .kind = .base2l },
+            .{ .label = "prefill_mega", .kind = .prefill_mega },
+            .{ .label = "smallm_nax", .kind = .smallm_nax },
         }) |arm| {
-            _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
-            _ = c_env.setenv("TNX_HC_L1_FAST", "5", 1);
-            _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
-            _ = c_env.unsetenv("TNX_HC_L2_U2V_WIDE");
-            _ = c_env.setenv("TNX_HC_DEC_FUSE", arm.fuse_flag.ptr, 1);
+            if (arm.kind == .base2l and m_b > 64) {
+                std.debug.print("{s}=N/A(M>64) ", .{arm.label});
+                continue;
+            }
+            switch (arm.kind) {
+                .base2l => {
+                    _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
+                    _ = c_env.setenv("TNX_HC_L1_FAST", "5", 1);
+                    _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
+                    _ = c_env.unsetenv("TNX_HC_L2_U2V_WIDE");
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_DEC_MAX_M", "64", 1);
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_MEGA_DOWN", "0", 1);
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "0", 1);
+                },
+                .prefill_mega => {
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_DEC_MAX_M", "16", 1);
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_MEGA_DOWN", "1", 1);
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_MEGA_MIN_M", "16", 1);
+                    _ = c_env.setenv("TNX_HC_MEGA_FAST", "1", 1);
+                    _ = c_env.setenv("TNX_HC_MEGA_1PASS", "1", 1);
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "0", 1);
+                },
+                .smallm_nax => {
+                    _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "1", 1);
+                },
+            }
             tnx.qwen4.hc.reloadHcEnv();
+            hc.reloadHcEnvForTest();
 
             // Warmup 1 pass
             {
@@ -27538,7 +27570,7 @@ test "gpu-q4h8: HC decode fuse exact" {
         }
         std.debug.print("\n", .{});
     }
-    std.debug.print("gpu-q4h8: HC decode fuse exact -> ok\n", .{});
+    std.debug.print("gpu-q4h8: HC small-M M=32,48,64,80 exact -> ok\n", .{});
 }
 
 test "gpu-q4h8: stacked sparse decode lanes exact" {

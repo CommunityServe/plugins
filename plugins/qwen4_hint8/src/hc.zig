@@ -16,6 +16,7 @@ var g_hc_prefill_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_up_quant_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_up_quant_nomix_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_full_fuse_logged: std.atomic.Value(bool) = .init(false);
+var g_hc_smallm_nax_logged: std.atomic.Value(bool) = .init(false);
 var g_hc_w8a8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_2l_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_par_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
@@ -33,7 +34,29 @@ var g_moe_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('
 var g_moe_det5_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 8..64
 var g_hc_mega_min_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..256
+var g_hc_smallm_nax_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
+
+pub fn hcSmallMNaxEnabled() bool {
+    const cached = g_hc_smallm_nax_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX")) |raw|
+        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1")
+    else
+        false;
+    g_hc_smallm_nax_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Resets cached HC dispatch env flags so GPU tests calling `setenv` take effect immediately.
+pub fn reloadHcEnvForTest() void {
+    g_hc_smallm_nax_flag.store(0, .monotonic);
+    g_hc_dec_max_m.store(0, .monotonic);
+    g_hc_mega_down_flag.store(0, .monotonic);
+    g_hc_mega_min_m.store(0, .monotonic);
+    g_hc_down_fused_flag.store(0, .monotonic);
+    g_hc_prefill_no_n4_flag.store(0, .monotonic);
+}
 
 fn hcDecodeMaxM() c_int {
     const cached = g_hc_dec_max_m.load(.monotonic);
@@ -430,6 +453,25 @@ pub fn hcFlush(
     }
 }
 
+fn hint8HcSmallMNaxEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
+    if (!hcSmallMNaxEnabled() or !tnx.nax()) return false;
+    const m = batch * seq_len;
+    if (m < 16 or m > 128) return false;
+    if (hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
+    if (c.hc_count != 4 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
+    if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
+    if (w.down != .hint8 or w.up != .hint8) return false;
+    const dw = w.down.hint8;
+    const uw = w.up.hint8;
+    const k_w: usize = c.hc_count * c.hidden_size;
+    if (dw.rows != 256 or dw.cols != k_w or dw.fmt.scale != .block or dw.fmt.h != 256 or dw.fmt.b != 256 or dw.fmt.wrow) return false;
+    if (uw.cols != 256 or uw.rows != k_w or uw.fmt.scale != .row or uw.fmt.h != 256) return false;
+    if (w.inject) |*inj| {
+        if (inj.* != .bf16) return false;
+    }
+    return true;
+}
+
 fn hint8HcEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     const m = batch * seq_len;
     if (m < 1 or m > hcDecodeMaxM()) return false;
@@ -566,6 +608,56 @@ pub fn hcReadPendingWithQuantOpts(
     const hidden: c_int = @intCast(c.hidden_size);
     const m = batch * seq_len;
 
+    if (mlx.streamIsGpu(s) and hint8HcSmallMNaxEligible(c, h.*, w, batch, seq_len)) {
+        if (pending.*) |*pd| {
+            if (pd.hasDeferredMoe() or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
+                try hcFlush(c, h, batch, seq_len, pending, s);
+            }
+        }
+        const pout: ?Array = if (pending.*) |pd| pd.out else null;
+        const pinj: ?Array = if (pending.*) |pd| pd.inj else null;
+        const inj_w: ?Array = if (w.inject) |*iw| iw.bf16 else null;
+        var sm = try tnx.qwen4.hc.hcSmallMNax(
+            h.*,
+            w.norm_w,
+            w.down.hint8.q,
+            w.down.hint8.s,
+            w.up.hint8.q,
+            w.up.hint8.s,
+            inj_w,
+            pout,
+            pinj,
+            hc,
+            hidden,
+            256,
+            m,
+            c.rms_norm_eps,
+            s,
+        );
+        defer sm.deinit();
+        if (sm.h_next.ctx != null) {
+            const next_h = try moveOrReshape3(&sm.h_next, batch, seq_len, hc * hidden, s);
+            cmm.freeArr(h);
+            h.* = next_h;
+            if (pending.*) |*pd| {
+                pd.deinit();
+                pending.* = null;
+            }
+        }
+        if (!g_hc_smallm_nax_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged TurboNAX small-M NAX HC (M={d})\n", .{m});
+        }
+        var mixed = Array{ .ctx = null };
+        errdefer cmm.freeArr(&mixed);
+        var inj = Array{ .ctx = null };
+        errdefer cmm.freeArr(&inj);
+        mixed = try moveOrReshape3(&sm.mixed, batch, seq_len, hidden, s);
+        if (sm.inj.ctx != null) {
+            inj = try moveOrReshape4(&sm.inj, batch, seq_len, hc, 1, s);
+        }
+        return .{ .mixed = mixed, .inj = inj };
+    }
+
     if (mlx.streamIsGpu(s) and hint8HcEligible(c, h.*, w, batch, seq_len)) {
         if (pending.*) |*pd| {
             if (pd.hasDeferredMoe() or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
@@ -659,38 +751,6 @@ pub fn hcReadPendingWithQuantOpts(
                     mixed = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_reshape(&mixed, mx, &[_]c_int{ batch, seq_len, hidden }, 3, s));
                 }
-            }
-            return .{ .mixed = mixed, .inj = inj };
-        }
-        const dec_fuse_mode = tnx.qwen4.hc.hcDecFuseMode();
-        if (dec_fuse_mode != 0 and
-            !with_rot_out and
-            !with_rot_out_v2 and
-            m >= 1 and m <= 16 and
-            tnx.qwen4.hc.canUseHcDecFused(hc, hidden, @intCast(w.down.hint8.rows), m) and
-            w.down.hint8.fmt.scale == .block and w.down.hint8.fmt.h == 256 and w.down.hint8.fmt.b == 256)
-        {
-            var fused = try tnx.qwen4.hc.hcDecFused(h.*, w.norm_w, w.down.hint8.q, w.down.hint8.s, uq, us, inj_w, pout, pinj, hc, hidden, 256, m, c.rms_norm_eps, use_jhs, s);
-            defer fused.deinit();
-            if (fused.h_next.ctx != null) {
-                const next_h = try moveOrReshape3(&fused.h_next, batch, seq_len, hc * hidden, s);
-                cmm.freeArr(h);
-                h.* = next_h;
-                if (pending.*) |*pd| {
-                    pd.deinit();
-                    pending.* = null;
-                }
-            }
-            if (!g_hc_fused_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged TurboNAX 1-launch fused decode HC (M={d}, mode={d}, jhs={any})\n", .{ m, dec_fuse_mode, use_jhs });
-            }
-            var mixed = Array{ .ctx = null };
-            errdefer cmm.freeArr(&mixed);
-            var inj = Array{ .ctx = null };
-            errdefer cmm.freeArr(&inj);
-            mixed = try moveOrReshape3(&fused.mixed, batch, seq_len, hidden, s);
-            if (fused.inj.ctx != null) {
-                inj = try moveOrReshape4(&fused.inj, batch, seq_len, hc, 1, s);
             }
             return .{ .mixed = mixed, .inj = inj };
         }
@@ -1325,7 +1385,8 @@ fn canDeferWrite(
     else
         false;
     const can_defer_hint8 = mlx.streamIsGpu(s) and
-        (hint8HcEligible(c, h, w_next, batch, seq_len) or
+        (hint8HcSmallMNaxEligible(c, h, w_next, batch, seq_len) or
+            hint8HcEligible(c, h, w_next, batch, seq_len) or
             bf16HcEligible(c, h, w_next, batch, seq_len) or
             hint8HcPrefillEligible(c, h, w_next, batch, seq_len)) and
         mlx.mlx_array_dtype(inj) == .bfloat16 and
@@ -1353,7 +1414,8 @@ pub fn hcWriteOrDefer(
     else
         false;
     const can_defer_hint8 = mlx.streamIsGpu(s) and
-        (hint8HcEligible(c, h.*, w_next, batch, seq_len) or
+        (hint8HcSmallMNaxEligible(c, h.*, w_next, batch, seq_len) or
+            hint8HcEligible(c, h.*, w_next, batch, seq_len) or
             bf16HcEligible(c, h.*, w_next, batch, seq_len) or
             hint8HcPrefillEligible(c, h.*, w_next, batch, seq_len)) and
         mlx.mlx_array_dtype(inj) == .bfloat16 and
@@ -1853,6 +1915,10 @@ test "qwen4_hint8: HcRead defaults mixed_q/mixed_s to null and deinit handles nu
     if (std.c.getenv("MLX_SERVE_QWEN4_HC_FULL_FUSE") == null) {
         try std.testing.expect(!hcFullFuseEnabled());
         g_hc_full_fuse_flag.store(0, .monotonic);
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX") == null) {
+        try std.testing.expect(!hcSmallMNaxEnabled());
+        g_hc_smallm_nax_flag.store(0, .monotonic);
     }
     if (std.c.getenv("TNX_HC_FULL_FUSE_NSG") == null) {
         try std.testing.expectEqual(@as(c_int, 8), tnx.qwen4.hc.hcFullFuseNsg());
