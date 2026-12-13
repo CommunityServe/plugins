@@ -8366,6 +8366,9 @@ fn matmulPreRotatedChunked2d(
     out_dt: mlx.mlx_dtype,
     s: Stream,
 ) !Array {
+    if (h8l.preRotNaxEligible(lw, m_tot, s)) {
+        return h8l.matmulWithPreRotatedNax2d(x_rot, lw, m_tot, out_dt, s);
+    }
     if (m_tot <= h8l.w8a16PreRotatedMaxM() and h8l.w8a16PreRotatedBatchEligible(lw, m_tot, out_dt, s)) {
         return h8l.matmulWithPreRotated2d(x_rot, lw, 1, m_tot, out_dt, s);
     }

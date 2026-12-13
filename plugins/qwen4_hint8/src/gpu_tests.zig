@@ -27698,3 +27698,131 @@ test "gpu-q4h8: stacked sparse selection exact" {
     }
     std.debug.print("sparse selection exact PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 3A: HINT4L MoE S1+S2 Reuse Parity & 40L Microbench ===\n", .{});
+    try tnx.hint4l.moe.runWave3MoeReuseParity(st);
+    std.debug.print("\n=== Wave 3C: QSA Multi-Q KV-Sharing Parity & 10L Microbench ===\n", .{});
+    try tnx.qsa.runWave3QsaMultiQParity(st);
+
+    std.debug.print("\n=== Wave 3B: Pre-Rotated NAX out_proj/o_proj Parity & 40L Microbench ===\n", .{});
+    const alloc = std.heap.c_allocator;
+    const n_out: c_int = 2048;
+    const k_in: c_int = 4096;
+    const fmt = tnx.w8a8_block_f64.Format.hint8(@intCast(k_in)).?;
+    const fmt_r0: tnx.w8a8_block_f64.Format = .{ .h = 0, .scale = fmt.scale, .b = fmt.b, .wrow = fmt.wrow };
+    const w_bf = try makeRandBf16(0x7301, &[_]c_int{ n_out, k_in }, 0.15, st);
+    defer _ = mlx.mlx_array_free(w_bf);
+    var qw = try tnx.quantizeI8(w_bf, fmt, .w, st);
+    defer qw.deinit();
+    try evalAll(&[_]mlx.mlx_array{ qw.q, qw.s });
+
+    for ([_]c_int{ 48, 64, 80 }) |m_tot| {
+        const x_bf = try makeRandBf16(@intCast(0x7310 + m_tot), &[_]c_int{ m_tot, k_in }, 0.35, st);
+        defer _ = mlx.mlx_array_free(x_bf);
+        const x_rot = try tnx.rotateHint8(x_bf, 256, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(x_rot);
+        try evalSync(x_rot);
+
+        // Reference: chunked 16-row scalar SIMD pre-rotated GEMV (what matmulPreRotatedChunked2d ran before!)
+        const chunk_max: c_int = tnx.hint8_gemv.max_m;
+        var ref_parts: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_ref: usize = 0;
+        defer for (0..n_ref) |pi| cmm.freeArr(&ref_parts[pi]);
+        const st2 = [_]c_int{ 1, 1 };
+        var beg: c_int = 0;
+        while (beg < m_tot) {
+            const end = @min(beg + chunk_max, m_tot);
+            var sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sub);
+            try mlx.check(mlx.mlx_slice(&sub, x_rot, &[_]c_int{ beg, 0 }, 2, &[_]c_int{ end, k_in }, 2, &st2, 2, st));
+            ref_parts[n_ref] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(sub, qw.q, qw.s, .bfloat16, 4, st);
+            n_ref += 1;
+            beg = end;
+        }
+        var ref_vec = mlx.mlx_vector_array_new_data(&ref_parts[0], n_ref);
+        defer _ = mlx.mlx_vector_array_free(ref_vec);
+        var y_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y_ref);
+        try mlx.check(mlx.mlx_concatenate_axis(&y_ref, ref_vec, 0, st));
+        try evalSync(y_ref);
+        const ref_f32 = try readF32(y_ref, st);
+        defer alloc.free(ref_f32);
+
+        // Candidate: Pre-rotated R0 quantizeI8 + gemmI8Block (with 0-ULP repeat + tile sweep)
+        var qa1 = try tnx.quantizeI8(x_rot, fmt_r0, .x, st);
+        defer qa1.deinit();
+        const cfg0 = tnx.blockConfigFor(fmt, m_tot, n_out, k_in) orelse return error.Hint8BlockConfigMissing;
+        const y_a = try tnx.gemmI8Block(qa1.q, qw.q, qa1.s, qw.s, cfg0, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(y_a);
+        const y_b = try tnx.gemmI8Block(qa1.q, qw.q, qa1.s, qw.s, cfg0, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(y_b);
+        try evalAll(&[_]mlx.mlx_array{ y_a, y_b });
+        const a_f32 = try readF32(y_a, st);
+        defer alloc.free(a_f32);
+        const b_f32 = try readF32(y_b, st);
+        defer alloc.free(b_f32);
+        for (a_f32, b_f32) |va, vb| {
+            try testing.expectEqual(@as(u32, @bitCast(va)), @as(u32, @bitCast(vb)));
+        }
+        const cos_v = cosine(a_f32, ref_f32);
+        if (!(cos_v > 0.9995)) {
+            std.debug.print("FAIL PreRotNAX M={d} cos={d:.6}\n", .{ m_tot, cos_v });
+            return error.TestUnexpectedResult;
+        }
+
+        // Warm 40x timing: chunked GEMV vs PreRotNAX tile modes 0, 1, 3, 4
+        const n_iters: usize = 40;
+        // 1. Chunked GEMV
+        const t0_ref = nowNs();
+        for (0..n_iters) |_| {
+            var ps: [8]mlx.mlx_array = @splat(.{ .ctx = null });
+            var np: usize = 0;
+            defer for (0..np) |pi| cmm.freeArr(&ps[pi]);
+            var b0: c_int = 0;
+            while (b0 < m_tot) {
+                const e0 = @min(b0 + chunk_max, m_tot);
+                var sb = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sb);
+                try mlx.check(mlx.mlx_slice(&sb, x_rot, &[_]c_int{ b0, 0 }, 2, &[_]c_int{ e0, k_in }, 2, &st2, 2, st));
+                ps[np] = try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(sb, qw.q, qw.s, .bfloat16, 4, st);
+                np += 1;
+                b0 = e0;
+            }
+            var pv = mlx.mlx_vector_array_new_data(&ps[0], np);
+            defer _ = mlx.mlx_vector_array_free(pv);
+            var yr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(yr);
+            try mlx.check(mlx.mlx_concatenate_axis(&yr, pv, 0, st));
+            try evalSync(yr);
+        }
+        const ref_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_ref)) / 1_000_000.0;
+        std.debug.print("  M={d:2} (40L warm, cos={d:.6}): chunked_gemv={d:.2}ms", .{ m_tot, cos_v, ref_40l_ms });
+
+        for ([_]u8{ 0, 1, 3, 4 }) |tm| {
+            const cfg_tm = if (tm == 0) cfg0 else (tnx.tune.qwen4SmallMBlockConfig(tm, fmt, m_tot, n_out, k_in) orelse cfg0);
+            // Warmup 2x
+            for (0..2) |_| {
+                var qw_w = try tnx.quantizeI8(x_rot, fmt_r0, .x, st);
+                defer qw_w.deinit();
+                const yw = try tnx.gemmI8Block(qw_w.q, qw.q, qw_w.s, qw.s, cfg_tm, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(yw);
+                try evalSync(yw);
+            }
+            const t0_tm = nowNs();
+            for (0..n_iters) |_| {
+                var qw_i = try tnx.quantizeI8(x_rot, fmt_r0, .x, st);
+                defer qw_i.deinit();
+                const yi = try tnx.gemmI8Block(qw_i.q, qw.q, qw_i.s, qw.s, cfg_tm, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(yi);
+                try evalSync(yi);
+            }
+            const tm_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_tm)) / 1_000_000.0;
+            std.debug.print("  nax_t{d}={d:.2}ms", .{ tm, tm_40l_ms });
+        }
+        std.debug.print("\n", .{});
+    }
+    std.debug.print("gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact -> PASS\n", .{});
+}
