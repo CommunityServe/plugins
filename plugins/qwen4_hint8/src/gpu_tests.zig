@@ -27200,8 +27200,8 @@ test "gpu-q4h8: stacked P1 split unpack exact" {
         defer alloc.free(gu);
         const dn = try readF32(dn_i8, s);
         defer alloc.free(dn);
-        for ([_]u8{8, 9}) |mode| {
-            try testing.expect(!h8m.unpackLayerEnabled(mode, false));
+        for ([_]u8{ 8, 9, 10 }) |mode| {
+            try testing.expectEqual(mode == 10, h8m.unpackLayerEnabled(mode, false));
             try testing.expect(h8m.unpackLayerEnabled(mode, true));
             for (0..3) |rep| {
                 var dep = mlx.mlx_array_new();
