@@ -19306,6 +19306,7 @@ test "gpu-q4h8: w17i_moe_shared_stream MoE 2nd Metal GPU stream bit-exact parity
 test "gpu-q4h8: w17j_det5_hc_fuse 0-ULP bit-exact parity (zero and forced overflow) and S=17724 timing" {
     if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
     const s = mlx.gpuStream();
+    try h8m.prewarmFinalDn(s);
     const alloc = std.heap.c_allocator;
 
     const c_env = struct {
@@ -19396,6 +19397,37 @@ test "gpu-q4h8: w17j_det5_hc_fuse 0-ULP bit-exact parity (zero and forced overfl
             const stat = mlx.mlx_array_new_data(&stat_host, &[_]c_int{1}, 1, .uint32);
             defer _ = mlx.mlx_array_free(stat);
 
+            {
+                const dn_cfg = tnx.Config{ .mode = 2, .bm = 64, .bn = 128, .nsg = 8, .two = true, .fold = 1, .fb = 256 };
+                const dn_x_host = try alloc.alloc(i8, @intCast(m * 512));
+                defer alloc.free(dn_x_host);
+                const dn_w_host = try alloc.alloc(i8, @intCast(hidden * 512));
+                defer alloc.free(dn_w_host);
+                const dn_sc = try alloc.alloc(f32, @intCast(hidden * 2));
+                defer alloc.free(dn_sc);
+                for (dn_x_host, 0..) |*p, i| p.* = @intCast(@as(i32, @intCast((i * 73 + i / 11) % 255)) - 127);
+                for (dn_w_host, 0..) |*p, i| p.* = @intCast(@as(i32, @intCast((i * 47 + i / 29) % 255)) - 127);
+                for (dn_sc, 0..) |*p, i| p.* = 0.00013 * @as(f32, @floatFromInt(1 + i % 37));
+                const dn_x = mlx.mlx_array_new_data(dn_x_host.ptr, &[_]c_int{ m, 512 }, 2, .int8);
+                defer _ = mlx.mlx_array_free(dn_x);
+                const dn_w = mlx.mlx_array_new_data(dn_w_host.ptr, &[_]c_int{ hidden, 512 }, 2, .int8);
+                defer _ = mlx.mlx_array_free(dn_w);
+                const dn_xs = mlx.mlx_array_new_data(dn_sc.ptr, &[_]c_int{ 2, m }, 2, .float32);
+                defer _ = mlx.mlx_array_free(dn_xs);
+                const dn_ws = mlx.mlx_array_new_data(dn_sc.ptr, &[_]c_int{ 2, hidden }, 2, .float32);
+                defer _ = mlx.mlx_array_free(dn_ws);
+                const dn_orig = try tnx.gemmI8Block(dn_x, dn_w, dn_xs, dn_ws, dn_cfg, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(dn_orig);
+                const dn_ref = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(y_acc, htk, htv, bloom, stat, dn_orig, sg_bf, m, hidden, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(dn_ref);
+                const dn_try = try tnx.gemmI8BlockImpl(dn_x, dn_w, dn_xs, dn_ws, dn_cfg, .bfloat16, s, .{
+                    .det = .{ .y_acc = y_acc, .ht_key = htk, .ht_val = htv, .ovf_bloom = bloom, .ht_stat = stat }, .gate = sg_bf,
+                });
+                defer _ = mlx.mlx_array_free(dn_try);
+                try evalAll(&[_]mlx.mlx_array{ dn_ref, dn_try });
+                try testing.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(dn_ref) orelse return error.Unreadable)[0..n_acc], (mlx.mlx_array_data_bfloat16(dn_try) orelse return error.Unreadable)[0..n_acc]);
+                std.debug.print("FINAL_DN exact M={d} overflow={any}\n", .{ m, forced_ovf });
+            }
             const merged_2d = try tnx.hint8_moe_fused.finalizeDetI32Det5Prepared(y_acc, htk, htv, bloom, stat, shared_bf, sg_bf, m, hidden, .bfloat16, s);
             defer _ = mlx.mlx_array_free(merged_2d);
             var merged_3d = mlx.mlx_array_new();
