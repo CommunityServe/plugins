@@ -27909,3 +27909,17 @@ test "gpu-q4h8: Wave 9 HC Fusion exact" {
     try tnx.qwen4.hc.runWave9HcFusionParity(st);
     std.debug.print("gpu-q4h8: Wave 9 HC Fusion exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 10 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 10A: HC UP_BN=32 Weight-Amortization & Native M<=256 ===\n", .{});
+    try tnx.qwen4.hc.runWave10HcBn32Parity(st);
+    std.debug.print("\n=== Wave 10B: Split-K Router GEMM (MODE 51/52 Fold) ===\n", .{});
+    try tnx.hint8_moe_fused.runWave10RouterSplitKParity(st);
+    std.debug.print("\n=== Wave 10C-1: Native M=256 Weight-Stationary Q2_WIDE_NAX LM Head ===\n", .{});
+    try tnx.hint8_decode.runWave10Q2WstatParity(st);
+    std.debug.print("\n=== Wave 10C-2: MODE-17 S1 FIX57 & Coalesced S1->S2 Sorted MoE (M=64..256) ===\n", .{});
+    try tnx.hint4l.moe.runWave10MoeFix57SortedParity(st);
+    std.debug.print("gpu-q4h8: Wave 10 exact -> PASS\n", .{});
+}

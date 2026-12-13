@@ -48,9 +48,16 @@ pub fn hcSmallMNaxEnabled() bool {
     return enabled;
 }
 
+/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..256`).
+/// Delegates directly to `tnx.qwen4.hc.hcSmallMMaxM()` to avoid dual-cache drift.
+pub fn hcSmallMMaxM() c_int {
+    return tnx.qwen4.hc.hcSmallMMaxM();
+}
+
 /// Resets cached HC dispatch env flags so GPU tests calling `setenv` take effect immediately.
 pub fn reloadHcEnvForTest() void {
     g_hc_smallm_nax_flag.store(0, .monotonic);
+    tnx.qwen4.hc.reloadHcEnv();
     g_hc_dec_max_m.store(0, .monotonic);
     g_hc_mega_down_flag.store(0, .monotonic);
     g_hc_mega_min_m.store(0, .monotonic);
@@ -456,7 +463,7 @@ pub fn hcFlush(
 fn hint8HcSmallMNaxEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
     if (!cmm.inMultiStreamGroup() or !hcSmallMNaxEnabled() or !tnx.nax()) return false;
     const m = batch * seq_len;
-    if (m <= 16 or m > 128) return false;
+    if (m <= 16 or m > hcSmallMMaxM()) return false;
     if (hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
     if (c.hc_count != 4 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
@@ -1919,6 +1926,10 @@ test "qwen4_hint8: HcRead defaults mixed_q/mixed_s to null and deinit handles nu
     if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX") == null) {
         try std.testing.expect(!hcSmallMNaxEnabled());
         g_hc_smallm_nax_flag.store(0, .monotonic);
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M") == null) {
+        try std.testing.expectEqual(@as(c_int, 128), hcSmallMMaxM());
+        tnx.qwen4.hc.reloadHcEnv();
     }
     if (std.c.getenv("TNX_HC_FULL_FUSE_NSG") == null) {
         try std.testing.expectEqual(@as(c_int, 8), tnx.qwen4.hc.hcFullFuseNsg());

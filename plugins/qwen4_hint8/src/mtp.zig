@@ -8565,7 +8565,7 @@ fn greedyArgmaxFlat(
     else
         null;
     var try_q2 = (q2_opt != null);
-    const q2_max_m = tnx.hint8_decode.q2_max_m;
+    const q2_max_m = tnx.hint8_decode.q2MaxM();
     const gemv_max_m = tnx.hint8_gemv.max_m;
     var parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
     var n_parts: usize = 0;
