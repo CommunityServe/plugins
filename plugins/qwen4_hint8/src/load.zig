@@ -70,6 +70,7 @@ pub const LoadedModel = struct {
     ple_table: ple_table.EmbeddedBf16Table,
     gdn_scratch: gdn.GdnScratch = .{},
     df2_kv_pool: dflash2_mod.Dflash2GroupKvPool = .{},
+    trunk_kv_pool: attn.TrunkGroupKvPool = .{},
     mtp: ?mtp_mod.MtpWeights = null,
     dflash2: ?dflash2_mod.Dflash2Weights = null,
     resident_gpu_bytes: u64 = 0,
@@ -96,6 +97,7 @@ pub const LoadedModel = struct {
         self.ple_table.close();
         self.gdn_scratch.deinit();
         self.df2_kv_pool.deinit();
+        self.trunk_kv_pool.deinit();
         if (self.mtp) |*mw| mw.deinit();
         if (self.dflash2) |*dw| dw.deinit();
     }

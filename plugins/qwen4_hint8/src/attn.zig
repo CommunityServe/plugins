@@ -27,6 +27,8 @@ var g_sparse_tail_logged: std.atomic.Value(bool) = .init(false);
 var g_attn_oproj_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), >=1=min seq_len
 var g_qsa_mixed_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_qsa_batch_tail_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
+var g_group_kv_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
+var g_group_kv_pool_cap: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 512..16384 (default 2048)
 var g_batch_sparse_sdpa_mode: std.atomic.Value(u8) = .init(255); // 255=unset, else 0 or '1'..'4'
 
 /// Whether mixed dense (`kb == 0`) + sparse QSA batching is enabled
@@ -47,6 +49,35 @@ pub fn qsaBatchTailCommitEnabled() bool {
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_BATCH_TAIL_COMMIT")) |v| v[0] == '1' else false;
     g_qsa_batch_tail_commit_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
+}
+
+/// Opt-in Wave 14B persistent trunk `GroupKvPool` + `GroupQsaPool` (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`, default OFF):
+/// replaces `B_CAP=12` chunked SDPA + per-lane `cache_ops.append` + per-lane QSA tail/block commits with
+/// single-launch `K40` (`qsaGatherSdpaTreePooled`), `K41` (`qsaKvPoolAppendBatch`), and `K42` (`qsaPoolCommitTailsAndBlocks`).
+pub fn groupKvPoolEnabled() bool {
+    const cached = g_group_kv_pool_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_group_kv_pool_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Per-slot KV capacity (`kv_cap`, multiple of 4, default `2048`, clamped `512..16384`) for `TrunkGroupKvPool`
+/// (`MLX_SERVE_QWEN4_GROUP_KV_POOL_CAP`). Any batch where `hist_len + w > kv_cap` cleanly exports and falls back.
+pub fn groupKvPoolMaxCap() c_int {
+    const cached = g_group_kv_pool_cap.load(.monotonic);
+    if (cached > 0) return cached;
+    const raw_v: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL_CAP")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.fmt.parseInt(c_int, sp, 10) catch 2048;
+    } else 2048;
+    const clamped: c_int = @max(@as(c_int, 512), @min(@as(c_int, 16384), raw_v));
+    const aligned: c_int = @divTrunc(clamped, 4) * 4;
+    g_group_kv_pool_cap.store(aligned, .monotonic);
+    return aligned;
 }
 
 fn batchSparseSdpaMode() u8 {
@@ -3075,4 +3106,750 @@ pub fn forwardWithPreQuant(
     const q_epi = if (proj.j_all.ctx != null) proj.j_all else proj.q_proj;
     const q_epi_stride = if (proj.j_all.ctx != null) proj.j_stride else h_count * 2 * hd;
     return finishAttnOutStrided(aw, attn_out, proj.q_proj, q_epi, q_epi_stride, gate, h_count, hd, batch, seq_len, s);
+}
+
+// ── Wave 14B Persistent Trunk GroupKvPool + GroupQsaPool (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`) ──
+
+const TRUNK_KV_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int kh = int(threadgroup_position_in_grid.y);
+    \\const int t = int(threadgroup_position_in_grid.z);
+    \\const int dst_row = meta[0];
+    \\const int src_len = meta[1];
+    \\const int src_cap = meta[2];
+    \\const int kv_cap = meta[3];
+    \\if (d >= 256 || t >= src_len || t >= kv_cap) return;
+    \\const int kv_idx = kh / HKV;
+    \\const int h = kh - kv_idx * HKV;
+    \\const size_t src_off = (size_t(h) * size_t(src_cap) + size_t(t)) * 256ul + size_t(d);
+    \\const size_t dst_off = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(kv_cap) + size_t(t)) * 256ul) + size_t(d);
+    \\((device T*)kv_pool)[dst_off] = (kv_idx == 0) ? src_k[src_off] : src_v[src_off];
+    \\if (t == 0 && kh == 0 && d == 0) {
+    \\  sync_out[0] = dep[0] + 1;
+    \\}
+;
+
+const TRUNK_QSA_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int t = int(threadgroup_position_in_grid.y);
+    \\const int dst_row = meta[0];
+    \\const int src_len = meta[1];
+    \\const int dst_cap = meta[2];
+    \\if (d >= 128 || t >= src_len || t >= dst_cap) return;
+    \\const size_t src_off = size_t(t) * 128ul + size_t(d);
+    \\const size_t dst_off = (size_t(dst_row) * size_t(dst_cap) + size_t(t)) * 128ul + size_t(d);
+    \\((device T*)dst_pool)[dst_off] = src[src_off];
+    \\if (t == 0 && d == 0) {
+    \\  sync_out[0] = dep[0] + 1;
+    \\}
+;
+
+var g_trunk_kv_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_trunk_kv_import_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_trunk_qsa_import_kern: ?mlx.mlx_fast_metal_kernel = null;
+
+fn trunkKvPoolImportRow(
+    src_k: Array, // [1, HKV, src_cap, 256] bf16
+    src_v: Array, // [1, HKV, src_cap, 256] bf16
+    kv_pool: Array, // [CAP, 2, HKV, KV_CAP, 256] bf16
+    dep: Array, // [1] int32
+    dst_row: usize,
+    src_len: c_int,
+    src_cap: c_int,
+    kv_cap: c_int,
+    hkv: c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (src_len <= 0) return try cmm.cloneArr(dep);
+    const meta_vals = [8]i32{ @intCast(dst_row), src_len, src_cap, kv_cap, 0, 0, 0, 0 };
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_trunk_kv_pool_mu);
+    const kern = g_trunk_kv_import_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "src_k", "src_v", "kv_pool", "dep", "meta" };
+        const outs = [_][*:0]const u8{"sync_out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_kv_pool_import_row", iv, ov, TRUNK_KV_POOL_IMPORT_ROW_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_trunk_kv_import_kern = k;
+        break :blk_k k;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 2 * hkv, src_len));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HKV", hkv));
+
+    const ins = [_]Array{ src_k, src_v, kv_pool, dep, meta_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var sync_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sync_out);
+    try mlx.check(mlx.mlx_vector_array_get(&sync_out, out_vec, 0));
+    return sync_out;
+}
+
+fn trunkQsaPoolImportRow(
+    src: Array, // [1, src_len, 128] bf16
+    dst_pool: Array, // [CAP, dst_cap, 128] bf16
+    dep: Array, // [1] int32
+    dst_row: usize,
+    src_len: c_int,
+    dst_cap: c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (src_len <= 0) return try cmm.cloneArr(dep);
+    var src_c = mlx.mlx_array_new();
+    defer cmm.freeArr(&src_c);
+    try mlx.check(mlx.mlx_contiguous(&src_c, src, false, s));
+
+    const meta_vals = [8]i32{ @intCast(dst_row), src_len, dst_cap, 0, 0, 0, 0, 0 };
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_trunk_kv_pool_mu);
+    const kern = g_trunk_qsa_import_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "src", "dst_pool", "dep", "meta" };
+        const outs = [_][*:0]const u8{"sync_out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_qsa_pool_import_row", iv, ov, TRUNK_QSA_POOL_IMPORT_ROW_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_trunk_qsa_import_kern = k;
+        break :blk_k k;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, src_len, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+
+    const ins = [_]Array{ src_c, dst_pool, dep, meta_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var sync_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sync_out);
+    try mlx.check(mlx.mlx_vector_array_get(&sync_out, out_vec, 0));
+    return sync_out;
+}
+
+/// Persistent tombstoned batched trunk KV + QSA pool (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`).
+/// Mirrors `Dflash2GroupKvPool` with O(1) inline hash slot lookup, lazy capacity growth (`16 -> 32 -> ... -> 256`),
+/// explicit `kv_dep` / `qsa_dep` dependency tokens, and seamless delta export on solo fallback or eviction.
+pub const TrunkGroupKvPool = struct {
+    pub const max_pool_layers: usize = 16;
+    pub const max_pool_cap: usize = 256;
+    const ht_cap: usize = 512;
+    const ht_mask: usize = ht_cap - 1;
+
+    pub const SlotEntry = struct {
+        slot_key: usize = 0,
+        slot_epoch: u64 = 0,
+        cache: abi.Handle = null,
+        cache_ops: ?*const abi.CacheOps = null,
+        qsa_layers: ?[*]QsaSlotLayer = null,
+        bound_flag: ?*bool = null,
+        epoch_ptr: ?*u64 = null,
+        active: bool = false,
+        kv_len: c_int = 0,
+        base_cache_len: c_int = 0,
+    };
+
+    kv_pool: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [cap, 2, hkv, kv_cap, 256] bf16
+    kv_dep: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [1] int32
+    raw_tail_pool: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [cap, 3, 128] bf16
+    pooled_k_pool: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [cap, max_nb, 128] bf16
+    qsa_dep: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [1] int32
+    full_layer_indices: [max_pool_layers]usize = @splat(0),
+    slots: [max_pool_cap]SlotEntry = @splat(.{}),
+    ht_keys: [ht_cap]usize = @splat(0),
+    ht_rows: [ht_cap]u16 = @splat(0),
+    free_rows: [max_pool_cap]u16 = @splat(0),
+    free_top: usize = 0,
+    n_layers: usize = 0,
+    cap: usize = 0,
+    hkv: c_int = 0,
+    kv_cap: c_int = 0,
+    max_nb: c_int = 0,
+    active_count: usize = 0,
+    qsa_dirty: bool = false,
+
+    pub fn slotKey(slot_ptr: anytype) usize {
+        return @intFromPtr(slot_ptr);
+    }
+
+    inline fn htHash(key: usize) usize {
+        return ((key >> 4) *% 0x9e3779b97f4a7c15) >> (64 - 9);
+    }
+
+    fn htInsert(self: *TrunkGroupKvPool, key: usize, row: usize) void {
+        if (key == 0) return;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0 and self.ht_keys[idx] != key) {
+            idx = (idx + 1) & ht_mask;
+        }
+        self.ht_keys[idx] = key;
+        self.ht_rows[idx] = @intCast(row);
+    }
+
+    fn htRemove(self: *TrunkGroupKvPool, key: usize) void {
+        if (key == 0) return;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0) {
+            if (self.ht_keys[idx] == key) break;
+            idx = (idx + 1) & ht_mask;
+        }
+        if (self.ht_keys[idx] == 0) return;
+        var hole = idx;
+        var cur = (hole + 1) & ht_mask;
+        while (self.ht_keys[cur] != 0) {
+            const home = htHash(self.ht_keys[cur]);
+            const dist_hole = (hole -% home) & ht_mask;
+            const dist_cur = (cur -% home) & ht_mask;
+            if (dist_hole < dist_cur) {
+                self.ht_keys[hole] = self.ht_keys[cur];
+                self.ht_rows[hole] = self.ht_rows[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & ht_mask;
+        }
+        self.ht_keys[hole] = 0;
+        self.ht_rows[hole] = 0;
+    }
+
+    pub fn deinit(self: *TrunkGroupKvPool) void {
+        for (0..max_pool_layers) |qi| {
+            cmm.freeArr(&self.kv_pool[qi]);
+            cmm.freeArr(&self.kv_dep[qi]);
+            cmm.freeArr(&self.raw_tail_pool[qi]);
+            cmm.freeArr(&self.pooled_k_pool[qi]);
+            cmm.freeArr(&self.qsa_dep[qi]);
+        }
+        for (0..self.cap) |r| {
+            if (self.slots[r].active) {
+                if (self.slots[r].bound_flag) |bf| bf.* = false;
+            }
+        }
+        @memset(&self.slots, .{});
+        @memset(&self.ht_keys, 0);
+        @memset(&self.ht_rows, 0);
+        self.free_top = 0;
+        self.n_layers = 0;
+        self.cap = 0;
+        self.hkv = 0;
+        self.kv_cap = 0;
+        self.max_nb = 0;
+        self.active_count = 0;
+        self.qsa_dirty = false;
+    }
+
+    pub fn findSlot(self: *const TrunkGroupKvPool, key: usize) ?usize {
+        if (key == 0 or self.cap == 0) return null;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0) {
+            if (self.ht_keys[idx] == key) {
+                const r: usize = self.ht_rows[idx];
+                if (r < self.cap and self.slots[r].active and self.slots[r].slot_key == key) return r;
+                return null;
+            }
+            idx = (idx + 1) & ht_mask;
+        }
+        return null;
+    }
+
+    pub fn tombstoneSlot(self: *TrunkGroupKvPool, key: usize) void {
+        const row = self.findSlot(key) orelse return;
+        self.tombstoneRow(row);
+    }
+
+    fn tombstoneRow(self: *TrunkGroupKvPool, row: usize) void {
+        if (row >= self.cap or !self.slots[row].active) return;
+        const old_key = self.slots[row].slot_key;
+        if (self.slots[row].bound_flag) |bf| bf.* = false;
+        self.htRemove(old_key);
+        self.slots[row] = .{};
+        self.free_rows[self.free_top] = @intCast(row);
+        self.free_top += 1;
+        self.active_count -= 1;
+    }
+
+    pub fn ensureCapacity(
+        self: *TrunkGroupKvPool,
+        n_layers: usize,
+        full_layer_indices: []const usize,
+        min_cap: usize,
+        hkv: c_int,
+        kv_cap: c_int,
+        s: Stream,
+    ) !void {
+        if (n_layers == 0 or n_layers > max_pool_layers or min_cap > max_pool_cap or full_layer_indices.len < n_layers) {
+            return error.InvalidBatchSize;
+        }
+        const max_nb: c_int = @divTrunc(kv_cap, 4);
+        if (max_nb < 1 or hkv < 1) return error.InvalidShape;
+
+        const geom_match = self.cap > 0 and self.n_layers == n_layers and self.hkv == hkv and self.kv_cap == kv_cap;
+        if (!geom_match) {
+            if (self.active_count > 0) {
+                try self.exportAllActive(s);
+            }
+            self.deinit();
+            const want_cap = @min(max_pool_cap, std.math.ceilPowerOfTwo(usize, @max(min_cap, 16)) catch max_pool_cap);
+            const kv_sh = [_]c_int{ @intCast(want_cap), 2, hkv, kv_cap, 256 };
+            const tail_sh = [_]c_int{ @intCast(want_cap), 3, 128 };
+            const pool_sh = [_]c_int{ @intCast(want_cap), max_nb, 128 };
+            const zero_i: i32 = 0;
+            var init_buf: [max_pool_layers * 3]Array = @splat(.{ .ctx = null });
+            var n_init: usize = 0;
+            errdefer self.deinit();
+            for (0..n_layers) |qi| {
+                self.full_layer_indices[qi] = full_layer_indices[qi];
+                self.kv_pool[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&self.kv_pool[qi], &kv_sh, 5, .bfloat16, s));
+                self.raw_tail_pool[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&self.raw_tail_pool[qi], &tail_sh, 3, .bfloat16, s));
+                self.pooled_k_pool[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&self.pooled_k_pool[qi], &pool_sh, 3, .bfloat16, s));
+                self.kv_dep[qi] = mlx.mlx_array_new_data(&zero_i, &[_]c_int{1}, 1, .int32);
+                self.qsa_dep[qi] = mlx.mlx_array_new_data(&zero_i, &[_]c_int{1}, 1, .int32);
+                init_buf[n_init] = self.kv_pool[qi];
+                n_init += 1;
+                init_buf[n_init] = self.raw_tail_pool[qi];
+                n_init += 1;
+                init_buf[n_init] = self.pooled_k_pool[qi];
+                n_init += 1;
+            }
+            const ev = mlx.mlx_vector_array_new_data(&init_buf, n_init);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            self.n_layers = n_layers;
+            self.cap = want_cap;
+            self.hkv = hkv;
+            self.kv_cap = kv_cap;
+            self.max_nb = max_nb;
+            self.active_count = 0;
+            self.qsa_dirty = false;
+            self.free_top = 0;
+            var r: usize = want_cap;
+            while (r > 0) {
+                r -= 1;
+                self.free_rows[self.free_top] = @intCast(r);
+                self.free_top += 1;
+            }
+            return;
+        }
+        if (min_cap <= self.cap) return;
+
+        // Grow capacity lazily (16 -> 32 -> 64 -> 128 -> 256): sync pending writes first.
+        try self.syncDeps();
+        const old_cap = self.cap;
+        const new_cap = @min(max_pool_cap, std.math.ceilPowerOfTwo(usize, min_cap) catch max_pool_cap);
+        const kv_sh = [_]c_int{ @intCast(new_cap), 2, hkv, kv_cap, 256 };
+        const tail_sh = [_]c_int{ @intCast(new_cap), 3, 128 };
+        const pool_sh = [_]c_int{ @intCast(new_cap), max_nb, 128 };
+        const st5 = [_]c_int{ 1, 1, 1, 1, 1 };
+        const st3 = [_]c_int{ 1, 1, 1 };
+
+        var new_kvs: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var new_tails: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var new_pooled: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        errdefer for (0..n_layers) |qi| {
+            cmm.freeArr(&new_kvs[qi]);
+            cmm.freeArr(&new_tails[qi]);
+            cmm.freeArr(&new_pooled[qi]);
+        };
+        var ev_buf: [max_pool_layers * 3]Array = @splat(.{ .ctx = null });
+        var ev_n: usize = 0;
+        for (0..n_layers) |qi| {
+            {
+                var z = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z);
+                try mlx.check(mlx.mlx_zeros(&z, &kv_sh, 5, .bfloat16, s));
+                var upd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(upd);
+                try mlx.check(mlx.mlx_slice_update(&upd, z, self.kv_pool[qi], &[_]c_int{ 0, 0, 0, 0, 0 }, 5, &[_]c_int{ @intCast(old_cap), 2, hkv, kv_cap, 256 }, 5, &st5, 5, s));
+                new_kvs[qi] = upd;
+                ev_buf[ev_n] = upd;
+                ev_n += 1;
+            }
+            {
+                var z = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z);
+                try mlx.check(mlx.mlx_zeros(&z, &tail_sh, 3, .bfloat16, s));
+                var upd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(upd);
+                try mlx.check(mlx.mlx_slice_update(&upd, z, self.raw_tail_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), 3, 128 }, 3, &st3, 3, s));
+                new_tails[qi] = upd;
+                ev_buf[ev_n] = upd;
+                ev_n += 1;
+            }
+            {
+                var z = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z);
+                try mlx.check(mlx.mlx_zeros(&z, &pool_sh, 3, .bfloat16, s));
+                var upd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(upd);
+                try mlx.check(mlx.mlx_slice_update(&upd, z, self.pooled_k_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), max_nb, 128 }, 3, &st3, 3, s));
+                new_pooled[qi] = upd;
+                ev_buf[ev_n] = upd;
+                ev_n += 1;
+            }
+        }
+        const ev = mlx.mlx_vector_array_new_data(&ev_buf, ev_n);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+        for (0..n_layers) |qi| {
+            cmm.freeArr(&self.kv_pool[qi]);
+            self.kv_pool[qi] = new_kvs[qi];
+            cmm.freeArr(&self.raw_tail_pool[qi]);
+            self.raw_tail_pool[qi] = new_tails[qi];
+            cmm.freeArr(&self.pooled_k_pool[qi]);
+            self.pooled_k_pool[qi] = new_pooled[qi];
+        }
+        var r: usize = new_cap;
+        while (r > old_cap) {
+            r -= 1;
+            self.free_rows[self.free_top] = @intCast(r);
+            self.free_top += 1;
+        }
+        self.cap = new_cap;
+    }
+
+    pub fn syncDeps(self: *TrunkGroupKvPool) !void {
+        if (self.n_layers == 0) return;
+        var buf: [max_pool_layers * 2]Array = @splat(.{ .ctx = null });
+        var n: usize = 0;
+        for (0..self.n_layers) |qi| {
+            if (self.kv_dep[qi].ctx != null) {
+                buf[n] = self.kv_dep[qi];
+                n += 1;
+            }
+            if (self.qsa_dep[qi].ctx != null) {
+                buf[n] = self.qsa_dep[qi];
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&buf, n);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+        self.qsa_dirty = false;
+    }
+
+    pub fn asyncFlushQsaDepsIfDirty(self: *TrunkGroupKvPool) !void {
+        if (!self.qsa_dirty or self.n_layers == 0) return;
+        var buf: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var n: usize = 0;
+        for (0..self.n_layers) |qi| {
+            if (self.qsa_dep[qi].ctx != null) {
+                buf[n] = self.qsa_dep[qi];
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&buf, n);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_async_eval(ev));
+        }
+        self.qsa_dirty = false;
+    }
+
+    /// Ensures a slot is bound in `TrunkGroupKvPool`, importing prefilled KV + QSA state on first join.
+    /// Returns the assigned pool row index (`0..cap-1`).
+    pub fn ensureSlotBound(
+        self: *TrunkGroupKvPool,
+        c: *const cfg_mod.Config,
+        full_aws: []const *const FullAttnWeights,
+        slot_key: usize,
+        bound_flag: *bool,
+        slot_epoch: *u64,
+        cache: abi.Handle,
+        cache_ops: *const abi.CacheOps,
+        qsa_layers: []QsaSlotLayer,
+        s: Stream,
+    ) !usize {
+        if (self.findSlot(slot_key)) |row| {
+            const ent = &self.slots[row];
+            const li0 = self.full_layer_indices[0];
+            if (ent.slot_epoch == slot_epoch.* and ent.cache == cache and ent.kv_len == qsa_layers[li0].hist_len) {
+                ent.cache_ops = cache_ops;
+                ent.qsa_layers = qsa_layers.ptr;
+                ent.bound_flag = bound_flag;
+                ent.epoch_ptr = slot_epoch;
+                bound_flag.* = true;
+                return row;
+            }
+            self.tombstoneRow(row);
+        }
+
+        if (self.free_top == 0) {
+            try self.ensureCapacity(self.n_layers, self.full_layer_indices[0..self.n_layers], self.cap + 1, self.hkv, self.kv_cap, s);
+        }
+        self.free_top -= 1;
+        const row: usize = self.free_rows[self.free_top];
+        self.active_count += 1;
+        errdefer {
+            self.free_rows[self.free_top] = @intCast(row);
+            self.free_top += 1;
+            self.active_count -= 1;
+        }
+
+        const hist_len: c_int = @intCast(cache_ops.len(cache, 0));
+        if (hist_len > self.kv_cap) return error.InvalidShape;
+
+        for (0..self.n_layers) |qi| {
+            const li = self.full_layer_indices[qi];
+            const ql = &qsa_layers[li];
+            if (ql.pending_k_len > 0) {
+                try flushQsaPending(c, full_aws[qi], ql, s);
+            }
+            const layer_len: c_int = @intCast(cache_ops.len(cache, @intCast(qi)));
+            if (layer_len != hist_len or ql.hist_len != hist_len) return error.InvalidShape;
+
+            if (hist_len > 0) {
+                var kv_vw: abi.KvView = .{};
+                const v_vw = cache_ops.view(cache, @intCast(qi), .{ .ctx = s.ctx }, &kv_vw);
+                if (!v_vw.isOk()) return error.CacheViewFailed;
+                defer cache_ops.release(&kv_vw);
+                const sk = Array{ .ctx = kv_vw.k.ctx };
+                const sv = Array{ .ctx = kv_vw.v.ctx };
+                if (mlx.mlx_array_dtype(sk) != .bfloat16 or mlx.mlx_array_dtype(sv) != .bfloat16) return error.InvalidShape;
+                const next_kdep = try trunkKvPoolImportRow(sk, sv, self.kv_pool[qi], self.kv_dep[qi], row, hist_len, @intCast(kv_vw.capacity), self.kv_cap, self.hkv, s);
+                cmm.freeArr(&self.kv_dep[qi]);
+                self.kv_dep[qi] = next_kdep;
+
+                const nb = ql.pooledCount();
+                if (nb > 0) {
+                    if (nb > self.max_nb) return error.InvalidShape;
+                    const pv = try ql.pooledView(s);
+                    defer _ = mlx.mlx_array_free(pv);
+                    if (mlx.mlx_array_dtype(pv) != .bfloat16) return error.InvalidShape;
+                    const next_qdep = try trunkQsaPoolImportRow(pv, self.pooled_k_pool[qi], self.qsa_dep[qi], row, nb, self.max_nb, s);
+                    cmm.freeArr(&self.qsa_dep[qi]);
+                    self.qsa_dep[qi] = next_qdep;
+                    self.qsa_dirty = true;
+                }
+                if (ql.raw_tail.ctx != null) {
+                    const tl = mlx.getShape(ql.raw_tail)[1];
+                    if (tl > 0) {
+                        if (tl > 3 or mlx.mlx_array_dtype(ql.raw_tail) != .bfloat16) return error.InvalidShape;
+                        const next_qdep = try trunkQsaPoolImportRow(ql.raw_tail, self.raw_tail_pool[qi], self.qsa_dep[qi], row, tl, 3, s);
+                        cmm.freeArr(&self.qsa_dep[qi]);
+                        self.qsa_dep[qi] = next_qdep;
+                        self.qsa_dirty = true;
+                    }
+                }
+            }
+        }
+
+        self.slots[row] = .{
+            .slot_key = slot_key,
+            .slot_epoch = slot_epoch.*,
+            .cache = cache,
+            .cache_ops = cache_ops,
+            .qsa_layers = qsa_layers.ptr,
+            .bound_flag = bound_flag,
+            .epoch_ptr = slot_epoch,
+            .active = true,
+            .kv_len = hist_len,
+            .base_cache_len = hist_len,
+        };
+        self.htInsert(slot_key, row);
+        bound_flag.* = true;
+        return row;
+    }
+
+    fn exportRowLocked(self: *TrunkGroupKvPool, row: usize, s: Stream) !bool {
+        if (row >= self.cap or !self.slots[row].active) return false;
+        const ent = self.slots[row];
+        if (ent.epoch_ptr) |ep| {
+            if (ent.slot_epoch != ep.*) {
+                self.tombstoneRow(row);
+                return false;
+            }
+        }
+        const cops = ent.cache_ops orelse {
+            self.tombstoneRow(row);
+            return false;
+        };
+        const qsa_ptr = ent.qsa_layers orelse {
+            self.tombstoneRow(row);
+            return false;
+        };
+
+        try self.syncDeps();
+
+        const st5 = [_]c_int{ 1, 1, 1, 1, 1 };
+        const st3 = [_]c_int{ 1, 1, 1 };
+        const r_i: c_int = @intCast(row);
+        const delta_len: c_int = ent.kv_len - ent.base_cache_len;
+        const total_nb: c_int = @divTrunc(ent.kv_len, 4);
+        const total_rem: c_int = @rem(ent.kv_len, 4);
+
+        var k_owns: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var v_owns: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var p_owns: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var t_owns: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        defer for (0..self.n_layers) |qi| {
+            cmm.freeArr(&k_owns[qi]);
+            cmm.freeArr(&v_owns[qi]);
+            cmm.freeArr(&p_owns[qi]);
+            cmm.freeArr(&t_owns[qi]);
+        };
+
+        var ev_buf: [max_pool_layers * 4]Array = @splat(.{ .ctx = null });
+        var ev_n: usize = 0;
+        for (0..self.n_layers) |qi| {
+            if (delta_len > 0) {
+                var k_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(k_sl);
+                try mlx.check(mlx.mlx_slice(&k_sl, self.kv_pool[qi], &[_]c_int{ r_i, 0, 0, ent.base_cache_len, 0 }, 5, &[_]c_int{ r_i + 1, 1, self.hkv, ent.kv_len, 256 }, 5, &st5, 5, s));
+                var k_4d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(k_4d);
+                try mlx.check(mlx.mlx_reshape(&k_4d, k_sl, &[_]c_int{ 1, self.hkv, delta_len, 256 }, 4, s));
+                k_owns[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&k_owns[qi], k_4d, true, s));
+                ev_buf[ev_n] = k_owns[qi];
+                ev_n += 1;
+
+                var v_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(v_sl);
+                try mlx.check(mlx.mlx_slice(&v_sl, self.kv_pool[qi], &[_]c_int{ r_i, 1, 0, ent.base_cache_len, 0 }, 5, &[_]c_int{ r_i + 1, 2, self.hkv, ent.kv_len, 256 }, 5, &st5, 5, s));
+                var v_4d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(v_4d);
+                try mlx.check(mlx.mlx_reshape(&v_4d, v_sl, &[_]c_int{ 1, self.hkv, delta_len, 256 }, 4, s));
+                v_owns[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&v_owns[qi], v_4d, true, s));
+                ev_buf[ev_n] = v_owns[qi];
+                ev_n += 1;
+            }
+            if (total_nb > 0) {
+                var p_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p_sl);
+                try mlx.check(mlx.mlx_slice(&p_sl, self.pooled_k_pool[qi], &[_]c_int{ r_i, 0, 0 }, 3, &[_]c_int{ r_i + 1, total_nb, 128 }, 3, &st3, 3, s));
+                p_owns[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&p_owns[qi], p_sl, true, s));
+                ev_buf[ev_n] = p_owns[qi];
+                ev_n += 1;
+            }
+            if (total_rem > 0) {
+                var t_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t_sl);
+                try mlx.check(mlx.mlx_slice(&t_sl, self.raw_tail_pool[qi], &[_]c_int{ r_i, 0, 0 }, 3, &[_]c_int{ r_i + 1, total_rem, 128 }, 3, &st3, 3, s));
+                t_owns[qi] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_contiguous(&t_owns[qi], t_sl, true, s));
+                ev_buf[ev_n] = t_owns[qi];
+                ev_n += 1;
+            }
+        }
+        // Synchronously evaluate all detached slices before returning `row` to `free_rows`.
+        if (ev_n > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&ev_buf, ev_n);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+
+        for (0..self.n_layers) |qi| {
+            if (delta_len > 0) {
+                var kv_v: abi.KvView = .{};
+                const v_app = cops.append(ent.cache, @intCast(qi), .{ .ctx = k_owns[qi].ctx }, .{ .ctx = v_owns[qi].ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
+                if (!v_app.isOk()) return error.CacheAppendFailed;
+                cops.release(&kv_v);
+            }
+            const li = self.full_layer_indices[qi];
+            const ql = &qsa_ptr[li];
+            cmm.freeArr(&ql.pooled);
+            cmm.freeArr(&ql.pooled_buf);
+            cmm.freeArr(&ql.pooled_q_buf);
+            cmm.freeArr(&ql.pooled_s_buf);
+            ql.pooled_len = 0;
+            ql.pooled_cap = 0;
+            ql.pooled_q_len = 0;
+            if (total_nb > 0) {
+                ql.pooled = p_owns[qi];
+                p_owns[qi] = .{ .ctx = null };
+            }
+            cmm.freeArr(&ql.raw_tail);
+            if (total_rem > 0) {
+                ql.raw_tail = t_owns[qi];
+                t_owns[qi] = .{ .ctx = null };
+            }
+            ql.hist_len = ent.kv_len;
+        }
+        if (ent.epoch_ptr) |ep| ep.* +%= 1;
+        self.tombstoneRow(row);
+        return true;
+    }
+
+    pub fn exportSlotIfBound(self: *TrunkGroupKvPool, slot_key: usize, s: Stream) !bool {
+        const row = self.findSlot(slot_key) orelse return false;
+        return self.exportRowLocked(row, s);
+    }
+
+    pub fn exportAllActive(self: *TrunkGroupKvPool, s: Stream) !void {
+        if (self.active_count == 0) return;
+        for (0..self.cap) |r| {
+            if (self.slots[r].active) {
+                _ = try self.exportRowLocked(r, s);
+            }
+        }
+    }
+};
+
+test "qwen4_hint8: groupKvPoolEnabled defaults false and TrunkGroupKvPool O(1) hash insert/find/tombstone" {
+    try std.testing.expect(!groupKvPoolEnabled() or std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL") != null);
+    var pool: TrunkGroupKvPool = .{};
+    pool.cap = 16;
+    for (0..16) |r| {
+        const k: usize = 0x10000 + r * 0x40;
+        pool.slots[r] = .{ .slot_key = k, .active = true, .kv_len = @intCast(10 + r) };
+        pool.htInsert(k, r);
+        pool.active_count += 1;
+    }
+    for (0..16) |r| {
+        const k: usize = 0x10000 + r * 0x40;
+        try std.testing.expectEqual(@as(?usize, r), pool.findSlot(k));
+    }
+    // Tombstone even rows and verify odd rows remain O(1) findable (backward-shift invariant)
+    var r: usize = 0;
+    while (r < 16) : (r += 2) {
+        pool.tombstoneSlot(0x10000 + r * 0x40);
+    }
+    try std.testing.expectEqual(@as(usize, 8), pool.active_count);
+    for (0..16) |ri| {
+        const k: usize = 0x10000 + ri * 0x40;
+        if (ri % 2 == 0) {
+            try std.testing.expectEqual(@as(?usize, null), pool.findSlot(k));
+        } else {
+            try std.testing.expectEqual(@as(?usize, ri), pool.findSlot(k));
+        }
+    }
 }

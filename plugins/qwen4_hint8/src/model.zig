@@ -45,6 +45,9 @@ pub const SlotState = struct {
     ple_group_bound: bool = false,
     ple_group_row: u16 = 0,
     ple_group_gen: u64 = 0,
+    /// Persistent tombstoned trunk KV+QSA pool membership (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`).
+    kv_pool_bound: bool = false,
+    kv_pool_epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -62,6 +65,8 @@ pub const SlotState = struct {
         self.ple_group_bound = false;
         self.ple_group_row = 0;
         self.ple_group_gen = 0;
+        self.kv_pool_bound = false;
+        self.kv_pool_epoch +%= 1;
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();
@@ -357,6 +362,7 @@ pub fn forward(
     if (offset == 0) {
         m.gdn_scratch.tombstoneW1Handle(cache);
         if (slot_id != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_id);
+        m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
         slot.reset();
         if (mtp_slot) |ms| {
             if (ms.dflash2_state) |*ds| {
@@ -365,7 +371,7 @@ pub fn forward(
             ms.reset();
         }
     } else {
-        if (slot.gdn_group_bound or slot.ple_group_bound) {
+        if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
             try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
         }
         if (mtp_slot) |ms| {
@@ -1315,6 +1321,7 @@ pub fn forwardBatched(
         if (off_buf[bi] == 0) {
             m.gdn_scratch.tombstoneW1Handle(caches[bi]);
             if (sids_opt) |sids| m.gdn_scratch.tombstoneW1Slot(sids[bi]);
+            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[bi]));
             slots[bi].reset();
             if (mtp_slots[bi]) |ms| {
                 if (ms.dflash2_state) |*ds| {
@@ -1323,7 +1330,7 @@ pub fn forwardBatched(
                 ms.reset();
             }
         } else {
-            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 any_persist_bound = true;
             }
             if (mtp_slots[bi]) |ms| {
@@ -1340,7 +1347,7 @@ pub fn forwardBatched(
     if (any_persist_bound) {
         try mtp_mod.flushPersistentGroupsForModel(m, s);
         for (0..b_cnt) |bi| {
-            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 try mtp_mod.flushSlotFromPersistentGroup(m, slots[bi], caches[bi], cache_ops);
             }
         }
@@ -1670,6 +1677,7 @@ pub fn forwardPrefillGroup(
         if (offsets[k] == 0) {
             m.gdn_scratch.tombstoneW1Handle(caches[k]);
             if (slot_ids[k] != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_ids[k]);
+            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k]));
             slots[k].reset();
             if (mtp_slots[k]) |ms| {
                 if (ms.dflash2_state) |*ds| {
@@ -1678,7 +1686,7 @@ pub fn forwardPrefillGroup(
                 ms.reset();
             }
         } else {
-            if (slots[k].gdn_group_bound or slots[k].ple_group_bound) {
+            if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 any_persist_bound = true;
             }
             if (mtp_slots[k]) |ms| {
@@ -1702,7 +1710,7 @@ pub fn forwardPrefillGroup(
     if (any_persist_bound) {
         try mtp_mod.flushPersistentGroupsForModel(m, s);
         for (0..n) |k| {
-            if (slots[k].gdn_group_bound or slots[k].ple_group_bound) {
+            if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 try mtp_mod.flushSlotFromPersistentGroup(m, slots[k], caches[k], cache_ops);
             }
         }

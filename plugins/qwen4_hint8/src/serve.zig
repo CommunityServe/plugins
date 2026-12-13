@@ -564,7 +564,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     else
         null;
     const pos0: u32 = if (f.positions.len > 0) f.positions.slice()[0] else 0;
-    if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound)) {
+    if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound)) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
@@ -651,7 +651,7 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-    if (slot.gdn_group_bound or slot.ple_group_bound) {
+    if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
@@ -671,7 +671,7 @@ pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) 
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-    if (slot.gdn_group_bound or slot.ple_group_bound) {
+    if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
@@ -737,7 +737,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
-    if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound)) {
+    if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound or trunk_slots[0].kv_pool_bound)) {
         if (fs[0].cache_ops) |cops| {
             if (fs[0].caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
@@ -774,7 +774,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
     if (nu == 1) {
-        if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound) {
+        if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound or trunk_slots[0].kv_pool_bound) {
             if (fs[0].cache_ops) |cops| {
                 if (fs[0].caches.len > 0) {
                     mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|

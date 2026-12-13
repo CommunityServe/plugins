@@ -913,6 +913,39 @@ var g_moe_s1_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(def
 var g_moe_s1_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_quant_with_rot_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_quant_with_rot_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_ws_i8_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1=s2_bn=64, 2=s2_bn=128
+var g_moe_ws_i8_tp: std.atomic.Value(u8) = .init(0); // 0=unset, cached 1 or 2 (default 2)
+var g_moe_ws_i8_logged: std.atomic.Value(bool) = .init(false);
+
+/// Opt-in Wave 14A Direct Weight-Stationary Inline INT8 NAX MoE (`MLX_SERVE_QWEN4_MOE_WS_I8`, default `0` OFF, B>=2 only):
+///   - `0` (default): OFF
+///   - `1` (or `"true"`): `MODE 29` + `MODE 30` with `s2_bn = 64`
+///   - `2`: `MODE 29` + `MODE 30` with `s2_bn = 128`
+pub fn moeWsI8Mode() u8 {
+    const cached = g_moe_ws_i8_mode.load(.monotonic);
+    if (cached != 255) return cached;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_WS_I8")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) break :blk 1;
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        break :blk 0;
+    } else 0;
+    g_moe_ws_i8_mode.store(mode, .monotonic);
+    return mode;
+}
+
+/// Optional tile-pair factor (`1` or `2`, default `2`) for Wave 14A WS-INT8 NAX MoE (`MLX_SERVE_QWEN4_MOE_WS_I8_TP`).
+pub fn moeWsI8TilePair() c_int {
+    const cached = g_moe_ws_i8_tp.load(.monotonic);
+    if (cached != 0) return cached;
+    const tp: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "1")) break :blk 1;
+        break :blk 2;
+    } else 2;
+    g_moe_ws_i8_tp.store(tp, .monotonic);
+    return tp;
+}
 
 /// Opt-in fused `quantizeI8WithRot` for MoE small-M grouped path (`MLX_SERVE_QWEN4_MOE_QUANT_WITH_ROT=1`, default OFF).
 pub fn moeQuantWithRotEnabled() bool {
@@ -1010,9 +1043,9 @@ fn moeUstatsEnabled() bool {
     return on;
 }
 
-var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..512
+var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..1024
 
-/// Maximum M (`16..512`, default `32`) routed through MoE decode / grouped GEMV / Wave 11 hybrid kernels.
+/// Maximum M (`16..1024`, default `32`) routed through MoE decode / grouped GEMV / Wave 11 hybrid / Wave 14A WS-INT8 kernels.
 pub fn moeDecodeMaxM() c_int {
     const cached = g_moe_dec_max_m.load(.monotonic);
     if (cached > 0) return cached;
@@ -1020,7 +1053,7 @@ pub fn moeDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 512), raw_v));
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 1024), raw_v));
     g_moe_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -1360,7 +1393,7 @@ pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, bat
     const m = batch * seq_len;
     if (canUseHint4lPairM(&mw.routed.hint4l, m, @intCast(c.hidden_size), @intCast(c.moe_intermediate_size))) return false;
     const min_unpack_m = unpackPrefillMinM();
-    if (m <= moeDecodeMaxM() or min_unpack_m <= 0 or (h4lDirectNaxEnabled() and m < min_unpack_m)) return false;
+    if (m <= moeDecodeMaxM() or (cmm.inMultiStreamGroup() and m <= moeDecodeMaxM()) or min_unpack_m <= 0 or (h4lDirectNaxEnabled() and m < min_unpack_m)) return false;
     return c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0 and
         c.hidden_size > 0 and @rem(c.hidden_size, 256) == 0;
 }
@@ -2167,6 +2200,49 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
     const in_ms_grp = cmm.inMultiStreamGroup();
+    const ws_i8_mode = moeWsI8Mode();
+    if (in_ms_grp and ws_i8_mode > 0 and m >= 17 and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 8192 and
+        mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and
+        @rem(k, 256) == 0 and @rem(inter, 256) == 0 and w.group_size == 16 and hint4lNLut(w) == 16)
+    {
+        const fmt_k_ws = tnx.hint8Format(@intCast(k)) orelse return error.InvalidHint8Shape;
+        const x_key_ws: ?*anyopaque = if (x_2d.ctx != null) x_2d.ctx else ac.x_ctx;
+        const qx_ws = try ac.getQuant(x_key_ws, x_2d, fmt_k_ws, s);
+        const tile_pair: c_int = moeWsI8TilePair();
+        const s2_bn: c_int = if (ws_i8_mode == 2) 128 else 64;
+        if (!g_moe_ws_i8_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged Wave 14A direct WS-INT8 NAX MoE (mode={d}, s2_bn={d}, tile_pair={d}, M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{
+                ws_i8_mode, s2_bn, tile_pair, m, e, topk, inter, k,
+            });
+        }
+        _ = g_moe_gemm_calls.fetchAdd(1, .monotonic);
+        const sh_dn_opt: ?Array = if (shared_fuse) |sf| sf.s_down else null;
+        const sh_gt_opt: ?Array = if (shared_fuse) |sf| sf.gate else null;
+        if (shared_fuse != null) shared_fused_out.* = true;
+        return try tnx.hint4l.moe.moeInlineI8NaxForward(
+            qx_ws.q,
+            qx_ws.s,
+            inds_u32,
+            scores,
+            w.gate_up_q,
+            w.gate_up_m,
+            w.gate_up_s,
+            w.down_q,
+            w.down_m,
+            w.down_s,
+            sh_dn_opt,
+            sh_gt_opt,
+            m,
+            k,
+            inter,
+            e,
+            topk,
+            tile_pair,
+            s2_bn,
+            out_dt,
+            s,
+        );
+    }
     const use_h4l_grp_v2 = in_ms_grp and h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_reglut = in_ms_grp and !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_nax_v2 = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeNaxV2Enabled() and moeGroupS2FuseMode() == 0 and m >= 17 and total_pairs <= 2048 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
@@ -2175,7 +2251,8 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 4096 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    const max_decode_pairs: c_int = if (in_ms_grp) 8192 else 4096;
+    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= max_decode_pairs and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();
@@ -2600,7 +2677,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     }
 
     const strip_sz = h4lUnpackStripSize();
-    const will_unpack = min_unpack_m > 0 and (!direct_nax or m >= min_unpack_m) and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
+    const will_unpack = !(in_ms_grp and m <= moeDecodeMaxM()) and min_unpack_m > 0 and (!direct_nax or m >= min_unpack_m) and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
     const use_unpack_strip = will_unpack and strip_sz > 0 and mlx.streamIsGpu(s) and
         e >= 1 and e <= 256 and topk >= 1 and topk <= 15 and m * topk == total_pairs and
         m > moeDecodeMaxM() and @as(i64, m) * @as(i64, k) <= 0x7FFFFFFE and
@@ -3796,7 +3873,7 @@ fn forwardAtLayer(
     };
     const can_det5_routed = switch (mw.routed) {
         .hint8 => true,
-        .hint4l => |*h4| !h4_pairm and ((h4.cache != null and m >= h4lI8CacheMinM()) or (min_unpack_m > 0 and (!h4lDirectNaxEnabled() or m >= min_unpack_m))),
+        .hint4l => |*h4| !h4_pairm and ((h4.cache != null and m >= h4lI8CacheMinM()) or (!(cmm.inMultiStreamGroup() and m <= moeDecodeMaxM()) and min_unpack_m > 0 and (!h4lDirectNaxEnabled() or m >= min_unpack_m))),
         else => false,
     };
     const final_dn = final_cfg != null and mlx.mlx_array_ndim(sg_raw) == 1 and mlx.mlx_array_dtype(sg_raw) == .bfloat16;
@@ -4323,7 +4400,7 @@ test "qwen4_hint8: moeHybridHotThreshold defaults 0 and parses 1..=32" {
     }
 }
 
-test "qwen4_hint8: moeDecodeMaxM defaults 32 and clamps 16..512" {
+test "qwen4_hint8: moeDecodeMaxM defaults 32 and clamps 16..1024" {
     const prev_val = g_moe_dec_max_m.load(.monotonic);
     const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M")) |v|
         try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
@@ -4343,10 +4420,57 @@ test "qwen4_hint8: moeDecodeMaxM defaults 32 and clamps 16..512" {
     g_moe_dec_max_m.store(0, .monotonic);
     try std.testing.expectEqual(@as(c_int, 32), moeDecodeMaxM());
 
-    for ([_][:0]const u8{ "8", "16", "32", "256", "512", "1024", " 512 ", "abc" }, [_]c_int{ 16, 16, 32, 256, 512, 512, 512, 32 }) |raw, expected| {
+    for ([_][:0]const u8{ "8", "16", "32", "256", "512", "1024", "2048", " 1024 ", "abc" }, [_]c_int{ 16, 16, 32, 256, 512, 1024, 1024, 1024, 32 }) |raw, expected| {
         _ = setenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M", raw.ptr, 1);
         g_moe_dec_max_m.store(0, .monotonic);
         try std.testing.expectEqual(expected, moeDecodeMaxM());
+    }
+}
+
+test "qwen4_hint8: moeWsI8Mode defaults 0 and parses 1/2/true and tile_pair 1/2" {
+    const prev_mode = g_moe_ws_i8_mode.load(.monotonic);
+    const prev_tp = g_moe_ws_i8_tp.load(.monotonic);
+    const prev_m_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_WS_I8")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    const prev_tp_env: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_m_env) |pv| {
+            _ = setenv("MLX_SERVE_QWEN4_MOE_WS_I8", pv.ptr, 1);
+            std.testing.allocator.free(pv);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MOE_WS_I8");
+        }
+        if (prev_tp_env) |pv| {
+            _ = setenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP", pv.ptr, 1);
+            std.testing.allocator.free(pv);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP");
+        }
+        g_moe_ws_i8_mode.store(prev_mode, .monotonic);
+        g_moe_ws_i8_tp.store(prev_tp, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_MOE_WS_I8");
+    g_moe_ws_i8_mode.store(255, .monotonic);
+    try std.testing.expectEqual(@as(u8, 0), moeWsI8Mode());
+    for ([_][:0]const u8{ "0", "1", "true", "2", "3", "abc" }, [_]u8{ 0, 1, 1, 2, 0, 0 }) |raw, exp| {
+        _ = setenv("MLX_SERVE_QWEN4_MOE_WS_I8", raw.ptr, 1);
+        g_moe_ws_i8_mode.store(255, .monotonic);
+        try std.testing.expectEqual(exp, moeWsI8Mode());
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP");
+    g_moe_ws_i8_tp.store(0, .monotonic);
+    try std.testing.expectEqual(@as(c_int, 2), moeWsI8TilePair());
+    for ([_][:0]const u8{ "1", "2", "9" }, [_]c_int{ 1, 2, 2 }) |raw, exp| {
+        _ = setenv("MLX_SERVE_QWEN4_MOE_WS_I8_TP", raw.ptr, 1);
+        g_moe_ws_i8_tp.store(0, .monotonic);
+        try std.testing.expectEqual(exp, moeWsI8TilePair());
     }
 }
 
