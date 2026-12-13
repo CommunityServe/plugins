@@ -39,6 +39,7 @@ const load_mod = @import("load.zig");
 const model_mod = @import("model.zig");
 const dflash2_mod = @import("dflash2.zig");
 const round_writes = @import("round_writes.zig");
+const draft_overlap = @import("draft_overlap.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -2280,6 +2281,13 @@ pub const OpenRound = struct {
     build_ns: u64 = 0,
     used_copy_drafts: bool = false,
     already_committed: bool = false,
+    /// This round drafted a DFlash2 tree; the drafter's `max_depth` and tree width it used.
+    df2_tree_round: bool = false,
+    df2_max_d: usize = 0,
+    df2_tree_w: usize = 0,
+    /// The ring holds this round's padded context rows (`draft_overlap.dispatch`): the commit advances it by the
+    /// accepted count instead of appending.
+    df2_padded: bool = false,
 
     pub fn deinit(self: *OpenRound) void {
         cmm.freeArr(&self.verify_stream);
@@ -2320,6 +2328,8 @@ pub const MtpSlotState = struct {
     pending_obs: [4]PendingObserve = @splat(.{}),
     pending_obs_len: u8 = 0,
     dflash2_state: ?dflash2_mod.Dflash2State = null,
+    /// The next round's draft, queued behind this round's verify (`draft_overlap.zig`).
+    pre_draft: ?draft_overlap.PreDraft = null,
 
     pub fn ensureDflash2(self: *MtpSlotState, allocator: std.mem.Allocator, dw: *const dflash2_mod.Dflash2Weights) !*dflash2_mod.Dflash2State {
         if (self.dflash2_state == null) {
@@ -2363,6 +2373,7 @@ pub const MtpSlotState = struct {
         self.round_t0_ns = 0;
         self.round_draft_ns = 0;
         self.round_verify_end_ns = 0;
+        draft_overlap.drop(&self.pre_draft);
         if (self.dflash2_state) |*ds| ds.reset();
     }
 
@@ -6960,6 +6971,13 @@ fn openRound(
     draft_probs_out: ?*Array,
 ) !OpenRound {
     if (draft_probs_out) |dp_out| cmm.freeArr(dp_out);
+    // A draft queued by the last round is used only by this round's DFlash2 tree draft; every other path frees it.
+    var queued_draft: ?draft_overlap.PreDraft = mtp_slot.pre_draft;
+    mtp_slot.pre_draft = null;
+    defer draft_overlap.drop(&queued_draft);
+    var df2_tree_round = false;
+    var df2_max_d: usize = 0;
+    var df2_tree_w: usize = 0;
     if (mw) |mwp| {
         if (m.dflash2 == null) try flushPendingObserve(m, mwp, mtp_slot);
     }
@@ -7035,12 +7053,31 @@ fn openRound(
             const max_d = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), @as(usize, cap));
             const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
             const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
-            const t_res = try ds.draftTreeBlock(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, dflash2_mod.treeMaxChildren());
+            const max_ch = dflash2_mod.treeMaxChildren();
+            const key: draft_overlap.Key = .{
+                .epoch = ds.epoch,
+                .p0 = p0,
+                .anchor = t1_tok,
+                .suppress = f.suppress_mask.ctx,
+                .stops_hash = draft_overlap.stopsHash(stops),
+                .max_d = max_d,
+                .tree_w = tw,
+                .max_children = max_ch,
+            };
+            df2_tree_round = true;
+            df2_max_d = max_d;
+            df2_tree_w = tw;
+            const t_res = if (draft_overlap.take(&queued_draft, key)) |pd_taken| blk_q: {
+                var pd = pd_taken;
+                defer pd.deinit();
+                break :blk_q try draft_overlap.treeOf(&pd, t1_tok, tw, max_ch, stops);
+            } else try ds.draftTreeBlock(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, max_ch);
             tree = .{ .len = t_res.len };
             @memcpy(tree.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
             @memcpy(tree.parents[0..t_res.len], t_res.parents[0..t_res.len]);
             @memcpy(tree.is_stop[0..t_res.len], t_res.is_stop[0..t_res.len]);
             tree.finalize();
+            if (test_tree_sink) |sink| sink.* = tree;
             if (is_detail_round) detail_stats.draft_steps = @intCast(tree.len -| 1);
             if (tree.max_depth >= 1 and c.head_dim == 256 and m.gdn_scratch.eps_arr.ctx != null) {
                 const rd: c_int = @intCast(c.rotaryDims());
@@ -7351,6 +7388,9 @@ fn openRound(
         .draft_ns = if (prof_on) t_after_draft - t_open0 else 0,
         .build_ns = if (prof_on) t_after_build - t_after_draft else 0,
         .used_copy_drafts = (copy_drafts.len > 0),
+        .df2_tree_round = df2_tree_round,
+        .df2_max_d = df2_max_d,
+        .df2_tree_w = df2_tree_w,
     };
 }
 
@@ -7777,16 +7817,21 @@ fn commitRoundWithEvalBatchOpts(
                     defer for (kept_caps[0..n_caps]) |ca| {
                         if (ca.ctx != null) _ = mlx.mlx_array_free(ca);
                     };
-                    for (0..n_caps) |ci| {
-                        const full_c = open.verify_cap.dflash2_caps[ci];
-                        if (full_c.ctx == null) return error.MissingDflash2Capture;
-                        if (L == open.tree.len and isSequentialPrefix(path)) {
-                            kept_caps[ci] = try cmm.cloneArr(full_c);
-                        } else {
-                            kept_caps[ci] = try gatherRowsAxisWithIdx(full_c, 1, path, path_idx_opt, s);
+                    if (open.df2_padded) {
+                        // The ring already holds this round's rows, padded (draft_overlap.dispatch): keep L of them.
+                        ds.advancePadded(L);
+                    } else {
+                        for (0..n_caps) |ci| {
+                            const full_c = open.verify_cap.dflash2_caps[ci];
+                            if (full_c.ctx == null) return error.MissingDflash2Capture;
+                            if (L == open.tree.len and isSequentialPrefix(path)) {
+                                kept_caps[ci] = try cmm.cloneArr(full_c);
+                            } else {
+                                kept_caps[ci] = try gatherRowsAxisWithIdx(full_c, 1, path, path_idx_opt, s);
+                            }
                         }
+                        try ds.appendContext(dw, kept_caps[0..n_caps], @intCast(open.p0));
                     }
-                    try ds.appendContext(dw, kept_caps[0..n_caps], @intCast(open.p0));
                     for (ds.layers) |*lkv| {
                         try w.put(alloc_w, lkv.k_buf, ds_when);
                         try w.put(alloc_w, lkv.v_buf, ds_when);
@@ -7890,6 +7935,9 @@ fn commitRoundWithEvalBatchOpts(
     mtp_slot.has_last_stream = true;
 }
 
+/// Test seam: when set, a DFlash2 tree round copies its drafted tree here.
+pub var test_tree_sink: ?*TreeSpec = null;
+
 var g_mtp_prof_rounds: std.atomic.Value(u64) = .init(0);
 var g_mtp_prof_open_ns: std.atomic.Value(u64) = .init(0);
 var g_mtp_prof_draft_ns: std.atomic.Value(u64) = .init(0);
@@ -7903,6 +7951,50 @@ fn mtpProfNowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
     return @intCast(@as(u128, @intCast(ts.sec)) * 1_000_000_000 + @as(u128, @intCast(ts.nsec)));
+}
+
+/// `draft_overlap.dispatch` for a solo greedy tree round, or null when the round is not eligible. The queued draft's
+/// arrays go into this round's write set (`RoundWrites`), and `open.df2_padded` tells the commit the ring holds the
+/// round's padded rows. A dispatch failure turns the overlap off and the round continues serially.
+fn queueNextDraft(
+    m: *load_mod.LoadedModel,
+    trunk_slot: *model_mod.SlotState,
+    mtp_slot: *MtpSlotState,
+    open: *OpenRound,
+    f: *const abi.Forward,
+    verify_picks: Array,
+    stops: []const u32,
+    max_accept: usize,
+) !?draft_overlap.PreDraft {
+    const dw = if (m.dflash2) |*d| d else return null;
+    const ds = if (mtp_slot.dflash2_state) |*d| d else return null;
+    const n_caps = dw.targetLayers().len;
+    if (open.verify_cap.dflash2_cap_n != n_caps or ds.absLen() != open.p0) return null;
+    const armed = draft_overlap.arm(ds, dw, open.tree.len, @intCast(open.tree.max_depth), n_caps, open.df2_max_d, open.df2_tree_w) orelse return null;
+    const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
+    const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
+    var pd = draft_overlap.dispatch(ds, dw, &armed, .{
+        .want = verify_picks,
+        .tokens = open.tree.tokens[0..open.tree.len],
+        .parents = open.tree.parents[0..open.tree.len],
+        .stops = stops,
+        .max_accept = max_accept,
+        .vocab = m.config.vocab_size,
+        .p0 = open.p0,
+        .caps = open.verify_cap.dflash2_caps[0..n_caps],
+        .embed_w = m.embed_w,
+        .lm_head = &m.lm_head,
+        .q2_head = q2_opt,
+        .suppress_mask = sm_opt,
+    }) catch |e| {
+        draft_overlap.disable(e);
+        return null;
+    };
+    errdefer pd.deinit();
+    const w = &trunk_slot.round_writes;
+    try w.putAll(m.allocator, &[_]Array{ pd.cands.cands_flat, pd.cands.probs, pd.verdict.info }, .now);
+    open.df2_padded = true;
+    return pd;
 }
 
 /// Greedy `NativeDrafter.step` callback body:
@@ -7931,6 +8023,13 @@ pub fn draftStep(
     defer open.deinit();
     const t1: u64 = if (prof_on) mtpProfNowNs() else 0;
     const stops = stopTokensOf(f);
+    const max_accept: usize = @min(f.accept_cap, abi.max_round_tokens - 1);
+    // The next round's draft, queued behind this verify (draft_overlap.zig owns the order).
+    var queued: ?draft_overlap.PreDraft = null;
+    defer draft_overlap.drop(&queued);
+    if (open.df2_tree_round and open.lazy_draft_ids.ctx == null and !profDetailEnabled()) {
+        queued = try queueNextDraft(m, trunk_slot, mtp_slot, &open, f, verify_picks, stops, max_accept);
+    }
     if (open.lazy_draft_ids.ctx != null) {
         const ev_arrs = [_]Array{ verify_picks, open.lazy_draft_ids };
         const ev_vec = mlx.mlx_vector_array_new_data(&ev_arrs, ev_arrs.len);
@@ -7946,39 +8045,55 @@ pub fn draftStep(
         }
         open.tree.len = eff_len;
         open.tree.max_depth = @intCast(eff_len - 1);
+    } else if (queued) |*qd| {
+        const ev_arrs = [_]Array{ verify_picks, qd.verdict.info };
+        const ev_vec = mlx.mlx_vector_array_new_data(&ev_arrs, ev_arrs.len);
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_eval(ev_vec));
     } else {
         try mlx.check(mlx.mlx_array_eval(verify_picks));
     }
     const want = mlx.mlx_array_data_int32(verify_picks) orelse return error.MtpVerifyUnreadable;
     const t2: u64 = if (prof_on) mtpProfNowNs() else 0;
 
-    const max_accept: usize = @min(f.accept_cap, abi.max_round_tokens - 1);
-    var path: [max_tree_nodes]i32 = @splat(0);
-    var path_len: usize = 1;
-    var cur_idx: usize = 0;
-    const w0_i32 = want[0];
-    if (w0_i32 < 0 or w0_i32 >= @as(i32, @intCast(m.config.vocab_size))) return error.MtpVerifyTokenOutOfRange;
-    var next_token: u32 = @intCast(w0_i32);
-    while (path_len - 1 < max_accept) {
-        var found: ?usize = null;
-        for (cur_idx + 1..open.tree.len) |c_idx| {
-            if (open.tree.parents[c_idx] == @as(i32, @intCast(cur_idx)) and open.tree.tokens[c_idx] == next_token) {
-                found = c_idx;
-                break;
-            }
-        }
-        const matched = found orelse break;
-        if (std.mem.indexOfScalar(u32, stops, next_token) != null) break;
-        path[path_len] = @intCast(matched);
-        path_len += 1;
-        cur_idx = matched;
-        const wc_i32 = want[cur_idx];
-        if (wc_i32 < 0 or wc_i32 >= @as(i32, @intCast(m.config.vocab_size))) return error.MtpVerifyTokenOutOfRange;
-        next_token = @intCast(wc_i32);
-    }
+    const walk = try draft_overlap.greedyTreeWalk(
+        open.tree.tokens[0..open.tree.len],
+        open.tree.parents[0..open.tree.len],
+        want[0..open.tree.len],
+        stops,
+        max_accept,
+        m.config.vocab_size,
+    );
+    const path = walk.path;
+    const path_len = walk.path_len;
+    const next_token = walk.next_token;
     const accepted: u32 = @intCast(path_len - 1);
+    if (queued) |*qd| {
+        if (!draft_overlap.check(qd, &walk)) {
+            draft_overlap.drop(&queued);
+            open.df2_padded = false;
+        }
+    }
 
     try commitRound(m, mw, trunk_slot, mtp_slot, &open, path[0..path_len]);
+    if (queued) |*qd| {
+        if (open.df2_padded) {
+            const ds = &mtp_slot.dflash2_state.?;
+            draft_overlap.seal(qd, .{
+                .epoch = ds.epoch,
+                .p0 = open.p0 + path_len,
+                .anchor = next_token,
+                .suppress = f.suppress_mask.ctx,
+                .stops_hash = draft_overlap.stopsHash(stops),
+                .max_d = open.df2_max_d,
+                .tree_w = open.df2_tree_w,
+                .max_children = dflash2_mod.treeMaxChildren(),
+            });
+            draft_overlap.drop(&mtp_slot.pre_draft);
+            mtp_slot.pre_draft = qd.*;
+            queued = null;
+        }
+    }
     const t3: u64 = if (prof_on or adapt_on) mtpProfNowNs() else 0;
 
     if (adapt_on and open.tree.len > 1) {
@@ -16299,6 +16414,286 @@ fn expectSlotEvaluated(slot: *const model_mod.SlotState, cache: *const RwTestCac
     }
 }
 
+
+test "gpu-q4h8: the DFlash2 overlap drafts and commits what the serial rounds do (400 real tree rounds)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try runOverlapParity(mlx.gpuStream());
+}
+
+/// Two slots run the same 400 greedy DFlash2 tree rounds through `draftStep` on a 2-layer model with a real drafter
+/// (random Q4-G64 weights, a 64-row window so its ring is full and wraps): one serial, one with
+/// MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1. Every round must draft the same tree and commit the same tokens, the drafters'
+/// live context rows must stay bit-identical, and the overlap's queued draft must be used and evaluated when it is
+/// left in the slot. A suppress mask leaves four live tokens so the walks accept deep paths.
+fn runOverlapParity(st: Stream) !void {
+    const alloc = std.heap.c_allocator;
+    const vocab_g: c_int = 256;
+    const hidden_g: c_int = 2048;
+    const hc_g: c_int = 4;
+    const hk_g: c_int = 16;
+    const hv_g: c_int = 32;
+    const dk_g: c_int = 128;
+    const dv_g: c_int = 128;
+    const conv_dim_g: c_int = 2 * hk_g * dk_g + hv_g * dv_g;
+
+    const ple_hash = try ple_table.NgramHash.init(@intCast(vocab_g), 3, 2, 128, 1, 777, 1, 0);
+    const ple_dim_u: u32 = 128;
+    const total_rows: usize = @intCast(ple_hash.offsets[ple_hash.n_heads - 1] + ple_hash.vocab[ple_hash.n_heads - 1]);
+    const row_bytes: usize = @as(usize, ple_dim_u) * 2;
+    const map_len = std.mem.alignForward(usize, total_rows * row_bytes, std.heap.pageSize());
+    const mem_map = try std.posix.mmap(null, map_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    var ple_tbl: ple_table.EmbeddedBf16Table = .{
+        .allocator = alloc,
+        .files = &.{},
+        .shards = &.{},
+        .rows = total_rows,
+        .dim = ple_dim_u,
+        .payload_bytes = total_rows * row_bytes,
+        .held = mem_map,
+    };
+    defer ple_tbl.unhold();
+    const tbl_u16 = std.mem.bytesAsSlice(u16, mem_map[0 .. total_rows * row_bytes]);
+    for (tbl_u16, 0..) |*v_slot, idx| {
+        const fv: f32 = (@as(f32, @floatFromInt(@mod(idx * 17 + 3, 97))) - 48.0) / 128.0;
+        const bits: u32 = @bitCast(fv);
+        v_slot.* = @intCast(bits >> 16);
+    }
+
+    const cfg_g: cfg_mod.Config = .{
+        .vocab_size = @intCast(vocab_g),
+        .hidden_size = @intCast(hidden_g),
+        .hc_count = @intCast(hc_g),
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .partial_rotary_factor = 0.25,
+        .linear_num_key_heads = @intCast(hk_g),
+        .linear_num_value_heads = @intCast(hv_g),
+        .linear_key_head_dim = @intCast(dk_g),
+        .linear_value_head_dim = @intCast(dv_g),
+        .linear_conv_kernel_dim = 4,
+        .num_experts = 16,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .indexer_budget = 256,
+        .num_hidden_layers = 2,
+        .ple_layer_idx = 0,
+        .ple_conv_kernel = 4,
+        .ngram_size = 3,
+        .ngram_eos = 0,
+    };
+
+    var gsc_g: gdn.GdnScratch = .{};
+    defer gsc_g.deinit();
+    try gdn.ensureScratch(&cfg_g, &gsc_g, st);
+
+    const embed_w = try mtp_test_c.makeBf16(0x7A10, &[_]c_int{ vocab_g, hidden_g }, 0.2, st);
+    defer _ = mlx.mlx_array_free(embed_w);
+    var lm_head = try mtp_test_c.makeHint8(0x7A11, vocab_g, hidden_g, 0.04, st);
+    defer lm_head.deinit();
+    var ones_hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_hidden);
+    try mlx.check(mlx.mlx_ones(&ones_hidden, &[_]c_int{hidden_g}, 1, .bfloat16, st));
+    try mlx.check(mlx.mlx_array_eval(ones_hidden));
+
+    var hc_a = try mtp_test_c.makeHc(0x7A20, true, st);
+    defer hc_a.deinit();
+    var hc_m = try mtp_test_c.makeHc(0x7A30, true, st);
+    defer hc_m.deinit();
+    var mix_hc = try mtp_test_c.makeHc(0x7A40, false, st);
+    defer mix_hc.deinit();
+
+    const empty_lw: LinearWeight = .{ .bf16 = .{ .ctx = null } };
+    const ple_emb_c: c_int = @intCast(ple_hash.n_heads * ple_dim_u);
+    var pw_g: ple.PleWeights = .{
+        .key_proj = empty_lw,
+        .value_proj = empty_lw,
+        .joined_kv = try mtp_test_c.makeHint8(0x7A50, 5 * hidden_g, ple_emb_c, 0.03, st),
+        .norm_key = try mtp_test_c.makeBf16(0x7A51, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .norm_query = try mtp_test_c.makeBf16(0x7A52, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .norm_conv = try mtp_test_c.makeBf16(0x7A53, &[_]c_int{ 4, hidden_g }, 0.4, st),
+        .conv_w = try mtp_test_c.makeBf16(0x7A54, &[_]c_int{ 8192, 4, 1 }, 0.15, st),
+    };
+    defer pw_g.deinit();
+    var gdn_w = try mtp_test_c.makeGdn(0x7A60, st);
+    defer gdn_w.deinit();
+    var attn_w = try mtp_test_c.makeFullAttn(0x7A70, st);
+    defer attn_w.deinit();
+    var moe_w = try mtp_test_c.makeMoe(0x7A80, 16, st);
+    defer moe_w.deinit();
+
+    var mdl_layers: [2]load_mod.Layer = .{
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = pw_g, .attn = .{ .linear = gdn_w }, .moe = moe_w },
+        .{ .hc_attn = hc_a, .hc_mlp = hc_m, .ple = null, .attn = .{ .full = attn_w }, .moe = moe_w },
+    };
+    var mdl: load_mod.LoadedModel = .{
+        .allocator = alloc,
+        .config = &cfg_g,
+        .s = st,
+        .embed_w = embed_w,
+        .lm_head = lm_head,
+        .layers = &mdl_layers,
+        .mixer = mix_hc,
+        .ones_hidden = ones_hidden,
+        .ple_hash = ple_hash,
+        .ple_table = ple_tbl,
+        .gdn_scratch = gsc_g,
+    };
+    defer gsc_g = mdl.gdn_scratch;
+
+    const prev_flags = dflash2_mod.setServedFlagsForTest(8);
+    defer dflash2_mod.restoreServedFlagsForTest(prev_flags);
+    const prev_defer = g_df2_defer_commit_flag.swap(3, .monotonic); // DEFER_COMMIT=2, as served
+    defer g_df2_defer_commit_flag.store(prev_defer, .monotonic);
+    const prev_ov = dflash2_mod.setOverlapOverrideForTest(1);
+    defer _ = dflash2_mod.setOverlapOverrideForTest(prev_ov);
+    draft_overlap.reenableForTest();
+    draft_overlap.resetCalibrationForTest();
+    defer draft_overlap.resetCalibrationForTest();
+
+    // The drafter taps trunk layer 1 (target 0 plus the default layer shift of 1).
+    var dcfg: dflash2_mod.Dflash2Config = .{
+        .hidden_size = @intCast(hidden_g),
+        .vocab_size = @intCast(vocab_g),
+        .num_hidden_layers = 2,
+        .intermediate_size = 512,
+        .sliding_window = 64,
+        .block_size = 8,
+        .mask_token_id = 255,
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+        .selector_rank = 64,
+        .selector_top_k = 16,
+        .is_causal = true,
+    };
+    dcfg.target_layer_ids = @splat(0);
+    dcfg.num_target_layers = 1;
+    var drafter = try draft_overlap.testing_fixture.drafter(alloc, dcfg, false, 0x7B00, st);
+    defer drafter.deinit();
+    mdl.dflash2 = drafter;
+    defer mdl.dflash2 = null;
+
+    var mask_host: [256]bool = @splat(true);
+    for ([_]usize{ 3, 7, 11, 13 }) |t| mask_host[t] = false;
+    const mask = mlx.mlx_array_new_data(&mask_host, &[_]c_int{vocab_g}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+
+    const hist_len_init: c_int = 96;
+    const Arm = struct {
+        slot: model_mod.SlotState,
+        mtp: MtpSlotState = .{},
+        cache: RwTestCache,
+        t1: u32 = 3,
+        pos: u32 = 96,
+    };
+    var arms: [2]Arm = undefined;
+    var built: usize = 0;
+    defer for (arms[0..built]) |*a| {
+        a.mtp.deinit();
+        a.cache.deinit();
+        a.slot.deinit();
+    };
+    const seed_cap = try mtp_test_c.makeBf16(0x7B90, &[_]c_int{ 1, 64, hidden_g }, 0.5, st);
+    defer _ = mlx.mlx_array_free(seed_cap);
+    for (0..2) |ai| {
+        _ = dflash2_mod.setOverlapOverrideForTest(if (ai == 1) 2 else 1);
+        arms[ai] = .{
+            .slot = try model_mod.SlotState.init(alloc, 2),
+            .cache = .{
+                .stream = st,
+                .len_val = @intCast(hist_len_init),
+                .k = try mtp_test_c.makeBf16(0x7AA0, &[_]c_int{ 1, 2, hist_len_init, 256 }, 0.25, st),
+                .v = try mtp_test_c.makeBf16(0x7AB0, &[_]c_int{ 1, 2, hist_len_init, 256 }, 0.25, st),
+                .conv = try mtp_test_c.makeBf16(0x7AC0, &[_]c_int{ 1, 3, conv_dim_g }, 0.2, st),
+                .ssm = try mtp_test_c.makeBf16(0x7AD0, &[_]c_int{ 1, hv_g, dv_g, dk_g }, 0.1, st),
+            },
+        };
+        built += 1;
+        const a = &arms[ai];
+        a.slot.ple_state.prev = .{ 5, 9, 0, 0, 0, 0, 0, 0 };
+        a.slot.ple_state.prev_valid = true;
+        a.slot.ple_state.conv_state = try mtp_test_c.makeBf16(0x7AE0, &[_]c_int{ 1, 9, 8192 }, 0.15, st);
+        a.slot.qsa_layers[1].hist_len = hist_len_init;
+        a.slot.qsa_layers[1].pooled = try mtp_test_c.makeBf16(0x7AF0, &[_]c_int{ 1, @divTrunc(hist_len_init, 4), 128 }, 0.3, st);
+        const ds = try a.mtp.ensureDflash2(alloc, &mdl.dflash2.?);
+        try ds.appendContext(&mdl.dflash2.?, &[_]Array{seed_cap}, 32);
+        a.mtp.has_last_stream = true;
+        a.mtp.last_pos = 95;
+    }
+    try mlx.check(mlx.mlx_synchronize(st));
+
+    const rounds: usize = 400;
+    const kept0 = draft_overlap.g_kept.load(.monotonic);
+    var acc_hist: [8]usize = @splat(0);
+    for (0..rounds) |r| {
+        var trees: [2]TreeSpec = .{ .{}, .{} };
+        var outs: [2]abi.ForwardOut = .{ .{}, .{} };
+        for (0..2) |ai| {
+            _ = dflash2_mod.setOverlapOverrideForTest(if (ai == 1) 2 else 1);
+            const a = &arms[ai];
+            var tok_in = [_]u32{a.t1};
+            var pos_in = [_]u32{a.pos};
+            var caches_in = [_]abi.Handle{&a.cache};
+            const f: abi.Forward = .{
+                .mode = .decode,
+                .rows = 1,
+                .tokens = abi.Span(u32).of(&tok_in),
+                .positions = abi.Span(u32).of(&pos_in),
+                .caches = abi.Span(abi.Handle).of(&caches_in),
+                .cache_ops = &RwTestCache.ops,
+                .accept_cap = 7,
+                .suppress_mask = .{ .ctx = mask.ctx },
+            };
+            test_tree_sink = &trees[ai];
+            defer test_tree_sink = null;
+            try draftStep(&mdl, null, &a.slot, &a.mtp, &f, &outs[ai]);
+            a.t1 = outs[ai].round.next_token;
+            a.pos = @intCast(outs[ai].round.position);
+        }
+        try std.testing.expectEqual(trees[0].len, trees[1].len);
+        try std.testing.expectEqualSlices(u32, trees[0].tokens[0..trees[0].len], trees[1].tokens[0..trees[1].len]);
+        try std.testing.expectEqualSlices(i32, trees[0].parents[0..trees[0].len], trees[1].parents[0..trees[1].len]);
+        const ra = outs[0].round;
+        const rb = outs[1].round;
+        try std.testing.expectEqual(ra.n, rb.n);
+        try std.testing.expectEqual(ra.accepted, rb.accepted);
+        try std.testing.expectEqual(ra.next_token, rb.next_token);
+        try std.testing.expectEqual(ra.rows, rb.rows);
+        try std.testing.expectEqual(ra.position, rb.position);
+        try std.testing.expectEqualSlices(u32, ra.tokens[0..ra.n], rb.tokens[0..rb.n]);
+        acc_hist[@min(ra.accepted, 7)] += 1;
+
+        // What the overlap leaves in the slot is evaluated, not a lazy graph.
+        try mlx.check(mlx.mlx_synchronize(st));
+        const pd = arms[1].mtp.pre_draft orelse return error.OverlapDidNotQueue;
+        const dsb = &arms[1].mtp.dflash2_state.?;
+        var held: [3 + 2 * 2]Array = undefined;
+        held[0] = pd.cands.cands_flat;
+        held[1] = pd.cands.probs;
+        held[2] = pd.verdict.info;
+        for (dsb.layers, 0..) |*lkv, li| {
+            held[3 + 2 * li] = lkv.k_buf;
+            held[4 + 2 * li] = lkv.v_buf;
+        }
+        for (held) |h| {
+            var avail = false;
+            try mlx.check(mlx._mlx_array_is_available(&avail, h));
+            if (!avail) return error.UnevaluatedSlotArray;
+        }
+        if (r % 8 == 7 and !try draft_overlap.ringsEqual(&arms[0].mtp.dflash2_state.?, dsb, st)) {
+            std.debug.print("  [overlap parity] round {d}: the drafters' live context rows differ\n", .{r});
+            return error.OverlapContextDiffers;
+        }
+    }
+    const kept = draft_overlap.g_kept.load(.monotonic) - kept0;
+    std.debug.print("  [overlap parity] {d} rounds, queued drafts used {d}, accepted 0..7+: {any}\n", .{ rounds, kept, acc_hist });
+    try std.testing.expect(kept >= rounds - 1);
+    try std.testing.expect(acc_hist[0] < rounds);
+}
 
 test "gpu-q4h8: the INT8 pooled-key reader returns the eager per-block quantization at boundary sizes" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
