@@ -3147,6 +3147,38 @@ pub fn runQsaPendingRewindRegression(s: Stream) !void {
         .idx_q_norm = norm,
         .idx_k_norm = norm,
     };
+    // Cross the dense threshold, defer partial sparse blocks, then flush
+    // before a handoff to the speculative path at every possible remainder.
+    for ([_]bool{false, true}) |use_row| {
+        for (0..4) |remainder| {
+            var small = cfg;
+            small.indexer_budget = 4;
+            var direct: attn.QsaSlotLayer = .{};
+            defer direct.deinit();
+            var delayed: attn.QsaSlotLayer = .{};
+            defer delayed.deinit();
+            for (0..12 + remainder) |ti| {
+                const pos: c_int = @intCast(ti);
+                const row = @mod(pos, 13);
+                const qk_row = try helper.sliceRows(qk_all, row, row + 1, 0, idx_w, s);
+                defer _ = mlx.mlx_array_free(qk_row);
+                try attn.updateBatchHistory(&small, qk_row, &aw, &direct, pos, false, s);
+                if (use_row) {
+                    try attn.updateBatchRow(&small, qk_all, row, &aw, &delayed, pos, s);
+                } else {
+                    try attn.updateBatchHistory(&small, qk_row, &aw, &delayed, pos, true, s);
+                }
+                if (ti >= 7) {
+                    try testing.expectEqual((ti + 1) % 4, delayed.pending_k_len);
+                    try testing.expectEqual(direct.pooledCount(), delayed.pooledCount());
+                    if ((ti + 1) % 4 == 0) try helper.equalHistory(&direct, &delayed, s);
+                }
+            }
+            try attn.flushQsaPending(&small, &aw, &delayed, s);
+            try helper.equalHistory(&direct, &delayed, s);
+        }
+    }
+    std.debug.print("sparse pending history exact PASS\n", .{});
     var prepared: attn.QsaSlotLayer = .{};
     defer prepared.deinit();
     var eager: attn.QsaSlotLayer = .{};
