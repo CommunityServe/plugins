@@ -11155,7 +11155,7 @@ test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_
     const name = "MLX_SERVE_QWEN4_DFLASH2_OVERLAP";
     const prev_flag = g_overlap_flag.swap(0, .monotonic);
     defer _ = g_overlap_flag.swap(prev_flag, .monotonic);
-    const prev_env: ?[:0]u8 = if (std.c.getenv(name)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+    const prev_env: ?[:0]u8 = if (std.c.getenv(name)) |raw| try testing.allocator.dupeSentinel(u8, std.mem.span(raw), 0) else null;
     defer {
         if (prev_env) |v| {
             _ = env.setenv(name, v.ptr, 1);
