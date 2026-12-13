@@ -8064,6 +8064,7 @@ pub fn draftStep(
         max_accept,
         m.config.vocab_size,
     );
+    if (draft_overlap.test_walk_sink) |sink| sink.* = walk;
     const path = walk.path;
     const path_len = walk.path_len;
     const next_token = walk.next_token;
@@ -16417,7 +16418,10 @@ fn expectSlotEvaluated(slot: *const model_mod.SlotState, cache: *const RwTestCac
 
 test "gpu-q4h8: the DFlash2 overlap drafts and commits what the serial rounds do (400 real tree rounds)" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
-    try runOverlapParity(mlx.gpuStream());
+    // Two taps (trunk layers 0 and 1, layer shift 0), as the served drafter's five: must match every round.
+    try runOverlapParity(mlx.gpuStream(), 2);
+    // One tap: the overlap does not arm by default (`draft_overlap.arm`); armed through the seam, report how it fares.
+    runOverlapParity(mlx.gpuStream(), 1) catch |e| std.debug.print("  [overlap parity] one tap (informational): {s}\n", .{@errorName(e)});
 }
 
 /// Two slots run the same 400 greedy DFlash2 tree rounds through `draftStep` on a 2-layer model with a real drafter
@@ -16425,7 +16429,7 @@ test "gpu-q4h8: the DFlash2 overlap drafts and commits what the serial rounds do
 /// MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1. Every round must draft the same tree and commit the same tokens, the drafters'
 /// live context rows must stay bit-identical, and the overlap's queued draft must be used and evaluated when it is
 /// left in the slot. A suppress mask leaves four live tokens so the walks accept deep paths.
-fn runOverlapParity(st: Stream) !void {
+fn runOverlapParity(st: Stream, n_taps: usize) !void {
     const alloc = std.heap.c_allocator;
     const vocab_g: c_int = 256;
     const hidden_g: c_int = 2048;
@@ -16570,8 +16574,15 @@ fn runOverlapParity(st: Stream) !void {
         .selector_top_k = 16,
         .is_causal = true,
     };
+    // Two taps: trunk layers 0 and 1 (targets 0 and 1, layer shift 0). One tap: trunk layer 1 (target 0, shift 1).
     dcfg.target_layer_ids = @splat(0);
-    dcfg.num_target_layers = 1;
+    if (n_taps == 2) dcfg.target_layer_ids[1] = 1;
+    dcfg.num_target_layers = n_taps;
+    const prev_shift = dflash2_mod.setLayerShiftForTest(if (n_taps == 2) 0 else 1);
+    defer _ = dflash2_mod.setLayerShiftForTest(prev_shift);
+    const prev_single = draft_overlap.allow_single_tap_for_test;
+    draft_overlap.allow_single_tap_for_test = n_taps == 1;
+    defer draft_overlap.allow_single_tap_for_test = prev_single;
     var drafter = try draft_overlap.testing_fixture.drafter(alloc, dcfg, false, 0x7B00, st);
     defer drafter.deinit();
     mdl.dflash2 = drafter;
@@ -16620,7 +16631,8 @@ fn runOverlapParity(st: Stream) !void {
         a.slot.qsa_layers[1].hist_len = hist_len_init;
         a.slot.qsa_layers[1].pooled = try mtp_test_c.makeBf16(0x7AF0, &[_]c_int{ 1, @divTrunc(hist_len_init, 4), 128 }, 0.3, st);
         const ds = try a.mtp.ensureDflash2(alloc, &mdl.dflash2.?);
-        try ds.appendContext(&mdl.dflash2.?, &[_]Array{seed_cap}, 32);
+        const seeds = [_]Array{ seed_cap, seed_cap };
+        try ds.appendContext(&mdl.dflash2.?, seeds[0..n_taps], 32);
         a.mtp.has_last_stream = true;
         a.mtp.last_pos = 95;
     }
@@ -16631,6 +16643,7 @@ fn runOverlapParity(st: Stream) !void {
     var acc_hist: [8]usize = @splat(0);
     for (0..rounds) |r| {
         var trees: [2]TreeSpec = .{ .{}, .{} };
+        var walks: [2]draft_overlap.Walk = .{ .{}, .{} };
         var outs: [2]abi.ForwardOut = .{ .{}, .{} };
         for (0..2) |ai| {
             _ = dflash2_mod.setOverlapOverrideForTest(if (ai == 1) 2 else 1);
@@ -16650,6 +16663,8 @@ fn runOverlapParity(st: Stream) !void {
             };
             test_tree_sink = &trees[ai];
             defer test_tree_sink = null;
+            draft_overlap.test_walk_sink = &walks[ai];
+            defer draft_overlap.test_walk_sink = null;
             try draftStep(&mdl, null, &a.slot, &a.mtp, &f, &outs[ai]);
             a.t1 = outs[ai].round.next_token;
             a.pos = @intCast(outs[ai].round.position);
@@ -16684,8 +16699,13 @@ fn runOverlapParity(st: Stream) !void {
             try mlx.check(mlx._mlx_array_is_available(&avail, h));
             if (!avail) return error.UnevaluatedSlotArray;
         }
-        if (r % 8 == 7 and !try draft_overlap.ringsEqual(&arms[0].mtp.dflash2_state.?, dsb, st)) {
-            std.debug.print("  [overlap parity] round {d}: the drafters' live context rows differ\n", .{r});
+        if (!try draft_overlap.ringsEqual(&arms[0].mtp.dflash2_state.?, dsb, st)) {
+            // How the serial commit gathered this round's rows (`gatherRowsAxisWithIdx`): the whole tap, a prefix view,
+            // or a gather.
+            const wk = walks[0];
+            const seq = isSequentialPrefix(wk.path[0..wk.path_len]);
+            const form: []const u8 = if (seq and wk.path_len == trees[0].len) "whole tap" else if (seq) "prefix view" else "gather";
+            std.debug.print("  [overlap parity] taps={d} round {d}: the drafters' live context rows differ (L={d} of {d} rows, depth {d}, serial rows by {s}, path {any})\n", .{ n_taps, r, wk.path_len, trees[0].len, trees[0].max_depth, form, wk.path[0..wk.path_len] });
             return error.OverlapContextDiffers;
         }
     }

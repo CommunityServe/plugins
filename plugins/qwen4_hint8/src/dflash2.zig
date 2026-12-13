@@ -498,6 +498,11 @@ pub fn setOverlapOverrideForTest(mode: u8) u8 {
     return g_overlap_flag.swap(mode, .monotonic);
 }
 
+/// Test seam: the cached `layerShift()` (127 = read the environment again).
+pub fn setLayerShiftForTest(shift: i8) i8 {
+    return g_layer_shift_flag.swap(shift, .monotonic);
+}
+
 /// Test seam: the served drafter's switches (fused conv, attention, QK RoPE, context KV and SwiGLU on; tree width
 /// `tree_w`), returning the cached values `restoreServedFlagsForTest` puts back.
 pub const ServedFlags = struct { conv: u8, attn: u8, qkv: u8, ctx_kv: u8, swiglu: u8, tree_w: u32 };

@@ -355,6 +355,12 @@ pub fn resetCalibrationForTest() void {
     g_calib = .{};
 }
 
+/// Test seam: arm a drafter with one target layer (see `arm`).
+pub var allow_single_tap_for_test: bool = false;
+
+/// Test seam: when set, `draftStep` copies each round's host walk here.
+pub var test_walk_sink: ?*Walk = null;
+
 /// Test seam: when set, every plan uses one chain of P rows (no class select), which is what the overlap would do
 /// without `ContextPlan`.
 pub var force_single_chain_for_test: bool = false;
@@ -640,6 +646,10 @@ pub fn arm(
 ) ?Armed {
     if (!enabled()) return null;
     if (round_tree_len == 0 or round_tree_len > max_rows or n_caps != w.config.num_target_layers) return null;
+    // With one target layer the context chain's `fc` input is the verify's tap itself (MLX's concatenate of one array
+    // returns it), and the serial commit passes it whole, sliced or gathered, so its layout follows the round; with
+    // two or more the concatenate copies, and both paths read a fresh contiguous array. The served drafter has five.
+    if (n_caps < 2 and !allow_single_tap_for_test) return null;
     if (w.selector == null or dflash2.noSelectorEnabled()) return null;
     if (!dflash2.fusedAttnEnabled() and !dflash2.naxAttnEnabled()) return null;
     if (!dflash2.fusedQkvRopeEnabled() or !mlx.streamIsGpu(w.s)) return null;
