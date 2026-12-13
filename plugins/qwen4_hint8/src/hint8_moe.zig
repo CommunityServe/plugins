@@ -1143,7 +1143,12 @@ pub fn h4lUnpackSplit2Enabled() bool {
     return enabled;
 }
 
-/// Async 2nd-stream (`sharedGpuStream()`) HINT4 unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7|8|9|10`).
+/// The served prefill unpack mode when `MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK` is unset: mode 10, the split expert unpack
+/// submitted before full attention and before GDN (CommunityServe #102, #104), accepted by the standard cell on M5 Ultra.
+pub const default_h4l_async_unpack_mode: u8 = 10;
+
+/// Async 2nd-stream (`sharedGpuStream()`) HINT4 unpack mode for prefill (`MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK=0|1|2|3|4|5|6|7|8|9|10`;
+/// unset: `default_h4l_async_unpack_mode`).
 /// Modes 8 and 9 are confined to full-attention layers with split gate/up weights.
 /// Mode 8 leaves the dependency chain lazy. Mode 9 submits it before attention.
 /// Mode 10 also submits before GDN on eligible split weights.
@@ -1163,7 +1168,7 @@ pub fn h4lAsyncUnpackMode() u8 {
         if (std.mem.eql(u8, sp, "2")) break :blk 2;
         if (std.mem.eql(u8, sp, "1")) break :blk 1;
         break :blk 0;
-    } else 0;
+    } else default_h4l_async_unpack_mode;
     g_h4l_async_unpack_flag.store(mode + 1, .monotonic);
     return mode;
 }
@@ -3666,7 +3671,7 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S2", &g_moe_dedup_s2_flag, &moeDedupS2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_H8_MEGAFUSE5_V2", &g_h8_megafuse5_v2_flag, &h8Megafuse5V2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_SHARED_STREAM", &g_moe_shared_stream_flag, &moeSharedStreamEnabled, false);
-    try testEnvBool("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", &g_h4l_async_unpack_flag, &h4lAsyncUnpackEnabled, false);
+    try testEnvBool("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", &g_h4l_async_unpack_flag, &h4lAsyncUnpackEnabled, true);
     try testEnvBool("MLX_SERVE_QWEN4_H4L_INLINE_S2", &g_h4l_inline_s2_flag, &h4lInlineS2Enabled, false);
 }
 
@@ -3775,8 +3780,10 @@ test "qwen4_hint8: h4lAsyncUnpackMode and h4lAsyncSyncDepth parse and clamp env 
 
     _ = unsetenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK");
     g_h4l_async_unpack_flag.store(0, .monotonic);
-    try std.testing.expectEqual(@as(u8, 0), h4lAsyncUnpackMode());
-    try std.testing.expect(!h4lAsyncUnpackEnabled());
+    try std.testing.expectEqual(@as(u8, 10), h4lAsyncUnpackMode());
+    try std.testing.expect(h4lAsyncUnpackEnabled());
+    try std.testing.expect(unpackLayerEnabled(h4lAsyncUnpackMode(), false));
+    try std.testing.expect(unpackLayerEnabled(h4lAsyncUnpackMode(), true));
 
     _ = setenv("MLX_SERVE_QWEN4_H4L_ASYNC_UNPACK", "0", 1);
     g_h4l_async_unpack_flag.store(0, .monotonic);
