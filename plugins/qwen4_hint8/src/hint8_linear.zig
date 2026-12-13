@@ -385,7 +385,7 @@ var g_smallm_nax_min_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 1
 var g_prerot_w8a16_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), 1..32=min M
 var g_prerot_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), >=1=min M
 var g_prerot_nax_logged: std.atomic.Value(bool) = .init(false);
-var g_smallm_blk_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..4=preset
+var g_smallm_blk_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..6=preset
 
 /// Minimum M for single-launch W8A16 B256F pre-rotated HW NAX path (`MLX_SERVE_QWEN4_PREROT_W8A16_MIN_M`, default 0 = off).
 pub fn preRotW8a16MinM() c_int {
@@ -415,13 +415,13 @@ pub fn preRotNaxMinM() c_int {
     return val;
 }
 
-/// Small-M (`M=16..128`) Qwen4 NAX block-fold tile preset (`MLX_SERVE_QWEN4_SMALLM_BLK_TILE`, default 0 = off, 1..4 = preset).
+/// Small-M (`M=16..128` modes 1..4; `M=16..256` modes 5..6) Qwen4 NAX block-fold tile preset (`MLX_SERVE_QWEN4_SMALLM_BLK_TILE`, default 0 = off, 1..6 = preset).
 pub fn smallMBlockTileMode() u8 {
     const cached = g_smallm_blk_tile_mode.load(.monotonic);
     if (cached != 255) return cached;
     const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_SMALLM_BLK_TILE")) |raw| blk: {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        if (sp.len == 1 and sp[0] >= '1' and sp[0] <= '4') break :blk sp[0] - '0';
+        if (sp.len == 1 and sp[0] >= '1' and sp[0] <= '6') break :blk sp[0] - '0';
         break :blk 0;
     } else 0;
     g_smallm_blk_tile_mode.store(mode, .monotonic);
@@ -1446,7 +1446,7 @@ pub fn topKQ2G64RerankHint8WithOpts(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2MaxM(), suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8WithOpts(
@@ -1508,7 +1508,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2MaxM(), suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64RerankHint8(
@@ -1537,7 +1537,7 @@ pub fn greedyArgmaxQ2G64Fast(
     const qsh = mlx.getShape(q2w.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 4;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2MaxM(), suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64Fast(

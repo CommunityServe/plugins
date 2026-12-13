@@ -903,6 +903,8 @@ var g_h4l_grp_v2_logged: std.atomic.Value(bool) = .init(false);
 var g_h4l_m17_reglut_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s2_coalesce_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s2_coalesce_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_s12_sorted_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_moe_s12_sorted_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s1_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s1_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_quant_with_rot_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -944,6 +946,18 @@ pub fn moeS2CoalesceEnabled() bool {
     return on;
 }
 
+/// Opt-in Wave 10C Constant-LUT MODE 17 coalesced S1_OUT_SORTED -> swigluRotHint8 -> S2_SORTED_IN_OUT + `moeSumTopK[WithShared]Inv` (`MLX_SERVE_QWEN4_MOE_S12_SORTED=1`, default OFF, B>=2 only).
+pub fn moeS12SortedEnabled() bool {
+    const cached = g_moe_s12_sorted_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_S12_SORTED")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_s12_sorted_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 /// Opt-in Wave 8A Constant-LUT MODE 17 Gate+Up paired S1 SwiGLU + sorted-I/O coalesced S2 (`MLX_SERVE_QWEN4_MOE_S1_SWIGLU=1`, default OFF, B>=2 only).
 pub fn moeS1SwigluEnabled() bool {
     const cached = g_moe_s1_swiglu_flag.load(.monotonic);
@@ -966,7 +980,7 @@ fn moeUstatsEnabled() bool {
 
 var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..32
 
-/// Maximum M (`16..32`, default `32`) routed through MoE decode / grouped GEMV kernels.
+/// Maximum M (`16..256`, default `32`) routed through MoE decode / grouped GEMV kernels.
 pub fn moeDecodeMaxM() c_int {
     const cached = g_moe_dec_max_m.load(.monotonic);
     if (cached > 0) return cached;
@@ -974,7 +988,7 @@ pub fn moeDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 128), raw_v));
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 256), raw_v));
     g_moe_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -2099,9 +2113,10 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const in_ms_grp = cmm.inMultiStreamGroup();
     const use_h4l_grp_v2 = in_ms_grp and h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_reglut = in_ms_grp and !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 2048 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();
@@ -2117,6 +2132,10 @@ fn forwardRoutedHint4lWithSharedDeferred(
             if (!g_h4l_m17_reglut_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged M17 Reg-LUT sorted HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
             }
+        } else if (use_h4l_m17_s12_sorted) {
+            if (!g_moe_s12_sorted_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged Wave 10C Constant-LUT M17 S1->S2 sorted coalesced HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d}, fix57={any})\n", .{ m, e, topk, inter, k, tnx.hint4l.moe.h4lS1Fix57Enabled() });
+            }
         } else if (use_h4l_m17_s1_swiglu) {
             if (!g_moe_s1_swiglu_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged Wave 8A Constant-LUT M17 S1-SwiGLU + coalesced S2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
@@ -2129,8 +2148,13 @@ fn forwardRoutedHint4lWithSharedDeferred(
             log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
-        const need_inv_pair = use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce;
-        var grp = if (need_inv_pair)
+        const need_inv_pair = use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce;
+        var grp = if (total_pairs > 1024)
+            (if (need_inv_pair)
+                try tnx.hint4l.moe.moeGroupSmallM2048WithInv(inds_u32, total_pairs, e, s)
+            else
+                try tnx.hint4l.moe.moeGroupSmallM2048(inds_u32, total_pairs, e, s))
+        else if (need_inv_pair)
             try tnx.hint8_moe_fused.moeGroupSmallMWithInv(inds_u32, total_pairs, e, s)
         else
             try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e, s);
@@ -2156,6 +2180,19 @@ fn forwardRoutedHint4lWithSharedDeferred(
                 return try tnx.hint8_moe_fused.moeSumTopKWithShared(y2_p, sf.s_down, sf.gate, m, k, topk, out_dt, s);
             }
             return try tnx.hint8_moe_fused.moeSumTopK(y2_p, m, k, topk, out_dt, s);
+        }
+        if (use_h4l_m17_s12_sorted) {
+            const y1_sorted = try tnx.hint4l.moe.moeGroupedGemvM17S1SortedOut(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &grp, total_pairs, inter * 2, k, topk, out_dt, s);
+            defer _ = mlx.mlx_array_free(y1_sorted);
+            const act_rot_sorted = try tnx.hint8_moe_fused.swigluRotHint8(y1_sorted, xrot_dt, s);
+            defer _ = mlx.mlx_array_free(act_rot_sorted);
+            const y2_sorted = try tnx.hint4l.moe.moeGroupedGemvM17S2SortedInOut(act_rot_sorted, dn_q_dec, dn_m_dec, dn_s_dec, &grp, scores, total_pairs, k, inter, topk, out_dt, s);
+            defer _ = mlx.mlx_array_free(y2_sorted);
+            if (shared_fuse) |sf| {
+                shared_fused_out.* = true;
+                return try tnx.hint8_moe_fused.moeSumTopKWithSharedInv(y2_sorted, grp.inv_pair, sf.s_down, sf.gate, m, k, topk, out_dt, s);
+            }
+            return try tnx.hint8_moe_fused.moeSumTopKInv(y2_sorted, grp.inv_pair, m, k, topk, out_dt, s);
         }
         if (use_h4l_m17_s1_swiglu) {
             const act_sw_sorted = try tnx.hint4l.moe.moeGroupedGemvM17S1SwigluSorted(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &grp, total_pairs, inter, k, topk, out_dt, s);

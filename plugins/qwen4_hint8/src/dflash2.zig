@@ -3735,7 +3735,7 @@ pub const Dflash2State = struct {
     ) !Array {
         const m_tot = mlx.getShape(draft_hidden)[1];
         const use_q2 = q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8;
-        const max_m = if (use_q2) tnx.hint8_decode.q2_max_m else tnx.hint8_gemv.max_m;
+        const max_m = if (use_q2) tnx.hint8_decode.q2MaxM() else tnx.hint8_gemv.max_m;
         if (m_tot <= max_m) {
             return greedyDraftNoSelector(draft_hidden, vocab, lm_head, q2_draft_head, suppress_mask, s);
         }
@@ -3771,7 +3771,7 @@ pub const Dflash2State = struct {
         eff_drafts: usize,
         s: Stream,
     ) !DraftTopKResult {
-        return extractDraftTopKBatchImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, cfg.selector_top_k, true, trueMassEnabled(), !(tnx.hint8_decode.q2WideNaxEnabled() or tnx.hint8_decode.q2WideNaxI8Enabled()), s);
+        return extractDraftTopKBatchImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, cfg.selector_top_k, true, trueMassEnabled(), !(tnx.hint8_decode.q2WideNaxEnabled() or tnx.hint8_decode.q2WideNaxM128Enabled() or tnx.hint8_decode.q2WideNaxI8Enabled()), s);
     }
 
     fn extractDraftTopKBatchImpl(
@@ -3791,7 +3791,7 @@ pub const Dflash2State = struct {
         const eff_top_k: u32 = @min(top_k_req, cfg.vocab_size);
         const use_q2 = allow_q2 and q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8 and
             cfg.output_multiplier == 1.0 and cfg.logit_softcap == 0.0 and eff_top_k > 0 and eff_top_k <= 32;
-        const max_m = if (use_q2) tnx.hint8_decode.q2_max_m else tnx.hint8_gemv.max_m;
+        const max_m = if (use_q2) tnx.hint8_decode.q2MaxM() else tnx.hint8_gemv.max_m;
         if (m_tot <= max_m) {
             const tk0 = try extractDraftTopKImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, top_k_req, allow_q2, use_true_mass, need_lse, s);
             return .{ .ids = tk0.ids, .logprobs = tk0.logprobs, .k = tk0.k };
@@ -4601,7 +4601,7 @@ pub const Dflash2State = struct {
             const use_q2_card = blk_q2_ok: {
                 if (!allow_q2_card or q2_draft_head == null or lm_head.* != .hint8) break :blk_q2_ok false;
                 if (cfg.output_multiplier != 1.0 or cfg.logit_softcap > 0.0) break :blk_q2_ok false;
-                if (m_tot_u == 0 or m_tot_u > @as(usize, @intCast(tnx.hint8_decode.q2_max_m)) or !shared_sm) break :blk_q2_ok false;
+                if (m_tot_u == 0 or m_tot_u > @as(usize, @intCast(tnx.hint8_decode.q2MaxM())) or !shared_sm) break :blk_q2_ok false;
                 if (!mlx.streamIsGpu(s) or vocab_c < 1 or hidden_c < 256 or @rem(hidden_c, 256) != 0) break :blk_q2_ok false;
                 const q2w_chk = q2_draft_head.?;
                 const hw_chk = &lm_head.hint8;
