@@ -905,6 +905,8 @@ var g_moe_s2_coalesce_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(d
 var g_moe_s2_coalesce_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s12_sorted_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s12_sorted_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_hybrid_hot_val: std.atomic.Value(i8) = .init(-1); // -1=unset, 0=off(default), 8/9/12/16=T_HOT
+var g_moe_hybrid_hot_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s1_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s1_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_quant_with_rot_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -956,6 +958,21 @@ pub fn moeS12SortedEnabled() bool {
     } else false;
     g_moe_s12_sorted_flag.store(if (on) 2 else 1, .monotonic);
     return on;
+}
+
+/// Opt-in Wave 11 Zero-Copy Weight-Stationary BF16 NAX Hybrid Hot/Cold Zipf MoE threshold `T_HOT`
+/// (`MLX_SERVE_QWEN4_MOE_HYBRID_HOT`: `0`=off [default], `1`=pure-hot 100% BF16 NAX, `2..=32`=hybrid Hot/Cold, B>=2 only).
+pub fn moeHybridHotThreshold() c_int {
+    const cached = g_moe_hybrid_hot_val.load(.monotonic);
+    if (cached >= 0) return cached;
+    const val: i8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(i32, sp, 10) catch 0;
+        if (parsed >= 1 and parsed <= 32) break :blk @intCast(parsed);
+        break :blk 0;
+    } else 0;
+    g_moe_hybrid_hot_val.store(val, .monotonic);
+    return val;
 }
 
 /// Opt-in Wave 8A Constant-LUT MODE 17 Gate+Up paired S1 SwiGLU + sorted-I/O coalesced S2 (`MLX_SERVE_QWEN4_MOE_S1_SWIGLU=1`, default OFF, B>=2 only).
@@ -2113,10 +2130,12 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const in_ms_grp = cmm.inMultiStreamGroup();
     const use_h4l_grp_v2 = in_ms_grp and h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_reglut = in_ms_grp and !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 2048 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    const hybrid_hot_t: c_int = moeHybridHotThreshold();
+    const use_h4l_hybrid_hot = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and hybrid_hot_t > 0 and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 1024 and @rem(k, 256) == 0 and @rem(inter * 2, 64) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_hybrid_hot and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 2048 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();
@@ -2131,6 +2150,10 @@ fn forwardRoutedHint4lWithSharedDeferred(
         } else if (use_h4l_m17_reglut) {
             if (!g_h4l_m17_reglut_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged M17 Reg-LUT sorted HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
+            }
+        } else if (use_h4l_hybrid_hot) {
+            if (!g_moe_hybrid_hot_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged Wave 11 Hybrid Hot/Cold BF16 NAX HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d}, T_HOT={d}, pure_hot={any})\n", .{ m, e, topk, inter, k, hybrid_hot_t, hybrid_hot_t == 1 });
             }
         } else if (use_h4l_m17_s12_sorted) {
             if (!g_moe_s12_sorted_logged.swap(true, .monotonic)) {
@@ -2148,6 +2171,27 @@ fn forwardRoutedHint4lWithSharedDeferred(
             log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
+        if (use_h4l_hybrid_hot) {
+            var hgrp = try tnx.hint4l.moe.moeGroupSmallMHybrid(inds_u32, total_pairs, e, hybrid_hot_t, s);
+            defer hgrp.deinit();
+            const s1 = try tnx.hint4l.moe.moeHybridHotColdStage1(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &hgrp, total_pairs, inter * 2, k, topk, out_dt, s);
+            defer _ = mlx.mlx_array_free(s1.y);
+            defer if (s1.dep) |d| {
+                _ = mlx.mlx_array_free(d);
+            };
+            const act_rot_sorted = try tnx.hint8_moe_fused.swigluRotHint8WithDep(s1.y, s1.dep, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(act_rot_sorted);
+            const s2 = try tnx.hint4l.moe.moeHybridHotColdStage2(act_rot_sorted, dn_q_dec, dn_m_dec, dn_s_dec, &hgrp, scores, total_pairs, k, inter, topk, out_dt, s);
+            defer _ = mlx.mlx_array_free(s2.y);
+            defer if (s2.dep) |d| {
+                _ = mlx.mlx_array_free(d);
+            };
+            if (shared_fuse) |sf| {
+                shared_fused_out.* = true;
+                return try tnx.hint8_moe_fused.moeSumTopKWithSharedInvWithDep(s2.y, hgrp.grp.inv_pair, s2.dep, sf.s_down, sf.gate, m, k, topk, out_dt, s);
+            }
+            return try tnx.hint8_moe_fused.moeSumTopKInvWithDep(s2.y, hgrp.grp.inv_pair, s2.dep, m, k, topk, out_dt, s);
+        }
         const need_inv_pair = use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce;
         var grp = if (total_pairs > 1024)
             (if (need_inv_pair)
@@ -4182,6 +4226,33 @@ test "qwen4_hint8: h8Megafuse5Enabled respects =0/=1 overrides" {
     _ = setenv("MLX_SERVE_QWEN4_H8_MEGAFUSE5", "1", 1);
     g_h8_megafuse5_flag.store(0, .monotonic);
     try std.testing.expect(h8Megafuse5Enabled());
+}
+
+test "qwen4_hint8: moeHybridHotThreshold defaults 0 and parses 1..=32" {
+    const prev_val = g_moe_hybrid_hot_val.load(.monotonic);
+    const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_env_opt) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT");
+        }
+        g_moe_hybrid_hot_val.store(prev_val, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT");
+    g_moe_hybrid_hot_val.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(c_int, 0), moeHybridHotThreshold());
+
+    for ([_][:0]const u8{ "0", "1", "4", "8", "9", "12", "16", "32", "33", "-1", "abc", " 12 " }, [_]c_int{ 0, 1, 4, 8, 9, 12, 16, 32, 0, 0, 0, 12 }) |raw, expected| {
+        _ = setenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT", raw.ptr, 1);
+        g_moe_hybrid_hot_val.store(-1, .monotonic);
+        try std.testing.expectEqual(expected, moeHybridHotThreshold());
+    }
 }
 
 test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {

@@ -27923,3 +27923,11 @@ test "gpu-q4h8: Wave 10 exact" {
     try tnx.hint4l.moe.runWave10MoeFix57SortedParity(st);
     std.debug.print("gpu-q4h8: Wave 10 exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 11 Hybrid MoE exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 11: Zero-Copy Weight-Stationary BF16 NAX Hybrid Hot/Cold Zipf MoE (M=64..256) ===\n", .{});
+    try tnx.hint4l.moe.runWave11HybridMoeParity(st);
+    std.debug.print("gpu-q4h8: Wave 11 Hybrid MoE exact -> PASS\n", .{});
+}
