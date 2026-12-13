@@ -4,7 +4,8 @@
 //! The one owner of the round order it adds. In `mtp.draftStep`:
 //!   1. build the verify (as before);
 //!   2. `dispatch`: on the GPU, the greedy tree walk (`verdict` kernel: the accepted path, its length L and the next
-//!      anchor), the context rows for every possible L (`ContextPlan`: one chain per row-count class, selected by L),
+//!      anchor), the context rows for every reachable L (one `contextKvRows` chain at M = L each, the serial
+//!      commit's own computation, selected by L on the GPU),
 //!      their padded write into the ring's free gap, and the next round's block forward, top-k and edge
 //!      probabilities, all read from the verdict's arrays; the verify picks get their own command buffer first;
 //!   3. the host reads the picks and walks the tree (`greedyTreeWalk`, the walk's host form), and `check` compares the
@@ -105,7 +106,7 @@ pub fn greedyTreeWalk(
 // Shape: one tree of W <= 32 rows, a padded path of P <= 32 rows, a block of Q <= 32 ids. It moves well under 1 KB and
 // runs one serial walk of at most P levels over W rows: latency-bound by its launch, so one thread does the walk and
 // the writes (W, P and Q are template constants). Inputs: `want` [W] int32 (the verify picks), `tree` [3W] int32
-// (tokens, parents, stop flags), `params` [10] int32, `lut` [P + 1] int32 (L -> context class index).
+// (tokens, parents, stop flags), `params` [11] int32 (the last: the number of context chains, one per reachable L).
 
 const VERDICT_SOURCE: [*:0]const u8 =
     \\if (thread_position_in_grid.x != 0) return;
@@ -146,7 +147,7 @@ const VERDICT_SOURCE: [*:0]const u8 =
     \\ids[0] = nxt;
     \\for (int i = 1; i < Q; ++i) ids[i] = params[9];
     \\aid[0] = nxt;
-    \\vidx[0] = lut[lc];
+    \\vidx[0] = (lc < params[10] ? lc : params[10]) - 1;
 ;
 
 const VerdictKey = struct { w: c_int, p: c_int, q: c_int };
@@ -159,7 +160,7 @@ fn getVerdictKernel(key: VerdictKey) !struct { kern: mlx.mlx_fast_metal_kernel, 
     _ = std.c.pthread_mutex_lock(&g_verdict_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_verdict_mu);
     const kern = g_verdict_kern orelse blk_k: {
-        const ins = [_][*:0]const u8{ "want", "tree", "params", "lut" };
+        const ins = [_][*:0]const u8{ "want", "tree", "params" };
         const outs = [_][*:0]const u8{ "path", "info", "pos", "meta", "ids", "aid", "vidx" };
         const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
@@ -204,6 +205,8 @@ pub const VerdictParams = struct {
     kps: c_int,
     window: usize,
     mask_token: u32,
+    /// Context chains, one per reachable L = 1..n_chains (`paddedContextRows`).
+    n_chains: usize,
 };
 
 pub const Verdict = struct {
@@ -213,7 +216,7 @@ pub const Verdict = struct {
     meta: Array, // [5] int32: the next window's attention meta
     ids: Array, // [Q] int32: anchor, then mask ids
     aid: Array, // [1] int32: anchor
-    vidx: Array, // [1] int32: the context class for L
+    vidx: Array, // [1] int32: the context chain for L (L - 1)
 
     pub fn deinit(self: *Verdict) void {
         cmm.freeArr(&self.path);
@@ -234,12 +237,11 @@ pub fn verdict(
     stops: []const u32,
     p_rows: usize,
     q_len: usize,
-    lut: []const i32,
     prm: VerdictParams,
     s: Stream,
 ) !Verdict {
     const w_n = tokens.len;
-    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or lut.len != p_rows + 1) {
+    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or prm.n_chains == 0 or prm.n_chains > p_rows) {
         return error.Dflash2OverlapShape;
     }
     var tree_buf: [3 * max_rows]i32 = @splat(0);
@@ -259,13 +261,12 @@ pub fn verdict(
         prm.kps,
         @intCast(prm.window),
         @intCast(prm.mask_token),
+        @intCast(prm.n_chains),
     };
     const tree_arr = mlx.mlx_array_new_data(&tree_buf, &[_]c_int{@intCast(3 * w_n)}, 1, .int32);
     defer _ = mlx.mlx_array_free(tree_arr);
     const params_arr = mlx.mlx_array_new_data(&params, &[_]c_int{params.len}, 1, .int32);
     defer _ = mlx.mlx_array_free(params_arr);
-    const lut_arr = mlx.mlx_array_new_data(lut.ptr, &[_]c_int{@intCast(lut.len)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(lut_arr);
 
     var want_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(want_flat);
@@ -274,7 +275,7 @@ pub fn verdict(
     if (mlx.mlx_array_dtype(want_flat) != .int32) return error.Dflash2OverlapShape;
 
     const kc = try getVerdictKernel(.{ .w = @intCast(w_n), .p = @intCast(p_rows), .q = @intCast(q_len) });
-    const ins = [_]Array{ want_flat, tree_arr, params_arr, lut_arr };
+    const ins = [_]Array{ want_flat, tree_arr, params_arr };
     const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     var outs = mlx.mlx_vector_array_new();
@@ -303,57 +304,10 @@ pub fn verdict(
 
 // ── Context rows for an unknown L ──
 //
-// The serial commit computes the accepted rows' context K/V with M = L rows. MLX picks its quantized matmul kernel by
-// row count (on M5: qmv at 1, qmv_wide at 2-3, qmv_nax at 4-16), and kernels differ in summation order, so rows from
-// an M = P chain are not bit-identical to the M = L chain. `ContextPlan` measures, once per process on the real drafter
-// weights, which row counts give bit-identical leading rows (`eq[L][M]`: the first L rows of the M chain equal the L
-// chain). A round with P padded rows then runs one chain per class representative and takes the one for L.
-
-pub const Plan = struct {
-    n: usize = 0,
-    ms: [max_rows]usize = @splat(0),
-    /// L (1..P) -> index into `ms`.
-    lut: [max_rows + 1]i32 = @splat(0),
-};
-
-const Calib = struct {
-    done: bool = false,
-    ok: bool = false,
-    weights: ?*const Dflash2Weights = null,
-    rmax: usize = 0,
-    plans: [max_rows + 1]Plan = @splat(.{}),
-};
-
-var g_calib_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_calib: Calib = .{};
-
-/// The class plan for P padded rows, calibrating on first use. Null when calibration failed (the overlap stays off).
-pub fn contextPlan(w: *const Dflash2Weights, p_rows: usize, rmax: usize) ?Plan {
-    _ = std.c.pthread_mutex_lock(&g_calib_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_calib_mu);
-    if (!g_calib.done or g_calib.weights != w or g_calib.rmax < rmax) {
-        g_calib = .{ .done = true, .weights = w, .rmax = rmax };
-        calibrate(w, rmax, &g_calib.plans) catch |e| {
-            log.err("[qwen4_hint8] DFlash2 overlap: context-row calibration failed ({s}); the overlap stays off\n", .{@errorName(e)});
-            return null;
-        };
-        g_calib.ok = true;
-    }
-    if (!g_calib.ok or p_rows == 0 or p_rows > g_calib.rmax) return null;
-    if (force_single_chain_for_test) {
-        var one: Plan = .{ .n = 1 };
-        one.ms[0] = p_rows;
-        return one;
-    }
-    return g_calib.plans[p_rows];
-}
-
-/// Test seam: forget the calibration so the next `contextPlan` measures again.
-pub fn resetCalibrationForTest() void {
-    _ = std.c.pthread_mutex_lock(&g_calib_mu);
-    defer _ = std.c.pthread_mutex_unlock(&g_calib_mu);
-    g_calib = .{};
-}
+// The serial commit computes the accepted rows' context K/V with `contextKvRows` at M = L rows. MLX picks its quantized
+// matmul kernel (and so its summation order) by row count, and two kernels can agree on some inputs and not on others,
+// so no other row count is ever trusted for L: the overlap runs `contextKvRows` once per reachable L at M = L, on the
+// same gathered rows the commit reads, and the GPU takes the chain for the true L.
 
 /// Test seam: arm a drafter with one target layer (see `arm`).
 pub var allow_single_tap_for_test: bool = false;
@@ -425,16 +379,16 @@ pub fn shadowCheck(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []co
 fn shadowExplain(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []const Array, path: []const i32, first_pos: usize, serial_rows: []const Array, pd: *const PreDraft, s: Stream) !void {
     const l = path.len;
     const p_rows = pd.p_rows;
-    const plan = &pd.plan;
+    const n_chains = pd.n_chains;
     const n_layers = w.layers.len;
     const vp = mlx.mlx_array_data_int32(pd.verdict.path) orelse return;
     const vi_p = mlx.mlx_array_data_int32(pd.verdict.vidx) orelse return;
     const info = mlx.mlx_array_data_int32(pd.verdict.info) orelse return;
-    std.debug.print("  [overlap shadow] P={d} L={d} host path {any}; GPU path {any} info {any} class {d}; plan M {any} lut {any}\n", .{ p_rows, l, path, vp[0..p_rows], info[0..4], vi_p[0], plan.ms[0..plan.n], plan.lut[0 .. p_rows + 1] });
+    std.debug.print("  [overlap shadow] P={d} L={d} host path {any}; GPU path {any} info {any} chain index {d} of {d}\n", .{ p_rows, l, path, vp[0..p_rows], info[0..4], vi_p[0], n_chains });
     var host_path: [max_rows]i32 = undefined;
     for (0..p_rows) |i| host_path[i] = vp[i];
-    for (0..plan.n) |vi| {
-        const m = plan.ms[vi];
+    for (0..n_chains) |vi| {
+        const m = vi + 1;
         const idx = mlx.mlx_array_new_data(&host_path, &[_]c_int{@intCast(m)}, 1, .int32);
         defer _ = mlx.mlx_array_free(idx);
         var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
@@ -452,7 +406,7 @@ fn shadowExplain(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []cons
                 same = false;
             };
         }
-        std.debug.print("  [overlap shadow] class {d} (M={d}) leading {d} rows vs serial: {s}\n", .{ vi, m, l, if (m < l) "n/a (M < L)" else if (same) "same" else "DIFFER" });
+        std.debug.print("  [overlap shadow] chain M={d} leading {d} rows vs serial: {s}\n", .{ m, l, if (m < l) "n/a (M < L)" else if (same) "same" else "DIFFER" });
     }
     const path_arr = mlx.mlx_array_new_data(&host_path, &[_]c_int{@intCast(p_rows)}, 1, .int32);
     defer _ = mlx.mlx_array_free(path_arr);
@@ -460,7 +414,7 @@ fn shadowExplain(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []cons
     defer _ = mlx.mlx_array_free(vidx_arr);
     var re: [16]Array = @splat(.{ .ctx = null });
     defer for (&re) |*a| cmm.freeArr(a);
-    try paddedContextRows(w, caps, path_arr, vidx_arr, plan, p_rows, first_pos, re[0..n_layers], s);
+    try paddedContextRows(w, caps, path_arr, vidx_arr, n_chains, p_rows, first_pos, re[0..n_layers], s);
     var vs_serial = true;
     var vs_ring = true;
     const st4 = [_]c_int{ 1, 1, 1, 1 };
@@ -480,115 +434,7 @@ fn shadowExplain(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []cons
         try mlx.check(mlx.mlx_slice(&rv, re[li], &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, sh[1], @intCast(l), sh[3] }, 4, &st4, 4, s));
         if (!try bitsEqual(rk, v.k, s) or !try bitsEqual(rv, v.v, s)) vs_ring = false;
     }
-    std.debug.print("  [overlap shadow] padded rows recomputed from the host-read path and class: vs serial {s}, vs the ring's newest rows {s}\n", .{ if (vs_serial) "same" else "DIFFER", if (vs_ring) "same" else "DIFFER" });
-}
-
-/// Test seam: when set, every plan uses one chain of P rows (no class select), which is what the overlap would do
-/// without `ContextPlan`.
-pub var force_single_chain_for_test: bool = false;
-
-fn calibrate(w: *const Dflash2Weights, rmax: usize, plans: *[max_rows + 1]Plan) !void {
-    if (rmax == 0 or rmax > max_rows) return error.Dflash2OverlapShape;
-    const s = w.s;
-    const n_caps = w.config.num_target_layers;
-    const hid: c_int = @intCast(w.config.hidden_size);
-    const n_layers = w.layers.len;
-    const alloc = std.heap.c_allocator;
-
-    var caps: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
-    defer for (&caps) |*a| cmm.freeArr(a);
-    for (0..n_caps) |ci| {
-        var rk = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rk);
-        try mlx.check(mlx.mlx_random_key(&rk, 0x0D2F_0000 + @as(u64, ci)));
-        const lo = mlx.mlx_array_new_float(-2.0);
-        defer _ = mlx.mlx_array_free(lo);
-        const hi = mlx.mlx_array_new_float(2.0);
-        defer _ = mlx.mlx_array_free(hi);
-        var f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(f);
-        try mlx.check(mlx.mlx_random_uniform(&f, lo, hi, &[_]c_int{ 1, @intCast(rmax), hid }, 3, .float32, rk, s));
-        caps[ci] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_astype(&caps[ci], f, .bfloat16, s));
-    }
-
-    // rows[m - 1][li]: the chain over the first m rows.
-    const rows = try alloc.alloc(Array, rmax * n_layers);
-    @memset(rows, .{ .ctx = null });
-    defer {
-        for (rows) |*a| cmm.freeArr(a);
-        alloc.free(rows);
-    }
-    var iota: [max_rows]i32 = undefined;
-    for (&iota, 0..) |*v, i| v.* = @intCast(i);
-    for (1..rmax + 1) |m| {
-        // Rows gathered by index, as the commit and the padded write gather the accepted rows.
-        const idx = mlx.mlx_array_new_data(&iota, &[_]c_int{@intCast(m)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(idx);
-        var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
-        defer for (&sub) |*a| cmm.freeArr(a);
-        for (0..n_caps) |ci| {
-            sub[ci] = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_take_axis(&sub[ci], caps[ci], idx, 1, s));
-        }
-        _ = try dflash2.contextKvRows(w, sub[0..n_caps], 4096, rows[(m - 1) * n_layers .. m * n_layers], s);
-        const vec = mlx.mlx_vector_array_new_data(rows[(m - 1) * n_layers ..].ptr, n_layers);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_eval(vec));
-    }
-
-    // eq[l][m] for 1 <= l <= m <= rmax.
-    var eq: [max_rows + 1][max_rows + 1]bool = @splat(@splat(false));
-    for (1..rmax + 1) |l| {
-        eq[l][l] = true;
-        for (l + 1..rmax + 1) |m| {
-            var same = true;
-            for (0..n_layers) |li| {
-                if (!try leadingRowsEqual(rows[(l - 1) * n_layers + li], rows[(m - 1) * n_layers + li], l, s)) {
-                    same = false;
-                    break;
-                }
-            }
-            eq[l][m] = same;
-        }
-    }
-
-    // A plan per P: cover L = P down to 1, each new chain the widest one bit-identical for the largest uncovered L.
-    var classes: usize = 0;
-    for (1..rmax + 1) |p| {
-        var plan: Plan = .{};
-        var l: usize = p;
-        while (l >= 1) : (l -= 1) {
-            var covered = false;
-            for (0..plan.n) |vi| {
-                if (plan.ms[vi] >= l and eq[l][plan.ms[vi]]) {
-                    plan.lut[l] = @intCast(vi);
-                    covered = true;
-                    break;
-                }
-            }
-            if (!covered) {
-                var m_best: usize = l;
-                var m: usize = p;
-                while (m > l) : (m -= 1) {
-                    if (eq[l][m]) {
-                        m_best = m;
-                        break;
-                    }
-                }
-                plan.ms[plan.n] = m_best;
-                plan.lut[l] = @intCast(plan.n);
-                plan.n += 1;
-            }
-        }
-        plan.lut[0] = plan.lut[1];
-        plans[p] = plan;
-        if (p == rmax) classes = plan.n;
-    }
-    var buf: [256]u8 = undefined;
-    var fbs = std.Io.Writer.fixed(&buf);
-    for (0..plans[rmax].n) |vi| fbs.print("{s}{d}", .{ if (vi == 0) "" else ",", plans[rmax].ms[vi] }) catch {};
-    log.info("[qwen4_hint8] DFlash2 overlap: context rows for P={d} padded rows run {d} chain(s), M={s}\n", .{ rmax, classes, fbs.buffered() });
+    std.debug.print("  [overlap shadow] padded rows recomputed from the host-read path and chain: vs serial {s}, vs the ring's newest rows {s}\n", .{ if (vs_serial) "same" else "DIFFER", if (vs_ring) "same" else "DIFFER" });
 }
 
 pub fn leadingRowsEqual(a: Array, b: Array, l: usize, s: Stream) !bool {
@@ -616,24 +462,24 @@ pub fn leadingRowsEqual(a: Array, b: Array, l: usize, s: Stream) !bool {
     return r;
 }
 
-/// The context rows of the accepted path for every possible L, as `[2, HKV, P, D]` per drafter layer: one chain per
-/// plan class over the first M rows of the padded path, padded to P rows, and the class for L taken on the GPU.
-/// The first L rows equal the serial commit's rows bit for bit.
+/// The context rows of the accepted path for every reachable L, as `[2, HKV, P, D]` per drafter layer: chain m
+/// (1..n_chains) is `contextKvRows` over the first m rows of the padded path (exactly the serial commit's computation for
+/// L = m), padded to P rows; the chain for L is taken on the GPU (`vidx` = L - 1).
 pub fn paddedContextRows(
     w: *const Dflash2Weights,
     caps_full: []const Array, // [1, W, hidden] per target layer: the verify's taps
     path: Array, // [P] int32
     vidx: Array, // [1] int32
-    plan: *const Plan,
+    n_chains: usize,
     p_rows: usize,
     first_pos: usize,
     out: []Array,
     s: Stream,
 ) !void {
     const n_layers = w.layers.len;
-    if (out.len != n_layers or plan.n == 0 or caps_full.len > dflash2.max_target_layers) return error.Dflash2OverlapShape;
+    if (out.len != n_layers or n_chains == 0 or n_chains > p_rows or caps_full.len > dflash2.max_target_layers) return error.Dflash2OverlapShape;
     const alloc = std.heap.c_allocator;
-    const per = try alloc.alloc(Array, plan.n * n_layers);
+    const per = try alloc.alloc(Array, n_chains * n_layers);
     @memset(per, .{ .ctx = null });
     defer {
         for (per) |*a| cmm.freeArr(a);
@@ -641,44 +487,44 @@ pub fn paddedContextRows(
     }
     const kv_h: c_int = @intCast(w.config.num_key_value_heads);
     const hd: c_int = @intCast(w.config.head_dim);
-    for (0..plan.n) |vi| {
-        const m = plan.ms[vi];
+    for (0..n_chains) |ci| {
+        const m = ci + 1;
         var idx = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(idx);
         try mlx.check(mlx.mlx_slice(&idx, path, &[_]c_int{0}, 1, &[_]c_int{@intCast(m)}, 1, &[_]c_int{1}, 1, s));
         var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
         defer for (&sub) |*a| cmm.freeArr(a);
-        for (caps_full, 0..) |cf, ci| {
-            sub[ci] = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_take_axis(&sub[ci], cf, idx, 1, s));
+        for (caps_full, 0..) |cf, ti| {
+            sub[ti] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&sub[ti], cf, idx, 1, s));
         }
-        const dt = try dflash2.contextKvRows(w, sub[0..caps_full.len], first_pos, per[vi * n_layers .. (vi + 1) * n_layers], s);
+        const dt = try dflash2.contextKvRows(w, sub[0..caps_full.len], first_pos, per[ci * n_layers .. (ci + 1) * n_layers], s);
         if (m < p_rows) {
             var z = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(z);
             try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 2, kv_h, @intCast(p_rows - m), hd }, 4, dt, s));
             for (0..n_layers) |li| {
-                const pair = [_]Array{ per[vi * n_layers + li], z };
+                const pair = [_]Array{ per[ci * n_layers + li], z };
                 const pv = mlx.mlx_vector_array_new_data(&pair, 2);
                 defer _ = mlx.mlx_vector_array_free(pv);
                 var padded = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(padded);
                 try mlx.check(mlx.mlx_concatenate_axis(&padded, pv, 2, s));
-                _ = mlx.mlx_array_free(per[vi * n_layers + li]);
-                per[vi * n_layers + li] = padded;
+                _ = mlx.mlx_array_free(per[ci * n_layers + li]);
+                per[ci * n_layers + li] = padded;
             }
         }
     }
     errdefer for (out) |*a| cmm.freeArr(a);
     for (0..n_layers) |li| {
-        if (plan.n == 1) {
+        if (n_chains == 1) {
             out[li] = per[li];
             per[li] = .{ .ctx = null };
             continue;
         }
         var parts: [max_rows]Array = undefined;
-        for (0..plan.n) |vi| parts[vi] = per[vi * n_layers + li];
-        const pv = mlx.mlx_vector_array_new_data(&parts, plan.n);
+        for (0..n_chains) |ci| parts[ci] = per[ci * n_layers + li];
+        const pv = mlx.mlx_vector_array_new_data(&parts, n_chains);
         defer _ = mlx.mlx_vector_array_free(pv);
         var stacked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(stacked);
@@ -730,9 +576,9 @@ pub const PreDraft = struct {
     cands: Dflash2State.DraftCandidates,
     verdict: Verdict,
     eff_drafts: usize,
-    /// The round's padded rows and context plan (kept for the test seam `shadowCheck`).
+    /// The round's padded rows and context chains (kept for the test seam `shadowCheck`).
     p_rows: usize = 0,
-    plan: Plan = .{},
+    n_chains: usize = 0,
     /// Set by `seal` after the round's commit; until then the draft is not usable.
     key: Key = .{},
     sealed: bool = false,
@@ -755,7 +601,6 @@ pub const Armed = struct {
     tree_w: usize,
     max_children: usize,
     window: dflash2.LazyWindow,
-    plan: Plan,
 };
 
 /// The one place the overlap's conditions live. `round_tree_depth`: this round's tree depth (its padded path is
@@ -771,9 +616,11 @@ pub fn arm(
 ) ?Armed {
     if (!enabled()) return null;
     if (round_tree_len == 0 or round_tree_len > max_rows or n_caps != w.config.num_target_layers) return null;
-    // With one target layer the context chain's `fc` input is the verify's tap itself (MLX's concatenate of one array
-    // returns it), and the serial commit passes it whole, sliced or gathered, so its layout follows the round; with
-    // two or more the concatenate copies, and both paths read a fresh contiguous array. The served drafter has five.
+    // Two or more target layers. The context chain's `fc` input is the concatenation of the taps' accepted rows. With
+    // two or more taps that is always a fresh contiguous array, so the serial commit (whatever gather it used: the
+    // whole tap, a prefix view or a gather) and the overlap (a gather) feed the same values in the same layout to the
+    // same kernel at the same M. With one tap MLX's concatenate returns the tap's rows as they are, a view whose layout
+    // follows the round, and the two paths could reach different kernels. The served drafter has five taps.
     if (n_caps < 2 and !allow_single_tap_for_test) return null;
     if (w.selector == null or dflash2.noSelectorEnabled()) return null;
     if (!dflash2.fusedAttnEnabled() and !dflash2.naxAttnEnabled()) return null;
@@ -785,9 +632,7 @@ pub fn arm(
     if (eff_drafts == 0 or target_w <= 1) return null;
     const q_len: u32 = if (dflash2.causalEnabled(w.config.is_causal)) @intCast(1 + eff_drafts) else w.config.block_size;
     if (q_len > 8 and !dflash2.naxAttnEnabled()) return null;
-    const rmax = @min(target_w, max_rows);
-    if (p_rows > rmax) return null;
-    const plan = contextPlan(w, p_rows, rmax) orelse return null;
+    if (p_rows > @min(target_w, max_rows)) return null;
     if (!g_engaged_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1)\n", .{});
     }
@@ -799,7 +644,6 @@ pub fn arm(
         .tree_w = tree_w,
         .max_children = dflash2.treeMaxChildren(),
         .window = ds.lazyWindow(w, q_len),
-        .plan = plan,
     };
 }
 
@@ -822,9 +666,9 @@ pub const DispatchIn = struct {
 /// one command buffer and everything else in the next; `ds` holds the padded rows (geometry unchanged).
 pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in: DispatchIn) !PreDraft {
     const s = w.s;
-    var lut: [max_rows + 1]i32 = @splat(0);
-    @memcpy(lut[0 .. a.p_rows + 1], a.plan.lut[0 .. a.p_rows + 1]);
-    var v = try verdict(in.want, in.tokens, in.parents, in.stops, a.p_rows, a.q_len, lut[0 .. a.p_rows + 1], .{
+    // L <= 1 + max_accept and L <= P: one chain per reachable L.
+    const n_chains = @min(a.p_rows, in.max_accept + 1);
+    var v = try verdict(in.want, in.tokens, in.parents, in.stops, a.p_rows, a.q_len, .{
         .max_accept = in.max_accept,
         .vocab = in.vocab,
         .p0 = in.p0,
@@ -835,6 +679,7 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
         .kps = a.window.kps,
         .window = w.config.sliding_window,
         .mask_token = w.config.mask_token_id,
+        .n_chains = n_chains,
     }, s);
     errdefer v.deinit();
     asyncEval(&[_]Array{ in.want, v.info });
@@ -843,7 +688,7 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
     var rows: [16]Array = @splat(.{ .ctx = null });
     if (n_layers > rows.len) return error.Dflash2OverlapShape;
     defer for (rows[0..n_layers]) |*r| cmm.freeArr(r);
-    try paddedContextRows(w, in.caps, v.path, v.vidx, &a.plan, a.p_rows, @intCast(in.p0), rows[0..n_layers], s);
+    try paddedContextRows(w, in.caps, v.path, v.vidx, n_chains, a.p_rows, @intCast(in.p0), rows[0..n_layers], s);
     try ds.writePaddedRows(w, rows[0..n_layers], a.p_rows, s);
 
     const lazy: dflash2.LazyAnchor = .{
@@ -870,7 +715,7 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
         n_ev += 2;
     }
     asyncEval(ev[0..n_ev]);
-    return .{ .cands = cands, .verdict = v, .eff_drafts = a.eff_drafts, .p_rows = a.p_rows, .plan = a.plan };
+    return .{ .cands = cands, .verdict = v, .eff_drafts = a.eff_drafts, .p_rows = a.p_rows, .n_chains = n_chains };
 }
 
 /// Step 3: the host walk must equal the GPU's. `info` was evaluated with the picks.
@@ -1195,8 +1040,7 @@ test "gpu-q4h8: overlap verdict kernel matches the host greedy walk on 20,000 ra
         const stops = stops_buf[0..n_stops];
         const max_accept = rnd.uintLessThan(usize, 9);
         const p_rows = max_depth + 1;
-        var lut: [max_rows + 1]i32 = undefined;
-        for (0..p_rows + 1) |i| lut[i] = @intCast(100 + i);
+        const n_chains = rnd.intRangeAtMost(usize, 1, p_rows);
         const prm: VerdictParams = .{
             .max_accept = max_accept,
             .vocab = vocab,
@@ -1208,11 +1052,12 @@ test "gpu-q4h8: overlap verdict kernel matches the host greedy walk on 20,000 ra
             .kps = 32,
             .window = 64,
             .mask_token = 5,
+            .n_chains = n_chains,
         };
         const host = try greedyTreeWalk(toks[0..w_n], pars[0..w_n], want[0..w_n], stops, max_accept, vocab);
         const want_arr = mlx.mlx_array_new_data(&want, &[_]c_int{@intCast(w_n)}, 1, .int32);
         defer _ = mlx.mlx_array_free(want_arr);
-        var v = try verdict(want_arr, toks[0..w_n], pars[0..w_n], stops, p_rows, 8, lut[0 .. p_rows + 1], prm, s);
+        var v = try verdict(want_arr, toks[0..w_n], pars[0..w_n], stops, p_rows, 8, prm, s);
         defer v.deinit();
         const outs = [_]Array{ v.path, v.info, v.pos, v.meta, v.ids, v.aid, v.vidx };
         const vec = mlx.mlx_vector_array_new_data(&outs, outs.len);
@@ -1235,7 +1080,7 @@ test "gpu-q4h8: overlap verdict kernel matches the host greedy walk on 20,000 ra
         try std.testing.expectEqual(@as(i32, @intCast(host.next_token)), ids[0]);
         for (1..8) |i| try std.testing.expectEqual(@as(i32, 5), ids[i]);
         try std.testing.expectEqual(@as(i32, @intCast(host.next_token)), mlx.mlx_array_data_int32(v.aid).?[0]);
-        try std.testing.expectEqual(lut[l], mlx.mlx_array_data_int32(v.vidx).?[0]);
+        try std.testing.expectEqual(@as(i32, @intCast(@min(l, n_chains) - 1)), mlx.mlx_array_data_int32(v.vidx).?[0]);
         if (l >= 4) deep += 1;
     }
     std.debug.print("  [overlap verdict] 20000 trees: {d} walks accepted >= 3 rows\n", .{deep});
@@ -1248,8 +1093,6 @@ test "gpu-q4h8: overlap padded context rows equal the serial append for every L 
     const alloc = std.heap.c_allocator;
     const prev_ov = dflash2.setOverlapOverrideForTest(2);
     defer _ = dflash2.setOverlapOverrideForTest(prev_ov);
-    resetCalibrationForTest();
-    defer resetCalibrationForTest();
 
     // The served drafter's context shapes: fc [2048, 5 x 2048], kv_proj [512, 2048] x 5 layers, Q4-G64.
     // A 256-row window: its ring is 288 rows (256 + the 32-row gap), so 64 rounds wrap it.
@@ -1270,7 +1113,6 @@ test "gpu-q4h8: overlap padded context rows equal the serial append for every L 
     var mismatches: usize = 0;
     var cases: usize = 0;
     for (1..w_rows + 1) |p_rows| {
-        const plan = contextPlan(&w, p_rows, w_rows) orelse return error.CalibrationFailed;
         var serial = try Dflash2State.init(alloc, &w);
         defer serial.deinit();
         var padded = try Dflash2State.init(alloc, &w);
@@ -1306,12 +1148,12 @@ test "gpu-q4h8: overlap padded context rows equal the serial append for every L 
             // The overlap: P padded rows, the class for L, then the advance by L.
             const path_arr = mlx.mlx_array_new_data(&path_v, &[_]c_int{@intCast(p_rows)}, 1, .int32);
             defer _ = mlx.mlx_array_free(path_arr);
-            const vi: i32 = plan.lut[l];
+            const vi: i32 = @intCast(l - 1);
             const vidx = mlx.mlx_array_new_data(&vi, &[_]c_int{1}, 1, .int32);
             defer _ = mlx.mlx_array_free(vidx);
             var rows: [5]Array = @splat(.{ .ctx = null });
             defer for (&rows) |*r| cmm.freeArr(r);
-            try paddedContextRows(&w, caps[0..n_caps], path_arr, vidx, &plan, p_rows, first_pos, rows[0..w.layers.len], s);
+            try paddedContextRows(&w, caps[0..n_caps], path_arr, vidx, p_rows, p_rows, first_pos, rows[0..w.layers.len], s);
             try std.testing.expect(padded.paddedWriteFits(p_rows));
             try padded.writePaddedRows(&w, rows[0..w.layers.len], p_rows, s);
             padded.advancePadded(l);
