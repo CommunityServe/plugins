@@ -27901,3 +27901,11 @@ test "gpu-q4h8: Wave 8 exact" {
     try tnx.hint8_decode.runWave8CQ2W2A8Parity(st);
     std.debug.print("gpu-q4h8: Wave 8 exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 9 HC Fusion exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 9: HC NAX 4->3->2 Launch Fusion (HC_MODE 24 & 25) Parity & 81-Site Async Bench ===\n", .{});
+    try tnx.qwen4.hc.runWave9HcFusionParity(st);
+    std.debug.print("gpu-q4h8: Wave 9 HC Fusion exact -> PASS\n", .{});
+}
