@@ -27742,7 +27742,7 @@ test "gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact" {
             n_ref += 1;
             beg = end;
         }
-        const ref_vec = mlx.mlx_vector_array_new_data(&ref_parts[0], n_ref);
+        const ref_vec = mlx.mlx_vector_array_new_data(&ref_parts, n_ref);
         defer _ = mlx.mlx_vector_array_free(ref_vec);
         var y_ref = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y_ref);
@@ -27791,7 +27791,7 @@ test "gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact" {
                 np += 1;
                 b0 = e0;
             }
-            const pv = mlx.mlx_vector_array_new_data(&ps[0], np);
+            const pv = mlx.mlx_vector_array_new_data(&ps, np);
             defer _ = mlx.mlx_vector_array_free(pv);
             var yr = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(yr);
