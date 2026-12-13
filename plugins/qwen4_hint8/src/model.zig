@@ -37,6 +37,13 @@ pub const SlotState = struct {
     /// The persistent writes of the last committed decode round (`round_writes.zig`), owned here so the next verify's
     /// first step, or the next plain forward, evaluates what the commit deferred.
     round_writes: round_writes.RoundWrites = .{},
+    /// Persistent tombstoned batched GDN / PLE group membership (`MLX_SERVE_QWEN4_GROUP_PERSIST_{GDN,PLE}=1`).
+    gdn_group_bound: bool = false,
+    gdn_group_row: u16 = 0,
+    gdn_group_gen: u64 = 0,
+    ple_group_bound: bool = false,
+    ple_group_row: u16 = 0,
+    ple_group_gen: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -45,6 +52,15 @@ pub const SlotState = struct {
     }
 
     pub fn reset(self: *SlotState) void {
+        if (self.gdn_group_bound or self.ple_group_bound) {
+            mtp_mod.tombstoneSlotBindings(self);
+        }
+        self.gdn_group_bound = false;
+        self.gdn_group_row = 0;
+        self.gdn_group_gen = 0;
+        self.ple_group_bound = false;
+        self.ple_group_row = 0;
+        self.ple_group_gen = 0;
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();
@@ -210,6 +226,7 @@ fn appendDflash2Async(
     const dw = &m.dflash2.?;
     const n_caps = dw.targetLayers().len;
     const ds = try ms.ensureDflash2(m.allocator, dw);
+    _ = try m.df2_kv_pool.exportSlotIfBound(ds, m.s);
     try ds.appendContextWithFullLen(dw, caps[0..n_caps], @intCast(pos_off), @intCast(pos_len));
     const ev_df = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev_df);
@@ -335,17 +352,31 @@ pub fn forward(
     if (f.caches.len == 0) return error.MissingCacheHandle;
     const cache = f.caches.slice()[0];
     const offset: c_int = if (f.positions.len > 0) @intCast(f.positions.slice()[0]) else 0;
+    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else gdn.w1_no_slot_id;
     if (offset == 0) {
+        m.gdn_scratch.tombstoneW1Handle(cache);
+        if (slot_id != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_id);
         slot.reset();
-        if (mtp_slot) |ms| ms.reset();
-    } else if (mtp_slot) |ms| {
-        if (ms.open_verify) |*prev| {
-            prev.deinit();
-            ms.open_verify = null;
+        if (mtp_slot) |ms| {
+            if (ms.dflash2_state) |*ds| {
+                m.df2_kv_pool.tombstoneSlot(dflash2_mod.Dflash2GroupKvPool.slotKey(ds));
+            }
+            ms.reset();
+        }
+    } else {
+        if (slot.gdn_group_bound or slot.ple_group_bound) {
+            try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
+        }
+        if (mtp_slot) |ms| {
+            if (ms.open_verify) |*prev| {
+                prev.deinit();
+                ms.open_verify = null;
+            }
         }
     }
     // A plain forward after a deferred commit: evaluate what the commit left for the next verify.
     slot.round_writes.flushNext();
+    try m.gdn_scratch.flushW1Slot(cache_ops, cache, slot_id, s);
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
@@ -1111,6 +1142,7 @@ pub fn forward(
         const dw = &m.dflash2.?;
         const n_caps = dw.targetLayers().len;
         const ds = try mtp_slot.?.ensureDflash2(m.allocator, dw);
+        _ = try m.df2_kv_pool.exportSlotIfBound(ds, s);
         try ds.appendContextWithFullLen(dw, df2_caps[0..n_caps], @intCast(offset), @intCast(seq_len));
         const ev_df = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(ev_df);
@@ -1273,17 +1305,44 @@ pub fn forwardBatched(
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
+    const sids_opt: ?[]const u32 = if (f.slots.len >= b_cnt) f.slots.slice()[0..b_cnt] else null;
     var off_buf: [max_batch_slots]c_int = undefined;
     var ple_buf: [max_batch_slots]*ple.PleSlotState = undefined;
+    var any_persist_bound = false;
     for (0..b_cnt) |bi| {
         off_buf[bi] = @intCast(pos_slice[bi]);
         if (off_buf[bi] == 0) {
+            m.gdn_scratch.tombstoneW1Handle(caches[bi]);
+            if (sids_opt) |sids| m.gdn_scratch.tombstoneW1Slot(sids[bi]);
             slots[bi].reset();
-            if (mtp_slots[bi]) |ms| ms.reset();
-        } else if (mtp_slots[bi]) |ms| {
-            ms.reset();
+            if (mtp_slots[bi]) |ms| {
+                if (ms.dflash2_state) |*ds| {
+                    m.df2_kv_pool.tombstoneSlot(dflash2_mod.Dflash2GroupKvPool.slotKey(ds));
+                }
+                ms.reset();
+            }
+        } else {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+                any_persist_bound = true;
+            }
+            if (mtp_slots[bi]) |ms| {
+                if (ms.dflash2_state) |*ds| {
+                    m.df2_kv_pool.tombstoneSlot(dflash2_mod.Dflash2GroupKvPool.slotKey(ds));
+                }
+                ms.reset();
+            }
         }
+        // A plain batched forward after a deferred commit: evaluate what the commit left for the next verify.
+        slots[bi].round_writes.flushNext();
         ple_buf[bi] = &slots[bi].ple_state;
+    }
+    if (any_persist_bound) {
+        try mtp_mod.flushPersistentGroupsForModel(m, s);
+        for (0..b_cnt) |bi| {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+                try mtp_mod.flushSlotFromPersistentGroup(m, slots[bi], caches[bi], cache_ops);
+            }
+        }
     }
 
     const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
@@ -1296,17 +1355,22 @@ pub fn forwardBatched(
         if (b_cnt == 1) {
             ang_all_owned = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[0], 1, m.allocator, 1.0, 1.0);
         } else {
-            var ang_slots: [max_batch_slots]Array = @splat(.{ .ctx = null });
-            defer for (ang_slots[0..b_cnt]) |ang| {
-                if (ang.ctx != null) _ = mlx.mlx_array_free(ang);
-            };
-            for (0..b_cnt) |bi| {
-                ang_slots[bi] = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[bi], 1, m.allocator, 1.0, 1.0);
+            var ones_lens: [max_batch_slots]c_int = @splat(1);
+            if (try mtp_mod.ropeAngleRowsBatchDynamic(s, rope_dims, c.rope_theta, off_buf[0..b_cnt], ones_lens[0..b_cnt], b_c, m.allocator)) |ang_bat| {
+                ang_all_owned = ang_bat;
+            } else {
+                var ang_slots: [max_batch_slots]Array = @splat(.{ .ctx = null });
+                defer for (ang_slots[0..b_cnt]) |ang| {
+                    if (ang.ctx != null) _ = mlx.mlx_array_free(ang);
+                };
+                for (0..b_cnt) |bi| {
+                    ang_slots[bi] = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[bi], 1, m.allocator, 1.0, 1.0);
+                }
+                const ang_vec = mlx.mlx_vector_array_new_data(&ang_slots, b_cnt);
+                defer _ = mlx.mlx_vector_array_free(ang_vec);
+                ang_all_owned = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_concatenate_axis(&ang_all_owned, ang_vec, 0, s));
             }
-            const ang_vec = mlx.mlx_vector_array_new_data(&ang_slots, b_cnt);
-            defer _ = mlx.mlx_vector_array_free(ang_vec);
-            ang_all_owned = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_concatenate_axis(&ang_all_owned, ang_vec, 0, s));
         }
         break :blk_ang ang_all_owned;
     } else null;
@@ -1373,7 +1437,7 @@ pub fn forwardBatched(
         const tat0 = if (do_rl) monoNs() else 0;
         const attn_out = switch (l.attn) {
             .linear => |*gw| blk_gd: {
-                const go = try gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s);
+                const go = try gdn.forwardBatchedDecodePersist(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, sids_opt, layer_u32, s);
                 if (do_rl) {
                     syncArr(go);
                     ns_gdn += monoNs() - tat0;

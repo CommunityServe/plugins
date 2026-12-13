@@ -40,6 +40,26 @@ var g_gdn_wy_tail_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on, 2=off
 var g_gdn_bat_1disp_logged: std.atomic.Value(bool) = .init(false);
 var g_gdn_bat_state_cache_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(default), 2=off('0')
 var g_gdn_bat_state_reuse_logged: std.atomic.Value(bool) = .init(false);
+var g_w1_gdn_persist_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_w1_gdn_persist_logged: std.atomic.Value(bool) = .init(false);
+var g_w1_gdn_persist_i8_logged: std.atomic.Value(bool) = .init(false);
+
+/// Whether `MLX_SERVE_QWEN4_W1_GDN_PERSIST=1` is enabled (default `false` OFF until remote A/B verified).
+pub fn w1GdnPersistEnabled() bool {
+    const cached = g_w1_gdn_persist_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST")) |v|
+        (v[0] == '1' or std.mem.eql(u8, std.mem.span(v), "true"))
+    else
+        false;
+    g_w1_gdn_persist_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_w1_gdn_persist_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
+pub fn setW1GdnPersistOverrideForTest(val: u8) u8 {
+    return g_w1_gdn_persist_flag.swap(val, .monotonic);
+}
 
 pub fn gdnBatStateCacheEnabled() bool {
     const cached = g_gdn_bat_state_cache_flag.load(.monotonic);
@@ -435,6 +455,17 @@ var g_gdn_dummy_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_dummy_zero_bf16: Array = .{ .ctx = null };
 var g_dummy_zero_f16: Array = .{ .ctx = null };
 var g_dummy_zero_f32: Array = .{ .ctx = null };
+var g_dummy_parents_i32: Array = .{ .ctx = null };
+
+fn getDummyParentsArr() Array {
+    _ = std.c.pthread_mutex_lock(&g_gdn_dummy_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_gdn_dummy_mu);
+    if (g_dummy_parents_i32.ctx == null) {
+        const z: i32 = 0;
+        g_dummy_parents_i32 = mlx.mlx_array_new_data(&z, &[_]c_int{1}, 1, .int32);
+    }
+    return g_dummy_parents_i32;
+}
 
 fn getDummyZeroArr(dt: mlx.mlx_dtype) Array {
     _ = std.c.pthread_mutex_lock(&g_gdn_dummy_mu);
@@ -496,6 +527,350 @@ pub const GdnWeights = struct {
 
 pub const max_bat_cache_layers: usize = 64;
 pub const max_bat_cache_batch: usize = 64;
+pub const w1_no_slot_id: u32 = std.math.maxInt(u32);
+
+/// Per-layer persistent state entry for `W1PersistGdnPool`: holds merged `[cap, 3, conv_dim]` conv
+/// and `[cap, HV, DV, DK]` SSM tensors across consecutive `W=1` batched decode ticks without running
+/// per-lane `mlx_slice` + `cache_ops.set_state` on every tick.
+pub const W1PersistLayer = struct {
+    has_data: bool = false,
+    cap: usize = 0,
+    n_live: usize = 0,
+    conv_bat: Array = .{ .ctx = null },
+    ssm_bat: Array = .{ .ctx = null },
+    row_alive: [max_bat_cache_batch]bool = @splat(false),
+    row_cache_keys: [max_bat_cache_batch]usize = @splat(0),
+    row_slot_ids: [max_bat_cache_batch]u32 = @splat(w1_no_slot_id),
+    row_caches: [max_bat_cache_batch]?abi.Handle = @splat(null),
+    row_entry_conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
+    row_entry_ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
+
+    fn detachArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array } {
+        const out_c = self.conv_bat;
+        const out_s = self.ssm_bat;
+        self.* = .{};
+        return .{ .conv = out_c, .ssm = out_s };
+    }
+
+    pub fn deinit(self: *W1PersistLayer) void {
+        cmm.freeArr(&self.conv_bat);
+        cmm.freeArr(&self.ssm_bat);
+        self.* = .{};
+    }
+};
+
+/// Persistent `W=1` batched GDN state pool (O(1) tombstone on slot release, O(1) flush on single-slot
+/// transition, zero per-lane `mlx_slice` + `set_state` in steady state).
+pub const W1PersistGdnPool = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    active: std.atomic.Value(bool) = .init(false),
+    persist_epoch: std.atomic.Value(u64) = .init(0),
+    layers: [max_bat_cache_layers]W1PersistLayer = @splat(.{}),
+
+    pub fn epoch(self: *const W1PersistGdnPool) u64 {
+        return self.persist_epoch.load(.acquire);
+    }
+
+    fn recomputeActiveLocked(self: *W1PersistGdnPool) void {
+        var any = false;
+        for (&self.layers) |*ly| {
+            if (ly.has_data) {
+                any = true;
+                break;
+            }
+        }
+        self.active.store(any, .release);
+    }
+
+    /// O(1) tombstone for a released slot (`slot_id`): never touches the released `abi.Handle`.
+    /// When the final live row of a layer is tombstoned, its merged buffers are freed immediately.
+    pub fn tombstoneSlot(self: *W1PersistGdnPool, slot_id: u32) void {
+        if (slot_id == w1_no_slot_id or !self.active.load(.acquire)) return;
+        var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            var changed = false;
+            for (&self.layers, 0..) |*ly, li| {
+                if (!ly.has_data) continue;
+                for (0..ly.cap) |r| {
+                    if (ly.row_alive[r] and ly.row_slot_ids[r] == slot_id) {
+                        ly.row_alive[r] = false;
+                        ly.row_cache_keys[r] = 0;
+                        ly.row_slot_ids[r] = w1_no_slot_id;
+                        ly.row_caches[r] = null;
+                        ly.row_entry_conv_ctxs[r] = null;
+                        ly.row_entry_ssm_ctxs[r] = null;
+                        ly.n_live -= 1;
+                        changed = true;
+                    }
+                }
+                if (ly.n_live == 0) {
+                    const det = ly.detachArraysLocked();
+                    free_c[li] = det.conv;
+                    free_s[li] = det.ssm;
+                }
+            }
+            if (changed) {
+                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
+                self.recomputeActiveLocked();
+            }
+        }
+        for (&free_c) |*a| cmm.freeArr(a);
+        for (&free_s) |*a| cmm.freeArr(a);
+    }
+
+    /// O(1) tombstone by `abi.Handle` address (e.g. slot reset at `pos == 0` or unit tests).
+    pub fn tombstoneHandle(self: *W1PersistGdnPool, cache: abi.Handle) void {
+        if (!self.active.load(.acquire)) return;
+        const key = @intFromPtr(cache);
+        var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            var changed = false;
+            for (&self.layers, 0..) |*ly, li| {
+                if (!ly.has_data) continue;
+                for (0..ly.cap) |r| {
+                    if (ly.row_alive[r] and ly.row_cache_keys[r] == key) {
+                        ly.row_alive[r] = false;
+                        ly.row_cache_keys[r] = 0;
+                        ly.row_slot_ids[r] = w1_no_slot_id;
+                        ly.row_caches[r] = null;
+                        ly.row_entry_conv_ctxs[r] = null;
+                        ly.row_entry_ssm_ctxs[r] = null;
+                        ly.n_live -= 1;
+                        changed = true;
+                    }
+                }
+                if (ly.n_live == 0) {
+                    const det = ly.detachArraysLocked();
+                    free_c[li] = det.conv;
+                    free_s[li] = det.ssm;
+                }
+            }
+            if (changed) {
+                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
+                self.recomputeActiveLocked();
+            }
+        }
+        for (&free_c) |*a| cmm.freeArr(a);
+        for (&free_s) |*a| cmm.freeArr(a);
+    }
+
+    /// Export a single bound slot (matched by `slot_id` or `cache` handle) back to `cache_ops.set_state`
+    /// as owned, materialized, evaluated slices and tombstone its row in O(1).
+    pub fn flushSlotOrHandle(
+        self: *W1PersistGdnPool,
+        sc_opt: ?*GdnScratch,
+        cache_ops: *const abi.CacheOps,
+        cache: abi.Handle,
+        slot_id: u32,
+        s: Stream,
+    ) !void {
+        if (!self.active.load(.acquire)) return;
+        const key = @intFromPtr(cache);
+
+        const ExportItem = struct {
+            layer_u32: u32 = 0,
+            row_idx: usize = 0,
+            conv_bat: Array = .{ .ctx = null },
+            ssm_bat: Array = .{ .ctx = null },
+            entry_conv_ctx: ?*anyopaque = null,
+            entry_ssm_ctx: ?*anyopaque = null,
+        };
+        var items: [max_bat_cache_layers]ExportItem = @splat(.{});
+        var n_items: usize = 0;
+        var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        defer {
+            for (items[0..n_items]) |*it| {
+                cmm.freeArr(&it.conv_bat);
+                cmm.freeArr(&it.ssm_bat);
+            }
+            for (&free_c) |*a| cmm.freeArr(a);
+            for (&free_s) |*a| cmm.freeArr(a);
+        }
+
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            var changed = false;
+            for (&self.layers, 0..) |*ly, li| {
+                if (!ly.has_data) continue;
+                var match_row: ?usize = null;
+                for (0..ly.cap) |r| {
+                    if (!ly.row_alive[r]) continue;
+                    const hit_sid = slot_id != w1_no_slot_id and ly.row_slot_ids[r] == slot_id;
+                    const hit_key = ly.row_cache_keys[r] == key;
+                    if (hit_sid or hit_key) {
+                        match_row = r;
+                        break;
+                    }
+                }
+                const r = match_row orelse continue;
+                var c_clone = try cmm.cloneArr(ly.conv_bat);
+                errdefer cmm.freeArr(&c_clone);
+                const s_clone = try cmm.cloneArr(ly.ssm_bat);
+                items[n_items] = .{
+                    .layer_u32 = @intCast(li),
+                    .row_idx = r,
+                    .conv_bat = c_clone,
+                    .ssm_bat = s_clone,
+                    .entry_conv_ctx = ly.row_entry_conv_ctxs[r],
+                    .entry_ssm_ctx = ly.row_entry_ssm_ctxs[r],
+                };
+                n_items += 1;
+
+                ly.row_alive[r] = false;
+                ly.row_cache_keys[r] = 0;
+                ly.row_slot_ids[r] = w1_no_slot_id;
+                ly.row_caches[r] = null;
+                ly.row_entry_conv_ctxs[r] = null;
+                ly.row_entry_ssm_ctxs[r] = null;
+                ly.n_live -= 1;
+                changed = true;
+                if (ly.n_live == 0) {
+                    const det = ly.detachArraysLocked();
+                    free_c[li] = det.conv;
+                    free_s[li] = det.ssm;
+                }
+            }
+            if (changed) {
+                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
+                self.recomputeActiveLocked();
+            }
+        }
+
+        if (n_items == 0) return;
+        var eval_buf: [max_bat_cache_layers * 2]Array = @splat(.{ .ctx = null });
+        var n_eval: usize = 0;
+        defer for (eval_buf[0..n_eval]) |*ea| cmm.freeArr(ea);
+
+        for (items[0..n_items]) |*it| {
+            // Guard against overwriting a newer external write (e.g. slot reset / prefill).
+            const cur_c = cache_ops.state(cache, it.layer_u32, .conv).ctx;
+            const cur_s = cache_ops.state(cache, it.layer_u32, .ssm).ctx;
+            if (cur_c != it.entry_conv_ctx or cur_s != it.entry_ssm_ctx) continue;
+
+            const c_own = try sliceOwnedRowAxis0(it.conv_bat, it.row_idx, s);
+            eval_buf[n_eval] = c_own;
+            n_eval += 1;
+            const v_sc = cache_ops.set_state(cache, it.layer_u32, .conv, .{ .ctx = c_own.ctx });
+            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+
+            const s_own = try sliceOwnedRowAxis0(it.ssm_bat, it.row_idx, s);
+            eval_buf[n_eval] = s_own;
+            n_eval += 1;
+            const v_ss = cache_ops.set_state(cache, it.layer_u32, .ssm, .{ .ctx = s_own.ctx });
+            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+
+            if (sc_opt) |sc_p| sc_p.invalidateBatLayer(it.layer_u32);
+        }
+
+        if (n_eval > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&eval_buf, n_eval);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+    }
+
+    pub fn clearAll(self: *W1PersistGdnPool) void {
+        var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            _ = self.persist_epoch.fetchAdd(1, .acq_rel);
+            for (&self.layers, 0..) |*ly, li| {
+                const det = ly.detachArraysLocked();
+                free_c[li] = det.conv;
+                free_s[li] = det.ssm;
+            }
+            self.active.store(false, .release);
+        }
+        for (&free_c) |*a| cmm.freeArr(a);
+        for (&free_s) |*a| cmm.freeArr(a);
+    }
+
+    pub fn deinit(self: *W1PersistGdnPool) void {
+        self.clearAll();
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+};
+
+fn sliceRowRangeAxis0(arr: Array, from: usize, to: usize, s: Stream) !Array {
+    const sh = mlx.getShape(arr);
+    if (sh.len < 1 or sh.len > 4) return error.TurboNaxBadShape;
+    if (from == 0 and to == @as(usize, @intCast(sh[0]))) {
+        return try cmm.cloneArr(arr);
+    }
+    var start: [4]c_int = @splat(0);
+    var stop: [4]c_int = @splat(0);
+    const strides: [4]c_int = @splat(1);
+    start[0] = @intCast(from);
+    stop[0] = @intCast(to);
+    for (1..sh.len) |d| stop[d] = sh[d];
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, arr, &start, @intCast(sh.len), &stop, @intCast(sh.len), &strides, @intCast(sh.len), s));
+    return out;
+}
+
+fn sliceOwnedRowAxis0(arr: Array, row_idx: usize, s: Stream) !Array {
+    const view = try sliceRowRangeAxis0(arr, row_idx, row_idx + 1, s);
+    defer _ = mlx.mlx_array_free(view);
+    var owned = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(owned);
+    try mlx.check(mlx.mlx_contiguous(&owned, view, true, s));
+    return owned;
+}
+
+fn repackW1Field(
+    old_arr: Array,
+    old_rows: []const ?usize,
+    fresh_ins: []const Array,
+    s: Stream,
+) !Array {
+    var parts: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    var views: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    var n_parts: usize = 0;
+    var n_views: usize = 0;
+    defer for (views[0..n_views]) |*v| cmm.freeArr(v);
+
+    var j: usize = 0;
+    while (j < old_rows.len) {
+        if (old_rows[j]) |run_start| {
+            var run_end = run_start + 1;
+            j += 1;
+            while (j < old_rows.len) : (j += 1) {
+                const next_old = old_rows[j] orelse break;
+                if (next_old != run_end) break;
+                run_end += 1;
+            }
+            const vw = try sliceRowRangeAxis0(old_arr, run_start, run_end, s);
+            views[n_views] = vw;
+            n_views += 1;
+            parts[n_parts] = vw;
+            n_parts += 1;
+        } else {
+            parts[n_parts] = fresh_ins[j];
+            n_parts += 1;
+            j += 1;
+        }
+    }
+    if (n_parts == 1) {
+        return try cmm.cloneArr(parts[0]);
+    }
+    const vec = mlx.mlx_vector_array_new_data(&parts, n_parts);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
+    return out;
+}
 
 /// Per-layer persistent batched GDN state cache for `forwardBatchedDecode`.
 /// Stores the pre-concatenated `[B, ...]` state outputs from step `t` alongside each slot's
@@ -534,6 +909,40 @@ pub const GdnScratch = struct {
     bat_cache: [max_bat_cache_layers]BatchStateLayerCache = @splat(.{}),
     /// Monotonic invalidation epoch (bumped under `bat_mu` by every invalidation).
     bat_epoch: std.atomic.Value(u64) = .init(0),
+    /// Lazily allocated persistent `W=1` batched GDN state pool (`MLX_SERVE_QWEN4_W1_GDN_PERSIST=1`).
+    w1_persist: ?*W1PersistGdnPool = null,
+
+    pub fn hasActiveW1Persist(self: *const GdnScratch) bool {
+        if (self.w1_persist) |p| return p.active.load(.acquire);
+        return false;
+    }
+
+    pub fn ensureW1Persist(self: *GdnScratch) !*W1PersistGdnPool {
+        if (self.w1_persist) |p| return p;
+        _ = std.c.pthread_mutex_lock(&self.bat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+        if (self.w1_persist) |p| return p;
+        const p = try std.heap.c_allocator.create(W1PersistGdnPool);
+        p.* = .{};
+        self.w1_persist = p;
+        return p;
+    }
+
+    pub fn tombstoneW1Slot(self: *GdnScratch, slot_id: u32) void {
+        if (self.w1_persist) |p| p.tombstoneSlot(slot_id);
+    }
+
+    pub fn tombstoneW1Handle(self: *GdnScratch, cache: abi.Handle) void {
+        if (self.w1_persist) |p| p.tombstoneHandle(cache);
+    }
+
+    pub fn flushW1Slot(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, slot_id: u32, s: Stream) !void {
+        if (self.w1_persist) |p| try p.flushSlotOrHandle(self, cache_ops, cache, slot_id, s);
+    }
+
+    pub fn flushW1HandleIfBound(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, s: Stream) !void {
+        if (self.w1_persist) |p| try p.flushSlotOrHandle(self, cache_ops, cache, w1_no_slot_id, s);
+    }
 
     /// Current invalidation epoch; snapshot before reading slot state handles for a cache fill.
     pub fn batEpoch(self: *const GdnScratch) u64 {
@@ -598,10 +1007,36 @@ pub const GdnScratch = struct {
         cmm.freeArr(&self.ssm_zero_init);
         _ = std.c.pthread_mutex_lock(&self.bat_mu);
         for (&self.bat_cache) |*entry| entry.deinit();
+        const w1p = self.w1_persist;
+        self.w1_persist = null;
         _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+        if (w1p) |p| {
+            p.deinit();
+            std.heap.c_allocator.destroy(p);
+        }
         _ = std.c.pthread_mutex_destroy(&self.bat_mu);
     }
 };
+
+/// O(1) tombstone helper for coordinator wiring in `serve.zig:releaseSlot` (never touches released cache handles).
+pub fn tombstoneW1Slot(sc: *GdnScratch, slot_id: u32) void {
+    sc.tombstoneW1Slot(slot_id);
+}
+
+/// O(1) tombstone helper by `abi.Handle` (e.g. slot reset at `pos == 0`).
+pub fn tombstoneW1Handle(sc: *GdnScratch, cache: abi.Handle) void {
+    sc.tombstoneW1Handle(cache);
+}
+
+/// O(1)-when-unbound flush helper for coordinator wiring in `model.zig:forward` / `serve.zig` before single-slot ops.
+pub fn flushW1Slot(sc: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, slot_id: u32, s: Stream) !void {
+    try sc.flushW1Slot(cache_ops, cache, slot_id, s);
+}
+
+/// Flush a single `abi.Handle` back to `cache_ops` if currently bound in `W1PersistGdnPool`.
+pub fn flushW1HandleIfBound(sc: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, s: Stream) !void {
+    try sc.flushW1HandleIfBound(cache_ops, cache, s);
+}
 
 fn computeGdnGate(a_log: Array, a_proj: Array, dt_bias: Array, out_dtype: mlx.mlx_dtype, s: Stream) !Array {
     var a32 = mlx.mlx_array_new();
@@ -940,6 +1375,658 @@ fn finishGdnDecodeOut(
     return error.GdnDecodeEpilogueFailed;
 }
 
+const W1DecodeI8CfgKey = struct {
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    qs: c_int,
+    k_dim: c_int,
+    eps_bits: u32,
+    dt: mlx.mlx_dtype,
+    st: mlx.mlx_dtype,
+    nw_dt: mlx.mlx_dtype,
+};
+
+var g_w1_i8_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_w1_i8_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g_w1_i8_cfgs: std.AutoHashMapUnmanaged(W1DecodeI8CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+const SIGN_LUT_ONLY_HDR: [:0]const u8 = blk: {
+    @setEvalBranchQuota(200_000);
+    if (@hasDecl(tnx, "SIGN_LUT_HEADER")) break :blk tnx.SIGN_LUT_HEADER;
+    if (@hasDecl(tnx.qwen4.epilogue, "SIGN_LUT_HEADER")) break :blk tnx.qwen4.epilogue.SIGN_LUT_HEADER;
+    const full = tnx.hint4l.moe.LUT_HEADER;
+    const end_marker = "#endif\n";
+    if (std.mem.indexOf(u8, full, end_marker)) |idx| {
+        const end_len = idx + end_marker.len;
+        var buf: [end_len + 1]u8 = undefined;
+        @memcpy(buf[0..end_len], full[0..end_len]);
+        buf[end_len] = 0;
+        const out = buf;
+        break :blk out[0..end_len :0];
+    }
+    break :blk full;
+};
+
+const W1_DECODE_I8_HDR: [:0]const u8 = SIGN_LUT_ONLY_HDR ++ "\n#define EPI_MODE 11\n#define FUSE_AB 1\n#define STATE_OUT 1\n#define OUT_I8 1\n";
+
+fn getW1DecodeI8Kernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_w1_i8_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_w1_i8_mu);
+    if (g_w1_i8_kernel) |k| return k;
+    const in_names = [_][*:0]const u8{
+        "qkv", "x_in", "w_ab", "conv_state", "state_in", "conv_w", "A_log", "dt_bias", "q_scale", "k_scale", "parents", "z_buf", "norm_w",
+    };
+    const out_names = [_][*:0]const u8{ "out_q", "out_s", "conv_out", "state_out" };
+    const iv = mlx.mlx_vector_string_new_data(&in_names, in_names.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&out_names, out_names.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new(
+        "qwen4_gdn_w1_decode_1disp_fused_ab_i8",
+        iv,
+        ov,
+        tnx.qwen4.epilogue.SOURCE,
+        W1_DECODE_I8_HDR.ptr,
+        true,
+        false,
+    );
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    g_w1_i8_kernel = k;
+    return k;
+}
+
+const GdnDecodeBatchI8Out = struct {
+    out_q: Array, // [B, hv * dv] int8
+    out_s: Array, // [hv / 2, B] float32
+    conv_out: Array, // [B, 3, C] bf16/f16
+    state_out: Array, // [B, hv, dv, dk] st_dt
+
+    fn deinit(self: *GdnDecodeBatchI8Out) void {
+        cmm.freeArr(&self.out_q);
+        cmm.freeArr(&self.out_s);
+        cmm.freeArr(&self.conv_out);
+        cmm.freeArr(&self.state_out);
+    }
+};
+
+/// Single-dispatch `W=1` batched linear GDN decode with fused `joined_ab` + fused I8-B256F quant output
+/// (`EPI_MODE=11, FUSE_AB=1, STATE_OUT=1, OUT_I8=1, TL=1, LINEAR=1`), feeding `tnx.gemmI8Block` directly.
+fn gdnDecodeBatchSingleDispatchI8(
+    j_all: Array,
+    x_in: Array,
+    w_ab: Array,
+    conv_state: Array,
+    ssm_state: Array,
+    conv_w: Array,
+    a_log: Array,
+    dt_bias: Array,
+    q_scale: Array,
+    k_scale: Array,
+    norm_w: Array,
+    eps: f32,
+    hk: c_int,
+    hv: c_int,
+    dk: c_int,
+    dv: c_int,
+    batch: c_int,
+    s: Stream,
+) !GdnDecodeBatchI8Out {
+    if (!mlx.streamIsGpu(s) or batch < 1 or batch > max_bat_cache_batch) return error.TurboNaxBadShape;
+    if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return error.TurboNaxBadShape;
+    const grp = @divExact(hv, hk);
+    if (grp > 1 and @rem(grp, 2) != 0) return error.TurboNaxBadShape;
+
+    const c_dim: c_int = 2 * hk * dk + hv * dv;
+    const j_sh = mlx.getShape(j_all);
+    const qs: c_int = if (j_sh.len == 2) blk_j2: {
+        if (j_sh[0] != batch or j_sh[1] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j2 j_sh[1];
+    } else if (j_sh.len == 3) blk_j3: {
+        if (j_sh[0] != 1 or j_sh[1] != batch or j_sh[2] < c_dim + hv * dv) return error.TurboNaxBadShape;
+        break :blk_j3 j_sh[2];
+    } else return error.TurboNaxBadShape;
+    if (@rem(c_dim, 4) != 0 or @rem(qs, 4) != 0) return error.TurboNaxBadShape;
+
+    const w_sh = mlx.getShape(w_ab);
+    if (w_sh.len != 2 or w_sh[0] < 1 or w_sh[1] != 2 * hv) return error.TurboNaxBadShape;
+    const k_dim: c_int = w_sh[0];
+    const dt = mlx.mlx_array_dtype(j_all);
+    if (dt != .bfloat16 and dt != .float16) return error.TurboNaxBadShape;
+    const st_dt = mlx.mlx_array_dtype(ssm_state);
+    if (st_dt != dt and st_dt != .float32) return error.TurboNaxBadShape;
+    const nw_dt = mlx.mlx_array_dtype(norm_w);
+    if (nw_dt != .bfloat16 and nw_dt != .float16 and nw_dt != .float32) return error.TurboNaxBadShape;
+
+    var qs_sq: Array = .{ .ctx = null };
+    defer cmm.freeArr(&qs_sq);
+    var ks_sq: Array = .{ .ctx = null };
+    defer cmm.freeArr(&ks_sq);
+    const qs_0d = if (mlx.mlx_array_ndim(q_scale) == 0) q_scale else blk_qs: {
+        qs_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&qs_sq, q_scale, s));
+        break :blk_qs qs_sq;
+    };
+    const ks_0d = if (mlx.mlx_array_ndim(k_scale) == 0) k_scale else blk_ks: {
+        ks_sq = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&ks_sq, k_scale, s));
+        break :blk_ks ks_sq;
+    };
+
+    const gt: mlx.mlx_dtype = if (dt == .bfloat16) st_dt else dt;
+    const kern = try getW1DecodeI8Kernel();
+    const eps_bits: u32 = @bitCast(eps);
+    const key = W1DecodeI8CfgKey{
+        .hk = hk,
+        .hv = hv,
+        .dk = dk,
+        .dv = dv,
+        .batch = batch,
+        .qs = qs,
+        .k_dim = k_dim,
+        .eps_bits = eps_bits,
+        .dt = dt,
+        .st = st_dt,
+        .nw_dt = nw_dt,
+    };
+
+    _ = std.c.pthread_mutex_lock(&g_w1_i8_mu);
+    const cfg = g_w1_i8_cfgs.get(key) orelse blk_cfg: {
+        const kcfg = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(kcfg);
+            _ = std.c.pthread_mutex_unlock(&g_w1_i8_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &[_]c_int{ batch, hv * dv }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &[_]c_int{ @divExact(hv, 2), batch }, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &[_]c_int{ batch, 3, c_dim }, 3, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(kcfg, &[_]c_int{ batch, hv, dv, dk }, 4, st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(kcfg, 32, 32 * @divExact(hv, 2), batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(kcfg, 32, 32, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "StT", st_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "GT", gt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(kcfg, "NT", nw_dt));
+        inline for (.{
+            .{ "HK", hk },
+            .{ "HV", hv },
+            .{ "DK", dk },
+            .{ "DV", dv },
+            .{ "C", c_dim },
+            .{ "TL", @as(c_int, 1) },
+            .{ "QS", qs },
+            .{ "LINEAR", @as(c_int, 1) },
+            .{ "Z_OFF", c_dim },
+            .{ "Z_STRIDE", qs },
+            .{ "EPS_BITS", @as(c_int, @bitCast(eps_bits)) },
+            .{ "K", k_dim },
+        }) |kv| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(kcfg, kv[0], kv[1]));
+        }
+        try g_w1_i8_cfgs.put(std.heap.c_allocator, key, kcfg);
+        break :blk_cfg kcfg;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_w1_i8_mu);
+
+    const ins = [_]Array{
+        j_all, x_in, w_ab, conv_state, ssm_state, conv_w, a_log, dt_bias, qs_0d, ks_0d, getDummyParentsArr(), j_all, norm_w,
+    };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+
+    var out: GdnDecodeBatchI8Out = .{
+        .out_q = mlx.mlx_array_new(),
+        .out_s = mlx.mlx_array_new(),
+        .conv_out = mlx.mlx_array_new(),
+        .state_out = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_q, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.out_s, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_out, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.state_out, ov, 3));
+    return out;
+}
+
+/// Persistent `W=1` batched single-token GDN decode (`MLX_SERVE_QWEN4_W1_GDN_PERSIST=1`, `B >= 2`).
+/// Keeps merged `[B, 3, conv_dim]` conv and `[B, HV, DV, DK]` SSM states persistent in `W1PersistGdnPool`
+/// across consecutive `W=1` ticks (zero per-lane `mlx_slice` + `set_state` ops/step) and emits fused
+/// `OUT_I8=1` activations directly into `tnx.gemmI8Block` for `out_proj`.
+pub fn forwardBatchedDecodePersist(
+    c: *const cfg_mod.Config,
+    gw: *const GdnWeights,
+    sc: *GdnScratch,
+    x: Array,
+    x_rot_opt: ?Array,
+    cache_ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    slot_ids_opt: ?[]const u32,
+    layer: u32,
+    s: Stream,
+) !Array {
+    const b_cnt = caches.len;
+    if (b_cnt == 0 or b_cnt > max_bat_cache_batch) return error.InvalidBatchSize;
+    if (b_cnt == 1) {
+        return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
+    }
+    // Persistent W=1 pool requires valid per-slot IDs so `releaseSlot` can O(1)-tombstone every row
+    // without touching freed cache handles. Fall back cleanly when slot IDs are absent or sentinel.
+    const sids = slot_ids_opt orelse {
+        if (sc.hasActiveW1Persist()) {
+            for (0..b_cnt) |bi| try sc.flushW1HandleIfBound(cache_ops, caches[bi], s);
+        }
+        return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
+    };
+    if (sids.len != b_cnt) return error.InvalidBatchSize;
+    for (sids) |sid| {
+        if (sid == w1_no_slot_id) {
+            if (sc.hasActiveW1Persist()) {
+                for (0..b_cnt) |bi| try sc.flushW1Slot(cache_ops, caches[bi], sids[bi], s);
+            }
+            return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
+        }
+    }
+    if (!w1GdnPersistEnabled() or @as(usize, layer) >= max_bat_cache_layers) {
+        return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
+    }
+
+    try ensureScratch(c, sc, s);
+
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = hk * dk * 2 + hv * dv;
+    const value_dim: c_int = hv * dv;
+    const kernel: c_int = @intCast(c.linear_conv_kernel_dim);
+    const nkeep: c_int = kernel - 1;
+    const b_c: c_int = @intCast(b_cnt);
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+    const a_log_w = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
+
+    const out_blk_cfg: ?tnx.Config = if (!h8l.trunkQ4AllEnabled() and gw.out_proj == .hint8 and
+        gw.out_proj.hint8.decode_q4 == null and
+        gw.out_proj.hint8.fmt.scale == .block and gw.out_proj.hint8.fmt.h == 256 and gw.out_proj.hint8.fmt.b == 256 and
+        tnx.nax() and mlx.streamIsGpu(s))
+    blk_i8cfg: {
+        const hw_out = &gw.out_proj.hint8;
+        const out_n: c_int = @intCast(hw_out.rows);
+        const out_k: c_int = @intCast(hw_out.cols);
+        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+        break :blk_i8cfg if (tile_mode > 0)
+            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_out.fmt, b_c, out_n, out_k) orelse tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k)
+        else
+            tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k);
+    } else null;
+
+    const out_prerot_nax = b_c > h8l.w8a16PreRotatedMaxM() and h8l.preRotNaxEligible(&gw.out_proj, b_c, s);
+    const out_prerot_gemv = h8l.preRotatedEligible(&gw.out_proj, b_c, s) and
+        (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&gw.out_proj, b_c) == .bfloat16);
+    const use_out_i8 = out_blk_cfg != null;
+
+    const can_persist_1disp = gdnDecode1DispEnabled() and
+        gw.joined_qkvz != null and
+        gw.joined_ab != null and gw.joined_ab.? == .bf16 and
+        nkeep == 3 and dv == 128 and dk == 128 and @rem(hv, 2) == 0 and hv >= 2 and
+        hk >= 1 and @rem(hv, hk) == 0 and (@divTrunc(hv, hk) == 1 or @rem(@divTrunc(hv, hk), 2) == 0) and
+        @rem(conv_dim, 4) == 0 and @rem(conv_dim + value_dim, 4) == 0 and
+        mlx.streamIsGpu(s) and
+        mlx.mlx_array_dtype(x) == .bfloat16 and
+        mlx.mlx_array_dtype(gw.conv1d_w) == .bfloat16 and
+        mlx.mlx_array_dtype(a_log_w) == .bfloat16 and
+        mlx.mlx_array_dtype(gw.dt_bias) == .bfloat16 and
+        (use_out_i8 or out_prerot_gemv or out_prerot_nax);
+
+    if (!can_persist_1disp) {
+        if (sc.hasActiveW1Persist()) {
+            for (0..b_cnt) |bi| {
+                try sc.flushW1Slot(cache_ops, caches[bi], sids[bi], s);
+            }
+        }
+        return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
+    }
+
+    const pool = try sc.ensureW1Persist();
+    const layer_idx: usize = @intCast(layer);
+
+    const hidden_i: c_int = @intCast(c.hidden_size);
+    var ac: h8l.ActCache = .{};
+    defer ac.deinit();
+    if (x_rot_opt) |xr| try ac.seedRot(x.ctx, b_c, hidden_i, xr);
+    const jq = &gw.joined_qkvz.?;
+    const j_all = try h8l.matmul(x, jq, &ac, s);
+    defer _ = mlx.mlx_array_free(j_all);
+
+    var in_keys: [max_bat_cache_batch]usize = @splat(0);
+    var in_sids: [max_bat_cache_batch]u32 = @splat(w1_no_slot_id);
+    var cur_conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null);
+    var cur_ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null);
+    for (0..b_cnt) |bi| {
+        in_keys[bi] = @intFromPtr(caches[bi]);
+        in_sids[bi] = sids[bi];
+        cur_conv_ctxs[bi] = cache_ops.state(caches[bi], layer, .conv).ctx;
+        cur_ssm_ctxs[bi] = cache_ops.state(caches[bi], layer, .ssm).ctx;
+    }
+
+    const LeaverExport = struct {
+        row_idx: usize = 0,
+        cache: abi.Handle = undefined,
+        entry_conv_ctx: ?*anyopaque = null,
+        entry_ssm_ctx: ?*anyopaque = null,
+    };
+    var leavers: [max_bat_cache_batch]LeaverExport = @splat(.{});
+    var n_leavers: usize = 0;
+    var old_rows: [max_bat_cache_batch]?usize = @splat(null);
+    var old_conv_ref: Array = .{ .ctx = null };
+    defer cmm.freeArr(&old_conv_ref);
+    var old_ssm_ref: Array = .{ .ctx = null };
+    defer cmm.freeArr(&old_ssm_ref);
+    var steady_hit = false;
+    var epoch_snap: u64 = 0;
+
+    {
+        _ = std.c.pthread_mutex_lock(&pool.mu);
+        defer _ = std.c.pthread_mutex_unlock(&pool.mu);
+        epoch_snap = pool.persist_epoch.load(.acquire);
+        const ly = &pool.layers[layer_idx];
+        if (ly.has_data) {
+            var is_steady = (ly.cap == b_cnt and ly.n_live == b_cnt);
+            if (is_steady) {
+                for (0..b_cnt) |bi| {
+                    if (!ly.row_alive[bi] or ly.row_cache_keys[bi] != in_keys[bi] or ly.row_slot_ids[bi] != in_sids[bi] or
+                        ly.row_entry_conv_ctxs[bi] != cur_conv_ctxs[bi] or ly.row_entry_ssm_ctxs[bi] != cur_ssm_ctxs[bi])
+                    {
+                        is_steady = false;
+                        break;
+                    }
+                }
+            }
+            if (is_steady) {
+                old_conv_ref = try cmm.cloneArr(ly.conv_bat);
+                old_ssm_ref = try cmm.cloneArr(ly.ssm_bat);
+                steady_hit = true;
+            } else {
+                var claimed: [max_bat_cache_batch]bool = @splat(false);
+                var any_survivor = false;
+                for (0..b_cnt) |bi| {
+                    for (0..ly.cap) |r| {
+                        if (!ly.row_alive[r] or claimed[r]) continue;
+                        if (ly.row_cache_keys[r] == in_keys[bi] and ly.row_slot_ids[r] == in_sids[bi] and
+                            ly.row_entry_conv_ctxs[r] == cur_conv_ctxs[bi] and ly.row_entry_ssm_ctxs[r] == cur_ssm_ctxs[bi])
+                        {
+                            old_rows[bi] = r;
+                            claimed[r] = true;
+                            any_survivor = true;
+                            break;
+                        }
+                    }
+                }
+                // Identify any live row NOT in this tick's batch (paused/re-routed slot, not released).
+                // Never touch rows without a valid slot ID (`w1_no_slot_id`), since they cannot be tombstoned on release.
+                for (0..ly.cap) |r| {
+                    if (!ly.row_alive[r] or claimed[r]) continue;
+                    if (ly.row_slot_ids[r] == w1_no_slot_id) continue;
+                    const row_key = ly.row_cache_keys[r];
+                    var key_in_cur = false;
+                    for (0..b_cnt) |bi| {
+                        if (in_keys[bi] == row_key) {
+                            key_in_cur = true;
+                            break;
+                        }
+                    }
+                    if (!key_in_cur) {
+                        if (ly.row_caches[r]) |lc| {
+                            leavers[n_leavers] = .{
+                                .row_idx = r,
+                                .cache = lc,
+                                .entry_conv_ctx = ly.row_entry_conv_ctxs[r],
+                                .entry_ssm_ctx = ly.row_entry_ssm_ctxs[r],
+                            };
+                            n_leavers += 1;
+                        }
+                    }
+                }
+                if (any_survivor or n_leavers > 0) {
+                    old_conv_ref = try cmm.cloneArr(ly.conv_bat);
+                    old_ssm_ref = try cmm.cloneArr(ly.ssm_bat);
+                }
+            }
+        }
+    }
+
+    // Export any un-tombstoned leavers back to `cache_ops` before advancing the pool buffers.
+    if (n_leavers > 0) {
+        var lv_eval: [max_bat_cache_batch * 2]Array = @splat(.{ .ctx = null });
+        var n_lv_eval: usize = 0;
+        defer for (lv_eval[0..n_lv_eval]) |*ea| cmm.freeArr(ea);
+
+        for (leavers[0..n_leavers]) |lv| {
+            const cur_lc = cache_ops.state(lv.cache, layer, .conv).ctx;
+            const cur_ls = cache_ops.state(lv.cache, layer, .ssm).ctx;
+            if (cur_lc != lv.entry_conv_ctx or cur_ls != lv.entry_ssm_ctx) continue;
+
+            const c_own = try sliceOwnedRowAxis0(old_conv_ref, lv.row_idx, s);
+            lv_eval[n_lv_eval] = c_own;
+            n_lv_eval += 1;
+            const v_sc = cache_ops.set_state(lv.cache, layer, .conv, .{ .ctx = c_own.ctx });
+            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+
+            const s_own = try sliceOwnedRowAxis0(old_ssm_ref, lv.row_idx, s);
+            lv_eval[n_lv_eval] = s_own;
+            n_lv_eval += 1;
+            const v_ss = cache_ops.set_state(lv.cache, layer, .ssm, .{ .ctx = s_own.ctx });
+            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+        }
+        if (n_lv_eval > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&lv_eval, n_lv_eval);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+    }
+
+    var conv_in_bat: Array = .{ .ctx = null };
+    defer cmm.freeArr(&conv_in_bat);
+    var ssm_in_bat: Array = .{ .ctx = null };
+    defer cmm.freeArr(&ssm_in_bat);
+
+    if (steady_hit) {
+        conv_in_bat = old_conv_ref;
+        old_conv_ref = .{ .ctx = null };
+        ssm_in_bat = old_ssm_ref;
+        old_ssm_ref = .{ .ctx = null };
+    } else {
+        var zero_conv_p: Array = .{ .ctx = null };
+        defer cmm.freeArr(&zero_conv_p);
+        var zero_ssm_p: Array = .{ .ctx = null };
+        defer cmm.freeArr(&zero_ssm_p);
+        var fresh_conv: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+        var fresh_ssm: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+        for (0..b_cnt) |bi| {
+            if (old_rows[bi] != null) continue;
+            fresh_conv[bi] = if (cur_conv_ctxs[bi] != null)
+                Array{ .ctx = cur_conv_ctxs[bi] }
+            else if (sc.conv_zero_init.ctx != null)
+                sc.conv_zero_init
+            else blk_zcp: {
+                if (zero_conv_p.ctx == null) {
+                    zero_conv_p = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_zeros(&zero_conv_p, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+                }
+                break :blk_zcp zero_conv_p;
+            };
+            fresh_ssm[bi] = if (cur_ssm_ctxs[bi] != null)
+                Array{ .ctx = cur_ssm_ctxs[bi] }
+            else if (sc.ssm_zero_init.ctx != null)
+                sc.ssm_zero_init
+            else blk_zsp: {
+                if (zero_ssm_p.ctx == null) {
+                    zero_ssm_p = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_zeros(&zero_ssm_p, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+                }
+                break :blk_zsp zero_ssm_p;
+            };
+        }
+        conv_in_bat = try repackW1Field(old_conv_ref, old_rows[0..b_cnt], fresh_conv[0..b_cnt], s);
+        ssm_in_bat = try repackW1Field(old_ssm_ref, old_rows[0..b_cnt], fresh_ssm[0..b_cnt], s);
+    }
+
+    var next_conv_out: Array = .{ .ctx = null };
+    defer cmm.freeArr(&next_conv_out);
+    var next_ssm_out: Array = .{ .ctx = null };
+    defer cmm.freeArr(&next_ssm_out);
+    var out3: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&out3);
+
+    if (use_out_i8) {
+        var rec = try gdnDecodeBatchSingleDispatchI8(
+            j_all,
+            x,
+            gw.joined_ab.?.bf16,
+            conv_in_bat,
+            ssm_in_bat,
+            gw.conv1d_w,
+            a_log_w,
+            gw.dt_bias,
+            sc.q_scale,
+            sc.k_scale,
+            gw.norm_w,
+            c.rms_norm_eps,
+            hk,
+            hv,
+            dk,
+            dv,
+            b_c,
+            s,
+        );
+        defer rec.deinit();
+        next_conv_out = rec.conv_out;
+        rec.conv_out = .{ .ctx = null };
+        next_ssm_out = rec.state_out;
+        rec.state_out = .{ .ctx = null };
+
+        if (!g_w1_gdn_persist_i8_logged.swap(true, .monotonic)) {
+            kit.log.info("[qwen4_hint8] engaged W1PersistGdnPool + fused OUT_I8=1 -> gemmI8Block (B={d})\n", .{b_cnt});
+        }
+        const hw_out = &gw.out_proj.hint8;
+        const y_2d = try tnx.gemmI8Block(rec.out_q, hw_out.q, rec.out_s, hw_out.s, out_blk_cfg.?, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(y_2d);
+        const out_n: c_int = @intCast(hw_out.rows);
+        out3 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ 1, b_c, out_n }, 3, s));
+    } else {
+        const xrot_dt: mlx.mlx_dtype = if (out_prerot_nax) .bfloat16 else h8l.preRotatedDtype(&gw.out_proj, b_c);
+        var rec = try tnx.qwen4.epilogue.gdnDecodeBatchSingleDispatch(
+            j_all,
+            x,
+            gw.joined_ab.?.bf16,
+            conv_in_bat,
+            ssm_in_bat,
+            gw.conv1d_w,
+            a_log_w,
+            gw.dt_bias,
+            sc.q_scale,
+            sc.k_scale,
+            gw.norm_w,
+            c.rms_norm_eps,
+            hk,
+            hv,
+            dk,
+            dv,
+            b_c,
+            1,
+            xrot_dt,
+            s,
+        );
+        defer rec.deinit();
+        next_conv_out = rec.conv_out;
+        rec.conv_out = .{ .ctx = null };
+        next_ssm_out = rec.state_out;
+        rec.state_out = .{ .ctx = null };
+
+        if (!g_w1_gdn_persist_logged.swap(true, .monotonic)) {
+            kit.log.info("[qwen4_hint8] engaged W1PersistGdnPool in forwardBatchedDecodePersist (B={d})\n", .{b_cnt});
+        }
+        if (out_prerot_nax) {
+            const y_2d = try h8l.matmulWithPreRotatedNax2d(rec.x_rot, &gw.out_proj, b_c, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(y_2d);
+            const out_n: c_int = @intCast(gw.out_proj.hint8.rows);
+            out3 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ 1, b_c, out_n }, 3, s));
+        } else {
+            out3 = try h8l.matmulWithPreRotated(rec.x_rot, &gw.out_proj, 1, b_c, .bfloat16, s);
+        }
+    }
+
+    // Commit updated merged [B, ...] conv + SSM states into the persistent pool (zero slices, zero set_state!).
+    var drop_conv: Array = .{ .ctx = null };
+    var drop_ssm: Array = .{ .ctx = null };
+    var need_flush_outputs = false;
+    {
+        _ = std.c.pthread_mutex_lock(&pool.mu);
+        defer _ = std.c.pthread_mutex_unlock(&pool.mu);
+        const ly = &pool.layers[layer_idx];
+        const det = ly.detachArraysLocked();
+        drop_conv = det.conv;
+        drop_ssm = det.ssm;
+        if (pool.persist_epoch.load(.acquire) == epoch_snap) {
+            ly.has_data = true;
+            ly.cap = b_cnt;
+            ly.n_live = b_cnt;
+            ly.conv_bat = next_conv_out;
+            next_conv_out = .{ .ctx = null };
+            ly.ssm_bat = next_ssm_out;
+            next_ssm_out = .{ .ctx = null };
+            for (0..b_cnt) |bi| {
+                ly.row_alive[bi] = true;
+                ly.row_cache_keys[bi] = in_keys[bi];
+                ly.row_slot_ids[bi] = in_sids[bi];
+                ly.row_caches[bi] = caches[bi];
+                ly.row_entry_conv_ctxs[bi] = cur_conv_ctxs[bi];
+                ly.row_entry_ssm_ctxs[bi] = cur_ssm_ctxs[bi];
+            }
+            pool.active.store(true, .release);
+        } else {
+            need_flush_outputs = true;
+            pool.recomputeActiveLocked();
+        }
+    }
+    cmm.freeArr(&drop_conv);
+    cmm.freeArr(&drop_ssm);
+    if (need_flush_outputs) {
+        // Epoch changed mid-step (e.g. an unrelated slot was tombstoned/flushed); never drop
+        // this batch's updated conv/SSM state — materialize and write all lanes back to `cache_ops`.
+        var fl_eval: [max_bat_cache_batch * 2]Array = @splat(.{ .ctx = null });
+        var n_fl_eval: usize = 0;
+        defer for (fl_eval[0..n_fl_eval]) |*ea| cmm.freeArr(ea);
+
+        for (0..b_cnt) |bi| {
+            const c_own = try sliceOwnedRowAxis0(next_conv_out, bi, s);
+            fl_eval[n_fl_eval] = c_own;
+            n_fl_eval += 1;
+            const v_sc = cache_ops.set_state(caches[bi], layer, .conv, .{ .ctx = c_own.ctx });
+            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+
+            const s_own = try sliceOwnedRowAxis0(next_ssm_out, bi, s);
+            fl_eval[n_fl_eval] = s_own;
+            n_fl_eval += 1;
+            const v_ss = cache_ops.set_state(caches[bi], layer, .ssm, .{ .ctx = s_own.ctx });
+            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+        }
+        if (n_fl_eval > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&fl_eval, n_fl_eval);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+    }
+    sc.invalidateBatLayer(layer);
+    return out3;
+}
+
 /// Batched single-token GDN decode across `B` independent slots (`x: [1, B, hidden]`).
 pub fn forwardBatchedDecode(
     c: *const cfg_mod.Config,
@@ -957,7 +2044,30 @@ pub fn forwardBatchedDecode(
     if (b_cnt == 1) {
         return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
     }
+    // Callers without `slot_ids` use the unpersisted path (which flushes any bound W1 handles first).
+    return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
+}
+
+fn forwardBatchedDecodeUnpersisted(
+    c: *const cfg_mod.Config,
+    gw: *const GdnWeights,
+    sc: *GdnScratch,
+    x: Array,
+    x_rot_opt: ?Array,
+    cache_ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    layer: u32,
+    s: Stream,
+) !Array {
+    const b_cnt = caches.len;
+    if (b_cnt == 0 or b_cnt > max_bat_cache_batch) return error.InvalidBatchSize;
+    if (b_cnt == 1) {
+        return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
+    }
     try ensureScratch(c, sc, s);
+    if (sc.hasActiveW1Persist()) {
+        for (0..b_cnt) |bi| try sc.flushW1HandleIfBound(cache_ops, caches[bi], s);
+    }
     // A partial set_state failure (some slots' handles replaced/freed) must drop this layer's batched
     // cache entry so a recycled handle address can never produce a stale hit (ABA).
     errdefer sc.invalidateBatLayer(layer);
@@ -1611,6 +2721,9 @@ pub fn forwardWithPreQuant(
     s: Stream,
 ) !Array {
     try ensureScratch(c, sc, s);
+    if (sc.hasActiveW1Persist()) {
+        try sc.flushW1HandleIfBound(cache_ops, cache, s);
+    }
     // Any error after a partial `set_state` (e.g. conv saved, ssm save failed) leaves replaced/freed slot
     // handles behind; drop this layer's batched cache entry so a recycled handle address can't hit (ABA).
     errdefer sc.invalidateBatLayer(layer);
@@ -2295,4 +3408,431 @@ test "qwen4_hint8: GdnScratch invalidateBatCache clears every layer and bumps ba
     try std.testing.expect(sc.batEpoch() > e1);
     // Empty-cache whole invalidation stays a safe no-op apart from the epoch bump.
     sc.invalidateBatCache();
+}
+
+fn w1TestBf16Bits(v: f32) u16 {
+    const u: u32 = @bitCast(v);
+    return @intCast((u +% 0x7FFF +% ((u >> 16) & 1)) >> 16);
+}
+
+fn w1TestRandBf16(alloc: std.mem.Allocator, seed: u64, shape: []const c_int, scale: f32) !Array {
+    var total: usize = 1;
+    for (shape) |d| total *= @intCast(d);
+    const raw = try alloc.alloc(u16, total);
+    defer alloc.free(raw);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    for (raw) |*p| p.* = w1TestBf16Bits(rng.floatNorm(f32) * scale);
+    return mlx.mlx_array_new_data(raw.ptr, shape.ptr, shape.len, .bfloat16);
+}
+
+fn w1TestHint8Linear(alloc: std.mem.Allocator, seed: u64, rows: c_int, cols: c_int, s: Stream) !LinearWeight {
+    const w_bf = try w1TestRandBf16(alloc, seed, &[_]c_int{ rows, cols }, 0.08);
+    defer _ = mlx.mlx_array_free(w_bf);
+    const fmt = tnx.hint8Format(@intCast(cols)) orelse return error.InvalidHint8Format;
+    var qw = try tnx.quantizeI8(w_bf, fmt, .w, s);
+    errdefer qw.deinit();
+    const ev_arr = [_]Array{ qw.q, qw.s };
+    const ev = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+    return .{ .hint8 = .{
+        .q = qw.q,
+        .s = qw.s,
+        .fmt = fmt,
+        .rows = @intCast(rows),
+        .cols = @intCast(cols),
+    } };
+}
+
+/// Self-contained GPU parity test for `W1PersistGdnPool` + `forwardBatchedDecodePersist` (`OUT_I8=1`)
+/// at `B = 16` and `B = 64` (Qwen4-35B-A3B geometry): verifies 0-ULP bit-for-bit parity across
+/// consecutive ticks, zero `set_state` calls in steady state, O(1) `tombstoneW1Slot`, and `flushW1Slot`.
+pub fn runWave12W1GdnPersistParity(s: Stream) !void {
+    if (!mlx.streamIsGpu(s) or !tnx.nax()) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+
+    const prev_flag = setW1GdnPersistOverrideForTest(1);
+    defer _ = setW1GdnPersistOverrideForTest(prev_flag);
+    const prev_ms = cmm.setMultiStreamGroup(true);
+    defer _ = cmm.setMultiStreamGroup(prev_ms);
+
+    const MockCache = struct {
+        conv: Array = .{ .ctx = null },
+        ssm: Array = .{ .ctx = null },
+        set_calls: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            cmm.freeArr(&self.conv);
+            cmm.freeArr(&self.ssm);
+        }
+        fn of(h: abi.Handle) *@This() {
+            return @ptrCast(@alignCast(h));
+        }
+        fn opLen(_: abi.Handle, _: u32) callconv(.c) u64 {
+            return 0;
+        }
+        fn opAppend(_: abi.Handle, _: u32, _: abi.Array, _: abi.Array, _: u32, _: abi.Stream, _: *abi.KvView) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn opAppendRing(_: abi.Handle, _: u32, _: abi.Array, _: abi.Array, _: u32, _: u32, _: u32, _: abi.Stream, _: *abi.KvView) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn opView(_: abi.Handle, _: u32, _: abi.Stream, _: *abi.KvView) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn opAppendRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.Array, _: abi.Array, _: u32, _: abi.Stream) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn opState(h: abi.Handle, _: u32, slot: abi.StateSlot) callconv(.c) abi.Array {
+            const self = of(h);
+            return switch (slot) {
+                .conv => .{ .ctx = self.conv.ctx },
+                .ssm => .{ .ctx = self.ssm.ctx },
+                else => .{ .ctx = null },
+            };
+        }
+        fn opSetState(h: abi.Handle, _: u32, slot: abi.StateSlot, val: abi.Array) callconv(.c) abi.Verdict {
+            const self = of(h);
+            self.set_calls += 1;
+            const cloned = cmm.cloneArr(.{ .ctx = val.ctx }) catch return abi.Verdict.refuse(.failed, "clone failed");
+            switch (slot) {
+                .conv => {
+                    cmm.freeArr(&self.conv);
+                    self.conv = cloned;
+                },
+                .ssm => {
+                    cmm.freeArr(&self.ssm);
+                    self.ssm = cloned;
+                },
+                else => {
+                    var tmp = cloned;
+                    cmm.freeArr(&tmp);
+                },
+            }
+            return .ok;
+        }
+        fn opStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Stream) callconv(.c) abi.Array {
+            return .{ .ctx = null };
+        }
+        fn opSetStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Array, _: abi.Stream) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        const ops = abi.CacheOps{
+            .len = &opLen,
+            .append = &opAppend,
+            .append_ring = &opAppendRing,
+            .view = &opView,
+            .append_rows = &opAppendRows,
+            .state = &opState,
+            .set_state = &opSetState,
+            .state_rows = &opStateRows,
+            .set_state_rows = &opSetStateRows,
+        };
+    };
+
+    var cfg: cfg_mod.Config = .{};
+    cfg.hidden_size = 2048;
+    cfg.linear_num_key_heads = 16;
+    cfg.linear_num_value_heads = 32;
+    cfg.linear_key_head_dim = 128;
+    cfg.linear_value_head_dim = 128;
+    cfg.linear_conv_kernel_dim = 4;
+    cfg.rms_norm_eps = 1e-6;
+    cfg.ssm_state_f32 = true;
+
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const hidden: c_int = 2048;
+    const conv_dim: c_int = 8192;
+    const val_dim: c_int = 4096;
+
+    const a_log_bf = try w1TestRandBf16(alloc, 0x12D4_0001, &[_]c_int{hv}, 0.25);
+    defer _ = mlx.mlx_array_free(a_log_bf);
+    var a_log_f32 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&a_log_f32, a_log_bf, .float32, s));
+    var gw: GdnWeights = .{
+        .in_proj_qkv = .{ .bf16 = .{ .ctx = null } },
+        .in_proj_z = .{ .bf16 = .{ .ctx = null } },
+        .in_proj_a = .{ .bf16 = .{ .ctx = null } },
+        .in_proj_b = .{ .bf16 = .{ .ctx = null } },
+        .joined_qkvz = try w1TestHint8Linear(alloc, 0x12D4_0010, conv_dim + val_dim, hidden, s),
+        .joined_ab = .{ .bf16 = try w1TestRandBf16(alloc, 0x12D4_0011, &[_]c_int{ hidden, 2 * hv }, 0.12) },
+        .out_proj = try w1TestHint8Linear(alloc, 0x12D4_0012, hidden, val_dim, s),
+        .conv1d_w = try w1TestRandBf16(alloc, 0x12D4_0013, &[_]c_int{ conv_dim, 4, 1 }, 0.2),
+        .a_log = a_log_f32,
+        .a_log_bf16 = try cmm.cloneArr(a_log_bf),
+        .dt_bias = try w1TestRandBf16(alloc, 0x12D4_0015, &[_]c_int{hv}, 0.2),
+        .norm_w = try w1TestRandBf16(alloc, 0x12D4_0016, &[_]c_int{dv}, 0.8),
+    };
+    defer gw.deinit();
+
+    const hw_out = &gw.out_proj.hint8;
+    const out_n: c_int = @intCast(hw_out.rows);
+    const out_k: c_int = @intCast(hw_out.cols);
+
+    for ([_]usize{ 16, 64 }) |b_sz| {
+        var sc_p: GdnScratch = .{};
+        defer sc_p.deinit();
+        try ensureScratch(&cfg, &sc_p, s);
+
+        const p_caches = try alloc.alloc(MockCache, b_sz);
+        defer {
+            for (p_caches) |*mc| mc.deinit();
+            alloc.free(p_caches);
+        }
+        const ref_convs = try alloc.alloc(Array, b_sz);
+        defer {
+            for (ref_convs) |*a| cmm.freeArr(a);
+            alloc.free(ref_convs);
+        }
+        const ref_ssms = try alloc.alloc(Array, b_sz);
+        defer {
+            for (ref_ssms) |*a| cmm.freeArr(a);
+            alloc.free(ref_ssms);
+        }
+        @memset(p_caches, .{});
+        @memset(ref_convs, .{ .ctx = null });
+        @memset(ref_ssms, .{ .ctx = null });
+
+        var hdls: [max_bat_cache_batch]abi.Handle = undefined;
+        var sids: [max_bat_cache_batch]u32 = undefined;
+        for (0..b_sz) |bi| {
+            const cv0 = try w1TestRandBf16(alloc, 0x12D5_0000 + @as(u64, bi), &[_]c_int{ 1, 3, conv_dim }, 0.25);
+            const ss0_bf = try w1TestRandBf16(alloc, 0x12D6_0000 + @as(u64, bi), &[_]c_int{ 1, hv, dv, dk }, 0.15);
+            defer _ = mlx.mlx_array_free(ss0_bf);
+            var ss0 = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&ss0, ss0_bf, .float32, s));
+            p_caches[bi].conv = cv0;
+            p_caches[bi].ssm = ss0;
+            ref_convs[bi] = try cmm.cloneArr(cv0);
+            ref_ssms[bi] = try cmm.cloneArr(ss0);
+            hdls[bi] = &p_caches[bi];
+            sids[bi] = @intCast(100 + bi);
+        }
+
+        // Ticks 0, 1, 2: steady-state persistent W=1 batched decode with 0 set_state calls.
+        const tile_mode = h8l.smallMBlockTileMode();
+        const b_c: c_int = @intCast(b_sz);
+        const ref_blk_cfg = (if (tile_mode > 0)
+            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_out.fmt, b_c, out_n, out_k) orelse tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k)
+        else
+            tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k)) orelse return error.Hint8BlockConfigMissing;
+
+        for (0..3) |tick| {
+            const x_tick = try w1TestRandBf16(alloc, 0x12D7_0000 + @as(u64, b_sz) * 16 + tick, &[_]c_int{ 1, b_c, hidden }, 0.2);
+            defer _ = mlx.mlx_array_free(x_tick);
+
+            // Reference: concat per-slot state -> gdnVerifyTreeBatchSingleDispatchI8(TL=1, state_out_mode=2) -> gemmI8Block -> slice back.
+            const j_ref = try h8l.matmul(x_tick, &gw.joined_qkvz.?, null, s);
+            defer _ = mlx.mlx_array_free(j_ref);
+            const rcv = mlx.mlx_vector_array_new_data(ref_convs.ptr, b_sz);
+            defer _ = mlx.mlx_vector_array_free(rcv);
+            var rc_bat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rc_bat);
+            try mlx.check(mlx.mlx_concatenate_axis(&rc_bat, rcv, 0, s));
+            const rsv = mlx.mlx_vector_array_new_data(ref_ssms.ptr, b_sz);
+            defer _ = mlx.mlx_vector_array_free(rsv);
+            var rs_bat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rs_bat);
+            try mlx.check(mlx.mlx_concatenate_axis(&rs_bat, rsv, 0, s));
+
+            var ref_rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+                j_ref, x_tick, gw.joined_ab.?.bf16, rc_bat, rs_bat,
+                gw.conv1d_w, gw.a_log_bf16, gw.dt_bias, sc_p.q_scale, sc_p.k_scale,
+                gw.norm_w, cfg.rms_norm_eps, hk, hv, dk, dv, b_c, 1, 2, s,
+            );
+            defer ref_rec.deinit();
+            const ref_y2 = try tnx.gemmI8Block(ref_rec.out_q, hw_out.q, ref_rec.out_s, hw_out.s, ref_blk_cfg, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(ref_y2);
+            var ref_out = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_out);
+            try mlx.check(mlx.mlx_reshape(&ref_out, ref_y2, &[_]c_int{ 1, b_c, hidden }, 3, s));
+
+            for (0..b_sz) |bi| {
+                const next_c = try sliceOwnedRowAxis0(ref_rec.conv_out, bi, s);
+                cmm.freeArr(&ref_convs[bi]);
+                ref_convs[bi] = next_c;
+                const next_s = try sliceOwnedRowAxis0(ref_rec.state_out, bi, s);
+                cmm.freeArr(&ref_ssms[bi]);
+                ref_ssms[bi] = next_s;
+            }
+
+            const p_out = try forwardBatchedDecodePersist(&cfg, &gw, &sc_p, x_tick, null, &MockCache.ops, hdls[0..b_sz], sids[0..b_sz], 0, s);
+            defer _ = mlx.mlx_array_free(p_out);
+
+            const ev_pair = [_]Array{ ref_out, p_out };
+            const ev = mlx.mlx_vector_array_new_data(&ev_pair, ev_pair.len);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+
+            for (0..b_sz) |bi| {
+                if (p_caches[bi].set_calls != 0) return error.W1PersistUnexpectedSetState;
+            }
+            const n_el: usize = b_sz * @as(usize, @intCast(hidden));
+            const rp = mlx.mlx_array_data_bfloat16(ref_out) orelse return error.MlxArrayDataNull;
+            const pp = mlx.mlx_array_data_bfloat16(p_out) orelse return error.MlxArrayDataNull;
+            var diffs: usize = 0;
+            for (0..n_el) |ei| {
+                if (rp[ei] != pp[ei]) diffs += 1;
+            }
+            if (diffs != 0) return error.W1PersistParityFailed;
+        }
+
+        // Tombstone slot 1 (O(1), 0 set_state calls) and flush slot 2 (exact 0-ULP state export).
+        tombstoneW1Slot(&sc_p, sids[1]);
+        if (p_caches[1].set_calls != 0) return error.W1PersistTombstoneTouchedCache;
+        try flushW1Slot(&sc_p, &MockCache.ops, &p_caches[2], sids[2], s);
+        if (p_caches[2].set_calls != 2) return error.W1PersistFlushMissingState;
+        {
+            const ev_st = [_]Array{ ref_convs[2], p_caches[2].conv, ref_ssms[2], p_caches[2].ssm };
+            const ev = mlx.mlx_vector_array_new_data(&ev_st, ev_st.len);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const rcp = mlx.mlx_array_data_bfloat16(ref_convs[2]) orelse return error.MlxArrayDataNull;
+            const pcp = mlx.mlx_array_data_bfloat16(p_caches[2].conv) orelse return error.MlxArrayDataNull;
+            for (0..3 * @as(usize, @intCast(conv_dim))) |ei| {
+                if (rcp[ei] != pcp[ei]) return error.W1PersistFlushedConvMismatch;
+            }
+            const rsp = mlx.mlx_array_data_float32(ref_ssms[2]) orelse return error.MlxArrayDataNull;
+            const psp = mlx.mlx_array_data_float32(p_caches[2].ssm) orelse return error.MlxArrayDataNull;
+            for (0..@as(usize, @intCast(hv * dv * dk))) |ei| {
+                if (@as(u32, @bitCast(rsp[ei])) != @as(u32, @bitCast(psp[ei]))) return error.W1PersistFlushedSsmMismatch;
+            }
+        }
+
+        // Tick 3: surviving B - 2 slots (auto-compacted after tombstone + flush) must match 0 ULP.
+        const b_rem = b_sz - 2;
+        const b_rem_c: c_int = @intCast(b_rem);
+        var rem_hdls: [max_bat_cache_batch]abi.Handle = undefined;
+        var rem_sids: [max_bat_cache_batch]u32 = undefined;
+        var rem_rconv: [max_bat_cache_batch]Array = undefined;
+        var rem_rssm: [max_bat_cache_batch]Array = undefined;
+        var ri: usize = 0;
+        for (0..b_sz) |bi| {
+            if (bi == 1 or bi == 2) continue;
+            rem_hdls[ri] = hdls[bi];
+            rem_sids[ri] = sids[bi];
+            rem_rconv[ri] = ref_convs[bi];
+            rem_rssm[ri] = ref_ssms[bi];
+            ri += 1;
+        }
+        const rem_blk_cfg = (if (tile_mode > 0)
+            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_out.fmt, b_rem_c, out_n, out_k) orelse tnx.blockConfigFor(hw_out.fmt, b_rem_c, out_n, out_k)
+        else
+            tnx.blockConfigFor(hw_out.fmt, b_rem_c, out_n, out_k)) orelse return error.Hint8BlockConfigMissing;
+        const x_t3 = try w1TestRandBf16(alloc, 0x12D8_0000 + @as(u64, b_sz), &[_]c_int{ 1, b_rem_c, hidden }, 0.2);
+        defer _ = mlx.mlx_array_free(x_t3);
+
+        const j_r3 = try h8l.matmul(x_t3, &gw.joined_qkvz.?, null, s);
+        defer _ = mlx.mlx_array_free(j_r3);
+        const rcv3 = mlx.mlx_vector_array_new_data(&rem_rconv, b_rem);
+        defer _ = mlx.mlx_vector_array_free(rcv3);
+        var rc3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rc3);
+        try mlx.check(mlx.mlx_concatenate_axis(&rc3, rcv3, 0, s));
+        const rsv3 = mlx.mlx_vector_array_new_data(&rem_rssm, b_rem);
+        defer _ = mlx.mlx_vector_array_free(rsv3);
+        var rs3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rs3);
+        try mlx.check(mlx.mlx_concatenate_axis(&rs3, rsv3, 0, s));
+        var ref_r3 = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+            j_r3, x_t3, gw.joined_ab.?.bf16, rc3, rs3,
+            gw.conv1d_w, gw.a_log_bf16, gw.dt_bias, sc_p.q_scale, sc_p.k_scale,
+            gw.norm_w, cfg.rms_norm_eps, hk, hv, dk, dv, b_rem_c, 1, 2, s,
+        );
+        defer ref_r3.deinit();
+        const ref_y3 = try tnx.gemmI8Block(ref_r3.out_q, hw_out.q, ref_r3.out_s, hw_out.s, rem_blk_cfg, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(ref_y3);
+        var ref_o3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_o3);
+        try mlx.check(mlx.mlx_reshape(&ref_o3, ref_y3, &[_]c_int{ 1, b_rem_c, hidden }, 3, s));
+
+        const p_o3 = try forwardBatchedDecodePersist(&cfg, &gw, &sc_p, x_t3, null, &MockCache.ops, rem_hdls[0..b_rem], rem_sids[0..b_rem], 0, s);
+        defer _ = mlx.mlx_array_free(p_o3);
+
+        const ev3_pair = [_]Array{ ref_o3, p_o3 };
+        const ev3 = mlx.mlx_vector_array_new_data(&ev3_pair, ev3_pair.len);
+        defer _ = mlx.mlx_vector_array_free(ev3);
+        try mlx.check(mlx.mlx_eval(ev3));
+        const rp3 = mlx.mlx_array_data_bfloat16(ref_o3) orelse return error.MlxArrayDataNull;
+        const pp3 = mlx.mlx_array_data_bfloat16(p_o3) orelse return error.MlxArrayDataNull;
+        var diffs3: usize = 0;
+        for (0..b_rem * @as(usize, @intCast(hidden))) |ei| {
+            if (rp3[ei] != pp3[ei]) diffs3 += 1;
+        }
+        std.debug.print("  [wave12d w1-gdn-persist B={d}->{d}] steady_diffs=0 post_tombstone_diffs={d} (0 ULP)\n", .{ b_sz, b_rem, diffs3 });
+        if (diffs3 != 0) return error.W1PersistPostTombstoneParityFailed;
+    }
+}
+
+test "qwen4_hint8: w1GdnPersistEnabled defaults false and respects =0/=1/=true overrides" {
+    const prev_flag = g_w1_gdn_persist_flag.load(.monotonic);
+    const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_env_opt) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST");
+        }
+        g_w1_gdn_persist_flag.store(prev_flag, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST");
+    g_w1_gdn_persist_flag.store(0, .monotonic);
+    try std.testing.expect(!w1GdnPersistEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST", "1", 1);
+    g_w1_gdn_persist_flag.store(0, .monotonic);
+    try std.testing.expect(w1GdnPersistEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST", "0", 1);
+    g_w1_gdn_persist_flag.store(0, .monotonic);
+    try std.testing.expect(!w1GdnPersistEnabled());
+
+    _ = setenv("MLX_SERVE_QWEN4_W1_GDN_PERSIST", "true", 1);
+    g_w1_gdn_persist_flag.store(0, .monotonic);
+    try std.testing.expect(w1GdnPersistEnabled());
+}
+
+test "qwen4_hint8: W1PersistGdnPool tombstoneSlot and clearAll update live count and epoch" {
+    var sc: GdnScratch = .{};
+    defer sc.deinit();
+
+    // Unallocated pool: tombstoneW1Slot is a safe O(1) no-op.
+    tombstoneW1Slot(&sc, 7);
+    try std.testing.expect(!sc.hasActiveW1Persist());
+
+    const pool = try sc.ensureW1Persist();
+    const e0 = pool.epoch();
+    var dummy_handles: [2]u8 = .{ 0, 0 };
+    pool.layers[0].has_data = true;
+    pool.layers[0].cap = 2;
+    pool.layers[0].n_live = 2;
+    pool.layers[0].row_alive[0] = true;
+    pool.layers[0].row_alive[1] = true;
+    pool.layers[0].row_slot_ids[0] = 10;
+    pool.layers[0].row_slot_ids[1] = 20;
+    pool.layers[0].row_cache_keys[0] = @intFromPtr(&dummy_handles[0]);
+    pool.layers[0].row_cache_keys[1] = @intFromPtr(&dummy_handles[1]);
+    pool.active.store(true, .release);
+
+    tombstoneW1Slot(&sc, 10);
+    try std.testing.expect(pool.epoch() > e0);
+    try std.testing.expect(sc.hasActiveW1Persist());
+    try std.testing.expect(!pool.layers[0].row_alive[0]);
+    try std.testing.expect(pool.layers[0].row_alive[1]);
+    try std.testing.expectEqual(@as(usize, 1), pool.layers[0].n_live);
+
+    // Tombstoning the final live slot clears the layer and marks the pool inactive.
+    tombstoneW1Handle(&sc, @ptrCast(&dummy_handles[1]));
+    try std.testing.expect(!sc.hasActiveW1Persist());
+    try std.testing.expect(!pool.layers[0].has_data);
+    try std.testing.expectEqual(@as(usize, 0), pool.layers[0].n_live);
 }

@@ -12,6 +12,7 @@ pub const hint8_linear = @import("src/hint8_linear.zig");
 pub const hint8_moe = @import("src/hint8_moe.zig");
 pub const ple_table = @import("src/ple_table.zig");
 pub const ple = @import("src/ple.zig");
+pub const ple_gpu_gather = @import("src/ple_gpu_gather.zig");
 pub const hc = @import("src/hc.zig");
 pub const gdn = @import("src/gdn.zig");
 pub const attn = @import("src/attn.zig");
@@ -21,6 +22,7 @@ pub const mtp = @import("src/mtp.zig");
 pub const dflash2 = @import("src/dflash2.zig");
 pub const passes = @import("src/passes.zig");
 pub const wide_reserve = @import("src/wide_reserve.zig");
+pub const group_planner = @import("src/group_planner.zig");
 
 pub const version = "0.1.0";
 pub const plugin = config.plugin;
@@ -61,6 +63,7 @@ comptime {
     _ = precision_line;
     _ = passes;
     if (@import("builtin").is_test) {
+        _ = serve;
         _ = ple_table;
         _ = gdn;
         _ = @import("src/dflash2.zig");
@@ -69,6 +72,8 @@ comptime {
         _ = @import("src/hint8_moe.zig");
         _ = @import("src/mtp.zig");
         _ = wide_reserve;
+        _ = group_planner;
+        _ = ple_gpu_gather;
     }
     _ = @import("src/gpu_tests.zig");
 }

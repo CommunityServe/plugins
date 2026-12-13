@@ -27931,3 +27931,38 @@ test "gpu-q4h8: Wave 11 Hybrid MoE exact" {
     try tnx.hint4l.moe.runWave11HybridMoeParity(st);
     std.debug.print("gpu-q4h8: Wave 11 Hybrid MoE exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 12A NAX MoE V2 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 12A: NAX MoE V2 Parity ===\n", .{});
+    try tnx.hint4l.moe.runWave12NaxV2MoeParity(st);
+    std.debug.print("gpu-q4h8: Wave 12A NAX MoE V2 exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 12B Persist GDN RowMap & PLE Commit exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 12B: Persist GDN RowMap & PLE Commit Parity ===\n", .{});
+    try tnx.qwen4.epilogue.runWave12PersistGdnRowMapParity(st);
+    try tnx.qwen4.ple.runWave12PleCommitParity(st);
+    std.debug.print("gpu-q4h8: Wave 12B Persist GDN RowMap & PLE Commit exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 12C QSA Mixed/Tail & DFlash2 KV Pool exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 12C: QSA Mixed/Tail & DFlash2 KV Pool Parity ===\n", .{});
+    try tnx.qsa.runWave12QsaMixedAndTailParity(st);
+    try dflash2.runWave12Dflash2PoolParity(st);
+    std.debug.print("gpu-q4h8: Wave 12C QSA Mixed/Tail & DFlash2 KV Pool exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 12D W1 GDN Persist & GPU PLE Gather exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 12D: W1 GDN Persist & GPU PLE Gather Parity ===\n", .{});
+    try gdn.runWave12W1GdnPersistParity(st);
+    try ple.runWave12PleGpuGatherParity(st);
+    std.debug.print("gpu-q4h8: Wave 12D W1 GDN Persist & GPU PLE Gather exact -> PASS\n", .{});
+}

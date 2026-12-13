@@ -69,6 +69,7 @@ pub const LoadedModel = struct {
     ple_hash: ple_table.NgramHash,
     ple_table: ple_table.EmbeddedBf16Table,
     gdn_scratch: gdn.GdnScratch = .{},
+    df2_kv_pool: dflash2_mod.Dflash2GroupKvPool = .{},
     mtp: ?mtp_mod.MtpWeights = null,
     dflash2: ?dflash2_mod.Dflash2Weights = null,
     resident_gpu_bytes: u64 = 0,
@@ -80,6 +81,8 @@ pub const LoadedModel = struct {
 
     pub fn deinit(self: *LoadedModel) void {
         @import("model.zig").freeCompiledDecode(self);
+        mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(self));
+        mtp_mod.clearPersistentGroupsForModel(@intFromPtr(self));
         cmm.freeArr(&self.embed_w);
         self.lm_head.deinit();
         if (self.draft_lm_head_q4) |*qw| qw.deinit();
@@ -88,8 +91,11 @@ pub const LoadedModel = struct {
         self.allocator.free(self.layers);
         self.mixer.deinit();
         cmm.freeArr(&self.ones_hidden);
+        if (self.s.ctx != null) _ = mlx.mlx_synchronize(self.s);
+        ple.releaseGpuTableWrap(&self.ple_table);
         self.ple_table.close();
         self.gdn_scratch.deinit();
+        self.df2_kv_pool.deinit();
         if (self.mtp) |*mw| mw.deinit();
         if (self.dflash2) |*dw| dw.deinit();
     }
