@@ -71,6 +71,7 @@ comptime {
         _ = @import("src/hint8_linear.zig");
         _ = @import("src/hint8_moe.zig");
         _ = @import("src/mtp.zig");
+        _ = @import("src/draft_overlap.zig");
         _ = wide_reserve;
         _ = group_planner;
         _ = ple_gpu_gather;
