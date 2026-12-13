@@ -3512,6 +3512,7 @@ pub fn runWave12W1GdnPersistParity(s: Stream) !void {
             }
             return .ok;
         }
+        fn opRelease(_: *abi.KvView) callconv(.c) void {}
         fn opStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Stream) callconv(.c) abi.Array {
             return .{ .ctx = null };
         }
@@ -3523,6 +3524,7 @@ pub fn runWave12W1GdnPersistParity(s: Stream) !void {
             .append = &opAppend,
             .append_ring = &opAppendRing,
             .view = &opView,
+            .release = &opRelease,
             .append_rows = &opAppendRows,
             .state = &opState,
             .set_state = &opSetState,
