@@ -27889,3 +27889,15 @@ test "gpu-q4h8: Wave 7 exact" {
     try tnx.qsa.runWave7DQsaK37FastParity(st);
     std.debug.print("gpu-q4h8: Wave 7 exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 8 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 8A: Constant-LUT MODE-17 Salvage (Coalesced S2 + Gate+Up S1 SwiGLU) ===\n", .{});
+    try tnx.hint4l.moe.runWave8AConstLutSalvageParity(st);
+    std.debug.print("\n=== Wave 8B: NAX Split-N Router (MODE 51/52) + InvPair Coalesced MoE-Sum ===\n", .{});
+    try tnx.hint8_moe_fused.runWave8BRouterSplitNParity(st);
+    std.debug.print("\n=== Wave 8C: W2A8 INT8-NAX Q2-G64 LM Head ===\n", .{});
+    try tnx.hint8_decode.runWave8CQ2W2A8Parity(st);
+    std.debug.print("gpu-q4h8: Wave 8 exact -> PASS\n", .{});
+}

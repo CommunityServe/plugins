@@ -495,7 +495,7 @@ pub const GdnWeights = struct {
 };
 
 pub const max_bat_cache_layers: usize = 64;
-pub const max_bat_cache_batch: usize = 16;
+pub const max_bat_cache_batch: usize = 64;
 
 /// Per-layer persistent batched GDN state cache for `forwardBatchedDecode`.
 /// Stores the pre-concatenated `[B, ...]` state outputs from step `t` alongside each slot's
@@ -953,7 +953,7 @@ pub fn forwardBatchedDecode(
     s: Stream,
 ) !Array {
     const b_cnt = caches.len;
-    if (b_cnt == 0 or b_cnt > 16) return error.InvalidBatchSize;
+    if (b_cnt == 0 or b_cnt > max_bat_cache_batch) return error.InvalidBatchSize;
     if (b_cnt == 1) {
         return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
     }
@@ -974,6 +974,9 @@ pub fn forwardBatchedDecode(
     const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
     const a_log_w = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
 
+    const out_prerot_nax = b_c > h8l.w8a16PreRotatedMaxM() and h8l.preRotNaxEligible(&gw.out_proj, b_c, s);
+    const out_prerot_gemv = h8l.preRotatedEligible(&gw.out_proj, b_c, s) and
+        (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&gw.out_proj, b_c) == .bfloat16);
     const can_1disp_bat = gdnDecode1DispEnabled() and
         gw.joined_qkvz != null and
         gw.joined_ab != null and gw.joined_ab.? == .bf16 and
@@ -985,8 +988,7 @@ pub fn forwardBatchedDecode(
         mlx.mlx_array_dtype(gw.conv1d_w) == .bfloat16 and
         mlx.mlx_array_dtype(a_log_w) == .bfloat16 and
         mlx.mlx_array_dtype(gw.dt_bias) == .bfloat16 and
-        h8l.preRotatedEligible(&gw.out_proj, b_c, s) and
-        (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&gw.out_proj, b_c) == .bfloat16);
+        (out_prerot_gemv or out_prerot_nax);
     if (can_1disp_bat) {
         const hidden_i: c_int = @intCast(c.hidden_size);
         var ac: h8l.ActCache = .{};
@@ -1002,8 +1004,8 @@ pub fn forwardBatchedDecode(
         defer cmm.freeArr(&zero_conv_1d);
         var zero_ssm_1d: Array = .{ .ctx = null };
         defer cmm.freeArr(&zero_ssm_1d);
-        var conv_ins_1d: [16]Array = @splat(.{ .ctx = null });
-        var ssm_ins_1d: [16]Array = @splat(.{ .ctx = null });
+        var conv_ins_1d: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+        var ssm_ins_1d: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
         var all_conv_raw_nonnull = true;
         var all_ssm_raw_nonnull = true;
         for (0..b_cnt) |bi| {
@@ -1087,7 +1089,7 @@ pub fn forwardBatchedDecode(
             try mlx.check(mlx.mlx_concatenate_axis(&ssm_bat1, svec1, 0, s));
         }
 
-        const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, b_c);
+        const xrot_dt: mlx.mlx_dtype = if (out_prerot_nax) .bfloat16 else h8l.preRotatedDtype(&gw.out_proj, b_c);
         // STATE_OUT==1 batched decode: bit-identical x_rot/conv_out/state_out to the STATE_OUT==2
         // WithFinalState variant, without allocating/writing the unused k/v/gb/conv_input replay tensors.
         var rec = try tnx.qwen4.epilogue.gdnDecodeBatchSingleDispatch(
@@ -1198,6 +1200,15 @@ pub fn forwardBatchedDecode(
         if (!g_gdn_bat_1disp_logged.swap(true, .monotonic)) {
             kit.log.info("[qwen4_hint8] engaged gdnDecodeBatchSingleDispatch in forwardBatchedDecode (B={d})\n", .{b_cnt});
         }
+        if (out_prerot_nax) {
+            const y_2d = try h8l.matmulWithPreRotatedNax2d(rec.x_rot, &gw.out_proj, b_c, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(y_2d);
+            const out_n: c_int = @intCast(gw.out_proj.hint8.rows);
+            var out3 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out3);
+            try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ 1, b_c, out_n }, 3, s));
+            return out3;
+        }
         return try h8l.matmulWithPreRotated(rec.x_rot, &gw.out_proj, 1, b_c, .bfloat16, s);
     }
 
@@ -1238,8 +1249,8 @@ pub fn forwardBatchedDecode(
     var zero_ssm: Array = .{ .ctx = null };
     defer cmm.freeArr(&zero_ssm);
 
-    var conv_ins: [16]Array = @splat(.{ .ctx = null });
-    var ssm_ins: [16]Array = @splat(.{ .ctx = null });
+    var conv_ins: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    var ssm_ins: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
     for (0..b_cnt) |bi| {
         const conv_raw = cache_ops.state(caches[bi], layer, .conv);
         conv_ins[bi] = if (conv_raw.ctx != null)

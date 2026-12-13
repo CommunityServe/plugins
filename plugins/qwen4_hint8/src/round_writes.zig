@@ -78,8 +78,9 @@ pub const RoundWrites = struct {
 };
 
 /// A verify's last async step for the slots it verifies: `step` (that step's own outputs) and every slot's deferred
-/// set in ONE `async_eval`, from a fixed buffer (no allocation); the deferred handles are released after it. Arrays the
-/// verify's earlier steps already scheduled cost only a status check there.
+/// set evaluated via `async_eval` in fixed 2048-handle chunks (no allocation; 1 call whenever total <= 2048); the
+/// deferred handles are released after all chunks are scheduled. Arrays the verify's earlier steps already scheduled
+/// cost only a status check there.
 pub fn evalWithNext(writes: []const *RoundWrites, step: []const Array) void {
     var buf: [2048]Array = undefined;
     var n: usize = step.len;
@@ -88,18 +89,32 @@ pub fn evalWithNext(writes: []const *RoundWrites, step: []const Array) void {
         evalAsync(step);
         return;
     }
-    if (n <= buf.len) {
-        @memcpy(buf[0..step.len], step);
-        var at: usize = step.len;
-        for (writes) |wr| {
-            @memcpy(buf[at .. at + wr.next.items.len], wr.next.items);
-            at += wr.next.items.len;
+    var at: usize = 0;
+    var step_off: usize = 0;
+    while (step_off < step.len) {
+        const take = @min(buf.len - at, step.len - step_off);
+        @memcpy(buf[at .. at + take], step[step_off .. step_off + take]);
+        at += take;
+        step_off += take;
+        if (at == buf.len) {
+            evalAsync(buf[0..at]);
+            at = 0;
         }
-        evalAsync(buf[0..n]);
-    } else {
-        evalAsync(step);
-        for (writes) |wr| evalAsync(wr.next.items);
     }
+    for (writes) |wr| {
+        var wi: usize = 0;
+        while (wi < wr.next.items.len) {
+            const take = @min(buf.len - at, wr.next.items.len - wi);
+            @memcpy(buf[at .. at + take], wr.next.items[wi .. wi + take]);
+            at += take;
+            wi += take;
+            if (at == buf.len) {
+                evalAsync(buf[0..at]);
+                at = 0;
+            }
+        }
+    }
+    if (at > 0) evalAsync(buf[0..at]);
     for (writes) |wr| freeAll(&wr.next);
 }
 

@@ -26,6 +26,7 @@ const LinearWeight = h8l.LinearWeight;
 
 pub const max_target_layers: usize = 16;
 pub const max_block_size: usize = 32;
+pub const max_dflash_batch: usize = 64;
 pub const default_target_layers = [_]u32{ 19, 23, 27, 31, 35 };
 
 pub const TapMode = enum(u8) {
@@ -3066,8 +3067,8 @@ pub const Dflash2State = struct {
                 return cp;
             }
         }
-        var h_parts: [16]Array = @splat(.{ .ctx = null });
-        var f_parts: [16]Array = @splat(.{ .ctx = null });
+        var h_parts: [max_dflash_batch]Array = @splat(.{ .ctx = null });
+        var f_parts: [max_dflash_batch]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| {
             cmm.freeArr(&h_parts[bi]);
             cmm.freeArr(&f_parts[bi]);
@@ -3121,7 +3122,7 @@ pub const Dflash2State = struct {
             const h_dim = mlx.getShape(sub_out)[2];
             const st3 = [_]c_int{ 1, 1, 1 };
             const st4 = [_]c_int{ 1, 1, 1, 1 };
-            var fin_parts: [16]Array = @splat(.{ .ctx = null });
+            var fin_parts: [max_dflash_batch]Array = @splat(.{ .ctx = null });
             defer for (0..b_cnt) |bi| cmm.freeArr(&fin_parts[bi]);
             if (dsh.len == 3) {
                 const groups = @divExact(h_dim, @as(c_int, @intCast(group_size)));
@@ -3211,7 +3212,7 @@ pub const Dflash2State = struct {
         s: Stream,
     ) !Array {
         const b_cnt = states.len;
-        if (b_cnt == 0 or b_cnt > 16 or anchor_tokens.len != b_cnt) return error.InvalidDflash2Batch;
+        if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt) return error.InvalidDflash2Batch;
         const prev_ms_grp = cmm.setMultiStreamGroup(b_cnt >= 2);
         defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
         const cfg = &w.config;
@@ -3232,7 +3233,7 @@ pub const Dflash2State = struct {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
 
-        var blk_ids: [16 * max_block_size]i32 = undefined;
+        var blk_ids: [max_dflash_batch * max_block_size]i32 = undefined;
         for (0..b_cnt) |bi| {
             const base_i = bi * bs;
             blk_ids[base_i] = @intCast(anchor_tokens[bi]);
@@ -3286,15 +3287,15 @@ pub const Dflash2State = struct {
             (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8 and
             ((use_nax_attn and q_len <= 16) or q_len <= 8);
 
-        var anchor_pos_b: [16]usize = @splat(0);
-        var skip_b: [16]usize = @splat(0);
-        var eff_ctx_b: [16]usize = @splat(0);
-        var hoisted_has_ctx: [16]bool = @splat(false);
-        var hoisted_attn: [16]AttnMetaAndSplits = @splat(.{ .meta_arr = .{ .ctx = null }, .kps = 32, .splits = 1 });
+        var anchor_pos_b: [max_dflash_batch]usize = @splat(0);
+        var skip_b: [max_dflash_batch]usize = @splat(0);
+        var eff_ctx_b: [max_dflash_batch]usize = @splat(0);
+        var hoisted_has_ctx: [max_dflash_batch]bool = @splat(false);
+        var hoisted_attn: [max_dflash_batch]AttnMetaAndSplits = @splat(.{ .meta_arr = .{ .ctx = null }, .kps = 32, .splits = 1 });
         defer for (0..b_cnt) |bi| {
             if (hoisted_attn[bi].meta_arr.ctx != null) _ = mlx.mlx_array_free(hoisted_attn[bi].meta_arr);
         };
-        var mask_opts: [16]?Array = @splat(null);
+        var mask_opts: [max_dflash_batch]?Array = @splat(null);
         defer for (0..b_cnt) |bi| {
             if (mask_opts[bi]) |ma| _ = mlx.mlx_array_free(ma);
         };
@@ -3334,14 +3335,14 @@ pub const Dflash2State = struct {
             _ = mlx.mlx_array_free(hoisted_qkv_fmeta);
         };
         const hoisted_batch_qkv_pos: Array = if (use_batch_attn) blk_bqp: {
-            var pos_buf: [16]i32 = @splat(0);
+            var pos_buf: [max_dflash_batch]i32 = @splat(0);
             for (0..b_cnt) |bi| pos_buf[bi] = @intCast(anchor_pos_b[bi]);
             break :blk_bqp mlx.mlx_array_new_data(&pos_buf, &[_]c_int{b_c}, 1, .int32);
         } else .{ .ctx = null };
         defer if (hoisted_batch_qkv_pos.ctx != null) {
             _ = mlx.mlx_array_free(hoisted_batch_qkv_pos);
         };
-        var hoisted_lane_qkv_pos: [16]Array = @splat(.{ .ctx = null });
+        var hoisted_lane_qkv_pos: [max_dflash_batch]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| cmm.freeArr(&hoisted_lane_qkv_pos[bi]);
         if (!use_batch_attn and use_fused_qkv_rope) {
             for (0..b_cnt) |bi| {
@@ -3417,7 +3418,7 @@ pub const Dflash2State = struct {
                     s,
                 );
             } else blk_per_lane: {
-                var lane_attns: [16]Array = @splat(.{ .ctx = null });
+                var lane_attns: [max_dflash_batch]Array = @splat(.{ .ctx = null });
                 defer for (0..b_cnt) |bi| cmm.freeArr(&lane_attns[bi]);
 
                 const can_fused_qkv = use_fused_qkv_rope and lw.q_norm.ctx != null and lw.k_norm.ctx != null;
@@ -3739,7 +3740,7 @@ pub const Dflash2State = struct {
             return greedyDraftNoSelector(draft_hidden, vocab, lm_head, q2_draft_head, suppress_mask, s);
         }
         const h_dim = mlx.getShape(draft_hidden)[2];
-        var parts: [16]Array = @splat(.{ .ctx = null });
+        var parts: [max_dflash_batch * 2]Array = @splat(.{ .ctx = null });
         var n_parts: usize = 0;
         defer for (0..n_parts) |pi| cmm.freeArr(&parts[pi]);
         const st3 = [_]c_int{ 1, 1, 1 };
@@ -3770,7 +3771,7 @@ pub const Dflash2State = struct {
         eff_drafts: usize,
         s: Stream,
     ) !DraftTopKResult {
-        return extractDraftTopKBatchImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, cfg.selector_top_k, true, trueMassEnabled(), !tnx.hint8_decode.q2WideNaxEnabled(), s);
+        return extractDraftTopKBatchImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, cfg.selector_top_k, true, trueMassEnabled(), !(tnx.hint8_decode.q2WideNaxEnabled() or tnx.hint8_decode.q2WideNaxI8Enabled()), s);
     }
 
     fn extractDraftTopKBatchImpl(
@@ -3796,8 +3797,8 @@ pub const Dflash2State = struct {
             return .{ .ids = tk0.ids, .logprobs = tk0.logprobs, .k = tk0.k };
         }
         const h_dim = mlx.getShape(draft_hidden)[2];
-        var id_parts: [16]Array = @splat(.{ .ctx = null });
-        var lp_parts: [16]Array = @splat(.{ .ctx = null });
+        var id_parts: [max_dflash_batch * 2]Array = @splat(.{ .ctx = null });
+        var lp_parts: [max_dflash_batch * 2]Array = @splat(.{ .ctx = null });
         var n_parts: usize = 0;
         defer for (0..n_parts) |pi| {
             cmm.freeArr(&id_parts[pi]);
@@ -3867,7 +3868,7 @@ pub const Dflash2State = struct {
         out_lens: []usize,
     ) !void {
         const b_cnt = states.len;
-        if (b_cnt == 0 or b_cnt > 16 or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or out_tokens.len < b_cnt or out_lens.len < b_cnt) {
+        if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or out_tokens.len < b_cnt or out_lens.len < b_cnt) {
             return error.InvalidDflash2Batch;
         }
         const s = w.s;
@@ -3906,7 +3907,7 @@ pub const Dflash2State = struct {
                 }
                 return;
             }
-            var pick_arrs: [16]Array = @splat(.{ .ctx = null });
+            var pick_arrs: [max_dflash_batch]Array = @splat(.{ .ctx = null });
             defer for (0..b_cnt) |bi| cmm.freeArr(&pick_arrs[bi]);
             for (0..b_cnt) |bi| {
                 const beg: c_int = @intCast(bi * eff_drafts);
@@ -3938,8 +3939,8 @@ pub const Dflash2State = struct {
             cmm.freeArr(&tk_ids_all);
             cmm.freeArr(&tk_lps_all);
         }
-        var lane_tk_ids: [16]Array = @splat(.{ .ctx = null });
-        var lane_tk_lps: [16]Array = @splat(.{ .ctx = null });
+        var lane_tk_ids: [max_dflash_batch]Array = @splat(.{ .ctx = null });
+        var lane_tk_lps: [max_dflash_batch]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| {
             cmm.freeArr(&lane_tk_ids[bi]);
             cmm.freeArr(&lane_tk_lps[bi]);
@@ -3987,7 +3988,7 @@ pub const Dflash2State = struct {
             }
             return;
         }
-        var picks_b: [16]Array = @splat(.{ .ctx = null });
+        var picks_b: [max_dflash_batch]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| cmm.freeArr(&picks_b[bi]);
 
         for (0..b_cnt) |bi| {
@@ -4178,8 +4179,8 @@ pub const Dflash2State = struct {
         out_lens: []usize,
         out_probs: []Array,
     ) !void {
-        if (states.len == 0 or states.len > 16) return error.InvalidDflash2Batch;
-        const seed_buf: [16]u64 = @splat(seed);
+        if (states.len == 0 or states.len > max_dflash_batch) return error.InvalidDflash2Batch;
+        const seed_buf: [max_dflash_batch]u64 = @splat(seed);
         return draftBlockBatchSampledSeeds(
             states,
             w,
@@ -4215,7 +4216,7 @@ pub const Dflash2State = struct {
         out_probs: []Array,
     ) !void {
         const b_cnt = states.len;
-        if (b_cnt == 0 or b_cnt > 16 or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or
+        if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or
             temperatures.len != b_cnt or seeds.len != b_cnt or out_tokens.len < b_cnt or out_lens.len < b_cnt or out_probs.len < b_cnt)
         {
             return error.InvalidDflash2Batch;
@@ -4272,7 +4273,7 @@ pub const Dflash2State = struct {
             return try h8l.matmul(draft_hidden, lm_head, null, s);
         }
         const h_dim = mlx.getShape(draft_hidden)[2];
-        var parts: [16]Array = @splat(.{ .ctx = null });
+        var parts: [max_dflash_batch * 2]Array = @splat(.{ .ctx = null });
         var n_parts: usize = 0;
         defer for (0..n_parts) |pi| cmm.freeArr(&parts[pi]);
         const st3 = [_]c_int{ 1, 1, 1 };
@@ -4394,7 +4395,7 @@ pub const Dflash2State = struct {
             try mlx.check(mlx.mlx_reshape(&slot_idx, slot_i32, &[_]c_int{ b_c, 1 }, 2, s));
             return slot_idx;
         }
-        var lane_slots: [16]Array = @splat(.{ .ctx = null });
+        var lane_slots: [max_dflash_batch]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| cmm.freeArr(&lane_slots[bi]);
         const st2 = [_]c_int{ 1, 1 };
         for (0..b_cnt) |bi| {
@@ -4507,8 +4508,8 @@ pub const Dflash2State = struct {
         out_cand_ids: ?[]Array,
         out_chosen_q: ?[][max_block_size]f32,
     ) !void {
-        if (anchor_tokens.len == 0 or anchor_tokens.len > 16) return error.InvalidDflash2Batch;
-        const seed_buf: [16]u64 = @splat(seed);
+        if (anchor_tokens.len == 0 or anchor_tokens.len > max_dflash_batch) return error.InvalidDflash2Batch;
+        const seed_buf: [max_dflash_batch]u64 = @splat(seed);
         return sampleDraftCompactOrFullSeeds(
             w,
             draft_hidden,
@@ -4556,7 +4557,7 @@ pub const Dflash2State = struct {
         const hidden_c: c_int = @intCast(cfg.hidden_size);
         const st3 = [_]c_int{ 1, 1, 1 };
 
-        var inv_buf: [16]f32 = undefined;
+        var inv_buf: [max_dflash_batch]f32 = undefined;
         for (0..b_cnt) |bi| {
             inv_buf[bi] = 1.0 / temperatures[bi];
         }
@@ -4739,7 +4740,7 @@ pub const Dflash2State = struct {
                         }
                     }
                 } else {
-                    var lane_parts: [16]Array = @splat(.{ .ctx = null });
+                    var lane_parts: [max_dflash_batch]Array = @splat(.{ .ctx = null });
                     defer for (0..b_cnt) |bi| cmm.freeArr(&lane_parts[bi]);
                     for (0..b_cnt) |bi| {
                         const bi_c: c_int = @intCast(bi);
@@ -4832,8 +4833,8 @@ pub const Dflash2State = struct {
                 try mlx.check(mlx.mlx_reshape(&cands_b, tk.ids, &[_]c_int{ b_c, eff_c, k_c_sh }, 3, s));
                 try mlx.check(mlx.mlx_reshape(&unary_b, tk.logprobs, &[_]c_int{ b_c, eff_c, k_c_sh }, 3, s));
             } else {
-                var id_lanes: [16]Array = @splat(.{ .ctx = null });
-                var lp_lanes: [16]Array = @splat(.{ .ctx = null });
+                var id_lanes: [max_dflash_batch]Array = @splat(.{ .ctx = null });
+                var lp_lanes: [max_dflash_batch]Array = @splat(.{ .ctx = null });
                 defer for (0..b_cnt) |bi| {
                     cmm.freeArr(&id_lanes[bi]);
                     cmm.freeArr(&lp_lanes[bi]);
@@ -4935,7 +4936,7 @@ pub const Dflash2State = struct {
                     cmm.freeArr(&step_which[di]);
                 };
 
-                var anchor_buf: [16]i32 = undefined;
+                var anchor_buf: [max_dflash_batch]i32 = undefined;
                 for (0..b_cnt) |bi| anchor_buf[bi] = @intCast(anchor_tokens[bi]);
                 var prev = mlx.mlx_array_new_data(&anchor_buf, &[_]c_int{b_c}, 1, .int32);
                 defer cmm.freeArr(&prev);
@@ -7171,9 +7172,39 @@ pub fn dflashAttnBatchWithMeta(
     use_nax: bool,
     s: Stream,
 ) !Array {
+    return dflashAttnBatchWithMetaImpl(
+        q,
+        kb,
+        vb,
+        states,
+        layer_idx,
+        skips,
+        eff_ctx_lens,
+        window,
+        is_causal,
+        use_nax,
+        null,
+        s,
+    );
+}
+
+fn dflashAttnBatchWithMetaImpl(
+    q: Array, // [B, HQ, Q_LEN, D]
+    kb: Array, // [B, HKV, Q_LEN, D]
+    vb: Array, // [B, HKV, Q_LEN, D]
+    states: []const *const Dflash2State,
+    layer_idx: usize,
+    skips: []const usize,
+    eff_ctx_lens: []const usize,
+    window: u32,
+    is_causal: bool,
+    use_nax: bool,
+    splits_b_override: ?c_int,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     const b_cnt = states.len;
-    if (b_cnt == 0 or b_cnt > 16 or skips.len != b_cnt or eff_ctx_lens.len != b_cnt) return error.InvalidDflash2Batch;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or skips.len != b_cnt or eff_ctx_lens.len != b_cnt) return error.InvalidDflash2Batch;
     const dt = mlx.mlx_array_dtype(q);
     const qsh = mlx.getShape(q);
     const ksh = mlx.getShape(kb);
@@ -7184,6 +7215,53 @@ pub fn dflashAttnBatchWithMeta(
     const q_len = qsh[2];
     const d_dim = qsh[3];
     const hkv = ksh[1];
+    if (b_cnt > 16) {
+        const chunk_splits_b: c_int = @min(@as(c_int, @intCast(b_cnt)), @as(c_int, 16));
+        var out_chunks: [(max_dflash_batch + 15) / 16]Array = @splat(.{ .ctx = null });
+        var n_chunks: usize = 0;
+        defer for (0..n_chunks) |ci| cmm.freeArr(&out_chunks[ci]);
+        const st4 = [_]c_int{ 1, 1, 1, 1 };
+        var c_start: usize = 0;
+        while (c_start < b_cnt) : (c_start += 16) {
+            const c_end = @min(c_start + 16, b_cnt);
+            const b0: c_int = @intCast(c_start);
+            const b1: c_int = @intCast(c_end);
+
+            var q_sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_sub);
+            try mlx.check(mlx.mlx_slice(&q_sub, q, &[_]c_int{ b0, 0, 0, 0 }, 4, &[_]c_int{ b1, hq, q_len, d_dim }, 4, &st4, 4, s));
+
+            var kb_sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb_sub);
+            try mlx.check(mlx.mlx_slice(&kb_sub, kb, &[_]c_int{ b0, 0, 0, 0 }, 4, &[_]c_int{ b1, hkv, q_len, d_dim }, 4, &st4, 4, s));
+
+            var vb_sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vb_sub);
+            try mlx.check(mlx.mlx_slice(&vb_sub, vb, &[_]c_int{ b0, 0, 0, 0 }, 4, &[_]c_int{ b1, hkv, q_len, d_dim }, 4, &st4, 4, s));
+
+            out_chunks[n_chunks] = try dflashAttnBatchWithMetaImpl(
+                q_sub,
+                kb_sub,
+                vb_sub,
+                states[c_start..c_end],
+                layer_idx,
+                skips[c_start..c_end],
+                eff_ctx_lens[c_start..c_end],
+                window,
+                is_causal,
+                use_nax,
+                chunk_splits_b,
+                s,
+            );
+            n_chunks += 1;
+        }
+        const ov = mlx.mlx_vector_array_new_data(&out_chunks, n_chunks);
+        defer _ = mlx.mlx_vector_array_free(ov);
+        var cat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, ov, 1, s));
+        return cat;
+    }
     if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
     if (!use_nax and q_len > 8) return error.FusedAttnUnsupported;
     if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or q_len > 16)) return error.NaxAttnUnsupported;
@@ -7197,7 +7275,10 @@ pub fn dflashAttnBatchWithMeta(
 
     const b_c: c_int = @intCast(b_cnt);
     const total_keys: c_int = @as(c_int, @intCast(max_ctx_len)) + q_len;
-    const splits_b: c_int = if (batchSplitsFixEnabled() and b_cnt > 1) b_c else 1;
+    const splits_b: c_int = if (batchSplitsFixEnabled())
+        (if (splits_b_override) |sb| sb else if (b_cnt > 1) b_c else 1)
+    else
+        1;
     const sk = computeSplitsAndKpsForBatch(total_keys, hkv, splits_b, attnSplitsCfg());
 
     var meta_vals: [16 * 5]i32 = @splat(0);
@@ -7534,12 +7615,12 @@ pub fn greedySelectFusedBatch(
     s: Stream,
 ) !Array {
     const b_cnt = anchor_ids.len;
-    if (b_cnt == 0 or b_cnt > 16 or m == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or m == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
     const hp_cast = try toDtypeLike(hp_all, pred_codebook, s);
     defer _ = mlx.mlx_array_free(hp_cast);
     const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
     defer _ = mlx.mlx_array_free(succ_cast);
-    var aids_i32: [16]i32 = @splat(0);
+    var aids_i32: [max_dflash_batch]i32 = @splat(0);
     for (0..b_cnt) |bi| aids_i32[bi] = @intCast(anchor_ids[bi]);
     const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{@intCast(b_cnt)}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
@@ -7904,8 +7985,8 @@ pub fn sampledSelectFused(
     k_sel: usize,
     s: Stream,
 ) !struct { picks: Array, probs: Array, chosen_q: Array } {
-    if (anchor_tokens.len == 0 or anchor_tokens.len > 16) return error.InvalidDflash2SelectorTopK;
-    const seed_buf: [16]u64 = @splat(seed);
+    if (anchor_tokens.len == 0 or anchor_tokens.len > max_dflash_batch) return error.InvalidDflash2SelectorTopK;
+    const seed_buf: [max_dflash_batch]u64 = @splat(seed);
     return sampledSelectFusedSeeds(
         cands,
         unary,
@@ -7945,7 +8026,7 @@ pub fn sampledSelectFusedSeeds(
     s: Stream,
 ) !struct { picks: Array, probs: Array, chosen_q: Array } {
     const b_cnt = anchor_tokens.len;
-    if (b_cnt == 0 or b_cnt > 16 or seeds.len != b_cnt or eff_drafts == 0 or k_sel == 0 or k_sel > 64) {
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or seeds.len != b_cnt or eff_drafts == 0 or k_sel == 0 or k_sel > 64) {
         return error.InvalidDflash2SelectorTopK;
     }
     const b_c: c_int = @intCast(b_cnt);
@@ -7983,7 +8064,7 @@ pub fn sampledSelectFusedSeeds(
     const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
     defer _ = mlx.mlx_array_free(succ_cast);
 
-    var anchor_buf: [16]i32 = undefined;
+    var anchor_buf: [max_dflash_batch]i32 = undefined;
     for (0..b_cnt) |bi| anchor_buf[bi] = @intCast(anchor_tokens[bi]);
     const anchor_arr = mlx.mlx_array_new_data(&anchor_buf, &[_]c_int{b_c}, 1, .int32);
     defer _ = mlx.mlx_array_free(anchor_arr);
@@ -7997,7 +8078,7 @@ pub fn sampledSelectFusedSeeds(
     const fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{4}, 1, .float32);
     defer _ = mlx.mlx_array_free(fmeta_arr);
 
-    var seed_words: [16 * 2]u32 = @splat(0);
+    var seed_words: [max_dflash_batch * 2]u32 = @splat(0);
     for (0..b_cnt) |bi| {
         seed_words[bi * 2 + 0] = @truncate(seeds[bi]);
         seed_words[bi * 2 + 1] = @truncate(seeds[bi] >> 32);
@@ -8312,7 +8393,7 @@ fn dflashQkvNormRopeBatchWithMeta(
 ) !QkvTriplet {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (head_dim == 0 or head_dim % 2 != 0) return error.UnsupportedHeadDim;
-    if (b_c <= 0 or b_c > 16 or q_len <= 0) return error.InvalidDflash2Batch;
+    if (b_c <= 0 or b_c > @as(c_int, @intCast(max_dflash_batch)) or q_len <= 0) return error.InvalidDflash2Batch;
     const qsh = mlx.getShape(qkv);
     if (qsh.len != 3 or qsh[1] != b_c * q_len) return error.InvalidDflash2Batch;
 
@@ -8377,9 +8458,9 @@ pub fn dflashQkvNormRopeBatch(
     s: Stream,
 ) !QkvTriplet {
     const b_cnt = rope_offsets.len;
-    if (b_cnt == 0 or b_cnt > 16 or q_len <= 0) return error.InvalidDflash2Batch;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or q_len <= 0) return error.InvalidDflash2Batch;
     const b_c: c_int = @intCast(b_cnt);
-    var pos_buf: [16]i32 = @splat(0);
+    var pos_buf: [max_dflash_batch]i32 = @splat(0);
     for (0..b_cnt) |bi| pos_buf[bi] = @intCast(rope_offsets[bi]);
     const pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{b_c}, 1, .int32);
     defer _ = mlx.mlx_array_free(pos_arr);
