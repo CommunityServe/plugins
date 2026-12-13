@@ -21,6 +21,8 @@ const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
 
 var g_attn_bat_dense_logged: std.atomic.Value(bool) = .init(false);
+var g_attn_bat_sparse_logged: std.atomic.Value(bool) = .init(false);
+var g_sparse_tail_logged: std.atomic.Value(bool) = .init(false);
 var g_attn_oproj_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), >=1=min seq_len
 
 fn attnOprojNaxMinM() c_int {
@@ -1070,6 +1072,27 @@ pub fn qsaUpdateAndSelectWithStart(
     select_q0: c_int,
     s: Stream,
 ) !Array {
+    return updateHistoryAndSelect(c, qk, aw, qsa, offset, batch, seq_len, select_q0, false, 0, s);
+}
+
+/// Batch selection reads only complete pooled blocks. Keep partial keys in
+/// the same pending queue used by dense decode until the next block closes.
+pub fn updateBatchHistory(c: *const cfg_mod.Config, qk: Array, aw: *const FullAttnWeights, qsa: *QsaSlotLayer, offset: c_int, delay: bool, s: Stream) !void {
+    var empty = try updateHistoryAndSelect(c, qk, aw, qsa, offset, 1, 1, 1, delay, 0, s);
+    defer cmm.freeArr(&empty);
+}
+
+// The score kernel takes a separate logical block count. Its pool may
+// include unused capacity. Borrow the handle only until score submission.
+pub fn updateBatchRow(c: *const cfg_mod.Config, qk: Array, row: c_int, aw: *const FullAttnWeights, qsa: *QsaSlotLayer, offset: c_int, s: Stream) !void {
+    var empty = try updateHistoryAndSelect(c, qk, aw, qsa, offset, 1, 1, 1, true, row, s);
+    defer cmm.freeArr(&empty);
+}
+
+fn updateHistoryAndSelect(
+    c: *const cfg_mod.Config, qk: Array, aw: *const FullAttnWeights, qsa: *QsaSlotLayer,
+    offset: c_int, batch: c_int, seq_len: c_int, select_q0: c_int, delay: bool, key_row: c_int, s: Stream,
+) !Array {
     const n_idx: c_int = @intCast(c.indexer_n_heads);
     const idx_hd: c_int = @intCast(c.indexer_head_dim);
     const ratio: c_int = @intCast(c.indexer_compress_ratio);
@@ -1084,7 +1107,7 @@ pub fn qsaUpdateAndSelectWithStart(
     defer if (k_raw_owned) {
         _ = mlx.mlx_array_free(k_raw);
     };
-    try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, key_row, n_idx * idx_hd }, 3, &[_]c_int{ batch, key_row + seq_len, (n_idx + 1) * idx_hd }, 3, &st3, 3, s));
 
     // Reject an unrecoverable pooled rewind before invalidating any cached state, including kv_preq.
     const rewind_in_pending = qsa.pending_k_len > 0 and
@@ -1166,8 +1189,10 @@ pub fn qsaUpdateAndSelectWithStart(
         }
     }
 
-    // Fast path (zero GPU dispatches): defer 1-token raw keys while QSA stays in exact dense mode.
-    if (batch == 1 and seq_len == 1 and offset == qsa.hist_len and (offset + 1) <= (budget + ratio - 1) and qsa.pending_k_len < QsaSlotLayer.max_pending_k) {
+    const partial = delay and ratio == 4 and offset + 1 > budget + ratio - 1 and
+        @rem(offset + 1, 4) != 0 and qsa.pooledCount() == @divTrunc(offset, 4);
+    if (batch == 1 and seq_len == 1 and offset == qsa.hist_len and (partial or (offset + 1) <= (budget + ratio - 1)) and qsa.pending_k_len < QsaSlotLayer.max_pending_k) {
+        if (partial and !g_sparse_tail_logged.swap(true, .monotonic)) log.info("[QSA_PENDING] sparse offset={d}\n", .{offset});
         qsa.pending_k[qsa.pending_k_len] = k_raw;
         qsa.pending_k_len += 1;
         qsa.pending_k_toks += 1;
@@ -1599,6 +1624,34 @@ pub fn forwardBatchedDecode(
     return forwardBatchedDecodeWithPrecomputed(allocator, c, aw, qsa_slots, x, x_rot_opt, cache_ops, caches, layer, offsets, eps_arr_opt, null, s);
 }
 
+/// Rank complete blocks after each lane's newest raw key has been pooled.
+pub fn selectSparseBatch(
+    qk: Array, q_norm: Array, k_norm: Array, pools: []const Array, offsets: []const c_int,
+    rope_dims: c_int, theta: f32, eps: f32, s: Stream,
+) !Array {
+    const n = pools.len;
+    if (n == 0 or n > 16 or offsets.len != n) return error.InvalidBatchSize;
+    const b: c_int = @intCast(n);
+    const pos = mlx.mlx_array_new_data(offsets.ptr, &[_]c_int{b}, 1, .int32);
+    defer _ = mlx.mlx_array_free(pos);
+    const q = try tnx.qsa.qsaPrepIdxQ(qk, q_norm, pos, b, rope_dims, theta, eps, s);
+    defer _ = mlx.mlx_array_free(q);
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    try mlx.check(mlx.mlx_slice(&k, qk, &[_]c_int{ 0, 0, 512 }, 3, &[_]c_int{ 1, b, 640 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var score_lanes: [16]tnx.qsa.QsaScoreBatchLane = undefined;
+    var sel_lanes: [16]tnx.qsa.QsaSelectBatchLane = undefined;
+    for (pools, offsets, 0..) |pool, off, i| {
+        const nb = @divTrunc(off + 1, 4);
+        score_lanes[i] = .{ .row_off = @intCast(i), .n_q = 1, .pooled_k = pool, .tail_opt = null,
+            .gather_ids = null, .vis_flags = null, .nb_hist = nb, .n_extra = 0, .n_htail = 0, .abs_blk0 = nb * 4 };
+        sel_lanes[i] = .{ .row_off = @intCast(i), .n_q = 1, .nb = nb, .offset = off };
+    }
+    const scores = try tnx.qsa.qsaScoreDecodeWithExtraBatch(q, k, k_norm, score_lanes[0..n], 4, rope_dims, theta, eps, s);
+    defer _ = mlx.mlx_array_free(scores);
+    return tnx.qsa.qsaSelectTopBlocksBatch(scores, sel_lanes[0..n], 4, 512, b, s);
+}
+
 /// Batched single-token full-attention decode with optional step-hoisted RoPE angle table `ang_all_opt`.
 pub fn forwardBatchedDecodeWithPrecomputed(
     allocator: std.mem.Allocator,
@@ -1725,25 +1778,34 @@ pub fn forwardBatchedDecodeWithPrecomputed(
         };
         var tr_lanes: [16]tnx.qsa.QsaTreeBatchLane = undefined;
         var max_nb: c_int = 0;
-        var can_bat_dense = true;
+        var can_batch = true;
+        // Select before mutating any slot. Mixed lengths use the original per-lane path.
+        const sparse = offsets[0] + 1 > dense_kv_limit;
+        const sparse_mode: u8 = if (sparse) (if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_SPARSE_SDPA")) |opt| opt[0] else 0) else 0;
+        const batch_select = (sparse_mode == '2' or sparse_mode == '3' or sparse_mode == '4') and idx_w == 640 and c.indexer_n_heads == 4 and c.indexer_head_dim == 128 and
+            (rope_dims == 64 or rope_dims == 0) and mlx.mlx_array_dtype(proj.idx_qk_arr) == .bfloat16;
+        if (sparse) {
+            can_batch = (sparse_mode == '1' or batch_select) and ratio == 4 and budget_tok == 2048 and h_count == 16 and kv_h == 2 and hd == 256;
+        }
         for (0..b_cnt) |bi| {
+            if (!can_batch) break;
             const off = offsets[bi];
             const hist_len: c_int = @intCast(cache_ops.len(caches[bi], layer));
-            if (off + 1 > dense_kv_limit or hist_len != off) {
-                can_bat_dense = false;
+            if ((off + 1 > dense_kv_limit) != sparse or hist_len != off) {
+                can_batch = false;
                 break;
             }
             if (hist_len > 0) {
                 const v_vw = cache_ops.view(caches[bi], layer, .{ .ctx = s.ctx }, &kv_views[bi]);
                 if (!v_vw.isOk()) {
-                    can_bat_dense = false;
+                    can_batch = false;
                     break;
                 }
                 kv_has_hist[bi] = true;
                 if (mlx.mlx_array_dtype(.{ .ctx = kv_views[bi].k.ctx }) != .bfloat16 or
                     mlx.mlx_array_dtype(.{ .ctx = kv_views[bi].v.ctx }) != .bfloat16)
                 {
-                    can_bat_dense = false;
+                    can_batch = false;
                     break;
                 }
             }
@@ -1751,7 +1813,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
             // `p = p0 = hist_len`. Selecting the `(hist_len+1)/ratio` complete blocks of the post-append sequence
             // makes `blocks ++ tail == [0, hist_len]` exactly (incl. self) for every `hist_len`; `hist_len/ratio`
             // dropped block `hist_len/ratio` (with self) whenever `(hist_len+1) % ratio == 0`.
-            const nb_sel = @divTrunc(hist_len + 1, ratio);
+            const nb_sel = if (sparse) dense_kb_cap else @divTrunc(hist_len + 1, ratio);
             max_nb = @max(max_nb, nb_sel);
             tr_lanes[bi] = .{
                 .row_off = @intCast(bi),
@@ -1766,14 +1828,57 @@ pub fn forwardBatchedDecodeWithPrecomputed(
             };
         }
         const kb_stride: c_int = @max(@as(c_int, 1), max_nb);
-        if (can_bat_dense and kb_stride <= @min(dense_kb_cap, @as(c_int, 516))) {
-            var seq_buf: [516]i32 = undefined;
-            for (0..@intCast(kb_stride)) |sbi| seq_buf[sbi] = @intCast(sbi);
-            const row_arr = mlx.mlx_array_new_data(&seq_buf, &[_]c_int{ 1, 1, kb_stride }, 3, .int32);
-            defer _ = mlx.mlx_array_free(row_arr);
+        if (can_batch and kb_stride <= @min(dense_kb_cap, @as(c_int, 516))) {
             var blocks_all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(blocks_all);
-            try mlx.check(mlx.mlx_broadcast_to(&blocks_all, row_arr, &[_]c_int{ 1, b_c, kb_stride }, 3, s));
+            if (sparse) {
+                // Keep each lane's own sparse block order and concatenate only the selectors.
+                var rows: [16]Array = @splat(.{ .ctx = null });
+                const direct_rows = batch_select and sparse_mode == '4';
+                defer {
+                    if (!direct_rows) for (&rows) |*row| cmm.freeArr(row);
+                }
+                for (0..b_cnt) |bi| {
+                    qsa_slots[bi].kv_preq.deinit();
+                    const b_idx: c_int = @intCast(bi);
+                    const off = offsets[bi];
+
+                    if (direct_rows) {
+                        const slot = qsa_slots[bi];
+                        try updateBatchRow(c, proj.idx_qk_arr, b_idx, aw, slot, off, s);
+                        if (slot.pooledCount() != @divTrunc(off + 1, ratio)) return error.InvalidShape;
+                        rows[bi] = if (slot.pooled_buf.ctx != null) slot.pooled_buf else slot.pooled;
+                        continue;
+                    }
+                    var idx_sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(idx_sl);
+                    try mlx.check(mlx.mlx_slice(&idx_sl, proj.idx_qk_arr, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, idx_w }, 3, &st3, 3, s));
+                    if (batch_select) {
+                        // Advance history exactly once. Defer scoring until every pool is ready.
+                        try updateBatchHistory(c, idx_sl, aw, qsa_slots[bi], off, sparse_mode == '3', s);
+                        rows[bi] = try qsa_slots[bi].pooledView(s);
+                        continue;
+                    }
+                    const qsa_blocks = try qsaUpdateAndSelect(c, idx_sl, aw, qsa_slots[bi], off, 1, 1, s);
+                    rows[bi] = qsa_blocks;
+                    if (qsa_blocks.ctx == null or mlx.mlx_array_size(qsa_blocks) != @as(usize, @intCast(kb_stride))) return error.InvalidShape;
+                }
+                if (batch_select) {
+                    const selected = try selectSparseBatch(proj.idx_qk_arr, aw.idx_q_norm, aw.idx_k_norm, rows[0..b_cnt], offsets, rope_dims, c.rope_theta, c.rms_norm_eps, s);
+                    defer _ = mlx.mlx_array_free(selected);
+                    try mlx.check(mlx.mlx_array_set(&blocks_all, selected));
+                } else {
+                    const v = mlx.mlx_vector_array_new_data(&rows, b_cnt);
+                    defer _ = mlx.mlx_vector_array_free(v);
+                    try mlx.check(mlx.mlx_concatenate_axis(&blocks_all, v, 1, s));
+                }
+            } else {
+                var seq_buf: [516]i32 = undefined;
+                for (0..@intCast(kb_stride)) |sbi| seq_buf[sbi] = @intCast(sbi);
+                const row_arr = mlx.mlx_array_new_data(&seq_buf, &[_]c_int{ 1, 1, kb_stride }, 3, .int32);
+                defer _ = mlx.mlx_array_free(row_arr);
+                try mlx.check(mlx.mlx_broadcast_to(&blocks_all, row_arr, &[_]c_int{ 1, b_c, kb_stride }, 3, s));
+            }
 
             const attn_all = try tnx.qsa.qsaGatherSdpaTreeBatch(q_bat_rope, k_bat_rope, v_t, blocks_all, null, tr_lanes[0..b_cnt], ratio, attn_scale, s);
             defer _ = mlx.mlx_array_free(attn_all);
@@ -1785,15 +1890,17 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                 }
             }
             for (0..b_cnt) |bi| {
-                qsa_slots[bi].kv_preq.deinit();
                 const b_idx: c_int = @intCast(bi);
-                const off = offsets[bi];
+                if (!sparse) {
+                    qsa_slots[bi].kv_preq.deinit();
+                    const off = offsets[bi];
 
-                var idx_sl = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(idx_sl);
-                try mlx.check(mlx.mlx_slice(&idx_sl, proj.idx_qk_arr, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, idx_w }, 3, &st3, 3, s));
-                const qsa_blocks = try qsaUpdateAndSelect(c, idx_sl, aw, qsa_slots[bi], off, 1, 1, s);
-                if (qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qsa_blocks);
+                    var idx_sl = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(idx_sl);
+                    try mlx.check(mlx.mlx_slice(&idx_sl, proj.idx_qk_arr, &[_]c_int{ 0, b_idx, 0 }, 3, &[_]c_int{ 1, b_idx + 1, idx_w }, 3, &st3, 3, s));
+                    const qsa_blocks = try qsaUpdateAndSelect(c, idx_sl, aw, qsa_slots[bi], off, 1, 1, s);
+                    if (qsa_blocks.ctx != null) _ = mlx.mlx_array_free(qsa_blocks);
+                }
 
                 var k_sl = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(k_sl);
@@ -1808,7 +1915,9 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                 if (!v_app.isOk()) return error.CacheAppendFailed;
                 cache_ops.release(&kv_app);
             }
-            if (!g_attn_bat_dense_logged.swap(true, .monotonic)) {
+            if (sparse) {
+                if (!g_attn_bat_sparse_logged.swap(true, .monotonic)) log.info("[qwen4_hint8] batched sparse SDPA B={d} kb={d} batch_select={} mode={c}\n", .{ b_cnt, kb_stride, batch_select, sparse_mode });
+            } else if (!g_attn_bat_dense_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] engaged batched dense SDPA in attn.forwardBatchedDecode (B={d}, max_nb={d})\n", .{ b_cnt, max_nb });
             }
             return finishAttnOutStrided(aw, attn_all, proj.q_proj, q_epi, q_epi_stride, gate_all, h_count, hd, 1, b_c, s);
