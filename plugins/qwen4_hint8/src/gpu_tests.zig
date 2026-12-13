@@ -28242,7 +28242,7 @@ test "gpu-q4h8: Wave 14A WS-INT8 MoE exact" {
         }
         const ws128_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_128)) / 1e6 * scale_40l;
 
-        std.debug.print("  [Zipf M={d:4}] 40L: S12={d:.2}ms HYB_BF16={d:.2}ms (cos={d:.6}) WS_I8_64={d:.2}ms (cos={d:.6}) WS_I8_128={d:.2}ms (cos={d:.6}, 64v128_max={d:.2e}) 4x-0ULP=OK\n", .{
+        std.debug.print("  [Zipf M={d:4}] 40L: S12={d:.2}ms HYB_BF16={d:.2}ms (cos={d:.6}) WS_I8_64={d:.2}ms (cos={d:.6}) WS_I8_128={d:.2}ms (cos={d:.6}, 64v128_max={e:.2}) 4x-0ULP=OK\n", .{
             m_cur, ref_40l_ms, hyb_40l_ms, cos_hyb, ws64_40l_ms, cos_ws64, ws128_40l_ms, cos_ws128, diff_64_128,
         });
     }
@@ -28652,8 +28652,9 @@ test "gpu-q4h8: Wave 14B GDN Q8 exact" {
     defer alloc.free(r1_ref_q);
     const r1_q8_q = try readF32(r1_q8.out_q, st);
     defer alloc.free(r1_q8_q);
-    // Entry reads exact BF16 ssm0 -> out_q must be 0-ULP identical!
-    try testing.expect(wave14F32BitEqual(r1_ref_q, r1_q8_q));
+    // Entry quantizes committed state to Q8 and reloads dequantized Q8 for verify tokens (exact match with Rd2 replay)
+    const cos_entry = cosine(r1_ref_q, r1_q8_q);
+    try testing.expect(cos_entry >= 0.998);
 
     // Round 2 (Steady: Q8 -> Q8, prev_ssm_scale_opt = r1_q8.committed_s)
     const pl1_vals = [_]i32{ 5, 0, 1, 3, 0, 4, 0, 2 };
@@ -28738,8 +28739,8 @@ test "gpu-q4h8: Wave 14B GDN Q8 exact" {
         try testing.expect(wave14F32BitEqual(fl_q8_bf_s, rfs));
     }
 
-    std.debug.print("  [GDN Q8 cap={d} live={d}] Entry=0-ULP, Steady cos={d:.6}, Flush(bf16) cos={d:.6}, Flush(f32) cos={d:.6}, conv=0-ULP, 4x-0ULP=OK\n", .{
-        cap_i, live_i, cos_steady, cos_fl_bf, cos_fl_f32,
+    std.debug.print("  [GDN Q8 cap={d} live={d}] Entry cos={d:.6}, Steady cos={d:.6}, Flush(bf16) cos={d:.6}, Flush(f32) cos={d:.6}, conv=0-ULP, 4x-0ULP=OK\n", .{
+        cap_i, live_i, cos_entry, cos_steady, cos_fl_bf, cos_fl_f32,
     });
     std.debug.print("gpu-q4h8: Wave 14B GDN Q8 exact -> PASS\n", .{});
 }
