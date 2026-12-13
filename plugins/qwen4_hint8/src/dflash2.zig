@@ -6731,12 +6731,17 @@ const AttnMetaAndSplits = struct {
     splits: c_int,
 };
 
+const AttnSplitsKps = struct {
+    kps: c_int,
+    splits: c_int,
+};
+
 fn computeSplitsAndKpsForBatch(
     total_keys: c_int,
     hkv: c_int,
     b_cnt: c_int,
     splits_cfg: c_int,
-) struct { kps: c_int, splits: c_int } {
+) AttnSplitsKps {
     const eff_groups: c_int = @max(@as(c_int, 1), b_cnt * hkv);
     const want: c_int = if (splits_cfg > 0)
         @as(c_int, @min(splits_cfg, @as(c_int, @max(@as(c_int, 1), @divTrunc(total_keys + 31, 32)))))
@@ -6751,7 +6756,7 @@ fn computeSplitsAndKps(
     total_keys: c_int,
     hkv: c_int,
     splits_cfg: c_int,
-) struct { kps: c_int, splits: c_int } {
+) AttnSplitsKps {
     return computeSplitsAndKpsForBatch(total_keys, hkv, 1, splits_cfg);
 }
 

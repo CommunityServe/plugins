@@ -9652,13 +9652,7 @@ pub fn trunkVerifyForwardGroup(
 
                     const x_rot_all = try concatList(x_rot_parts[0..n_lanes], 0, s);
                     defer _ = mlx.mlx_array_free(x_rot_all);
-                    const g_out_2d = if (out_q_all.ctx != null) blk_gi8: {
-                        const hw_out = &gw.out_proj.hint8;
-                        if (!g_group_gdn_fuse_i8_logged.swap(true, .monotonic)) {
-                            log.info("[qwen4_hint8] engaged fused I8-B256F GDN verify epilogue -> gemmI8Block (B={d}, W={d}, M={d})\n", .{ n_lanes, wk_bat, m_c });
-                        }
-                        break :blk_gi8 try tnx.gemmI8Block(out_q_all, hw_out.q, out_s_all, hw_out.s, out_blk_cfg.?, .bfloat16, s);
-                    } else try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
+                    const g_out_2d = try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(g_out_2d);
                     var g_out3 = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(g_out3);
