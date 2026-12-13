@@ -27706,6 +27706,8 @@ test "gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact" {
     try tnx.hint4l.moe.runWave3MoeReuseParity(st);
     std.debug.print("\n=== Wave 3C: QSA Multi-Q KV-Sharing Parity & 10L Microbench ===\n", .{});
     try tnx.qsa.runWave3QsaMultiQParity(st);
+    std.debug.print("\n=== Wave 4B: GDN No-Root + Fused-I8 Parity & 30L Microbench ===\n", .{});
+    try tnx.qwen4.epilogue.runWave4GdnBatchParity(st);
 
     std.debug.print("\n=== Wave 3B: Pre-Rotated NAX out_proj/o_proj Parity & 40L Microbench ===\n", .{});
     const alloc = std.heap.c_allocator;

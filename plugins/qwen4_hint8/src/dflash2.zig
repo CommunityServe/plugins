@@ -66,6 +66,7 @@ var g_ev_min_w_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..max_block_
 var g_true_mass_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_ctx_kv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_batch_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_batch_splits_fix_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_prof_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_prof_round: std.atomic.Value(u32) = .init(0);
 var g_attn_splits_flag: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=auto, >0=splits target
@@ -488,6 +489,10 @@ pub fn fusedCtxKvEnabled() bool {
 
 pub fn batchAttnEnabled() bool {
     return envFlagEnabled(&g_batch_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_BATCH_ATTN");
+}
+
+pub fn batchSplitsFixEnabled() bool {
+    return envFlagEnabled(&g_batch_splits_fix_flag, "MLX_SERVE_QWEN4_DFLASH2_BATCH_SPLITS_FIX");
 }
 
 pub fn df2BatchCtxEnabled() bool {
@@ -3426,7 +3431,8 @@ pub const Dflash2State = struct {
         s: Stream,
     ) !Array {
         const m_tot = mlx.getShape(draft_hidden)[1];
-        const max_m = tnx.hint8_gemv.max_m;
+        const use_q2 = q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8;
+        const max_m = if (use_q2) tnx.hint8_decode.q2_max_m else tnx.hint8_gemv.max_m;
         if (m_tot <= max_m) {
             return greedyDraftNoSelector(draft_hidden, vocab, lm_head, q2_draft_head, suppress_mask, s);
         }
@@ -3478,7 +3484,10 @@ pub const Dflash2State = struct {
         s: Stream,
     ) !DraftTopKResult {
         const m_tot = mlx.getShape(draft_hidden)[1];
-        const max_m = tnx.hint8_gemv.max_m;
+        const eff_top_k: u32 = @min(top_k_req, cfg.vocab_size);
+        const use_q2 = allow_q2 and q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8 and
+            cfg.output_multiplier == 1.0 and cfg.logit_softcap == 0.0 and eff_top_k > 0 and eff_top_k <= 32;
+        const max_m = if (use_q2) tnx.hint8_decode.q2_max_m else tnx.hint8_gemv.max_m;
         if (m_tot <= max_m) {
             const tk0 = try extractDraftTopKImpl(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, top_k_req, allow_q2, use_true_mass, s);
             return .{ .ids = tk0.ids, .logprobs = tk0.logprobs, .k = tk0.k };
@@ -4287,7 +4296,7 @@ pub const Dflash2State = struct {
             const use_q2_card = blk_q2_ok: {
                 if (!allow_q2_card or q2_draft_head == null or lm_head.* != .hint8) break :blk_q2_ok false;
                 if (cfg.output_multiplier != 1.0 or cfg.logit_softcap > 0.0) break :blk_q2_ok false;
-                if (m_tot_u == 0 or m_tot_u > @as(usize, @intCast(tnx.hint8_decode.max_m)) or !shared_sm) break :blk_q2_ok false;
+                if (m_tot_u == 0 or m_tot_u > @as(usize, @intCast(tnx.hint8_decode.q2_max_m)) or !shared_sm) break :blk_q2_ok false;
                 if (!mlx.streamIsGpu(s) or vocab_c < 1 or hidden_c < 256 or @rem(hidden_c, 256) != 0) break :blk_q2_ok false;
                 const q2w_chk = q2_draft_head.?;
                 const hw_chk = &lm_head.hint8;
@@ -6722,18 +6731,28 @@ const AttnMetaAndSplits = struct {
     splits: c_int,
 };
 
+fn computeSplitsAndKpsForBatch(
+    total_keys: c_int,
+    hkv: c_int,
+    b_cnt: c_int,
+    splits_cfg: c_int,
+) struct { kps: c_int, splits: c_int } {
+    const eff_groups: c_int = @max(@as(c_int, 1), b_cnt * hkv);
+    const want: c_int = if (splits_cfg > 0)
+        @as(c_int, @min(splits_cfg, @as(c_int, @max(@as(c_int, 1), @divTrunc(total_keys + 31, 32)))))
+    else
+        @max(@as(c_int, 1), @divTrunc(@as(c_int, 128) + eff_groups - 1, eff_groups));
+    const kps: c_int = @as(c_int, @max(@as(c_int, 32), @divTrunc(@divTrunc(total_keys + want - 1, want) + 15, 16) * 16));
+    const splits: c_int = @as(c_int, @max(@as(c_int, 1), @divTrunc(total_keys + kps - 1, kps)));
+    return .{ .kps = kps, .splits = splits };
+}
+
 fn computeSplitsAndKps(
     total_keys: c_int,
     hkv: c_int,
     splits_cfg: c_int,
 ) struct { kps: c_int, splits: c_int } {
-    const want: c_int = if (splits_cfg > 0)
-        @as(c_int, @min(splits_cfg, @as(c_int, @max(@as(c_int, 1), @divTrunc(total_keys + 31, 32)))))
-    else
-        @divTrunc(@as(c_int, 128) + hkv - 1, hkv);
-    const kps: c_int = @as(c_int, @max(@as(c_int, 32), @divTrunc(@divTrunc(total_keys + want - 1, want) + 15, 16) * 16));
-    const splits: c_int = @as(c_int, @max(@as(c_int, 1), @divTrunc(total_keys + kps - 1, kps)));
-    return .{ .kps = kps, .splits = splits };
+    return computeSplitsAndKpsForBatch(total_keys, hkv, 1, splits_cfg);
 }
 
 fn computeAttnSplitsAndMeta(
@@ -6867,8 +6886,10 @@ pub fn dflashAttnBatchWithMeta(
         if (has_c and eff_ctx_lens[bi] > max_ctx_len) max_ctx_len = eff_ctx_lens[bi];
     }
 
+    const b_c: c_int = @intCast(b_cnt);
     const total_keys: c_int = @as(c_int, @intCast(max_ctx_len)) + q_len;
-    const sk = computeSplitsAndKps(total_keys, hkv, attnSplitsCfg());
+    const splits_b: c_int = if (batchSplitsFixEnabled() and b_cnt > 1) b_c else 1;
+    const sk = computeSplitsAndKpsForBatch(total_keys, hkv, splits_b, attnSplitsCfg());
 
     var meta_vals: [16 * 5]i32 = @splat(0);
     var kv_arrs: [16]Array = undefined;
@@ -6910,7 +6931,6 @@ pub fn dflashAttnBatchWithMeta(
         kv_arrs[bi] = kb;
     }
 
-    const b_c: c_int = @intCast(b_cnt);
     const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{ b_c, 5 }, 2, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
@@ -9909,6 +9929,9 @@ test "qwen4_hint8: dflash2 greedy vs Viterbi selector lattice decode" {
 
 test "qwen4_hint8: dflash2 batchAttnEnabled default and computeSplitsAndKps" {
     try testing.expect(!batchAttnEnabled());
+    if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_BATCH_SPLITS_FIX") == null) {
+        try testing.expect(!batchSplitsFixEnabled());
+    }
     const sk_sp = computeSplitsAndKps(24, 2, 0);
     try testing.expectEqual(@as(c_int, 1), sk_sp.splits);
     try testing.expectEqual(@as(c_int, 32), sk_sp.kps);
@@ -9919,6 +9942,18 @@ test "qwen4_hint8: dflash2 batchAttnEnabled default and computeSplitsAndKps" {
 
     const sk_multi = computeSplitsAndKps(1024, 2, 0);
     try testing.expect(sk_multi.splits > 1);
+
+    const sk_b16 = computeSplitsAndKpsForBatch(2056, 2, 16, 0);
+    try testing.expectEqual(@as(c_int, 4), sk_b16.splits);
+    try testing.expectEqual(@as(c_int, 528), sk_b16.kps);
+
+    const sk_b16_sp = computeSplitsAndKpsForBatch(24, 2, 16, 0);
+    try testing.expectEqual(@as(c_int, 1), sk_b16_sp.splits);
+    try testing.expectEqual(@as(c_int, 32), sk_b16_sp.kps);
+
+    const sk_b16_forced = computeSplitsAndKpsForBatch(2056, 2, 16, 1);
+    try testing.expectEqual(@as(c_int, 1), sk_b16_forced.splits);
+    try testing.expect(sk_b16_forced.kps >= 2056);
 }
 
 test "gpu-q4h8: dflash2 appendContextBatch parity" {

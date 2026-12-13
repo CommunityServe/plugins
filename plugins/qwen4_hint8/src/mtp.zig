@@ -212,6 +212,10 @@ var g_group_gdn_batcache_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=of
 var g_group_gdn_batcache_logged: std.atomic.Value(bool) = .init(false);
 var g_group_gdn_batch_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_gdn_batch_commit_logged: std.atomic.Value(bool) = .init(false);
+var g_group_gdn_no_root_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_group_gdn_no_root_logged: std.atomic.Value(bool) = .init(false);
+var g_group_gdn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_group_gdn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_ple_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_verify_build_prof_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -249,6 +253,22 @@ pub fn groupGdnBatchCommitEnabled() bool {
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_BATCH_COMMIT")) |v| v[0] == '1' else false;
     g_group_gdn_batch_commit_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn groupGdnNoRootEnabled() bool {
+    const cached = g_group_gdn_no_root_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_NO_ROOT")) |v| v[0] == '1' else false;
+    g_group_gdn_no_root_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn groupGdnFuseI8Enabled() bool {
+    const cached = g_group_gdn_fuse_i8_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_FUSE_I8")) |v| v[0] == '1' else false;
+    g_group_gdn_fuse_i8_flag.store(if (on) 2 else 1, .monotonic);
     return on;
 }
 
@@ -1908,6 +1928,7 @@ pub const VerifyCapture = struct {
     dflash2_batch_beg: c_int = -1,
     dflash2_batch_end: c_int = -1,
     gdn_batch_lane: c_int = -1,
+    gdn_no_root: bool = false,
     qsa_batch_beg: c_int = -1,
     qsa_batch_end: c_int = -1,
     qsa_batch_mask: u16 = 0,
@@ -1940,6 +1961,7 @@ pub const VerifyCapture = struct {
         self.dflash2_batch_beg = -1;
         self.dflash2_batch_end = -1;
         self.gdn_batch_lane = -1;
+        self.gdn_no_root = false;
         self.qsa_batch_beg = -1;
         self.qsa_batch_end = -1;
         self.qsa_batch_mask = 0;
@@ -7653,7 +7675,7 @@ fn commitRoundWithEvalBatchOpts2(
                         try w.put(alloc_w, final_s, trunk_when);
                         try w.put(alloc_w, final_c, trunk_when);
                     }
-                } else if (isSequentialPrefix(path) and path.len == 1 and root_s.ctx != null and cin_raw_fast.ctx != null and bl >= 0) {
+                } else if (isSequentialPrefix(path) and path.len == 1 and !open.verify_cap.gdn_no_root and root_s.ctx != null and cin_raw_fast.ctx != null and bl >= 0) {
                     const rs_sh = mlx.getShape(root_s);
                     const ci_sh = mlx.getShape(cin_raw_fast);
                     var s_sl = mlx.mlx_array_new();
@@ -9255,64 +9277,212 @@ pub fn trunkVerifyForwardGroup(
 
                     var x_rot_all: Array = .{ .ctx = null };
                     defer cmm.freeArr(&x_rot_all);
+                    var out_q_all: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&out_q_all);
+                    var out_s_all: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&out_s_all);
+                    const out_blk_cfg: ?tnx.Config = if (use_fin and wk_bat >= 2 and groupGdnFuseI8Enabled() and
+                        h8l.preRotNaxEligible(&gw.out_proj, m_c, s) and
+                        gw.out_proj == .hint8 and
+                        gw.out_proj.hint8.fmt.scale == .block and gw.out_proj.hint8.fmt.b == 256 and
+                        @as(c_int, @intCast(gw.out_proj.hint8.cols)) == value_dim)
+                    blk_cfg_i8: {
+                        const hw_chk = &gw.out_proj.hint8;
+                        const out_n: c_int = @intCast(hw_chk.rows);
+                        const out_k: c_int = @intCast(hw_chk.cols);
+                        const tile_mode = h8l.smallMBlockTileMode();
+                        break :blk_cfg_i8 if (tile_mode > 0)
+                            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_chk.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k)
+                        else
+                            tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k);
+                    } else null;
+                    const use_fuse_i8 = out_blk_cfg != null;
                     if (use_fin) {
                         if (wk_bat >= 2) {
-                            var rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
-                                j_all,
-                                pre_a.mixed,
-                                gw.joined_ab.?.bf16,
-                                conv_bat,
-                                ssm_bat,
-                                gw.conv1d_w,
-                                a_log_use,
-                                gw.dt_bias,
-                                sc_ver.q_scale,
-                                sc_ver.k_scale,
-                                gw.norm_w,
-                                c.rms_norm_eps,
-                                hk,
-                                hv,
-                                dk,
-                                dv,
-                                @intCast(n_lanes),
-                                wk_bat,
-                                xrot_dt,
-                                s,
-                            );
-                            defer rec.deinit();
-                            x_rot_all = rec.x_rot;
-                            rec.x_rot = .{ .ctx = null };
+                            const use_no_root = groupGdnBatchCommitEnabled() and groupGdnNoRootEnabled() and
+                                n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and mlx.streamIsGpu(s);
                             const skip_gdn_lane_clones = greedy_only and groupGdnBatchCommitEnabled() and
                                 n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and mlx.streamIsGpu(s);
-                            caps_out[0].gdn_batch_lane = 0;
-                            caps_out[0].gdn_conv_inputs[gi] = rec.conv_input;
-                            rec.conv_input = .{ .ctx = null };
-                            caps_out[0].gdn_preworks[gi] = .{
-                                .k = rec.k,
-                                .v = rec.v,
-                                .gb = rec.gb,
-                            };
-                            rec.k = .{ .ctx = null };
-                            rec.v = .{ .ctx = null };
-                            rec.gb = .{ .ctx = null };
-                            caps_out[0].gdn_final_convs[gi] = rec.conv_out;
-                            rec.conv_out = .{ .ctx = null };
-                            caps_out[0].gdn_final_ssms[gi] = rec.state_out;
-                            rec.state_out = .{ .ctx = null };
-                            caps_out[0].gdn_root_ssms[gi] = rec.state_root;
-                            rec.state_root = .{ .ctx = null };
-                            if (!skip_gdn_lane_clones) {
-                                for (1..n_lanes) |k| {
-                                    caps_out[k].gdn_batch_lane = @intCast(k);
-                                    caps_out[k].gdn_conv_inputs[gi] = try cmm.cloneArr(caps_out[0].gdn_conv_inputs[gi]);
-                                    caps_out[k].gdn_preworks[gi] = .{
-                                        .k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].k),
-                                        .v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].v),
-                                        .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].gb),
-                                    };
-                                    caps_out[k].gdn_final_convs[gi] = try cmm.cloneArr(caps_out[0].gdn_final_convs[gi]);
-                                    caps_out[k].gdn_final_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_final_ssms[gi]);
-                                    caps_out[k].gdn_root_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi]);
+                            if (use_fuse_i8) {
+                                const st_mode: u8 = if (use_no_root) 2 else 3;
+                                var rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+                                    j_all,
+                                    pre_a.mixed,
+                                    gw.joined_ab.?.bf16,
+                                    conv_bat,
+                                    ssm_bat,
+                                    gw.conv1d_w,
+                                    a_log_use,
+                                    gw.dt_bias,
+                                    sc_ver.q_scale,
+                                    sc_ver.k_scale,
+                                    gw.norm_w,
+                                    c.rms_norm_eps,
+                                    hk,
+                                    hv,
+                                    dk,
+                                    dv,
+                                    @intCast(n_lanes),
+                                    wk_bat,
+                                    st_mode,
+                                    s,
+                                );
+                                defer rec.deinit();
+                                out_q_all = rec.out_q;
+                                rec.out_q = .{ .ctx = null };
+                                out_s_all = rec.out_s;
+                                rec.out_s = .{ .ctx = null };
+                                caps_out[0].gdn_batch_lane = 0;
+                                caps_out[0].gdn_no_root = use_no_root;
+                                caps_out[0].gdn_conv_inputs[gi] = rec.conv_input;
+                                rec.conv_input = .{ .ctx = null };
+                                caps_out[0].gdn_preworks[gi] = .{
+                                    .k = rec.k,
+                                    .v = rec.v,
+                                    .gb = rec.gb,
+                                };
+                                rec.k = .{ .ctx = null };
+                                rec.v = .{ .ctx = null };
+                                rec.gb = .{ .ctx = null };
+                                caps_out[0].gdn_final_convs[gi] = rec.conv_out;
+                                rec.conv_out = .{ .ctx = null };
+                                caps_out[0].gdn_final_ssms[gi] = rec.state_out;
+                                rec.state_out = .{ .ctx = null };
+                                if (use_no_root) {
+                                    caps_out[0].gdn_root_ssms[gi] = try cmm.cloneArr(ssm_bat);
+                                } else {
+                                    caps_out[0].gdn_root_ssms[gi] = rec.state_root;
+                                    rec.state_root = .{ .ctx = null };
+                                }
+                                if (!skip_gdn_lane_clones) {
+                                    for (1..n_lanes) |k| {
+                                        caps_out[k].gdn_batch_lane = @intCast(k);
+                                        caps_out[k].gdn_no_root = use_no_root;
+                                        caps_out[k].gdn_conv_inputs[gi] = try cmm.cloneArr(caps_out[0].gdn_conv_inputs[gi]);
+                                        caps_out[k].gdn_preworks[gi] = .{
+                                            .k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].k),
+                                            .v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].v),
+                                            .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].gb),
+                                        };
+                                        caps_out[k].gdn_final_convs[gi] = try cmm.cloneArr(caps_out[0].gdn_final_convs[gi]);
+                                        caps_out[k].gdn_final_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_final_ssms[gi]);
+                                        caps_out[k].gdn_root_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi]);
+                                    }
+                                }
+                            } else if (use_no_root) {
+                                var rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchWithFinalState(
+                                    j_all,
+                                    pre_a.mixed,
+                                    gw.joined_ab.?.bf16,
+                                    conv_bat,
+                                    ssm_bat,
+                                    gw.conv1d_w,
+                                    a_log_use,
+                                    gw.dt_bias,
+                                    sc_ver.q_scale,
+                                    sc_ver.k_scale,
+                                    gw.norm_w,
+                                    c.rms_norm_eps,
+                                    hk,
+                                    hv,
+                                    dk,
+                                    dv,
+                                    @intCast(n_lanes),
+                                    wk_bat,
+                                    xrot_dt,
+                                    s,
+                                );
+                                defer rec.deinit();
+                                x_rot_all = rec.x_rot;
+                                rec.x_rot = .{ .ctx = null };
+                                caps_out[0].gdn_batch_lane = 0;
+                                caps_out[0].gdn_no_root = true;
+                                caps_out[0].gdn_conv_inputs[gi] = rec.conv_input;
+                                rec.conv_input = .{ .ctx = null };
+                                caps_out[0].gdn_preworks[gi] = .{
+                                    .k = rec.k,
+                                    .v = rec.v,
+                                    .gb = rec.gb,
+                                };
+                                rec.k = .{ .ctx = null };
+                                rec.v = .{ .ctx = null };
+                                rec.gb = .{ .ctx = null };
+                                caps_out[0].gdn_final_convs[gi] = rec.conv_out;
+                                rec.conv_out = .{ .ctx = null };
+                                caps_out[0].gdn_final_ssms[gi] = rec.state_out;
+                                rec.state_out = .{ .ctx = null };
+                                caps_out[0].gdn_root_ssms[gi] = try cmm.cloneArr(ssm_bat);
+                                if (!skip_gdn_lane_clones) {
+                                    for (1..n_lanes) |k| {
+                                        caps_out[k].gdn_batch_lane = @intCast(k);
+                                        caps_out[k].gdn_no_root = true;
+                                        caps_out[k].gdn_conv_inputs[gi] = try cmm.cloneArr(caps_out[0].gdn_conv_inputs[gi]);
+                                        caps_out[k].gdn_preworks[gi] = .{
+                                            .k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].k),
+                                            .v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].v),
+                                            .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].gb),
+                                        };
+                                        caps_out[k].gdn_final_convs[gi] = try cmm.cloneArr(caps_out[0].gdn_final_convs[gi]);
+                                        caps_out[k].gdn_final_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_final_ssms[gi]);
+                                        caps_out[k].gdn_root_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi]);
+                                    }
+                                }
+                            } else {
+                                var rec = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchWithRootAndFinalState(
+                                    j_all,
+                                    pre_a.mixed,
+                                    gw.joined_ab.?.bf16,
+                                    conv_bat,
+                                    ssm_bat,
+                                    gw.conv1d_w,
+                                    a_log_use,
+                                    gw.dt_bias,
+                                    sc_ver.q_scale,
+                                    sc_ver.k_scale,
+                                    gw.norm_w,
+                                    c.rms_norm_eps,
+                                    hk,
+                                    hv,
+                                    dk,
+                                    dv,
+                                    @intCast(n_lanes),
+                                    wk_bat,
+                                    xrot_dt,
+                                    s,
+                                );
+                                defer rec.deinit();
+                                x_rot_all = rec.x_rot;
+                                rec.x_rot = .{ .ctx = null };
+                                caps_out[0].gdn_batch_lane = 0;
+                                caps_out[0].gdn_conv_inputs[gi] = rec.conv_input;
+                                rec.conv_input = .{ .ctx = null };
+                                caps_out[0].gdn_preworks[gi] = .{
+                                    .k = rec.k,
+                                    .v = rec.v,
+                                    .gb = rec.gb,
+                                };
+                                rec.k = .{ .ctx = null };
+                                rec.v = .{ .ctx = null };
+                                rec.gb = .{ .ctx = null };
+                                caps_out[0].gdn_final_convs[gi] = rec.conv_out;
+                                rec.conv_out = .{ .ctx = null };
+                                caps_out[0].gdn_final_ssms[gi] = rec.state_out;
+                                rec.state_out = .{ .ctx = null };
+                                caps_out[0].gdn_root_ssms[gi] = rec.state_root;
+                                rec.state_root = .{ .ctx = null };
+                                if (!skip_gdn_lane_clones) {
+                                    for (1..n_lanes) |k| {
+                                        caps_out[k].gdn_batch_lane = @intCast(k);
+                                        caps_out[k].gdn_conv_inputs[gi] = try cmm.cloneArr(caps_out[0].gdn_conv_inputs[gi]);
+                                        caps_out[k].gdn_preworks[gi] = .{
+                                            .k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].k),
+                                            .v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].v),
+                                            .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].gb),
+                                        };
+                                        caps_out[k].gdn_final_convs[gi] = try cmm.cloneArr(caps_out[0].gdn_final_convs[gi]);
+                                        caps_out[k].gdn_final_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_final_ssms[gi]);
+                                        caps_out[k].gdn_root_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi]);
+                                    }
                                 }
                             }
                         } else {
@@ -9415,7 +9585,13 @@ pub fn trunkVerifyForwardGroup(
                             };
                         }
                     }
-                    const g_out_2d = try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
+                    const g_out_2d = if (out_q_all.ctx != null) blk_gi8: {
+                        const hw_out = &gw.out_proj.hint8;
+                        if (!g_group_gdn_fuse_i8_logged.swap(true, .monotonic)) {
+                            log.info("[qwen4_hint8] engaged fused I8-B256F GDN verify epilogue -> gemmI8Block (B={d}, W={d}, M={d})\n", .{ n_lanes, wk_bat, m_c });
+                        }
+                        break :blk_gi8 try tnx.gemmI8Block(out_q_all, hw_out.q, out_s_all, hw_out.s, out_blk_cfg.?, .bfloat16, s);
+                    } else try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(g_out_2d);
                     var g_out3 = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(g_out3);
@@ -9476,7 +9652,13 @@ pub fn trunkVerifyForwardGroup(
 
                     const x_rot_all = try concatList(x_rot_parts[0..n_lanes], 0, s);
                     defer _ = mlx.mlx_array_free(x_rot_all);
-                    const g_out_2d = try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
+                    const g_out_2d = if (out_q_all.ctx != null) blk_gi8: {
+                        const hw_out = &gw.out_proj.hint8;
+                        if (!g_group_gdn_fuse_i8_logged.swap(true, .monotonic)) {
+                            log.info("[qwen4_hint8] engaged fused I8-B256F GDN verify epilogue -> gemmI8Block (B={d}, W={d}, M={d})\n", .{ n_lanes, wk_bat, m_c });
+                        }
+                        break :blk_gi8 try tnx.gemmI8Block(out_q_all, hw_out.q, out_s_all, hw_out.s, out_blk_cfg.?, .bfloat16, s);
+                    } else try matmulPreRotatedChunked2d(x_rot_all, &gw.out_proj, m_c, .bfloat16, s);
                     defer _ = mlx.mlx_array_free(g_out_2d);
                     var g_out3 = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(g_out3);
@@ -12292,6 +12474,7 @@ pub fn draftStepGroup(
             lane_path_lens_i32[0..n_lanes],
             all_full_accept,
             all_root_accept,
+            caps[0].gdn_no_root,
             caps[0].gdn_final_convs[0..n_lin],
             caps[0].gdn_final_ssms[0..n_lin],
             caps[0].gdn_root_ssms[0..n_lin],
@@ -12305,7 +12488,7 @@ pub fn draftStepGroup(
         for (0..n_lin) |gi_c| {
             if (caps[0].gdn_final_convs[gi_c].ctx != null) bat_fin_convs[gi_c] = try cmm.cloneArr(caps[0].gdn_final_convs[gi_c]);
             if (caps[0].gdn_final_ssms[gi_c].ctx != null) bat_fin_ssms[gi_c] = try cmm.cloneArr(caps[0].gdn_final_ssms[gi_c]);
-            if (caps[0].gdn_root_ssms[gi_c].ctx != null) bat_root_ssms[gi_c] = try cmm.cloneArr(caps[0].gdn_root_ssms[gi_c]);
+            if (!caps[0].gdn_no_root and caps[0].gdn_root_ssms[gi_c].ctx != null) bat_root_ssms[gi_c] = try cmm.cloneArr(caps[0].gdn_root_ssms[gi_c]);
             if (caps[0].gdn_conv_inputs[gi_c].ctx != null) bat_conv_ins[gi_c] = try cmm.cloneArr(caps[0].gdn_conv_inputs[gi_c]);
         }
     }
@@ -12863,6 +13046,7 @@ fn commitGroupGdnBatched(
     path_lens: []const i32,
     all_full_accept: bool,
     all_root_accept: bool,
+    no_root: bool,
     fin_convs: []const Array,
     fin_ssms: []const Array,
     root_ssms: []const Array,
@@ -12873,6 +13057,9 @@ fn commitGroupGdnBatched(
 ) !void {
     if (!g_group_gdn_batch_commit_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] engaged 1-dispatch batched GDN commit + 100%% bat-cache (B={d})\n", .{n_lanes});
+    }
+    if (no_root and !g_group_gdn_no_root_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged no-state_root batched GDN verify/commit (B={d})\n", .{n_lanes});
     }
     const c = m.config;
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -12890,7 +13077,7 @@ fn commitGroupGdnBatched(
 
     var pl_arr: Array = .{ .ctx = null };
     defer cmm.freeArr(&pl_arr);
-    if (!all_full_accept and !all_root_accept) {
+    if (!all_full_accept and (no_root or !all_root_accept)) {
         pl_arr = mlx.mlx_array_new_data(path_lens.ptr, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
     }
 
@@ -12910,7 +13097,7 @@ fn commitGroupGdnBatched(
         if (all_full_accept) {
             next_conv_bat = try cmm.cloneArr(fin_convs[gi]);
             next_ssm_bat = try cmm.cloneArr(fin_ssms[gi]);
-        } else if (all_root_accept) {
+        } else if (all_root_accept and !no_root) {
             const ci_sh = mlx.getShape(conv_inputs[gi]);
             var sl = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(sl);
@@ -12920,20 +13107,36 @@ fn commitGroupGdnBatched(
             _ = mlx.mlx_array_free(sl);
             next_ssm_bat = try cmm.cloneArr(root_ssms[gi]);
         } else {
-            var res = try tnx.qwen4.epilogue.gdnCommitBatch(
-                root_ssms[gi],
-                fin_ssms[gi],
-                preworks[gi].k,
-                preworks[gi].v,
-                preworks[gi].gb,
-                conv_inputs[gi],
-                pl_arr,
-                hk,
-                hv,
-                dk,
-                dv,
-                s,
-            );
+            var res = if (no_root)
+                try tnx.qwen4.epilogue.gdnCommitBatchFromIn(
+                    root_ssms[gi],
+                    fin_ssms[gi],
+                    preworks[gi].k,
+                    preworks[gi].v,
+                    preworks[gi].gb,
+                    conv_inputs[gi],
+                    pl_arr,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    s,
+                )
+            else
+                try tnx.qwen4.epilogue.gdnCommitBatch(
+                    root_ssms[gi],
+                    fin_ssms[gi],
+                    preworks[gi].k,
+                    preworks[gi].v,
+                    preworks[gi].gb,
+                    conv_inputs[gi],
+                    pl_arr,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    s,
+                );
             next_conv_bat = res.next_conv;
             next_ssm_bat = res.next_state;
             res.next_conv = .{ .ctx = null };
@@ -13201,6 +13404,7 @@ pub fn draftFinishGroup(
                 path_lens_i32[0..n_lanes],
                 all_full_accept,
                 all_root_accept,
+                cap0.gdn_no_root,
                 cap0.gdn_final_convs[0..n_lin],
                 cap0.gdn_final_ssms[0..n_lin],
                 cap0.gdn_root_ssms[0..n_lin],
@@ -13214,7 +13418,7 @@ pub fn draftFinishGroup(
             for (0..n_lin) |gi_c| {
                 if (cap0.gdn_final_convs[gi_c].ctx != null) bat_fin_convs[gi_c] = try cmm.cloneArr(cap0.gdn_final_convs[gi_c]);
                 if (cap0.gdn_final_ssms[gi_c].ctx != null) bat_fin_ssms[gi_c] = try cmm.cloneArr(cap0.gdn_final_ssms[gi_c]);
-                if (cap0.gdn_root_ssms[gi_c].ctx != null) bat_root_ssms[gi_c] = try cmm.cloneArr(cap0.gdn_root_ssms[gi_c]);
+                if (!cap0.gdn_no_root and cap0.gdn_root_ssms[gi_c].ctx != null) bat_root_ssms[gi_c] = try cmm.cloneArr(cap0.gdn_root_ssms[gi_c]);
                 if (cap0.gdn_conv_inputs[gi_c].ctx != null) bat_conv_ins[gi_c] = try cmm.cloneArr(cap0.gdn_conv_inputs[gi_c]);
             }
         }
@@ -16432,6 +16636,8 @@ test "mtp: wave5c env flags default false and respect =0/=1 overrides" {
     const entries = [_]FlagEntry{
         .{ .flag = &g_sampled_fast_verify_flag, .name = "MLX_SERVE_QWEN4_SAMPLED_FAST_VERIFY", .func = &sampledFastVerifyEnabled },
         .{ .flag = &g_group_gdn_batcache_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_BATCACHE", .func = &groupGdnBatCacheEnabled },
+        .{ .flag = &g_group_gdn_no_root_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_NO_ROOT", .func = &groupGdnNoRootEnabled },
+        .{ .flag = &g_group_gdn_fuse_i8_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_FUSE_I8", .func = &groupGdnFuseI8Enabled },
         .{ .flag = &g_group_ple_fused_flag, .name = "MLX_SERVE_QWEN4_GROUP_PLE_FUSED", .func = &groupPleFusedEnabled },
     };
     for (entries) |ent| {
