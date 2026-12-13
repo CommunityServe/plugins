@@ -77,7 +77,7 @@ var g_card_true_mass_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(de
 var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=default, else 1..64
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
-var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -488,10 +488,22 @@ pub fn df2SkipNospecCtxEnabled() bool {
     return envFlagEnabled(&g_df2_skip_nospec_ctx_flag, "MLX_SERVE_QWEN4_DF2_SKIP_NOSPEC_CTX");
 }
 
-/// `MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1`: a greedy tree round queues the next round's drafter work on the GPU behind its
-/// verify (`draft_overlap.zig`). Off by default.
+/// The served DFlash2 overlap when `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` is unset: on, accepted by the standard cell on
+/// M5 Ultra (greedy decode +3.16%, the same text on p01/p14/p21; card unchanged).
+pub const default_dflash2_overlap: bool = true;
+
+/// `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` (unset: `default_dflash2_overlap`; `0` turns it off, `1` on): a greedy tree round
+/// queues the next round's drafter work on the GPU behind its verify (`draft_overlap.zig`).
 pub fn overlapEnabled() bool {
-    return envFlagEnabled(&g_overlap_flag, "MLX_SERVE_QWEN4_DFLASH2_OVERLAP");
+    const cached = g_overlap_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_OVERLAP")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (val.len == 0) break :blk default_dflash2_overlap;
+        break :blk val[0] == '1';
+    } else default_dflash2_overlap;
+    g_overlap_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
 }
 
 pub fn setOverlapOverrideForTest(mode: u8) u8 {
@@ -9619,6 +9631,39 @@ test "gpu-q4h8: dflash2 card Q2 top-32 sampled draft validity" {
         const tok_i = toks1[0][di];
         try testing.expect(tok_i < vocab_u);
         try testing.expect(p1[di * vocab_u + tok_i] > 0.0);
+    }
+}
+
+test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const name = "MLX_SERVE_QWEN4_DFLASH2_OVERLAP";
+    const prev_flag = g_overlap_flag.swap(0, .monotonic);
+    defer _ = g_overlap_flag.swap(prev_flag, .monotonic);
+    const prev_env: ?[:0]u8 = if (std.c.getenv(name)) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+    defer {
+        if (prev_env) |v| {
+            _ = env.setenv(name, v.ptr, 1);
+            testing.allocator.free(v);
+        } else _ = env.unsetenv(name);
+    }
+
+    const cases = [_]struct { val: ?[*:0]const u8, on: bool }{
+        .{ .val = null, .on = true },
+        .{ .val = "", .on = true },
+        .{ .val = "0", .on = false },
+        .{ .val = "1", .on = true },
+    };
+    for (cases) |c| {
+        if (c.val) |v| _ = env.setenv(name, v, 1) else _ = env.unsetenv(name);
+        g_overlap_flag.store(0, .monotonic);
+        try testing.expectEqual(c.on, overlapEnabled());
+        // The ring grows to the window plus the padded-write gap exactly while the overlap is on.
+        var st: Dflash2State = undefined;
+        st.sliding_window = 2048;
+        try testing.expectEqual(@as(usize, 2048) + (if (c.on) overlap_pad_rows else 0), st.capLimit());
     }
 }
 

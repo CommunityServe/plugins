@@ -1,5 +1,6 @@
-//! The DFlash2 overlap (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1`): a greedy tree round queues the next round's drafter
-//! work on the GPU behind its own verify, so the GPU runs the drafter while the host reads the verify and commits.
+//! The DFlash2 overlap (on by default; `MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0` turns it off): a greedy tree round queues
+//! the next round's drafter work on the GPU behind its own verify, so the GPU runs the drafter while the host reads the
+//! verify and commits.
 //!
 //! The one owner of the round order it adds. In `mtp.draftStep`:
 //!   1. build the verify (as before);
@@ -634,7 +635,7 @@ pub fn arm(
     if (q_len > 8 and !dflash2.naxAttnEnabled()) return null;
     if (p_rows > @min(target_w, max_rows)) return null;
     if (!g_engaged_logged.swap(true, .monotonic)) {
-        log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=1)\n", .{});
+        log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off)\n", .{});
     }
     return .{
         .p_rows = p_rows,
