@@ -1062,6 +1062,30 @@ fn sharedSwfusEnabled() bool {
 var g_moe_megafuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=5-disp(default), 2=off(0), 3=4-disp(2)
 var g_moe_megafuse_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_megafuse2_logged: std.atomic.Value(bool) = .init(false);
+var g_solo_moe_megafuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on(mode1/5-disp), 3=on(mode2/4-disp)
+var g_solo_moe_megafuse_logged: std.atomic.Value(bool) = .init(false);
+
+/// Opt-in B=1 solo MoE mega-fusion bypass over `MOE_GROUPED` for `m <= 8` (`MLX_SERVE_QWEN4_SOLO_MOE_MEGAFUSE`):
+///   `0` = off (default; preserve `MOE_GROUPED` / `MOE_GROUP_MIN_M` cutoff),
+///   `1` = bypass `MOE_GROUPED` when `!cmm.inMultiStreamGroup() and m <= 8` (5-dispatch megafuse, or `moeMegafuseMode()` if set),
+///   `2` = bypass `MOE_GROUPED` when `!cmm.inMultiStreamGroup() and m <= 8` and force 4-dispatch `MEGAFUSE2` mode.
+pub fn soloMoeMegafuseMode() u8 {
+    const cached = g_solo_moe_megafuse_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_MOE_MEGAFUSE")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, sp, "2")) break :blk 2;
+        if (std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true")) break :blk 1;
+        break :blk 0;
+    } else 0;
+    g_solo_moe_megafuse_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+/// Test-only override for `g_solo_moe_megafuse_flag` (`0`=unset, `1`=off, `2`=mode1, `3`=mode2); returns previous raw state.
+pub fn setSoloMoeMegafuseOverrideForTest(val: u8) u8 {
+    return g_solo_moe_megafuse_flag.swap(val, .monotonic);
+}
 
 /// Returns MoE megafuse mode from `MLX_SERVE_QWEN4_MOE_MEGAFUSE`:
 ///   0 = off ("0"), 1 = 5-dispatch (default / "1"), 2 = 4-dispatch ("2").
@@ -3236,9 +3260,11 @@ fn forwardAtLayer(
         try mlx.check(mlx.mlx_reshape(&x_2d, x, &[_]c_int{ m, k }, 2, s));
     }
 
+    const solo_mf_mode = soloMoeMegafuseMode();
+    const solo_mf_active = solo_mf_mode != 0 and !cmm.inMultiStreamGroup() and m <= 8;
     const h4l_megafuse_ok = mlx.streamIsGpu(s) and !hessian.isActive() and
         x.ctx != null and
-        m >= 1 and m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
+        m >= 1 and m <= tnx.hint8_gemv.max_m and (solo_mf_active or !groupedMoeEnabled() or m < groupedMinM()) and
         !w8a8MoeDecodeEnabled() and !moeM2FusEnabled() and
         x_rot_opt == null and x_dt == .bfloat16 and
         mw.routed == .hint4l and !(h4lI8CacheDecodeEnabled() and mw.routed.hint4l.cache != null) and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
@@ -3251,7 +3277,7 @@ fn forwardAtLayer(
     //   1. moeRotRouterTopKGate                      (rotates X + router GEMV + shared_expert_gate dot + softmax + topk)
     //   2. moeGemvHint4lB256WithShared               (routed Stage-1 + shared gate_up -> [M*topk + M, 2*inter])
     //   3. moeGemvHint4lStage2SwigluRotInlineShared  (SwiGLU + FWHT256 + routed Stage-2 wsum + shared down * sigmoid(gate))
-    if (moeMegafuse3Enabled() and h4l_megafuse_ok and inter == 512 and topk == 8 and e <= 256) {
+    if (moeMegafuse3Enabled() and !(solo_mf_active and solo_mf_mode == 2) and h4l_megafuse_ok and inter == 512 and topk == 8 and e <= 256) {
         const h4 = &mw.routed.hint4l;
         const sgu = &mw.shared_gate_up.?.hint8;
         const sdn = &mw.shared_down.hint8;
@@ -3291,9 +3317,16 @@ fn forwardAtLayer(
     //     4. moeGemvHint4lStage2WeightedSumInlineShared (routed Stage-2 wsum + shared down * sigmoid(gate))
     //   mode=1 (5-dispatch, default):
     //     1. moeRotRouterGate -> 2. routeTopK -> 3. moeGemvHint4lB256WithShared -> 4. swigluRotHint8 -> 5. moeGemvHint4lStage2WeightedSumInlineShared
-    const mf_mode = moeMegafuseMode();
+    const base_mf_mode = moeMegafuseMode();
+    const mf_mode: u8 = if (solo_mf_active)
+        (if (solo_mf_mode == 2) 2 else if (base_mf_mode != 0) base_mf_mode else 1)
+    else
+        base_mf_mode;
     if (mf_mode != 0 and h4l_megafuse_ok)
     {
+        if (solo_mf_active and groupedMoeEnabled() and m >= groupedMinM() and !g_solo_moe_megafuse_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged B=1 solo MoE mega-fusion bypass over MOE_GROUPED (mode={d}, M={d}, E={d}, topk={d}, I={d})\n", .{ mf_mode, m, e, topk, inter });
+        }
         const h4 = &mw.routed.hint4l;
         const sgu = &mw.shared_gate_up.?.hint8;
         const sdn = &mw.shared_down.hint8;

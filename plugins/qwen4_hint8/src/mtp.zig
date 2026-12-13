@@ -219,6 +219,8 @@ var g_lazy_draft_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 
 var g_gemv_fuse_rot_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_mtp_hint8_to_q4_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_qsa_fuse_dec_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_qsa_solo_multiq_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_qsa_solo_multiq_logged: std.atomic.Value(bool) = .init(false);
 var g_qsa_verify_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_dense_sdpa_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_dense_sdpa_batch_logged: std.atomic.Value(bool) = .init(false);
@@ -540,6 +542,19 @@ fn qsaFuseDecEnabled() bool {
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_FUSE_DEC")) |v| v[0] == '1' else false;
     g_qsa_fuse_dec_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Opt-in B=1 solo Multi-Q KV-shared tree QSA SDPA (`MLX_SERVE_QWEN4_QSA_SOLO_MULTIQ=1`, default OFF):
+/// routes `B=1` `seq_len=2..8` sparse tree SDPA through `tnx.qsa.qsaGatherSdpaTreeBatch` (`QSA_KERNEL=37` for `seq_len=2..5` when `TNX_QSA_TREE_MULTIQ=2`).
+pub fn qsaSoloMultiqEnabled() bool {
+    const cached = g_qsa_solo_multiq_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SOLO_MULTIQ")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_qsa_solo_multiq_flag.store(if (on) 2 else 1, .monotonic);
     return on;
 }
 
@@ -6156,7 +6171,41 @@ fn trunkFullAttnVerifyLayer(
         const nb_hist = @divTrunc(hist_len, ratio);
         const nb_tot = @divTrunc(hist_len + tree.max_depth + 1, ratio);
         const nb_blk_limit: c_int = if (nb_tot > nb_hist) nb_tot else 0;
-        attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, k_rope_owned, v_t_owned, qsa_blocks, anc_arr, hist_len, ratio, attn_scale, nb_blk_limit, s);
+        const kb_blk: c_int = if (mlx.mlx_array_ndim(qsa_blocks) == 3) mlx.getShape(qsa_blocks)[2] else 0;
+        const use_solo_multiq = qsaSoloMultiqEnabled() and
+            !cmm.inMultiStreamGroup() and
+            tnx.qsa.qsaTreeMultiQMode() == 2 and
+            mlx.streamIsGpu(s) and
+            batch == 1 and
+            seq_len >= 2 and seq_len <= 8 and
+            hd == 256 and
+            h_count == kv_h * 8 and
+            ratio >= 4 and ratio <= 8 and
+            kb_blk > 0 and kb_blk <= 512 and
+            anc_arr.ctx != null and
+            mlx.mlx_array_dtype(q_rope) == .bfloat16 and
+            mlx.mlx_array_dtype(k_rope_owned) == .bfloat16 and
+            mlx.mlx_array_dtype(v_t_owned) == .bfloat16 and
+            (hist_len == 0 or (has_hist and mlx.mlx_array_dtype(hist_k_opt.?) == .bfloat16 and mlx.mlx_array_dtype(hist_v_opt.?) == .bfloat16));
+        if (use_solo_multiq) {
+            if (!g_qsa_solo_multiq_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged B=1 solo Multi-Q QSA tree SDPA via qsaGatherSdpaTreeBatch (seq_len={d}, kb={d}, hist_len={d}, multiq={d})\n", .{ seq_len, kb_blk, hist_len, tnx.qsa.qsaTreeMultiQMode() });
+            }
+            const tr_lanes = [_]tnx.qsa.QsaTreeBatchLane{.{
+                .row_off = 0,
+                .q_len = seq_len,
+                .hist_k = hist_k_opt,
+                .hist_v = hist_v_opt,
+                .kv_cap = if (has_hist) @intCast(kv_view.capacity) else 0,
+                .p0 = hist_len,
+                .kb = kb_blk,
+                .nb_blk_limit = nb_blk_limit,
+                .tree_mode = true,
+            }};
+            attn_out = try tnx.qsa.qsaGatherSdpaTreeBatch(q_rope, k_rope_owned, v_t_owned, qsa_blocks, anc_arr, &tr_lanes, ratio, attn_scale, s);
+        } else {
+            attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, k_rope_owned, v_t_owned, qsa_blocks, anc_arr, hist_len, ratio, attn_scale, nb_blk_limit, s);
+        }
     } else {
         const full_k = try concatSeq(hist_k_opt orelse .{ .ctx = null }, k_rope_owned, 2, s);
         defer _ = mlx.mlx_array_free(full_k);

@@ -85,6 +85,7 @@ var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=def
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
+var g_overlap_1chain_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -534,6 +535,24 @@ pub fn overlapEnabled() bool {
 
 pub fn setOverlapOverrideForTest(mode: u8) u8 {
     return g_overlap_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in 1-chain overlap context KV (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
+/// runs `contextKvRows` once at `M = p_rows` instead of `n_chains` (`1..p_rows`) separate chains in `draft_overlap.paddedContextRows`.
+/// Deterministic across repeated runs (fixed `p_rows` per step); may differ by <=1 ULP vs serial `M = L` due to MLX Q4 kernel selection.
+pub fn overlap1ChainEnabled() bool {
+    const cached = g_overlap_1chain_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
+    } else false;
+    g_overlap_1chain_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setOverlap1ChainOverrideForTest(mode: u8) u8 {
+    return g_overlap_1chain_flag.swap(mode, .monotonic);
 }
 
 /// Test seam: the cached `layerShift()` (127 = read the environment again).

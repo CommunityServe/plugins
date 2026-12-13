@@ -19,6 +19,9 @@ const gpa = std.heap.c_allocator;
 
 var g_warm_pool_caps_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_batch_cb_limits_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_solo_cb_limits_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_batch_cb_ops: std.atomic.Value(i32) = .init(0); // 0=unset, >0=cached ops target
+var g_batch_cb_mb: std.atomic.Value(i32) = .init(0); // 0=unset, >0=cached MB target
 
 pub fn warmPoolCapsEnabled() bool {
     const cached = g_warm_pool_caps_flag.load(.monotonic);
@@ -34,6 +37,45 @@ pub fn batchCbLimitsEnabled() bool {
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_LIMITS")) |v| v[0] == '1' else false;
     g_batch_cb_limits_flag.store(if (on) 2 else 1, .monotonic);
     return on;
+}
+
+/// Opt-in B=1 solo speculative decode CB limit lift (`MLX_SERVE_QWEN4_SOLO_CB_LIMITS=1`, default OFF):
+/// keeps `BufferSplit` (`batchCbTargetOps()` / `batchCbTargetMb()`) active across B=1 `draftStep` / `draftVerify`.
+pub fn soloCbLimitsEnabled() bool {
+    const cached = g_solo_cb_limits_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_CB_LIMITS")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_solo_cb_limits_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Configurable CB split op threshold (`MLX_SERVE_QWEN4_BATCH_CB_OPS`, default `250`).
+pub fn batchCbTargetOps() i32 {
+    const cached = g_batch_cb_ops.load(.monotonic);
+    if (cached > 0) return cached;
+    const val: i32 = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_OPS")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(i32, sp, 10) catch batch_cb_default_ops;
+        break :blk if (parsed > 0) parsed else batch_cb_default_ops;
+    } else batch_cb_default_ops;
+    g_batch_cb_ops.store(val, .monotonic);
+    return val;
+}
+
+/// Configurable CB split MB threshold (`MLX_SERVE_QWEN4_BATCH_CB_MB`, default `512`).
+pub fn batchCbTargetMb() i32 {
+    const cached = g_batch_cb_mb.load(.monotonic);
+    if (cached > 0) return cached;
+    const val: i32 = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_MB")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(i32, sp, 10) catch batch_cb_default_mb;
+        break :blk if (parsed > 0) parsed else batch_cb_default_mb;
+    } else batch_cb_default_mb;
+    g_batch_cb_mb.store(val, .monotonic);
+    return val;
 }
 
 /// Pure sizing for a live batched recurrent group's MLX buffer pool (`#1757`):
@@ -166,8 +208,8 @@ const has_host_cb_limits = @hasDecl(kit, "abi") and
     @hasDecl(kit.abi.host, "HostGpu") and
     @hasField(kit.abi.host.HostGpu, "command_buffer_limits");
 
-const batch_cb_target_ops: i32 = 250;
-const batch_cb_target_mb: i32 = 512;
+const batch_cb_default_ops: i32 = 250;
+const batch_cb_default_mb: i32 = 512;
 
 /// Comptime-guarded command-buffer split coordinator: uses `kit.host.BufferSplit` (or `HostGpu.command_buffer_limits`)
 /// when present in kit `26.12.3+`, and compiles to a clean no-op on kit `26.11.4`.
@@ -179,17 +221,23 @@ const BatchCbLimits = if (has_kit_buffer_split) struct {
             if (ctx.size < @offsetOf(abi.LoadCtx, "host") + @sizeOf(@FieldType(abi.LoadCtx, "host"))) break :blk_h null;
             break :blk_h ctx.host;
         } else null;
-        var sp = kit.host.BufferSplit.of(raw_host, batch_cb_target_mb);
+        var sp = kit.host.BufferSplit.of(raw_host, batchCbTargetMb());
         if (@hasField(kit.host.BufferSplit, "target_ops")) {
-            sp.target_ops = batch_cb_target_ops;
+            sp.target_ops = batchCbTargetOps();
         }
         return .{ .split = sp };
     }
 
     fn follow(self: *@This(), lift: bool) void {
-        if (!batchCbLimitsEnabled()) return;
-        if (@hasField(kit.host.BufferSplit, "target_ops")) {
-            self.split.target_ops = if (lift) batch_cb_target_ops else 0;
+        if (lift) {
+            if (@hasField(kit.host.BufferSplit, "target_mb")) {
+                self.split.target_mb = batchCbTargetMb();
+            }
+            if (@hasField(kit.host.BufferSplit, "target_ops")) {
+                self.split.target_ops = batchCbTargetOps();
+            }
+        } else if (@hasField(kit.host.BufferSplit, "target_ops")) {
+            self.split.target_ops = 0;
         }
         self.split.follow(lift);
     }
@@ -221,7 +269,6 @@ const BatchCbLimits = if (has_kit_buffer_split) struct {
     }
 
     fn follow(self: *@This(), lift: bool) void {
-        if (!batchCbLimitsEnabled()) return;
         self.apply(lift);
     }
 
@@ -238,8 +285,8 @@ const BatchCbLimits = if (has_kit_buffer_split) struct {
             self.base_ops = ops_now;
             self.base_mb = mb_now;
         }
-        const ops = if (lift) @max(self.base_ops, batch_cb_target_ops) else self.base_ops;
-        const mb = if (lift) @max(self.base_mb, batch_cb_target_mb) else self.base_mb;
+        const ops = if (lift) @max(self.base_ops, batchCbTargetOps()) else self.base_ops;
+        const mb = if (lift) @max(self.base_mb, batchCbTargetMb()) else self.base_mb;
         const is_restore = ops == self.base_ops and mb == self.base_mb;
         if (self.active_mb == 0 and is_restore) return;
         if (self.active_mb == mb and self.active_ops == ops) return;
@@ -490,7 +537,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         }
         if (n_slots > 1) {
             sv.maybeRaiseWarmPoolCap(n_slots);
-            sv.cb_limits.follow(true);
+            sv.cb_limits.follow(batchCbLimitsEnabled());
             var slots_buf: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
             var mtp_buf: [mtp_mod.max_group_lanes]?*mtp_mod.MtpSlotState = undefined;
             const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
@@ -562,7 +609,7 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         }
     }
     sv.maybeRaiseWarmPoolCap(nu);
-    sv.cb_limits.follow(true);
+    sv.cb_limits.follow(batchCbLimitsEnabled());
     const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
     const slots = gpa.alloc(*model_mod.SlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     defer gpa.free(slots);
@@ -598,7 +645,7 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
 
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    sv.cb_limits.follow(false);
+    sv.cb_limits.follow(soloCbLimitsEnabled());
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
@@ -618,7 +665,7 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
 
 pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    sv.cb_limits.follow(false);
+    sv.cb_limits.follow(soloCbLimitsEnabled());
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
@@ -679,9 +726,9 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
     const nu: usize = @intCast(n);
     if (nu >= 2) {
         sv.maybeRaiseWarmPoolCap(nu);
-        sv.cb_limits.follow(true);
+        sv.cb_limits.follow(batchCbLimitsEnabled());
     } else {
-        sv.cb_limits.follow(false);
+        sv.cb_limits.follow(soloCbLimitsEnabled());
     }
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
@@ -715,9 +762,9 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
     const nu: usize = @intCast(n);
     if (nu >= 2) {
         sv.maybeRaiseWarmPoolCap(nu);
-        sv.cb_limits.follow(true);
+        sv.cb_limits.follow(batchCbLimitsEnabled());
     } else {
-        sv.cb_limits.follow(false);
+        sv.cb_limits.follow(soloCbLimitsEnabled());
     }
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
@@ -773,6 +820,18 @@ test "serve: Wave 12B warmPoolCaps and batchCbLimits default OFF and ssmGroupPoo
     if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_LIMITS") == null) {
         g_batch_cb_limits_flag.store(0, .monotonic);
         try std.testing.expect(!batchCbLimitsEnabled());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_CB_LIMITS") == null) {
+        g_solo_cb_limits_flag.store(0, .monotonic);
+        try std.testing.expect(!soloCbLimitsEnabled());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_OPS") == null) {
+        g_batch_cb_ops.store(0, .monotonic);
+        try std.testing.expectEqual(@as(i32, 250), batchCbTargetOps());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_MB") == null) {
+        g_batch_cb_mb.store(0, .monotonic);
+        try std.testing.expectEqual(@as(i32, 512), batchCbTargetMb());
     }
     const gb: u64 = 1 << 30;
     // 1 GiB SSM * 8 + 2 GiB = 10 GiB < 512 GiB / 4 (128 GiB)
