@@ -1163,6 +1163,7 @@ pub fn forwardBatchedDecode(
                     conv_ok = false;
                     ssm_ok = false;
                 }
+                _ = sc.bat_epoch.fetchAdd(1, .acq_rel);
                 old_conv = entry.conv_bat;
                 if (conv_ok) {
                     entry.conv_bat = cloned_conv;
@@ -1191,6 +1192,8 @@ pub fn forwardBatchedDecode(
             // Non-null only when the epoch check rejected the fill (otherwise ownership moved into `entry`).
             cmm.freeArr(&cloned_conv);
             cmm.freeArr(&cloned_ssm);
+        } else {
+            sc.invalidateBatLayer(layer);
         }
         if (!g_gdn_bat_1disp_logged.swap(true, .monotonic)) {
             kit.log.info("[qwen4_hint8] engaged gdnDecodeBatchSingleDispatch in forwardBatchedDecode (B={d})\n", .{b_cnt});

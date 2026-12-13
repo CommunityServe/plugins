@@ -383,6 +383,9 @@ fn smallMNaxEnabled() bool {
 
 var g_smallm_nax_min_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 1..32
 var g_prerot_w8a16_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), 1..32=min M
+var g_prerot_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), >=1=min M
+var g_prerot_nax_logged: std.atomic.Value(bool) = .init(false);
+var g_smallm_blk_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..4=preset
 
 /// Minimum M for single-launch W8A16 B256F pre-rotated HW NAX path (`MLX_SERVE_QWEN4_PREROT_W8A16_MIN_M`, default 0 = off).
 pub fn preRotW8a16MinM() c_int {
@@ -396,6 +399,96 @@ pub fn preRotW8a16MinM() c_int {
     } else 0;
     g_prerot_w8a16_min_m.store(val, .monotonic);
     return val;
+}
+
+/// Minimum M for pre-rotated NAX W8A8 GEMM (`MLX_SERVE_QWEN4_PREROT_NAX_MIN_M`, default 0 = off).
+pub fn preRotNaxMinM() c_int {
+    const cached = g_prerot_nax_min_m.load(.monotonic);
+    if (cached >= 0) return cached;
+    const val: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_PREROT_NAX_MIN_M")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseInt(c_int, sp, 10) catch break :blk 0;
+        if (parsed < 1) break :blk 0;
+        break :blk parsed;
+    } else 0;
+    g_prerot_nax_min_m.store(val, .monotonic);
+    return val;
+}
+
+/// Small-M (`M=16..128`) Qwen4 NAX block-fold tile preset (`MLX_SERVE_QWEN4_SMALLM_BLK_TILE`, default 0 = off, 1..4 = preset).
+pub fn smallMBlockTileMode() u8 {
+    const cached = g_smallm_blk_tile_mode.load(.monotonic);
+    if (cached != 255) return cached;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_SMALLM_BLK_TILE")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (sp.len == 1 and sp[0] >= '1' and sp[0] <= '4') break :blk sp[0] - '0';
+        break :blk 0;
+    } else 0;
+    g_smallm_blk_tile_mode.store(mode, .monotonic);
+    return mode;
+}
+
+fn blockConfigForHint8(fmt: Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
+    const tile_mode = if (cmm.inMultiStreamGroup()) smallMBlockTileMode() else 0;
+    if (tile_mode > 0) {
+        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
+    }
+    return tnx.blockConfigFor(fmt, m, n, k);
+}
+
+/// Whether `lw` can run pre-rotated H=256 activations `[M, K]` via NAX W8A8 GEMM (`h=0` quantize + `gemmI8`/`gemmI8Block`).
+pub fn preRotNaxEligible(lw: *const LinearWeight, m: c_int, s: Stream) bool {
+    const min_m = preRotNaxMinM();
+    if (min_m <= 0 or m < min_m) return false;
+    if (lw.* != .hint8 or trunkQ4AllEnabled() or !mlx.streamIsGpu(s) or !tnx.nax()) return false;
+    const hw = &lw.hint8;
+    if (hw.decode_q4 != null or hw.fmt.h != 256) return false;
+    if (hw.cols < 64 or @rem(hw.cols, 64) != 0 or hw.cols > @as(u32, @intCast(tnx.max_k))) return false;
+    return switch (hw.fmt.scale) {
+        .row => !hw.fmt.wrow and hw.fmt.b == 0,
+        .block => hw.fmt.b == 256 and @rem(hw.cols, 256) == 0,
+    };
+}
+
+/// Execute `y = x_rot @ W^T` for ALREADY H=256-rotated `x_rot [M, K]` via NAX W8A8 GEMM:
+/// quantizes `x_rot` without re-rotating (`h = 0`), then runs `gemmI8` (RF) or `gemmI8Block` (B256F).
+pub fn matmulWithPreRotatedNax2d(
+    x_rot: Array,
+    lw: *const LinearWeight,
+    m: c_int,
+    out_dt: mlx.mlx_dtype,
+    s: Stream,
+) !Array {
+    if (lw.* != .hint8) return error.InvalidHint8Format;
+    const hw = &lw.hint8;
+    const n: c_int = @intCast(hw.rows);
+    const k: c_int = @intCast(hw.cols);
+    const ndim = mlx.mlx_array_ndim(x_rot);
+    if (ndim < 2 or ndim > 3) return error.InvalidHint8Rank;
+    const x_sh = mlx.getShape(x_rot);
+    if (x_sh[ndim - 1] != k) return error.Hint8ShapeMismatch;
+
+    const fx = try flatContiguous2d(x_rot, ndim, m, k, s);
+    defer fx.deinit();
+
+    const fmt_r0: Format = .{
+        .h = 0,
+        .scale = hw.fmt.scale,
+        .b = hw.fmt.b,
+        .wrow = hw.fmt.wrow,
+    };
+    var qa = try tnx.quantizeI8(fx.arr, fmt_r0, .x, s);
+    defer qa.deinit();
+
+    _ = g_gemm_calls.fetchAdd(1, .monotonic);
+    if (!g_prerot_nax_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged pre-rotated NAX W8A8 GEMM (M={d}, N={d}, K={d}, scale={s})\n", .{ m, n, k, @tagName(hw.fmt.scale) });
+    }
+    if (hw.fmt.scale == .row) {
+        return try tnx.gemmI8(qa.q, qa.s, hw.q, hw.s, out_dt, s);
+    }
+    const blk_cfg = blockConfigForHint8(hw.fmt, m, n, k) orelse return error.Hint8BlockConfigMissing;
+    return try tnx.gemmI8Block(qa.q, hw.q, qa.s, hw.s, blk_cfg, out_dt, s);
 }
 
 /// Test-only override for `g_prerot_w8a16_min_m` (`-1`=unset, `0`=off, `1..32`=min M); returns previous raw state.
@@ -718,6 +811,53 @@ pub const ActCache = struct {
             return self.qa_rf.?;
         }
         if (self.qa_b256 == null) self.qa_b256 = try tnx.quantizeI8(x_2d, fmt, .x, s);
+        return self.qa_b256.?;
+    }
+
+    /// Computes both `(q, s)` and rotated `rot_bf16`/`rot_f32` in one fused launch (`quantizeI8WithRot`)
+    /// when neither is cached yet, populating both slots in `ActCache` so downstream consumers skip `rotateHint8`.
+    pub fn getQuantWithRot(
+        self: *ActCache,
+        key_ctx: ?*anyopaque,
+        x_2d: Array,
+        fmt: Format,
+        rot_dt: mlx.mlx_dtype,
+        s: Stream,
+    ) !tnx.QuantI8 {
+        if (x_2d.ctx == null) {
+            return self.getQuant(key_ctx, x_2d, fmt, s);
+        }
+        self.prepareFor(key_ctx, x_2d);
+        const want_f32 = rot_dt == .float32;
+        const has_rot = if (want_f32) self.rot_f32.ctx != null else self.rot_bf16.ctx != null;
+        const can_fuse_rot = !has_rot and fmt.h == 256 and (rot_dt == .bfloat16 or rot_dt == .float32);
+        if (fmt.scale == .row) {
+            if (self.qa_rf) |qa| return qa;
+            if (can_fuse_rot) {
+                const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
+                self.qa_rf = .{ .q = qr.q, .s = qr.s };
+                if (want_f32) {
+                    self.rot_f32 = qr.x_rot;
+                } else {
+                    self.rot_bf16 = qr.x_rot;
+                }
+                return self.qa_rf.?;
+            }
+            self.qa_rf = try tnx.quantizeI8(x_2d, fmt, .x, s);
+            return self.qa_rf.?;
+        }
+        if (self.qa_b256) |qa| return qa;
+        if (can_fuse_rot) {
+            const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
+            self.qa_b256 = .{ .q = qr.q, .s = qr.s };
+            if (want_f32) {
+                self.rot_f32 = qr.x_rot;
+            } else {
+                self.rot_bf16 = qr.x_rot;
+            }
+            return self.qa_b256.?;
+        }
+        self.qa_b256 = try tnx.quantizeI8(x_2d, fmt, .x, s);
         return self.qa_b256.?;
     }
 
@@ -1135,7 +1275,7 @@ fn matmulHint8Impl(
         if (hw.fmt.scale == .row) {
             break :blk_gemm try tnx.gemmI8(qa.q, qa.s, hw.q, hw.s, out_dt, s);
         }
-        const blk_cfg = tnx.blockConfigFor(hw.fmt, m, n, k) orelse return error.Hint8BlockConfigMissing;
+        const blk_cfg = blockConfigForHint8(hw.fmt, m, n, k) orelse return error.Hint8BlockConfigMissing;
         break :blk_gemm try tnx.gemmI8Block(qa.q, hw.q, qa.s, hw.s, blk_cfg, out_dt, s);
     };
 
@@ -1224,6 +1364,7 @@ fn prepareFlatDraftInput(
     x: Array,
     k: c_int,
     vocab: c_int,
+    max_m_allowed: c_int,
     suppress_mask: ?Array,
     s: Stream,
 ) !?FlatDraftInput {
@@ -1235,7 +1376,7 @@ fn prepareFlatDraftInput(
     const out_dt: mlx.mlx_dtype = if (x_dt == .float32) .bfloat16 else x_dt;
     var m: c_int = 1;
     for (x_sh[0 .. ndim - 1]) |d| m *= d;
-    if (x_sh[ndim - 1] != k or m < 1 or m > tnx.hint8_gemv.max_m) return null;
+    if (x_sh[ndim - 1] != k or m < 1 or m > max_m_allowed) return null;
     if (k < 256 or @rem(k, 256) != 0) return null;
 
     if (suppress_mask) |sm| {
@@ -1258,7 +1399,7 @@ pub fn greedyArgmaxQ4G64(
     const qsh = mlx.getShape(qw.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 2;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_gemv.max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     const pmass = try tnx.hint8_decode.gemvQ4G64BlockArgmax(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, 0.0, suppress_mask, 1, s);
@@ -1279,19 +1420,22 @@ pub fn topKQ4G64(
     const qsh = mlx.getShape(qw.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 2;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_gemv.max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.gemvQ4G64TopK(prep.flat_x, qw.q, qw.s, prep.out_dt, vocab, top_k, suppress_mask, s);
 }
 
-/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..16`, `top_k = 1..8`).
-pub fn topKQ2G64RerankHint8(
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`).
+/// When `need_lse` is false, skips all Pass 1 & Pass 2 `exp()`/LSE computation and returns exact HINT8
+/// reranked raw logits in `TopKResult.logprobs`.
+pub fn topKQ2G64RerankHint8WithOpts(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
     lw: *const LinearWeight,
     vocab: c_int,
     top_k: c_int,
+    need_lse: bool,
     suppress_mask: ?Array,
     s: Stream,
 ) !?tnx.hint8_decode.TopKResult {
@@ -1302,10 +1446,10 @@ pub fn topKQ2G64RerankHint8(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8(
+    return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8WithOpts(
         prep.flat_x,
         q2w.q,
         q2w.s,
@@ -1315,12 +1459,40 @@ pub fn topKQ2G64RerankHint8(
         prep.out_dt,
         vocab,
         top_k,
+        need_lse,
         suppress_mask,
         s,
     );
 }
 
-/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..16`, no LSE/reshape).
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`, with LSE).
+pub fn topKQ2G64RerankHint8(
+    x: Array,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
+    lw: *const LinearWeight,
+    vocab: c_int,
+    top_k: c_int,
+    suppress_mask: ?Array,
+    s: Stream,
+) !?tnx.hint8_decode.TopKResult {
+    return topKQ2G64RerankHint8WithOpts(x, q2w, lw, vocab, top_k, true, suppress_mask, s);
+}
+
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank without LSE (`M = 1..q2_max_m`, `top_k = 1..32`).
+/// Skips all Pass 1 & Pass 2 `exp()`/LSE computation; returns exact HINT8 reranked raw logits in `TopKResult.logprobs`.
+pub fn topKQ2G64RerankHint8NoLse(
+    x: Array,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
+    lw: *const LinearWeight,
+    vocab: c_int,
+    top_k: c_int,
+    suppress_mask: ?Array,
+    s: Stream,
+) !?tnx.hint8_decode.TopKResult {
+    return topKQ2G64RerankHint8WithOpts(x, q2w, lw, vocab, top_k, false, suppress_mask, s);
+}
+
+/// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..q2_max_m`, no LSE/reshape).
 pub fn greedyArgmaxQ2G64RerankHint8(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
@@ -1336,7 +1508,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     if (qsh.len != 2 or qsh[0] < vocab or @as(c_int, @intCast(hw.rows)) != qsh[0]) return null;
     const k = qsh[1] * 4;
     if (@as(c_int, @intCast(hw.cols)) != k) return null;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64RerankHint8(
@@ -1353,7 +1525,7 @@ pub fn greedyArgmaxQ2G64RerankHint8(
     );
 }
 
-/// Fast no-rerank Q2-G64 draft-only greedy argmax (`M = 1..16`, 0 HINT8 reads).
+/// Fast no-rerank Q2-G64 draft-only greedy argmax (`M = 1..q2_max_m`, 0 HINT8 reads).
 pub fn greedyArgmaxQ2G64Fast(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
@@ -1365,7 +1537,7 @@ pub fn greedyArgmaxQ2G64Fast(
     const qsh = mlx.getShape(q2w.q);
     if (qsh.len != 2 or qsh[0] < vocab) return null;
     const k = qsh[1] * 4;
-    const prep = (try prepareFlatDraftInput(x, k, vocab, suppress_mask, s)) orelse return null;
+    const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
     return try tnx.hint8_decode.greedyArgmaxQ2G64Fast(
@@ -1390,4 +1562,13 @@ test "qwen4_hint8: ActCache.seedQuantB256 ignores null or unaligned k safely" {
     var dummy_s: u8 = 0;
     try ac.seedQuantB256(null, 128, .{ .ctx = @ptrCast(&dummy_q) }, .{ .ctx = @ptrCast(&dummy_s) });
     try std.testing.expect(ac.qa_b256 == null);
+}
+
+test "qwen4_hint8: preRotNaxMinM and smallMBlockTileMode default to off" {
+    if (std.c.getenv("MLX_SERVE_QWEN4_PREROT_NAX_MIN_M") == null) {
+        try std.testing.expectEqual(@as(c_int, 0), preRotNaxMinM());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_SMALLM_BLK_TILE") == null) {
+        try std.testing.expectEqual(@as(u8, 0), smallMBlockTileMode());
+    }
 }
