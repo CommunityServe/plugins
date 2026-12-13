@@ -361,6 +361,62 @@ pub var allow_single_tap_for_test: bool = false;
 /// Test seam: when set, `draftStep` copies each round's host walk here.
 pub var test_walk_sink: ?*Walk = null;
 
+/// Test seam: after a round whose ring holds its padded rows, `draftStep` recomputes the round's rows the serial way
+/// from the same taps (`shadowCheck`) and counts rounds whose ring rows differ.
+pub var test_shadow_check: bool = false;
+pub var g_shadow_checked: std.atomic.Value(u64) = .init(0);
+pub var g_shadow_mismatch: std.atomic.Value(u64) = .init(0);
+
+/// The serial commit's rows for `path` from `caps` (its gather: the whole tap for a full sequential path, a prefix
+/// view for a shorter one, a gather otherwise), compared with the newest L live rows of `ds`.
+pub fn shadowCheck(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []const Array, path: []const i32, tree_len: usize, first_pos: usize, s: Stream) !bool {
+    const l = path.len;
+    var seq = true;
+    for (path, 0..) |pv, i| {
+        if (pv != @as(i32, @intCast(i))) seq = false;
+    }
+    var kept: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
+    defer for (&kept) |*a| cmm.freeArr(a);
+    const st3 = [_]c_int{ 1, 1, 1 };
+    for (caps, 0..) |cf, ci| {
+        if (seq and l == tree_len) {
+            kept[ci] = try cmm.cloneArr(cf);
+        } else if (seq) {
+            const sh = mlx.getShape(cf);
+            kept[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&kept[ci], cf, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ sh[0], @intCast(l), sh[2] }, 3, &st3, 3, s));
+        } else {
+            const idx = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(l)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx);
+            kept[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&kept[ci], cf, idx, 1, s));
+        }
+    }
+    var rows: [16]Array = @splat(.{ .ctx = null });
+    defer for (&rows) |*a| cmm.freeArr(a);
+    _ = try dflash2.contextKvRows(w, kept[0..caps.len], first_pos, rows[0..w.layers.len], s);
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    var same = true;
+    for (0..w.layers.len) |li| {
+        const v = try ds.layerView(li, ds.ctx_len - l, s);
+        defer {
+            if (v.k.ctx != null) _ = mlx.mlx_array_free(v.k);
+            if (v.v.ctx != null) _ = mlx.mlx_array_free(v.v);
+        }
+        const sh = mlx.getShape(rows[li]);
+        var rk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rk);
+        try mlx.check(mlx.mlx_slice(&rk, rows[li], &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh[1], sh[2], sh[3] }, 4, &st4, 4, s));
+        var rv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rv);
+        try mlx.check(mlx.mlx_slice(&rv, rows[li], &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, sh[1], sh[2], sh[3] }, 4, &st4, 4, s));
+        if (!try bitsEqual(rk, v.k, s) or !try bitsEqual(rv, v.v, s)) same = false;
+    }
+    _ = g_shadow_checked.fetchAdd(1, .monotonic);
+    if (!same) _ = g_shadow_mismatch.fetchAdd(1, .monotonic);
+    return same;
+}
+
 /// Test seam: when set, every plan uses one chain of P rows (no class select), which is what the overlap would do
 /// without `ContextPlan`.
 pub var force_single_chain_for_test: bool = false;
