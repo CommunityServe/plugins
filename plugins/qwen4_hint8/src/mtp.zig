@@ -216,6 +216,8 @@ var g_group_gdn_no_root_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 var g_group_gdn_no_root_logged: std.atomic.Value(bool) = .init(false);
 var g_group_gdn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_gdn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
+var g_group_attn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_group_attn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_ple_fused_logged: std.atomic.Value(bool) = .init(false);
 var g_group_commit_lean_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -271,6 +273,14 @@ pub fn groupGdnFuseI8Enabled() bool {
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_FUSE_I8")) |v| v[0] == '1' else false;
     g_group_gdn_fuse_i8_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn groupAttnFuseI8Enabled() bool {
+    const cached = g_group_attn_fuse_i8_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_ATTN_FUSE_I8")) |v| v[0] == '1' else false;
+    g_group_attn_fuse_i8_flag.store(if (on) 2 else 1, .monotonic);
     return on;
 }
 
@@ -9851,6 +9861,21 @@ pub fn trunkVerifyForwardGroup(
                         (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&aw.o_proj, min_chunk_m) == .bfloat16);
                     const use_batched_epi = use_fused_epi and m_c <= 128;
                     const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, min_chunk_m);
+                    const attn_o_blk_cfg: ?tnx.Config = if (groupAttnFuseI8Enabled() and
+                        h8l.preRotNaxEligible(&aw.o_proj, m_c, s) and
+                        aw.o_proj == .hint8 and
+                        aw.o_proj.hint8.fmt.scale == .block and aw.o_proj.hint8.fmt.b == 256 and
+                        @as(c_int, @intCast(aw.o_proj.hint8.cols)) == h_count * 256)
+                    blk_attn_i8: {
+                        const hw_chk = &aw.o_proj.hint8;
+                        const out_n: c_int = @intCast(hw_chk.rows);
+                        const out_k: c_int = @intCast(hw_chk.cols);
+                        const tile_mode = h8l.smallMBlockTileMode();
+                        break :blk_attn_i8 if (tile_mode > 0)
+                            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_chk.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k)
+                        else
+                            tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k);
+                    } else null;
 
                     var attn_parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
                     defer for (0..n_lanes) |k| cmm.freeArr(&attn_parts[k]);
@@ -10057,9 +10082,19 @@ pub fn trunkVerifyForwardGroup(
                                 caps_out[k].kv_vs[qi] = try cmm.cloneArr(caps_out[0].kv_vs[qi]);
                             }
 
-                            const x_rot_all = try tnx.qwen4.epilogue.attnGateMulRot(attn_all, j_all_2d, h_count, m_c, j_stride, xrot_dt, s);
-                            defer _ = mlx.mlx_array_free(x_rot_all);
-                            const o_2d = try matmulPreRotatedChunked2d(x_rot_all, &aw.o_proj, m_c, .bfloat16, s);
+                            const o_2d = if (attn_o_blk_cfg) |blk_cfg| blk_ai8: {
+                                const hw_o = &aw.o_proj.hint8;
+                                var qa_o = try tnx.qwen4.epilogue.attnGateMulQuantPrefill(attn_all, j_all_2d, h_count, m_c, j_stride, s);
+                                defer qa_o.deinit();
+                                if (!g_group_attn_fuse_i8_logged.swap(true, .monotonic)) {
+                                    log.info("[qwen4_hint8] engaged fused I8-B256F Attn verify epilogue -> gemmI8Block (lanes={d}, M={d}, N={d}, K={d})\n", .{ n_lanes, m_c, hw_o.rows, hw_o.cols });
+                                }
+                                break :blk_ai8 try tnx.gemmI8Block(qa_o.q, hw_o.q, qa_o.s, hw_o.s, blk_cfg, .bfloat16, s);
+                            } else blk_arot: {
+                                const x_rot_all = try tnx.qwen4.epilogue.attnGateMulRot(attn_all, j_all_2d, h_count, m_c, j_stride, xrot_dt, s);
+                                defer _ = mlx.mlx_array_free(x_rot_all);
+                                break :blk_arot try matmulPreRotatedChunked2d(x_rot_all, &aw.o_proj, m_c, .bfloat16, s);
+                            };
                             defer _ = mlx.mlx_array_free(o_2d);
                             var o_3 = mlx.mlx_array_new();
                             errdefer _ = mlx.mlx_array_free(o_3);
@@ -10169,9 +10204,19 @@ pub fn trunkVerifyForwardGroup(
                                 caps_out[k].kv_vs[qi] = try cmm.cloneArr(caps_out[0].kv_vs[qi]);
                             }
 
-                            const x_rot_all = try tnx.qwen4.epilogue.attnGateMulRot(attn_all, j_all_2d, h_count, m_c, j_stride, xrot_dt, s);
-                            defer _ = mlx.mlx_array_free(x_rot_all);
-                            const o_2d = try matmulPreRotatedChunked2d(x_rot_all, &aw.o_proj, m_c, .bfloat16, s);
+                            const o_2d = if (attn_o_blk_cfg) |blk_cfg| blk_ai8: {
+                                const hw_o = &aw.o_proj.hint8;
+                                var qa_o = try tnx.qwen4.epilogue.attnGateMulQuantPrefill(attn_all, j_all_2d, h_count, m_c, j_stride, s);
+                                defer qa_o.deinit();
+                                if (!g_group_attn_fuse_i8_logged.swap(true, .monotonic)) {
+                                    log.info("[qwen4_hint8] engaged fused I8-B256F Attn verify epilogue -> gemmI8Block (lanes={d}, M={d}, N={d}, K={d})\n", .{ n_lanes, m_c, hw_o.rows, hw_o.cols });
+                                }
+                                break :blk_ai8 try tnx.gemmI8Block(qa_o.q, hw_o.q, qa_o.s, hw_o.s, blk_cfg, .bfloat16, s);
+                            } else blk_arot: {
+                                const x_rot_all = try tnx.qwen4.epilogue.attnGateMulRot(attn_all, j_all_2d, h_count, m_c, j_stride, xrot_dt, s);
+                                defer _ = mlx.mlx_array_free(x_rot_all);
+                                break :blk_arot try matmulPreRotatedChunked2d(x_rot_all, &aw.o_proj, m_c, .bfloat16, s);
+                            };
                             defer _ = mlx.mlx_array_free(o_2d);
                             var o_3 = mlx.mlx_array_new();
                             errdefer _ = mlx.mlx_array_free(o_3);
