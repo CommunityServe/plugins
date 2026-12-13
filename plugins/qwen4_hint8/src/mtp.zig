@@ -6395,10 +6395,9 @@ pub fn trunkVerifyForward(
     var lazy_toks_buf: [max_tree_nodes]u32 = undefined;
     var lazy_toks_ready = false;
 
-    const grp_kick_cfg = groupEvalKick();
-    const kick: usize = if (grp_kick_cfg < 0) verifyEvalKick() else @intCast(grp_kick_cfg);
-    const kick_sched = if (grp_kick_cfg >= 0) false else verifyKickSchedEnabled();
-    const ev_every = if (grp_kick_cfg == 0) 0 else verifyEvalEvery();
+    const kick: usize = verifyEvalKick();
+    const kick_sched = verifyKickSchedEnabled();
+    const ev_every = verifyEvalEvery();
 
     // The last commit's deferred writes (`round_writes.zig`) ride this verify's LAST async step: by then the layers
     // before it have scheduled the ones they read, so the step encodes only the rest (the last layers' state and
@@ -8797,10 +8796,9 @@ pub fn trunkVerifyForwardGroup(
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const grp_kick_cfg = groupEvalKick();
-    const kick: usize = if (grp_kick_cfg < 0) verifyEvalKick() else @intCast(grp_kick_cfg);
-    const kick_sched = if (grp_kick_cfg >= 0) false else verifyKickSchedEnabled();
-    const ev_every = if (grp_kick_cfg == 0) 0 else verifyEvalEvery();
+    const kick: usize = verifyEvalKick();
+    const kick_sched = verifyKickSchedEnabled();
+    const ev_every = verifyEvalEvery();
 
     // Each lane's deferred writes from its last commit ride this verify's last async step (see trunkVerifyForward).
     var last_kick: ?usize = null;
@@ -9384,7 +9382,8 @@ pub fn trunkVerifyForwardGroup(
                         if (wk_bat >= 2) {
                             const use_no_root = use_no_root_grp;
                             const skip_gdn_lane_clones = greedy_only and groupGdnBatchCommitEnabled() and
-                                n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and mlx.streamIsGpu(s);
+                                n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and
+                                m.config.linearLayerCount() <= max_verify_lin and mlx.streamIsGpu(s);
                             if (lazy_hit) |lh| {
                                 if (!g_group_gdn_lazy_commit_logged.swap(true, .monotonic)) {
                                     log.info("[qwen4_hint8] engaged fused GDN lazy-commit verify in trunkVerifyForwardGroup (B={d}, W={d})\n", .{ n_lanes, wk_bat });
@@ -12385,6 +12384,7 @@ pub fn draftStepGroup(
             .want_hidden = false,
         };
         var bout: abi.ForwardOut = .{};
+        clearLazyGdnCommitForModel(@intFromPtr(m));
         try model_mod.forwardBatched(m, trunk_slots, mtp_opt_buf[0..n_lanes], &bf, &bout);
         const logits_all: Array = .{ .ctx = bout.logits.ctx };
         defer _ = mlx.mlx_array_free(logits_all);
@@ -12570,6 +12570,7 @@ pub fn draftStepGroup(
     };
     var ctx_cap_slices: [max_group_lanes][]const Array = undefined;
     var ctx_ds: [max_group_lanes]*dflash2_mod.Dflash2State = undefined;
+    var ctx_slots: [max_group_lanes]*model_mod.SlotState = undefined;
     var ctx_p0s: [max_group_lanes]usize = undefined;
     var n_ctx: usize = 0;
     var ctx_any_copy: bool = false;
@@ -12659,6 +12660,7 @@ pub fn draftStepGroup(
             caps[0].gdn_root_ssms[0..n_lin],
             caps[0].gdn_preworks[0..n_lin],
             caps[0].gdn_conv_inputs[0..n_lin],
+            true,
             &eval_batch,
             m.s,
         );
@@ -12751,6 +12753,7 @@ pub fn draftStepGroup(
                     }
                     ctx_write_ns[n_ctx] = path_len;
                     ctx_ds[n_ctx] = ds_k;
+                    ctx_slots[n_ctx] = trunk_slots[k];
                     ctx_p0s[n_ctx] = @intCast(p0s[k]);
                     if (open_k.used_copy_drafts) ctx_any_copy = true;
                     n_ctx += 1;
@@ -12791,6 +12794,7 @@ pub fn draftStepGroup(
                     }
                     ctx_cap_slices[n_ctx] = kept_caps_buf[n_ctx][0..n_caps_df2];
                     ctx_ds[n_ctx] = ds_k;
+                    ctx_slots[n_ctx] = trunk_slots[k];
                     ctx_p0s[n_ctx] = @intCast(p0s[k]);
                     if (open_k.used_copy_drafts) ctx_any_copy = true;
                     n_ctx += 1;
@@ -12836,6 +12840,18 @@ pub fn draftStepGroup(
                     } else if (lkv_df.kv_buf.ctx != null) {
                         const kv_one = [_]Array{lkv_df.kv_buf};
                         try eval_batch.appendSlice(m.allocator, &kv_one);
+                    }
+                }
+            }
+        } else {
+            for (0..n_ctx) |bi| {
+                const w_df = &ctx_slots[bi].round_writes;
+                for (ctx_ds[bi].layers) |*lkv_df| {
+                    if (lkv_df.k_buf.ctx != null) {
+                        try w_df.put(m.allocator, lkv_df.k_buf, .next_verify);
+                        try w_df.put(m.allocator, lkv_df.v_buf, .next_verify);
+                    } else if (lkv_df.kv_buf.ctx != null) {
+                        try w_df.put(m.allocator, lkv_df.kv_buf, .next_verify);
                     }
                 }
             }
@@ -12944,6 +12960,7 @@ pub fn draftVerifyGroup(
             .want_hidden = false,
         };
         var bout: abi.ForwardOut = .{};
+        clearLazyGdnCommitForModel(@intFromPtr(m));
         try model_mod.forwardBatched(m, trunk_slots, mtp_opt_buf[0..n_lanes], &bf, &bout);
         const logits_all: Array = .{ .ctx = bout.logits.ctx };
         defer _ = mlx.mlx_array_free(logits_all);
@@ -13366,7 +13383,7 @@ fn freeDetachedLazyGdnState(old_pl: *Array, old_layers: *[max_verify_lin]LazyGdn
     for (0..n_lin) |li_f| old_layers[li_f].clearFree();
 }
 
-fn clearLazyGdnCommitForModel(model_ptr: usize) void {
+pub fn clearLazyGdnCommitForModel(model_ptr: usize) void {
     if (!g_lazy_gdn_active.load(.acquire)) return;
     var old_pl: Array = .{ .ctx = null };
     var old_layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
@@ -13506,6 +13523,27 @@ fn invalidateAllBatLayers(sc: *gdn.GdnScratch, layers: []const load_mod.Layer) v
     }
 }
 
+fn arrayIsAvail(a: Array) bool {
+    if (a.ctx == null) return false;
+    var avail = false;
+    return mlx._mlx_array_is_available(&avail, a) == 0 and avail;
+}
+
+fn lazyCapInputsAvailable(cap: *const VerifyCapture, n_lin: usize) bool {
+    if (n_lin == 0 or n_lin > max_verify_lin) return false;
+    for (0..n_lin) |gi_chk| {
+        if (!arrayIsAvail(cap.gdn_root_ssms[gi_chk]) or
+            !arrayIsAvail(cap.gdn_preworks[gi_chk].k) or
+            !arrayIsAvail(cap.gdn_preworks[gi_chk].v) or
+            !arrayIsAvail(cap.gdn_preworks[gi_chk].gb) or
+            !arrayIsAvail(cap.gdn_conv_inputs[gi_chk]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn commitGroupGdnBatched(
     m: *load_mod.LoadedModel,
     trunk_slots: []*model_mod.SlotState,
@@ -13522,6 +13560,7 @@ fn commitGroupGdnBatched(
     root_ssms: []const Array,
     preworks: []const gdn_dec.Prework,
     conv_inputs: []const Array,
+    lazy_allowed: bool,
     eval_batch: *CommitEvalBatch,
     s: Stream,
 ) !void {
@@ -13550,7 +13589,8 @@ fn commitGroupGdnBatched(
     clearLazyGdnCommitForModel(@intFromPtr(m));
     if (gdnBatCacheAnyEnabled()) sc_mut.invalidateBatCache();
     const bat_epoch_snap = sc_mut.batEpoch();
-    const use_lazy_commit = groupGdnLazyCommitEnabled() and
+    const use_lazy_commit = lazy_allowed and
+        groupGdnLazyCommitEnabled() and
         fill_bat_cache and
         no_root and
         n_lanes >= 2 and
@@ -13623,11 +13663,10 @@ fn commitGroupGdnBatched(
         } else if (all_root_accept and !no_root) {
             const ci_sh = mlx.getShape(conv_inputs[gi]);
             var sl = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(sl);
+            defer _ = mlx.mlx_array_free(sl);
             try mlx.check(mlx.mlx_slice(&sl, conv_inputs[gi], &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ @intCast(n_lanes), 4, ci_sh[2] }, 3, &st3, 3, s));
             next_conv_bat = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_contiguous(&next_conv_bat, sl, false, s));
-            _ = mlx.mlx_array_free(sl);
             next_ssm_bat = try cmm.cloneArr(root_ssms[gi]);
         } else {
             var res = if (no_root)
@@ -13882,13 +13921,17 @@ fn commitGroupQsaBatched(
         var lane_rem: [max_group_lanes]c_int = @splat(0);
         var lane_n_new: [max_group_lanes]c_int = @splat(0);
         var lane_prev_cap: [max_group_lanes]c_int = @splat(0);
+        var lane_flushed_pend: [max_group_lanes]bool = @splat(false);
         var n_blk_lanes: usize = 0;
         var total_blocks: c_int = 0;
 
         for (0..n_lanes) |k| {
             const ql = &trunk_slots[k].qsa_layers[li];
-            if (ql.pending_k_len > 0) try attn.flushQsaPending(c, aw, ql, s);
             lane_prev_cap[k] = ql.pooled_cap;
+            if (ql.pending_k_len > 0) {
+                try attn.flushQsaPending(c, aw, ql, s);
+                lane_flushed_pend[k] = true;
+            }
             const prev_qsa_hist = ql.hist_len;
             const qb = caps[k].qsa_batch_beg;
             const l_c = lane_path_lens[k];
@@ -14083,7 +14126,7 @@ fn commitGroupQsaBatched(
         for (0..n_lanes) |k| {
             const ql = &trunk_slots[k].qsa_layers[li];
             const w_k = &trunk_slots[k].round_writes;
-            if (ql.pooled_cap != lane_prev_cap[k]) {
+            if (ql.pooled_cap != lane_prev_cap[k] or lane_flushed_pend[k]) {
                 try ql.putHeld(w_k, m.allocator, trunk_when);
             } else {
                 if (lane_rem[k] > 0) try w_k.put(m.allocator, ql.raw_tail, trunk_when);
@@ -14142,11 +14185,10 @@ fn updateBatCacheFromGroupCommit(
             const ci_sh = mlx.getShape(conv_inputs[gi]);
             if (ci_sh.len == 3 and ci_sh[0] == @as(c_int, @intCast(n_lanes)) and ci_sh[1] >= 4) {
                 var sl = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(sl);
+                defer _ = mlx.mlx_array_free(sl);
                 try mlx.check(mlx.mlx_slice(&sl, conv_inputs[gi], &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ @intCast(n_lanes), 4, ci_sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 next_conv_bat = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_contiguous(&next_conv_bat, sl, false, s));
-                _ = mlx.mlx_array_free(sl);
                 next_ssm_bat = try cmm.cloneArr(root_ssms[gi]);
             }
         }
@@ -14248,10 +14290,12 @@ pub fn draftFinishGroup(
                 var all_open_ok = true;
                 all_full_accept = true;
                 all_root_accept = true;
-                bat_cops = open0.cache_ops;
                 for (0..n_lanes) |k| {
                     if (mtp_slots[k].open_verify) |*ok_ref| {
-                        if (ok_ref.already_committed or ok_ref.cache_ops != open0.cache_ops or 1 + accepted[k] > ok_ref.tree.len) {
+                        if (ok_ref.already_committed or ok_ref.cache_ops != open0.cache_ops or
+                            ok_ref.verify_cap.gdn_batch_lane != @as(c_int, @intCast(k)) or
+                            1 + accepted[k] > ok_ref.tree.len)
+                        {
                             all_open_ok = false;
                             break;
                         }
@@ -14264,7 +14308,18 @@ pub fn draftFinishGroup(
                         break;
                     }
                 }
+                if (all_open_ok) {
+                    if (n_lin == 0 or open0.verify_cap.gdn_conv_inputs[0].ctx == null) {
+                        all_open_ok = false;
+                    } else {
+                        const ci0_sh = mlx.getShape(open0.verify_cap.gdn_conv_inputs[0]);
+                        if (ci0_sh.len == 0 or ci0_sh[0] != @as(c_int, @intCast(n_lanes))) {
+                            all_open_ok = false;
+                        }
+                    }
+                }
                 if (all_open_ok and (use_bat_gdn_commit or all_full_accept or all_root_accept)) {
+                    bat_cops = open0.cache_ops;
                     all_open_bat_ok = true;
                 } else {
                     all_full_accept = false;
@@ -14282,8 +14337,10 @@ pub fn draftFinishGroup(
         if (use_bat_gdn_commit and bat_cops != null and n_lin > 0 and
             cap0.gdn_root_ssms[0].ctx != null and
             (cap0.gdn_final_ssms[0].ctx != null or (cap0.gdn_no_root and groupGdnLazyCommitEnabled())) and
-            cap0.gdn_preworks[0].k.ctx != null and cap0.gdn_conv_inputs[0].ctx != null)
+            cap0.gdn_preworks[0].k.ctx != null and cap0.gdn_conv_inputs[0].ctx != null and
+            mlx.getShape(cap0.gdn_conv_inputs[0])[0] == @as(c_int, @intCast(n_lanes)))
         {
+            const lazy_allowed_fin = groupGdnLazyCommitEnabled() and lazyCapInputsAvailable(cap0, n_lin);
             try commitGroupGdnBatched(
                 m,
                 trunk_slots[0..n_lanes],
@@ -14300,6 +14357,7 @@ pub fn draftFinishGroup(
                 cap0.gdn_root_ssms[0..n_lin],
                 cap0.gdn_preworks[0..n_lin],
                 cap0.gdn_conv_inputs[0..n_lin],
+                lazy_allowed_fin,
                 &eval_batch,
                 m.s,
             );

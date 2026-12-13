@@ -830,9 +830,10 @@ pub const ActCache = struct {
         self.prepareFor(key_ctx, x_2d);
         const want_f32 = rot_dt == .float32;
         const has_rot = if (want_f32) self.rot_f32.ctx != null else self.rot_bf16.ctx != null;
+        const can_fuse_rot = !has_rot and fmt.h == 256 and (rot_dt == .bfloat16 or rot_dt == .float32);
         if (fmt.scale == .row) {
             if (self.qa_rf) |qa| return qa;
-            if (!has_rot and (rot_dt == .bfloat16 or rot_dt == .float32)) {
+            if (can_fuse_rot) {
                 const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
                 self.qa_rf = .{ .q = qr.q, .s = qr.s };
                 if (want_f32) {
@@ -846,7 +847,7 @@ pub const ActCache = struct {
             return self.qa_rf.?;
         }
         if (self.qa_b256) |qa| return qa;
-        if (!has_rot and (rot_dt == .bfloat16 or rot_dt == .float32)) {
+        if (can_fuse_rot) {
             const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
             self.qa_b256 = .{ .q = qr.q, .s = qr.s };
             if (want_f32) {

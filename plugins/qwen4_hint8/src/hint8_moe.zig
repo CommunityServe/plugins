@@ -2021,7 +2021,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
     const use_h4l_grp_v2 = h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_reglut = !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= min_grouped_m and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_reglut = !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
@@ -3322,12 +3322,17 @@ fn forwardAtLayer(
 
     // Shared expert (on prefill fuse Stage-1+SwiGLU+H256+quant -> gemmI8Block when HINT8, else swigluQuantHint8 -> gemmI8Block; on decode fuse swigluRotHint8 -> gemvHint8PreRotated).
     const xrot_dt_moe: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
+    const routed_uses_rot = switch (mw.routed) {
+        .hint4l => true,
+        .hint8 => moeS1ReuseRotEnabled() or h8l.xrotF32Enabled() or (groupedMoeMode() != 0 and m * topk <= 256),
+        else => false,
+    };
     const want_quant_with_rot = moeQuantWithRotEnabled() and
         x_2d.ctx != null and
         m > tnx.hint8_gemv.max_m and
         m <= moeDecodeMaxM() and
         @rem(k, 256) == 0 and
-        (mw.routed == .hint4l or mw.routed == .hint8);
+        routed_uses_rot;
     var s_down = if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)

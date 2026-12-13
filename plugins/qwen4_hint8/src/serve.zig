@@ -61,6 +61,7 @@ pub const Served = struct {
     }
 
     fn deinit(self: *Served) void {
+        mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&self.loaded));
         var it = self.slots.valueIterator();
         while (it.next()) |st| {
             st.*.deinit();
@@ -210,6 +211,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
                 else
                     null;
             }
+            mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
             model_mod.forwardBatched(&sv.loaded, slots_buf[0..n_slots], mtp_buf[0..n_slots], f, out) catch |e| {
                 return abi.Verdict.named(.failed, @errorName(e));
             };
@@ -222,6 +224,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e))
     else
         null;
+    mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
     model_mod.forward(&sv.loaded, slot, mtp_slot, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     return .ok;
 }

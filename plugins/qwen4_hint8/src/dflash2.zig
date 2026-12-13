@@ -3815,11 +3815,12 @@ pub const Dflash2State = struct {
                 var id3 = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(id3);
                 try mlx.check(mlx.mlx_reshape(&id3, tk.ids, &[_]c_int{ 1, t_sh[0], t_sh[1] }, 3, s));
-                id_parts[n_parts] = id3;
 
                 var lp3 = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(lp3);
                 try mlx.check(mlx.mlx_reshape(&lp3, tk.logprobs, &[_]c_int{ 1, t_sh[0], t_sh[1] }, 3, s));
+
+                id_parts[n_parts] = id3;
                 lp_parts[n_parts] = lp3;
             } else {
                 id_parts[n_parts] = tk.ids;
