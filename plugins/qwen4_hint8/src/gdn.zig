@@ -526,7 +526,7 @@ pub const GdnWeights = struct {
 };
 
 pub const max_bat_cache_layers: usize = 64;
-pub const max_bat_cache_batch: usize = 64;
+pub const max_bat_cache_batch: usize = 256;
 pub const w1_no_slot_id: u32 = std.math.maxInt(u32);
 
 /// Per-layer persistent state entry for `W1PersistGdnPool`: holds merged `[cap, 3, conv_dim]` conv
@@ -898,6 +898,8 @@ pub const BatchStateLayerCache = struct {
     }
 };
 
+pub const BatCacheArray = [max_bat_cache_layers]BatchStateLayerCache;
+
 pub const GdnScratch = struct {
     q_scale: Array = .{ .ctx = null },
     k_scale: Array = .{ .ctx = null },
@@ -906,11 +908,27 @@ pub const GdnScratch = struct {
     conv_zero_init: Array = .{ .ctx = null },
     ssm_zero_init: Array = .{ .ctx = null },
     bat_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
-    bat_cache: [max_bat_cache_layers]BatchStateLayerCache = @splat(.{}),
+    /// Lazily heap-allocated batched GDN state cache (`64 * ~4 KB = 256 KB` off-stack).
+    bat_cache: ?*BatCacheArray = null,
     /// Monotonic invalidation epoch (bumped under `bat_mu` by every invalidation).
     bat_epoch: std.atomic.Value(u64) = .init(0),
     /// Lazily allocated persistent `W=1` batched GDN state pool (`MLX_SERVE_QWEN4_W1_GDN_PERSIST=1`).
     w1_persist: ?*W1PersistGdnPool = null,
+
+    pub fn ensureBatCache(self: *GdnScratch) !*BatCacheArray {
+        if (self.bat_cache) |bc| return bc;
+        _ = std.c.pthread_mutex_lock(&self.bat_mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+        return self.ensureBatCacheLocked();
+    }
+
+    pub fn ensureBatCacheLocked(self: *GdnScratch) !*BatCacheArray {
+        if (self.bat_cache) |bc| return bc;
+        const p = try std.heap.c_allocator.create(BatCacheArray);
+        p.* = @splat(.{});
+        self.bat_cache = p;
+        return p;
+    }
 
     pub fn hasActiveW1Persist(self: *const GdnScratch) bool {
         if (self.w1_persist) |p| return p.active.load(.acquire);
@@ -959,31 +977,34 @@ pub const GdnScratch = struct {
             _ = std.c.pthread_mutex_lock(&self.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
             _ = self.bat_epoch.fetchAdd(1, .acq_rel);
-            for (&self.bat_cache, 0..) |*entry, li| {
-                old_conv[li] = entry.conv_bat;
-                old_ssm[li] = entry.ssm_bat;
-                entry.conv_bat = .{ .ctx = null };
-                entry.ssm_bat = .{ .ctx = null };
-                entry.conv_b = 0;
-                entry.ssm_b = 0;
-                entry.conv_ctxs = @splat(null);
-                entry.ssm_ctxs = @splat(null);
+            if (self.bat_cache) |bc| {
+                for (bc, 0..) |*entry, li| {
+                    old_conv[li] = entry.conv_bat;
+                    old_ssm[li] = entry.ssm_bat;
+                    entry.conv_bat = .{ .ctx = null };
+                    entry.ssm_bat = .{ .ctx = null };
+                    entry.conv_b = 0;
+                    entry.ssm_b = 0;
+                    entry.conv_ctxs = @splat(null);
+                    entry.ssm_ctxs = @splat(null);
+                }
             }
         }
         for (&old_conv) |*a| cmm.freeArr(a);
         for (&old_ssm) |*a| cmm.freeArr(a);
     }
 
-    /// Drops any cached batched GDN state for `layer` (no-op if `layer >= bat_cache.len`).
+    /// Drops any cached batched GDN state for `layer` (no-op if `layer >= max_bat_cache_layers`).
     pub fn invalidateBatLayer(self: *GdnScratch, layer: u32) void {
-        if (@as(usize, layer) >= self.bat_cache.len) return;
+        if (@as(usize, layer) >= max_bat_cache_layers) return;
         var old_conv: Array = .{ .ctx = null };
         var old_ssm: Array = .{ .ctx = null };
         {
             _ = std.c.pthread_mutex_lock(&self.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
             _ = self.bat_epoch.fetchAdd(1, .acq_rel);
-            const entry = &self.bat_cache[@intCast(layer)];
+            const bc = self.bat_cache orelse return;
+            const entry = &bc[@intCast(layer)];
             if (entry.conv_b == 0 and entry.ssm_b == 0 and entry.conv_bat.ctx == null and entry.ssm_bat.ctx == null) return;
             old_conv = entry.conv_bat;
             old_ssm = entry.ssm_bat;
@@ -1006,10 +1027,15 @@ pub const GdnScratch = struct {
         cmm.freeArr(&self.conv_zero_init);
         cmm.freeArr(&self.ssm_zero_init);
         _ = std.c.pthread_mutex_lock(&self.bat_mu);
-        for (&self.bat_cache) |*entry| entry.deinit();
+        const bcp = self.bat_cache;
+        self.bat_cache = null;
         const w1p = self.w1_persist;
         self.w1_persist = null;
         _ = std.c.pthread_mutex_unlock(&self.bat_mu);
+        if (bcp) |bc| {
+            for (bc) |*entry| entry.deinit();
+            std.heap.c_allocator.destroy(bc);
+        }
         if (w1p) |p| {
             p.deinit();
             std.heap.c_allocator.destroy(p);
@@ -1191,7 +1217,7 @@ pub fn forward(
     return forwardWithRot(c, gw, sc, x, null, cache_ops, cache, layer, batch, seq_len, s);
 }
 
-const GdnProjState = struct {
+pub const GdnProjState = struct {
     j_all: Array = .{ .ctx = null },
     qkv_owned: Array = .{ .ctx = null },
     z_owned: Array = .{ .ctx = null },
@@ -1211,7 +1237,7 @@ const GdnProjState = struct {
     pre_b_off: c_int = 0,
     pre_b_stride: c_int = 0,
 
-    fn deinit(self: *GdnProjState) void {
+    pub fn deinit(self: *GdnProjState) void {
         cmm.freeArr(&self.j_all);
         cmm.freeArr(&self.qkv_owned);
         cmm.freeArr(&self.z_owned);
@@ -1221,7 +1247,7 @@ const GdnProjState = struct {
     }
 };
 
-fn projectGdnInputs(
+pub fn projectGdnInputs(
     c: *const cfg_mod.Config,
     gw: *const GdnWeights,
     x: Array,
@@ -2108,7 +2134,7 @@ fn forwardBatchedDecodeUnpersisted(
         const j_all = try h8l.matmul(x, jq, &ac, s);
         defer _ = mlx.mlx_array_free(j_all);
 
-        const use_bat_cache = gdnBatStateCacheEnabled() and @as(usize, layer) < sc.bat_cache.len and b_cnt <= max_bat_cache_batch;
+        const use_bat_cache = gdnBatStateCacheEnabled() and @as(usize, layer) < max_bat_cache_layers and b_cnt <= max_bat_cache_batch;
 
         var zero_conv_1d: Array = .{ .ctx = null };
         defer cmm.freeArr(&zero_conv_1d);
@@ -2155,31 +2181,33 @@ fn forwardBatchedDecodeUnpersisted(
         if (use_bat_cache and (all_conv_raw_nonnull or all_ssm_raw_nonnull)) {
             _ = std.c.pthread_mutex_lock(&sc.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&sc.bat_mu);
-            const entry = &sc.bat_cache[@intCast(layer)];
-            if (all_conv_raw_nonnull and entry.conv_b == b_cnt and entry.conv_bat.ctx != null) {
-                var hit = true;
-                for (0..b_cnt) |bi| {
-                    if (conv_ins_1d[bi].ctx == null or conv_ins_1d[bi].ctx != entry.conv_ctxs[bi]) {
-                        hit = false;
-                        break;
+            if (sc.bat_cache) |bc| {
+                const entry = &bc[@intCast(layer)];
+                if (all_conv_raw_nonnull and entry.conv_b == b_cnt and entry.conv_bat.ctx != null) {
+                    var hit = true;
+                    for (0..b_cnt) |bi| {
+                        if (conv_ins_1d[bi].ctx == null or conv_ins_1d[bi].ctx != entry.conv_ctxs[bi]) {
+                            hit = false;
+                            break;
+                        }
+                    }
+                    if (hit) {
+                        conv_bat1 = try cmm.cloneArr(entry.conv_bat);
+                        conv_reused = true;
                     }
                 }
-                if (hit) {
-                    conv_bat1 = try cmm.cloneArr(entry.conv_bat);
-                    conv_reused = true;
-                }
-            }
-            if (all_ssm_raw_nonnull and entry.ssm_b == b_cnt and entry.ssm_bat.ctx != null) {
-                var hit = true;
-                for (0..b_cnt) |bi| {
-                    if (ssm_ins_1d[bi].ctx == null or ssm_ins_1d[bi].ctx != entry.ssm_ctxs[bi]) {
-                        hit = false;
-                        break;
+                if (all_ssm_raw_nonnull and entry.ssm_b == b_cnt and entry.ssm_bat.ctx != null) {
+                    var hit = true;
+                    for (0..b_cnt) |bi| {
+                        if (ssm_ins_1d[bi].ctx == null or ssm_ins_1d[bi].ctx != entry.ssm_ctxs[bi]) {
+                            hit = false;
+                            break;
+                        }
                     }
-                }
-                if (hit) {
-                    ssm_bat1 = try cmm.cloneArr(entry.ssm_bat);
-                    ssm_reused = true;
+                    if (hit) {
+                        ssm_bat1 = try cmm.cloneArr(entry.ssm_bat);
+                        ssm_reused = true;
+                    }
                 }
             }
         }
@@ -2270,7 +2298,8 @@ fn forwardBatchedDecodeUnpersisted(
             {
                 _ = std.c.pthread_mutex_lock(&sc.bat_mu);
                 defer _ = std.c.pthread_mutex_unlock(&sc.bat_mu);
-                const entry = &sc.bat_cache[@intCast(layer)];
+                const bc = try sc.ensureBatCacheLocked();
+                const entry = &bc[@intCast(layer)];
                 if (sc.bat_epoch.load(.acquire) != bat_epoch_snap) {
                     conv_ok = false;
                     ssm_ok = false;
@@ -3313,6 +3342,463 @@ pub fn forwardWithPreQuant(
     return try h8l.matmul(out_flat, &gw.out_proj, null, s);
 }
 
+/// Per-slot GDN conv + recurrence from batched pre-projected `ps` (`[1, total_tokens, ...]`).
+/// Slices `[start .. start + seq_len]`, updates `cache` (`.conv` and `.ssm`), and returns
+/// `y_bthd [1, seq_len, hv, dv]` for batched concat + `finishGdnPrefillGroupOut`.
+pub fn forwardRecurrenceFromPreProj(
+    c: *const cfg_mod.Config,
+    gw: *const GdnWeights,
+    sc: *GdnScratch,
+    ps: *const GdnProjState,
+    start: c_int,
+    seq_len: c_int,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    layer: u32,
+    s: Stream,
+) !Array {
+    try ensureScratch(c, sc, s);
+    if (sc.hasActiveW1Persist()) {
+        try sc.flushW1HandleIfBound(cache_ops, cache, s);
+    }
+    errdefer sc.invalidateBatLayer(layer);
+
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const key_dim: c_int = hk * dk;
+    const value_dim: c_int = hv * dv;
+    const conv_dim: c_int = key_dim * 2 + value_dim;
+    const kernel: c_int = @intCast(c.linear_conv_kernel_dim);
+    const nkeep: c_int = kernel - 1;
+    const batch: c_int = 1;
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    const pre_qkv = try sliceRowRange(ps.pre_qkv, start, seq_len, s);
+    defer _ = mlx.mlx_array_free(pre_qkv);
+    const pre_a = try sliceRowRange(ps.pre_a, start, seq_len, s);
+    defer _ = mlx.mlx_array_free(pre_a);
+    var pre_b_owned: Array = .{ .ctx = null };
+    defer cmm.freeArr(&pre_b_owned);
+    const pre_b: Array = if (ps.pre_b.ctx == ps.pre_a.ctx) pre_a else blk_b: {
+        pre_b_owned = try sliceRowRange(ps.pre_b, start, seq_len, s);
+        break :blk_b pre_b_owned;
+    };
+
+    const pre_qkv_off = ps.pre_qkv_off;
+    const pre_qkv_stride = ps.pre_qkv_stride;
+    const pre_a_off = ps.pre_a_off;
+    const pre_a_stride = ps.pre_a_stride;
+    const pre_b_off = ps.pre_b_off;
+    const pre_b_stride = ps.pre_b_stride;
+
+    const qkv_dt = mlx.mlx_array_dtype(pre_qkv);
+    const gdn_out_dt: mlx.mlx_dtype = if (qkv_dt == .float16) .float16 else .bfloat16;
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+    const wy_seq_ok = if (gdnWyTailEnabled()) seq_len >= 64 else (seq_len >= 128 and @rem(seq_len, 64) == 0);
+    const can_wy_no_zero = gdnNoZeroInitEnabled() and gdnChunkWyEnabled() and wy_seq_ok and
+        dk == 128 and dv == 128 and kernel == 4 and hk >= 1 and @rem(hv, hk) == 0 and
+        tnx.nax() and mlx.streamIsGpu(s) and (qkv_dt == .bfloat16 or qkv_dt == .float16);
+
+    const conv_in_raw = cache_ops.state(cache, layer, .conv);
+    var conv_is_dummy = false;
+    var conv_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_in);
+    if (conv_in_raw.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, .{ .ctx = conv_in_raw.ctx }));
+    } else if (can_wy_no_zero) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, getDummyZeroArr(qkv_dt)));
+        conv_is_dummy = true;
+    } else if (sc.conv_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&conv_in, sc.conv_zero_init));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+    }
+
+    const ssm_in_raw = cache_ops.state(cache, layer, .ssm);
+    var ssm_is_dummy = false;
+    var ssm_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_in);
+    if (ssm_in_raw.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, .{ .ctx = ssm_in_raw.ctx }));
+    } else if (can_wy_no_zero) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, getDummyZeroArr(state_dt)));
+        ssm_is_dummy = true;
+    } else if (sc.ssm_zero_init.ctx != null) {
+        try mlx.check(mlx.mlx_array_set(&ssm_in, sc.ssm_zero_init));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+    }
+
+    if (seq_len == 1) {
+        var qkv_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qkv_s);
+        try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, pre_qkv_off }, 3, &[_]c_int{ 1, 1, pre_qkv_off + conv_dim }, 3, &st3, 3, s));
+        var z_dummy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(z_dummy);
+        try mlx.check(mlx.mlx_zeros(&z_dummy, &[_]c_int{ 1, 1, value_dim }, 3, gdn_out_dt, s));
+        var a_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_s);
+        try mlx.check(mlx.mlx_slice(&a_s, pre_a, &[_]c_int{ 0, 0, pre_a_off }, 3, &[_]c_int{ 1, 1, pre_a_off + hv }, 3, &st3, 3, s));
+        var b_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b_s);
+        try mlx.check(mlx.mlx_slice(&b_s, pre_b, &[_]c_int{ 0, 0, pre_b_off }, 3, &[_]c_int{ 1, 1, pre_b_off + hv }, 3, &st3, 3, s));
+        const dec_in = gdn_dec.Inputs{
+            .qkv = qkv_s,
+            .z = z_dummy,
+            .a = a_s,
+            .b = b_s,
+            .conv_state = conv_in,
+            .ssm_state = ssm_in,
+            .conv_w = gw.conv1d_w,
+            .A_log = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log,
+            .dt_bias = gw.dt_bias,
+            .q_scale = sc.q_scale,
+            .k_scale = sc.k_scale,
+            .norm_w = gw.norm_w,
+            .eps = sc.eps_arr,
+            .signs = .{ .ctx = null },
+        };
+        if (try gdn_dec.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, dec_in, s)) |rec| {
+            defer _ = mlx.mlx_array_free(rec.conv_state);
+            defer _ = mlx.mlx_array_free(rec.ssm_state);
+            var y_rec = rec.y;
+            errdefer cmm.freeArr(&y_rec);
+            const v_sc = cache_ops.set_state(cache, layer, .conv, .{ .ctx = rec.conv_state.ctx });
+            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+            const v_ss = cache_ops.set_state(cache, layer, .ssm, .{ .ctx = rec.ssm_state.ctx });
+            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+            sc.invalidateBatLayer(layer);
+            if (mlx.mlx_array_dtype(y_rec) != gdn_out_dt) {
+                var y_cast = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(y_cast);
+                try mlx.check(mlx.mlx_astype(&y_cast, y_rec, gdn_out_dt, s));
+                cmm.freeArr(&y_rec);
+                return y_cast;
+            }
+            return y_rec;
+        }
+    }
+
+    var y_bthd: Array = .{ .ctx = null };
+    defer cmm.freeArr(&y_bthd);
+    var new_ssm: Array = .{ .ctx = null };
+    defer cmm.freeArr(&new_ssm);
+    var next_conv: Array = .{ .ctx = null };
+    defer cmm.freeArr(&next_conv);
+    var wy_prework_done = false;
+
+    if (gdnChunkWyEnabled() and wy_seq_ok and
+        dk == 128 and dv == 128 and kernel == 4 and hk >= 1 and @rem(hv, hk) == 0 and
+        tnx.nax() and mlx.streamIsGpu(s))
+    {
+        const wy_args: tnx.qwen4.gdn_chunk.WyPreworkArgs = .{
+            .qkv = pre_qkv,
+            .qkv_off = pre_qkv_off,
+            .qkv_stride = pre_qkv_stride,
+            .a = pre_a,
+            .a_off = pre_a_off,
+            .a_stride = pre_a_stride,
+            .b = pre_b,
+            .b_off = pre_b_off,
+            .b_stride = pre_b_stride,
+            .A_log = gw.a_log,
+            .dt_bias = gw.dt_bias,
+            .conv_state = conv_in,
+            .conv_w = gw.conv1d_w,
+            .q_scale = sc.q_scale,
+            .k_scale = sc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .ssm_in = ssm_in,
+            .hk = hk,
+            .hv = hv,
+            .out_dtype = gdn_out_dt,
+            .has_conv_init = !conv_is_dummy,
+            .has_ssm_init = !ssm_is_dummy,
+        };
+        if (try tnx.qwen4.gdn_chunk.gdnChunkWyPreworkPrefill(wy_args, s)) |wy| {
+            y_bthd = wy.y;
+            new_ssm = wy.ssm_state;
+            next_conv = wy.conv_state;
+            wy_prework_done = true;
+            const v_save_conv = cache_ops.set_state(cache, layer, .conv, .{ .ctx = next_conv.ctx });
+            if (!v_save_conv.isOk()) return error.CacheStateUpdateFailed;
+        }
+    }
+
+    if (!wy_prework_done) {
+        if (conv_is_dummy) {
+            if (sc.conv_zero_init.ctx != null) {
+                try mlx.check(mlx.mlx_array_set(&conv_in, sc.conv_zero_init));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&conv_in, &[_]c_int{ 1, nkeep, conv_dim }, 3, .bfloat16, s));
+            }
+            conv_is_dummy = false;
+        }
+        if (ssm_is_dummy) {
+            if (sc.ssm_zero_init.ctx != null) {
+                try mlx.check(mlx.mlx_array_set(&ssm_in, sc.ssm_zero_init));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+            }
+            ssm_is_dummy = false;
+        }
+        var q_scaled: Array = .{ .ctx = null };
+        defer cmm.freeArr(&q_scaled);
+        var k_scaled: Array = .{ .ctx = null };
+        defer cmm.freeArr(&k_scaled);
+        var v_heads: Array = .{ .ctx = null };
+        defer cmm.freeArr(&v_heads);
+        var g_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&g_arr);
+        var beta_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&beta_arr);
+
+        var fused_pre = false;
+        if (try gdn_fused.gdnPreworkFused(s, .{
+            .qkv = pre_qkv,
+            .qkv_off = pre_qkv_off,
+            .qkv_stride = pre_qkv_stride,
+            .b = pre_b,
+            .b_off = pre_b_off,
+            .b_stride = pre_b_stride,
+            .a = pre_a,
+            .a_off = pre_a_off,
+            .a_stride = pre_a_stride,
+            .A_log = gw.a_log,
+            .dt_bias = gw.dt_bias,
+            .conv_state = conv_in,
+            .conv_w = gw.conv1d_w,
+            .q_scale = sc.q_scale,
+            .k_scale = sc.k_scale,
+            .qk_eps = c.rms_norm_eps,
+            .hk = hk,
+            .hv = hv,
+            .dk = dk,
+            .dv = dv,
+            .seq = seq_len,
+            .batch = batch,
+            .gate = true,
+            .g_dtype = state_dt,
+        })) |pre| {
+            q_scaled = pre.q;
+            k_scaled = pre.k;
+            v_heads = pre.v;
+            next_conv = pre.conv_state;
+            g_arr = pre.g;
+            beta_arr = pre.beta;
+            fused_pre = true;
+        }
+
+        if (!fused_pre) {
+            var qkv_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(qkv_s);
+            try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, pre_qkv_off }, 3, &[_]c_int{ 1, seq_len, pre_qkv_off + conv_dim }, 3, &st3, 3, s));
+            var a_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_s);
+            try mlx.check(mlx.mlx_slice(&a_s, pre_a, &[_]c_int{ 0, 0, pre_a_off }, 3, &[_]c_int{ 1, seq_len, pre_a_off + hv }, 3, &st3, 3, s));
+            var b_s = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(b_s);
+            try mlx.check(mlx.mlx_slice(&b_s, pre_b, &[_]c_int{ 0, 0, pre_b_off }, 3, &[_]c_int{ 1, seq_len, pre_b_off + hv }, 3, &st3, 3, s));
+            q_scaled = mlx.mlx_array_new();
+            k_scaled = mlx.mlx_array_new();
+            v_heads = mlx.mlx_array_new();
+            beta_arr = mlx.mlx_array_new();
+            next_conv = mlx.mlx_array_new();
+            const cat_parts = [_]Array{ conv_in, qkv_s };
+            const vec = mlx.mlx_vector_array_new_data(&cat_parts, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            var cat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cat);
+            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+
+            {
+                var tail = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(tail);
+                try mlx.check(mlx.mlx_slice(&tail, cat, &[_]c_int{ 0, seq_len, 0 }, 3, &[_]c_int{ 1, seq_len + nkeep, conv_dim }, 3, &st3, 3, s));
+                try mlx.check(mlx.mlx_contiguous(&next_conv, tail, true, s));
+            }
+
+            var conv_raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(conv_raw);
+            try mlx.check(mlx.mlx_conv1d(&conv_raw, cat, gw.conv1d_w, 1, 0, 1, conv_dim, s));
+            const conv_out = try cmm.silu(conv_raw, s);
+            defer _ = mlx.mlx_array_free(conv_out);
+
+            var q_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_flat);
+            try mlx.check(mlx.mlx_slice(&q_flat, conv_out, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq_len, key_dim }, 3, &st3, 3, s));
+            var k_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_flat);
+            try mlx.check(mlx.mlx_slice(&k_flat, conv_out, &[_]c_int{ 0, 0, key_dim }, 3, &[_]c_int{ 1, seq_len, key_dim * 2 }, 3, &st3, 3, s));
+            var v_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_flat);
+            try mlx.check(mlx.mlx_slice(&v_flat, conv_out, &[_]c_int{ 0, 0, key_dim * 2 }, 3, &[_]c_int{ 1, seq_len, conv_dim }, 3, &st3, 3, s));
+
+            var q_heads = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(q_heads);
+            var k_heads = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k_heads);
+            try mlx.check(mlx.mlx_reshape(&q_heads, q_flat, &[_]c_int{ 1, seq_len, hk, dk }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&k_heads, k_flat, &[_]c_int{ 1, seq_len, hk, dk }, 4, s));
+            try mlx.check(mlx.mlx_reshape(&v_heads, v_flat, &[_]c_int{ 1, seq_len, hv, dv }, 4, s));
+
+            const q_norm = try cmm.rmsNorm(q_heads, sc.ones_dk, c.rms_norm_eps, s);
+            defer _ = mlx.mlx_array_free(q_norm);
+            const k_norm = try cmm.rmsNorm(k_heads, sc.ones_dk, c.rms_norm_eps, s);
+            defer _ = mlx.mlx_array_free(k_norm);
+            try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, sc.q_scale, s));
+            try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, sc.k_scale, s));
+
+            g_arr = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+            try mlx.check(mlx.mlx_sigmoid(&beta_arr, b_s, s));
+        }
+
+        const v_save_conv = cache_ops.set_state(cache, layer, .conv, .{ .ctx = next_conv.ctx });
+        if (!v_save_conv.isOk()) return error.CacheStateUpdateFailed;
+
+        const gdn_in_dt = mlx.mlx_array_dtype(q_scaled);
+        const gdn_in_bytes: usize = mlx.mlx_array_itemsize(q_scaled);
+        const gdn_state_dt = mlx.mlx_array_dtype(ssm_in);
+        const eff_out_dt: mlx.mlx_dtype = if (gdn_in_dt == .float16) .float16 else .bfloat16;
+
+        if (gdnChunkWyEnabled() and wy_seq_ok and
+            dk == 128 and dv == 128 and hk >= 1 and @rem(hv, hk) == 0 and
+            tnx.nax() and mlx.streamIsGpu(s))
+        {
+            const wy = try tnx.qwen4.gdn_chunk.gdnChunkWyPrefill(q_scaled, k_scaled, v_heads, g_arr, beta_arr, ssm_in, eff_out_dt, s);
+            y_bthd = wy.y;
+            new_ssm = wy.ssm_state;
+        } else {
+            const t_scalar = mlx.mlx_array_new_int(seq_len);
+            defer _ = mlx.mlx_array_free(t_scalar);
+            const blocked_tb: ?u32 = if (gdn_kernels.gdnBlockedEnabled() and gdn_kernels.gdnBlockedEligible(seq_len, dk, dv, hk, hv))
+                gdn_kernels.gdnBlockTFor(gdn_kernels.GDN_BLOCK_T, dk, gdn_in_bytes)
+            else
+                null;
+            const route: gdn_kernels.GdnRoute = if (blocked_tb == null) .stock else if (gdn_kernels.gdnPipelinedEnabled("qwen4_exp")) .pipelined else .blocked;
+            const kcfg_res = try getGdnSeqConfig(.{
+                .batch = 1,
+                .seq_len = seq_len,
+                .hk = hk,
+                .hv = hv,
+                .dk = dk,
+                .dv = dv,
+                .in_dt = gdn_in_dt,
+                .st_dt = gdn_state_dt,
+                .out_dt = eff_out_dt,
+                .route = route,
+                .blocked_tb = blocked_tb orelse 0,
+            });
+            defer if (kcfg_res.owned) {
+                _ = mlx.mlx_fast_metal_kernel_config_free(kcfg_res.cfg);
+            };
+            const ins = [_]Array{ q_scaled, k_scaled, v_heads, g_arr, beta_arr, ssm_in, t_scalar };
+            const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_array_free(in_vec);
+            const gdn_kernel = try gdn_kernels.gdnRouteKernel(route, blocked_tb orelse 0, false);
+            var out_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(out_vec);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, gdn_kernel, in_vec, kcfg_res.cfg, s));
+            if (mlx.mlx_vector_array_size(out_vec) != 2) return error.MetalKernelBadOutputCount;
+            y_bthd = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&y_bthd, out_vec, 0));
+            new_ssm = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&new_ssm, out_vec, 1));
+        }
+    }
+
+    const v_save_ssm = cache_ops.set_state(cache, layer, .ssm, .{ .ctx = new_ssm.ctx });
+    if (!v_save_ssm.isOk()) return error.CacheStateUpdateFailed;
+    sc.invalidateBatLayer(layer);
+
+    if (mlx.mlx_array_dtype(y_bthd) != gdn_out_dt) {
+        var y_cast = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y_cast);
+        try mlx.check(mlx.mlx_astype(&y_cast, y_bthd, gdn_out_dt, s));
+        return y_cast;
+    }
+    const res = y_bthd;
+    y_bthd = .{ .ctx = null };
+    return res;
+}
+
+/// Batched GDN output epilogue + `out_proj` GEMM over concatenated `y_cat [1, total_tokens, hv, dv]`.
+/// Runs ONE `gdnNormGateQuantPrefill` + ONE `out_proj` GEMM across the entire prefill group.
+pub fn finishGdnPrefillGroupOut(
+    c: *const cfg_mod.Config,
+    gw: *const GdnWeights,
+    sc: *GdnScratch,
+    y_cat: Array,
+    ps: *const GdnProjState,
+    total_tokens: c_int,
+    s: Stream,
+) !Array {
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const value_dim: c_int = hv * dv;
+    const pre_in_dt = mlx.mlx_array_dtype(ps.pre_qkv);
+    const gdn_out_dt: mlx.mlx_dtype = if (pre_in_dt == .float16) .float16 else .bfloat16;
+
+    const out_blk_cfg: ?tnx.Config = if (!h8l.trunkQ4AllEnabled() and total_tokens > tnx.hint8_gemv.max_m and dv == 128 and @rem(hv, 2) == 0 and
+        gw.out_proj == .hint8 and gw.out_proj.hint8.fmt.scale == .block and
+        gw.out_proj.hint8.fmt.h == 256 and gw.out_proj.hint8.fmt.b == 256 and mlx.streamIsGpu(s))
+    blk_oc: {
+        const hw = &gw.out_proj.hint8;
+        const out_n: c_int = @intCast(hw.rows);
+        const out_k: c_int = @intCast(hw.cols);
+        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+        break :blk_oc if (tile_mode > 0)
+            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw.fmt, total_tokens, out_n, out_k) orelse tnx.blockConfigFor(hw.fmt, total_tokens, out_n, out_k)
+        else
+            tnx.blockConfigFor(hw.fmt, total_tokens, out_n, out_k);
+    } else null;
+
+    if (out_blk_cfg) |blk_cfg| {
+        const hw = &gw.out_proj.hint8;
+        var qa = try tnx.qwen4.epilogue.gdnNormGateQuantPrefill(y_cat, ps.pre_z, ps.pre_z_off, ps.pre_z_stride, gw.norm_w, c.rms_norm_eps, hv, dv, total_tokens, s);
+        defer qa.deinit();
+        const y_2d = try tnx.gemmI8Block(qa.q, hw.q, qa.s, hw.s, blk_cfg, gdn_out_dt, s);
+        defer _ = mlx.mlx_array_free(y_2d);
+        var out3 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out3);
+        try mlx.check(mlx.mlx_reshape(&out3, y_2d, &[_]c_int{ 1, total_tokens, @intCast(hw.rows) }, 3, s));
+        return out3;
+    }
+
+    if (total_tokens <= tnx.hint8_gemv.max_m and dv == 128 and @rem(hv, 2) == 0 and h8l.preRotatedEligible(&gw.out_proj, total_tokens, s)) {
+        return finishGdnDecodeOut(c, gw, sc, y_cat, ps.pre_z, ps.pre_z_off, ps.pre_z_stride, hv, dv, 1, total_tokens, s);
+    }
+
+    if (try gdn_fused.gdnNormGateFused(s, y_cat, ps.pre_z, ps.pre_z_off, ps.pre_z_stride, gw.norm_w, sc.eps_arr, false, hv, dv, 1, total_tokens)) |flat| {
+        defer _ = mlx.mlx_array_free(flat);
+        return try h8l.matmul(flat, &gw.out_proj, null, s);
+    }
+
+    const st3 = [_]c_int{ 1, 1, 1 };
+    var z_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_s);
+    try mlx.check(mlx.mlx_slice(&z_s, ps.pre_z, &[_]c_int{ 0, 0, ps.pre_z_off }, 3, &[_]c_int{ 1, total_tokens, ps.pre_z_off + value_dim }, 3, &st3, 3, s));
+    var z_heads = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_heads);
+    try mlx.check(mlx.mlx_reshape(&z_heads, z_s, &[_]c_int{ 1, total_tokens, hv, dv }, 4, s));
+
+    const y_normed = try cmm.rmsNorm(y_cat, gw.norm_w, c.rms_norm_eps, s);
+    defer _ = mlx.mlx_array_free(y_normed);
+    var z_sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_sig);
+    try mlx.check(mlx.mlx_sigmoid(&z_sig, z_heads, s));
+    var out_gated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_gated);
+    try mlx.check(mlx.mlx_multiply(&out_gated, y_normed, z_sig, s));
+
+    var out_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_flat);
+    try mlx.check(mlx.mlx_reshape(&out_flat, out_gated, &[_]c_int{ 1, total_tokens, value_dim }, 3, s));
+    return try h8l.matmul(out_flat, &gw.out_proj, null, s);
+}
+
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -3353,8 +3839,10 @@ test "qwen4_hint8: GdnScratch zero-init bat_cache, invalidateBatLayer, and deini
     var sc: GdnScratch = .{};
     defer sc.deinit();
 
-    try std.testing.expectEqual(@as(usize, 64), sc.bat_cache.len);
-    for (sc.bat_cache) |entry| {
+    try std.testing.expect(sc.bat_cache == null);
+    const bc = try sc.ensureBatCache();
+    try std.testing.expectEqual(@as(usize, 64), bc.len);
+    for (bc) |entry| {
         try std.testing.expect(entry.conv_bat.ctx == null);
         try std.testing.expect(entry.ssm_bat.ctx == null);
         try std.testing.expectEqual(@as(usize, 0), entry.conv_b);
@@ -3365,16 +3853,16 @@ test "qwen4_hint8: GdnScratch zero-init bat_cache, invalidateBatLayer, and deini
 
     var dummy_c: u8 = 0;
     var dummy_s: u8 = 0;
-    sc.bat_cache[3].conv_b = 2;
-    sc.bat_cache[3].ssm_b = 2;
-    sc.bat_cache[3].conv_ctxs[0] = @ptrCast(&dummy_c);
-    sc.bat_cache[3].ssm_ctxs[1] = @ptrCast(&dummy_s);
+    bc[3].conv_b = 2;
+    bc[3].ssm_b = 2;
+    bc[3].conv_ctxs[0] = @ptrCast(&dummy_c);
+    bc[3].ssm_ctxs[1] = @ptrCast(&dummy_s);
 
     sc.invalidateBatLayer(3);
-    try std.testing.expectEqual(@as(usize, 0), sc.bat_cache[3].conv_b);
-    try std.testing.expectEqual(@as(usize, 0), sc.bat_cache[3].ssm_b);
-    try std.testing.expect(sc.bat_cache[3].conv_ctxs[0] == null);
-    try std.testing.expect(sc.bat_cache[3].ssm_ctxs[1] == null);
+    try std.testing.expectEqual(@as(usize, 0), bc[3].conv_b);
+    try std.testing.expectEqual(@as(usize, 0), bc[3].ssm_b);
+    try std.testing.expect(bc[3].conv_ctxs[0] == null);
+    try std.testing.expect(bc[3].ssm_ctxs[1] == null);
 
     // Out-of-bounds layer index must be a safe no-op.
     sc.invalidateBatLayer(@intCast(max_bat_cache_layers));
@@ -3385,17 +3873,18 @@ test "qwen4_hint8: GdnScratch invalidateBatCache clears every layer and bumps ba
     var sc: GdnScratch = .{};
     defer sc.deinit();
 
+    const bc = try sc.ensureBatCache();
     const e0 = sc.batEpoch();
     var dummy: [2]u8 = .{ 0, 0 };
     for ([_]usize{ 0, 17, max_bat_cache_layers - 1 }) |li| {
-        sc.bat_cache[li].conv_b = 2;
-        sc.bat_cache[li].ssm_b = 2;
-        sc.bat_cache[li].conv_ctxs[0] = @ptrCast(&dummy[0]);
-        sc.bat_cache[li].ssm_ctxs[1] = @ptrCast(&dummy[1]);
+        bc[li].conv_b = 2;
+        bc[li].ssm_b = 2;
+        bc[li].conv_ctxs[0] = @ptrCast(&dummy[0]);
+        bc[li].ssm_ctxs[1] = @ptrCast(&dummy[1]);
     }
     sc.invalidateBatCache();
     try std.testing.expect(sc.batEpoch() > e0);
-    for (sc.bat_cache) |entry| {
+    for (bc) |entry| {
         try std.testing.expectEqual(@as(usize, 0), entry.conv_b);
         try std.testing.expectEqual(@as(usize, 0), entry.ssm_b);
         for (entry.conv_ctxs) |p| try std.testing.expect(p == null);

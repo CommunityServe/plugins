@@ -70,7 +70,7 @@ fn mtpDeferObserveEnabled() bool {
     return enabled;
 }
 
-pub const max_group_lanes: usize = 64;
+pub const max_group_lanes: usize = 256;
 
 var g_native_group_width_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w2_cache: std.atomic.Value(i32) = .init(-1);
@@ -79,6 +79,8 @@ var g_group_w8_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w16_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w32_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w64_cache: std.atomic.Value(i32) = .init(-1);
+var g_group_w128_cache: std.atomic.Value(i32) = .init(-1);
+var g_group_w256_cache: std.atomic.Value(i32) = .init(-1);
 
 pub fn configuredGroupWidth() u32 {
     const cached = g_native_group_width_cache.load(.monotonic);
@@ -118,7 +120,9 @@ pub fn groupBlockWidthWithMin(n_lanes: usize, min_auto_w: u8) usize {
     if (n_lanes <= 8) return cachedGroupBlockEnv(&g_group_w8_cache, "MLX_SERVE_QWEN4_GROUP_W8", 2);
     if (n_lanes <= 16) return cachedGroupBlockEnv(&g_group_w16_cache, "MLX_SERVE_QWEN4_GROUP_W16", 2);
     if (n_lanes <= 32) return cachedGroupBlockEnv(&g_group_w32_cache, "MLX_SERVE_QWEN4_GROUP_W32", 4);
-    return cachedGroupBlockEnv(&g_group_w64_cache, "MLX_SERVE_QWEN4_GROUP_W64", 4);
+    if (n_lanes <= 64) return cachedGroupBlockEnv(&g_group_w64_cache, "MLX_SERVE_QWEN4_GROUP_W64", 4);
+    if (n_lanes <= 128) return cachedGroupBlockEnv(&g_group_w128_cache, "MLX_SERVE_QWEN4_GROUP_W128", 2);
+    return cachedGroupBlockEnv(&g_group_w256_cache, "MLX_SERVE_QWEN4_GROUP_W256", 1);
 }
 
 fn minAutoWidthForGroup(
@@ -6366,7 +6370,14 @@ pub fn trunkVerifyForward(
     var ks_0d_owned: Array = .{ .ctx = null };
     defer cmm.freeArr(&qs_0d_owned);
     defer cmm.freeArr(&ks_0d_owned);
-    var sc_ver = m.gdn_scratch;
+    var sc_ver: gdn.GdnScratch = .{
+        .q_scale = m.gdn_scratch.q_scale,
+        .k_scale = m.gdn_scratch.k_scale,
+        .ones_dk = m.gdn_scratch.ones_dk,
+        .eps_arr = m.gdn_scratch.eps_arr,
+        .conv_zero_init = m.gdn_scratch.conv_zero_init,
+        .ssm_zero_init = m.gdn_scratch.ssm_zero_init,
+    };
     if (sc_ver.q_scale.ctx != null and mlx.mlx_array_ndim(sc_ver.q_scale) != 0) {
         qs_0d_owned = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_squeeze(&qs_0d_owned, sc_ver.q_scale, s));
@@ -8902,18 +8913,22 @@ pub fn trunkVerifyForwardGroup(
     var row_off: [max_group_lanes]c_int = @splat(0);
     var row_len: [max_group_lanes]c_int = @splat(0);
     var m_tot_usize: usize = 0;
-    var ids_flat_buf: [max_group_lanes * max_tree_nodes]u32 = undefined;
     for (0..n_lanes) |k| {
         if (trees[k].len == 0 or trees[k].len > max_tree_nodes or !trees[k].isLinearChain()) return error.InvalidVerifyGroup;
         row_off[k] = @intCast(m_tot_usize);
         row_len[k] = @intCast(trees[k].len);
-        @memcpy(ids_flat_buf[m_tot_usize .. m_tot_usize + trees[k].len], trees[k].tokens[0..trees[k].len]);
         m_tot_usize += trees[k].len;
+    }
+    const ids_flat_buf = try m.allocator.alloc(u32, m_tot_usize);
+    defer m.allocator.free(ids_flat_buf);
+    for (0..n_lanes) |k| {
+        const off_u: usize = @intCast(row_off[k]);
+        @memcpy(ids_flat_buf[off_u .. off_u + trees[k].len], trees[k].tokens[0..trees[k].len]);
     }
     const m_c: c_int = @intCast(m_tot_usize);
 
     var h = blk_emb: {
-        const ids_arr = mlx.mlx_array_new_data(&ids_flat_buf, &[_]c_int{m_c}, 1, .uint32);
+        const ids_arr = mlx.mlx_array_new_data(ids_flat_buf.ptr, &[_]c_int{m_c}, 1, .uint32);
         defer _ = mlx.mlx_array_free(ids_arr);
         var emb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(emb);
@@ -8933,7 +8948,11 @@ pub fn trunkVerifyForwardGroup(
     var ks_0d_owned: Array = .{ .ctx = null };
     defer cmm.freeArr(&qs_0d_owned);
     defer cmm.freeArr(&ks_0d_owned);
-    var sc_ver = m.gdn_scratch;
+    var sc_ver: struct { q_scale: Array, k_scale: Array, eps_arr: Array } = .{
+        .q_scale = m.gdn_scratch.q_scale,
+        .k_scale = m.gdn_scratch.k_scale,
+        .eps_arr = m.gdn_scratch.eps_arr,
+    };
     if (sc_ver.q_scale.ctx != null and mlx.mlx_array_ndim(sc_ver.q_scale) != 0) {
         qs_0d_owned = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_squeeze(&qs_0d_owned, sc_ver.q_scale, s));
@@ -8965,7 +8984,9 @@ pub fn trunkVerifyForwardGroup(
             break;
         }
     }
-    var qsa_caches: [max_group_lanes]QsaTreeHostCache = @splat(.{});
+    const qsa_caches = try m.allocator.alloc(QsaTreeHostCache, n_lanes);
+    defer m.allocator.free(qsa_caches);
+    @memset(qsa_caches, .{});
     defer for (0..n_lanes) |k| qsa_caches[k].deinit();
 
     const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
@@ -9034,7 +9055,8 @@ pub fn trunkVerifyForwardGroup(
         if (all_same_w) {
             anc_all = try getLinearGroupAnc(n_lanes, trees[0].len);
         } else {
-            var anc_buf: [max_group_lanes * max_tree_nodes]u32 = undefined;
+            const anc_buf = try m.allocator.alloc(u32, m_tot_usize);
+            defer m.allocator.free(anc_buf);
             var at: usize = 0;
             for (0..n_lanes) |k| {
                 for (0..trees[k].len) |ti| {
@@ -9042,7 +9064,7 @@ pub fn trunkVerifyForwardGroup(
                     at += 1;
                 }
             }
-            anc_all = mlx.mlx_array_new_data(&anc_buf, &[_]c_int{m_c}, 1, .uint32);
+            anc_all = mlx.mlx_array_new_data(anc_buf.ptr, &[_]c_int{m_c}, 1, .uint32);
         }
     }
 
@@ -9056,7 +9078,8 @@ pub fn trunkVerifyForwardGroup(
     var pre_ple_emb: Array = blk_pe: {
         if (!has_ple) break :blk_pe .{ .ctx = null };
         if (n_lanes >= 2 and ple.pleGpuGatherEnabled()) {
-            var glanes: [max_group_lanes]ple.TreeGatherLane = undefined;
+            const glanes = try m.allocator.alloc(ple.TreeGatherLane, n_lanes);
+            defer m.allocator.free(glanes);
             for (0..n_lanes) |gk| {
                 glanes[gk] = ple.treeGatherLaneOf(
                     &trunk_slots[gk].ple_state,
@@ -9750,7 +9773,7 @@ pub fn trunkVerifyForwardGroup(
                     const use_fin = gdnStateFastCommitEnabled();
                     const wk_bat = row_len[0];
                     const sc_mut = &m.gdn_scratch;
-                    const use_bat_cache = groupGdnBatCacheEnabled() and @as(usize, layer_u32) < sc_mut.bat_cache.len and n_lanes <= gdn.max_bat_cache_batch;
+                    const use_bat_cache = groupGdnBatCacheEnabled() and @as(usize, layer_u32) < gdn.max_bat_cache_layers and n_lanes <= gdn.max_bat_cache_batch;
 
                     var conv_zero_own: Array = .{ .ctx = null };
                     defer cmm.freeArr(&conv_zero_own);
@@ -9840,31 +9863,33 @@ pub fn trunkVerifyForwardGroup(
                         if (use_bat_cache and (all_conv_raw_nonnull or all_ssm_raw_nonnull)) {
                             _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
                             defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
-                            const entry = &sc_mut.bat_cache[@intCast(layer_u32)];
-                            if (all_conv_raw_nonnull and entry.conv_b == n_lanes and entry.conv_bat.ctx != null) {
-                                var hit = true;
-                                for (0..n_lanes) |k| {
-                                    if (conv_ins[k].ctx == null or conv_ins[k].ctx != entry.conv_ctxs[k]) {
-                                        hit = false;
-                                        break;
+                            if (sc_mut.bat_cache) |bc| {
+                                const entry = &bc[@intCast(layer_u32)];
+                                if (all_conv_raw_nonnull and entry.conv_b == n_lanes and entry.conv_bat.ctx != null) {
+                                    var hit = true;
+                                    for (0..n_lanes) |k| {
+                                        if (conv_ins[k].ctx == null or conv_ins[k].ctx != entry.conv_ctxs[k]) {
+                                            hit = false;
+                                            break;
+                                        }
+                                    }
+                                    if (hit) {
+                                        conv_bat = try cmm.cloneArr(entry.conv_bat);
+                                        conv_reused = true;
                                     }
                                 }
-                                if (hit) {
-                                    conv_bat = try cmm.cloneArr(entry.conv_bat);
-                                    conv_reused = true;
-                                }
-                            }
-                            if (all_ssm_raw_nonnull and entry.ssm_b == n_lanes and entry.ssm_bat.ctx != null) {
-                                var hit = true;
-                                for (0..n_lanes) |k| {
-                                    if (ssm_ins[k].ctx == null or ssm_ins[k].ctx != entry.ssm_ctxs[k]) {
-                                        hit = false;
-                                        break;
+                                if (all_ssm_raw_nonnull and entry.ssm_b == n_lanes and entry.ssm_bat.ctx != null) {
+                                    var hit = true;
+                                    for (0..n_lanes) |k| {
+                                        if (ssm_ins[k].ctx == null or ssm_ins[k].ctx != entry.ssm_ctxs[k]) {
+                                            hit = false;
+                                            break;
+                                        }
                                     }
-                                }
-                                if (hit) {
-                                    ssm_bat = try cmm.cloneArr(entry.ssm_bat);
-                                    ssm_reused = true;
+                                    if (hit) {
+                                        ssm_bat = try cmm.cloneArr(entry.ssm_bat);
+                                        ssm_reused = true;
+                                    }
                                 }
                             }
                         }
@@ -10608,7 +10633,9 @@ pub fn trunkVerifyForwardGroup(
                     if (can_batched_qsa) {
                         var pv_parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
                         defer for (0..n_lanes) |k| cmm.freeArr(&pv_parts[k]);
-                        var kv_views: [max_group_lanes]abi.KvView = @splat(.{});
+                        const kv_views = try m.allocator.alloc(abi.KvView, n_lanes);
+                        defer m.allocator.free(kv_views);
+                        @memset(kv_views, .{});
                         var kv_has_hist: [max_group_lanes]bool = @splat(false);
                         defer for (0..n_lanes) |k| {
                             if (kv_has_hist[k]) cache_ops.release(&kv_views[k]);
@@ -10637,9 +10664,12 @@ pub fn trunkVerifyForwardGroup(
                             }
                         }
                         if (all_pv_ok) {
-                            var sc_lanes: [max_group_lanes]tnx.qsa.QsaScoreBatchLane = undefined;
-                            var sel_lanes: [max_group_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
-                            var tr_lanes: [max_group_lanes]tnx.qsa.QsaTreeBatchLane = undefined;
+                            const sc_lanes = try m.allocator.alloc(tnx.qsa.QsaScoreBatchLane, n_lanes);
+                            defer m.allocator.free(sc_lanes);
+                            const sel_lanes = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
+                            defer m.allocator.free(sel_lanes);
+                            const tr_lanes = try m.allocator.alloc(tnx.qsa.QsaTreeBatchLane, n_lanes);
+                            defer m.allocator.free(tr_lanes);
 
                             for (0..n_lanes) |k| {
                                 const hist_len: c_int = @intCast(cache_ops.len(caches[k], kv_layer));
@@ -10801,8 +10831,11 @@ pub fn trunkVerifyForwardGroup(
                     };
 
                     if (can_batched_dense_sdpa) {
-                        var tr_lanes: [max_group_lanes]tnx.qsa.QsaTreeBatchLane = undefined;
-                        var kv_views: [max_group_lanes]abi.KvView = @splat(.{});
+                        const tr_lanes = try m.allocator.alloc(tnx.qsa.QsaTreeBatchLane, n_lanes);
+                        defer m.allocator.free(tr_lanes);
+                        const kv_views = try m.allocator.alloc(abi.KvView, n_lanes);
+                        defer m.allocator.free(kv_views);
+                        @memset(kv_views, .{});
                         var kv_has_hist: [max_group_lanes]bool = @splat(false);
                         defer for (0..n_lanes) |k| {
                             if (kv_has_hist[k]) cache_ops.release(&kv_views[k]);
@@ -13041,7 +13074,8 @@ pub fn draftStepGroup(
     var offsets: [max_group_lanes]c_int = undefined;
     var caches: [max_group_lanes]abi.Handle = undefined;
     var sms: [max_group_lanes]abi.Array = undefined;
-    var trees: [max_group_lanes]TreeSpec = undefined;
+    const trees = try m.allocator.alloc(TreeSpec, n_lanes);
+    defer m.allocator.free(trees);
     var used_copy: [max_group_lanes]bool = @splat(false);
     const caps = try m.allocator.alloc(VerifyCapture, n_lanes);
     var cap_inited: [max_group_lanes]bool = @splat(false);
@@ -13096,7 +13130,9 @@ pub fn draftStepGroup(
     const df2_pool_cnt_before: usize = m.df2_kv_pool.active_count;
     const t_draft0: u64 = if (prof_on) mtpProfNowNs() else 0;
     if (n_draft > 0) {
-        var df_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0));
+        const df_toks = try m.allocator.alloc([dflash2_mod.max_block_size]u32, n_draft);
+        defer m.allocator.free(df_toks);
+        @memset(df_toks, @splat(0));
         var df_lens: [max_group_lanes]usize = @splat(0);
         const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
         if (dflash2_mod.df2GroupKvPoolEnabled() and n_draft >= 2) {
@@ -13187,7 +13223,9 @@ pub fn draftStepGroup(
     const batch_ctx = dflash2_mod.df2BatchCtxEnabled();
     const skip_nospec_ctx = dflash2_mod.df2SkipNospecCtxEnabled() and max_drafts_grp == 0 and m_tot_grp == n_lanes;
     const n_caps_df2 = dw.targetLayers().len;
-    var kept_caps_buf: [max_group_lanes][dflash2_mod.max_target_layers]Array = @splat(@splat(.{ .ctx = null }));
+    const kept_caps_buf = try m.allocator.alloc([dflash2_mod.max_target_layers]Array, n_lanes);
+    defer m.allocator.free(kept_caps_buf);
+    @memset(kept_caps_buf, @splat(.{ .ctx = null }));
     defer for (0..n_lanes) |k_free| {
         for (0..n_caps_df2) |ci_free| {
             cmm.freeArr(&kept_caps_buf[k_free][ci_free]);
@@ -13221,7 +13259,9 @@ pub fn draftStepGroup(
     var all_root_accept = have_bat_caps;
     var all_seq_prefix = have_bat_caps;
     var all_lanes_seq_prefix = true;
-    var lane_paths: [max_group_lanes][max_tree_nodes]i32 = @splat(@splat(0));
+    const lane_paths = try m.allocator.alloc([max_tree_nodes]i32, n_lanes);
+    defer m.allocator.free(lane_paths);
+    @memset(lane_paths, @splat(0));
     var lane_path_lens: [max_group_lanes]usize = @splat(0);
     var lane_path_lens_i32: [max_group_lanes]i32 = @splat(1);
     var lane_next_toks: [max_group_lanes]u32 = @splat(0);
@@ -13334,7 +13374,8 @@ pub fn draftStepGroup(
 
     var shared_df2_taps: [5]Array = @splat(.{ .ctx = null });
     defer for (&shared_df2_taps) |*tp| cmm.freeArr(tp);
-    var ctx_src_rows: [max_group_lanes * max_tree_nodes]i32 = undefined;
+    const ctx_src_rows = try m.allocator.alloc(i32, m_tot_grp);
+    defer m.allocator.free(ctx_src_rows);
     var ctx_write_ns: [max_group_lanes]usize = undefined;
     var ctx_src_n: usize = 0;
     var can_fast_df2_taps = dflash2_mod.df2BatchCommitKvEnabled() and batch_ctx and !skip_nospec_ctx and n_caps_df2 == 5 and mlx.streamIsGpu(m.s);
@@ -13752,7 +13793,8 @@ pub fn draftVerifyGroup(
     var offsets: [max_group_lanes]c_int = undefined;
     var caches: [max_group_lanes]abi.Handle = undefined;
     var sms: [max_group_lanes]abi.Array = undefined;
-    var trees: [max_group_lanes]TreeSpec = undefined;
+    const trees = try m.allocator.alloc(TreeSpec, n_lanes);
+    defer m.allocator.free(trees);
     var used_copy: [max_group_lanes]bool = @splat(false);
     const caps = try m.allocator.alloc(VerifyCapture, n_lanes);
     var cap_inited: [max_group_lanes]bool = @splat(false);
@@ -13828,7 +13870,9 @@ pub fn draftVerifyGroup(
     const df2_pool_cnt_before: usize = m.df2_kv_pool.active_count;
     if (n_draft > 0) {
         const dw = dw_opt.?;
-        var df_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0));
+        const df_toks = try m.allocator.alloc([dflash2_mod.max_block_size]u32, n_draft);
+        defer m.allocator.free(df_toks);
+        @memset(df_toks, @splat(0));
         var df_lens: [max_group_lanes]usize = @splat(0);
         var df_probs: [max_group_lanes]Array = @splat(.{ .ctx = null });
         defer for (0..n_draft) |di| cmm.freeArr(&df_probs[di]);
@@ -13879,84 +13923,88 @@ pub fn draftVerifyGroup(
                 df_lens[0..n_draft],
             );
         } else {
-            var gr_ptrs: [max_group_lanes]*const dflash2_mod.Dflash2State = undefined;
-            var gr_anchors: [max_group_lanes]u32 = undefined;
-            var gr_sms: [max_group_lanes]?Array = @splat(null);
-            var gr_map: [max_group_lanes]usize = undefined;
-            var gr_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0));
-            var gr_lens: [max_group_lanes]usize = @splat(0);
+            const MixedScratch = struct {
+                gr_ptrs: [max_group_lanes]*const dflash2_mod.Dflash2State = undefined,
+                gr_anchors: [max_group_lanes]u32 = undefined,
+                gr_sms: [max_group_lanes]?Array = @splat(null),
+                gr_map: [max_group_lanes]usize = undefined,
+                gr_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0)),
+                gr_lens: [max_group_lanes]usize = @splat(0),
+                sp_ptrs: [max_group_lanes]*const dflash2_mod.Dflash2State = undefined,
+                sp_anchors: [max_group_lanes]u32 = undefined,
+                sp_sms: [max_group_lanes]?Array = @splat(null),
+                sp_temps: [max_group_lanes]f32 = @splat(0),
+                sp_seeds: [max_group_lanes]u64 = @splat(0),
+                sp_map: [max_group_lanes]usize = undefined,
+                sp_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0)),
+                sp_lens: [max_group_lanes]usize = @splat(0),
+                sp_probs: [max_group_lanes]Array = @splat(.{ .ctx = null }),
+            };
+            const ms_buf = try m.allocator.create(MixedScratch);
+            defer m.allocator.destroy(ms_buf);
+            ms_buf.* = .{};
+            defer for (0..n_draft) |si| cmm.freeArr(&ms_buf.sp_probs[si]);
             var n_gr: usize = 0;
-
-            var sp_ptrs: [max_group_lanes]*const dflash2_mod.Dflash2State = undefined;
-            var sp_anchors: [max_group_lanes]u32 = undefined;
-            var sp_sms: [max_group_lanes]?Array = @splat(null);
-            var sp_temps: [max_group_lanes]f32 = @splat(0);
-            var sp_seeds: [max_group_lanes]u64 = @splat(0);
-            var sp_map: [max_group_lanes]usize = undefined;
-            var sp_toks: [max_group_lanes][dflash2_mod.max_block_size]u32 = @splat(@splat(0));
-            var sp_lens: [max_group_lanes]usize = @splat(0);
-            var sp_probs: [max_group_lanes]Array = @splat(.{ .ctx = null });
-            defer for (0..n_draft) |si| cmm.freeArr(&sp_probs[si]);
             var n_sp: usize = 0;
 
             for (0..n_draft) |di| {
                 if (ds_sampled[di]) {
-                    sp_ptrs[n_sp] = ds_ptrs[di];
-                    sp_anchors[n_sp] = ds_anchors[di];
-                    sp_sms[n_sp] = ds_sms[di];
-                    sp_temps[n_sp] = ds_temps[di];
-                    sp_seeds[n_sp] = ds_seeds[di];
-                    sp_map[n_sp] = di;
+                    ms_buf.sp_ptrs[n_sp] = ds_ptrs[di];
+                    ms_buf.sp_anchors[n_sp] = ds_anchors[di];
+                    ms_buf.sp_sms[n_sp] = ds_sms[di];
+                    ms_buf.sp_temps[n_sp] = ds_temps[di];
+                    ms_buf.sp_seeds[n_sp] = ds_seeds[di];
+                    ms_buf.sp_map[n_sp] = di;
                     n_sp += 1;
                 } else {
-                    gr_ptrs[n_gr] = ds_ptrs[di];
-                    gr_anchors[n_gr] = ds_anchors[di];
-                    gr_sms[n_gr] = ds_sms[di];
-                    gr_map[n_gr] = di;
+                    ms_buf.gr_ptrs[n_gr] = ds_ptrs[di];
+                    ms_buf.gr_anchors[n_gr] = ds_anchors[di];
+                    ms_buf.gr_sms[n_gr] = ds_sms[di];
+                    ms_buf.gr_map[n_gr] = di;
                     n_gr += 1;
                 }
             }
             if (n_gr > 0) {
                 try dflash2_mod.Dflash2State.draftBlockBatch(
-                    gr_ptrs[0..n_gr],
+                    ms_buf.gr_ptrs[0..n_gr],
                     dw,
-                    gr_anchors[0..n_gr],
+                    ms_buf.gr_anchors[0..n_gr],
                     m.embed_w,
                     &m.lm_head,
                     q2_opt,
-                    gr_sms[0..n_gr],
+                    ms_buf.gr_sms[0..n_gr],
                     max_drafts_grp,
-                    gr_toks[0..n_gr],
-                    gr_lens[0..n_gr],
+                    ms_buf.gr_toks[0..n_gr],
+                    ms_buf.gr_lens[0..n_gr],
                 );
                 for (0..n_gr) |gi| {
-                    const orig = gr_map[gi];
-                    df_lens[orig] = gr_lens[gi];
-                    @memcpy(df_toks[orig][0..gr_lens[gi]], gr_toks[gi][0..gr_lens[gi]]);
+                    const orig = ms_buf.gr_map[gi];
+                    df_lens[orig] = ms_buf.gr_lens[gi];
+                    @memcpy(df_toks[orig][0..ms_buf.gr_lens[gi]], ms_buf.gr_toks[gi][0..ms_buf.gr_lens[gi]]);
                 }
             }
             if (n_sp > 0) {
                 try dflash2_mod.Dflash2State.draftBlockBatchSampledSeeds(
-                    sp_ptrs[0..n_sp],
+                    ms_buf.sp_ptrs[0..n_sp],
                     dw,
-                    sp_anchors[0..n_sp],
+                    ms_buf.sp_anchors[0..n_sp],
                     m.embed_w,
                     &m.lm_head,
                     q2_opt,
-                    sp_sms[0..n_sp],
-                    sp_temps[0..n_sp],
-                    sp_seeds[0..n_sp],
+                    ms_buf.sp_sms[0..n_sp],
+                    ms_buf.sp_temps[0..n_sp],
+                    ms_buf.sp_seeds[0..n_sp],
                     max_sampled_grp,
-                    sp_toks[0..n_sp],
-                    sp_lens[0..n_sp],
-                    sp_probs[0..n_sp],
+                    ms_buf.sp_toks[0..n_sp],
+                    ms_buf.sp_lens[0..n_sp],
+                    ms_buf.sp_probs[0..n_sp],
                 );
                 for (0..n_sp) |si| {
-                    const orig = sp_map[si];
-                    df_lens[orig] = sp_lens[si];
-                    @memcpy(df_toks[orig][0..sp_lens[si]], sp_toks[si][0..sp_lens[si]]);
-                    df_probs[orig] = sp_probs[si];
-                    sp_probs[si] = .{ .ctx = null };
+                    const orig = ms_buf.sp_map[si];
+                    df_lens[orig] = ms_buf.sp_lens[si];
+                    @memcpy(df_toks[orig][0..ms_buf.sp_lens[si]], ms_buf.sp_toks[si][0..ms_buf.sp_lens[si]]);
+                    df_probs[orig] = ms_buf.sp_probs[si];
+                    ms_buf.sp_probs[si] = .{ .ctx = null };
                 }
             }
         }
@@ -15560,7 +15608,7 @@ fn commitGroupGdnBatched(
 
         var next_conv_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null);
         var next_ssm_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null);
-        var ctxs_ok = fill_bat_cache and @as(usize, layer_u32) < sc_mut.bat_cache.len;
+        var ctxs_ok = fill_bat_cache and @as(usize, layer_u32) < gdn.max_bat_cache_layers;
 
         var s_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(s_vec);
@@ -15644,7 +15692,8 @@ fn commitGroupGdnBatched(
                 {
                     _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
                     defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
-                    const entry = &sc_mut.bat_cache[@intCast(layer_u32)];
+                    const bc = try sc_mut.ensureBatCacheLocked();
+                    const entry = &bc[@intCast(layer_u32)];
                     old_conv = entry.conv_bat;
                     old_ssm = entry.ssm_bat;
                     entry.conv_bat = next_conv_bat;
@@ -15683,9 +15732,10 @@ fn commitGroupGdnBatched(
         {
             _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
+            const bc = try sc_mut.ensureBatCacheLocked();
             for (0..pending_bat_n) |pbi| {
                 const pb = &pb_slice[pbi];
-                const entry = &sc_mut.bat_cache[@intCast(pb.layer_u32)];
+                const entry = &bc[@intCast(pb.layer_u32)];
                 old_convs[pbi] = entry.conv_bat;
                 old_ssms[pbi] = entry.ssm_bat;
                 entry.conv_bat = pb.conv_bat;
@@ -16040,7 +16090,7 @@ fn updateBatCacheFromGroupCommit(
         if (ly.attn != .linear) continue;
         defer gi += 1;
         const layer_u32: u32 = @intCast(li);
-        if (@as(usize, layer_u32) >= sc_mut.bat_cache.len) continue;
+        if (@as(usize, layer_u32) >= gdn.max_bat_cache_layers) continue;
         if (gi >= fin_convs.len) {
             sc_mut.invalidateBatLayer(layer_u32);
             continue;
@@ -16105,7 +16155,8 @@ fn updateBatCacheFromGroupCommit(
         {
             _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
-            const entry = &sc_mut.bat_cache[@intCast(layer_u32)];
+            const bc = try sc_mut.ensureBatCacheLocked();
+            const entry = &bc[@intCast(layer_u32)];
             old_conv = entry.conv_bat;
             old_ssm = entry.ssm_bat;
             entry.conv_bat = next_conv_bat;
@@ -16855,6 +16906,96 @@ test "mtp: sampled solo accept prefix, stop truncation, and env flags" {
     const dec_zero = truncateSampledStop(&r_toks, 0, 40, &stops);
     try std.testing.expectEqual(@as(u32, 0), dec_zero.accepted);
     try std.testing.expectEqual(@as(u32, 40), dec_zero.next_token);
+}
+
+test "mtp: Wave 13A B=128/256 native group lift caps, defaults, env parsing, and off-stack GdnScratch" {
+    try std.testing.expectEqual(@as(usize, 256), max_group_lanes);
+    try std.testing.expectEqual(@as(usize, 256), gdn.max_bat_cache_batch);
+    try std.testing.expectEqual(@as(usize, 256), attn.max_batched_decode_lanes);
+    try std.testing.expectEqual(@as(usize, 256), dflash2_mod.max_dflash_batch);
+    try std.testing.expect(@sizeOf(gdn.GdnScratch) < 4096);
+
+    const prev_auto = group_planner.setAutoPlannerEnabledForTest(false);
+    defer _ = group_planner.setAutoPlannerEnabledForTest(prev_auto);
+
+    const SavedEnv = struct {
+        name: [*:0]const u8,
+        cache: *std.atomic.Value(i32),
+        prev_cache: i32,
+        prev_val: ?[:0]const u8,
+
+        fn save(alloc: std.mem.Allocator, name: [*:0]const u8, cache: *std.atomic.Value(i32)) !@This() {
+            const pv: ?[:0]const u8 = if (std.c.getenv(name)) |v|
+                try alloc.dupeSentinel(u8, std.mem.span(v), 0)
+            else
+                null;
+            return .{ .name = name, .cache = cache, .prev_cache = cache.load(.monotonic), .prev_val = pv };
+        }
+
+        fn restore(self: @This(), alloc: std.mem.Allocator) void {
+            if (self.prev_val) |pv| {
+                _ = mtp_test_c.setenv(self.name, pv.ptr, 1);
+                alloc.free(pv);
+            } else {
+                _ = mtp_test_c.unsetenv(self.name);
+            }
+            self.cache.store(self.prev_cache, .monotonic);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const saved = [_]SavedEnv{
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_NATIVE_GROUP_WIDTH", &g_native_group_width_cache),
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_GROUP_W16", &g_group_w16_cache),
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_GROUP_W32", &g_group_w32_cache),
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_GROUP_W64", &g_group_w64_cache),
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_GROUP_W128", &g_group_w128_cache),
+        try SavedEnv.save(alloc, "MLX_SERVE_QWEN4_GROUP_W256", &g_group_w256_cache),
+    };
+    defer for (saved) |sv| sv.restore(alloc);
+
+    // Defaults (unset env): B<=64 preserved, B=65..128 -> 2, B=129..256 -> 1.
+    for (saved) |sv| {
+        _ = mtp_test_c.unsetenv(sv.name);
+        sv.cache.store(-1, .monotonic);
+    }
+    try std.testing.expectEqual(@as(usize, 2), groupBlockWidth(16));
+    try std.testing.expectEqual(@as(usize, 4), groupBlockWidth(32));
+    try std.testing.expectEqual(@as(usize, 4), groupBlockWidth(64));
+    try std.testing.expectEqual(@as(usize, 2), groupBlockWidth(65));
+    try std.testing.expectEqual(@as(usize, 2), groupBlockWidth(128));
+    try std.testing.expectEqual(@as(usize, 1), groupBlockWidth(129));
+    try std.testing.expectEqual(@as(usize, 1), groupBlockWidth(256));
+
+    // Env overrides + clamping for GROUP_W128 and GROUP_W256.
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_GROUP_W128", "3", 1);
+    g_group_w128_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 3), groupBlockWidth(128));
+
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_GROUP_W256", "2", 1);
+    g_group_w256_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 2), groupBlockWidth(256));
+
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_GROUP_W128", "99", 1);
+    g_group_w128_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 8), groupBlockWidth(128));
+
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_GROUP_W256", "0", 1);
+    g_group_w256_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), groupBlockWidth(256));
+
+    // NATIVE_GROUP_WIDTH parses 128/256 and clamps >256 to 256.
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_NATIVE_GROUP_WIDTH", "128", 1);
+    g_native_group_width_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(u32, 128), configuredGroupWidth());
+
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_NATIVE_GROUP_WIDTH", "256", 1);
+    g_native_group_width_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(u32, 256), configuredGroupWidth());
+
+    _ = mtp_test_c.setenv("MLX_SERVE_QWEN4_NATIVE_GROUP_WIDTH", "512", 1);
+    g_native_group_width_cache.store(-1, .monotonic);
+    try std.testing.expectEqual(@as(u32, 256), configuredGroupWidth());
 }
 
 test "gpu-q4h8: dflash2 filterLogitsTopKTopPMinP tie-break, top_p nucleus, and min_p" {
@@ -19548,7 +19689,10 @@ pub fn runWave5cSampledParity(st: Stream) !void {
 
                     if (rnd_i == 1 and bat_flag == 2) {
                         _ = std.c.pthread_mutex_lock(&m_ref.gdn_scratch.bat_mu);
-                        hit_seen = (m_ref.gdn_scratch.bat_cache[0].conv_b == 2 and m_ref.gdn_scratch.bat_cache[0].ssm_b == 2);
+                        hit_seen = if (m_ref.gdn_scratch.bat_cache) |bc|
+                            (bc[0].conv_b == 2 and bc[0].ssm_b == 2)
+                        else
+                            false;
                         _ = std.c.pthread_mutex_unlock(&m_ref.gdn_scratch.bat_mu);
                     }
 
@@ -19616,10 +19760,11 @@ pub fn runWave5cSampledParity(st: Stream) !void {
         // Verify invalidateAllBatLayers cleans up cached tensors cleanly.
         invalidateAllBatLayers(&mdl.gdn_scratch, mdl.layers);
         _ = std.c.pthread_mutex_lock(&mdl.gdn_scratch.bat_mu);
-        const conv_b_after = mdl.gdn_scratch.bat_cache[0].conv_b;
-        const ssm_b_after = mdl.gdn_scratch.bat_cache[0].ssm_b;
-        const conv_ctx_after = mdl.gdn_scratch.bat_cache[0].conv_bat.ctx;
-        const ssm_ctx_after = mdl.gdn_scratch.bat_cache[0].ssm_bat.ctx;
+        const bc_after = mdl.gdn_scratch.bat_cache.?;
+        const conv_b_after = bc_after[0].conv_b;
+        const ssm_b_after = bc_after[0].ssm_b;
+        const conv_ctx_after = bc_after[0].conv_bat.ctx;
+        const ssm_ctx_after = bc_after[0].ssm_bat.ctx;
         _ = std.c.pthread_mutex_unlock(&mdl.gdn_scratch.bat_mu);
         try std.testing.expectEqual(@as(usize, 0), conv_b_after);
         try std.testing.expectEqual(@as(usize, 0), ssm_b_after);

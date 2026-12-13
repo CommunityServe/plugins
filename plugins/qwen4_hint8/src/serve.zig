@@ -486,7 +486,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         }
         const n_slots = f.positions.len;
         if (n_slots == 0 or n_slots > mtp_mod.max_group_lanes) {
-            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..64 slots");
+            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..256 slots");
         }
         if (n_slots > 1) {
             sv.maybeRaiseWarmPoolCap(n_slots);
@@ -527,6 +527,60 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
     model_mod.forward(&sv.loaded, slot, mtp_slot, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    return .ok;
+}
+
+fn forwardGroupSerial(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, nu: usize) abi.Verdict {
+    for (0..nu) |k| {
+        const v = forward(mp, &fs[k], &outs[k]);
+        if (!v.isOk()) return v;
+    }
+    return .ok;
+}
+
+pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    if (n == 0) return .ok;
+    const sv = servedOf(mp);
+    const nu: usize = @intCast(n);
+    if (nu == 1 or nu > mtp_mod.max_group_lanes) {
+        return forwardGroupSerial(mp, fs, outs, nu);
+    }
+    const cache_ops0 = fs[0].cache_ops orelse return forwardGroupSerial(mp, fs, outs, nu);
+    for (0..nu) |k| {
+        const fk = &fs[k];
+        if (!abi.declaresMode(sv.caps, fk.mode)) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.mode == .batched_rows or fk.mode == .verify) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.rows == 0 or fk.caches.len == 0 or fk.cache_ops == null) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.cache_ops.? != cache_ops0) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.slots.len == 0) return forwardGroupSerial(mp, fs, outs, nu);
+        const sid_k = fk.slots.slice()[0];
+        for (0..k) |j| {
+            if (fs[j].slots.slice()[0] == sid_k) return forwardGroupSerial(mp, fs, outs, nu);
+        }
+    }
+    sv.maybeRaiseWarmPoolCap(nu);
+    sv.cb_limits.follow(true);
+    const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
+    const slots = gpa.alloc(*model_mod.SlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(slots);
+    const mtp_slots = gpa.alloc(?*mtp_mod.MtpSlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(mtp_slots);
+    for (0..nu) |k| {
+        const sid = fs[k].slots.slice()[0];
+        slots[k] = sv.slotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        mtp_slots[k] = if (has_mtp)
+            sv.mtpSlotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e))
+        else
+            null;
+    }
+    if (sv.open_verify_slot) |prev_sid| {
+        if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
+        sv.open_verify_slot = null;
+    }
+    mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+    model_mod.forwardPrefillGroup(&sv.loaded, slots, mtp_slots, fs[0..nu], outs[0..nu]) catch |e| {
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
     return .ok;
 }
 

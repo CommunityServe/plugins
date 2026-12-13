@@ -515,8 +515,8 @@ pub fn forwardBatched(
     var emb_cat: Array = .{ .ctx = null };
     defer cmm.freeArr(&emb_cat);
 
-    const gpu_emb_opt: ?Array = if (b_cnt >= 2 and pleGpuGatherEnabled() and b_cnt <= 64) blk_gpu: {
-        var glanes: [64]TreeGatherLane = undefined;
+    const gpu_emb_opt: ?Array = if (b_cnt >= 2 and pleGpuGatherEnabled() and b_cnt <= 256) blk_gpu: {
+        var glanes: [256]TreeGatherLane = undefined;
         const root_parent = [_]i32{-1};
         for (0..b_cnt) |bi| {
             glanes[bi] = treeGatherLaneOf(states[bi], ids[bi .. bi + 1], &root_parent);
@@ -782,7 +782,7 @@ fn forwardWithEmb(
             if (any_prev) {
                 var zero_slot: Array = .{ .ctx = null };
                 defer cmm.freeArr(&zero_slot);
-                var prev_buf: [64]Array = @splat(.{ .ctx = null });
+                var prev_buf: [256]Array = @splat(.{ .ctx = null });
                 if (b_u > prev_buf.len) return error.InvalidBatchSize;
                 for (0..b_u) |bi| {
                     if (states[bi].conv_state.ctx != null) {
@@ -914,7 +914,7 @@ fn forwardWithEmb(
     } else {
         var zero_slot: Array = .{ .ctx = null };
         defer cmm.freeArr(&zero_slot);
-        var prev_buf: [64]Array = @splat(.{ .ctx = null });
+        var prev_buf: [256]Array = @splat(.{ .ctx = null });
         const b_u: usize = @intCast(batch);
         if (b_u > prev_buf.len) return error.InvalidBatchSize;
         for (0..b_u) |bi| {

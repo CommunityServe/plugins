@@ -1432,7 +1432,7 @@ pub fn forward(
     return forwardWithRot(c, aw, qsa, x, null, cache_ops, cache, layer, offset, batch, seq_len, angles_opt, eps_arr_opt, s);
 }
 
-const AttnProjOut = struct {
+pub const AttnProjOut = struct {
     q_proj: Array = .{ .ctx = null },
     k_proj: Array = .{ .ctx = null },
     v_proj: Array = .{ .ctx = null },
@@ -1440,7 +1440,7 @@ const AttnProjOut = struct {
     j_all: Array = .{ .ctx = null },
     j_stride: c_int = 0,
 
-    fn deinit(self: *AttnProjOut) void {
+    pub fn deinit(self: *AttnProjOut) void {
         cmm.freeArr(&self.q_proj);
         cmm.freeArr(&self.k_proj);
         cmm.freeArr(&self.v_proj);
@@ -1449,6 +1449,14 @@ const AttnProjOut = struct {
     }
 };
 
+fn blockConfigForAttn(fmt: h8l.Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
+    const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+    if (tile_mode > 0) {
+        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
+    }
+    return tnx.blockConfigFor(fmt, m, n, k);
+}
+
 pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, aw: *const FullAttnWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
     _ = c;
     if (batch != 1 or seq_len < 256 or !mlx.streamIsGpu(s) or hessian.isActive() or h8l.trunkQ4AllEnabled()) return false;
@@ -1456,10 +1464,10 @@ pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, aw: *const FullAttnWeights, ba
     if (jq != .hint8) return false;
     const hw = jq.hint8;
     if (hw.fmt.scale != .block or hw.fmt.h != 256 or hw.fmt.b != 256 or hw.fmt.wrow) return false;
-    return tnx.blockConfigFor(hw.fmt, seq_len, @intCast(hw.rows), @intCast(hw.cols)) != null;
+    return blockConfigForAttn(hw.fmt, seq_len, @intCast(hw.rows), @intCast(hw.cols)) != null;
 }
 
-fn projectAttnInputs(
+pub fn projectAttnInputs(
     c: *const cfg_mod.Config,
     aw: *const FullAttnWeights,
     x: Array,
@@ -1490,7 +1498,7 @@ fn projectAttnInputs(
             const xs = x_s_opt orelse return error.MissingPreQuantizedInput;
             if (jq.* != .hint8) return error.MissingPreQuantizedInput;
             const hw = &jq.hint8;
-            const blk_cfg = tnx.blockConfigFor(hw.fmt, batch * seq_len, @intCast(hw.rows), @intCast(hw.cols)) orelse return error.Hint8BlockConfigMissing;
+            const blk_cfg = blockConfigForAttn(hw.fmt, batch * seq_len, @intCast(hw.rows), @intCast(hw.cols)) orelse return error.Hint8BlockConfigMissing;
             const j_2d = try tnx.gemmI8Block(xq, hw.q, xs, hw.s, blk_cfg, .bfloat16, s);
             defer _ = mlx.mlx_array_free(j_2d);
             var j_3d = mlx.mlx_array_new();
@@ -1588,7 +1596,7 @@ pub fn finishAttnOutStrided(
         aw.o_proj.hint8.fmt.h == 256 and aw.o_proj.hint8.fmt.b == 256 and mlx.streamIsGpu(s))
     {
         const hw = &aw.o_proj.hint8;
-        if (tnx.blockConfigFor(hw.fmt, seq_len, @intCast(hw.rows), @intCast(hw.cols))) |blk_cfg| {
+        if (blockConfigForAttn(hw.fmt, seq_len, @intCast(hw.rows), @intCast(hw.cols))) |blk_cfg| {
             const a_dt = mlx.mlx_array_dtype(attn_out);
             const out_dt: mlx.mlx_dtype = if (a_dt == .float32) .bfloat16 else a_dt;
             var qa = try tnx.qwen4.epilogue.attnGateMulQuantPrefill(attn_out, q_epi, h_count, seq_len, q_epi_stride, s);
@@ -1656,7 +1664,7 @@ pub fn forwardBatchedDecode(
     return forwardBatchedDecodeWithPrecomputed(allocator, c, aw, qsa_slots, x, x_rot_opt, cache_ops, caches, layer, offsets, eps_arr_opt, null, s);
 }
 
-pub const max_batched_decode_lanes: usize = 64;
+pub const max_batched_decode_lanes: usize = 256;
 
 /// Batched QSA score + top-k block selection over `1..max_batched_decode_lanes` lanes.
 /// Fast path (`<= 16` lanes) dispatches directly with zero extra slices/concats.
@@ -2252,12 +2260,15 @@ pub fn forwardBatchedDecodeWithPrecomputed(
         const dense_kv_limit: c_int = budget_tok + ratio - 1;
         // Largest per-lane selected-block count under that threshold: `(dense_kv_limit) / ratio` (= budget / ratio).
         const dense_kb_cap: c_int = @divTrunc(dense_kv_limit, ratio);
-        var kv_views: [max_batched_decode_lanes]abi.KvView = @splat(.{});
+        const kv_views = try allocator.alloc(abi.KvView, b_cnt);
+        defer allocator.free(kv_views);
+        @memset(kv_views, .{});
         var kv_has_hist: [max_batched_decode_lanes]bool = @splat(false);
         defer for (0..b_cnt) |bi| {
             if (kv_has_hist[bi]) cache_ops.release(&kv_views[bi]);
         };
-        var tr_lanes: [max_batched_decode_lanes]tnx.qsa.QsaTreeBatchLane = undefined;
+        const tr_lanes = try allocator.alloc(tnx.qsa.QsaTreeBatchLane, b_cnt);
+        defer allocator.free(tr_lanes);
         var lane_is_sparse: [max_batched_decode_lanes]bool = @splat(false);
         var max_nb: c_int = 0;
         var n_sparse_lanes: usize = 0;
@@ -2334,8 +2345,10 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                 if (is_mixed) {
                     // Mixed dense (`kb == 0`) + sparse (`kb == 512`): update QSA history on sparse lanes
                     // and score/select ONLY sparse lanes into `[1, B, kb_stride]` via `qsaScoreAndSelectMixedBatch`.
-                    var sc_lanes: [max_batched_decode_lanes]tnx.qsa.QsaScoreBatchLane = undefined;
-                    var sel_lanes: [max_batched_decode_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+                    const sc_lanes = try allocator.alloc(tnx.qsa.QsaScoreBatchLane, b_cnt);
+                    defer allocator.free(sc_lanes);
+                    const sel_lanes = try allocator.alloc(tnx.qsa.QsaSelectBatchLane, b_cnt);
+                    defer allocator.free(sel_lanes);
                     var row_offs_m: [max_batched_decode_lanes]c_int = undefined;
                     var row_lens_m: [max_batched_decode_lanes]c_int = undefined;
                     var owned_pvs: [max_batched_decode_lanes]Array = @splat(.{ .ctx = null });
@@ -2675,14 +2688,14 @@ fn slicePrequantQ(q_q: Array, q_s: Array, h_count: c_int, seq_len: c_int, hd: c_
     return .{ .q = q_c, .s = s_1d };
 }
 
-pub fn forwardWithPreQuant(
+fn forwardCoreFromProjSlice(
     c: *const cfg_mod.Config,
     aw: *const FullAttnWeights,
     qsa: *QsaSlotLayer,
-    x: Array,
-    x_rot_opt: ?Array,
-    x_q_opt: ?Array,
-    x_s_opt: ?Array,
+    q_proj: Array,
+    k_proj: Array,
+    v_proj: Array,
+    idx_qk_arr: Array,
     cache_ops: *const abi.CacheOps,
     cache: abi.Handle,
     layer: u32,
@@ -2691,6 +2704,7 @@ pub fn forwardWithPreQuant(
     seq_len: c_int,
     angles_opt: ?Array,
     eps_arr_opt: ?Array,
+    gate_out: ?*Array,
     s: Stream,
 ) !Array {
     const h_count: c_int = @intCast(c.num_attention_heads);
@@ -2703,13 +2717,6 @@ pub fn forwardWithPreQuant(
     const budget: c_int = @intCast(c.indexer_budget);
     const prefix_len: c_int = budget + ratio;
     const kv: c_int = offset + seq_len;
-
-    var proj = try projectAttnInputs(c, aw, x, x_rot_opt, x_q_opt, x_s_opt, batch, seq_len, h_count, kv_h, hd, s);
-    defer proj.deinit();
-    const q_proj = proj.q_proj;
-    const k_proj = proj.k_proj;
-    const v_proj = proj.v_proj;
-    const idx_qk_arr = proj.idx_qk_arr;
 
     const dense_prefix = qsaDensePrefixEnabled() and batch == 1 and offset == 0 and hd == 256 and
         kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and
@@ -2964,7 +2971,108 @@ pub fn forwardWithPreQuant(
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, s));
     }
 
-    const q_epi = if (proj.j_all.ctx != null) proj.j_all else q_proj;
+    if (gate_out) |gout| {
+        gout.* = gate;
+        gate = .{ .ctx = null };
+    }
+    const res = attn_out;
+    attn_out = .{ .ctx = null };
+    return res;
+}
+
+/// Per-slot full-attention + QSA core from batched pre-projected Q/K/V/idx tensors `[1, total_tokens, ...]`.
+/// Slices `[start .. start + seq_len]`, updates the slot's QSA indexer + KV cache, runs SDPA,
+/// and returns `[1, h_count, seq_len, hd]` for batched concat + `finishAttnOutStrided`.
+pub fn forwardCoreFromPreProj(
+    c: *const cfg_mod.Config,
+    aw: *const FullAttnWeights,
+    qsa: *QsaSlotLayer,
+    q_proj_all: Array,
+    k_proj_all: Array,
+    v_proj_all: Array,
+    idx_qk_all: Array,
+    start: c_int,
+    seq_len: c_int,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    layer: u32,
+    offset: c_int,
+    angles_opt: ?Array,
+    eps_arr_opt: ?Array,
+    s: Stream,
+) !Array {
+    const q_sh = mlx.getShape(q_proj_all);
+    const k_sh = mlx.getShape(k_proj_all);
+    const v_sh = mlx.getShape(v_proj_all);
+    const i_sh = mlx.getShape(idx_qk_all);
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    var q_sl = mlx.mlx_array_new();
+    defer cmm.freeArr(&q_sl);
+    var k_sl = mlx.mlx_array_new();
+    defer cmm.freeArr(&k_sl);
+    var v_sl = mlx.mlx_array_new();
+    defer cmm.freeArr(&v_sl);
+    var i_sl = mlx.mlx_array_new();
+    defer cmm.freeArr(&i_sl);
+
+    try mlx.check(mlx.mlx_slice(&q_sl, q_proj_all, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + seq_len, q_sh[2] }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&k_sl, k_proj_all, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + seq_len, k_sh[2] }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&v_sl, v_proj_all, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + seq_len, v_sh[2] }, 3, &st3, 3, s));
+    try mlx.check(mlx.mlx_slice(&i_sl, idx_qk_all, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ 1, start + seq_len, i_sh[2] }, 3, &st3, 3, s));
+
+    return forwardCoreFromProjSlice(c, aw, qsa, q_sl, k_sl, v_sl, i_sl, cache_ops, cache, layer, offset, 1, seq_len, angles_opt, eps_arr_opt, null, s);
+}
+
+pub fn forwardWithPreQuant(
+    c: *const cfg_mod.Config,
+    aw: *const FullAttnWeights,
+    qsa: *QsaSlotLayer,
+    x: Array,
+    x_rot_opt: ?Array,
+    x_q_opt: ?Array,
+    x_s_opt: ?Array,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    layer: u32,
+    offset: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    angles_opt: ?Array,
+    eps_arr_opt: ?Array,
+    s: Stream,
+) !Array {
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const kv_h: c_int = @intCast(c.num_key_value_heads);
+    const hd: c_int = @intCast(c.head_dim);
+
+    var proj = try projectAttnInputs(c, aw, x, x_rot_opt, x_q_opt, x_s_opt, batch, seq_len, h_count, kv_h, hd, s);
+    defer proj.deinit();
+
+    var gate: Array = .{ .ctx = null };
+    defer cmm.freeArr(&gate);
+    const attn_out = try forwardCoreFromProjSlice(
+        c,
+        aw,
+        qsa,
+        proj.q_proj,
+        proj.k_proj,
+        proj.v_proj,
+        proj.idx_qk_arr,
+        cache_ops,
+        cache,
+        layer,
+        offset,
+        batch,
+        seq_len,
+        angles_opt,
+        eps_arr_opt,
+        &gate,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(attn_out);
+
+    const q_epi = if (proj.j_all.ctx != null) proj.j_all else proj.q_proj;
     const q_epi_stride = if (proj.j_all.ctx != null) proj.j_stride else h_count * 2 * hd;
-    return finishAttnOutStrided(aw, attn_out, q_proj, q_epi, q_epi_stride, gate, h_count, hd, batch, seq_len, s);
+    return finishAttnOutStrided(aw, attn_out, proj.q_proj, q_epi, q_epi_stride, gate, h_count, hd, batch, seq_len, s);
 }

@@ -26,7 +26,7 @@ const LinearWeight = h8l.LinearWeight;
 
 pub const max_target_layers: usize = 16;
 pub const max_block_size: usize = 32;
-pub const max_dflash_batch: usize = 64;
+pub const max_dflash_batch: usize = 256;
 pub const default_target_layers = [_]u32{ 19, 23, 27, 31, 35 };
 
 pub const TapMode = enum(u8) {
@@ -3473,7 +3473,8 @@ pub const Dflash2State = struct {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
 
-        var blk_ids: [max_dflash_batch * max_block_size]i32 = undefined;
+        const blk_ids = try w.allocator.alloc(i32, b_cnt * bs);
+        defer w.allocator.free(blk_ids);
         for (0..b_cnt) |bi| {
             const base_i = bi * bs;
             blk_ids[base_i] = @intCast(anchor_tokens[bi]);

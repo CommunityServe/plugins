@@ -27966,3 +27966,27 @@ test "gpu-q4h8: Wave 12D W1 GDN Persist & GPU PLE Gather exact" {
     try ple.runWave12PleGpuGatherParity(st);
     std.debug.print("gpu-q4h8: Wave 12D W1 GDN Persist & GPU PLE Gather exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 13B Batch Prefill exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 13B: Batched Prefill Group Parity & 0-ULP Determinism ===\n", .{});
+    try model_mod.runWave13BatchPrefillParity(std.heap.c_allocator, st);
+    std.debug.print("gpu-q4h8: Wave 13B Batch Prefill exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 13C Q2 Low-SMEM M128 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 13C: Q2 Low-SMEM M128 (NSG=4, BN=64) Parity & Microbench ===\n", .{});
+    try tnx.hint8_decode.runWave13Q2LowSmemM128Parity(st);
+    std.debug.print("gpu-q4h8: Wave 13C Q2 Low-SMEM M128 exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 13C Fused Split-K SwiGLU+Quant exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 13C: Fused Split-K SwiGLU+Quant (MODE 53) Parity & Microbench ===\n", .{});
+    try tnx.hint8_moe_fused.runWave13FusedSkSwigluQuantParity(st);
+    std.debug.print("gpu-q4h8: Wave 13C Fused Split-K SwiGLU+Quant exact -> PASS\n", .{});
+}

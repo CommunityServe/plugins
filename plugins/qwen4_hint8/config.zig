@@ -194,6 +194,16 @@ pub fn dflash2SampleDraftEnabled() bool {
     return parseEnvBoolOpt("MLX_SERVE_QWEN4_DFLASH2_SAMPLE_DRAFT") orelse true;
 }
 
+/// Opt-in GDN SSM recurrent state dtype toggle (`MLX_SERVE_GDN_STATE_F32=0`/`false` -> BF16 state; default `true` = FP32).
+pub fn gdnStateF32Enabled() bool {
+    return parseEnvBoolOpt("MLX_SERVE_GDN_STATE_F32") orelse true;
+}
+
+/// Opt-in batched prefill capability gate (`MLX_SERVE_QWEN4_BATCH_PREFILL=1`, default OFF).
+pub fn batchPrefillEnabled() bool {
+    return parseEnvBoolOpt("MLX_SERVE_QWEN4_BATCH_PREFILL") orelse false;
+}
+
 pub const NormConvention = enum { delta, folded };
 
 pub const Hint8QuantMeta = struct {
@@ -614,6 +624,7 @@ pub fn parseInto(c: *Config, dir: ?*const abi.PackDir, config_json: []const u8, 
     }
     c.model_type = if (std.mem.eql(u8, mt.string, model_types[1])) model_types[1] else model_types[0];
     try parseJson(c, doc.object);
+    c.ssm_state_f32 = gdnStateF32Enabled();
     if (stub) return;
     _ = dir;
 }
@@ -627,6 +638,11 @@ pub fn facts(c: *Config) abi.Parsed {
         .prefix_cache = false,
         .prompt_last_row = true,
     };
+    if (@hasField(abi.Caps, "batches_prefill")) {
+        if (batchPrefillEnabled()) {
+            p.caps.batches_prefill = true;
+        }
+    }
     p.shell = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,
@@ -690,6 +706,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         };
     };
     if (!stub) env_file.loadDefaultsForPack(c.hint8.is_hint4l_experts);
+    c.ssm_state_f32 = gdnStateF32Enabled();
     out.* = facts(c);
     if (!stub) generation.apply(dir, &out.shell);
     return .ok;
@@ -941,5 +958,61 @@ test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the lo
             try std.testing.expect(c.hint8.enabled);
             try std.testing.expectEqual(k.is_hint4l, c.hint8.is_hint4l_experts);
         }
+    }
+}
+
+test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL defaults and toggles" {
+    const sample =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint8_quant":{"format":"hint8","block_size":256,"hadamard":256,"quantized_tensors":549}}
+    ;
+    _ = unsetenv("MLX_SERVE_GDN_STATE_F32");
+    _ = unsetenv("MLX_SERVE_QWEN4_BATCH_PREFILL");
+    defer _ = unsetenv("MLX_SERVE_GDN_STATE_F32");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_BATCH_PREFILL");
+
+    // Defaults: FP32 GDN SSM state ON, batched prefill OFF.
+    var c: Config = .{};
+    try std.testing.expect(c.ssm_state_f32);
+    try std.testing.expect(gdnStateF32Enabled());
+    try std.testing.expect(!batchPrefillEnabled());
+    try parseInto(&c, null, sample, true);
+    try std.testing.expect(c.ssm_state_f32);
+    const p_def = facts(&c);
+    try std.testing.expect(p_def.shell.state_dtype == .f32);
+    try std.testing.expect(p_def.cache.ssm_state.dtype == .f32);
+    if (@hasField(abi.Caps, "batches_prefill")) {
+        try std.testing.expect(!p_def.caps.batches_prefill);
+    }
+
+    // Opt-in BF16 GDN state ("0" and "false") halves SSM state bytes.
+    for ([_][*:0]const u8{ "0", "false" }) |v_off| {
+        try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_GDN_STATE_F32", v_off, 1));
+        try std.testing.expect(!gdnStateF32Enabled());
+        var c_bf: Config = .{};
+        try parseInto(&c_bf, null, sample, true);
+        try std.testing.expect(!c_bf.ssm_state_f32);
+        const p_bf = facts(&c_bf);
+        try std.testing.expect(p_bf.shell.state_dtype == .bf16);
+        try std.testing.expect(p_bf.cache.ssm_state.dtype == .bf16);
+        try std.testing.expect(p_bf.cache.ssm_state.checkpoint_bytes < p_def.cache.ssm_state.checkpoint_bytes);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_GDN_STATE_F32", "1", 1));
+    try std.testing.expect(gdnStateF32Enabled());
+
+    // Opt-in batched prefill gate.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_BATCH_PREFILL", "1", 1));
+    try std.testing.expect(batchPrefillEnabled());
+    const p_bp = facts(&c);
+    if (@hasField(abi.Caps, "batches_prefill")) {
+        try std.testing.expect(p_bp.caps.batches_prefill);
     }
 }

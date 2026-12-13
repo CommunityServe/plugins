@@ -27,29 +27,33 @@ pub const group_planner = @import("src/group_planner.zig");
 pub const version = "0.1.0";
 pub const plugin = config.plugin;
 
-pub const table = abi.ModelTable{
-    .name = abi.Str.of(plugin.name),
-    .claims = config.claims,
-    .parse = &config.parse,
-    .free_parsed = &config.freeParsed,
-    .bill = &serve.bill,
-    .load = &serve.load,
-    .unload = &serve.unload,
-    .forward = &serve.forward,
-    .release_slot = &serve.releaseSlot,
-    .cache = &.{ .layout = &serve.layout },
-    .spec = &.{ .native_drafter = &.{
-        .step = &serve.draftStep,
-        .verify = &serve.draftVerify,
-        .finish = &serve.draftFinish,
-        .active = &serve.draftActive,
-        .verify_group = &serve.draftVerifyGroup,
-        .finish_group = &serve.draftFinishGroup,
-        .group_width = &serve.draftGroupWidth,
-        .step_group = &serve.draftStepGroup,
-    } },
-    .weights = &.{ .keep_key = &serve.keepKey, .resident_bytes = &serve.residentBytes },
-    .passes = &passes.hooks,
+pub const table: abi.ModelTable = blk: {
+    var t: abi.ModelTable = .{
+        .name = abi.Str.of(plugin.name),
+        .claims = config.claims,
+        .parse = &config.parse,
+        .free_parsed = &config.freeParsed,
+        .bill = &serve.bill,
+        .load = &serve.load,
+        .unload = &serve.unload,
+        .forward = &serve.forward,
+        .release_slot = &serve.releaseSlot,
+        .cache = &.{ .layout = &serve.layout },
+        .spec = &.{ .native_drafter = &.{
+            .step = &serve.draftStep,
+            .verify = &serve.draftVerify,
+            .finish = &serve.draftFinish,
+            .active = &serve.draftActive,
+            .verify_group = &serve.draftVerifyGroup,
+            .finish_group = &serve.draftFinishGroup,
+            .group_width = &serve.draftGroupWidth,
+            .step_group = &serve.draftStepGroup,
+        } },
+        .weights = &.{ .keep_key = &serve.keepKey, .resident_bytes = &serve.residentBytes },
+        .passes = &passes.hooks,
+    };
+    if (@hasField(abi.ModelTable, "forward_group")) t.forward_group = &serve.forwardGroup;
+    break :blk t;
 };
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
