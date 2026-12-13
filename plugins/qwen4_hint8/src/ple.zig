@@ -7,8 +7,39 @@ const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
 const hc_mod = @import("hc.zig");
 const ple_table = @import("ple_table.zig");
+const ple_gpu = @import("ple_gpu_gather.zig");
 const cfg_mod = @import("../config.zig");
 const tnx = @import("turbonax");
+
+pub const TreeGatherLane = ple_gpu.TreeGatherLane;
+pub const pleGpuGatherEnabled = ple_gpu.pleGpuGatherEnabled;
+pub const setPleGpuGatherOverrideForTest = ple_gpu.setPleGpuGatherOverrideForTest;
+pub const releaseGpuTableWrap = ple_gpu.releaseGpuTableWrap;
+pub const releaseAllGpuTableWraps = ple_gpu.releaseAllGpuTableWraps;
+pub const runWave12PleGpuGatherParity = ple_gpu.runWave12PleGpuGatherParity;
+
+/// Construct a `TreeGatherLane` from a slot's `PleSlotState`, token ids, and tree parent indices.
+pub inline fn treeGatherLaneOf(state: *const PleSlotState, ids: []const u32, parents: []const i32) TreeGatherLane {
+    return .{
+        .prev = state.prev,
+        .prev_valid = state.prev_valid,
+        .ids = ids,
+        .parents = parents,
+    };
+}
+
+/// Batched GPU zero-copy PLE table gather across `lanes.len >= 2` lanes (gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`).
+/// Computes exact integer n-gram hash + table lookup + BF16 RNE decode for all `[sum_k lanes[k].ids.len]` tokens
+/// in ONE Metal dispatch, returning `[1, total_tokens, n_heads * dim]` bf16 (or `null` for CPU fallback).
+pub fn gatherBatchGpu(
+    allocator: std.mem.Allocator,
+    hash: *const ple_table.NgramHash,
+    table: *const ple_table.EmbeddedBf16Table,
+    lanes: []const TreeGatherLane,
+    s: Stream,
+) !?Array {
+    return ple_gpu.gatherBatchGpu(allocator, hash, table, lanes, s);
+}
 
 extern "c" fn _mlx_array_is_row_contiguous(res: *bool, arr: mlx.mlx_array) c_int;
 
@@ -481,22 +512,44 @@ pub fn forwardBatched(
     const hidden: c_int = @intCast(c.hidden_size);
     const b_c: c_int = @intCast(b_cnt);
 
-    const emb_rows = try allocator.alloc(Array, b_cnt);
-    defer {
-        for (emb_rows) |ea| {
-            if (ea.ctx != null) _ = mlx.mlx_array_free(ea);
+    var emb_cat: Array = .{ .ctx = null };
+    defer cmm.freeArr(&emb_cat);
+
+    const gpu_emb_opt: ?Array = if (b_cnt >= 2 and pleGpuGatherEnabled() and b_cnt <= 256) blk_gpu: {
+        var glanes: [256]TreeGatherLane = undefined;
+        const root_parent = [_]i32{-1};
+        for (0..b_cnt) |bi| {
+            glanes[bi] = treeGatherLaneOf(states[bi], ids[bi .. bi + 1], &root_parent);
         }
-        allocator.free(emb_rows);
+        break :blk_gpu try gatherBatchGpu(allocator, hash, table, glanes[0..b_cnt], s);
+    } else null;
+
+    if (gpu_emb_opt) |gpu_emb| {
+        defer _ = mlx.mlx_array_free(gpu_emb);
+        const emb_dim: c_int = @intCast(@as(usize, table.dim) * hash.n_heads);
+        emb_cat = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&emb_cat, gpu_emb, &[_]c_int{ b_c, 1, emb_dim }, 3, s));
+        const ctx_len: usize = hash.ngram_size - 1;
+        for (0..b_cnt) |bi| {
+            advancePrev(states[bi], prevOf(states[bi], hash.eos), ids[bi .. bi + 1], ctx_len);
+        }
+    } else {
+        const emb_rows = try allocator.alloc(Array, b_cnt);
+        defer {
+            for (emb_rows) |ea| {
+                if (ea.ctx != null) _ = mlx.mlx_array_free(ea);
+            }
+            allocator.free(emb_rows);
+        }
+        @memset(emb_rows, .{ .ctx = null });
+        for (0..b_cnt) |bi| {
+            emb_rows[bi] = try gatherEmbedding(allocator, hash, table, states[bi], ids[bi .. bi + 1], 1, 1);
+        }
+        const evec = mlx.mlx_vector_array_new_data(emb_rows.ptr, emb_rows.len);
+        defer _ = mlx.mlx_vector_array_free(evec);
+        emb_cat = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&emb_cat, evec, 0, s)); // [B, 1, emb_dim]
     }
-    @memset(emb_rows, .{ .ctx = null });
-    for (0..b_cnt) |bi| {
-        emb_rows[bi] = try gatherEmbedding(allocator, hash, table, states[bi], ids[bi .. bi + 1], 1, 1);
-    }
-    const evec = mlx.mlx_vector_array_new_data(emb_rows.ptr, emb_rows.len);
-    defer _ = mlx.mlx_vector_array_free(evec);
-    var emb_cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(emb_cat);
-    try mlx.check(mlx.mlx_concatenate_axis(&emb_cat, evec, 0, s)); // [B, 1, emb_dim]
 
     var stream_b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(stream_b);
@@ -729,7 +782,7 @@ fn forwardWithEmb(
             if (any_prev) {
                 var zero_slot: Array = .{ .ctx = null };
                 defer cmm.freeArr(&zero_slot);
-                var prev_buf: [64]Array = @splat(.{ .ctx = null });
+                var prev_buf: [256]Array = @splat(.{ .ctx = null });
                 if (b_u > prev_buf.len) return error.InvalidBatchSize;
                 for (0..b_u) |bi| {
                     if (states[bi].conv_state.ctx != null) {
@@ -861,7 +914,7 @@ fn forwardWithEmb(
     } else {
         var zero_slot: Array = .{ .ctx = null };
         defer cmm.freeArr(&zero_slot);
-        var prev_buf: [64]Array = @splat(.{ .ctx = null });
+        var prev_buf: [256]Array = @splat(.{ .ctx = null });
         const b_u: usize = @intCast(batch);
         if (b_u > prev_buf.len) return error.InvalidBatchSize;
         for (0..b_u) |bi| {

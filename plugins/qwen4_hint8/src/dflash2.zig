@@ -26,7 +26,7 @@ const LinearWeight = h8l.LinearWeight;
 
 pub const max_target_layers: usize = 16;
 pub const max_block_size: usize = 32;
-pub const max_dflash_batch: usize = 64;
+pub const max_dflash_batch: usize = 256;
 pub const default_target_layers = [_]u32{ 19, 23, 27, 31, 35 };
 
 pub const TapMode = enum(u8) {
@@ -75,6 +75,7 @@ var g_sample_draft_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0')
 var g_df2_batch_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_df2_skip_nospec_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_batch_commit_kv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_df2_group_kv_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_q2_draft_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_card_q2_draft_logged: std.atomic.Value(bool) = .init(false);
 var g_card_max_draft_flag: std.atomic.Value(u32) = .init(0); // 0=unset, else 1..max_block_size or 255=default
@@ -446,6 +447,13 @@ pub fn calibDecay() f32 {
 
 pub fn naxAttnEnabled() bool {
     return envFlagEnabled(&g_nax_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN");
+}
+
+/// Whether persistent tombstoned batched DFlash2 KV ring pool (`Dflash2GroupKvPool`, 5-dispatch
+/// `dflashRingWriteBatch` + 1-dispatch `B=64` `dflashAttnBatchPool`) is enabled
+/// (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`, default false, strictly `n_lanes >= 2`).
+pub fn df2GroupKvPoolEnabled() bool {
+    return envFlagEnabled(&g_df2_group_kv_pool_flag, "MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL");
 }
 
 pub fn naxSwigluEnabled() bool {
@@ -1344,6 +1352,7 @@ pub const Dflash2State = struct {
     cap: usize = 0, // allocated row capacity in k_buf/v_buf (circular ring once cap == sliding_window)
     base_pos: usize = 0, // absolute trunk position of active row 0
     sliding_window: usize = 2048,
+    pool_gen: u64 = 0, // bumped on non-pool mutation/reset/truncate so Dflash2GroupKvPool detects staleness
     /// Bumped by every change to the ring's contents or geometry; a queued next-round draft is valid only for the
     /// epoch it was built against (`draft_overlap.zig`).
     epoch: u64 = 0,
@@ -1364,6 +1373,7 @@ pub const Dflash2State = struct {
         self.head = 0;
         self.cap = 0;
         self.base_pos = 0;
+        self.pool_gen +%= 1;
         self.epoch +%= 1;
     }
 
@@ -1381,6 +1391,10 @@ pub const Dflash2State = struct {
         return self.base_pos + self.ctx_len;
     }
 
+    /// Truncate solo `Dflash2State` context length to `keep_ctx_len`.
+    /// Callers using `Dflash2GroupKvPool` MUST call `pool.exportSlotIfBound(self, s)` before
+    /// `truncate` so the pool row is materialized back into `self.layers` and tombstoned;
+    /// otherwise bumping `pool_gen` orphans the pool-resident KV history.
     pub fn truncate(self: *Dflash2State, keep_ctx_len: usize) void {
         self.epoch +%= 1;
         if (keep_ctx_len < self.ctx_len) {
@@ -1389,6 +1403,7 @@ pub const Dflash2State = struct {
                 self.head = 0;
                 self.base_pos = 0;
             }
+            self.pool_gen +%= 1;
         }
     }
 
@@ -1756,6 +1771,7 @@ pub const Dflash2State = struct {
         self.head = geom.next_head;
         self.ctx_len = geom.next_len;
         self.base_pos = geom.next_base_pos;
+        self.pool_gen +%= 1;
         self.epoch +%= 1;
     }
 
@@ -1795,6 +1811,7 @@ pub const Dflash2State = struct {
             lkv.* = staged[li];
             staged[li] = .{};
         }
+        self.pool_gen +%= 1;
         self.epoch +%= 1;
     }
 
@@ -1804,6 +1821,7 @@ pub const Dflash2State = struct {
         std.debug.assert(self.ctx_len == self.sliding_window and n_real >= 1 and n_real <= overlap_pad_rows);
         self.head = (self.head + n_real) % self.cap;
         self.base_pos += n_real;
+        self.pool_gen +%= 1;
         self.epoch +%= 1;
     }
 
@@ -2085,6 +2103,7 @@ pub const Dflash2State = struct {
             st.head = lanes[k].geom.next_head;
             st.ctx_len = lanes[k].geom.next_len;
             st.base_pos = lanes[k].geom.next_base_pos;
+            st.pool_gen +%= 1;
             st.epoch +%= 1;
         }
     }
@@ -2282,7 +2301,207 @@ pub const Dflash2State = struct {
             st.head = lanes[k].geom.next_head;
             st.ctx_len = lanes[k].geom.next_len;
             st.base_pos = lanes[k].geom.next_base_pos;
+            st.pool_gen +%= 1;
+            st.epoch +%= 1;
         }
+    }
+
+    /// Persistent-pool batched context append directly from the 5 shared `[1, M_tot, hidden]` trunk tap arrays
+    /// (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`, strictly `states.len >= 2`):
+    /// replaces 320 per-lane `mlx_slice_update` full-ring copies (~640 MB/rd) with 5 `dflashRingWriteBatch`
+    /// dispatches writing only `M_acc` new K/V tokens directly into `pool.kv[0..5]` with `SYNC`/`DEP` chaining.
+    /// Returns `true` if the pooled path ran (callers should evaluate `pool.syncArrays()` — 5 tiny `[1]` i32s),
+    /// or `false` if it fell back to `appendContextBatchFromTaps` (e.g. `states.len < 2` or non-GPU stream).
+    pub fn appendContextBatchFromTapsPooled(
+        pool: *Dflash2GroupKvPool,
+        states: []*Dflash2State,
+        w: *const Dflash2Weights,
+        shared_taps: []const Array,
+        src_rows: []const i32,
+        write_ns: []const usize,
+        lane_p0s: []const usize,
+        s: Stream,
+    ) !bool {
+        if (states.len == 0 or states.len != write_ns.len or states.len != lane_p0s.len or states.len > max_dflash_batch) {
+            return error.InvalidDflash2Batch;
+        }
+        if (states.len < 2 or !mlx.streamIsGpu(s)) {
+            for (states) |st| {
+                _ = try pool.exportSlotIfBound(st, s);
+            }
+            try appendContextBatchFromTaps(states, w, shared_taps, src_rows, write_ns, lane_p0s, s);
+            return false;
+        }
+        const prev_ms_grp = cmm.setMultiStreamGroup(true);
+        defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
+        const cfg = &w.config;
+        if (shared_taps.len != 5 or cfg.num_target_layers != 5 or w.layers.len > Dflash2GroupKvPool.max_pool_layers) {
+            return error.InvalidDflash2CaptureCount;
+        }
+        const alloc = w.allocator;
+        const m_acc = src_rows.len;
+        if (m_acc == 0) return true;
+
+        // Validate distinct states and ring bounds before mutating pool state.
+        var off_cur: usize = 0;
+        for (0..states.len) |k| {
+            const wn = write_ns[k];
+            if (wn == 0 or wn >= states[k].sliding_window or states[k].absLen() != lane_p0s[k]) {
+                return error.InvalidDflash2Batch;
+            }
+            for (0..k) |j| {
+                if (states[j] == states[k]) return error.InvalidDflash2Batch;
+            }
+            off_cur += wn;
+        }
+        if (off_cur != m_acc) return error.InvalidDflash2Batch;
+
+        const out_dt = mlx.mlx_array_dtype(w.hidden_norm);
+        const kv_h: c_int = @intCast(cfg.num_key_value_heads);
+        const hd: c_int = @intCast(cfg.head_dim);
+        const ring_cap: usize = @intCast(cfg.sliding_window);
+        try pool.ensureCapacity(w.layers.len, states.len, kv_h, ring_cap, hd, out_dt, s);
+
+        var row_map: [max_dflash_batch]usize = undefined;
+        var next_heads: [max_dflash_batch]usize = undefined;
+        var next_lens: [max_dflash_batch]usize = undefined;
+        var next_base_pos: [max_dflash_batch]usize = undefined;
+
+        const dst_meta_len: usize = @max(@as(usize, 8), m_acc * 2);
+        const dst_meta_host = try alloc.alloc(i32, dst_meta_len);
+        defer alloc.free(dst_meta_host);
+        @memset(dst_meta_host, 0);
+
+        const pos_host = try alloc.alloc(i32, m_acc);
+        defer alloc.free(pos_host);
+
+        var tok_off: usize = 0;
+        for (0..states.len) |k| {
+            const st = states[k];
+            const row_idx = try pool.ensureSlotBound(st, s);
+            row_map[k] = row_idx;
+            const ent = &pool.slots[row_idx];
+            const base_before: usize = if (ent.ctx_len == 0) lane_p0s[k] else ent.base_pos;
+            const wn = write_ns[k];
+            const write_start: usize = (ent.head + ent.ctx_len) % ring_cap;
+            const total_len = ent.ctx_len + wn;
+            const drop = total_len -| ring_cap;
+            next_lens[k] = @min(ring_cap, total_len);
+            next_heads[k] = (ent.head + drop) % ring_cap;
+            next_base_pos[k] = base_before + drop;
+
+            for (0..wn) |ri| {
+                const mi = tok_off + ri;
+                pos_host[mi] = @intCast(lane_p0s[k] + ri);
+                dst_meta_host[mi * 2 + 0] = @intCast(row_idx);
+                dst_meta_host[mi * 2 + 1] = @intCast((write_start + ri) % ring_cap);
+            }
+            tok_off += wn;
+        }
+
+        const row_idx_arr = mlx.mlx_array_new_data(src_rows.ptr, &[_]c_int{@intCast(m_acc)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(row_idx_arr);
+        const pos_arr = mlx.mlx_array_new_data(pos_host.ptr, &[_]c_int{@intCast(m_acc)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pos_arr);
+        const dst_meta_arr = mlx.mlx_array_new_data(dst_meta_host.ptr, &[_]c_int{@intCast(dst_meta_len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(dst_meta_arr);
+
+        const cat_bf = try dflashGatherAcceptedTaps5(shared_taps[0..5], row_idx_arr, cfg.hidden_size, out_dt, s);
+        defer _ = mlx.mlx_array_free(cat_bf);
+        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+        defer _ = mlx.mlx_array_free(projected);
+        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+        defer _ = mlx.mlx_array_free(enc);
+
+        const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
+        const st3 = [_]c_int{ 1, 1, 1 };
+        const use_fused_ctx_kv = fusedCtxKvEnabled() and cfg.head_dim % 2 == 0;
+        const hoisted_fmeta: Array = if (use_fused_ctx_kv) blk_fm: {
+            const fm_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
+            break :blk_fm mlx.mlx_array_new_data(&fm_vals, &[_]c_int{2}, 1, .float32);
+        } else .{ .ctx = null };
+        defer if (hoisted_fmeta.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_fmeta);
+        };
+
+        for (w.layers, 0..) |*lw, li| {
+            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+            defer _ = mlx.mlx_array_free(kv_proj_out);
+
+            const kv_all: Array = if (use_fused_ctx_kv and lw.k_norm.ctx != null)
+                try dflashKvNormRopePosArrayUnifiedWithMeta(
+                    kv_proj_out,
+                    lw.k_norm,
+                    pos_arr,
+                    hoisted_fmeta,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rope_traditional,
+                    s,
+                )
+            else blk_fb_kv: {
+                var lane_kvs: [max_dflash_batch]Array = @splat(.{ .ctx = null });
+                defer for (0..states.len) |kl| cmm.freeArr(&lane_kvs[kl]);
+                var cur_o: usize = 0;
+                for (0..states.len) |kl| {
+                    const wn = write_ns[kl];
+                    const off_c: c_int = @intCast(cur_o);
+                    const end_c: c_int = @intCast(cur_o + wn);
+                    cur_o += wn;
+                    var kv_proj_lane = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(kv_proj_lane);
+                    try mlx.check(mlx.mlx_slice(&kv_proj_lane, kv_proj_out, &[_]c_int{ 0, off_c, 0 }, 3, &[_]c_int{ 1, end_c, 2 * kv_dim }, 3, &st3, 3, s));
+                    const k_raw = try sliceLastAxis(kv_proj_lane, 0, kv_dim, s);
+                    defer _ = mlx.mlx_array_free(k_raw);
+                    const v_raw = try sliceLastAxis(kv_proj_lane, kv_dim, 2 * kv_dim, s);
+                    defer _ = mlx.mlx_array_free(v_raw);
+                    const k_lane = try normAndRopeHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, lane_p0s[kl], true, cfg.rope_traditional, s);
+                    defer _ = mlx.mlx_array_free(k_lane);
+                    const v_lane = try normAndRopeHeads(v_raw, null, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, 0, false, false, s);
+                    defer _ = mlx.mlx_array_free(v_lane);
+                    const pair_kv = [_]Array{ k_lane, v_lane };
+                    const vec_kv = mlx.mlx_vector_array_new_data(&pair_kv, 2);
+                    defer _ = mlx.mlx_vector_array_free(vec_kv);
+                    lane_kvs[kl] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_concatenate_axis(&lane_kvs[kl], vec_kv, 0, s));
+                }
+                const all_vec = mlx.mlx_vector_array_new_data(&lane_kvs, states.len);
+                defer _ = mlx.mlx_vector_array_free(all_vec);
+                var cat_all = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(cat_all);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat_all, all_vec, 2, s));
+                break :blk_fb_kv cat_all;
+            };
+            defer _ = mlx.mlx_array_free(kv_all);
+
+            const next_sync = try dflashRingWriteBatch(
+                kv_all,
+                pool.kv[li],
+                pool.sync[li],
+                dst_meta_arr,
+                kv_h,
+                hd,
+                @intCast(ring_cap),
+                s,
+            );
+            cmm.freeArr(&pool.sync[li]);
+            pool.sync[li] = next_sync;
+        }
+
+        for (0..states.len) |k| {
+            const row_idx = row_map[k];
+            const st = states[k];
+            pool.slots[row_idx].head = next_heads[k];
+            pool.slots[row_idx].ctx_len = next_lens[k];
+            pool.slots[row_idx].base_pos = next_base_pos[k];
+            pool.slots[row_idx].state_gen = st.pool_gen;
+            st.cap = ring_cap;
+            st.head = next_heads[k];
+            st.ctx_len = next_lens[k];
+            st.base_pos = next_base_pos[k];
+            st.epoch +%= 1;
+        }
+        return true;
     }
 
     pub const TreeResult = struct {
@@ -3373,6 +3592,31 @@ pub const Dflash2State = struct {
         eff_drafts: usize,
         s: Stream,
     ) !Array {
+        return forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, null, null, s);
+    }
+
+    pub fn forwardDraftHiddenBatchPooled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        eff_drafts: usize,
+        s: Stream,
+    ) !Array {
+        return forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool, null, s);
+    }
+
+    fn forwardDraftHiddenBatchImpl(
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        eff_drafts: usize,
+        pool_opt: ?*Dflash2GroupKvPool,
+        splits_b_override: ?c_int,
+        s: Stream,
+    ) !Array {
         const b_cnt = states.len;
         if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt) return error.InvalidDflash2Batch;
         const prev_ms_grp = cmm.setMultiStreamGroup(b_cnt >= 2);
@@ -3395,7 +3639,8 @@ pub const Dflash2State = struct {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
 
-        var blk_ids: [max_dflash_batch * max_block_size]i32 = undefined;
+        const blk_ids = try w.allocator.alloc(i32, b_cnt * bs);
+        defer w.allocator.free(blk_ids);
         for (0..b_cnt) |bi| {
             const base_i = bi * bs;
             blk_ids[base_i] = @intCast(anchor_tokens[bi]);
@@ -3440,14 +3685,36 @@ pub const Dflash2State = struct {
                 break;
             }
         }
-        const use_batch_attn = batchAttnEnabled() and
-            all_qk_norm and
+        const batch_attn_geom_ok = all_qk_norm and
             mlx.streamIsGpu(s) and
             cfg.head_dim % 8 == 0 and
             cfg.head_dim % 2 == 0 and
             cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
             (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8 and
             ((use_nax_attn and q_len <= 16) or q_len <= 8);
+        const use_pool_attn = (pool_opt != null) and b_cnt >= 2 and batch_attn_geom_ok and w.layers.len <= Dflash2GroupKvPool.max_pool_layers;
+        const use_batch_attn = use_pool_attn or (batchAttnEnabled() and batch_attn_geom_ok);
+
+        var pool_rows: [max_dflash_batch]i32 = @splat(-1);
+        var pool_heads: [max_dflash_batch]usize = @splat(0);
+        if (use_pool_attn) {
+            const pool = pool_opt.?;
+            const out_dt_p = mlx.mlx_array_dtype(w.hidden_norm);
+            try pool.ensureCapacity(w.layers.len, b_cnt, @intCast(cfg.num_key_value_heads), @intCast(cfg.sliding_window), @intCast(cfg.head_dim), out_dt_p, s);
+            for (0..b_cnt) |bi| {
+                const st = states[bi];
+                const row_idx = try pool.ensureSlotBound(st, s);
+                pool_rows[bi] = @intCast(row_idx);
+                pool_heads[bi] = pool.slots[row_idx].head;
+            }
+        } else if (pool_opt) |pool| {
+            // Reject fallback to solo `st.layers[li].kv_buf` if any slot is still pool-bound.
+            for (0..b_cnt) |bi| {
+                if (pool.findSlot(Dflash2GroupKvPool.slotKey(states[bi])) != null) {
+                    return error.InvalidDflash2Batch;
+                }
+            }
+        }
 
         var anchor_pos_b: [max_dflash_batch]usize = @splat(0);
         var skip_b: [max_dflash_batch]usize = @splat(0);
@@ -3566,7 +3833,25 @@ pub const Dflash2State = struct {
                     _ = mlx.mlx_array_free(qkv_heads.v);
                 }
                 const use_nax_layer = use_nax_attn and mlx.mlx_array_dtype(qkv_heads.q) == .bfloat16;
-                break :blk_ba try dflashAttnBatchWithMeta(
+                if (use_pool_attn) {
+                    break :blk_ba try dflashAttnBatchPoolImpl(
+                        qkv_heads.q,
+                        qkv_heads.k,
+                        qkv_heads.v,
+                        pool_opt.?,
+                        li,
+                        pool_rows[0..b_cnt],
+                        pool_heads[0..b_cnt],
+                        skip_b[0..b_cnt],
+                        eff_ctx_b[0..b_cnt],
+                        cfg.sliding_window,
+                        is_causal,
+                        use_nax_layer,
+                        splits_b_override,
+                        s,
+                    );
+                }
+                break :blk_ba try dflashAttnBatchWithMetaImpl(
                     qkv_heads.q,
                     qkv_heads.k,
                     qkv_heads.v,
@@ -3577,6 +3862,7 @@ pub const Dflash2State = struct {
                     cfg.sliding_window,
                     is_causal,
                     use_nax_layer,
+                    splits_b_override,
                     s,
                 );
             } else blk_per_lane: {
@@ -4029,6 +4315,39 @@ pub const Dflash2State = struct {
         out_tokens: [][max_block_size]u32,
         out_lens: []usize,
     ) !void {
+        return draftBlockBatchImpl(null, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, max_drafts, out_tokens, out_lens);
+    }
+
+    /// Pooled variant of `draftBlockBatch` using `Dflash2GroupKvPool` (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`).
+    pub fn draftBlockBatchPooled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+        out_tokens: [][max_block_size]u32,
+        out_lens: []usize,
+    ) !void {
+        return draftBlockBatchImpl(pool, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, max_drafts, out_tokens, out_lens);
+    }
+
+    fn draftBlockBatchImpl(
+        pool_opt: ?*Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+        out_tokens: [][max_block_size]u32,
+        out_lens: []usize,
+    ) !void {
         const b_cnt = states.len;
         if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or out_tokens.len < b_cnt or out_lens.len < b_cnt) {
             return error.InvalidDflash2Batch;
@@ -4044,7 +4363,7 @@ pub const Dflash2State = struct {
         const hidden_c: c_int = @intCast(cfg.hidden_size);
         const st3 = [_]c_int{ 1, 1, 1 };
 
-        const draft_hidden = try forwardDraftHiddenBatch(states, w, anchor_tokens, embed_w, eff_drafts, s);
+        const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
         defer _ = mlx.mlx_array_free(draft_hidden);
 
         var shared_sm = true;
@@ -4377,6 +4696,45 @@ pub const Dflash2State = struct {
         out_lens: []usize,
         out_probs: []Array,
     ) !void {
+        return draftBlockBatchSampledSeedsImpl(null, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, temperatures, seeds, max_drafts, out_tokens, out_lens, out_probs);
+    }
+
+    /// Pooled variant of `draftBlockBatchSampledSeeds` using `Dflash2GroupKvPool` (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`).
+    pub fn draftBlockBatchSampledSeedsPooled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        temperatures: []const f32,
+        seeds: []const u64,
+        max_drafts: usize,
+        out_tokens: [][max_block_size]u32,
+        out_lens: []usize,
+        out_probs: []Array,
+    ) !void {
+        return draftBlockBatchSampledSeedsImpl(pool, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, temperatures, seeds, max_drafts, out_tokens, out_lens, out_probs);
+    }
+
+    fn draftBlockBatchSampledSeedsImpl(
+        pool_opt: ?*Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        temperatures: []const f32,
+        seeds: []const u64,
+        max_drafts: usize,
+        out_tokens: [][max_block_size]u32,
+        out_lens: []usize,
+        out_probs: []Array,
+    ) !void {
         const b_cnt = states.len;
         if (b_cnt == 0 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt or
             temperatures.len != b_cnt or seeds.len != b_cnt or out_tokens.len < b_cnt or out_lens.len < b_cnt or out_probs.len < b_cnt)
@@ -4393,7 +4751,7 @@ pub const Dflash2State = struct {
         const eff_drafts = @min(maxDraftTokens(w.config.draftCount()), max_drafts);
         if (eff_drafts == 0) return;
 
-        const draft_hidden = try forwardDraftHiddenBatch(states, w, anchor_tokens, embed_w, eff_drafts, w.s);
+        const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, w.s);
         defer _ = mlx.mlx_array_free(draft_hidden);
 
         try sampleDraftCompactOrFullSeeds(
@@ -6539,8 +6897,40 @@ fn applyFinishConvAddAndNorm(
 const DFLASH_ATTN_HEADER: [*:0]const u8 =
     "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n";
 
-fn dflashAttnPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:0]const u8 {
-    const prologue = if (is_batch)
+const AttnSourceMode = enum { single, batch, pool };
+
+fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMode) [*:0]const u8 {
+    const is_batch = (mode != .single);
+    const prologue = switch (mode) {
+        .pool =>
+        \\using M = metal::conditional_t<metal::is_same_v<T, float>, float, half>;
+        \\constexpr float LOG2E = 1.4426950408889634f;
+        \\constexpr int BK = 16;
+        \\constexpr int LDK = BK + 8;
+        \\constexpr int LDV = D + 8;
+        \\constexpr int G = HQ / HKV;
+        \\const int Q_LEN = q_shape[2];
+        \\const int kvh = int(threadgroup_position_in_grid.y);
+        \\const int split = int(threadgroup_position_in_grid.x);
+        \\const int bi = int(threadgroup_position_in_grid.z);
+        \\const uint tid = thread_position_in_threadgroup.x;
+        \\const uint sg = simdgroup_index_in_threadgroup;
+        \\const uint lane = thread_index_in_simdgroup;
+        \\const int ctx_start = meta[bi * 6 + 0];
+        \\const int n = meta[bi * 6 + 1];
+        \\const int cap = meta[bi * 6 + 2];
+        \\const int kps = meta[bi * 6 + 3];
+        \\const int window = meta[bi * 6 + 4];
+        \\const int pool_row = max(0, meta[bi * 6 + 5]);
+        \\const device T* kv_lane = pool_kv + size_t(pool_row) * size_t(2 * HKV) * size_t(cap) * size_t(D);
+        \\const int head = kvh * G + int(sg);
+        \\const device T* q_head = q + (size_t(bi) * HQ + size_t(head)) * Q_LEN * D;
+        \\const device T* k_ring = kv_lane + size_t(kvh) * cap * D;
+        \\const device T* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
+        \\const device T* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
+        \\const device T* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
+        ,
+        .batch =>
         \\using M = metal::conditional_t<metal::is_same_v<T, float>, float, half>;
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
@@ -6585,7 +6975,8 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:
         \\const device T* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
         \\const device T* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         \\const device T* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
-    else
+        ,
+        .single =>
         \\using M = metal::conditional_t<metal::is_same_v<T, float>, float, half>;
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
@@ -6609,7 +7000,8 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:
         \\const device T* v_ring = v_ctx + size_t(kvh) * cap * D;
         \\const device T* k_own = kb + size_t(kvh) * Q_LEN * D;
         \\const device T* v_own = vb + size_t(kvh) * Q_LEN * D;
-    ;
+        ,
+    };
 
     const body =
         \\
@@ -6761,13 +7153,23 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:
         \\}
     );
 
-    return prologue ++ body ++ epilogue;
+    const dep_tail = if (mode == .pool) (if (single_pass)
+        \\
+        \\if (tid == 0xFFFFFFFFu) out[0] = T(float(dep[0]));
+    else
+        \\
+        \\if (tid == 0xFFFFFFFFu) part[0] = float(dep[0]);
+    ) else "";
+
+    return prologue ++ body ++ epilogue ++ dep_tail;
 }
 
-const DFLASH_ATTN_PART_SOURCE = dflashAttnPartSource(false, false);
-const DFLASH_ATTN_PART_SP_SOURCE = dflashAttnPartSource(true, false);
-const DFLASH_ATTN_BATCH_PART_SOURCE = dflashAttnPartSource(false, true);
-const DFLASH_ATTN_BATCH_PART_SP_SOURCE = dflashAttnPartSource(true, true);
+const DFLASH_ATTN_PART_SOURCE = dflashAttnPartSource(false, .single);
+const DFLASH_ATTN_PART_SP_SOURCE = dflashAttnPartSource(true, .single);
+const DFLASH_ATTN_BATCH_PART_SOURCE = dflashAttnPartSource(false, .batch);
+const DFLASH_ATTN_BATCH_PART_SP_SOURCE = dflashAttnPartSource(true, .batch);
+const DFLASH_ATTN_POOL_PART_SOURCE = dflashAttnPartSource(false, .pool);
+const DFLASH_ATTN_POOL_PART_SP_SOURCE = dflashAttnPartSource(true, .pool);
 
 const DFLASH_ATTN_MERGE_SOURCE: [*:0]const u8 =
     \\const int splits = part_shape[0];
@@ -6796,8 +7198,36 @@ const DFLASH_ATTN_MERGE_SOURCE: [*:0]const u8 =
 const DFLASH_ATTN_NAX_HEADER: [*:0]const u8 =
     "#include <metal_simdgroup>\n" ++ tnx.hint8_w8a16_b256.HEADER ++ "\n";
 
-fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:0]const u8 {
-    const prologue = if (is_batch)
+fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSourceMode) [*:0]const u8 {
+    const is_batch = (mode != .single);
+    const prologue = switch (mode) {
+        .pool =>
+        \\constexpr float LOG2E = 1.4426950408889634f;
+        \\constexpr int BK = 16;
+        \\constexpr int LDKV = D + 8;
+        \\constexpr int G = HQ / HKV;
+        \\const int Q_LEN = q_shape[2];
+        \\const int kvh = int(threadgroup_position_in_grid.y);
+        \\const int split = int(threadgroup_position_in_grid.x);
+        \\const int bi = int(threadgroup_position_in_grid.z);
+        \\const int tid = int(thread_position_in_threadgroup.x);
+        \\const int sg = int(simdgroup_index_in_threadgroup);
+        \\const int lane = int(thread_index_in_simdgroup);
+        \\const int ctx_start = meta[bi * 6 + 0];
+        \\const int n = meta[bi * 6 + 1];
+        \\const int cap = meta[bi * 6 + 2];
+        \\const int kps = meta[bi * 6 + 3];
+        \\const int window = meta[bi * 6 + 4];
+        \\const int pool_row = max(0, meta[bi * 6 + 5]);
+        \\const device bfloat* kv_lane = pool_kv + size_t(pool_row) * size_t(2 * HKV) * size_t(cap) * size_t(D);
+        \\const int head = kvh * G + sg;
+        \\device bfloat* q_head = (device bfloat*)q + (size_t(bi) * HQ + size_t(head)) * size_t(Q_LEN) * D;
+        \\const device bfloat* k_ring = kv_lane + size_t(kvh) * cap * D;
+        \\const device bfloat* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
+        \\const device bfloat* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
+        \\const device bfloat* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
+        ,
+        .batch =>
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
         \\constexpr int LDKV = D + 8;
@@ -6840,7 +7270,8 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime is_batch: bool) 
         \\const device bfloat* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
         \\const device bfloat* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         \\const device bfloat* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
-    else
+        ,
+        .single =>
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
         \\constexpr int LDKV = D + 8;
@@ -6862,7 +7293,8 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime is_batch: bool) 
         \\const device bfloat* v_ring = v_ctx + size_t(kvh) * cap * D;
         \\const device bfloat* k_own = kb + size_t(kvh) * Q_LEN * D;
         \\const device bfloat* v_own = vb + size_t(kvh) * Q_LEN * D;
-    ;
+        ,
+    };
 
     const body =
         \\
@@ -7081,13 +7513,23 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime is_batch: bool) 
         \\}
     );
 
-    return prologue ++ body ++ epilogue;
+    const dep_tail = if (mode == .pool) (if (single_pass)
+        \\
+        \\if (tid == -1) out[0] = T(float(dep[0]));
+    else
+        \\
+        \\if (tid == -1) part[0] = float(dep[0]);
+    ) else "";
+
+    return prologue ++ body ++ epilogue ++ dep_tail;
 }
 
-const DFLASH_ATTN_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, false);
-const DFLASH_ATTN_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, false);
-const DFLASH_ATTN_BATCH_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, true);
-const DFLASH_ATTN_BATCH_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, true);
+const DFLASH_ATTN_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .single);
+const DFLASH_ATTN_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, .single);
+const DFLASH_ATTN_BATCH_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .batch);
+const DFLASH_ATTN_BATCH_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, .batch);
+const DFLASH_ATTN_POOL_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .pool);
+const DFLASH_ATTN_POOL_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, .pool);
 
 const DflashAttnPartKey = struct {
     dt: mlx.mlx_dtype,
@@ -7128,9 +7570,14 @@ var g_dflash_attn_batch_part_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_nax_part_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_nax_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_pool_part_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_pool_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_pool_nax_part_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_pool_nax_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_merge_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_part_cfgs: std.AutoHashMapUnmanaged(DflashAttnPartKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_dflash_attn_batch_part_cfgs: std.AutoHashMapUnmanaged(DflashAttnBatchPartKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var g_dflash_attn_pool_part_cfgs: std.AutoHashMapUnmanaged(DflashAttnBatchPartKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var g_dflash_attn_merge_cfgs: std.AutoHashMapUnmanaged(DflashAttnMergeKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
 fn getOrCreateAttnMergeKernelAndCfgLocked(
@@ -7324,6 +7771,793 @@ fn getDflashAttnBatchKernelsAndCfgs(
     }
     const m = try getOrCreateAttnMergeKernelAndCfgLocked(.{ .dt = pkey.dt, .b = total_q, .hq = pkey.hq, .d = pkey.d });
     return .{ .pkern = pkern, .pcfg = pcfg, .mkern = m.mkern, .mcfg = m.mcfg };
+}
+
+fn getDflashAttnPoolKernelsAndCfgs(
+    pkey: DflashAttnBatchPartKey,
+) !struct {
+    pkern: mlx.mlx_fast_metal_kernel,
+    pcfg: mlx.mlx_fast_metal_kernel_config,
+    mkern: ?mlx.mlx_fast_metal_kernel,
+    mcfg: ?mlx.mlx_fast_metal_kernel_config,
+} {
+    _ = std.c.pthread_mutex_lock(&g_dflash_attn_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_dflash_attn_mu);
+
+    const single_pass = (pkey.splits == 1);
+    const ins = [_][*:0]const u8{ "q", "kb", "vb", "meta", "pool_kv", "dep" };
+    const pkern = if (single_pass) (if (pkey.use_nax) (g_dflash_attn_pool_nax_part_sp_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_pool_nax_sp", &ins, true, DFLASH_ATTN_POOL_NAX_PART_SP_SOURCE, DFLASH_ATTN_NAX_HEADER);
+        g_dflash_attn_pool_nax_part_sp_kern = k;
+        break :blk k;
+    }) else (g_dflash_attn_pool_part_sp_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_pool_sp", &ins, true, DFLASH_ATTN_POOL_PART_SP_SOURCE, DFLASH_ATTN_HEADER);
+        g_dflash_attn_pool_part_sp_kern = k;
+        break :blk k;
+    })) else (if (pkey.use_nax) (g_dflash_attn_pool_nax_part_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_pool_nax_part", &ins, false, DFLASH_ATTN_POOL_NAX_PART_SOURCE, DFLASH_ATTN_NAX_HEADER);
+        g_dflash_attn_pool_nax_part_kern = k;
+        break :blk k;
+    }) else (g_dflash_attn_pool_part_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_pool_part", &ins, false, DFLASH_ATTN_POOL_PART_SOURCE, DFLASH_ATTN_HEADER);
+        g_dflash_attn_pool_part_kern = k;
+        break :blk k;
+    }));
+
+    const g_cnt = @divExact(pkey.hq, pkey.hkv);
+    const total_q = pkey.batch * pkey.q_len;
+    const rows = total_q * pkey.hq;
+    const pcfg = g_dflash_attn_pool_part_cfgs.get(pkey) orelse blk_pc: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+        if (single_pass) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ 1, total_q, pkey.hq * pkey.d }, 3, pkey.dt));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ pkey.splits, rows, pkey.d }, 3, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ pkey.splits, rows, 2 }, 3, .float32));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, pkey.splits * 32 * g_cnt, pkey.hkv, pkey.batch));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, 32 * g_cnt, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", pkey.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", pkey.d));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HQ", pkey.hq));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", pkey.hkv));
+        if (pkey.use_nax) {
+            const max_q: c_int = if (pkey.q_len <= 8) 8 else 16;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "MAX_Q", max_q));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "IS_CAUSAL", pkey.is_causal));
+        try g_dflash_attn_pool_part_cfgs.put(std.heap.c_allocator, pkey, c_new);
+        break :blk_pc c_new;
+    };
+
+    if (single_pass) {
+        return .{ .pkern = pkern, .pcfg = pcfg, .mkern = null, .mcfg = null };
+    }
+    const m = try getOrCreateAttnMergeKernelAndCfgLocked(.{ .dt = pkey.dt, .b = total_q, .hq = pkey.hq, .d = pkey.d });
+    return .{ .pkern = pkern, .pcfg = pcfg, .mkern = m.mkern, .mcfg = m.mcfg };
+}
+
+// ── Persistent Tombstoned Batched DFlash2 KV Ring Pool (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`) ──
+
+const DFLASH_RING_WRITE_BATCH_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int kh = int(threadgroup_position_in_grid.y);
+    \\const int m = int(threadgroup_position_in_grid.z);
+    \\const int m_acc = kv_all_shape[2];
+    \\if (d >= D || m >= m_acc) return;
+    \\const int kv_idx = kh / HKV;
+    \\const int h = kh - kv_idx * HKV;
+    \\const int dst_row = dst_meta[m * 2 + 0];
+    \\const int dst_pos = dst_meta[m * 2 + 1];
+    \\if (dst_row >= 0 && dst_pos >= 0 && dst_pos < RING_CAP) {
+    \\  const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(m_acc) + size_t(m)) * size_t(D) + size_t(d);
+    \\  const size_t dst_off = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(RING_CAP) + size_t(dst_pos)) * size_t(D)) + size_t(d);
+    \\  ((device T*)pool_kv)[dst_off] = kv_all[src_off];
+    \\}
+    \\if (m == 0 && kh == 0 && d == 0) {
+    \\  sync_out[0] = dep[0] + 1;
+    \\}
+;
+
+const DFLASH_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int kh = int(threadgroup_position_in_grid.y);
+    \\const int t = int(threadgroup_position_in_grid.z);
+    \\const int dst_row = meta[0];
+    \\const int src_head = meta[1];
+    \\const int src_len = meta[2];
+    \\const int src_cap = meta[3];
+    \\const int ring_cap = meta[4];
+    \\if (d >= D || t >= src_len) return;
+    \\const int kv_idx = kh / HKV;
+    \\const int h = kh - kv_idx * HKV;
+    \\const int sp = src_head + t;
+    \\const int src_pos = (sp >= src_cap) ? (sp - src_cap) : sp;
+    \\const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(src_cap) + size_t(src_pos)) * size_t(D) + size_t(d);
+    \\const size_t dst_off = ((((size_t(dst_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(ring_cap) + size_t(t)) * size_t(D)) + size_t(d);
+    \\((device T*)pool_kv)[dst_off] = src_kv[src_off];
+    \\if (t == 0 && kh == 0 && d == 0) {
+    \\  sync_out[0] = dep[0] + 1;
+    \\}
+;
+
+const DFLASH_POOL_EXPORT_ROW_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int kh = int(threadgroup_position_in_grid.y);
+    \\const int t = int(threadgroup_position_in_grid.z);
+    \\const int src_row = meta[0];
+    \\const int src_head = meta[1];
+    \\const int src_len = meta[2];
+    \\const int ring_cap = meta[3];
+    \\if (d >= D || t >= ring_cap) return;
+    \\const int kv_idx = kh / HKV;
+    \\const int h = kh - kv_idx * HKV;
+    \\const size_t dst_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(ring_cap) + size_t(t)) * size_t(D) + size_t(d);
+    \\if (t < src_len) {
+    \\  const int sp = src_head + t;
+    \\  const int src_pos = (sp >= ring_cap) ? (sp - ring_cap) : sp;
+    \\  const size_t src_off = ((((size_t(src_row) * 2ul + size_t(kv_idx)) * size_t(HKV) + size_t(h)) * size_t(ring_cap) + size_t(src_pos)) * size_t(D)) + size_t(d);
+    \\  out_kv[dst_off] = pool_kv[src_off];
+    \\} else {
+    \\  out_kv[dst_off] = T(0);
+    \\}
+    \\if (d == 0x7fffffff) out_kv[0] = T(float(dep[0]));
+;
+
+const DflashRingWriteCfgKey = struct {
+    dt: mlx.mlx_dtype,
+    hkv: c_int,
+    d: c_int,
+    ring_cap: c_int,
+    m_acc: c_int,
+};
+
+var g_dflash_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_dflash_ring_write_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_pool_import_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_pool_export_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_ring_write_cfgs: std.AutoHashMapUnmanaged(DflashRingWriteCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn dflashRingWriteBatch(
+    kv_all: Array, // [2, HKV, M_acc, D]
+    pool_kv: Array, // [CAP, 2, HKV, RING_CAP, D] (evaluated persistent buffer)
+    dep: Array, // [1] int32 (previous SYNC token)
+    dst_meta: Array, // [>= 8] int32 pairs (dst_row, dst_pos)
+    hkv: c_int,
+    d_dim: c_int,
+    ring_cap: c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    const dt = mlx.mlx_array_dtype(kv_all);
+    const m_acc = mlx.getShape(kv_all)[2];
+    if (m_acc <= 0 or d_dim <= 0 or d_dim > 1024 or hkv <= 0 or ring_cap <= 0) return error.InvalidDflash2Batch;
+
+    _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
+    const kern = g_dflash_ring_write_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "kv_all", "pool_kv", "dep", "dst_meta" };
+        const outs = [_][*:0]const u8{"sync_out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_ring_write_batch", iv, ov, DFLASH_RING_WRITE_BATCH_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_dflash_ring_write_kern = k;
+        break :blk_k k;
+    };
+    const key = DflashRingWriteCfgKey{ .dt = dt, .hkv = hkv, .d = d_dim, .ring_cap = ring_cap, .m_acc = m_acc };
+    var owned_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
+    const cfg = if (m_acc <= 512) (g_dflash_ring_write_cfgs.get(key) orelse blk_c: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{1}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, d_dim, 2 * hkv, m_acc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, d_dim, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", hkv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", d_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "RING_CAP", ring_cap));
+        try g_dflash_ring_write_cfgs.put(std.heap.c_allocator, key, c_new);
+        break :blk_c c_new;
+    }) else blk_nc: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{1}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, d_dim, 2 * hkv, m_acc));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, d_dim, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", hkv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", d_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "RING_CAP", ring_cap));
+        owned_cfg = c_new;
+        break :blk_nc c_new;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+    defer if (owned_cfg) |oc| {
+        _ = mlx.mlx_fast_metal_kernel_config_free(oc);
+    };
+
+    const ins = [_]Array{ kv_all, pool_kv, dep, dst_meta };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var sync_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sync_out);
+    try mlx.check(mlx.mlx_vector_array_get(&sync_out, out_vec, 0));
+    return sync_out;
+}
+
+fn dflashPoolImportRow(
+    src_kv: Array, // [2, HKV, src_cap, D]
+    pool_kv: Array, // [CAP, 2, HKV, RING_CAP, D]
+    dep: Array, // [1] int32
+    dst_row: usize,
+    src_head: usize,
+    src_len: usize,
+    src_cap: usize,
+    ring_cap: usize,
+    hkv: c_int,
+    d_dim: c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    const dt = mlx.mlx_array_dtype(src_kv);
+    const meta_vals = [8]i32{
+        @intCast(dst_row),
+        @intCast(src_head),
+        @intCast(src_len),
+        @intCast(src_cap),
+        @intCast(ring_cap),
+        0,
+        0,
+        0,
+    };
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
+    const kern = g_dflash_pool_import_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "src_kv", "pool_kv", "dep", "meta" };
+        const outs = [_][*:0]const u8{"sync_out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_pool_import_row", iv, ov, DFLASH_POOL_IMPORT_ROW_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_dflash_pool_import_kern = k;
+        break :blk_k k;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, d_dim, 2 * hkv, @intCast(src_len)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, d_dim, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HKV", hkv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", d_dim));
+
+    const ins = [_]Array{ src_kv, pool_kv, dep, meta_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var sync_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(sync_out);
+    try mlx.check(mlx.mlx_vector_array_get(&sync_out, out_vec, 0));
+    return sync_out;
+}
+
+fn dflashPoolExportRow(
+    pool_kv: Array, // [CAP, 2, HKV, RING_CAP, D]
+    dep: Array, // [1] int32
+    src_row: usize,
+    src_head: usize,
+    src_len: usize,
+    ring_cap: usize,
+    hkv: c_int,
+    d_dim: c_int,
+    dt: mlx.mlx_dtype,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    const meta_vals = [8]i32{
+        @intCast(src_row),
+        @intCast(src_head),
+        @intCast(src_len),
+        @intCast(ring_cap),
+        0,
+        0,
+        0,
+        0,
+    };
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
+    const kern = g_dflash_pool_export_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "pool_kv", "dep", "meta" };
+        const outs = [_][*:0]const u8{"out_kv"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_pool_export_row", iv, ov, DFLASH_POOL_EXPORT_ROW_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_dflash_pool_export_kern = k;
+        break :blk_k k;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+
+    const ring_c: c_int = @intCast(ring_cap);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 2, hkv, ring_c, d_dim }, 4, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, d_dim, 2 * hkv, ring_c));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, d_dim, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HKV", hkv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", d_dim));
+
+    const ins = [_]Array{ pool_kv, dep, meta_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var out_kv = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out_kv);
+    try mlx.check(mlx.mlx_vector_array_get(&out_kv, out_vec, 0));
+    return out_kv;
+}
+
+/// Persistent tombstoned batched DFlash2 KV ring pool (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`).
+/// Maintains `n_layers` (5) contiguous `[cap, 2, hkv, ring_cap, hd]` ring tensors + per-layer
+/// `[1]` int32 `sync` dependency tokens (`DEP`), O(1) tombstone free list, and `exportSlotIfBound`
+/// for seamless solo fallback.
+pub const Dflash2GroupKvPool = struct {
+    pub const max_pool_layers: usize = 16;
+    pub const max_pool_cap: usize = 256;
+
+    pub const SlotEntry = struct {
+        slot_key: usize = 0,
+        state_gen: u64 = 0,
+        active: bool = false,
+        head: usize = 0,
+        ctx_len: usize = 0,
+        base_pos: usize = 0,
+    };
+
+    kv: [max_pool_layers]Array = @splat(.{ .ctx = null }),
+    sync: [max_pool_layers]Array = @splat(.{ .ctx = null }),
+    slots: [max_pool_cap]SlotEntry = @splat(.{}),
+    free_rows: [max_pool_cap]u16 = @splat(0),
+    free_top: usize = 0,
+    n_layers: usize = 0,
+    cap: usize = 0,
+    hkv: c_int = 0,
+    ring_cap: usize = 0,
+    hd: c_int = 0,
+    dt: mlx.mlx_dtype = .bfloat16,
+    active_count: usize = 0,
+
+    pub fn slotKey(st: *const Dflash2State) usize {
+        return @intFromPtr(st);
+    }
+
+    pub fn deinit(self: *Dflash2GroupKvPool) void {
+        for (0..max_pool_layers) |li| {
+            cmm.freeArr(&self.kv[li]);
+            cmm.freeArr(&self.sync[li]);
+        }
+        @memset(&self.slots, .{});
+        self.free_top = 0;
+        self.n_layers = 0;
+        self.cap = 0;
+        self.hkv = 0;
+        self.ring_cap = 0;
+        self.hd = 0;
+        self.active_count = 0;
+    }
+
+    /// Tiny `[1]` int32 `SYNC` handles for `eval_batch` or `round_writes` (5 handles vs 320!).
+    pub fn syncArrays(self: *const Dflash2GroupKvPool) []const Array {
+        return self.sync[0..self.n_layers];
+    }
+
+    pub fn findSlot(self: *const Dflash2GroupKvPool, key: usize) ?usize {
+        if (key == 0 or self.cap == 0) return null;
+        for (0..self.cap) |r| {
+            if (self.slots[r].active and self.slots[r].slot_key == key) return r;
+        }
+        return null;
+    }
+
+    /// O(1) tombstone releasing a slot's row back to the pool free list.
+    pub fn tombstoneSlot(self: *Dflash2GroupKvPool, key: usize) void {
+        const row = self.findSlot(key) orelse return;
+        self.tombstoneRow(row);
+    }
+
+    fn tombstoneRow(self: *Dflash2GroupKvPool, row: usize) void {
+        if (row >= self.cap or !self.slots[row].active) return;
+        self.slots[row] = .{};
+        self.free_rows[self.free_top] = @intCast(row);
+        self.free_top += 1;
+        self.active_count -= 1;
+    }
+
+    fn ensureCapacity(
+        self: *Dflash2GroupKvPool,
+        n_layers: usize,
+        min_cap: usize,
+        hkv: c_int,
+        ring_cap: usize,
+        hd: c_int,
+        dt: mlx.mlx_dtype,
+        s: Stream,
+    ) !void {
+        if (n_layers == 0 or n_layers > max_pool_layers or min_cap > max_pool_cap) return error.InvalidDflash2Batch;
+        const geom_match = self.cap > 0 and self.n_layers == n_layers and self.hkv == hkv and
+            self.ring_cap == ring_cap and self.hd == hd and self.dt == dt;
+        if (!geom_match) {
+            self.deinit();
+            const want_cap = @min(max_pool_cap, std.math.ceilPowerOfTwo(usize, @max(min_cap, 16)) catch max_pool_cap);
+            const shape5 = [_]c_int{ @intCast(want_cap), 2, hkv, @intCast(ring_cap), hd };
+            const zero_i: i32 = 0;
+            for (0..n_layers) |li| {
+                self.kv[li] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&self.kv[li], &shape5, 5, dt, s));
+                self.sync[li] = mlx.mlx_array_new_data(&zero_i, &[_]c_int{1}, 1, .int32);
+            }
+            const ev = mlx.mlx_vector_array_new_data(&self.kv, n_layers);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            self.n_layers = n_layers;
+            self.cap = want_cap;
+            self.hkv = hkv;
+            self.ring_cap = ring_cap;
+            self.hd = hd;
+            self.dt = dt;
+            self.active_count = 0;
+            self.free_top = 0;
+            var r: usize = want_cap;
+            while (r > 0) {
+                r -= 1;
+                self.free_rows[self.free_top] = @intCast(r);
+                self.free_top += 1;
+            }
+            return;
+        }
+        if (min_cap <= self.cap) return;
+
+        // Grow capacity lazily (16 -> 32 -> 64 -> 128 -> 256).
+        // Sync pending in-place writes first so slice_update reads committed pool buffers.
+        const sv = mlx.mlx_vector_array_new_data(&self.sync, n_layers);
+        defer _ = mlx.mlx_vector_array_free(sv);
+        try mlx.check(mlx.mlx_eval(sv));
+
+        const old_cap = self.cap;
+        const new_cap = @min(max_pool_cap, std.math.ceilPowerOfTwo(usize, min_cap) catch max_pool_cap);
+        const shape5 = [_]c_int{ @intCast(new_cap), 2, hkv, @intCast(ring_cap), hd };
+        const st5 = [_]c_int{ 1, 1, 1, 1, 1 };
+        var new_kvs: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        errdefer for (0..n_layers) |li| cmm.freeArr(&new_kvs[li]);
+        for (0..n_layers) |li| {
+            var z = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(z);
+            try mlx.check(mlx.mlx_zeros(&z, &shape5, 5, dt, s));
+            var upd = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(upd);
+            try mlx.check(mlx.mlx_slice_update(
+                &upd,
+                z,
+                self.kv[li],
+                &[_]c_int{ 0, 0, 0, 0, 0 },
+                5,
+                &[_]c_int{ @intCast(old_cap), 2, hkv, @intCast(ring_cap), hd },
+                5,
+                &st5,
+                5,
+                s,
+            ));
+            _ = mlx.mlx_array_free(z);
+            new_kvs[li] = upd;
+        }
+        const ev = mlx.mlx_vector_array_new_data(&new_kvs, n_layers);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+        for (0..n_layers) |li| {
+            cmm.freeArr(&self.kv[li]);
+            self.kv[li] = new_kvs[li];
+        }
+        var r: usize = new_cap;
+        while (r > old_cap) {
+            r -= 1;
+            self.free_rows[self.free_top] = @intCast(r);
+            self.free_top += 1;
+        }
+        self.cap = new_cap;
+    }
+
+    fn ensureSlotBound(self: *Dflash2GroupKvPool, st: *const Dflash2State, s: Stream) !usize {
+        const key = slotKey(st);
+        if (self.findSlot(key)) |row| {
+            const ent = &self.slots[row];
+            if (ent.state_gen == st.pool_gen and ent.ctx_len == st.ctx_len and ent.base_pos == st.base_pos) {
+                return row;
+            }
+            self.tombstoneRow(row);
+        }
+        if (self.free_top == 0) {
+            try self.ensureCapacity(self.n_layers, self.cap + 1, self.hkv, self.ring_cap, self.hd, self.dt, s);
+        }
+        self.free_top -= 1;
+        const row: usize = self.free_rows[self.free_top];
+        self.active_count += 1;
+        errdefer {
+            self.free_rows[self.free_top] = @intCast(row);
+            self.free_top += 1;
+            self.active_count -= 1;
+        }
+
+        if (st.ctx_len > 0 and st.cap > 0) {
+            const copy_len = @min(st.ctx_len, self.ring_cap);
+            const skip = st.ctx_len - copy_len;
+            const src_head = (st.head + skip) % st.cap;
+            for (0..self.n_layers) |li| {
+                const lkv = &st.layers[li];
+                var cat_own: Array = .{ .ctx = null };
+                defer cmm.freeArr(&cat_own);
+                const src_kv: Array = if (lkv.kv_buf.ctx != null)
+                    lkv.kv_buf
+                else if (lkv.k_buf.ctx != null and lkv.v_buf.ctx != null) blk_cat: {
+                    const pair = [_]Array{ lkv.k_buf, lkv.v_buf };
+                    const vec = mlx.mlx_vector_array_new_data(&pair, 2);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    cat_own = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_concatenate_axis(&cat_own, vec, 0, s));
+                    break :blk_cat cat_own;
+                } else return error.MissingDflash2Capture;
+                const next_sync = try dflashPoolImportRow(
+                    src_kv,
+                    self.kv[li],
+                    self.sync[li],
+                    row,
+                    src_head,
+                    copy_len,
+                    st.cap,
+                    self.ring_cap,
+                    self.hkv,
+                    self.hd,
+                    s,
+                );
+                cmm.freeArr(&self.sync[li]);
+                self.sync[li] = next_sync;
+            }
+            self.slots[row] = .{
+                .slot_key = key,
+                .state_gen = st.pool_gen,
+                .active = true,
+                .head = 0,
+                .ctx_len = copy_len,
+                .base_pos = st.base_pos + skip,
+            };
+        } else {
+            self.slots[row] = .{
+                .slot_key = key,
+                .state_gen = st.pool_gen,
+                .active = true,
+                .head = 0,
+                .ctx_len = 0,
+                .base_pos = st.base_pos,
+            };
+        }
+        return row;
+    }
+
+    /// Export a pool-bound slot back to its solo `Dflash2State` (`LayerKv.kv_buf`) with full `DEP`
+    /// ordering, and tombstone its pool row. Returns `true` if the slot was bound and exported.
+    pub fn exportSlotIfBound(self: *Dflash2GroupKvPool, st: *Dflash2State, s: Stream) !bool {
+        const key = slotKey(st);
+        const row = self.findSlot(key) orelse return false;
+        const ent = self.slots[row];
+        if (ent.state_gen != st.pool_gen) {
+            self.tombstoneRow(row);
+            return false;
+        }
+        if (ent.ctx_len == 0) {
+            self.tombstoneRow(row);
+            return true;
+        }
+        if (st.layers.len != self.n_layers) {
+            self.tombstoneRow(row);
+            return error.InvalidDflash2Batch;
+        }
+        var exported: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        errdefer for (0..self.n_layers) |li| cmm.freeArr(&exported[li]);
+        for (0..self.n_layers) |li| {
+            exported[li] = try dflashPoolExportRow(
+                self.kv[li],
+                self.sync[li],
+                row,
+                ent.head,
+                ent.ctx_len,
+                self.ring_cap,
+                self.hkv,
+                self.hd,
+                self.dt,
+                s,
+            );
+        }
+        // Synchronously evaluate exported buffers before tombstoning `row`, ensuring every
+        // `dflashPoolExportRow` kernel finishes reading `self.kv[li][row]` before `row` is
+        // returned to `self.free_rows` and potentially overwritten.
+        const ev_v = mlx.mlx_vector_array_new_data(&exported, self.n_layers);
+        defer _ = mlx.mlx_vector_array_free(ev_v);
+        try mlx.check(mlx.mlx_eval(ev_v));
+        for (0..self.n_layers) |li| {
+            st.layers[li].reset();
+            st.layers[li].kv_buf = exported[li];
+        }
+        st.cap = self.ring_cap;
+        st.head = 0;
+        st.ctx_len = ent.ctx_len;
+        st.base_pos = ent.base_pos;
+        st.pool_gen +%= 1;
+        st.epoch +%= 1;
+        self.tombstoneRow(row);
+        return true;
+    }
+};
+
+/// 1-dispatch batched GQA attention across ALL `1..64` lanes reading directly from `pool.kv[layer_idx]`
+/// with explicit `DEP = pool.sync[layer_idx]` barrier/fence ordering (5 dispatches total for B=64!).
+fn dflashAttnBatchPoolImpl(
+    q: Array, // [B, HQ, Q_LEN, D]
+    kb: Array, // [B, HKV, Q_LEN, D]
+    vb: Array, // [B, HKV, Q_LEN, D]
+    pool: *const Dflash2GroupKvPool,
+    layer_idx: usize,
+    row_map: []const i32,
+    pool_heads: []const usize,
+    skips: []const usize,
+    eff_ctx_lens: []const usize,
+    window: u32,
+    is_causal: bool,
+    use_nax: bool,
+    splits_b_override: ?c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    const b_cnt = row_map.len;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or pool_heads.len != b_cnt or skips.len != b_cnt or eff_ctx_lens.len != b_cnt) {
+        return error.InvalidDflash2Batch;
+    }
+    if (layer_idx >= pool.n_layers or pool.kv[layer_idx].ctx == null or pool.sync[layer_idx].ctx == null) {
+        return error.InvalidDflash2Batch;
+    }
+    const dt = mlx.mlx_array_dtype(q);
+    const qsh = mlx.getShape(q);
+    const ksh = mlx.getShape(kb);
+    if (qsh.len != 4 or ksh.len != 4 or qsh[0] != @as(c_int, @intCast(b_cnt)) or ksh[0] != @as(c_int, @intCast(b_cnt))) {
+        return error.InvalidDflash2Batch;
+    }
+    const hq = qsh[1];
+    const q_len = qsh[2];
+    const d_dim = qsh[3];
+    const hkv = ksh[1];
+    if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
+    if (!use_nax and q_len > 8) return error.FusedAttnUnsupported;
+    if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or q_len > 16)) return error.NaxAttnUnsupported;
+
+    var max_ctx_len: usize = 0;
+    for (0..b_cnt) |bi| {
+        if (eff_ctx_lens[bi] > max_ctx_len) max_ctx_len = eff_ctx_lens[bi];
+    }
+
+    const b_c: c_int = @intCast(b_cnt);
+    const total_keys: c_int = @as(c_int, @intCast(max_ctx_len)) + q_len;
+    const splits_b: c_int = if (splits_b_override) |sb|
+        sb
+    else if (b_cnt > 16 or batchSplitsFixEnabled())
+        (if (b_cnt > 1) b_c else 1)
+    else
+        1;
+    const sk = computeSplitsAndKpsForBatch(total_keys, hkv, splits_b, attnSplitsCfg());
+
+    var meta_vals: [max_dflash_batch * 6]i32 = @splat(0);
+    const ring_cap = pool.ring_cap;
+    const ring_cap_i: i32 = @intCast(ring_cap);
+    for (0..b_cnt) |bi| {
+        const has_c = eff_ctx_lens[bi] > 0 and row_map[bi] >= 0;
+        if (has_c) {
+            const cs: usize = (pool_heads[bi] + skips[bi]) % ring_cap;
+            meta_vals[bi * 6 + 0] = @intCast(cs);
+            meta_vals[bi * 6 + 1] = @intCast(eff_ctx_lens[bi]);
+            meta_vals[bi * 6 + 2] = ring_cap_i;
+            meta_vals[bi * 6 + 3] = @intCast(sk.kps);
+            meta_vals[bi * 6 + 4] = @intCast(window);
+            meta_vals[bi * 6 + 5] = row_map[bi];
+        } else {
+            meta_vals[bi * 6 + 0] = 0;
+            meta_vals[bi * 6 + 1] = 0;
+            meta_vals[bi * 6 + 2] = ring_cap_i;
+            meta_vals[bi * 6 + 3] = @intCast(sk.kps);
+            meta_vals[bi * 6 + 4] = @intCast(window);
+            meta_vals[bi * 6 + 5] = 0;
+        }
+    }
+    const meta_rows: c_int = @max(@as(c_int, 2), b_c);
+    const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{ meta_rows, 6 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(meta_arr);
+
+    const kcs = try getDflashAttnPoolKernelsAndCfgs(.{
+        .dt = dt,
+        .d = d_dim,
+        .hq = hq,
+        .hkv = hkv,
+        .batch = b_c,
+        .q_len = q_len,
+        .is_causal = if (is_causal) 1 else 0,
+        .splits = sk.splits,
+        .use_nax = use_nax,
+    });
+
+    const p_ins = [_]Array{ q, kb, vb, meta_arr, pool.kv[layer_idx], pool.sync[layer_idx] };
+    const p_vec = mlx.mlx_vector_array_new_data(&p_ins, p_ins.len);
+    defer _ = mlx.mlx_vector_array_free(p_vec);
+    var p_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(p_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&p_outs, kcs.pkern, p_vec, kcs.pcfg, s));
+
+    if (sk.splits == 1) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_vector_array_get(&out, p_outs, 0));
+        return out;
+    }
+
+    var part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part);
+    var ml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ml);
+    try mlx.check(mlx.mlx_vector_array_get(&part, p_outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&ml, p_outs, 1));
+
+    const m_ins = [_]Array{ part, ml };
+    const m_vec = mlx.mlx_vector_array_new_data(&m_ins, m_ins.len);
+    defer _ = mlx.mlx_vector_array_free(m_vec);
+    var m_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(m_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_outs, kcs.mkern.?, m_vec, kcs.mcfg.?, s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, m_outs, 0));
+    return out;
 }
 
 const AttnMetaAndSplits = struct {
@@ -11426,4 +12660,311 @@ test "gpu-q4h8: dflash2 card fused selector & true-mass sampled draft validity" 
         try testing.expect(cq2[0][di] > 0.0 and std.math.isFinite(cq2[0][di]));
         try testing.expectApproxEqAbs(p2[di * v_u + toks2[0][di]], cq2[0][di], 1e-5);
     }
+}
+
+/// Wave 12C parity for `Dflash2GroupKvPool` (`dflashRingWriteBatch` + `dflashPoolImportRow` +
+/// `dflashPoolExportRow` + 1-dispatch `dflashAttnBatchPool`):
+///   - Runs 3 multi-lane rounds (starting from prefilled + empty lanes, wrapping past `sliding_window=64`,
+///     tombstoning a dropped lane, exporting a lane back to solo `forwardDraftHidden`, and reusing the
+///     tombstoned pool row for a new lane), asserting `max_diff == 0.0` (0-ULP bit-for-bit identical!)
+///     vs per-lane `appendContextBatchFromTaps` + `forwardDraftHiddenBatch`.
+///   - Also verifies 1-dispatch `B=20` (> 16 lanes) pooled attention (`0 ULP` with matched splits and
+///     valid finite output with default single-pass splits).
+pub fn runWave12Dflash2PoolParity(s: Stream) !void {
+    if (!mlx.streamIsGpu(s)) return;
+    const alloc = std.heap.c_allocator;
+
+    const H = struct {
+        fn makeRandBf16(seed_v: u64, shape: []const c_int, scale: f32, st: Stream) !Array {
+            var prng = std.Random.DefaultPrng.init(seed_v);
+            const rnd = prng.random();
+            var total: usize = 1;
+            for (shape) |d| total *= @intCast(d);
+            const buf = try std.heap.c_allocator.alloc(f32, total);
+            defer std.heap.c_allocator.free(buf);
+            for (buf) |*val| val.* = (rnd.float(f32) * 2.0 - 1.0) * scale;
+            const f_arr = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f_arr);
+            var bf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(bf);
+            try mlx.check(mlx.mlx_astype(&bf, f_arr, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(bf));
+            return bf;
+        }
+
+        fn makeBf16Lin(seed_v: u64, in_f: c_int, out_f: c_int, scale: f32, st: Stream) !LinearWeight {
+            return .{ .bf16 = try makeRandBf16(seed_v, &[_]c_int{ in_f, out_f }, scale, st) };
+        }
+
+        fn readF32(arr: Array, st: Stream) ![]f32 {
+            var fa = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(fa);
+            try mlx.check(mlx.mlx_astype(&fa, arr, .float32, st));
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, fa, false, st));
+            try mlx.check(mlx.mlx_array_eval(ca));
+            const n = mlx.mlx_array_size(ca);
+            const out_buf = try std.heap.c_allocator.alloc(f32, n);
+            if (n > 0) {
+                const ptr = mlx.mlx_array_data_float32(ca) orelse return error.MlxArrayDataNull;
+                @memcpy(out_buf, ptr[0..n]);
+            }
+            return out_buf;
+        }
+
+        fn expectZeroUlp(a: Array, b: Array, st: Stream) !void {
+            const ha = try readF32(a, st);
+            defer std.heap.c_allocator.free(ha);
+            const hb = try readF32(b, st);
+            defer std.heap.c_allocator.free(hb);
+            if (ha.len != hb.len) return error.ParityShapeMismatch;
+            var max_d: f32 = 0.0;
+            for (ha, hb) |va, vb| {
+                const d = @abs(va - vb);
+                if (d > max_d) max_d = d;
+                if (@as(u32, @bitCast(va)) != @as(u32, @bitCast(vb))) {
+                    std.debug.print("[wave12-df2-pool-parity] mismatch: ref={d} got={d} max_diff={d}\n", .{ va, vb, max_d });
+                    return error.ParityMismatch;
+                }
+            }
+        }
+    };
+
+    const prev_bat_attn = g_batch_attn_flag.swap(2, .monotonic);
+    const prev_fctx = g_fused_ctx_kv_flag.swap(2, .monotonic);
+    const prev_nax = g_nax_attn_flag.swap(if (tnx.nax()) 2 else 1, .monotonic);
+    defer {
+        _ = g_batch_attn_flag.swap(prev_bat_attn, .monotonic);
+        _ = g_fused_ctx_kv_flag.swap(prev_fctx, .monotonic);
+        _ = g_nax_attn_flag.swap(prev_nax, .monotonic);
+    }
+
+    const hid: c_int = 256;
+    const hq: c_int = 16;
+    const hkv: c_int = 2;
+    const hd: c_int = 128;
+    const inter: c_int = 512;
+    const vocab: c_int = 128;
+    const n_layers: usize = 5;
+    const win: u32 = 64;
+
+    const cfg: Dflash2Config = .{
+        .hidden_size = @intCast(hid),
+        .vocab_size = @intCast(vocab),
+        .num_hidden_layers = @intCast(n_layers),
+        .num_attention_heads = @intCast(hq),
+        .num_key_value_heads = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .intermediate_size = @intCast(inter),
+        .sliding_window = win,
+        .block_size = 8,
+        .num_target_layers = 5,
+    };
+
+    const layers = try alloc.alloc(Dflash2Layer, n_layers);
+    var built_layers: usize = 0;
+    errdefer {
+        for (layers[0..built_layers]) |*ly| ly.deinit();
+        alloc.free(layers);
+    }
+    for (0..n_layers) |li| {
+        const base_s: u64 = 0x12C100 + li * 32;
+        layers[li] = .{
+            .input_layernorm = try H.makeRandBf16(base_s + 1, &[_]c_int{hid}, 0.5, s),
+            .post_attention_layernorm = try H.makeRandBf16(base_s + 2, &[_]c_int{hid}, 0.5, s),
+            .qkv_proj = try H.makeBf16Lin(base_s + 3, hid, (hq + 2 * hkv) * hd, 0.08, s),
+            .kv_proj = try H.makeBf16Lin(base_s + 4, hid, 2 * hkv * hd, 0.08, s),
+            .o_proj = try H.makeBf16Lin(base_s + 5, hq * hd, hid, 0.08, s),
+            .q_norm = try H.makeRandBf16(base_s + 6, &[_]c_int{hd}, 0.5, s),
+            .k_norm = try H.makeRandBf16(base_s + 7, &[_]c_int{hd}, 0.5, s),
+            .attention_conv = null,
+            .gate_up_proj = try H.makeBf16Lin(base_s + 8, hid, 2 * inter, 0.08, s),
+            .mlp_down = try H.makeBf16Lin(base_s + 9, inter, hid, 0.08, s),
+            .mlp_conv = null,
+        };
+        built_layers = li + 1;
+    }
+
+    var w: Dflash2Weights = .{
+        .allocator = alloc,
+        .config = cfg,
+        .s = s,
+        .fc = try H.makeBf16Lin(0x12C001, 5 * hid, hid, 0.08, s),
+        .hidden_norm = try H.makeRandBf16(0x12C002, &[_]c_int{hid}, 0.5, s),
+        .norm = try H.makeRandBf16(0x12C003, &[_]c_int{hid}, 0.5, s),
+        .layers = layers,
+        .selector = null,
+    };
+    defer w.deinit();
+
+    const embed_w = try H.makeRandBf16(0x12C004, &[_]c_int{ vocab, hid }, 0.25, s);
+    defer _ = mlx.mlx_array_free(embed_w);
+
+    // Build 5 reference + 5 pooled states (lanes 0..3 start active, lane 4 joins after lane 1 is tombstoned).
+    const n_total: usize = 5;
+    var ref_states: [n_total]Dflash2State = undefined;
+    var pool_states: [n_total]Dflash2State = undefined;
+    var init_s: usize = 0;
+    defer for (0..init_s) |i| {
+        ref_states[i].deinit();
+        pool_states[i].deinit();
+    };
+    for (0..n_total) |i| {
+        ref_states[i] = try Dflash2State.init(alloc, &w);
+        pool_states[i] = try Dflash2State.init(alloc, &w);
+        init_s = i + 1;
+    }
+
+    // Prefill varying initial context lengths [0, 12, 58, 64, 20] into both ref and pool_states
+    // so `ensureSlotBound` exercises empty binding, partial import, near-wrap import, and full-ring import.
+    const init_lens = [n_total]usize{ 0, 12, 58, 64, 20 };
+    for (0..n_total) |i| {
+        if (init_lens[i] == 0) continue;
+        var caps_i: [5]Array = @splat(.{ .ctx = null });
+        defer for (&caps_i) |*ca| cmm.freeArr(ca);
+        for (0..5) |ci| {
+            caps_i[ci] = try H.makeRandBf16(0x12C500 + i * 16 + ci, &[_]c_int{ 1, @intCast(init_lens[i]), hid }, 0.2, s);
+        }
+        try ref_states[i].appendContext(&w, &caps_i, 0);
+        try pool_states[i].appendContext(&w, &caps_i, 0);
+    }
+
+    var pool: Dflash2GroupKvPool = .{};
+    defer pool.deinit();
+
+    // Round 1: B=4 (lanes 0, 1, 2, 3), write_ns = [2, 3, 4, 2] -> lane 2 crosses 62, lane 3 wraps past 64!
+    {
+        var taps: [5]Array = @splat(.{ .ctx = null });
+        defer for (&taps) |*tp| cmm.freeArr(tp);
+        for (0..5) |ci| taps[ci] = try H.makeRandBf16(0x12C600 + ci, &[_]c_int{ 1, 16, hid }, 0.2, s);
+        const src_rows = [_]i32{ 0, 1, 4, 5, 6, 8, 9, 10, 11, 12, 13 };
+        const write_ns = [_]usize{ 2, 3, 4, 2 };
+        const p0s = [_]usize{ ref_states[0].absLen(), ref_states[1].absLen(), ref_states[2].absLen(), ref_states[3].absLen() };
+        var r_ptrs = [_]*Dflash2State{ &ref_states[0], &ref_states[1], &ref_states[2], &ref_states[3] };
+        var p_ptrs = [_]*Dflash2State{ &pool_states[0], &pool_states[1], &pool_states[2], &pool_states[3] };
+        try Dflash2State.appendContextBatchFromTaps(&r_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+        const used_p = try Dflash2State.appendContextBatchFromTapsPooled(&pool, &p_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+        if (!used_p) return error.PoolDeclined;
+
+        const anchors = [_]u32{ 5, 17, 42, 99 };
+        const r_c = [_]*const Dflash2State{ &ref_states[0], &ref_states[1], &ref_states[2], &ref_states[3] };
+        const p_c = [_]*const Dflash2State{ &pool_states[0], &pool_states[1], &pool_states[2], &pool_states[3] };
+        const h_ref = try Dflash2State.forwardDraftHiddenBatch(&r_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_ref);
+        const h_pool = try Dflash2State.forwardDraftHiddenBatchPooled(&pool, &p_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_pool);
+        try H.expectZeroUlp(h_ref, h_pool, s);
+    }
+
+    // Round 2: Tombstone lane 1 (O(1) drop), export lane 2 back to solo (verify 0-ULP solo fallback!),
+    // then run B=3 with lanes [0, 4 (reusing tombstoned row!), 3].
+    {
+        pool.tombstoneSlot(Dflash2GroupKvPool.slotKey(&pool_states[1]));
+        const exported = try pool.exportSlotIfBound(&pool_states[2], s);
+        if (!exported) return error.PoolExportFailed;
+        const solo_ref = try ref_states[2].forwardDraftHidden(&w, 33, embed_w, 4, null, s);
+        defer _ = mlx.mlx_array_free(solo_ref);
+        const solo_got = try pool_states[2].forwardDraftHidden(&w, 33, embed_w, 4, null, s);
+        defer _ = mlx.mlx_array_free(solo_got);
+        try H.expectZeroUlp(solo_ref, solo_got, s);
+
+        var taps: [5]Array = @splat(.{ .ctx = null });
+        defer for (&taps) |*tp| cmm.freeArr(tp);
+        for (0..5) |ci| taps[ci] = try H.makeRandBf16(0x12C700 + ci, &[_]c_int{ 1, 12, hid }, 0.2, s);
+        const src_rows = [_]i32{ 0, 1, 2, 4, 5, 8, 9, 10, 11 };
+        const write_ns = [_]usize{ 3, 2, 4 };
+        const p0s = [_]usize{ ref_states[0].absLen(), ref_states[4].absLen(), ref_states[3].absLen() };
+        var r_ptrs = [_]*Dflash2State{ &ref_states[0], &ref_states[4], &ref_states[3] };
+        var p_ptrs = [_]*Dflash2State{ &pool_states[0], &pool_states[4], &pool_states[3] };
+        try Dflash2State.appendContextBatchFromTaps(&r_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+        _ = try Dflash2State.appendContextBatchFromTapsPooled(&pool, &p_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+
+        const anchors = [_]u32{ 12, 77, 88 };
+        const r_c = [_]*const Dflash2State{ &ref_states[0], &ref_states[4], &ref_states[3] };
+        const p_c = [_]*const Dflash2State{ &pool_states[0], &pool_states[4], &pool_states[3] };
+        const h_ref = try Dflash2State.forwardDraftHiddenBatch(&r_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_ref);
+        const h_pool = try Dflash2State.forwardDraftHiddenBatchPooled(&pool, &p_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_pool);
+        try H.expectZeroUlp(h_ref, h_pool, s);
+    }
+
+    // Round 3: Re-join exported lane 2 + wrap rings further (B=4: lanes 0, 2, 3, 4), assert 0-ULP!
+    {
+        var taps: [5]Array = @splat(.{ .ctx = null });
+        defer for (&taps) |*tp| cmm.freeArr(tp);
+        for (0..5) |ci| taps[ci] = try H.makeRandBf16(0x12C800 + ci, &[_]c_int{ 1, 16, hid }, 0.2, s);
+        const src_rows = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+        const write_ns = [_]usize{ 4, 4, 4, 4 };
+        const p0s = [_]usize{ ref_states[0].absLen(), ref_states[2].absLen(), ref_states[3].absLen(), ref_states[4].absLen() };
+        var r_ptrs = [_]*Dflash2State{ &ref_states[0], &ref_states[2], &ref_states[3], &ref_states[4] };
+        var p_ptrs = [_]*Dflash2State{ &pool_states[0], &pool_states[2], &pool_states[3], &pool_states[4] };
+        try Dflash2State.appendContextBatchFromTaps(&r_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+        _ = try Dflash2State.appendContextBatchFromTapsPooled(&pool, &p_ptrs, &w, &taps, &src_rows, &write_ns, &p0s, s);
+
+        const anchors = [_]u32{ 21, 34, 55, 89 };
+        const r_c = [_]*const Dflash2State{ &ref_states[0], &ref_states[2], &ref_states[3], &ref_states[4] };
+        const p_c = [_]*const Dflash2State{ &pool_states[0], &pool_states[2], &pool_states[3], &pool_states[4] };
+        const h_ref = try Dflash2State.forwardDraftHiddenBatch(&r_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_ref);
+        const h_pool = try Dflash2State.forwardDraftHiddenBatchPooled(&pool, &p_c, &w, &anchors, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h_pool);
+        try H.expectZeroUlp(h_ref, h_pool, s);
+    }
+
+    // Bonus: B=20 (> 16 lanes) exercising pool capacity growth (16 -> 32) and 1-dispatch B=20 attention!
+    {
+        const b20: usize = 20;
+        var r20: [b20]Dflash2State = undefined;
+        var p20: [b20]Dflash2State = undefined;
+        var init20: usize = 0;
+        defer for (0..init20) |i| {
+            r20[i].deinit();
+            p20[i].deinit();
+        };
+        var r20_m: [b20]*Dflash2State = undefined;
+        var p20_m: [b20]*Dflash2State = undefined;
+        var r20_c: [b20]*const Dflash2State = undefined;
+        var p20_c: [b20]*const Dflash2State = undefined;
+        var src20: [b20 * 2]i32 = undefined;
+        var wn20: [b20]usize = @splat(2);
+        var p0_20: [b20]usize = @splat(0);
+        var anc20: [b20]u32 = undefined;
+        for (0..b20) |i| {
+            r20[i] = try Dflash2State.init(alloc, &w);
+            p20[i] = try Dflash2State.init(alloc, &w);
+            init20 = i + 1;
+            r20_m[i] = &r20[i];
+            p20_m[i] = &p20[i];
+            r20_c[i] = &r20[i];
+            p20_c[i] = &p20[i];
+            src20[i * 2 + 0] = @intCast(i * 2);
+            src20[i * 2 + 1] = @intCast(i * 2 + 1);
+            anc20[i] = @intCast((i * 7 + 3) % @as(usize, @intCast(vocab)));
+        }
+        var taps20: [5]Array = @splat(.{ .ctx = null });
+        defer for (&taps20) |*tp| cmm.freeArr(tp);
+        for (0..5) |ci| taps20[ci] = try H.makeRandBf16(0x12C900 + ci, &[_]c_int{ 1, b20 * 2, hid }, 0.2, s);
+        var pool20: Dflash2GroupKvPool = .{};
+        defer pool20.deinit();
+        try Dflash2State.appendContextBatchFromTaps(&r20_m, &w, &taps20, &src20, &wn20, &p0_20, s);
+        _ = try Dflash2State.appendContextBatchFromTapsPooled(&pool20, &p20_m, &w, &taps20, &src20, &wn20, &p0_20, s);
+        const h20_ref = try Dflash2State.forwardDraftHiddenBatchImpl(&r20_c, &w, &anc20, embed_w, 4, null, 16, s);
+        defer _ = mlx.mlx_array_free(h20_ref);
+        const h20_pool = try Dflash2State.forwardDraftHiddenBatchImpl(&p20_c, &w, &anc20, embed_w, 4, &pool20, 16, s);
+        defer _ = mlx.mlx_array_free(h20_pool);
+        try H.expectZeroUlp(h20_ref, h20_pool, s);
+        // Also run the default 1-dispatch production path (`splits_b_override = null`) to confirm clean eval.
+        const h20_prod = try Dflash2State.forwardDraftHiddenBatchPooled(&pool20, &p20_c, &w, &anc20, embed_w, 4, s);
+        defer _ = mlx.mlx_array_free(h20_prod);
+        try mlx.check(mlx.mlx_array_eval(h20_prod));
+    }
+
+    std.debug.print("[wave12-df2-pool-parity] 3 multi-lane rounds (wrap + tombstone + solo export/rejoin) + B=20 1-dispatch -> 0-ULP OK\n", .{});
+}
+
+test "gpu-q4h8: wave12 dflash2 group kv pool parity" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    try runWave12Dflash2PoolParity(mlx.gpuStream());
 }

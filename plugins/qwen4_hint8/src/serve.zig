@@ -11,10 +11,261 @@ const ple_table = @import("ple_table.zig");
 const load_mod = @import("load.zig");
 const model_mod = @import("model.zig");
 const mtp_mod = @import("mtp.zig");
+const dflash2_mod = @import("dflash2.zig");
 const hessian = @import("hessian.zig");
 const wide_reserve = @import("wide_reserve.zig");
 
 const gpa = std.heap.c_allocator;
+
+var g_warm_pool_caps_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_batch_cb_limits_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+
+pub fn warmPoolCapsEnabled() bool {
+    const cached = g_warm_pool_caps_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_WARM_POOL_CAPS")) |v| v[0] == '1' else false;
+    g_warm_pool_caps_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn batchCbLimitsEnabled() bool {
+    const cached = g_batch_cb_limits_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_LIMITS")) |v| v[0] == '1' else false;
+    g_batch_cb_limits_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Pure sizing for a live batched recurrent group's MLX buffer pool (`#1757`):
+/// `min(ssm_bytes * 8 + 2 GiB, total_ram / 4)`.
+pub fn ssmGroupPoolTargetBytes(ssm_bytes: u64, total_ram: u64) u64 {
+    if (ssm_bytes == 0 or total_ram == 0) return 0;
+    const gb: u64 = 1 << 30;
+    const needed = ssm_bytes *| 8 +| (2 * gb);
+    return @min(needed, total_ram / 4);
+}
+
+fn ssmGroupBytesForBatch(c: *const cfg_mod.Config, b_cnt: usize) u64 {
+    const n_lin: u64 = @intCast(c.linearLayerCount());
+    if (n_lin == 0 or b_cnt < 2) return 0;
+    const hk: u64 = @intCast(c.linear_num_key_heads);
+    const hv: u64 = @intCast(c.linear_num_value_heads);
+    const dk: u64 = @intCast(c.linear_key_head_dim);
+    const dv: u64 = @intCast(c.linear_value_head_dim);
+    const st_elem: u64 = if (c.ssm_state_f32) 4 else 2;
+    const nkeep: u64 = @intCast(if (c.linear_conv_kernel_dim > 1) c.linear_conv_kernel_dim - 1 else 0);
+    const conv_dim: u64 = 2 * hk * dk + hv * dv;
+    const per_layer_per_slot: u64 = hv * dv * dk * st_elem + nkeep * conv_dim * 2;
+    return n_lin *| @as(u64, @intCast(b_cnt)) *| per_layer_per_slot;
+}
+
+const PoolCap = struct {
+    prev: usize = 0,
+    moved: bool = false,
+
+    fn raise(bytes: usize) PoolCap {
+        var prev: usize = 0;
+        if (mlx.mlx_set_cache_limit(&prev, bytes) != 0) return .{};
+        if (prev >= bytes) {
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&tmp, prev);
+            return .{};
+        }
+        return .{ .prev = prev, .moved = true };
+    }
+
+    fn restore(self: PoolCap) void {
+        if (!self.moved) return;
+        var tmp: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&tmp, self.prev);
+        _ = mlx.mlx_clear_cache();
+    }
+};
+
+/// Process-wide owner of raised MLX buffer-pool caps across loaded models (`#1757`):
+/// keeps the highest active target across concurrent owners and restores the original cap on last unload.
+const SsmPoolCaps = struct {
+    const max_owners = 32;
+    const Entry = struct { owner: usize = 0, target: usize = 0 };
+
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    entries: [max_owners]Entry = @splat(.{}),
+    base: PoolCap = .{},
+
+    fn maxTargetLocked(self: *const SsmPoolCaps) usize {
+        var best: usize = 0;
+        for (self.entries) |e| {
+            if (e.owner != 0 and e.target > best) best = e.target;
+        }
+        return best;
+    }
+
+    pub fn acquire(self: *SsmPoolCaps, owner: usize, target: usize) bool {
+        if (owner == 0 or target == 0) return false;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        var slot_idx: ?usize = null;
+        for (&self.entries, 0..) |*e, i| {
+            if (e.owner == owner) {
+                if (target > e.target) e.target = target;
+                slot_idx = i;
+                break;
+            }
+            if (e.owner == 0 and slot_idx == null) slot_idx = i;
+        }
+        const idx = slot_idx orelse return false;
+        if (self.entries[idx].owner == 0) self.entries[idx] = .{ .owner = owner, .target = target };
+        const best = self.maxTargetLocked();
+        if (!self.base.moved) {
+            const raised = PoolCap.raise(best);
+            if (raised.moved) {
+                self.base = raised;
+                log.info("[qwen4_hint8] warm SsmPoolCaps raised MLX cache limit: {d} MB -> {d} MB\n", .{ raised.prev >> 20, best >> 20 });
+                return true;
+            }
+            self.entries[idx] = .{};
+            return false;
+        }
+        var cur: usize = 0;
+        if (mlx.mlx_set_cache_limit(&cur, best) == 0 and cur > best) {
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_cache_limit(&tmp, cur);
+        }
+        return true;
+    }
+
+    pub fn release(self: *SsmPoolCaps, owner: usize) void {
+        if (owner == 0) return;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        var found = false;
+        for (&self.entries) |*e| {
+            if (e.owner == owner) {
+                e.* = .{};
+                found = true;
+                break;
+            }
+        }
+        if (!found or !self.base.moved) return;
+        const best = self.maxTargetLocked();
+        if (best == 0) {
+            self.base.restore();
+            self.base = .{};
+            return;
+        }
+        var tmp: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&tmp, @max(self.base.prev, best));
+    }
+};
+
+var g_ssm_pool_caps: SsmPoolCaps = .{};
+
+const has_kit_buffer_split = @hasDecl(kit, "host") and @hasDecl(kit.host, "BufferSplit");
+const has_host_cb_limits = @hasDecl(kit, "abi") and
+    @hasDecl(kit.abi, "host") and
+    @hasDecl(kit.abi.host, "HostGpu") and
+    @hasField(kit.abi.host.HostGpu, "command_buffer_limits");
+
+const batch_cb_target_ops: i32 = 250;
+const batch_cb_target_mb: i32 = 512;
+
+/// Comptime-guarded command-buffer split coordinator: uses `kit.host.BufferSplit` (or `HostGpu.command_buffer_limits`)
+/// when present in kit `26.12.3+`, and compiles to a clean no-op on kit `26.11.4`.
+const BatchCbLimits = if (has_kit_buffer_split) struct {
+    split: kit.host.BufferSplit = .{},
+
+    fn initFromLoadCtx(ctx: *const abi.LoadCtx) @This() {
+        const raw_host: ?*const anyopaque = if (@hasField(abi.LoadCtx, "host")) blk_h: {
+            if (ctx.size < @offsetOf(abi.LoadCtx, "host") + @sizeOf(@FieldType(abi.LoadCtx, "host"))) break :blk_h null;
+            break :blk_h ctx.host;
+        } else null;
+        var sp = kit.host.BufferSplit.of(raw_host, batch_cb_target_mb);
+        if (@hasField(kit.host.BufferSplit, "target_ops")) {
+            sp.target_ops = batch_cb_target_ops;
+        }
+        return .{ .split = sp };
+    }
+
+    fn follow(self: *@This(), lift: bool) void {
+        if (!batchCbLimitsEnabled()) return;
+        if (@hasField(kit.host.BufferSplit, "target_ops")) {
+            self.split.target_ops = if (lift) batch_cb_target_ops else 0;
+        }
+        self.split.follow(lift);
+    }
+
+    fn restore(self: *@This()) void {
+        if (@hasField(kit.host.BufferSplit, "target_ops")) {
+            self.split.target_ops = 0;
+        }
+        self.split.follow(false);
+    }
+} else if (has_host_cb_limits) struct {
+    gpu: ?*const kit.abi.host.HostGpu = null,
+    base_ops: i32 = 0,
+    base_mb: i32 = 0,
+    active_ops: i32 = 0,
+    active_mb: i32 = 0,
+    logged: bool = false,
+
+    fn initFromLoadCtx(ctx: *const abi.LoadCtx) @This() {
+        if (!@hasField(abi.LoadCtx, "host")) return .{};
+        if (ctx.size < @offsetOf(abi.LoadCtx, "host") + @sizeOf(@FieldType(abi.LoadCtx, "host"))) return .{};
+        const h_raw = ctx.host orelse return .{};
+        const h: *const kit.abi.host.Host = @ptrCast(@alignCast(h_raw));
+        if (h.size < @offsetOf(kit.abi.host.Host, "gpu") + @sizeOf(@FieldType(kit.abi.host.Host, "gpu"))) return .{};
+        const g = h.gpu;
+        const need_sz = @offsetOf(kit.abi.host.HostGpu, "command_buffer_limits") + @sizeOf(@FieldType(kit.abi.host.HostGpu, "command_buffer_limits"));
+        if (g.size < need_sz) return .{};
+        return .{ .gpu = g };
+    }
+
+    fn follow(self: *@This(), lift: bool) void {
+        if (!batchCbLimitsEnabled()) return;
+        self.apply(lift);
+    }
+
+    fn restore(self: *@This()) void {
+        self.apply(false);
+    }
+
+    fn apply(self: *@This(), lift: bool) void {
+        const g = self.gpu orelse return;
+        var ops_now: i32 = 0;
+        var mb_now: i32 = 0;
+        if (self.active_mb == 0) {
+            if (!lift or !g.command_buffer_limits(g.ctx, 0, 0, &ops_now, &mb_now).isOk()) return;
+            self.base_ops = ops_now;
+            self.base_mb = mb_now;
+        }
+        const ops = if (lift) @max(self.base_ops, batch_cb_target_ops) else self.base_ops;
+        const mb = if (lift) @max(self.base_mb, batch_cb_target_mb) else self.base_mb;
+        const is_restore = ops == self.base_ops and mb == self.base_mb;
+        if (self.active_mb == 0 and is_restore) return;
+        if (self.active_mb == mb and self.active_ops == ops) return;
+        if (g.command_buffer_limits(g.ctx, ops, mb, &ops_now, &mb_now).isOk()) {
+            self.active_mb = if (is_restore) 0 else mb;
+            self.active_ops = if (is_restore) 0 else ops;
+            if (!self.logged) {
+                self.logged = true;
+                log.info("[qwen4_hint8] command-buffer split: {d} ops, {d} MB -> {d} ops, {d} MB\n", .{ self.base_ops, self.base_mb, ops, mb });
+            }
+        }
+    }
+} else struct {
+    fn initFromLoadCtx(_: *const abi.LoadCtx) @This() {
+        return .{};
+    }
+    fn follow(_: *@This(), _: bool) void {}
+    fn restore(_: *@This()) void {}
+};
+
+fn totalRamBytes() u64 {
+    var mem: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (std.c.sysctlbyname("hw.memsize", @ptrCast(&mem), &len, null, 0) != 0) return 0;
+    return mem;
+}
 
 pub const Served = struct {
     loaded: load_mod.LoadedModel,
@@ -22,6 +273,31 @@ pub const Served = struct {
     slots: std.AutoHashMapUnmanaged(u32, *model_mod.SlotState) = .empty,
     mtp_slots: std.AutoHashMapUnmanaged(u32, *mtp_mod.MtpSlotState) = .empty,
     open_verify_slot: ?u32 = null,
+    pool_cap_held: bool = false,
+    pool_cap_batch: usize = 0,
+    pool_cap_checked_batch: usize = 0,
+    cb_limits: BatchCbLimits = .{},
+
+    fn maybeRaiseWarmPoolCap(self: *Served, b_cnt: usize) void {
+        if (b_cnt < 2 or !warmPoolCapsEnabled()) return;
+        if (b_cnt <= self.pool_cap_checked_batch) return;
+        if (b_cnt <= self.pool_cap_batch and self.pool_cap_held) return;
+        if (std.c.getenv("MLX_SERVE_CACHE_LIMIT") != null or std.c.getenv("MLX_SERVE_QWEN4_POOL_CAP_MB") != null) {
+            self.pool_cap_checked_batch = b_cnt;
+            return;
+        }
+        const ssm_bytes = ssmGroupBytesForBatch(self.loaded.config, b_cnt);
+        const target = ssmGroupPoolTargetBytes(ssm_bytes, totalRamBytes());
+        if (target == 0) {
+            self.pool_cap_checked_batch = b_cnt;
+            return;
+        }
+        if (g_ssm_pool_caps.acquire(@intFromPtr(self), @intCast(target))) {
+            self.pool_cap_held = true;
+            if (b_cnt > self.pool_cap_batch) self.pool_cap_batch = b_cnt;
+        }
+        self.pool_cap_checked_batch = b_cnt;
+    }
 
     fn slotFor(self: *Served, id: u32) !*model_mod.SlotState {
         if (self.slots.get(id)) |st| return st;
@@ -44,16 +320,23 @@ pub const Served = struct {
 
     fn releaseSlot(self: *Served, id: u32) void {
         if (self.slots.fetchRemove(id)) |kv| {
+            // O(1) tombstone in persistent batched GDN/PLE groups (ZERO GPU ops).
+            mtp_mod.tombstoneSlotInPersistentGroup(&self.loaded, kv.value);
             kv.value.deinit();
             gpa.destroy(kv.value);
         }
         if (self.mtp_slots.fetchRemove(id)) |kv| {
+            if (kv.value.dflash2_state) |*ds| {
+                self.loaded.df2_kv_pool.tombstoneSlot(dflash2_mod.Dflash2GroupKvPool.slotKey(ds));
+            }
             kv.value.deinit();
             gpa.destroy(kv.value);
         }
         if (self.open_verify_slot) |os| if (os == id) {
             self.open_verify_slot = null;
         };
+        // O(1) tombstone in persistent W=1 GDN pool (ZERO GPU ops).
+        self.loaded.gdn_scratch.tombstoneW1Slot(id);
         // The released slot's GDN state handles are freed by the engine; their addresses can be recycled
         // by another slot's next state, so drop every batched GDN state cache entry (ABA guard). Cheap
         // no-op beyond an epoch bump when the cache is disabled/empty.
@@ -61,7 +344,9 @@ pub const Served = struct {
     }
 
     fn deinit(self: *Served) void {
+        self.cb_limits.restore();
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&self.loaded));
+        mtp_mod.clearPersistentGroupsForModel(@intFromPtr(&self.loaded));
         var it = self.slots.valueIterator();
         while (it.next()) |st| {
             st.*.deinit();
@@ -75,6 +360,10 @@ pub const Served = struct {
         }
         self.mtp_slots.deinit(gpa);
         self.loaded.deinit();
+        if (self.pool_cap_held) {
+            g_ssm_pool_caps.release(@intFromPtr(self));
+            self.pool_cap_held = false;
+        }
         wide_reserve.releaseAndDisarmIfLast();
     }
 };
@@ -160,7 +449,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory");
         return null;
     };
-    sv.* = .{ .loaded = loaded, .caps = ctx.parsed.caps };
+    sv.* = .{ .loaded = loaded, .caps = ctx.parsed.caps, .cb_limits = BatchCbLimits.initFromLoadCtx(ctx) };
     @import("gdn.zig").ensureScratch(c, &sv.loaded.gdn_scratch, s) catch {};
     if (sv.loaded.gdn_scratch.q_scale.ctx != null) {
         const sc_buf = [_]mlx.mlx_array{
@@ -197,9 +486,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         }
         const n_slots = f.positions.len;
         if (n_slots == 0 or n_slots > mtp_mod.max_group_lanes) {
-            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..64 slots");
+            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..256 slots");
         }
         if (n_slots > 1) {
+            sv.maybeRaiseWarmPoolCap(n_slots);
+            sv.cb_limits.follow(true);
             var slots_buf: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
             var mtp_buf: [mtp_mod.max_group_lanes]?*mtp_mod.MtpSlotState = undefined;
             const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
@@ -218,14 +509,81 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return .ok;
         }
     }
+    sv.cb_limits.follow(false);
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const mtp_slot: ?*mtp_mod.MtpSlotState = if ((sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null)
         sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e))
     else
         null;
+    const pos0: u32 = if (f.positions.len > 0) f.positions.slice()[0] else 0;
+    if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound)) {
+        if (f.cache_ops) |cops| {
+            if (f.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+                    return abi.Verdict.named(.failed, @errorName(e));
+            }
+        }
+    }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
     model_mod.forward(&sv.loaded, slot, mtp_slot, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    return .ok;
+}
+
+fn forwardGroupSerial(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, nu: usize) abi.Verdict {
+    for (0..nu) |k| {
+        const v = forward(mp, &fs[k], &outs[k]);
+        if (!v.isOk()) return v;
+    }
+    return .ok;
+}
+
+pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    if (n == 0) return .ok;
+    const sv = servedOf(mp);
+    const nu: usize = @intCast(n);
+    if (nu == 1 or nu > mtp_mod.max_group_lanes) {
+        return forwardGroupSerial(mp, fs, outs, nu);
+    }
+    const cache_ops0 = fs[0].cache_ops orelse return forwardGroupSerial(mp, fs, outs, nu);
+    for (0..nu) |k| {
+        const fk = &fs[k];
+        if (!abi.declaresMode(sv.caps, fk.mode)) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.mode == .batched_rows or fk.mode == .verify) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.rows == 0 or fk.caches.len == 0 or fk.cache_ops == null) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.cache_ops.? != cache_ops0) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.slots.len == 0) return forwardGroupSerial(mp, fs, outs, nu);
+        const sid_k = fk.slots.slice()[0];
+        const cache_k = fk.caches.slice()[0];
+        for (0..k) |j| {
+            if (fs[j].slots.slice()[0] == sid_k or fs[j].caches.slice()[0] == cache_k) {
+                return forwardGroupSerial(mp, fs, outs, nu);
+            }
+        }
+    }
+    sv.maybeRaiseWarmPoolCap(nu);
+    sv.cb_limits.follow(true);
+    const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
+    const slots = gpa.alloc(*model_mod.SlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(slots);
+    const mtp_slots = gpa.alloc(?*mtp_mod.MtpSlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(mtp_slots);
+    for (0..nu) |k| {
+        const sid = fs[k].slots.slice()[0];
+        slots[k] = sv.slotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        mtp_slots[k] = if (has_mtp)
+            sv.mtpSlotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e))
+        else
+            null;
+    }
+    if (sv.open_verify_slot) |prev_sid| {
+        if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
+        sv.open_verify_slot = null;
+    }
+    mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+    model_mod.forwardPrefillGroup(&sv.loaded, slots, mtp_slots, fs[0..nu], outs[0..nu]) catch |e| {
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
     return .ok;
 }
 
@@ -240,22 +598,40 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
 
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    sv.cb_limits.follow(false);
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    if (slot.gdn_group_bound or slot.ple_group_bound) {
+        if (f.cache_ops) |cops| {
+            if (f.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+                    return abi.Verdict.named(.failed, @errorName(e));
+            }
+        }
+    }
     mtp_mod.draftStep(&sv.loaded, mw_opt, slot, ms, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 
 pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    sv.cb_limits.follow(false);
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    if (slot.gdn_group_bound or slot.ple_group_bound) {
+        if (f.cache_ops) |cops| {
+            if (f.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+                    return abi.Verdict.named(.failed, @errorName(e));
+            }
+        }
+    }
     if (sv.open_verify_slot) |prev_sid| {
         if (prev_sid != slot_id) {
             if (sv.mtp_slots.get(prev_sid)) |prev_ms| {
@@ -301,12 +677,26 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
+    if (nu >= 2) {
+        sv.maybeRaiseWarmPoolCap(nu);
+        sv.cb_limits.follow(true);
+    } else {
+        sv.cb_limits.follow(false);
+    }
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
         const slot_id: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else 0;
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound)) {
+        if (fs[0].cache_ops) |cops| {
+            if (fs[0].caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
+                    return abi.Verdict.named(.failed, @errorName(e));
+            }
+        }
     }
     return mtp_mod.draftStepGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs[0..nu], outs[0..nu]) catch |e|
         abi.Verdict.named(.failed, @errorName(e));
@@ -323,6 +713,12 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
+    if (nu >= 2) {
+        sv.maybeRaiseWarmPoolCap(nu);
+        sv.cb_limits.follow(true);
+    } else {
+        sv.cb_limits.follow(false);
+    }
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
@@ -331,6 +727,14 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
     if (nu == 1) {
+        if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound) {
+            if (fs[0].cache_ops) |cops| {
+                if (fs[0].caches.len > 0) {
+                    mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
+                        return abi.Verdict.named(.failed, @errorName(e));
+                }
+            }
+        }
         const slot_id: u32 = if (fs[0].slots.len > 0) fs[0].slots.slice()[0] else 0;
         sv.open_verify_slot = slot_id;
     }
@@ -359,4 +763,23 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
     mtp_mod.draftFinishGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], accepted[0..nu], outs[0..nu]) catch |e|
         return abi.Verdict.named(.failed, @errorName(e));
     return .ok;
+}
+
+test "serve: Wave 12B warmPoolCaps and batchCbLimits default OFF and ssmGroupPoolTargetBytes formula" {
+    if (std.c.getenv("MLX_SERVE_QWEN4_WARM_POOL_CAPS") == null) {
+        g_warm_pool_caps_flag.store(0, .monotonic);
+        try std.testing.expect(!warmPoolCapsEnabled());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_CB_LIMITS") == null) {
+        g_batch_cb_limits_flag.store(0, .monotonic);
+        try std.testing.expect(!batchCbLimitsEnabled());
+    }
+    const gb: u64 = 1 << 30;
+    // 1 GiB SSM * 8 + 2 GiB = 10 GiB < 512 GiB / 4 (128 GiB)
+    try std.testing.expectEqual(10 * gb, ssmGroupPoolTargetBytes(1 * gb, 512 * gb));
+    // Clamped to total_ram / 4 on smaller hosts
+    try std.testing.expectEqual(16 * gb, ssmGroupPoolTargetBytes(4 * gb, 64 * gb));
+    // Zero inputs return 0
+    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(0, 512 * gb));
+    try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(1 * gb, 0));
 }

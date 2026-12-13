@@ -48,7 +48,7 @@ pub fn hcSmallMNaxEnabled() bool {
     return enabled;
 }
 
-/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..256`).
+/// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..512`).
 /// Delegates directly to `tnx.qwen4.hc.hcSmallMMaxM()` to avoid dual-cache drift.
 pub fn hcSmallMMaxM() c_int {
     return tnx.qwen4.hc.hcSmallMMaxM();
