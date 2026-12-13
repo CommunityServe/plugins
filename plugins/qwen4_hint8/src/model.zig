@@ -2363,7 +2363,7 @@ pub fn runRegionA(
     pre_a_inj: Array,
     seq_len: c_int,
 ) !RegionAOut {
-    if (!compileDecodeEnabled() or !canCompileRegionA(m, li, h_in, attn_out, pre_a_inj, seq_len)) {
+    if (cmm.inMultiStreamGroup() or !compileDecodeEnabled() or !canCompileRegionA(m, li, h_in, attn_out, pre_a_inj, seq_len)) {
         return regionAEager(m, li, h_in, attn_out, pre_a_inj, seq_len);
     }
     const entry = try getOrCreateCompiledEntry(m);
@@ -2501,7 +2501,7 @@ fn runRegionAttnJoined(
     seq_len: c_int,
     comptime kind: RegionAttnJoinedKind,
 ) !RegionBVOut {
-    if (!compileDecodeEnabled() or !canCompileRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, kind)) {
+    if (cmm.inMultiStreamGroup() or !compileDecodeEnabled() or !canCompileRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, kind)) {
         return regionAttnJoinedEager(m, li, h_in, prev_out, prev_inj, seq_len, kind);
     }
     const entry = try getOrCreateCompiledEntry(m);

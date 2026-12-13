@@ -454,9 +454,9 @@ pub fn hcFlush(
 }
 
 fn hint8HcSmallMNaxEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
-    if (!hcSmallMNaxEnabled() or !tnx.nax()) return false;
+    if (!cmm.inMultiStreamGroup() or !hcSmallMNaxEnabled() or !tnx.nax()) return false;
     const m = batch * seq_len;
-    if (m < 16 or m > 128) return false;
+    if (m <= 16 or m > 128) return false;
     if (hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
     if (c.hc_count != 4 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;

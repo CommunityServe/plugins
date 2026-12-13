@@ -1773,6 +1773,8 @@ pub const Dflash2State = struct {
             return error.InvalidDflash2Batch;
         }
         if (states.len == 0) return;
+        const prev_ms_grp = cmm.setMultiStreamGroup(states.len >= 2);
+        defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
         const cfg = &w.config;
         const n_caps = cfg.num_target_layers;
         if (n_caps == 0 or n_caps > max_target_layers) {
@@ -2056,6 +2058,8 @@ pub const Dflash2State = struct {
         if (states.len == 0 or states.len != write_ns.len or states.len != lane_p0s.len) {
             return error.InvalidDflash2Batch;
         }
+        const prev_ms_grp = cmm.setMultiStreamGroup(states.len >= 2);
+        defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
         const cfg = &w.config;
         if (shared_taps.len != 5 or cfg.num_target_layers != 5) {
             return error.InvalidDflash2CaptureCount;
@@ -3208,6 +3212,8 @@ pub const Dflash2State = struct {
     ) !Array {
         const b_cnt = states.len;
         if (b_cnt == 0 or b_cnt > 16 or anchor_tokens.len != b_cnt) return error.InvalidDflash2Batch;
+        const prev_ms_grp = cmm.setMultiStreamGroup(b_cnt >= 2);
+        defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
         const cfg = &w.config;
         const is_causal = causalEnabled(cfg.is_causal);
         const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
@@ -3613,7 +3619,7 @@ pub const Dflash2State = struct {
                 lw.mlp_down.hint8.rows == @as(u32, @intCast(hidden_c)) and
                 @rem(hidden_c, 256) == 0 and @rem(inter_c, 256) == 0)
             blk_dn_cfg: {
-                const tile_mode_df = h8l.smallMBlockTileMode();
+                const tile_mode_df = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
                 const dn_n: c_int = @intCast(lw.mlp_down.hint8.rows);
                 const dn_k: c_int = @intCast(lw.mlp_down.hint8.cols);
                 break :blk_dn_cfg (if (tile_mode_df > 0)

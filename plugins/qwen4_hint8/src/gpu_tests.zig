@@ -27451,6 +27451,8 @@ test "gpu-q4h8: HC small-M M=32,48,64,80 exact" {
         _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "1", 1);
         hc.reloadHcEnvForTest();
         tnx.qwen4.hc.reloadHcEnv();
+        const prev_ms_grp = cmm.setMultiStreamGroup(true);
+        defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
 
         var h_sm1 = try cmm.cloneArr(h_b);
         defer cmm.freeArr(&h_sm1);
@@ -27528,6 +27530,8 @@ test "gpu-q4h8: HC small-M M=32,48,64,80 exact" {
                     _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX", "1", 1);
                 },
             }
+            const prev_ms_grp_b = cmm.setMultiStreamGroup(arm.kind == .smallm_nax);
+            defer _ = cmm.setMultiStreamGroup(prev_ms_grp_b);
             tnx.qwen4.hc.reloadHcEnv();
             hc.reloadHcEnvForTest();
 

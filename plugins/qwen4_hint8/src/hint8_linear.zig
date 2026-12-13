@@ -429,7 +429,7 @@ pub fn smallMBlockTileMode() u8 {
 }
 
 fn blockConfigForHint8(fmt: Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
-    const tile_mode = smallMBlockTileMode();
+    const tile_mode = if (cmm.inMultiStreamGroup()) smallMBlockTileMode() else 0;
     if (tile_mode > 0) {
         if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
     }

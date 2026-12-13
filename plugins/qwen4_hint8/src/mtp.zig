@@ -7983,7 +7983,8 @@ fn commitRoundWithEvalBatchOpts3(
     // 4. Sync drafter history (DFlash2 context captures OR MTP head streams).
     if (m.dflash2) |*dw| {
         // The drafter's context ring is read by the next draft, before the next verify.
-        const ds_when: round_writes.When = if (df2_defer != 2 or open.used_copy_drafts or df2AsyncCtxEnabled()) .now else .next_verify;
+        // Solo B=1: always flush drafter context `.now` (DF2_ASYNC_CTX=0 is strictly multi-stream B>=2).
+        const ds_when: round_writes.When = if (df2_defer != 2 or open.used_copy_drafts or !cmm.inMultiStreamGroup() or df2AsyncCtxEnabled()) .now else .next_verify;
         if (!skip_df2_ctx) {
             const n_caps = dw.targetLayers().len;
             if (open.verify_cap.dflash2_cap_n == n_caps) {
@@ -8619,6 +8620,9 @@ pub fn trunkVerifyForwardGroup(
         return error.InvalidVerifyGroup;
     }
     if (!greedy_only and logits_out.len != n_lanes) return error.InvalidVerifyGroup;
+
+    const prev_ms_grp = cmm.setMultiStreamGroup(n_lanes >= 2);
+    defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
 
     const s = m.s;
     const c = m.config;
@@ -9298,7 +9302,7 @@ pub fn trunkVerifyForwardGroup(
                         const hw_chk = &gw.out_proj.hint8;
                         const out_n: c_int = @intCast(hw_chk.rows);
                         const out_k: c_int = @intCast(hw_chk.cols);
-                        const tile_mode = h8l.smallMBlockTileMode();
+                        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
                         break :blk_cfg_i8 if (tile_mode > 0)
                             tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_chk.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k)
                         else
@@ -9977,7 +9981,7 @@ pub fn trunkVerifyForwardGroup(
                         const hw_chk = &aw.o_proj.hint8;
                         const out_n: c_int = @intCast(hw_chk.rows);
                         const out_k: c_int = @intCast(hw_chk.cols);
-                        const tile_mode = h8l.smallMBlockTileMode();
+                        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
                         break :blk_attn_i8 if (tile_mode > 0)
                             tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_chk.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k)
                         else
@@ -12422,6 +12426,8 @@ pub fn draftStepGroup(
         }
         return .ok;
     }
+    const prev_ms_grp_step = cmm.setMultiStreamGroup(true);
+    defer _ = cmm.setMultiStreamGroup(prev_ms_grp_step);
     const max_copy_d: usize = groupMaxCopyW(target_w) -| 1;
     const max_drafts_grp: usize = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), target_w -| 1);
 
@@ -13008,6 +13014,8 @@ pub fn draftVerifyGroup(
         }
         return;
     }
+    const prev_ms_grp_ver = cmm.setMultiStreamGroup(true);
+    defer _ = cmm.setMultiStreamGroup(prev_ms_grp_ver);
 
     var n_lin: usize = 0;
     var n_full: usize = 0;
@@ -14261,6 +14269,8 @@ pub fn draftFinishGroup(
         if (gdnBatCacheAnyEnabled()) invalidateAllBatLayers(&m.gdn_scratch, m.layers);
         return draftFinish(m, mw, trunk_slots[0], mtp_slots[0], accepted[0], &outs[0]);
     }
+    const prev_ms_grp_fin = cmm.setMultiStreamGroup(true);
+    defer _ = cmm.setMultiStreamGroup(prev_ms_grp_fin);
 
     const use_bat_cache_grp = groupGdnBatCacheEnabled() and n_lanes <= gdn.max_bat_cache_batch;
     const use_bat_gdn_commit = groupGdnBatchCommitEnabled() and n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and mlx.streamIsGpu(m.s);

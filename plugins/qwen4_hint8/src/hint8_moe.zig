@@ -2025,8 +2025,9 @@ fn forwardRoutedHint4lWithSharedDeferred(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    const use_h4l_grp_v2 = h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_reglut = !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const in_ms_grp = cmm.inMultiStreamGroup();
+    const use_h4l_grp_v2 = in_ms_grp and h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_reglut = in_ms_grp and !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
@@ -3332,7 +3333,8 @@ fn forwardAtLayer(
         .hint8 => moeS1ReuseRotEnabled() or h8l.xrotF32Enabled() or (groupedMoeMode() != 0 and m * topk <= 256),
         else => false,
     };
-    const want_quant_with_rot = moeQuantWithRotEnabled() and
+    const in_ms_grp = cmm.inMultiStreamGroup();
+    const want_quant_with_rot = in_ms_grp and moeQuantWithRotEnabled() and
         x_2d.ctx != null and
         m > tnx.hint8_gemv.max_m and
         m <= moeDecodeMaxM() and
@@ -3345,7 +3347,8 @@ fn forwardAtLayer(
         const dn_hw = &mw.shared_down.hint8;
         const s_inter: u32 = c.shared_expert_intermediate_size;
         const sh_s: Stream = if (moeSharedStreamEnabled() and m > tnx.hint8_gemv.max_m and mlx.streamIsGpu(s)) sharedGpuStream() else s;
-        var q_sact = if (sharedS1FusedEnabled() and m >= sharedS1MinM() and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
+        const eff_shared_s1_min_m: c_int = if (in_ms_grp) sharedS1MinM() else 17;
+        var q_sact = if (sharedS1FusedEnabled() and m >= eff_shared_s1_min_m and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
             mw.shared_gate_up.? == .hint8 and
             mw.shared_gate_up.?.hint8.fmt.scale == .block and mw.shared_gate_up.?.hint8.fmt.h == 256 and mw.shared_gate_up.?.hint8.fmt.b == 256 and
             dn_hw.fmt.h == 256 and dn_hw.fmt.b == 256 and
@@ -3377,7 +3380,7 @@ fn forwardAtLayer(
             break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, sh_s);
         };
         defer q_sact.deinit();
-        const tile_mode_sd = h8l.smallMBlockTileMode();
+        const tile_mode_sd = if (in_ms_grp) h8l.smallMBlockTileMode() else 0;
         const blk_cfg = (if (tile_mode_sd > 0)
             tnx.tune.qwen4SmallMBlockConfig(tile_mode_sd, dn_hw.fmt, m, @intCast(dn_hw.rows), @intCast(dn_hw.cols))
         else
