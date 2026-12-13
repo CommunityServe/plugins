@@ -1010,9 +1010,9 @@ fn moeUstatsEnabled() bool {
     return on;
 }
 
-var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..32
+var g_moe_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..512
 
-/// Maximum M (`16..256`, default `32`) routed through MoE decode / grouped GEMV kernels.
+/// Maximum M (`16..512`, default `32`) routed through MoE decode / grouped GEMV / Wave 11 hybrid kernels.
 pub fn moeDecodeMaxM() c_int {
     const cached = g_moe_dec_max_m.load(.monotonic);
     if (cached > 0) return cached;
@@ -1020,7 +1020,7 @@ pub fn moeDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 256), raw_v));
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 512), raw_v));
     g_moe_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -2145,13 +2145,13 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const in_ms_grp = cmm.inMultiStreamGroup();
     const use_h4l_grp_v2 = in_ms_grp and h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_reglut = in_ms_grp and !use_h4l_grp_v2 and tnx.hint4l.moe.h4lM17RegLutEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_nax_v2 = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeNaxV2Enabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_nax_v2 = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and moeNaxV2Enabled() and moeGroupS2FuseMode() == 0 and m >= 17 and total_pairs <= 2048 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 256 and @rem(k, 256) == 0 and @rem(inter, 256) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
     const hybrid_hot_t: c_int = moeHybridHotThreshold();
     const use_h4l_hybrid_hot = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and hybrid_hot_t > 0 and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 1024 and @rem(k, 256) == 0 and @rem(inter * 2, 64) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 2048 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 4096 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();
@@ -4287,6 +4287,33 @@ test "qwen4_hint8: moeHybridHotThreshold defaults 0 and parses 1..=32" {
         _ = setenv("MLX_SERVE_QWEN4_MOE_HYBRID_HOT", raw.ptr, 1);
         g_moe_hybrid_hot_val.store(-1, .monotonic);
         try std.testing.expectEqual(expected, moeHybridHotThreshold());
+    }
+}
+
+test "qwen4_hint8: moeDecodeMaxM defaults 32 and clamps 16..512" {
+    const prev_val = g_moe_dec_max_m.load(.monotonic);
+    const prev_env_opt: ?[:0]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M")) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_env_opt) |prev_v| {
+            _ = setenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M", prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = unsetenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M");
+        }
+        g_moe_dec_max_m.store(prev_val, .monotonic);
+    }
+
+    _ = unsetenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M");
+    g_moe_dec_max_m.store(0, .monotonic);
+    try std.testing.expectEqual(@as(c_int, 32), moeDecodeMaxM());
+
+    for ([_][:0]const u8{ "8", "16", "32", "256", "512", "1024", " 512 ", "abc" }, [_]c_int{ 16, 16, 32, 256, 512, 512, 512, 32 }) |raw, expected| {
+        _ = setenv("MLX_SERVE_QWEN4_MOE_DEC_MAX_M", raw.ptr, 1);
+        g_moe_dec_max_m.store(0, .monotonic);
+        try std.testing.expectEqual(expected, moeDecodeMaxM());
     }
 }
 

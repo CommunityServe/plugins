@@ -415,7 +415,7 @@ pub fn preRotNaxMinM() c_int {
     return val;
 }
 
-/// Small-M (`M=16..128` modes 1..4; `M=16..256` modes 5..6) Qwen4 NAX block-fold tile preset (`MLX_SERVE_QWEN4_SMALLM_BLK_TILE`, default 0 = off, 1..6 = preset).
+/// Small-M (`M=16..128` modes 1..4; `M=16..256` mode 5; `M=16..512` mode 6) Qwen4 NAX block-fold tile preset (`MLX_SERVE_QWEN4_SMALLM_BLK_TILE`, default 0 = off, 1..6 = preset).
 pub fn smallMBlockTileMode() u8 {
     const cached = g_smallm_blk_tile_mode.load(.monotonic);
     if (cached != 255) return cached;
