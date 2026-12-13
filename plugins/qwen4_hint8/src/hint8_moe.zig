@@ -1393,7 +1393,7 @@ pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, bat
     const m = batch * seq_len;
     if (canUseHint4lPairM(&mw.routed.hint4l, m, @intCast(c.hidden_size), @intCast(c.moe_intermediate_size))) return false;
     const min_unpack_m = unpackPrefillMinM();
-    if (m <= moeDecodeMaxM() or (cmm.inMultiStreamGroup() and m <= moeDecodeMaxM()) or min_unpack_m <= 0 or (h4lDirectNaxEnabled() and m < min_unpack_m)) return false;
+    if (m <= moeDecodeMaxM() or min_unpack_m <= 0 or (h4lDirectNaxEnabled() and m < min_unpack_m)) return false;
     return c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0 and
         c.hidden_size > 0 and @rem(c.hidden_size, 256) == 0;
 }

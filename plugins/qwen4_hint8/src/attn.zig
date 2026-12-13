@@ -3149,19 +3149,27 @@ var g_trunk_kv_import_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_trunk_qsa_import_kern: ?mlx.mlx_fast_metal_kernel = null;
 
 fn trunkKvPoolImportRow(
-    src_k: Array, // [1, HKV, src_cap, 256] bf16
-    src_v: Array, // [1, HKV, src_cap, 256] bf16
+    src_k: Array, // [1, HKV, src_len, 256] bf16
+    src_v: Array, // [1, HKV, src_len, 256] bf16
     kv_pool: Array, // [CAP, 2, HKV, KV_CAP, 256] bf16
     dep: Array, // [1] int32
     dst_row: usize,
     src_len: c_int,
-    src_cap: c_int,
     kv_cap: c_int,
     hkv: c_int,
     s: Stream,
 ) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (src_len <= 0) return try cmm.cloneArr(dep);
+    var src_k_c = mlx.mlx_array_new();
+    defer cmm.freeArr(&src_k_c);
+    try mlx.check(mlx.mlx_contiguous(&src_k_c, src_k, false, s));
+    var src_v_c = mlx.mlx_array_new();
+    defer cmm.freeArr(&src_v_c);
+    try mlx.check(mlx.mlx_contiguous(&src_v_c, src_v, false, s));
+    const src_cap: c_int = mlx.getShape(src_k_c)[2];
+    if (mlx.getShape(src_v_c)[2] != src_cap or src_cap < src_len) return error.InvalidShape;
+
     const meta_vals = [8]i32{ @intCast(dst_row), src_len, src_cap, kv_cap, 0, 0, 0, 0 };
     const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
@@ -3174,7 +3182,7 @@ fn trunkKvPoolImportRow(
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_kv_pool_import_row", iv, ov, TRUNK_KV_POOL_IMPORT_ROW_SOURCE, "", true, false);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_kv_pool_import_row", iv, ov, TRUNK_KV_POOL_IMPORT_ROW_SOURCE, "", false, false);
         if (k.ctx == null) {
             _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
             return error.MetalKernelCompileFailed;
@@ -3192,7 +3200,7 @@ fn trunkKvPoolImportRow(
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HKV", hkv));
 
-    const ins = [_]Array{ src_k, src_v, kv_pool, dep, meta_arr };
+    const ins = [_]Array{ src_k_c, src_v_c, kv_pool, dep, meta_arr };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
@@ -3218,6 +3226,7 @@ fn trunkQsaPoolImportRow(
     var src_c = mlx.mlx_array_new();
     defer cmm.freeArr(&src_c);
     try mlx.check(mlx.mlx_contiguous(&src_c, src, false, s));
+    if (mlx.getShape(src_c)[1] < src_len) return error.InvalidShape;
 
     const meta_vals = [8]i32{ @intCast(dst_row), src_len, dst_cap, 0, 0, 0, 0, 0 };
     const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{8}, 1, .int32);
@@ -3231,7 +3240,7 @@ fn trunkQsaPoolImportRow(
         defer _ = mlx.mlx_vector_string_free(iv);
         const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_qsa_pool_import_row", iv, ov, TRUNK_QSA_POOL_IMPORT_ROW_SOURCE, "", true, false);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4_trunk_qsa_pool_import_row", iv, ov, TRUNK_QSA_POOL_IMPORT_ROW_SOURCE, "", false, false);
         if (k.ctx == null) {
             _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
             return error.MetalKernelCompileFailed;
@@ -3353,9 +3362,7 @@ pub const TrunkGroupKvPool = struct {
             cmm.freeArr(&self.qsa_dep[qi]);
         }
         for (0..self.cap) |r| {
-            if (self.slots[r].active) {
-                if (self.slots[r].bound_flag) |bf| bf.* = false;
-            }
+            self.slots[r].bound_flag = null;
         }
         @memset(&self.slots, .{});
         @memset(&self.ht_keys, 0);
@@ -3564,6 +3571,24 @@ pub const TrunkGroupKvPool = struct {
         self.qsa_dirty = false;
     }
 
+    pub fn syncQsaDeps(self: *TrunkGroupKvPool) !void {
+        if (!self.qsa_dirty or self.n_layers == 0) return;
+        var buf: [max_pool_layers]Array = @splat(.{ .ctx = null });
+        var n: usize = 0;
+        for (0..self.n_layers) |qi| {
+            if (self.qsa_dep[qi].ctx != null) {
+                buf[n] = self.qsa_dep[qi];
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&buf, n);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+        self.qsa_dirty = false;
+    }
+
     pub fn asyncFlushQsaDepsIfDirty(self: *TrunkGroupKvPool) !void {
         if (!self.qsa_dirty or self.n_layers == 0) return;
         var buf: [max_pool_layers]Array = @splat(.{ .ctx = null });
@@ -3642,7 +3667,7 @@ pub const TrunkGroupKvPool = struct {
                 const sk = Array{ .ctx = kv_vw.k.ctx };
                 const sv = Array{ .ctx = kv_vw.v.ctx };
                 if (mlx.mlx_array_dtype(sk) != .bfloat16 or mlx.mlx_array_dtype(sv) != .bfloat16) return error.InvalidShape;
-                const next_kdep = try trunkKvPoolImportRow(sk, sv, self.kv_pool[qi], self.kv_dep[qi], row, hist_len, @intCast(kv_vw.capacity), self.kv_cap, self.hkv, s);
+                const next_kdep = try trunkKvPoolImportRow(sk, sv, self.kv_pool[qi], self.kv_dep[qi], row, hist_len, self.kv_cap, self.hkv, s);
                 cmm.freeArr(&self.kv_dep[qi]);
                 self.kv_dep[qi] = next_kdep;
 
@@ -3790,6 +3815,7 @@ pub const TrunkGroupKvPool = struct {
             cmm.freeArr(&ql.pooled_buf);
             cmm.freeArr(&ql.pooled_q_buf);
             cmm.freeArr(&ql.pooled_s_buf);
+            cmm.freeArr(&ql.prev_block_raw);
             ql.pooled_len = 0;
             ql.pooled_cap = 0;
             ql.pooled_q_len = 0;

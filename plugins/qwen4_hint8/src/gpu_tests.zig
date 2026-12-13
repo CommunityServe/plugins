@@ -28704,11 +28704,15 @@ test "gpu-q4h8: Wave 14B GDN Q8 exact" {
     try testing.expect(cos_fl_f32 >= 0.998);
     try testing.expect(wave14F32BitEqual(fl_ref_c, fl_q8_c));
 
-    // 4x-0ULP repeat check on steady Q8 verify + Q8 flush
+    // 4x-0ULP repeat check on steady Q8 verify + Q8 flush (compare live rows only; tombstoned rows are unwritten)
     const r2_q8_cq = try readF32(r2_q8.committed_q, st);
     defer alloc.free(r2_q8_cq);
     const r2_q8_cs = try readF32(r2_q8.committed_s, st);
     defer alloc.free(r2_q8_cs);
+    const cq_row_len = r2_q8_cq.len / @as(usize, @intCast(cap_i));
+    const cs_row_len = r2_q8_cs.len / @as(usize, @intCast(cap_i));
+    try testing.expectEqual(r2_q8_cq.len, cq_row_len * @as(usize, @intCast(cap_i)));
+    try testing.expectEqual(r2_q8_cs.len, cs_row_len * @as(usize, @intCast(cap_i)));
     for (0..3) |_| {
         var rep_v = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8RowMap(j2, x2, wab, r1_q8.committed_q, r1_q8.committed_s, r1_q8.k, r1_q8.v, r1_q8.gb, r1_q8.conv_input, pl1_arr, conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, rm_arr, cap_i, eps, hk, hv, dk, dv, live_i, w2, st);
         defer rep_v.deinit();
@@ -28719,8 +28723,13 @@ test "gpu-q4h8: Wave 14B GDN Q8 exact" {
         const rcs = try readF32(rep_v.committed_s, st);
         defer alloc.free(rcs);
         try testing.expect(wave14F32BitEqual(r2_q8_q, rq));
-        try testing.expect(wave14F32BitEqual(r2_q8_cq, rcq));
-        try testing.expect(wave14F32BitEqual(r2_q8_cs, rcs));
+        for (rm_vals) |r_live| {
+            const r_u: usize = @intCast(r_live);
+            const cq_off = r_u * cq_row_len;
+            const cs_off = r_u * cs_row_len;
+            try testing.expect(wave14F32BitEqual(r2_q8_cq[cq_off .. cq_off + cq_row_len], rcq[cq_off .. cq_off + cq_row_len]));
+            try testing.expect(wave14F32BitEqual(r2_q8_cs[cs_off .. cs_off + cs_row_len], rcs[cs_off .. cs_off + cs_row_len]));
+        }
 
         var rep_f = try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(r2_q8.committed_q, r2_q8.committed_s, r2_q8.k, r2_q8.v, r2_q8.gb, r2_q8.conv_input, pl2_arr, rm_arr, .bfloat16, hk, hv, dk, dv, st);
         defer rep_f.deinit();
@@ -28770,7 +28779,7 @@ test "gpu-q4h8: Wave 14C B=1 Kernels exact" {
         defer _ = mlx.mlx_array_free(dw_bf);
         var qdw = try tnx.quantizeI8(dw_bf, fmt_hc, .w, st);
         defer qdw.deinit();
-        const inj_w = try makeRandBf16(0x14C1_0003, &[_]c_int{ hc_c, hidden }, 0.05, st);
+        const inj_w = try makeRandBf16(0x14C1_0003, &[_]c_int{ hc_c * hidden, hc_c }, 0.05, st);
         defer _ = mlx.mlx_array_free(inj_w);
 
         for ([_]c_int{ 5, 6 }) |m_r| {
@@ -28819,7 +28828,7 @@ test "gpu-q4h8: Wave 14C B=1 Kernels exact" {
             const x_lm = try makeRandBf16(@intCast(0x14C2_0100 + m_q2), &[_]c_int{ m_q2, k_lm }, 0.3, st);
             defer _ = mlx.mlx_array_free(x_lm);
             tnx.hint8_decode.setQ2WideNaxSmallMOverride(0);
-            var p1_ref = try tnx.hint8_decode.q2Pass1Scan(x_lm, q2w.w, q2w.s, q2w.b, .bfloat16, vocab, 1, false, null, st);
+            var p1_ref = try tnx.hint8_decode.q2Pass1Scan(x_lm, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 1, false, null, st);
             defer p1_ref.deinit();
             const p2_ref_v = try tnx.hint8_decode.q2Top32RerankPass2(&p1_ref, q_lm.q, q_lm.s, .bfloat16, vocab, 1, false, st);
             defer _ = mlx.mlx_vector_array_free(p2_ref_v);
@@ -28831,7 +28840,7 @@ test "gpu-q4h8: Wave 14C B=1 Kernels exact" {
 
             for ([_]u8{ 1, 2 }) |sm_mode| {
                 tnx.hint8_decode.setQ2WideNaxSmallMOverride(sm_mode);
-                var p1_got = try tnx.hint8_decode.q2Pass1Scan(x_lm, q2w.w, q2w.s, q2w.b, .bfloat16, vocab, 1, false, null, st);
+                var p1_got = try tnx.hint8_decode.q2Pass1Scan(x_lm, q2w.q, q2w.s, q2w.b, .bfloat16, vocab, 1, false, null, st);
                 defer p1_got.deinit();
                 const p2_got_v = try tnx.hint8_decode.q2Top32RerankPass2(&p1_got, q_lm.q, q_lm.s, .bfloat16, vocab, 1, false, st);
                 defer _ = mlx.mlx_vector_array_free(p2_got_v);

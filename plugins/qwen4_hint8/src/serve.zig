@@ -394,6 +394,7 @@ pub const Served = struct {
         self.cb_limits.restore();
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&self.loaded));
         mtp_mod.clearPersistentGroupsForModel(@intFromPtr(&self.loaded));
+        self.loaded.trunk_kv_pool.deinit();
         var it = self.slots.valueIterator();
         while (it.next()) |st| {
             st.*.deinit();
