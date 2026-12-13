@@ -48,6 +48,7 @@ var g_causal_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=config default
 var g_layer_shift_flag: std.atomic.Value(i8) = .init(127); // 127=unset, clamped to -4..4
 var g_no_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on('1')
 var g_fused_conv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_fused_conv_norm_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_qkv_rope_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -57,6 +58,8 @@ var g_tree_max_ch_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..8 (defa
 var g_calib_slope_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_calib_decay_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_nax_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_nax_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_nax_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_ev_step_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32)
 var g_ev_base_ms_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_ev_min_w_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..max_block_size (default 2)
@@ -357,6 +360,10 @@ pub fn fusedConvEnabled() bool {
     return envFlagEnabled(&g_fused_conv_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_CONV");
 }
 
+pub fn fusedConvNormEnabled() bool {
+    return envFlagEnabled(&g_fused_conv_norm_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_CONV_NORM");
+}
+
 pub fn fusedAttnEnabled() bool {
     return envFlagEnabled(&g_fused_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_ATTN");
 }
@@ -435,6 +442,10 @@ pub fn calibDecay() f32 {
 
 pub fn naxAttnEnabled() bool {
     return envFlagEnabled(&g_nax_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN");
+}
+
+pub fn naxSwigluEnabled() bool {
+    return envFlagEnabled(&g_nax_swiglu_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_SWIGLU");
 }
 
 pub fn evStepMs() f32 {
@@ -889,7 +900,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -917,6 +928,7 @@ pub const Dflash2Weights = struct {
                 evMinWidth(),
                 @intFromBool(trueMassEnabled()),
                 @intFromBool(fusedCtxKvEnabled()),
+                @intFromBool(fusedConvNormEnabled()),
                 mb,
             },
         );
@@ -2047,7 +2059,8 @@ pub const Dflash2State = struct {
         defer cmm.freeArr(&x);
 
         // Hoist sliding-window skip and attention mask once across all 5 draft layers.
-        const use_fused_conv = fusedConvEnabled();
+        const use_fused_conv_norm = fusedConvNormEnabled() and mlx.streamIsGpu(s);
+        const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
         const use_nax_attn = naxAttnEnabled() and
@@ -2090,7 +2103,25 @@ pub const Dflash2State = struct {
             _ = mlx.mlx_array_free(m_arr);
         };
 
+        const hoisted_qkv_pos: Array = if (use_fused_qkv_rope) blk_qp: {
+            const pos_i32: i32 = @intCast(anchor_pos);
+            break :blk_qp mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+        } else .{ .ctx = null };
+        defer if (hoisted_qkv_pos.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_qkv_pos);
+        };
+        const hoisted_qkv_fmeta: Array = if (use_fused_qkv_rope) blk_qf: {
+            const fmeta_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
+            break :blk_qf mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+        } else .{ .ctx = null };
+        defer if (hoisted_qkv_fmeta.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_qkv_fmeta);
+        };
+
         // 2. 5-layer DFlash2 transformer block forward.
+        var pre_normed: Array = .{ .ctx = null };
+        defer cmm.freeArr(&pre_normed);
+
         for (w.layers, 0..) |*lw, li| {
             const do_lp = (prof_l0 != null and li == 0);
             var lp_t: u64 = if (do_lp) df2NowNs() else 0;
@@ -2098,8 +2129,14 @@ pub const Dflash2State = struct {
                 try mlx.check(mlx.mlx_array_eval(x));
                 lp_t = df2NowNs();
             }
-            const normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(normed);
+            var normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&normed);
+            if (pre_normed.ctx != null) {
+                normed = pre_normed;
+                pre_normed = .{ .ctx = null };
+            } else {
+                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+            }
             if (do_lp) prof_l0.?.norm_ns += df2Mark(&[_]Array{normed}, &lp_t);
 
             var attn_prep: ?ConvPrep = if (lw.attention_conv) |*cv| blk_ap: {
@@ -2130,16 +2167,15 @@ pub const Dflash2State = struct {
 
             const can_fused_qkv = use_fused_qkv_rope and lw.q_norm.ctx != null and lw.k_norm.ctx != null;
             if (can_fused_qkv) {
-                const qkv_heads = try dflashQkvNormRopeFused(
+                const qkv_heads = try dflashQkvNormRopeFusedWithMeta(
                     qkv,
                     lw.q_norm,
                     lw.k_norm,
                     cfg.num_attention_heads,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                    anchor_pos,
+                    hoisted_qkv_pos,
+                    hoisted_qkv_fmeta,
                     cfg.rope_traditional,
                     s,
                 );
@@ -2291,22 +2327,42 @@ pub const Dflash2State = struct {
             defer _ = mlx.mlx_array_free(o_out);
             if (do_lp) prof_l0.?.o_ns += df2Mark(&[_]Array{o_out}, &lp_t);
 
-            const h_mid = try applyFinishConvAndAdd(
-                if (lw.attention_conv) |*cv| cv else null,
-                o_out,
-                if (attn_prep) |*cp| cp else null,
-                x,
-                cfg.conv_kernel_size,
-                cfg.conv_group_size,
-                use_fused_conv,
-                s,
-            );
-            _ = mlx.mlx_array_free(x);
-            x = h_mid;
-            if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{x}, &lp_t);
+            var ff_normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&ff_normed);
+            if (use_fused_conv_norm) {
+                const attn_fin = try applyFinishConvAddAndNorm(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    lw.post_attention_layernorm,
+                    cfg.rms_norm_eps,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = attn_fin.res;
+                ff_normed = attn_fin.normed;
+                if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{ x, ff_normed }, &lp_t);
+            } else {
+                const h_mid = try applyFinishConvAndAdd(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_mid;
+                if (do_lp) prof_l0.?.fa_ns += df2Mark(&[_]Array{x}, &lp_t);
 
-            const ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(ff_normed);
+                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+            }
             var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
                 if (use_fused_conv) {
                     if (try convPrepareV2(cv, ff_normed, cfg.conv_kernel_size, cfg.conv_group_size, s)) |cp| {
@@ -2346,23 +2402,50 @@ pub const Dflash2State = struct {
             defer _ = mlx.mlx_array_free(down);
             if (do_lp) prof_l0.?.dn_ns += df2Mark(&[_]Array{down}, &lp_t);
 
-            const h_next = try applyFinishConvAndAdd(
-                if (lw.mlp_conv) |*cv| cv else null,
-                down,
-                if (mlp_prep) |*cp| cp else null,
-                x,
-                cfg.conv_kernel_size,
-                cfg.conv_group_size,
-                use_fused_conv,
-                s,
-            );
-            _ = mlx.mlx_array_free(x);
-            x = h_next;
-            if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{x}, &lp_t);
+            if (use_fused_conv_norm) {
+                const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
+                const mlp_fin = try applyFinishConvAddAndNorm(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    next_norm_w,
+                    cfg.rms_norm_eps,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = mlp_fin.res;
+                cmm.freeArr(&pre_normed);
+                pre_normed = mlp_fin.normed;
+                if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{ x, pre_normed }, &lp_t);
+            } else {
+                const h_next = try applyFinishConvAndAdd(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_next;
+                if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{x}, &lp_t);
+            }
         }
 
-        const blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(blk_hidden);
+        var blk_hidden: Array = .{ .ctx = null };
+        defer cmm.freeArr(&blk_hidden);
+        if (pre_normed.ctx != null) {
+            blk_hidden = pre_normed;
+            pre_normed = .{ .ctx = null };
+        } else {
+            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+        }
 
         // 3. Slice draft positions [1 .. 1 + eff_drafts) -> [1, eff_drafts, hidden].
         var draft_hidden = mlx.mlx_array_new();
@@ -2808,6 +2891,35 @@ pub const Dflash2State = struct {
         return sum;
     }
 
+    fn applyFinishConvAddAndNormBatch(
+        cv_opt: ?*const DynConv,
+        sub_out: Array, // [1, B * q_len, hidden]
+        prep_opt: ?*const ConvPrep,
+        x_in: Array, // [1, B * q_len, hidden]
+        norm_w: Array, // [hidden]
+        eps: f32,
+        block_len: c_int,
+        b_cnt: usize,
+        ksize: u32,
+        group_size: u32,
+        use_fused: bool,
+        s: Stream,
+    ) !FinishConvNormOut {
+        if (cv_opt) |cv| {
+            const f_dyn = prep_opt.?.finish_dyn;
+            const dsh = mlx.getShape(f_dyn);
+            if (use_fused and dsh.len == 3) {
+                if (try convFinishAddRmsNormV2Batch(cv, sub_out, f_dyn, x_in, norm_w, eps, ksize, group_size, block_len, s)) |fused| {
+                    return fused;
+                }
+            }
+        }
+        const res = try applyFinishConvAndAddBatch(cv_opt, sub_out, prep_opt, x_in, block_len, b_cnt, ksize, group_size, use_fused, s);
+        errdefer _ = mlx.mlx_array_free(res);
+        const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+        return .{ .res = res, .normed = normed };
+    }
+
     pub fn forwardDraftHiddenBatch(
         states: []const *const Dflash2State,
         w: *const Dflash2Weights,
@@ -2856,7 +2968,8 @@ pub const Dflash2State = struct {
         };
         defer cmm.freeArr(&x);
 
-        const use_fused_conv = fusedConvEnabled();
+        const use_fused_conv_norm = fusedConvNormEnabled() and mlx.streamIsGpu(s);
+        const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
         const use_nax_attn = naxAttnEnabled() and
@@ -2929,9 +3042,42 @@ pub const Dflash2State = struct {
         }
 
         const qkv_total_dim = q_dim + 2 * kv_dim;
+        const hoisted_qkv_fmeta: Array = if (use_batch_attn or use_fused_qkv_rope) blk_bqf: {
+            const fmeta_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
+            break :blk_bqf mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+        } else .{ .ctx = null };
+        defer if (hoisted_qkv_fmeta.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_qkv_fmeta);
+        };
+        const hoisted_batch_qkv_pos: Array = if (use_batch_attn) blk_bqp: {
+            var pos_buf: [16]i32 = @splat(0);
+            for (0..b_cnt) |bi| pos_buf[bi] = @intCast(anchor_pos_b[bi]);
+            break :blk_bqp mlx.mlx_array_new_data(&pos_buf, &[_]c_int{b_c}, 1, .int32);
+        } else .{ .ctx = null };
+        defer if (hoisted_batch_qkv_pos.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_batch_qkv_pos);
+        };
+        var hoisted_lane_qkv_pos: [16]Array = @splat(.{ .ctx = null });
+        defer for (0..b_cnt) |bi| cmm.freeArr(&hoisted_lane_qkv_pos[bi]);
+        if (!use_batch_attn and use_fused_qkv_rope) {
+            for (0..b_cnt) |bi| {
+                const pos_i32: i32 = @intCast(anchor_pos_b[bi]);
+                hoisted_lane_qkv_pos[bi] = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+            }
+        }
+
+        var pre_normed: Array = .{ .ctx = null };
+        defer cmm.freeArr(&pre_normed);
+
         for (w.layers, 0..) |*lw, li| {
-            const normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(normed);
+            var normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&normed);
+            if (pre_normed.ctx != null) {
+                normed = pre_normed;
+                pre_normed = .{ .ctx = null };
+            } else {
+                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+            }
 
             var attn_prep = try applyConvPrepBatch(
                 if (lw.attention_conv) |*cv| cv else null,
@@ -2953,16 +3099,16 @@ pub const Dflash2State = struct {
             defer _ = mlx.mlx_array_free(qkv);
 
             const attn_flat = if (use_batch_attn) blk_ba: {
-                const qkv_heads = try dflashQkvNormRopeBatch(
+                const qkv_heads = try dflashQkvNormRopeBatchWithMeta(
                     qkv,
                     lw.q_norm,
                     lw.k_norm,
                     cfg.num_attention_heads,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                    anchor_pos_b[0..b_cnt],
+                    hoisted_batch_qkv_pos,
+                    hoisted_qkv_fmeta,
+                    b_c,
                     q_len_c,
                     cfg.rope_traditional,
                     s,
@@ -3006,16 +3152,15 @@ pub const Dflash2State = struct {
                     defer cmm.freeArr(&bv);
 
                     if (can_fused_qkv) {
-                        const qkv_heads = try dflashQkvNormRopeFused(
+                        const qkv_heads = try dflashQkvNormRopeFusedWithMeta(
                             qkv_b,
                             lw.q_norm,
                             lw.k_norm,
                             cfg.num_attention_heads,
                             cfg.num_key_value_heads,
                             cfg.head_dim,
-                            cfg.rms_norm_eps,
-                            cfg.rope_theta,
-                            anchor_pos_b[bi],
+                            hoisted_lane_qkv_pos[bi],
+                            hoisted_qkv_fmeta,
                             cfg.rope_traditional,
                             s,
                         );
@@ -3109,23 +3254,43 @@ pub const Dflash2State = struct {
 
             const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
             defer _ = mlx.mlx_array_free(o_out);
-            const h_mid = try applyFinishConvAndAddBatch(
-                if (lw.attention_conv) |*cv| cv else null,
-                o_out,
-                if (attn_prep) |*cp| cp else null,
-                x,
-                q_len_c,
-                b_cnt,
-                cfg.conv_kernel_size,
-                cfg.conv_group_size,
-                use_fused_conv,
-                s,
-            );
-            _ = mlx.mlx_array_free(x);
-            x = h_mid;
-
-            const ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
-            defer _ = mlx.mlx_array_free(ff_normed);
+            var ff_normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&ff_normed);
+            if (use_fused_conv_norm) {
+                const attn_fin = try applyFinishConvAddAndNormBatch(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    lw.post_attention_layernorm,
+                    cfg.rms_norm_eps,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = attn_fin.res;
+                ff_normed = attn_fin.normed;
+            } else {
+                const h_mid = try applyFinishConvAndAddBatch(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_mid;
+                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+            }
             var mlp_prep = try applyConvPrepBatch(
                 if (lw.mlp_conv) |*cv| cv else null,
                 ff_normed,
@@ -3142,39 +3307,95 @@ pub const Dflash2State = struct {
             };
             const mlp_in = if (mlp_prep) |*cp| cp.hidden else ff_normed;
 
-            const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
-            defer _ = mlx.mlx_array_free(gu);
-            const act = if (use_fused_swiglu)
-                try dflashSwigluFused(gu, s)
-            else blk_sw: {
-                const gate = try sliceLastAxis(gu, 0, inter_c, s);
-                defer _ = mlx.mlx_array_free(gate);
-                const up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
-                defer _ = mlx.mlx_array_free(up);
-                break :blk_sw try swiglu(gate, up, s);
+            const down = if (naxSwigluEnabled() and mlx.streamIsGpu(s) and tnx.nax() and
+                tot_q_c > tnx.hint8_gemv.max_m and
+                lw.gate_up_proj == .hint8 and lw.mlp_down == .hint8 and
+                lw.gate_up_proj.hint8.fmt.scale == .block and lw.gate_up_proj.hint8.fmt.h == 256 and lw.gate_up_proj.hint8.fmt.b == 256 and
+                lw.mlp_down.hint8.fmt.scale == .block and lw.mlp_down.hint8.fmt.h == 256 and lw.mlp_down.hint8.fmt.b == 256 and
+                @rem(hidden_c, 256) == 0 and @rem(inter_c, 256) == 0)
+            blk_nax_mlp: {
+                const gu_hw = &lw.gate_up_proj.hint8;
+                const dn_hw = &lw.mlp_down.hint8;
+                if (!g_nax_swiglu_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] DFlash2 engaged NAX fused SwiGLU+H256+quant MLP epilogue (M={d}, K={d}, I={d})\n", .{ tot_q_c, hidden_c, inter_c });
+                }
+                var mlp_2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mlp_2d);
+                try mlx.check(mlx.mlx_reshape(&mlp_2d, mlp_in, &[_]c_int{ tot_q_c, hidden_c }, 2, s));
+                var qx_mlp = try tnx.quantizeI8(mlp_2d, gu_hw.fmt, .x, s);
+                defer qx_mlp.deinit();
+                var q_act = try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx_mlp.q, gu_hw.q, qx_mlp.s, gu_hw.s, s);
+                defer q_act.deinit();
+                const blk_cfg = tnx.blockConfigFor(dn_hw.fmt, tot_q_c, @intCast(dn_hw.rows), @intCast(dn_hw.cols)) orelse return error.Hint8BlockConfigMissing;
+                const dn_2d = try tnx.gemmI8Block(q_act.q, dn_hw.q, q_act.s, dn_hw.s, blk_cfg, mlx.mlx_array_dtype(x), s);
+                defer _ = mlx.mlx_array_free(dn_2d);
+                var dn_3d = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(dn_3d);
+                try mlx.check(mlx.mlx_reshape(&dn_3d, dn_2d, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
+                break :blk_nax_mlp dn_3d;
+            } else blk_std_mlp: {
+                const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+                defer _ = mlx.mlx_array_free(gu);
+                const act = if (use_fused_swiglu)
+                    try dflashSwigluFused(gu, s)
+                else blk_sw: {
+                    const gate = try sliceLastAxis(gu, 0, inter_c, s);
+                    defer _ = mlx.mlx_array_free(gate);
+                    const up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
+                    defer _ = mlx.mlx_array_free(up);
+                    break :blk_sw try swiglu(gate, up, s);
+                };
+                defer _ = mlx.mlx_array_free(act);
+                break :blk_std_mlp try h8l.matmul(act, &lw.mlp_down, null, s);
             };
-            defer _ = mlx.mlx_array_free(act);
-            const down = try h8l.matmul(act, &lw.mlp_down, null, s);
             defer _ = mlx.mlx_array_free(down);
 
-            const h_next = try applyFinishConvAndAddBatch(
-                if (lw.mlp_conv) |*cv| cv else null,
-                down,
-                if (mlp_prep) |*cp| cp else null,
-                x,
-                q_len_c,
-                b_cnt,
-                cfg.conv_kernel_size,
-                cfg.conv_group_size,
-                use_fused_conv,
-                s,
-            );
-            _ = mlx.mlx_array_free(x);
-            x = h_next;
+            if (use_fused_conv_norm) {
+                const next_norm_w = if (li + 1 < w.layers.len) w.layers[li + 1].input_layernorm else w.norm;
+                const mlp_fin = try applyFinishConvAddAndNormBatch(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    next_norm_w,
+                    cfg.rms_norm_eps,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = mlp_fin.res;
+                cmm.freeArr(&pre_normed);
+                pre_normed = mlp_fin.normed;
+            } else {
+                const h_next = try applyFinishConvAndAddBatch(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_next;
+            }
         }
 
-        const blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(blk_hidden);
+        var blk_hidden: Array = .{ .ctx = null };
+        defer cmm.freeArr(&blk_hidden);
+        if (pre_normed.ctx != null) {
+            blk_hidden = pre_normed;
+            pre_normed = .{ .ctx = null };
+        } else {
+            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+        }
         var blk_bqh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(blk_bqh);
         try mlx.check(mlx.mlx_reshape(&blk_bqh, blk_hidden, &[_]c_int{ b_c, q_len_c, hidden_c }, 3, s));
@@ -3423,6 +3644,27 @@ pub const Dflash2State = struct {
         const b_c: c_int = @intCast(b_cnt);
 
         const use_fused_sel = !viterbiEnabled() and fusedSelEnabled() and mlx.streamIsGpu(s);
+        if (use_fused_sel and shared_sm and b_cnt >= 2) {
+            const picks_bat = try greedySelectFusedBatch(
+                tk_ids_all,
+                tk_lps_all,
+                hp_all,
+                sel.predecessor_codebook,
+                sel.successor_codebook,
+                anchor_tokens,
+                eff_drafts,
+                tk_k,
+                s,
+            );
+            defer _ = mlx.mlx_array_free(picks_bat);
+            try mlx.check(mlx.mlx_array_eval(picks_bat));
+            const ptr = mlx.mlx_array_data_int32(picks_bat) orelse return error.MlxArrayDataNull;
+            for (0..b_cnt) |bi| {
+                for (0..eff_drafts) |di| out_tokens[bi][di] = @intCast(ptr[bi * eff_drafts + di]);
+                out_lens[bi] = eff_drafts;
+            }
+            return;
+        }
         var picks_b: [16]Array = @splat(.{ .ctx = null });
         defer for (0..b_cnt) |bi| cmm.freeArr(&picks_b[bi]);
 
@@ -5258,6 +5500,286 @@ fn applyFinishConvAndAdd(
     return sum;
 }
 
+pub const FinishConvNormOut = struct {
+    res: Array,
+    normed: Array,
+};
+
+const DYN_CONV_FINISH_RMSNORM_V2_SOURCE: [*:0]const u8 =
+    \\constexpr int N_READS = 4;
+    \\constexpr int SIMD_SIZE = 32;
+    \\const int t = int(threadgroup_position_in_grid.y);
+    \\if (t >= L) return;
+    \\const uint lid = thread_position_in_threadgroup.x;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const int pos = t % LB;
+    \\const int G = H / GS;
+    \\const size_t row_off = size_t(t) * size_t(H);
+    \\const size_t dyn_stage_base = size_t(t * 2 + 1) * size_t(KS) * size_t(G);
+    \\threadgroup float local_inv_mean[1];
+    \\threadgroup float local_sums[SIMD_SIZE];
+    \\float thread_x[N_READS];
+    \\float sq_acc = 0.0f;
+    \\const int c0 = int(lid) * N_READS;
+    \\if (c0 + N_READS <= H) {
+    \\  for (int i = 0; i < N_READS; ++i) {
+    \\    const int c = c0 + i;
+    \\    const int g = c / GS;
+    \\    float acc = float(res[row_off + size_t(c)]);
+    \\    for (int tap = 0; tap < KS; ++tap) {
+    \\      const float v = (pos >= tap) ? float(x[size_t(t - tap) * size_t(H) + size_t(c)]) : 0.0f;
+    \\      const float b = float(base[size_t(KS + tap) * size_t(H) + size_t(c)]);
+    \\      const float d = float(dyn_flat[dyn_stage_base + size_t(tap) * size_t(G) + size_t(g)]);
+    \\      acc += b * v + d * v;
+    \\    }
+    \\    const T rv = T(acc);
+    \\    res_out[row_off + size_t(c)] = rv;
+    \\    const float rvf = float(rv);
+    \\    thread_x[i] = rvf;
+    \\    sq_acc += rvf * rvf;
+    \\  }
+    \\} else {
+    \\  for (int i = 0; i < N_READS; ++i) {
+    \\    const int c = c0 + i;
+    \\    if (c < H) {
+    \\      const int g = c / GS;
+    \\      float acc = float(res[row_off + size_t(c)]);
+    \\      for (int tap = 0; tap < KS; ++tap) {
+    \\        const float v = (pos >= tap) ? float(x[size_t(t - tap) * size_t(H) + size_t(c)]) : 0.0f;
+    \\        const float b = float(base[size_t(KS + tap) * size_t(H) + size_t(c)]);
+    \\        const float d = float(dyn_flat[dyn_stage_base + size_t(tap) * size_t(G) + size_t(g)]);
+    \\        acc += b * v + d * v;
+    \\      }
+    \\      const T rv = T(acc);
+    \\      res_out[row_off + size_t(c)] = rv;
+    \\      const float rvf = float(rv);
+    \\      thread_x[i] = rvf;
+    \\      sq_acc += rvf * rvf;
+    \\    } else {
+    \\      thread_x[i] = 0.0f;
+    \\    }
+    \\  }
+    \\}
+    \\sq_acc = simd_sum(sq_acc);
+    \\if (sg == 0u) {
+    \\  local_sums[lane] = 0.0f;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (lane == 0u) {
+    \\  local_sums[sg] = sq_acc;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const float tot = simd_sum(local_sums[lane]);
+    \\  if (lane == 0u) {
+    \\    const int eps_bits = EPS_BITS;
+    \\    const float eps = as_type<float>(eps_bits);
+    \\    local_inv_mean[0] = metal::precise::rsqrt(tot / float(H) + eps);
+    \\  }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float inv = local_inv_mean[0];
+    \\if (c0 + N_READS <= H) {
+    \\  for (int i = 0; i < N_READS; ++i) {
+    \\    const int c = c0 + i;
+    \\    norm_out[row_off + size_t(c)] = norm_w[c] * static_cast<T>(thread_x[i] * inv);
+    \\  }
+    \\} else {
+    \\  for (int i = 0; i < N_READS; ++i) {
+    \\    const int c = c0 + i;
+    \\    if (c < H) {
+    \\      norm_out[row_off + size_t(c)] = norm_w[c] * static_cast<T>(thread_x[i] * inv);
+    \\    }
+    \\  }
+    \\}
+;
+
+const DynConvFinishRmsNormV2CfgKey = struct {
+    l: c_int,
+    lb: c_int,
+    h: c_int,
+    ks: c_int,
+    gs: c_int,
+    eps_bits: i32,
+    dt: mlx.mlx_dtype,
+};
+
+var g_dyn_conv_norm_v2_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_dyn_conv_norm_v2_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g_dyn_conv_norm_v2_cfgs: std.AutoHashMapUnmanaged(DynConvFinishRmsNormV2CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn getDynConvFinishRmsNormV2KernelAndCfg(
+    key: DynConvFinishRmsNormV2CfgKey,
+) !struct { kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config } {
+    _ = std.c.pthread_mutex_lock(&g_dyn_conv_norm_v2_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_dyn_conv_norm_v2_mu);
+
+    const kern = g_dyn_conv_norm_v2_kernel orelse blk_k: {
+        const ins = [_][*:0]const u8{ "x", "dyn_flat", "base", "res", "norm_w" };
+        const outs = [_][*:0]const u8{ "res_out", "norm_out" };
+        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const k = mlx.mlx_fast_metal_kernel_new(
+            "msv_q4dflash2_dyn_conv_finish_rmsnorm_v2",
+            in_vec,
+            out_vec,
+            DYN_CONV_FINISH_RMSNORM_V2_SOURCE,
+            DFLASH_GREEDY_SELECT_HEADER,
+            true,
+            false,
+        );
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        g_dyn_conv_norm_v2_kernel = k;
+        break :blk_k k;
+    };
+
+    const cfg = g_dyn_conv_norm_v2_cfgs.get(key) orelse blk_c: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+        const n_threads: c_int = @divTrunc(@divTrunc(key.h + 3, 4) + 31, 32) * 32;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ 1, key.l, key.h }, 3, key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ 1, key.l, key.h }, 3, key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, n_threads, key.l, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, n_threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "L", key.l));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "LB", key.lb));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "H", key.h));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "KS", key.ks));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "GS", key.gs));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "EPS_BITS", @as(c_int, key.eps_bits)));
+        try g_dyn_conv_norm_v2_cfgs.put(std.heap.c_allocator, key, c_new);
+        break :blk_c c_new;
+    };
+
+    return .{ .kern = kern, .cfg = cfg };
+}
+
+pub fn dynConvFinishAddRmsNormV2Batch(
+    hidden: Array, // [1, L, H] where L = B * block_len
+    dyn_flat: Array, // [1, L, 2 * KS * G]
+    base: Array, // [2, KS, H]
+    res: Array, // [1, L, H]
+    norm_w: Array, // [H]
+    eps: f32,
+    ksize: u32,
+    group_size: u32,
+    block_len: c_int,
+    s: Stream,
+) !?FinishConvNormOut {
+    if (!mlx.streamIsGpu(s) or block_len <= 0) return null;
+    const dt = mlx.mlx_array_dtype(hidden);
+    if (mlx.mlx_array_dtype(dyn_flat) != dt or
+        mlx.mlx_array_dtype(base) != dt or
+        mlx.mlx_array_dtype(res) != dt or
+        mlx.mlx_array_dtype(norm_w) != dt)
+    {
+        return null;
+    }
+    const hsh = mlx.getShape(hidden);
+    const dsh = mlx.getShape(dyn_flat);
+    const bsh = mlx.getShape(base);
+    const rsh = mlx.getShape(res);
+    const nwsh = mlx.getShape(norm_w);
+    if (hsh.len != 3 or hsh[0] != 1 or dsh.len != 3 or bsh.len != 3 or rsh.len != 3 or nwsh.len != 1) return null;
+    const gs: c_int = @intCast(group_size);
+    const ks: c_int = @intCast(ksize);
+    const l_len = hsh[1];
+    const h_dim = hsh[2];
+    if (l_len <= 0 or h_dim <= 0 or h_dim > 4096 or @rem(l_len, block_len) != 0) return null;
+    if (gs <= 0 or ks <= 0 or @rem(h_dim, gs) != 0) return null;
+    const groups = @divExact(h_dim, gs);
+    if (bsh[0] != 2 or bsh[1] != ks or bsh[2] != h_dim) return null;
+    if (dsh[0] != 1 or dsh[1] != l_len or dsh[2] != 2 * ks * groups) return null;
+    if (rsh[0] != 1 or rsh[1] != l_len or rsh[2] != h_dim) return null;
+    if (nwsh[0] != h_dim) return null;
+
+    const kc = try getDynConvFinishRmsNormV2KernelAndCfg(.{
+        .l = l_len,
+        .lb = block_len,
+        .h = h_dim,
+        .ks = ks,
+        .gs = gs,
+        .eps_bits = @bitCast(eps),
+        .dt = dt,
+    });
+    const ins = [_]Array{ hidden, dyn_flat, base, res, norm_w };
+    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
+
+    var res_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(res_out);
+    var norm_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(norm_out);
+    try mlx.check(mlx.mlx_vector_array_get(&res_out, outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&norm_out, outs, 1));
+    return .{ .res = res_out, .normed = norm_out };
+}
+
+pub fn convFinishAddRmsNormV2Batch(
+    conv: *const DynConv,
+    sub_out: Array,
+    dyn_flat: Array,
+    residual: Array,
+    norm_w: Array,
+    eps: f32,
+    ksize: u32,
+    group_size: u32,
+    block_len: c_int,
+    s: Stream,
+) !?FinishConvNormOut {
+    return dynConvFinishAddRmsNormV2Batch(sub_out, dyn_flat, conv.base_kernel, residual, norm_w, eps, ksize, group_size, block_len, s);
+}
+
+pub fn convFinishAddRmsNormV2(
+    conv: *const DynConv,
+    sub_out: Array,
+    dyn_flat: Array,
+    residual: Array,
+    norm_w: Array,
+    eps: f32,
+    ksize: u32,
+    group_size: u32,
+    s: Stream,
+) !?FinishConvNormOut {
+    const hsh = mlx.getShape(sub_out);
+    if (hsh.len != 3) return null;
+    return dynConvFinishAddRmsNormV2Batch(sub_out, dyn_flat, conv.base_kernel, residual, norm_w, eps, ksize, group_size, hsh[1], s);
+}
+
+fn applyFinishConvAddAndNorm(
+    cv_opt: ?*const DynConv,
+    sub_out: Array,
+    prep_opt: ?*const ConvPrep,
+    x_in: Array,
+    norm_w: Array,
+    eps: f32,
+    ksize: u32,
+    group_size: u32,
+    use_fused: bool,
+    s: Stream,
+) !FinishConvNormOut {
+    if (cv_opt) |cv| {
+        const f_dyn = prep_opt.?.finish_dyn;
+        const dsh = mlx.getShape(f_dyn);
+        if (use_fused and dsh.len == 3) {
+            if (try convFinishAddRmsNormV2(cv, sub_out, f_dyn, x_in, norm_w, eps, ksize, group_size, s)) |fused| {
+                return fused;
+            }
+        }
+    }
+    const res = try applyFinishConvAndAdd(cv_opt, sub_out, prep_opt, x_in, ksize, group_size, use_fused, s);
+    errdefer _ = mlx.mlx_array_free(res);
+    const normed = try cmm.rmsNorm(res, norm_w, eps, s);
+    return .{ .res = res, .normed = normed };
+}
+
 const DFLASH_ATTN_HEADER: [*:0]const u8 =
     "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n";
 
@@ -5457,7 +5979,7 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime is_batch: bool) [*:
     ) else (if (is_batch)
         \\
         \\if (row_ok) {
-        \\  const size_t at = ((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(fm)) * HQ + head;
+        \\  const size_t at = ((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(fm)) * HQ + head;
         \\  for (int db = 0; db < D / 8; ++db) {
         \\    part[at * D + db * 8 + fn] = acc[db].thread_elements()[0];
         \\    part[at * D + db * 8 + fn + 1] = acc[db].thread_elements()[1];
@@ -5492,17 +6014,18 @@ const DFLASH_ATTN_BATCH_PART_SP_SOURCE = dflashAttnPartSource(true, true);
 
 const DFLASH_ATTN_MERGE_SOURCE: [*:0]const u8 =
     \\const int splits = part_shape[0];
+    \\const int rows_rt = part_shape[1];
     \\const int row = int(threadgroup_position_in_grid.y);
     \\const int col = int(thread_position_in_threadgroup.x);
-    \\if (row >= ROWS || col >= D) return;
+    \\if (row >= rows_rt || col >= D) return;
     \\float gmax = -1e38f;
     \\for (int sp = 0; sp < splits; ++sp) {
-    \\  const size_t ml_idx = (size_t(sp) * ROWS + row) * 2;
+    \\  const size_t ml_idx = (size_t(sp) * size_t(rows_rt) + size_t(row)) * 2;
     \\  if (ml[ml_idx + 1] > 0.0f) gmax = max(gmax, ml[ml_idx]);
     \\}
     \\float num = 0.0f, den = 0.0f;
     \\for (int sp = 0; sp < splits; ++sp) {
-    \\  const size_t off = size_t(sp) * ROWS + row;
+    \\  const size_t off = size_t(sp) * size_t(rows_rt) + size_t(row);
     \\  const float s_sp = ml[off * 2 + 1];
     \\  if (s_sp > 0.0f) {
     \\    const float w = fast::exp2(ml[off * 2] - gmax);
@@ -5759,20 +6282,20 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime is_batch: bool) 
     ) else (if (is_batch)
         \\
         \\TNX_FOR_HELD(o0, idx_, row_, col_) {
-        \\  if (row_ < Q_LEN) part[(((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 0 + col_] = o0[idx_];
+        \\  if (row_ < Q_LEN) part[(((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 0 + col_] = o0[idx_];
         \\}
         \\TNX_FOR_HELD(o1, idx_, row_, col_) {
-        \\  if (row_ < Q_LEN) part[(((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 32 + col_] = o1[idx_];
+        \\  if (row_ < Q_LEN) part[(((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 32 + col_] = o1[idx_];
         \\}
         \\TNX_FOR_HELD(o2, idx_, row_, col_) {
-        \\  if (row_ < Q_LEN) part[(((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 64 + col_] = o2[idx_];
+        \\  if (row_ < Q_LEN) part[(((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 64 + col_] = o2[idx_];
         \\}
         \\TNX_FOR_HELD(o3, idx_, row_, col_) {
-        \\  if (row_ < Q_LEN) part[(((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 96 + col_] = o3[idx_];
+        \\  if (row_ < Q_LEN) part[(((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(row_)) * HQ + head) * D + 96 + col_] = o3[idx_];
         \\}
         \\if (lane == 0) {
         \\  for (int r = 0; r < Q_LEN; ++r) {
-        \\    const size_t at = ((size_t(split) * BATCH + size_t(bi)) * Q_LEN + size_t(r)) * HQ + head;
+        \\    const size_t at = ((size_t(split) * size_t(q_shape[0]) + size_t(bi)) * Q_LEN + size_t(r)) * HQ + head;
         \\    ml[at * 2] = row_max[r];
         \\    ml[at * 2 + 1] = row_sum[r];
         \\  }
@@ -5879,7 +6402,6 @@ fn getOrCreateAttnMergeKernelAndCfgLocked(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, mkey.d, rows, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, mkey.d, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", mkey.dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "ROWS", rows));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", mkey.d));
         try g_dflash_attn_merge_cfgs.put(std.heap.c_allocator, mkey, c_new);
         break :blk_mc c_new;
@@ -6027,7 +6549,6 @@ fn getDflashAttnBatchKernelsAndCfgs(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", pkey.d));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HQ", pkey.hq));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", pkey.hkv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "BATCH", pkey.batch));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "Q_LEN", pkey.q_len));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "IS_CAUSAL", pkey.is_causal));
         try g_dflash_attn_batch_part_cfgs.put(std.heap.c_allocator, pkey, c_new);
@@ -6422,6 +6943,150 @@ const DFLASH_GREEDY_SELECT_SOURCE: [*:0]const u8 =
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
 ;
+
+const DFLASH_GREEDY_SELECT_BATCH_SOURCE: [*:0]const u8 =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid / 32;
+    \\const uint lane = tid % 32;
+    \\const int bi = int(threadgroup_position_in_grid.y);
+    \\threadgroup float scores[64];
+    \\threadgroup int chosen_tok;
+    \\if (tid == 0) chosen_tok = anchors[bi];
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const size_t cand_base = size_t(bi) * size_t(M) * size_t(K);
+    \\const size_t hp_base = size_t(bi) * size_t(M) * size_t(R);
+    \\const size_t pick_base = size_t(bi) * size_t(M);
+    \\for (int t = 0; t < M; ++t) {
+    \\  const int prev_tok = chosen_tok;
+    \\  const device T* p_row = pred + size_t(prev_tok) * R;
+    \\  const device T* h_row = hp + hp_base + size_t(t) * R;
+    \\  for (int j = int(sg); j < K; j += 8) {
+    \\    const int cand_tok = cands[cand_base + size_t(t) * K + j];
+    \\    const device T* s_row = succ + size_t(cand_tok) * R;
+    \\    float acc = 0.0f;
+    \\    for (int r = int(lane); r < R; r += 32) {
+    \\      const float ph = float(T(float(p_row[r]) * float(h_row[r])));
+    \\      acc += ph * float(s_row[r]);
+    \\    }
+    \\    const float edge = simd_sum(acc);
+    \\    if (lane == 0) {
+    \\      scores[j] = unary[cand_base + size_t(t) * K + j] + edge;
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (tid == 0) {
+    \\    int best_j = 0;
+    \\    float best_sc = -INFINITY;
+    \\    for (int j = 0; j < K; ++j) {
+    \\      const float sc = scores[j];
+    \\      if (metal::isfinite(sc) && sc > best_sc) {
+    \\        best_sc = sc;
+    \\        best_j = j;
+    \\      }
+    \\    }
+    \\    chosen_tok = cands[cand_base + size_t(t) * K + best_j];
+    \\    picks[pick_base + size_t(t)] = chosen_tok;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
+const GreedySelBatchCfgKey = struct {
+    dt: mlx.mlx_dtype,
+    batch: c_int,
+    m: c_int,
+    k: c_int,
+    r: c_int,
+};
+
+var g_greedy_sel_batch_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_greedy_sel_batch_cfgs: std.AutoHashMapUnmanaged(GreedySelBatchCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn getGreedySelBatchKernelAndCfg(
+    key: GreedySelBatchCfgKey,
+) !struct { kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config } {
+    _ = std.c.pthread_mutex_lock(&g_greedy_sel_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_greedy_sel_mu);
+
+    const kern = g_greedy_sel_batch_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "cands", "unary", "hp", "pred", "succ", "anchors" };
+        const outs = [_][*:0]const u8{"picks"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_greedy_select_batch", iv, ov, DFLASH_GREEDY_SELECT_BATCH_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        g_greedy_sel_batch_kern = k;
+        break :blk_k k;
+    };
+
+    const cfg = g_greedy_sel_batch_cfgs.get(key) orelse blk_c: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ key.batch, key.m }, 2, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, 256, key.batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "M", key.m));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "K", key.k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "R", key.r));
+        try g_greedy_sel_batch_cfgs.put(std.heap.c_allocator, key, c_new);
+        break :blk_c c_new;
+    };
+
+    return .{ .kern = kern, .cfg = cfg };
+}
+
+pub fn greedySelectFusedBatch(
+    cands_all: Array, // [B * m, k] or [1, B * m, k] int32
+    unary_all: Array, // [B * m, k] or [1, B * m, k] float32
+    hp_all: Array, // [1, B * m, rank]
+    pred_codebook: Array, // [vocab, rank]
+    succ_codebook: Array, // [vocab, rank]
+    anchor_ids: []const u32,
+    m: usize,
+    k: usize,
+    s: Stream,
+) !Array {
+    const b_cnt = anchor_ids.len;
+    if (b_cnt == 0 or b_cnt > 16 or m == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
+    const hp_cast = try toDtypeLike(hp_all, pred_codebook, s);
+    defer _ = mlx.mlx_array_free(hp_cast);
+    const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
+    defer _ = mlx.mlx_array_free(succ_cast);
+    var aids_i32: [16]i32 = @splat(0);
+    for (0..b_cnt) |bi| aids_i32[bi] = @intCast(anchor_ids[bi]);
+    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{@intCast(b_cnt)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+    const flat_len: c_int = @intCast(b_cnt * m * k);
+    var cands_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cands_flat);
+    try mlx.check(mlx.mlx_reshape(&cands_flat, cands_all, &[_]c_int{flat_len}, 1, s));
+    var unary_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unary_flat);
+    try mlx.check(mlx.mlx_reshape(&unary_flat, unary_all, &[_]c_int{flat_len}, 1, s));
+
+    const rank = mlx.getShape(hp_cast)[2];
+    const dt = mlx.mlx_array_dtype(pred_codebook);
+    const kc = try getGreedySelBatchKernelAndCfg(.{
+        .dt = dt,
+        .batch = @intCast(b_cnt),
+        .m = @intCast(m),
+        .k = @intCast(k),
+        .r = rank,
+    });
+    const ins = [_]Array{ cands_flat, unary_flat, hp_cast, pred_codebook, succ_cast, aid_arr };
+    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    return out;
+}
 
 const GreedySelCfgKey = struct {
     dt: mlx.mlx_dtype,
@@ -7026,6 +7691,63 @@ fn getQkvNormRopeBatchKernelAndCfg(
     return .{ .kern = kern, .cfg = cfg };
 }
 
+pub const QkvTriplet = struct { q: Array, k: Array, v: Array };
+
+fn dflashQkvNormRopeFusedWithMeta(
+    qkv: Array, // [1, B, (HQ + 2*HKV) * D]
+    q_norm: Array, // [D]
+    k_norm: Array, // [D]
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_arr: Array, // [1] int32
+    fmeta_arr: Array, // [2] float32 { eps, log(rope_theta) }
+    rope_traditional: bool,
+    s: Stream,
+) !QkvTriplet {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (head_dim == 0 or head_dim % 2 != 0) return error.UnsupportedHeadDim;
+    const qsh = mlx.getShape(qkv);
+    const b_len = qsh[1];
+    const dt = mlx.mlx_array_dtype(qkv);
+    const qn_same = (mlx.mlx_array_dtype(q_norm) == dt);
+    const qn_cast = if (qn_same) q_norm else try toDtypeLike(q_norm, qkv, s);
+    defer if (!qn_same) {
+        _ = mlx.mlx_array_free(qn_cast);
+    };
+    const kn_same = (mlx.mlx_array_dtype(k_norm) == dt);
+    const kn_cast = if (kn_same) k_norm else try toDtypeLike(k_norm, qkv, s);
+    defer if (!kn_same) {
+        _ = mlx.mlx_array_free(kn_cast);
+    };
+
+    const kc = try getQkvNormRopeKernelAndCfg(.{
+        .dt = dt,
+        .b = b_len,
+        .hq = @intCast(n_q_heads),
+        .hkv = @intCast(n_kv_heads),
+        .d = @intCast(head_dim),
+        .trad = if (rope_traditional) 1 else 0,
+    });
+    const ins = [_]Array{ qkv, qn_cast, kn_cast, pos_arr, fmeta_arr };
+    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
+
+    var q_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(q_out);
+    var k_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(k_out);
+    var v_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(v_out);
+    try mlx.check(mlx.mlx_vector_array_get(&q_out, outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&k_out, outs, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&v_out, outs, 2));
+    return .{ .q = q_out, .k = k_out, .v = v_out };
+}
+
 pub fn dflashQkvNormRopeFused(
     qkv: Array, // [1, B, (HQ + 2*HKV) * D]
     q_norm: Array, // [D]
@@ -7038,27 +7760,52 @@ pub fn dflashQkvNormRopeFused(
     rope_offset: usize,
     rope_traditional: bool,
     s: Stream,
-) !struct { q: Array, k: Array, v: Array } {
-    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
-    if (head_dim == 0 or head_dim % 2 != 0) return error.UnsupportedHeadDim;
-    const qsh = mlx.getShape(qkv);
-    const b_len = qsh[1];
-    const dt = mlx.mlx_array_dtype(qkv);
-    const qn_cast = try toDtypeLike(q_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(qn_cast);
-    const kn_cast = try toDtypeLike(k_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(kn_cast);
-
+) !QkvTriplet {
     const pos_i32: i32 = @intCast(rope_offset);
     const pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(pos_arr);
     const fmeta_vals = [_]f32{ eps, @floatCast(@log(@as(f64, rope_theta))) };
     const fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
     defer _ = mlx.mlx_array_free(fmeta_arr);
+    return dflashQkvNormRopeFusedWithMeta(qkv, q_norm, k_norm, n_q_heads, n_kv_heads, head_dim, pos_arr, fmeta_arr, rope_traditional, s);
+}
 
-    const kc = try getQkvNormRopeKernelAndCfg(.{
+fn dflashQkvNormRopeBatchWithMeta(
+    qkv: Array, // [1, B * Q_LEN, (HQ + 2*HKV) * D]
+    q_norm: Array, // [D]
+    k_norm: Array, // [D]
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_arr: Array, // [B] int32
+    fmeta_arr: Array, // [2] float32 { eps, log(rope_theta) }
+    b_c: c_int,
+    q_len: c_int,
+    rope_traditional: bool,
+    s: Stream,
+) !QkvTriplet {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (head_dim == 0 or head_dim % 2 != 0) return error.UnsupportedHeadDim;
+    if (b_c <= 0 or b_c > 16 or q_len <= 0) return error.InvalidDflash2Batch;
+    const qsh = mlx.getShape(qkv);
+    if (qsh.len != 3 or qsh[1] != b_c * q_len) return error.InvalidDflash2Batch;
+
+    const dt = mlx.mlx_array_dtype(qkv);
+    const qn_same = (mlx.mlx_array_dtype(q_norm) == dt);
+    const qn_cast = if (qn_same) q_norm else try toDtypeLike(q_norm, qkv, s);
+    defer if (!qn_same) {
+        _ = mlx.mlx_array_free(qn_cast);
+    };
+    const kn_same = (mlx.mlx_array_dtype(k_norm) == dt);
+    const kn_cast = if (kn_same) k_norm else try toDtypeLike(k_norm, qkv, s);
+    defer if (!kn_same) {
+        _ = mlx.mlx_array_free(kn_cast);
+    };
+
+    const kc = try getQkvNormRopeBatchKernelAndCfg(.{
         .dt = dt,
-        .b = b_len,
+        .batch = b_c,
+        .q_len = q_len,
         .hq = @intCast(n_q_heads),
         .hkv = @intCast(n_kv_heads),
         .d = @intCast(head_dim),
@@ -7098,21 +7845,10 @@ pub fn dflashQkvNormRopeBatch(
     q_len: c_int,
     rope_traditional: bool,
     s: Stream,
-) !struct { q: Array, k: Array, v: Array } {
-    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
-    if (head_dim == 0 or head_dim % 2 != 0) return error.UnsupportedHeadDim;
+) !QkvTriplet {
     const b_cnt = rope_offsets.len;
     if (b_cnt == 0 or b_cnt > 16 or q_len <= 0) return error.InvalidDflash2Batch;
     const b_c: c_int = @intCast(b_cnt);
-    const qsh = mlx.getShape(qkv);
-    if (qsh.len != 3 or qsh[1] != b_c * q_len) return error.InvalidDflash2Batch;
-
-    const dt = mlx.mlx_array_dtype(qkv);
-    const qn_cast = try toDtypeLike(q_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(qn_cast);
-    const kn_cast = try toDtypeLike(k_norm, qkv, s);
-    defer _ = mlx.mlx_array_free(kn_cast);
-
     var pos_buf: [16]i32 = @splat(0);
     for (0..b_cnt) |bi| pos_buf[bi] = @intCast(rope_offsets[bi]);
     const pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{b_c}, 1, .int32);
@@ -7120,33 +7856,7 @@ pub fn dflashQkvNormRopeBatch(
     const fmeta_vals = [_]f32{ eps, @floatCast(@log(@as(f64, rope_theta))) };
     const fmeta_arr = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
     defer _ = mlx.mlx_array_free(fmeta_arr);
-
-    const kc = try getQkvNormRopeBatchKernelAndCfg(.{
-        .dt = dt,
-        .batch = b_c,
-        .q_len = q_len,
-        .hq = @intCast(n_q_heads),
-        .hkv = @intCast(n_kv_heads),
-        .d = @intCast(head_dim),
-        .trad = if (rope_traditional) 1 else 0,
-    });
-    const ins = [_]Array{ qkv, qn_cast, kn_cast, pos_arr, fmeta_arr };
-    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
-
-    var q_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(q_out);
-    var k_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(k_out);
-    var v_out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(v_out);
-    try mlx.check(mlx.mlx_vector_array_get(&q_out, outs, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&k_out, outs, 1));
-    try mlx.check(mlx.mlx_vector_array_get(&v_out, outs, 2));
-    return .{ .q = q_out, .k = k_out, .v = v_out };
+    return dflashQkvNormRopeBatchWithMeta(qkv, q_norm, k_norm, n_q_heads, n_kv_heads, head_dim, pos_arr, fmeta_arr, b_c, q_len, rope_traditional, s);
 }
 
 const DFLASH_SCATTER_PROBS_SOURCE: [*:0]const u8 =
@@ -7492,8 +8202,9 @@ pub fn dflashKvNormRopePosArray(
 }
 
 const DFLASH_SWIGLU_SOURCE: [*:0]const u8 =
+    \\const int b_rt = gu_shape[1];
     \\uint idx = thread_position_in_grid.x;
-    \\if (idx >= uint(B * I)) return;
+    \\if (idx >= uint(b_rt * I)) return;
     \\const int t = int(idx) / I, c = int(idx) % I;
     \\const float g = float(gu[size_t(t) * (2 * I) + c]);
     \\const float u = float(gu[size_t(t) * (2 * I) + I + c]);
@@ -7536,7 +8247,6 @@ fn getSwigluKernelAndCfg(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, key.b * key.inter, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", key.dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "B", key.b));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "I", key.inter));
         try g_swiglu_cfgs.put(std.heap.c_allocator, key, c_new);
         break :blk_c c_new;
@@ -8028,7 +8738,7 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
     const inter: c_int = @intCast(cfg.intermediate_size);
     const dt: mlx.mlx_dtype = .bfloat16;
 
-    var free_list: [40]Array = @splat(.{ .ctx = null });
+    var free_list: [48]Array = @splat(.{ .ctx = null });
     var free_n: usize = 0;
     defer for (free_list[0..free_n]) |arr| {
         if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
@@ -8036,7 +8746,7 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
     var eval_list: [24]Array = @splat(.{ .ctx = null });
     var eval_n: usize = 0;
 
-    if (fusedConvEnabled() and cfg.conv_kernel_size > 0) {
+    if ((fusedConvEnabled() or fusedConvNormEnabled()) and cfg.conv_kernel_size > 0) {
         const ks: c_int = @intCast(cfg.conv_kernel_size);
         const gs: c_int = @intCast(cfg.conv_group_size);
         if (gs > 0 and @rem(h_dim, gs) == 0) {
@@ -8051,13 +8761,31 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
             free_list[free_n] = b_pw;
             free_n += 1;
 
-            inline for (.{ 0, 1 }) |st| {
-                if (try dynConvV2Fused(x_pw, d_pw, b_pw, x_pw, st, cfg.conv_kernel_size, cfg.conv_group_size, s)) |y| {
-                    free_list[free_n] = y;
+            if (try dynConvV2Fused(x_pw, d_pw, b_pw, x_pw, 0, cfg.conv_kernel_size, cfg.conv_group_size, s)) |y0| {
+                free_list[free_n] = y0;
+                free_n += 1;
+                eval_list[eval_n] = y0;
+                eval_n += 1;
+            }
+            if (fusedConvNormEnabled() and h_dim <= 4096) {
+                const nw_conv_pw = try makePrewarmZeros(&[_]c_int{h_dim}, dt, s);
+                free_list[free_n] = nw_conv_pw;
+                free_n += 1;
+                if (try dynConvFinishAddRmsNormV2Batch(x_pw, d_pw, b_pw, x_pw, nw_conv_pw, cfg.rms_norm_eps, cfg.conv_kernel_size, cfg.conv_group_size, q_len, s)) |fin_pw| {
+                    free_list[free_n] = fin_pw.res;
                     free_n += 1;
-                    eval_list[eval_n] = y;
+                    eval_list[eval_n] = fin_pw.res;
+                    eval_n += 1;
+                    free_list[free_n] = fin_pw.normed;
+                    free_n += 1;
+                    eval_list[eval_n] = fin_pw.normed;
                     eval_n += 1;
                 }
+            } else if (try dynConvV2Fused(x_pw, d_pw, b_pw, x_pw, 1, cfg.conv_kernel_size, cfg.conv_group_size, s)) |y1| {
+                free_list[free_n] = y1;
+                free_n += 1;
+                eval_list[eval_n] = y1;
+                eval_n += 1;
             }
         }
     }

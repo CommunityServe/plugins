@@ -1501,9 +1501,10 @@ pub fn forwardBatched(
 
 // ── Per-Layer Compiled Decode Subgraphs (`MLX_SERVE_QWEN4_COMPILE_DECODE=1`, M <= 32) ──
 
-pub const compile_max_m: usize = 32;
+pub const compile_max_m: usize = 80;
 
 var g_compile_decode_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_compile_prewarm_all_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_compile_ustats_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on('1')
 var g_qsa_fused_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_attn_epi_joined_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
@@ -1515,6 +1516,16 @@ pub fn compileDecodeEnabled() bool {
     if (cached != 0) return cached == 2;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_COMPILE_DECODE")) |v| v[0] == '1' else false;
     g_compile_decode_flag.store(if (enabled) 2 else 1, .monotonic);
+    return enabled;
+}
+
+/// Whether startup prewarm pre-compiles all layers across all hot decode/verify buckets
+/// (`MLX_SERVE_QWEN4_COMPILE_PREWARM_ALL=1`, default `false`).
+pub fn compilePrewarmAllEnabled() bool {
+    const cached = g_compile_prewarm_all_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_COMPILE_PREWARM_ALL")) |v| v[0] == '1' else false;
+    g_compile_prewarm_all_flag.store(if (enabled) 2 else 1, .monotonic);
     return enabled;
 }
 
@@ -2554,80 +2565,320 @@ pub fn runRegionCVerify(
     return runRegionAttnJoined(m, li, h_in, prev_out, prev_inj, seq_len, .c_verify);
 }
 
-/// Prewarms compiled Region A, Region B-verify, and Region C-verify decode/verify closures (`M in {1, 3, 4, 5, 6, 7, 8, 16}`) at startup
-/// so `MLX_SERVE_QWEN4_COMPILE_DECODE=1` incurs minimal warmup latency on first token.
+const prewarm_eval_batch: usize = 8;
+
+fn layerHasPrevPending(m: *const load_mod.LoadedModel, li: usize) bool {
+    return li > 0 and m.layers[li].ple == null;
+}
+
+fn flushPrewarmRegionA(batch: *[prewarm_eval_batch]RegionAOut, count: *usize) void {
+    const n = count.*;
+    if (n == 0) return;
+    var ev_buf: [prewarm_eval_batch * 3]Array = undefined;
+    var ev_n: usize = 0;
+    for (batch[0..n]) |ra| {
+        ev_buf[ev_n] = ra.h_next;
+        ev_buf[ev_n + 1] = ra.mlp_out;
+        ev_buf[ev_n + 2] = ra.pre_m_inj;
+        ev_n += 3;
+    }
+    syncArrs(ev_buf[0..ev_n]);
+    for (batch[0..n]) |*ra| ra.deinit();
+    count.* = 0;
+}
+
+fn flushPrewarmRegionBV(batch: *[prewarm_eval_batch]RegionBVOut, count: *usize) void {
+    const n = count.*;
+    if (n == 0) return;
+    var ev_buf: [prewarm_eval_batch * 4]Array = undefined;
+    var ev_n: usize = 0;
+    for (batch[0..n]) |rv| {
+        ev_buf[ev_n] = rv.h_next;
+        ev_buf[ev_n + 1] = rv.pre_a_mixed;
+        ev_buf[ev_n + 2] = rv.pre_a_inj;
+        ev_buf[ev_n + 3] = rv.j_all;
+        ev_n += 4;
+    }
+    syncArrs(ev_buf[0..ev_n]);
+    for (batch[0..n]) |*rv| rv.deinit();
+    count.* = 0;
+}
+
+fn flushPrewarmRegionB(batch: *[prewarm_eval_batch]RegionBOut, count: *usize) void {
+    const n = count.*;
+    if (n == 0) return;
+    var ev_buf: [prewarm_eval_batch * 7]Array = undefined;
+    var ev_n: usize = 0;
+    for (batch[0..n]) |rb| {
+        ev_buf[ev_n] = rb.h_next;
+        ev_buf[ev_n + 1] = rb.pre_a_mixed;
+        ev_buf[ev_n + 2] = rb.pre_a_inj;
+        ev_buf[ev_n + 3] = rb.j_all;
+        ev_buf[ev_n + 4] = rb.ab_all;
+        ev_buf[ev_n + 5] = rb.a_out;
+        ev_buf[ev_n + 6] = rb.b_out;
+        ev_n += 7;
+    }
+    syncArrs(ev_buf[0..ev_n]);
+    for (batch[0..n]) |*rb| rb.deinit();
+    count.* = 0;
+}
+
+fn flushPrewarmRegionC(batch: *[prewarm_eval_batch]RegionCOut, count: *usize) void {
+    const n = count.*;
+    if (n == 0) return;
+    var ev_buf: [prewarm_eval_batch * 9]Array = undefined;
+    var ev_n: usize = 0;
+    for (batch[0..n]) |rc| {
+        ev_buf[ev_n] = rc.h_next;
+        ev_buf[ev_n + 1] = rc.pre_a_mixed;
+        ev_buf[ev_n + 2] = rc.pre_a_inj;
+        ev_buf[ev_n + 3] = rc.j_all;
+        ev_buf[ev_n + 4] = rc.q_rope;
+        ev_buf[ev_n + 5] = rc.k_rope;
+        ev_buf[ev_n + 6] = rc.v_t;
+        ev_buf[ev_n + 7] = rc.k_raw;
+        ev_buf[ev_n + 8] = rc.q_idx;
+        ev_n += 9;
+    }
+    syncArrs(ev_buf[0..ev_n]);
+    for (batch[0..n]) |*rc| rc.deinit();
+    count.* = 0;
+}
+
+fn prewarmCompileBucket(
+    m: *const load_mod.LoadedModel,
+    seq_len: c_int,
+    all_layers: bool,
+    warm_forward_bc: bool,
+    s: Stream,
+) usize {
+    const hc_cnt: c_int = @intCast(m.config.hc_count);
+    const hidden: c_int = @intCast(m.config.hidden_size);
+
+    var h_dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_dummy);
+    var attn_dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(attn_dummy);
+    var inj_dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inj_dummy);
+    var angles_dummy: Array = .{ .ctx = null };
+    defer cmm.freeArr(&angles_dummy);
+
+    mlx.check(mlx.mlx_zeros(&h_dummy, &[_]c_int{ 1, seq_len, hc_cnt * hidden }, 3, .bfloat16, s)) catch |e| {
+        kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+        return 0;
+    };
+    mlx.check(mlx.mlx_zeros(&attn_dummy, &[_]c_int{ 1, seq_len, hidden }, 3, .bfloat16, s)) catch |e| {
+        kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+        return 0;
+    };
+    mlx.check(mlx.mlx_zeros(&inj_dummy, &[_]c_int{ 1, seq_len, hc_cnt, 1 }, 4, .bfloat16, s)) catch |e| {
+        kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
+        return 0;
+    };
+    if (warm_forward_bc and m.config.head_dim == 256) {
+        const rd = m.config.rotaryDims();
+        if (rd == 32 or rd == 64 or rd == 128 or rd == 256) {
+            angles_dummy = qk_norm_rope.ropeAngleRows(
+                s,
+                @intCast(rd),
+                .{ .value = m.config.rope_theta, .has_value = true },
+                .{ .ctx = null },
+                0,
+                seq_len,
+                m.allocator,
+                1.0,
+                1.0,
+            ) catch .{ .ctx = null };
+        }
+    }
+    syncArrs(&.{ h_dummy, attn_dummy, inj_dummy, angles_dummy });
+
+    var warmed_count: usize = 0;
+
+    // 1. Region A (`hc_mlp + moe`)
+    {
+        var a_batch: [prewarm_eval_batch]RegionAOut = @splat(.{});
+        var a_n: usize = 0;
+        defer for (a_batch[0..a_n]) |*ra| ra.deinit();
+
+        for (0..m.layers.len) |li| {
+            if (!canCompileRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) continue;
+            if (runRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) |reg_a_val| {
+                a_batch[a_n] = reg_a_val;
+                a_n += 1;
+                warmed_count += 1;
+                if (a_n == prewarm_eval_batch) flushPrewarmRegionA(&a_batch, &a_n);
+                if (!all_layers) break;
+            } else |e| {
+                kit.log.warn("[qwen4_hint8] compile-decode prewarm Region A failed at layer {d} M={d}: {s}\n", .{ li, seq_len, @errorName(e) });
+                if (!all_layers) break;
+            }
+        }
+        flushPrewarmRegionA(&a_batch, &a_n);
+    }
+
+    // 2. Region B-verify & Region C-verify (`hc_attn + joined_{qkvz,qkvi}`), using each layer's real `has_prev`.
+    {
+        var v_batch: [prewarm_eval_batch]RegionBVOut = @splat(.{});
+        var v_n: usize = 0;
+        defer for (v_batch[0..v_n]) |*rv| rv.deinit();
+
+        var warmed_bv_noprev = false;
+        var warmed_bv_prev = false;
+        var warmed_cv_noprev = false;
+        var warmed_cv_prev = false;
+
+        for (0..m.layers.len) |li| {
+            const has_prev = layerHasPrevPending(m, li);
+            const po_opt: ?Array = if (has_prev) attn_dummy else null;
+            const pi_opt: ?Array = if (has_prev) inj_dummy else null;
+            switch (m.layers[li].attn) {
+                .linear => {
+                    const need_bv = all_layers or (if (has_prev) !warmed_bv_prev else !warmed_bv_noprev);
+                    if (!need_bv or !canCompileRegionBVerify(m, li, h_dummy, po_opt, pi_opt, seq_len)) continue;
+                    if (runRegionBVerify(m, li, h_dummy, po_opt, pi_opt, seq_len)) |rbv_val| {
+                        v_batch[v_n] = rbv_val;
+                        v_n += 1;
+                        warmed_count += 1;
+                        if (has_prev) warmed_bv_prev = true else warmed_bv_noprev = true;
+                        if (v_n == prewarm_eval_batch) flushPrewarmRegionBV(&v_batch, &v_n);
+                    } else |_| {}
+                },
+                .full => {
+                    const need_cv = all_layers or (if (has_prev) !warmed_cv_prev else !warmed_cv_noprev);
+                    if (!need_cv or !canCompileRegionCVerify(m, li, h_dummy, po_opt, pi_opt, seq_len)) continue;
+                    if (runRegionCVerify(m, li, h_dummy, po_opt, pi_opt, seq_len)) |rcv_val| {
+                        v_batch[v_n] = rcv_val;
+                        v_n += 1;
+                        warmed_count += 1;
+                        if (has_prev) warmed_cv_prev = true else warmed_cv_noprev = true;
+                        if (v_n == prewarm_eval_batch) flushPrewarmRegionBV(&v_batch, &v_n);
+                    } else |_| {}
+                },
+            }
+        }
+        flushPrewarmRegionBV(&v_batch, &v_n);
+    }
+
+    // 3. Region B & Region C (`model.forward` single-slot decode & post-prefill `S=1` tail).
+    if (warm_forward_bc) {
+        const ang_opt: ?Array = if (angles_dummy.ctx != null) angles_dummy else null;
+        var b_batch: [prewarm_eval_batch]RegionBOut = @splat(.{});
+        var b_n: usize = 0;
+        defer for (b_batch[0..b_n]) |*rb| rb.deinit();
+        var c_batch: [prewarm_eval_batch]RegionCOut = @splat(.{});
+        var c_n: usize = 0;
+        defer for (c_batch[0..c_n]) |*rc| rc.deinit();
+
+        for (0..m.layers.len) |li| {
+            const has_prev = layerHasPrevPending(m, li);
+            const po_opt: ?Array = if (has_prev) attn_dummy else null;
+            const pi_opt: ?Array = if (has_prev) inj_dummy else null;
+            switch (m.layers[li].attn) {
+                .linear => {
+                    if (!canCompileRegionB(m, li, h_dummy, po_opt, pi_opt, seq_len)) continue;
+                    if (runRegionB(m, li, h_dummy, po_opt, pi_opt, seq_len)) |rb_val| {
+                        b_batch[b_n] = rb_val;
+                        b_n += 1;
+                        warmed_count += 1;
+                        if (b_n == prewarm_eval_batch) flushPrewarmRegionB(&b_batch, &b_n);
+                    } else |_| {}
+                },
+                .full => {
+                    if (!canCompileRegionC(m, li, h_dummy, po_opt, pi_opt, ang_opt, seq_len)) continue;
+                    if (runRegionC(m, li, h_dummy, po_opt, pi_opt, ang_opt, seq_len)) |rc_val| {
+                        c_batch[c_n] = rc_val;
+                        c_n += 1;
+                        warmed_count += 1;
+                        if (c_n == prewarm_eval_batch) flushPrewarmRegionC(&c_batch, &c_n);
+                    } else |_| {}
+                },
+            }
+        }
+        flushPrewarmRegionB(&b_batch, &b_n);
+        flushPrewarmRegionC(&c_batch, &c_n);
+
+        // Warm `qsaPrepIdxQ` for Region C's 4-head `q_idx` width (`n_idx * idx_hd = 512`, distinct from eager 640)
+        // so the post-prefill `S=1` pass incurs zero cold Metal PSO compile.
+        if (seq_len == 1) {
+            const n_idx: c_int = @intCast(m.config.indexer_n_heads);
+            const idx_hd: c_int = @intCast(m.config.indexer_head_dim);
+            const rope_dims: c_int = @intCast(m.config.rotaryDims());
+            if (n_idx == 4 and idx_hd == 128 and (rope_dims == 64 or rope_dims == 0)) {
+                for (m.layers) |*ly| {
+                    if (ly.attn != .full) continue;
+                    const aw = &ly.attn.full;
+                    const qnorm_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
+                    if (qnorm_dt == .bfloat16 or qnorm_dt == .float32 or qnorm_dt == .float16) {
+                        var q_idx_pw = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(q_idx_pw);
+                        if (mlx.check(mlx.mlx_zeros(&q_idx_pw, &[_]c_int{ 1, 1, n_idx * idx_hd }, 3, .bfloat16, s))) |_| {
+                            const pos0 = [_]i32{0};
+                            const pos_arr = mlx.mlx_array_new_data(&pos0, &[_]c_int{1}, 1, .int32);
+                            defer _ = mlx.mlx_array_free(pos_arr);
+                            if (tnx.qsa.qsaPrepIdxQ(q_idx_pw, aw.idx_q_norm, pos_arr, 1, rope_dims, m.config.rope_theta, m.config.rms_norm_eps, s)) |qr_pw| {
+                                defer _ = mlx.mlx_array_free(qr_pw);
+                                syncArr(qr_pw);
+                            } else |_| {}
+                        } else |_| {}
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    return warmed_count;
+}
+
+/// Prewarms compiled decode/verify closures at startup so `MLX_SERVE_QWEN4_COMPILE_DECODE=1` incurs
+/// zero cold compile spikes on the post-prefill `S=1` pass (all layers of `M=1` Region A/B/C/BV/CV)
+/// and minimal warmup latency during decode. When `MLX_SERVE_QWEN4_COMPILE_PREWARM_ALL=1`, pre-compiles
+/// all layers across hot decode/verify buckets (`M in {1..16, 24, 32}`).
+/// Clears MLX's temporary buffer cache afterwards without disturbing `wide_reserve` slabs.
 pub fn prewarmCompileDecode(m: *const load_mod.LoadedModel, s: Stream) void {
     if (!compileDecodeEnabled() or mlx.noGpuBackend() or !mlx.streamIsGpu(s)) return;
     if (m.layers.len == 0) return;
 
-    const hc_cnt: c_int = @intCast(m.config.hc_count);
-    const hidden: c_int = @intCast(m.config.hidden_size);
-    var warmed_any = false;
-    var warmed_li: usize = 0;
+    const t0 = monoNs();
+    const prewarm_all = compilePrewarmAllEnabled();
+    var total_warmed: usize = 0;
 
-    for ([_]c_int{ 1, 3, 4, 5, 6, 7, 8, 16 }) |seq_len| {
-        var h_dummy = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(h_dummy);
-        var attn_dummy = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(attn_dummy);
-        var inj_dummy = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(inj_dummy);
+    // Always prewarm all layers of `M=1` (`RegionA`, `RegionB`, `RegionC`, `RegionBVerify`, `RegionCVerify`)
+    // so the post-prefill `S=1` pass inside prompt evaluation never triggers lazy `mlx_compile` traces.
+    total_warmed += prewarmCompileBucket(m, 1, true, true, s);
 
-        mlx.check(mlx.mlx_zeros(&h_dummy, &[_]c_int{ 1, seq_len, hc_cnt * hidden }, 3, .bfloat16, s)) catch |e| {
-            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
-            continue;
-        };
-        mlx.check(mlx.mlx_zeros(&attn_dummy, &[_]c_int{ 1, seq_len, hidden }, 3, .bfloat16, s)) catch |e| {
-            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
-            continue;
-        };
-        mlx.check(mlx.mlx_zeros(&inj_dummy, &[_]c_int{ 1, seq_len, hc_cnt, 1 }, 4, .bfloat16, s)) catch |e| {
-            kit.log.warn("[qwen4_hint8] compile-decode prewarm alloc failed (M={d}): {s}\n", .{ seq_len, @errorName(e) });
-            continue;
-        };
-
-        const elig_li: ?usize = for (0..m.layers.len) |li| {
-            if (canCompileRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
-        } else null;
-
-        if (elig_li) |li| {
-            if (runRegionA(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) |reg_a_val| {
-                var reg_a = reg_a_val;
-                defer reg_a.deinit();
-                syncArrs(&.{ reg_a.h_next, reg_a.mlp_out, reg_a.pre_m_inj });
-                warmed_any = true;
-                warmed_li = li;
-            } else |e| {
-                kit.log.warn("[qwen4_hint8] compile-decode prewarm failed at layer {d} M={d}: {s}\n", .{ li, seq_len, @errorName(e) });
-            }
+    if (prewarm_all) {
+        for ([_]c_int{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32 }) |seq_len| {
+            total_warmed += prewarmCompileBucket(m, seq_len, true, false, s);
         }
-
-        if (for (0..m.layers.len) |li| {
-            if (canCompileRegionBVerify(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
-        } else null) |bv_li| {
-            if (runRegionBVerify(m, bv_li, h_dummy, attn_dummy, inj_dummy, seq_len)) |rbv_val| {
-                var rbv = rbv_val;
-                defer rbv.deinit();
-                syncArrs(&.{ rbv.h_next, rbv.pre_a_mixed, rbv.pre_a_inj, rbv.j_all });
-            } else |_| {}
-        }
-
-        if (for (0..m.layers.len) |li| {
-            if (canCompileRegionCVerify(m, li, h_dummy, attn_dummy, inj_dummy, seq_len)) break li;
-        } else null) |cv_li| {
-            if (runRegionCVerify(m, cv_li, h_dummy, attn_dummy, inj_dummy, seq_len)) |rcv_val| {
-                var rcv = rcv_val;
-                defer rcv.deinit();
-                syncArrs(&.{ rcv.h_next, rcv.pre_a_mixed, rcv.pre_a_inj, rcv.j_all });
-            } else |_| {}
+    } else {
+        for ([_]c_int{ 2, 3, 4, 5, 6, 7, 8, 16 }) |seq_len| {
+            total_warmed += prewarmCompileBucket(m, seq_len, false, false, s);
         }
     }
 
-    if (warmed_any) {
+    if (total_warmed > 0) {
         mlx.check(mlx.mlx_synchronize(s)) catch |e| {
             kit.log.warn("[qwen4_hint8] compile-decode prewarm synchronize failed: {s}\n", .{@errorName(e)});
         };
-        kit.log.info("[qwen4_hint8] prewarmed compile-decode Region A/BV/CV (layer={d}, M={{1,3,4,5,6,7,8,16}})\n", .{warmed_li});
+        // Release temporary small decode buffers from MLX's BufferCache so the first 16K prefill starts
+        // with the exact same clean cache state as `COMPILE_DECODE=0` (`wide_reserve` slabs are immune).
+        _ = mlx.mlx_clear_cache();
+        const elapsed_ms = @as(f64, @floatFromInt(@max(@as(i64, 0), monoNs() - t0))) / 1e6;
+        if (prewarm_all) {
+            kit.log.info(
+                "[qwen4_hint8] prewarmed compile-decode ALL layers ({d} closures, M={{1..16,24,32}}, {d:.1} ms)\n",
+                .{ total_warmed, elapsed_ms },
+            );
+        } else {
+            kit.log.info(
+                "[qwen4_hint8] prewarmed compile-decode ({d} closures, M=1 all-layers + M={{2..8,16}} PSOs, {d:.1} ms)\n",
+                .{ total_warmed, elapsed_ms },
+            );
+        }
     }
 }
 

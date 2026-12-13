@@ -916,7 +916,7 @@ pub fn moeDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 64), raw_v));
+    const val: c_int = @max(@as(c_int, 16), @min(@as(c_int, 128), raw_v));
     g_moe_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -1977,7 +1977,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 512 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();

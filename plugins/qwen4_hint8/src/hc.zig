@@ -42,7 +42,7 @@ fn hcDecodeMaxM() c_int {
         const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_m std.fmt.parseInt(c_int, sp, 10) catch 32;
     } else 32;
-    const val: c_int = @max(@as(c_int, 8), @min(@as(c_int, 64), raw_v));
+    const val: c_int = @max(@as(c_int, 8), @min(@as(c_int, 128), raw_v));
     g_hc_dec_max_m.store(val, .monotonic);
     return val;
 }
@@ -659,6 +659,38 @@ pub fn hcReadPendingWithQuantOpts(
                     mixed = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_reshape(&mixed, mx, &[_]c_int{ batch, seq_len, hidden }, 3, s));
                 }
+            }
+            return .{ .mixed = mixed, .inj = inj };
+        }
+        const dec_fuse_mode = tnx.qwen4.hc.hcDecFuseMode();
+        if (dec_fuse_mode != 0 and
+            !with_rot_out and
+            !with_rot_out_v2 and
+            m >= 1 and m <= 16 and
+            tnx.qwen4.hc.canUseHcDecFused(hc, hidden, @intCast(w.down.hint8.rows), m) and
+            w.down.hint8.fmt.scale == .block and w.down.hint8.fmt.h == 256 and w.down.hint8.fmt.b == 256)
+        {
+            var fused = try tnx.qwen4.hc.hcDecFused(h.*, w.norm_w, w.down.hint8.q, w.down.hint8.s, uq, us, inj_w, pout, pinj, hc, hidden, 256, m, c.rms_norm_eps, use_jhs, s);
+            defer fused.deinit();
+            if (fused.h_next.ctx != null) {
+                const next_h = try moveOrReshape3(&fused.h_next, batch, seq_len, hc * hidden, s);
+                cmm.freeArr(h);
+                h.* = next_h;
+                if (pending.*) |*pd| {
+                    pd.deinit();
+                    pending.* = null;
+                }
+            }
+            if (!g_hc_fused_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged TurboNAX 1-launch fused decode HC (M={d}, mode={d}, jhs={any})\n", .{ m, dec_fuse_mode, use_jhs });
+            }
+            var mixed = Array{ .ctx = null };
+            errdefer cmm.freeArr(&mixed);
+            var inj = Array{ .ctx = null };
+            errdefer cmm.freeArr(&inj);
+            mixed = try moveOrReshape3(&fused.mixed, batch, seq_len, hidden, s);
+            if (fused.inj.ctx != null) {
+                inj = try moveOrReshape4(&fused.inj, batch, seq_len, hc, 1, s);
             }
             return .{ .mixed = mixed, .inj = inj };
         }

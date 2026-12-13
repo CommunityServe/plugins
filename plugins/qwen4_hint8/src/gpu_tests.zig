@@ -27230,3 +27230,313 @@ test "gpu-q4h8: stacked S2 grouped reuse exact" {
     try tnx.hint4l.moe.checkReuseS2(mlx.gpuStream());
     std.debug.print("S2 grouped reuse exact PASS\n", .{});
 }
+
+test "gpu-q4h8: HC decode fuse exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const SavedEnvHcFuse = struct {
+        name: [*:0]const u8,
+        prev: ?[]u8,
+
+        fn save(a: std.mem.Allocator, name: [*:0]const u8) !@This() {
+            if (std.c.getenv(name)) |v| {
+                const sp = std.mem.span(v);
+                const buf = try a.alloc(u8, sp.len + 1);
+                @memcpy(buf[0..sp.len], sp);
+                buf[sp.len] = 0;
+                return .{ .name = name, .prev = buf };
+            }
+            return .{ .name = name, .prev = null };
+        }
+
+        fn restore(self: @This(), a: std.mem.Allocator) void {
+            if (self.prev) |p| {
+                _ = c_env.setenv(self.name, @ptrCast(p.ptr), 1);
+                a.free(p);
+            } else {
+                _ = c_env.unsetenv(self.name);
+            }
+        }
+    };
+
+    const expectEqBf16 = struct {
+        fn go(a: mlx.mlx_array, b: mlx.mlx_array, s_eq: mlx.mlx_stream) !void {
+            var ac = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ac);
+            var bc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(bc);
+            try mlx.check(mlx.mlx_contiguous(&ac, a, false, s_eq));
+            try mlx.check(mlx.mlx_contiguous(&bc, b, false, s_eq));
+            try evalSync(ac);
+            try evalSync(bc);
+            const na = mlx.mlx_array_size(ac);
+            const nb = mlx.mlx_array_size(bc);
+            try testing.expectEqual(na, nb);
+            const pa = mlx.mlx_array_data_bfloat16(ac) orelse return error.Unreadable;
+            const pb = mlx.mlx_array_data_bfloat16(bc) orelse return error.Unreadable;
+            try testing.expectEqualSlices(u16, pa[0..na], pb[0..nb]);
+        }
+    }.go;
+
+    const saved_env = [_]SavedEnvHcFuse{
+        try SavedEnvHcFuse.save(alloc, "TNX_HC_DEC_V2"),
+        try SavedEnvHcFuse.save(alloc, "TNX_HC_L1_FAST"),
+        try SavedEnvHcFuse.save(alloc, "TNX_HC_L2_U2V"),
+        try SavedEnvHcFuse.save(alloc, "TNX_HC_L2_U2V_WIDE"),
+        try SavedEnvHcFuse.save(alloc, "TNX_HC_DEC_FUSE"),
+        try SavedEnvHcFuse.save(alloc, "MLX_SERVE_QWEN4_HC_DEC_FUSE"),
+    };
+    defer {
+        for (saved_env) |sv| sv.restore(alloc);
+        tnx.qwen4.hc.reloadHcEnv();
+    }
+
+    const hc_cnt: c_int = 4;
+    const hidden: c_int = 2048;
+    const k_w: c_int = hc_cnt * hidden;
+    const low: c_int = 256;
+    const eps: f32 = 1e-6;
+    const cfg: cfg_mod.Config = .{};
+
+    const nw = try makeRandBf16(0x6C01, &[_]c_int{ hc_cnt, hidden }, 0.4, st);
+    defer _ = mlx.mlx_array_free(nw);
+    const dw_bf = try makeRandBf16(0x6C02, &[_]c_int{ low, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(dw_bf);
+    const uw_bf = try makeRandBf16(0x6C03, &[_]c_int{ k_w, low }, 0.1, st);
+    defer _ = mlx.mlx_array_free(uw_bf);
+    const iw_nk = try makeRandBf16(0x6C04, &[_]c_int{ hc_cnt, k_w }, 0.05, st);
+    defer _ = mlx.mlx_array_free(iw_nk);
+    var iw_kn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_kn);
+    try mlx.check(mlx.mlx_transpose(&iw_kn, iw_nk, st));
+    var iw_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_t);
+    try mlx.check(mlx.mlx_contiguous(&iw_t, iw_kn, true, st));
+
+    const fmt_dn = tnx.hint8Format(@intCast(k_w)).?;
+    const fmt_up = tnx.hint8Format(@intCast(low)).?;
+    var q_dn = try tnx.quantizeI8(dw_bf, fmt_dn, .w, st);
+    defer q_dn.deinit();
+    var q_up = try tnx.quantizeI8(uw_bf, fmt_up, .w, st);
+    defer q_up.deinit();
+
+    var hc_w: hc.HcWeights = .{
+        .norm_w = try cmm.cloneArr(nw),
+        .down = .{ .hint8 = .{ .q = try cmm.cloneArr(q_dn.q), .s = try cmm.cloneArr(q_dn.s), .fmt = fmt_dn, .rows = @intCast(low), .cols = @intCast(k_w) } },
+        .up = .{ .hint8 = .{ .q = try cmm.cloneArr(q_up.q), .s = try cmm.cloneArr(q_up.s), .fmt = fmt_up, .rows = @intCast(k_w), .cols = @intCast(low) } },
+        .inject = .{ .bf16 = try cmm.cloneArr(iw_t) },
+    };
+    defer hc_w.deinit();
+    try hc.prepareUpJhs(&hc_w, @intCast(hc_cnt), @intCast(hidden), st);
+
+    const one = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one);
+    var one_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one_bf);
+    try mlx.check(mlx.mlx_astype(&one_bf, one, .bfloat16, st));
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_full(&ones_h, &[_]c_int{hidden}, 1, one_bf, .bfloat16, st));
+    try evalAll(&[_]mlx.mlx_array{ nw, q_dn.q, q_dn.s, q_up.q, q_up.s, hc_w.up_jhs_q, hc_w.up_jhs_s, iw_t, ones_h });
+
+    // 1. Direct kernel + CS hcReadPending 0-ULP bit-exact parity across M = 1, 2, 4, 5, 8, 16
+    for ([_]c_int{ 1, 2, 4, 5, 8, 16 }) |m_hc| {
+        const h0 = try makeRandBf16(@intCast(0x6C10 + m_hc * 16), &[_]c_int{ 1, m_hc, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h0);
+        const pout = try makeRandBf16(@intCast(0x6C11 + m_hc * 16), &[_]c_int{ 1, m_hc, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(pout);
+        const pinj = try makeRandBf16(@intCast(0x6C12 + m_hc * 16), &[_]c_int{ 1, m_hc, hc_cnt, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pinj);
+        try evalAll(&[_]mlx.mlx_array{ h0, pout, pinj });
+
+        // Baseline: TNX_HC_DEC_V2=1 + L1_FAST=7 (HC_MODE 18 for M<=16, identical to L1_FAST=5 for M<=8) + L2_U2V=3 + U2V_WIDE=3
+        _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
+        _ = c_env.setenv("TNX_HC_L1_FAST", "7", 1);
+        _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
+        _ = c_env.setenv("TNX_HC_L2_U2V_WIDE", "3", 1);
+        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
+        _ = c_env.unsetenv("MLX_SERVE_QWEN4_HC_DEC_FUSE");
+        tnx.qwen4.hc.reloadHcEnv();
+
+        for ([_]struct { with_write: bool, with_inj: bool }{
+            .{ .with_write = true, .with_inj = true },
+            .{ .with_write = false, .with_inj = true },
+            .{ .with_write = true, .with_inj = false },
+            .{ .with_write = false, .with_inj = false },
+        }) |case| {
+            const inj_opt: ?mlx.mlx_array = if (case.with_inj) iw_t else null;
+            const po_opt: ?mlx.mlx_array = if (case.with_write) pout else null;
+            const pi_opt: ?mlx.mlx_array = if (case.with_write) pinj else null;
+
+            var nd_ref = try tnx.qwen4.hc.hcNormRotDown(h0, nw, q_dn.q, q_dn.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
+            defer nd_ref.deinit();
+            var ref_mix: mlx.mlx_array = .{ .ctx = null };
+            defer cmm.freeArr(&ref_mix);
+            var ref_inj: mlx.mlx_array = .{ .ctx = null };
+            defer cmm.freeArr(&ref_inj);
+            if (case.with_inj) {
+                var um_ref = try tnx.qwen4.hc.hcSiluRotUpMix2JhsWithInj(nd_ref.down_part, hc_w.up_jhs_q, hc_w.up_jhs_s, nd_ref.n4, nd_ref.inj_part, hc_cnt, hidden, m_hc, st);
+                defer um_ref.deinit();
+                ref_mix = um_ref.mixed;
+                um_ref.mixed = .{ .ctx = null };
+                ref_inj = um_ref.inj;
+                um_ref.inj = .{ .ctx = null };
+            } else {
+                ref_mix = try tnx.qwen4.hc.hcSiluRotUpMix2Jhs(nd_ref.down_part, hc_w.up_jhs_q, hc_w.up_jhs_s, nd_ref.n4, hc_cnt, hidden, m_hc, st);
+            }
+
+            _ = c_env.setenv("TNX_HC_DEC_FUSE", "1", 1);
+            tnx.qwen4.hc.reloadHcEnv();
+
+            var f_a = try tnx.qwen4.hc.hcDecFused(h0, nw, q_dn.q, q_dn.s, hc_w.up_jhs_q, hc_w.up_jhs_s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, true, st);
+            defer f_a.deinit();
+            var f_b = try tnx.qwen4.hc.hcDecFused(h0, nw, q_dn.q, q_dn.s, hc_w.up_jhs_q, hc_w.up_jhs_s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, true, st);
+            defer f_b.deinit();
+
+            // Strict 0-ULP bit-for-bit equality vs baseline and repeat determinism
+            try expectEqBf16(f_a.mixed, ref_mix, st);
+            try expectEqBf16(f_a.mixed, f_b.mixed, st);
+            if (case.with_write) {
+                try expectEqBf16(f_a.h_next, nd_ref.h_next, st);
+                try expectEqBf16(f_a.h_next, f_b.h_next, st);
+            }
+            if (case.with_inj) {
+                try expectEqBf16(f_a.inj, ref_inj, st);
+                try expectEqBf16(f_a.inj, f_b.inj, st);
+            }
+
+            // Restore baseline flag for next subcase
+            _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
+            tnx.qwen4.hc.reloadHcEnv();
+        }
+
+        // End-to-end CS hc.hcReadPending path parity (with deferred HcPending)
+        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
+        tnx.qwen4.hc.reloadHcEnv();
+        var h_base = try cmm.cloneArr(h0);
+        defer cmm.freeArr(&h_base);
+        var pend_base: ?hc.HcPending = .{ .out = try cmm.cloneArr(pout), .inj = try cmm.cloneArr(pinj) };
+        defer if (pend_base) |*pb| pb.deinit();
+        var rd_base = try hc.hcReadPending(&cfg, &h_base, &hc_w, ones_h, 1, m_hc, &pend_base, st);
+        defer rd_base.deinit();
+
+        _ = c_env.setenv("TNX_HC_DEC_FUSE", "1", 1);
+        tnx.qwen4.hc.reloadHcEnv();
+        var h_fuse = try cmm.cloneArr(h0);
+        defer cmm.freeArr(&h_fuse);
+        var pend_fuse: ?hc.HcPending = .{ .out = try cmm.cloneArr(pout), .inj = try cmm.cloneArr(pinj) };
+        defer if (pend_fuse) |*pf| pf.deinit();
+        var rd_fuse = try hc.hcReadPending(&cfg, &h_fuse, &hc_w, ones_h, 1, m_hc, &pend_fuse, st);
+        defer rd_fuse.deinit();
+
+        try expectEqBf16(rd_fuse.mixed, rd_base.mixed, st);
+        try expectEqBf16(rd_fuse.inj, rd_base.inj, st);
+        try expectEqBf16(h_fuse, h_base, st);
+    }
+
+    // 2. Non-JHS layout + all grid modes (TNX_HC_DEC_FUSE=2,3,4,5) 0-ULP bit-exact check at M=4
+    {
+        const m_chk: c_int = 4;
+        const h4 = try makeRandBf16(0x6C90, &[_]c_int{ 1, m_chk, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(h4);
+        const po4 = try makeRandBf16(0x6C91, &[_]c_int{ 1, m_chk, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(po4);
+        const pi4 = try makeRandBf16(0x6C92, &[_]c_int{ 1, m_chk, hc_cnt, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pi4);
+
+        _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
+        _ = c_env.setenv("TNX_HC_L1_FAST", "5", 1);
+        _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
+        _ = c_env.setenv("TNX_HC_DEC_FUSE", "0", 1);
+        tnx.qwen4.hc.reloadHcEnv();
+
+        var nd_r = try tnx.qwen4.hc.hcNormRotDown(h4, nw, q_dn.q, q_dn.s, iw_t, po4, pi4, hc_cnt, hidden, low, m_chk, eps, st);
+        defer nd_r.deinit();
+        var um_r = try tnx.qwen4.hc.hcSiluRotUpMix2WithInj(nd_r.down_part, q_up.q, q_up.s, nd_r.n4, nd_r.inj_part, hc_cnt, hidden, m_chk, st);
+        defer um_r.deinit();
+
+        for ([_][:0]const u8{ "2", "3", "4", "5" }) |mode_s| {
+            _ = c_env.setenv("TNX_HC_DEC_FUSE", mode_s.ptr, 1);
+            tnx.qwen4.hc.reloadHcEnv();
+            var fnj = try tnx.qwen4.hc.hcDecFused(h4, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, iw_t, po4, pi4, hc_cnt, hidden, low, m_chk, eps, false, st);
+            defer fnj.deinit();
+            try expectEqBf16(fnj.mixed, um_r.mixed, st);
+            try expectEqBf16(fnj.inj, um_r.inj, st);
+            try expectEqBf16(fnj.h_next, nd_r.h_next, st);
+        }
+    }
+
+    // 3. Timing comparison (80x batched HC sites: baseline 2L vs TNX_HC_DEC_FUSE=1,2,3,4 at M=1,4,8,16)
+    std.debug.print("\n  [HC Decode Fuse Exact: 0-ULP verified across M=1,2,4,5,8,16, all write/inj/jhs/grid modes]\n", .{});
+    const n_sites: usize = 80;
+    for ([_]c_int{ 1, 4, 8, 16 }) |m_b| {
+        const hb = try makeRandBf16(@intCast(0x6D00 + m_b), &[_]c_int{ 1, m_b, k_w }, 0.3, st);
+        defer _ = mlx.mlx_array_free(hb);
+        const pob = try makeRandBf16(@intCast(0x6D10 + m_b), &[_]c_int{ 1, m_b, hidden }, 0.25, st);
+        defer _ = mlx.mlx_array_free(pob);
+        const pib = try makeRandBf16(@intCast(0x6D20 + m_b), &[_]c_int{ 1, m_b, hc_cnt, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(pib);
+        try evalAll(&[_]mlx.mlx_array{ hb, pob, pib });
+
+        std.debug.print("  M={d:2} (80x warm): ", .{m_b});
+        for ([_]struct { label: []const u8, fuse_flag: [:0]const u8 }{
+            .{ .label = "base2L", .fuse_flag = "0" },
+            .{ .label = "fuse1(auto)", .fuse_flag = "1" },
+            .{ .label = "fuse2(G8)", .fuse_flag = "2" },
+            .{ .label = "fuse3(G16)", .fuse_flag = "3" },
+            .{ .label = "fuse4(G32)", .fuse_flag = "4" },
+        }) |arm| {
+            _ = c_env.setenv("TNX_HC_DEC_V2", "1", 1);
+            _ = c_env.setenv("TNX_HC_L1_FAST", "5", 1);
+            _ = c_env.setenv("TNX_HC_L2_U2V", "3", 1);
+            _ = c_env.unsetenv("TNX_HC_L2_U2V_WIDE");
+            _ = c_env.setenv("TNX_HC_DEC_FUSE", arm.fuse_flag.ptr, 1);
+            tnx.qwen4.hc.reloadHcEnv();
+
+            // Warmup 1 pass
+            {
+                var cur_h = try cmm.cloneArr(hb);
+                defer cmm.freeArr(&cur_h);
+                var cur_p: ?hc.HcPending = .{ .out = try cmm.cloneArr(pob), .inj = try cmm.cloneArr(pib) };
+                defer if (cur_p) |*cp| cp.deinit();
+                var rw = try hc.hcReadPending(&cfg, &cur_h, &hc_w, ones_h, 1, m_b, &cur_p, st);
+                defer rw.deinit();
+                try evalAll(&[_]mlx.mlx_array{ cur_h, rw.mixed, rw.inj });
+            }
+
+            const t0 = nowNs();
+            var cur_h = try cmm.cloneArr(hb);
+            defer cmm.freeArr(&cur_h);
+            var last_mix: mlx.mlx_array = .{ .ctx = null };
+            defer cmm.freeArr(&last_mix);
+            var last_inj: mlx.mlx_array = .{ .ctx = null };
+            defer cmm.freeArr(&last_inj);
+            for (0..n_sites) |_| {
+                var cur_p: ?hc.HcPending = .{ .out = try cmm.cloneArr(pob), .inj = try cmm.cloneArr(pib) };
+                defer if (cur_p) |*cp| cp.deinit();
+                var rd = try hc.hcReadPending(&cfg, &cur_h, &hc_w, ones_h, 1, m_b, &cur_p, st);
+                cmm.freeArr(&last_mix);
+                cmm.freeArr(&last_inj);
+                last_mix = rd.mixed;
+                rd.mixed = .{ .ctx = null };
+                last_inj = rd.inj;
+                rd.inj = .{ .ctx = null };
+                rd.deinit();
+            }
+            const t_build_ns = nowNs() - t0;
+            try evalAll(&[_]mlx.mlx_array{ cur_h, last_mix, last_inj });
+            const t_tot_ns = nowNs() - t0;
+            const build_ms = @as(f64, @floatFromInt(t_build_ns)) / 1_000_000.0;
+            const tot_ms = @as(f64, @floatFromInt(t_tot_ns)) / 1_000_000.0;
+            std.debug.print("{s}={d:.2}ms(bld={d:.2}) ", .{ arm.label, tot_ms, build_ms });
+        }
+        std.debug.print("\n", .{});
+    }
+    std.debug.print("gpu-q4h8: HC decode fuse exact -> ok\n", .{});
+}
