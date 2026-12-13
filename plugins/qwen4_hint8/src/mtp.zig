@@ -70,13 +70,15 @@ fn mtpDeferObserveEnabled() bool {
     return enabled;
 }
 
-pub const max_group_lanes: usize = 16;
+pub const max_group_lanes: usize = 64;
 
 var g_native_group_width_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w2_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w4_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w8_cache: std.atomic.Value(i32) = .init(-1);
 var g_group_w16_cache: std.atomic.Value(i32) = .init(-1);
+var g_group_w32_cache: std.atomic.Value(i32) = .init(-1);
+var g_group_w64_cache: std.atomic.Value(i32) = .init(-1);
 
 pub fn configuredGroupWidth() u32 {
     const cached = g_native_group_width_cache.load(.monotonic);
@@ -107,7 +109,9 @@ pub fn groupBlockWidth(n_lanes: usize) usize {
     if (n_lanes <= 2) return cachedGroupBlockEnv(&g_group_w2_cache, "MLX_SERVE_QWEN4_GROUP_W2", 4);
     if (n_lanes <= 4) return cachedGroupBlockEnv(&g_group_w4_cache, "MLX_SERVE_QWEN4_GROUP_W4", 3);
     if (n_lanes <= 8) return cachedGroupBlockEnv(&g_group_w8_cache, "MLX_SERVE_QWEN4_GROUP_W8", 2);
-    return cachedGroupBlockEnv(&g_group_w16_cache, "MLX_SERVE_QWEN4_GROUP_W16", 2);
+    if (n_lanes <= 16) return cachedGroupBlockEnv(&g_group_w16_cache, "MLX_SERVE_QWEN4_GROUP_W16", 2);
+    if (n_lanes <= 32) return cachedGroupBlockEnv(&g_group_w32_cache, "MLX_SERVE_QWEN4_GROUP_W32", 4);
+    return cachedGroupBlockEnv(&g_group_w64_cache, "MLX_SERVE_QWEN4_GROUP_W64", 4);
 }
 
 var g_group_max_copy_w_cache: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=default(target_w), 0=uncap, >0=cap
@@ -887,13 +891,14 @@ const LinearTreeArrays = struct {
 var g_lin_tree_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_lin_tree_cache: [max_tree_nodes + 1]LinearTreeArrays = @splat(.{});
 
-/// Return lazily pre-allocated static device arrays for linear chains of length `1..max_tree_nodes`.
-fn getLinearTreeArrays(len: usize) LinearTreeArrays {
+/// Return a pointer to lazily pre-allocated static device arrays for linear chains of length `1..max_tree_nodes`.
+/// Entries in `g_lin_tree_cache` are write-once for process lifetime, so the returned pointer stays valid after unlock.
+fn getLinearTreeArraysPtr(len: usize) *const LinearTreeArrays {
     std.debug.assert(len >= 1 and len <= max_tree_nodes);
     _ = std.c.pthread_mutex_lock(&g_lin_tree_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_lin_tree_mu);
     const cached = &g_lin_tree_cache[len];
-    if (cached.table.ctx != null) return cached.*;
+    if (cached.table.ctx != null) return cached;
 
     var parents: [max_tree_nodes]i32 = undefined;
     var depths: [max_tree_nodes]i32 = undefined;
@@ -921,7 +926,12 @@ fn getLinearTreeArrays(len: usize) LinearTreeArrays {
         .path = mlx.mlx_array_new_data(&paths_flat, &[_]c_int{ len_c, len_c }, 2, .int32),
         .paths_host = paths_flat,
     };
-    return cached.*;
+    return cached;
+}
+
+/// Return lazily pre-allocated static device arrays for linear chains of length `1..max_tree_nodes`.
+fn getLinearTreeArrays(len: usize) LinearTreeArrays {
+    return getLinearTreeArraysPtr(len).*;
 }
 
 var g_lin_grp_anc_cache: [max_group_lanes + 1][max_tree_nodes + 1]Array = @splat(@splat(.{ .ctx = null }));
@@ -953,7 +963,7 @@ const RopeProbeEntry = struct {
 var g_rope_probe_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_rope_probes: [max_tree_nodes + 1]RopeProbeEntry = @splat(.{});
 var g_rope_bat_probe: RopeProbeEntry = .{};
-const max_rope_bat_rows: c_int = 128;
+const max_rope_bat_rows: c_int = 1024;
 
 var g_dense_seq_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_dense_seq_arr: Array = .{ .ctx = null };
@@ -1010,7 +1020,7 @@ fn ropeAngleRowsBatchDynamic(
     }
     if (probe.ctx == null) return null;
 
-    var pos_flat: [128]i32 = undefined;
+    var pos_flat: [@intCast(max_rope_bat_rows)]i32 = undefined;
     var at: usize = 0;
     for (offsets, row_lens) |off, rl| {
         const rlu: usize = @intCast(rl);
@@ -6177,6 +6187,40 @@ fn verifyKicksAfter(li: usize, n_layers: usize, kick_sched: bool, kick: usize, e
     return (ev_every > 0 and li + 1 < n_layers and (li + 1) % ev_every == 0) or next_ple_ids;
 }
 
+const GroupCadence = struct {
+    kick: usize,
+    schedule: bool,
+    every: usize,
+
+    fn resolve(multi: bool, override: i32, inherited: GroupCadence) GroupCadence {
+        if (!multi or override < 0) return inherited;
+        return .{ .kick = @intCast(override), .schedule = false, .every = 0 };
+    }
+};
+
+test "gpu-q4h8: group cadence preserves solo and last write step" {
+    const inherited: GroupCadence = .{ .kick = 3, .schedule = false, .every = 4 };
+    const fixed: GroupCadence = .{ .kick = 0, .schedule = true, .every = 2 };
+    for ([_]GroupCadence{ inherited, fixed }) |original| {
+        try std.testing.expectEqual(original, GroupCadence.resolve(false, 1, original));
+        try std.testing.expectEqual(original, GroupCadence.resolve(true, -1, original));
+        try std.testing.expectEqual(GroupCadence{ .kick = 0, .schedule = false, .every = 0 }, GroupCadence.resolve(true, 0, original));
+    }
+    for ([_]i32{ 1, 3, 5 }, [_]usize{ 39, 14, 8 }, [_]usize{ 38, 38, 34 }) |interval, expected, final_layer| {
+        const cadence = GroupCadence.resolve(true, interval, fixed);
+        var count: usize = 0;
+        var last: usize = 0;
+        for (0..40) |li| {
+            if (verifyKicksAfter(li, 40, cadence.schedule, cadence.kick, 0, false)) {
+                last = li;
+                count += 1;
+            }
+        }
+        try std.testing.expectEqual(expected, count);
+        try std.testing.expectEqual(final_layer, last);
+    }
+}
+
 pub fn trunkVerifyForward(
     m: *load_mod.LoadedModel,
     trunk_slot: *model_mod.SlotState,
@@ -8585,7 +8629,7 @@ fn matmulPreRotatedChunked2d(
         return matmulStandardHint8PreRotated2d(x_rot, lw, 1, m_tot, out_dt, s);
     }
     const k_dim = mlx.getShape(x_rot)[1];
-    var parts: [16]Array = @splat(.{ .ctx = null });
+    var parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
     var n_parts: usize = 0;
     defer for (0..n_parts) |pi| cmm.freeArr(&parts[pi]);
     const st2 = [_]c_int{ 1, 1 };
@@ -8650,7 +8694,7 @@ fn greedyArgmaxFlat(
     var try_q2 = (q2_opt != null);
     const q2_max_m = tnx.hint8_decode.q2_max_m;
     const gemv_max_m = tnx.hint8_gemv.max_m;
-    var parts: [32]Array = @splat(.{ .ctx = null });
+    var parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
     var n_parts: usize = 0;
     defer for (0..n_parts) |pi| cmm.freeArr(&parts[pi]);
     const st3 = [_]c_int{ 1, 1, 1 };
@@ -8807,7 +8851,7 @@ pub fn trunkVerifyForwardGroup(
     const rd: c_int = @intCast(c.rotaryDims());
     const need_angles = (c.head_dim == 256);
 
-    var lin_arrs_k: [max_group_lanes]LinearTreeArrays = undefined;
+    var lin_arrs_k: [max_group_lanes]*const LinearTreeArrays = undefined;
     var angles_k: [max_group_lanes]?Array = @splat(null);
     defer for (0..n_lanes) |k| {
         if (angles_k[k]) |ang| _ = mlx.mlx_array_free(ang);
@@ -8849,10 +8893,10 @@ pub fn trunkVerifyForwardGroup(
     }
 
     if (all_same_w) {
-        const la0 = getLinearTreeArrays(trees[0].len);
+        const la0 = getLinearTreeArraysPtr(trees[0].len);
         for (0..n_lanes) |k| lin_arrs_k[k] = la0;
     } else {
-        for (0..n_lanes) |k| lin_arrs_k[k] = getLinearTreeArrays(trees[k].len);
+        for (0..n_lanes) |k| lin_arrs_k[k] = getLinearTreeArraysPtr(trees[k].len);
     }
 
     var first_full_li: ?usize = null;
@@ -8927,9 +8971,12 @@ pub fn trunkVerifyForwardGroup(
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const kick: usize = verifyEvalKick();
-    const kick_sched = verifyKickSchedEnabled();
-    const ev_every = verifyEvalEvery();
+    const cadence = GroupCadence.resolve(cmm.inMultiStreamGroup(), groupEvalKick(), .{
+        .kick = verifyEvalKick(), .schedule = verifyKickSchedEnabled(), .every = verifyEvalEvery(),
+    });
+    const kick = cadence.kick;
+    const kick_sched = cadence.schedule;
+    const ev_every = cadence.every;
 
     // Each lane's deferred writes from its last commit ride this verify's last async step (see trunkVerifyForward).
     var last_kick: ?usize = null;
@@ -9383,7 +9430,7 @@ pub fn trunkVerifyForwardGroup(
                     h8l.preRotatedEligible(&gw.out_proj, min_chunk_m, s) and
                     (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&gw.out_proj, min_chunk_m) == .bfloat16);
 
-                if (can_1disp_grp and all_same_w and n_lanes <= 16) {
+                if (can_1disp_grp and all_same_w and n_lanes <= max_group_lanes) {
                     const xrot_dt = h8l.preRotatedDtype(&gw.out_proj, min_chunk_m);
                     const use_fin = gdnStateFastCommitEnabled();
                     const wk_bat = row_len[0];
@@ -10097,7 +10144,7 @@ pub fn trunkVerifyForwardGroup(
                     const min_chunk_m: c_int = @min(m_c, tnx.hint8_gemv.max_m);
                     const use_fused_epi = h8l.preRotatedEligible(&aw.o_proj, min_chunk_m, s) and
                         (!h8l.xrotF32Enabled() or h8l.preRotatedDtype(&aw.o_proj, min_chunk_m) == .bfloat16);
-                    const use_batched_epi = use_fused_epi and m_c <= 128;
+                    const use_batched_epi = use_fused_epi and m_c <= 1024;
                     const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, min_chunk_m);
                     const attn_o_blk_cfg: ?tnx.Config = if (groupAttnFuseI8Enabled() and
                         h8l.preRotNaxEligible(&aw.o_proj, m_c, s) and
@@ -10125,7 +10172,7 @@ pub fn trunkVerifyForwardGroup(
                         (idx_q_dt == .bfloat16 or idx_q_dt == .float16 or idx_q_dt == .float32);
 
                     var any_fuse_idx_q = false;
-                    if (fuse_base_ok and m_c <= 128) {
+                    if (fuse_base_ok and m_c <= 1024) {
                         for (0..n_lanes) |k| {
                             const qsa_s = &trunk_slots[k].qsa_layers[li];
                             if ((qsa_s.hist_len + row_len[k] > qsa_budget_lim) and (offsets[k] == qsa_s.hist_len)) {
@@ -10135,7 +10182,7 @@ pub fn trunkVerifyForwardGroup(
                         }
                     }
 
-                    var prep_bat = if (m_c <= 128)
+                    var prep_bat = if (m_c <= 1024)
                         (if (any_fuse_idx_q)
                             try tnx.qwen4.epilogue.attnPrepFromJoinedWithIdxQ(j_all_2d, aw.q_norm, aw.k_norm, aw.idx_q_norm, angles_all, h_count, kv_h, m_c, rope_dims, n_idx, idx_hd, true, c.rms_norm_eps, s)
                         else
@@ -10261,32 +10308,7 @@ pub fn trunkVerifyForwardGroup(
                             }
 
                             const t_qs0 = if (do_rl) model_mod.monoNs() else 0;
-                            const blocks_all = if (n_lanes <= 16) blk_qsa_8: {
-                                const tot_scores_bat = try tnx.qsa.qsaScoreDecodeWithExtraBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[0..n_lanes], ratio, rope_dims, c.rope_theta, c.rms_norm_eps, s);
-                                defer _ = mlx.mlx_array_free(tot_scores_bat);
-                                break :blk_qsa_8 try tnx.qsa.qsaSelectTopBlocksBatch(tot_scores_bat, sel_lanes[0..n_lanes], ratio, block_topk, m_c, s);
-                            } else blk_qsa_16: {
-                                var blk_chunks: [(max_group_lanes + 7) / 8]Array = @splat(.{ .ctx = null });
-                                var n_blk_chunks: usize = 0;
-                                defer for (0..n_blk_chunks) |bi| cmm.freeArr(&blk_chunks[bi]);
-                                var c_start: usize = 0;
-                                while (c_start < n_lanes) : (c_start += 8) {
-                                    const c_end = @min(c_start + 8, n_lanes);
-                                    const chunk_row0 = sel_lanes[c_start].row_off;
-                                    var sel_sub: [8]tnx.qsa.QsaSelectBatchLane = undefined;
-                                    var chunk_m: c_int = 0;
-                                    for (0..c_end - c_start) |bi| {
-                                        sel_sub[bi] = sel_lanes[c_start + bi];
-                                        sel_sub[bi].row_off -= chunk_row0;
-                                        chunk_m += sel_sub[bi].n_q;
-                                    }
-                                    const sc_sub = try tnx.qsa.qsaScoreDecodeWithExtraBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[c_start..c_end], ratio, rope_dims, c.rope_theta, c.rms_norm_eps, s);
-                                    defer _ = mlx.mlx_array_free(sc_sub);
-                                    blk_chunks[n_blk_chunks] = try tnx.qsa.qsaSelectTopBlocksBatch(sc_sub, sel_sub[0 .. c_end - c_start], ratio, block_topk, chunk_m, s);
-                                    n_blk_chunks += 1;
-                                }
-                                break :blk_qsa_16 try concatList(blk_chunks[0..n_blk_chunks], 1, s);
-                            };
+                            const blocks_all = try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes[0..n_lanes], sel_lanes[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
                             defer _ = mlx.mlx_array_free(blocks_all);
                             if (do_rl) {
                                 model_mod.syncArr(blocks_all);
@@ -10294,7 +10316,7 @@ pub fn trunkVerifyForwardGroup(
                             }
 
                             const t_qd0 = if (do_rl) model_mod.monoNs() else 0;
-                            const attn_all = try tnx.qsa.qsaGatherSdpaTreeBatch(prep_bat.q_rope, prep_bat.k_rope, prep_bat.v_t, blocks_all, anc_all, tr_lanes[0..n_lanes], ratio, attn_scale, s);
+                            const attn_all = try attn.qsaGatherSdpaTreeBatchChunked(prep_bat.q_rope, prep_bat.k_rope, prep_bat.v_t, blocks_all, anc_all, tr_lanes[0..n_lanes], ratio, attn_scale, s);
                             defer _ = mlx.mlx_array_free(attn_all);
                             if (do_rl) {
                                 model_mod.syncArr(attn_all);
@@ -10342,7 +10364,7 @@ pub fn trunkVerifyForwardGroup(
                     }
 
                     const can_batched_dense_sdpa = blk_db: {
-                        if (!denseSdpaBatchEnabled() or !qsaVerifyBatchEnabled() or n_lanes < 2 or n_lanes > 16 or !use_batched_epi or
+                        if (!denseSdpaBatchEnabled() or !qsaVerifyBatchEnabled() or n_lanes < 2 or n_lanes > max_group_lanes or !use_batched_epi or
                             prep_bat.q_rope.ctx == null or prep_bat.k_rope.ctx == null or prep_bat.v_t.ctx == null or
                             prep_bat.k_raw.ctx == null or anc_all.ctx == null or ratio != 4)
                         {
@@ -10416,7 +10438,7 @@ pub fn trunkVerifyForwardGroup(
                                 log.info("[qwen4_hint8] engaged batched dense SDPA via qsaGatherSdpaTreeBatch (lanes={d}, m_tot={d}, max_nb={d})\n", .{ n_lanes, m_c, max_nb });
                             }
                             const t_qd0 = if (do_rl) model_mod.monoNs() else 0;
-                            const attn_all = try tnx.qsa.qsaGatherSdpaTreeBatch(prep_bat.q_rope, prep_bat.k_rope, prep_bat.v_t, blocks_all, anc_all, tr_lanes[0..n_lanes], ratio, attn_scale, s);
+                            const attn_all = try attn.qsaGatherSdpaTreeBatchChunked(prep_bat.q_rope, prep_bat.k_rope, prep_bat.v_t, blocks_all, anc_all, tr_lanes[0..n_lanes], ratio, attn_scale, s);
                             defer _ = mlx.mlx_array_free(attn_all);
                             if (do_rl) {
                                 model_mod.syncArr(attn_all);
@@ -12579,12 +12601,13 @@ pub fn draftStepGroup(
     var sms: [max_group_lanes]abi.Array = undefined;
     var trees: [max_group_lanes]TreeSpec = undefined;
     var used_copy: [max_group_lanes]bool = @splat(false);
-    var caps: [max_group_lanes]VerifyCapture = undefined;
+    const caps = try m.allocator.alloc(VerifyCapture, n_lanes);
     var cap_inited: [max_group_lanes]bool = @splat(false);
     defer {
         for (0..n_lanes) |k| {
             if (cap_inited[k]) caps[k].deinit();
         }
+        m.allocator.free(caps);
     }
 
     for (0..n_lanes) |k| {
@@ -13169,7 +13192,7 @@ pub fn draftVerifyGroup(
     var sms: [max_group_lanes]abi.Array = undefined;
     var trees: [max_group_lanes]TreeSpec = undefined;
     var used_copy: [max_group_lanes]bool = @splat(false);
-    var caps: [max_group_lanes]VerifyCapture = undefined;
+    const caps = try m.allocator.alloc(VerifyCapture, n_lanes);
     var cap_inited: [max_group_lanes]bool = @splat(false);
     var logits_arr: [max_group_lanes]Array = @splat(.{ .ctx = null });
     var draft_probs_arr: [max_group_lanes]Array = @splat(.{ .ctx = null });
@@ -13182,6 +13205,7 @@ pub fn draftVerifyGroup(
             cmm.freeArr(&draft_probs_arr[k]);
             cmm.freeArr(&streams[k]);
         }
+        m.allocator.free(caps);
         cmm.freeArr(&dummy_argmax);
     }
 
@@ -13478,6 +13502,8 @@ const LazyGdnLayerHit = struct {
     }
 };
 
+const LazyGdnLayerArray = [max_verify_lin]LazyGdnLayerEntry;
+
 const LazyGdnCommitState = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     active: bool = false,
@@ -13488,20 +13514,26 @@ const LazyGdnCommitState = struct {
     slot_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0),
     mtp_slot_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0),
     prev_path_lens: Array = .{ .ctx = null },
-    layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{}),
+    layers: ?*LazyGdnLayerArray = null, // heap-allocated via std.heap.c_allocator
+};
+
+const DetachedLazyGdnState = struct {
+    pl: Array = .{ .ctx = null },
+    layers: ?*LazyGdnLayerArray = null,
+    n_lin: usize = 0,
 };
 
 var g_lazy_gdn_state: LazyGdnCommitState = .{};
 var g_lazy_gdn_active: std.atomic.Value(bool) = .init(false);
 
-fn detachLazyGdnStateLocked(old_pl: *Array, old_layers: *[max_verify_lin]LazyGdnLayerEntry) usize {
-    const prev_n_lin = g_lazy_gdn_state.n_lin;
-    old_pl.* = g_lazy_gdn_state.prev_path_lens;
+fn detachLazyGdnStateLocked() DetachedLazyGdnState {
+    const out: DetachedLazyGdnState = .{
+        .pl = g_lazy_gdn_state.prev_path_lens,
+        .layers = g_lazy_gdn_state.layers,
+        .n_lin = g_lazy_gdn_state.n_lin,
+    };
     g_lazy_gdn_state.prev_path_lens = .{ .ctx = null };
-    for (0..prev_n_lin) |li_d| {
-        old_layers[li_d] = g_lazy_gdn_state.layers[li_d];
-        g_lazy_gdn_state.layers[li_d] = .{};
-    }
+    g_lazy_gdn_state.layers = null;
     g_lazy_gdn_state.active = false;
     g_lazy_gdn_state.model_ptr = 0;
     g_lazy_gdn_state.bat_epoch = 0;
@@ -13510,34 +13542,35 @@ fn detachLazyGdnStateLocked(old_pl: *Array, old_layers: *[max_verify_lin]LazyGdn
     g_lazy_gdn_state.slot_ptrs = @splat(0);
     g_lazy_gdn_state.mtp_slot_ptrs = @splat(0);
     g_lazy_gdn_active.store(false, .release);
-    return prev_n_lin;
+    return out;
 }
 
-fn freeDetachedLazyGdnState(old_pl: *Array, old_layers: *[max_verify_lin]LazyGdnLayerEntry, n_lin: usize) void {
-    cmm.freeArr(old_pl);
-    for (0..n_lin) |li_f| old_layers[li_f].clearFree();
+fn freeDetachedLazyGdnState(detached: *DetachedLazyGdnState) void {
+    cmm.freeArr(&detached.pl);
+    if (detached.layers) |layers_ptr| {
+        for (0..detached.n_lin) |li_f| layers_ptr[li_f].clearFree();
+        std.heap.c_allocator.destroy(layers_ptr);
+        detached.layers = null;
+    }
+    detached.n_lin = 0;
 }
 
 pub fn clearLazyGdnCommitForModel(model_ptr: usize) void {
     if (!g_lazy_gdn_active.load(.acquire)) return;
-    var old_pl: Array = .{ .ctx = null };
-    var old_layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
-    var old_n: usize = 0;
+    var detached: DetachedLazyGdnState = .{};
     {
         _ = std.c.pthread_mutex_lock(&g_lazy_gdn_state.mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_gdn_state.mu);
         if (g_lazy_gdn_state.active and g_lazy_gdn_state.model_ptr == model_ptr) {
-            old_n = detachLazyGdnStateLocked(&old_pl, &old_layers);
+            detached = detachLazyGdnStateLocked();
         }
     }
-    if (old_n > 0 or old_pl.ctx != null) freeDetachedLazyGdnState(&old_pl, &old_layers, old_n);
+    freeDetachedLazyGdnState(&detached);
 }
 
 fn clearLazyGdnCommitForMtpSlot(slot_ptr: usize) void {
     if (!g_lazy_gdn_active.load(.acquire)) return;
-    var old_pl: Array = .{ .ctx = null };
-    var old_layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
-    var old_n: usize = 0;
+    var detached: DetachedLazyGdnState = .{};
     {
         _ = std.c.pthread_mutex_lock(&g_lazy_gdn_state.mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_gdn_state.mu);
@@ -13550,11 +13583,11 @@ fn clearLazyGdnCommitForMtpSlot(slot_ptr: usize) void {
                 }
             }
             if (matched) {
-                old_n = detachLazyGdnStateLocked(&old_pl, &old_layers);
+                detached = detachLazyGdnStateLocked();
             }
         }
     }
-    if (old_n > 0 or old_pl.ctx != null) freeDetachedLazyGdnState(&old_pl, &old_layers, old_n);
+    freeDetachedLazyGdnState(&detached);
 }
 
 fn tryTakeLazyGdnLayer(
@@ -13568,23 +13601,23 @@ fn tryTakeLazyGdnLayer(
     trunk_slots: []const *model_mod.SlotState,
 ) !?LazyGdnLayerHit {
     if (!g_lazy_gdn_active.load(.acquire)) return null;
-    var old_pl: Array = .{ .ctx = null };
-    var old_layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
-    var old_n: usize = 0;
+    var detached: DetachedLazyGdnState = .{};
     var hit_out: ?LazyGdnLayerHit = null;
     errdefer if (hit_out) |*ho| ho.deinit();
     {
         _ = std.c.pthread_mutex_lock(&g_lazy_gdn_state.mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_gdn_state.mu);
         if (g_lazy_gdn_state.active and g_lazy_gdn_state.model_ptr == model_ptr) {
-            var ok = g_lazy_gdn_state.bat_epoch == bat_epoch and
+            const layers_opt = g_lazy_gdn_state.layers;
+            var ok = layers_opt != null and
+                g_lazy_gdn_state.bat_epoch == bat_epoch and
                 g_lazy_gdn_state.n_lanes == n_lanes and
                 gi < g_lazy_gdn_state.n_lin and
                 g_lazy_gdn_state.prev_path_lens.ctx != null and
-                g_lazy_gdn_state.layers[gi].valid and
-                g_lazy_gdn_state.layers[gi].layer_u32 == layer_u32;
+                layers_opt.?[gi].valid and
+                layers_opt.?[gi].layer_u32 == layer_u32;
             if (ok) {
-                const ent = &g_lazy_gdn_state.layers[gi];
+                const ent = &layers_opt.?[gi];
                 for (0..n_lanes) |lk| {
                     if (@intFromPtr(trunk_slots[lk]) != g_lazy_gdn_state.slot_ptrs[lk] or
                         conv_ins[lk].ctx == null or conv_ins[lk].ctx != ent.conv_ctxs[lk] or
@@ -13596,7 +13629,7 @@ fn tryTakeLazyGdnLayer(
                 }
             }
             if (ok) {
-                const ent = &g_lazy_gdn_state.layers[gi];
+                const ent = &layers_opt.?[gi];
                 var h_val: LazyGdnLayerHit = .{};
                 errdefer h_val.deinit();
                 h_val.prev_ssm_in = try cmm.cloneArr(ent.prev_ssm_in);
@@ -13607,11 +13640,11 @@ fn tryTakeLazyGdnLayer(
                 h_val.prev_path_lens = try cmm.cloneArr(g_lazy_gdn_state.prev_path_lens);
                 hit_out = h_val;
             } else {
-                old_n = detachLazyGdnStateLocked(&old_pl, &old_layers);
+                detached = detachLazyGdnStateLocked();
             }
         }
     }
-    if (old_n > 0 or old_pl.ctx != null) freeDetachedLazyGdnState(&old_pl, &old_layers, old_n);
+    freeDetachedLazyGdnState(&detached);
     return hit_out;
 }
 
@@ -13620,36 +13653,34 @@ fn publishLazyGdnCommit(
     bat_epoch: u64,
     n_lanes: usize,
     n_lin: usize,
-    slot_ptrs: [gdn.max_bat_cache_batch]usize,
-    mtp_slot_ptrs: [gdn.max_bat_cache_batch]usize,
+    slot_ptrs: *const [gdn.max_bat_cache_batch]usize,
+    mtp_slot_ptrs: *const [gdn.max_bat_cache_batch]usize,
     path_lens_arr: *Array,
-    staged: *[max_verify_lin]LazyGdnLayerEntry,
+    staged_ptr: *?*LazyGdnLayerArray,
 ) void {
-    var old_pl: Array = .{ .ctx = null };
-    var old_layers: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
-    var old_n: usize = 0;
+    var detached: DetachedLazyGdnState = .{};
     {
         _ = std.c.pthread_mutex_lock(&g_lazy_gdn_state.mu);
         defer _ = std.c.pthread_mutex_unlock(&g_lazy_gdn_state.mu);
         if (g_lazy_gdn_state.active) {
-            old_n = detachLazyGdnStateLocked(&old_pl, &old_layers);
+            detached = detachLazyGdnStateLocked();
         }
-        g_lazy_gdn_state.model_ptr = model_ptr;
-        g_lazy_gdn_state.bat_epoch = bat_epoch;
-        g_lazy_gdn_state.n_lanes = n_lanes;
-        g_lazy_gdn_state.n_lin = n_lin;
-        g_lazy_gdn_state.slot_ptrs = slot_ptrs;
-        g_lazy_gdn_state.mtp_slot_ptrs = mtp_slot_ptrs;
-        g_lazy_gdn_state.prev_path_lens = path_lens_arr.*;
-        path_lens_arr.* = .{ .ctx = null };
-        for (0..n_lin) |li_p| {
-            g_lazy_gdn_state.layers[li_p] = staged[li_p];
-            staged[li_p] = .{};
+        if (staged_ptr.*) |layers_ptr| {
+            g_lazy_gdn_state.model_ptr = model_ptr;
+            g_lazy_gdn_state.bat_epoch = bat_epoch;
+            g_lazy_gdn_state.n_lanes = n_lanes;
+            g_lazy_gdn_state.n_lin = n_lin;
+            g_lazy_gdn_state.slot_ptrs = slot_ptrs.*;
+            g_lazy_gdn_state.mtp_slot_ptrs = mtp_slot_ptrs.*;
+            g_lazy_gdn_state.prev_path_lens = path_lens_arr.*;
+            path_lens_arr.* = .{ .ctx = null };
+            g_lazy_gdn_state.layers = layers_ptr;
+            staged_ptr.* = null;
+            g_lazy_gdn_state.active = true;
+            g_lazy_gdn_active.store(true, .release);
         }
-        g_lazy_gdn_state.active = true;
-        g_lazy_gdn_active.store(true, .release);
     }
-    if (old_n > 0 or old_pl.ctx != null) freeDetachedLazyGdnState(&old_pl, &old_layers, old_n);
+    freeDetachedLazyGdnState(&detached);
 }
 
 fn invalidateAllBatLayers(sc: *gdn.GdnScratch, layers: []const load_mod.Layer) void {
@@ -13746,15 +13777,28 @@ fn commitGroupGdnBatched(
         conv_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null),
         ssm_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null),
     };
-    var pending_bat: [max_verify_lin]PendingBatEntry = @splat(.{});
+    const pending_bat: ?[]PendingBatEntry = if (fill_bat_cache and lean_commit and !use_lazy_commit)
+        try m.allocator.alloc(PendingBatEntry, max_verify_lin)
+    else
+        null;
     var pending_bat_n: usize = 0;
-    defer for (0..pending_bat_n) |pbi| {
-        cmm.freeArr(&pending_bat[pbi].conv_bat);
-        cmm.freeArr(&pending_bat[pbi].ssm_bat);
+    defer if (pending_bat) |pb_slice| {
+        for (0..pending_bat_n) |pbi| {
+            cmm.freeArr(&pb_slice[pbi].conv_bat);
+            cmm.freeArr(&pb_slice[pbi].ssm_bat);
+        }
+        m.allocator.free(pb_slice);
     };
-    var staged_lazy: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
+    var staged_lazy_ptr: ?*LazyGdnLayerArray = if (use_lazy_commit) blk_sl: {
+        const p = try std.heap.c_allocator.create(LazyGdnLayerArray);
+        p.* = @splat(.{});
+        break :blk_sl p;
+    } else null;
     var staged_lazy_n: usize = 0;
-    defer for (0..staged_lazy_n) |sli| staged_lazy[sli].clearFree();
+    defer if (staged_lazy_ptr) |p| {
+        for (0..staged_lazy_n) |sli| p[sli].clearFree();
+        std.heap.c_allocator.destroy(p);
+    };
     var all_lazy_ok = use_lazy_commit;
 
     var gi: usize = 0;
@@ -13894,8 +13938,9 @@ fn commitGroupGdnBatched(
             }
         }
 
-        if (use_lazy_commit and ctxs_ok and gi < staged_lazy.len) {
-            var ent: LazyGdnLayerEntry = .{
+        if (use_lazy_commit and ctxs_ok and staged_lazy_ptr != null and gi < max_verify_lin) {
+            const ent = &staged_lazy_ptr.?[gi];
+            ent.* = .{
                 .layer_u32 = layer_u32,
                 .valid = true,
                 .conv_ctxs = next_conv_ctxs,
@@ -13907,7 +13952,6 @@ fn commitGroupGdnBatched(
             ent.prev_pv = try cmm.cloneArr(preworks[gi].v);
             ent.prev_pg = try cmm.cloneArr(preworks[gi].gb);
             ent.prev_conv_in = try cmm.cloneArr(conv_inputs[gi]);
-            staged_lazy[gi] = ent;
             staged_lazy_n = gi + 1;
             cmm.freeArr(&next_conv_bat);
             cmm.freeArr(&next_ssm_bat);
@@ -13924,8 +13968,8 @@ fn commitGroupGdnBatched(
         }
 
         if (ctxs_ok) {
-            if (lean_commit and pending_bat_n < pending_bat.len) {
-                pending_bat[pending_bat_n] = .{
+            if (lean_commit and pending_bat != null and pending_bat_n < pending_bat.?.len) {
+                pending_bat.?[pending_bat_n] = .{
                     .layer_u32 = layer_u32,
                     .conv_bat = next_conv_bat,
                     .ssm_bat = next_ssm_bat,
@@ -13962,25 +14006,26 @@ fn commitGroupGdnBatched(
         }
     }
 
-    if (all_lazy_ok and staged_lazy_n == gi and gi > 0 and sc_mut.batEpoch() == bat_epoch_snap) {
+    if (all_lazy_ok and staged_lazy_ptr != null and staged_lazy_n == gi and gi > 0 and sc_mut.batEpoch() == bat_epoch_snap) {
         var slot_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0);
         var mtp_slot_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0);
         for (0..n_lanes) |lk| {
             slot_ptrs[lk] = @intFromPtr(trunk_slots[lk]);
             mtp_slot_ptrs[lk] = @intFromPtr(mtp_slots[lk]);
         }
-        publishLazyGdnCommit(@intFromPtr(m), bat_epoch_snap, n_lanes, gi, slot_ptrs, mtp_slot_ptrs, &pl_arr, &staged_lazy);
+        publishLazyGdnCommit(@intFromPtr(m), bat_epoch_snap, n_lanes, gi, &slot_ptrs, &mtp_slot_ptrs, &pl_arr, &staged_lazy_ptr);
         staged_lazy_n = 0;
     }
 
     if (pending_bat_n > 0) {
+        const pb_slice = pending_bat.?;
         var old_convs: [max_verify_lin]Array = @splat(.{ .ctx = null });
         var old_ssms: [max_verify_lin]Array = @splat(.{ .ctx = null });
         {
             _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
             defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
             for (0..pending_bat_n) |pbi| {
-                const pb = &pending_bat[pbi];
+                const pb = &pb_slice[pbi];
                 const entry = &sc_mut.bat_cache[@intCast(pb.layer_u32)];
                 old_convs[pbi] = entry.conv_bat;
                 old_ssms[pbi] = entry.ssm_bat;
@@ -17759,8 +17804,10 @@ test "mtp: LazyGdnCommitState clears on MtpSlotState.reset and clearLazyGdnCommi
     defer ms0.deinit();
     defer ms1.deinit();
 
-    var staged: [max_verify_lin]LazyGdnLayerEntry = @splat(.{});
-    staged[0] = .{ .layer_u32 = 0, .valid = true };
+    var staged_ptr: ?*LazyGdnLayerArray = try std.heap.c_allocator.create(LazyGdnLayerArray);
+    staged_ptr.?.* = @splat(.{});
+    defer if (staged_ptr) |p| std.heap.c_allocator.destroy(p);
+    staged_ptr.?[0] = .{ .layer_u32 = 0, .valid = true };
     var pl_dummy: Array = .{ .ctx = null };
     var slot_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0);
     var mtp_ptrs: [gdn.max_bat_cache_batch]usize = @splat(0);
@@ -17769,15 +17816,19 @@ test "mtp: LazyGdnCommitState clears on MtpSlotState.reset and clearLazyGdnCommi
     mtp_ptrs[0] = @intFromPtr(&ms0);
     mtp_ptrs[1] = @intFromPtr(&ms1);
 
-    publishLazyGdnCommit(0xCAFE, 7, 2, 1, slot_ptrs, mtp_ptrs, &pl_dummy, &staged);
+    publishLazyGdnCommit(0xCAFE, 7, 2, 1, &slot_ptrs, &mtp_ptrs, &pl_dummy, &staged_ptr);
+    try std.testing.expect(staged_ptr == null);
     try std.testing.expect(g_lazy_gdn_active.load(.acquire));
 
     // Resetting any participating MtpSlotState immediately drops the pending lazy commit.
     ms1.reset();
     try std.testing.expect(!g_lazy_gdn_active.load(.acquire));
 
-    staged[0] = .{ .layer_u32 = 0, .valid = true };
-    publishLazyGdnCommit(0xCAFE, 8, 2, 1, slot_ptrs, mtp_ptrs, &pl_dummy, &staged);
+    staged_ptr = try std.heap.c_allocator.create(LazyGdnLayerArray);
+    staged_ptr.?.* = @splat(.{});
+    staged_ptr.?[0] = .{ .layer_u32 = 0, .valid = true };
+    publishLazyGdnCommit(0xCAFE, 8, 2, 1, &slot_ptrs, &mtp_ptrs, &pl_dummy, &staged_ptr);
+    try std.testing.expect(staged_ptr == null);
     try std.testing.expect(g_lazy_gdn_active.load(.acquire));
     clearLazyGdnCommitForModel(0xBEEF); // different model_ptr -> stays active
     try std.testing.expect(g_lazy_gdn_active.load(.acquire));

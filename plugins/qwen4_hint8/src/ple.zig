@@ -729,7 +729,7 @@ fn forwardWithEmb(
             if (any_prev) {
                 var zero_slot: Array = .{ .ctx = null };
                 defer cmm.freeArr(&zero_slot);
-                var prev_buf: [16]Array = @splat(.{ .ctx = null });
+                var prev_buf: [64]Array = @splat(.{ .ctx = null });
                 if (b_u > prev_buf.len) return error.InvalidBatchSize;
                 for (0..b_u) |bi| {
                     if (states[bi].conv_state.ctx != null) {
@@ -861,7 +861,7 @@ fn forwardWithEmb(
     } else {
         var zero_slot: Array = .{ .ctx = null };
         defer cmm.freeArr(&zero_slot);
-        var prev_buf: [16]Array = @splat(.{ .ctx = null });
+        var prev_buf: [64]Array = @splat(.{ .ctx = null });
         const b_u: usize = @intCast(batch);
         if (b_u > prev_buf.len) return error.InvalidBatchSize;
         for (0..b_u) |bi| {
