@@ -1363,6 +1363,44 @@ fn prefillPrewarmEnabled() bool {
     return if (std.c.getenv("MLX_SERVE_QWEN4_PREWARM_PREFILL")) |v| v[0] == '1' else false;
 }
 
+// Choose the same tile and swizzle as long prefill. M affects the launch
+// grid but isn't a template parameter. A single row tile suffices here.
+pub fn prewarmFinalDn(s: Stream) !void {
+    var start_time: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.c.clock_gettime(.MONOTONIC, &start_time);
+    const fmt = tnx.hint8Format(512) orelse return error.Hint8BlockConfigMissing;
+    const cfg = tnx.blockConfigFor(fmt, 17724, 2048, 512) orelse return error.Hint8BlockConfigMissing;
+    if (cfg.mode != 2 or cfg.split != 1 or cfg.wrow or cfg.fb != 256) return;
+    const m = cfg.bm;
+    const shapes = [_][]const c_int{
+        &.{ m, 512 }, &.{ 2048, 512 }, &.{ 2, m }, &.{ 2, 2048 },
+        &.{ m, 2048 }, &.{524288}, &.{524288}, &.{4096}, &.{1}, &.{m},
+    };
+    const types = [_]mlx.mlx_dtype{ .int8, .int8, .float32, .float32, .int32, .uint32, .int32, .uint32, .uint32, .bfloat16 };
+    var inputs: [shapes.len]Array = @splat(.{ .ctx = null });
+    defer for (&inputs) |*a| cmm.freeArr(a);
+    for (&inputs, shapes, types) |*a, shape, dt| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(a, shape.ptr, @intCast(shape.len), dt, s));
+    }
+    const result = try tnx.gemmI8BlockImpl(inputs[0], inputs[1], inputs[2], inputs[3], cfg, .bfloat16, s, .{
+        .det = .{ .y_acc = inputs[4], .ht_key = inputs[5], .ht_val = inputs[6], .ovf_bloom = inputs[7], .ht_stat = inputs[8] },
+        .gate = inputs[9],
+    });
+    defer _ = mlx.mlx_array_free(result);
+    try mlx.check(mlx.mlx_array_eval(result));
+    if (@import("builtin").is_test) {
+        const ptr = mlx.mlx_array_data_bfloat16(result) orelse return error.Unreadable;
+        for (ptr[0..@intCast(m * 2048)]) |v| try std.testing.expectEqual(@as(u16, 0), v);
+        std.debug.print("FINAL_DN prewarm exact M={d}\n", .{m});
+    } else {
+        var end_time = start_time;
+        _ = std.c.clock_gettime(.MONOTONIC, &end_time);
+        const us = (end_time.sec - start_time.sec) * 1_000_000 + @divTrunc(end_time.nsec - start_time.nsec, 1000);
+        log.info("[FINAL_DN_WARM] M={d} swz={d} us={d}\n", .{ m, cfg.swz, us });
+    }
+}
+
 fn prewarmHint4lUnpack(s: Stream) !void {
     const e: c_int = 256;
     const cases = [_]struct { n: c_int, k: c_int }{
@@ -1411,6 +1449,11 @@ fn prewarmHint4lUnpack(s: Stream) !void {
 pub fn prewarmIfEnabled(s: Stream) void {
     if (!prefillPrewarmEnabled() or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable()) return;
     if (g_moe_prefill_prewarmed.swap(true, .acq_rel)) return;
+    if (std.c.getenv("MLX_SERVE_QWEN4_FINAL_DN")) |v| {
+        if (v[0] == '1') prewarmFinalDn(s) catch |e| {
+            log.warn("[qwen4_hint8] final down prewarm failed: {s}\n", .{@errorName(e)});
+        };
+    }
     tnx.hint8_moe_fused.prewarmPrefillPsos(s) catch |e| {
         log.warn("[qwen4_hint8] MoE prefill prewarm failed: {s}\n", .{@errorName(e)});
     };
@@ -3251,6 +3294,11 @@ fn forwardAtLayer(
     }
 
     // Shared expert (on prefill fuse Stage-1+SwiGLU+H256+quant -> gemmI8Block when HINT8, else swigluQuantHint8 -> gemmI8Block; on decode fuse swigluRotHint8 -> gemvHint8PreRotated).
+    var final_q: Array = .{ .ctx = null };
+    defer cmm.freeArr(&final_q);
+    var final_s: Array = .{ .ctx = null };
+    defer cmm.freeArr(&final_s);
+    var final_cfg: ?tnx.Config = null;
     var s_down = if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
@@ -3276,6 +3324,20 @@ fn forwardAtLayer(
         };
         defer q_sact.deinit();
         const blk_cfg = tnx.blockConfigFor(dn_hw.fmt, m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)) orelse return error.Hint8BlockConfigMissing;
+        // Retain the inputs to the lazy down projection. Its standalone output
+        // stays available for fallback but is never evaluated on the fused path.
+        if (m >= 16384 and m <= 32768 and mw.routed == .hint4l and defer_mode == .none and
+            k == 2048 and inter == 512 and dn_hw.cols == 512 and dn_hw.rows == 2048 and
+            blk_cfg.mode == 2 and !blk_cfg.wrow and blk_cfg.split == 1 and blk_cfg.fb == 256 and
+            !moeSharedStreamEnabled() and moeS2FuseSharedEnabled() and !hessian.isActive() and
+            (if (std.c.getenv("MLX_SERVE_QWEN4_FINAL_DN")) |v| v[0] == '1' else false))
+        {
+            final_q = mlx.mlx_array_new();
+            final_s = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&final_q, q_sact.q));
+            try mlx.check(mlx.mlx_array_set(&final_s, q_sact.s));
+            final_cfg = blk_cfg;
+        }
         break :blk_sf try tnx.gemmI8Block(q_sact.q, dn_hw.q, q_sact.s, dn_hw.s, blk_cfg, out_dt, sh_s);
     } else if (x_2d.ctx != null and m <= tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
@@ -3406,7 +3468,8 @@ fn forwardAtLayer(
         .hint4l => |*h4| !h4_pairm and ((h4.cache != null and m >= h4lI8CacheMinM()) or (min_unpack_m > 0 and (!h4lDirectNaxEnabled() or m >= min_unpack_m))),
         else => false,
     };
-    const want_det5_defer = defer_mode == .det5 and can_det5_routed and tnx.hint8_moe_fused.isDet5Active() and
+    const final_dn = final_cfg != null and mlx.mlx_array_ndim(sg_raw) == 1 and mlx.mlx_array_dtype(sg_raw) == .bfloat16;
+    const want_det5_defer = (defer_mode == .det5 or final_dn) and can_det5_routed and tnx.hint8_moe_fused.isDet5Active() and
         use_fused_add_shared and out_dt == .bfloat16 and mlx.mlx_array_dtype(s_down) == .bfloat16 and
         m > moeDecodeMaxM() and @rem(inter, 256) == 0 and @rem(k, 256) == 0;
     const s2_fuse_shared = !want_det5_defer and moeS2FuseSharedEnabled() and (can_det5_routed or h4_pairm);
@@ -3452,6 +3515,17 @@ fn forwardAtLayer(
     defer cmm.freeArr(&routed_out);
 
     if (det5_defer.y_acc.ctx != null) {
+        if (final_dn) {
+            const dn_hw = &mw.shared_down.hint8;
+            const fused_dn = try tnx.gemmI8BlockImpl(final_q, dn_hw.q, final_s, dn_hw.s, final_cfg.?, out_dt, s, .{ .det = det5_defer, .gate = sg_for_fuse });
+            defer _ = mlx.mlx_array_free(fused_dn);
+            var final_view = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(final_view);
+            try mlx.check(mlx.mlx_reshape(&final_view, fused_dn, &[_]c_int{ b, seq, k }, 3, s));
+            log.info("[FINAL_DN] M={d} K=512 N=2048\n", .{m});
+            det5_defer.deinit();
+            return .{ .merged = final_view };
+        }
         const d5_out = det5_defer;
         det5_defer = .{};
         const s_out = s_down;
