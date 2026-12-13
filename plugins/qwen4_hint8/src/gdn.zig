@@ -545,17 +545,31 @@ pub const W1PersistLayer = struct {
     row_entry_conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
     row_entry_ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
 
+    pub fn initInPlace(self: *W1PersistLayer) void {
+        self.has_data = false;
+        self.cap = 0;
+        self.n_live = 0;
+        self.conv_bat = .{ .ctx = null };
+        self.ssm_bat = .{ .ctx = null };
+        @memset(&self.row_alive, false);
+        @memset(&self.row_cache_keys, 0);
+        @memset(&self.row_slot_ids, w1_no_slot_id);
+        @memset(&self.row_caches, null);
+        @memset(&self.row_entry_conv_ctxs, null);
+        @memset(&self.row_entry_ssm_ctxs, null);
+    }
+
     fn detachArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array } {
         const out_c = self.conv_bat;
         const out_s = self.ssm_bat;
-        self.* = .{};
+        self.initInPlace();
         return .{ .conv = out_c, .ssm = out_s };
     }
 
     pub fn deinit(self: *W1PersistLayer) void {
         cmm.freeArr(&self.conv_bat);
         cmm.freeArr(&self.ssm_bat);
-        self.* = .{};
+        self.initInPlace();
     }
 };
 
@@ -888,13 +902,22 @@ pub const BatchStateLayerCache = struct {
     conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
     ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
 
+    pub fn initInPlace(self: *BatchStateLayerCache) void {
+        self.conv_bat = .{ .ctx = null };
+        self.ssm_bat = .{ .ctx = null };
+        self.conv_b = 0;
+        self.ssm_b = 0;
+        @memset(&self.conv_ctxs, null);
+        @memset(&self.ssm_ctxs, null);
+    }
+
     pub fn deinit(self: *BatchStateLayerCache) void {
         cmm.freeArr(&self.conv_bat);
         cmm.freeArr(&self.ssm_bat);
         self.conv_b = 0;
         self.ssm_b = 0;
-        self.conv_ctxs = @splat(null);
-        self.ssm_ctxs = @splat(null);
+        @memset(&self.conv_ctxs, null);
+        @memset(&self.ssm_ctxs, null);
     }
 };
 
@@ -913,10 +936,9 @@ pub const GdnScratch = struct {
     /// Monotonic invalidation epoch (bumped under `bat_mu` by every invalidation).
     bat_epoch: std.atomic.Value(u64) = .init(0),
     /// Lazily allocated persistent `W=1` batched GDN state pool (`MLX_SERVE_QWEN4_W1_GDN_PERSIST=1`).
-    w1_persist: ?*W1PersistGdnPool = null,
+    w1_persist: std.atomic.Value(?*W1PersistGdnPool) = .init(null),
 
     pub fn ensureBatCache(self: *GdnScratch) !*BatCacheArray {
-        if (self.bat_cache) |bc| return bc;
         _ = std.c.pthread_mutex_lock(&self.bat_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
         return self.ensureBatCacheLocked();
@@ -925,41 +947,49 @@ pub const GdnScratch = struct {
     pub fn ensureBatCacheLocked(self: *GdnScratch) !*BatCacheArray {
         if (self.bat_cache) |bc| return bc;
         const p = try std.heap.c_allocator.create(BatCacheArray);
-        p.* = @splat(.{});
+        for (p) |*e| e.initInPlace();
         self.bat_cache = p;
         return p;
     }
 
     pub fn hasActiveW1Persist(self: *const GdnScratch) bool {
-        if (self.w1_persist) |p| return p.active.load(.acquire);
+        if (self.w1_persist.load(.acquire)) |p| return p.active.load(.acquire);
         return false;
     }
 
+    pub fn w1PersistEpoch(self: *const GdnScratch) u64 {
+        if (self.w1_persist.load(.acquire)) |p| return p.epoch();
+        return 0;
+    }
+
     pub fn ensureW1Persist(self: *GdnScratch) !*W1PersistGdnPool {
-        if (self.w1_persist) |p| return p;
+        if (self.w1_persist.load(.acquire)) |p| return p;
         _ = std.c.pthread_mutex_lock(&self.bat_mu);
         defer _ = std.c.pthread_mutex_unlock(&self.bat_mu);
-        if (self.w1_persist) |p| return p;
+        if (self.w1_persist.load(.monotonic)) |p| return p;
         const p = try std.heap.c_allocator.create(W1PersistGdnPool);
-        p.* = .{};
-        self.w1_persist = p;
+        p.mu = std.c.PTHREAD_MUTEX_INITIALIZER;
+        p.active = .init(false);
+        p.persist_epoch = .init(0);
+        for (&p.layers) |*ly| ly.initInPlace();
+        self.w1_persist.store(p, .release);
         return p;
     }
 
     pub fn tombstoneW1Slot(self: *GdnScratch, slot_id: u32) void {
-        if (self.w1_persist) |p| p.tombstoneSlot(slot_id);
+        if (self.w1_persist.load(.acquire)) |p| p.tombstoneSlot(slot_id);
     }
 
     pub fn tombstoneW1Handle(self: *GdnScratch, cache: abi.Handle) void {
-        if (self.w1_persist) |p| p.tombstoneHandle(cache);
+        if (self.w1_persist.load(.acquire)) |p| p.tombstoneHandle(cache);
     }
 
     pub fn flushW1Slot(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, slot_id: u32, s: Stream) !void {
-        if (self.w1_persist) |p| try p.flushSlotOrHandle(self, cache_ops, cache, slot_id, s);
+        if (self.w1_persist.load(.acquire)) |p| try p.flushSlotOrHandle(self, cache_ops, cache, slot_id, s);
     }
 
     pub fn flushW1HandleIfBound(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, s: Stream) !void {
-        if (self.w1_persist) |p| try p.flushSlotOrHandle(self, cache_ops, cache, w1_no_slot_id, s);
+        if (self.w1_persist.load(.acquire)) |p| try p.flushSlotOrHandle(self, cache_ops, cache, w1_no_slot_id, s);
     }
 
     /// Current invalidation epoch; snapshot before reading slot state handles for a cache fill.
@@ -985,8 +1015,8 @@ pub const GdnScratch = struct {
                     entry.ssm_bat = .{ .ctx = null };
                     entry.conv_b = 0;
                     entry.ssm_b = 0;
-                    entry.conv_ctxs = @splat(null);
-                    entry.ssm_ctxs = @splat(null);
+                    @memset(&entry.conv_ctxs, null);
+                    @memset(&entry.ssm_ctxs, null);
                 }
             }
         }
@@ -1012,8 +1042,8 @@ pub const GdnScratch = struct {
             entry.ssm_bat = .{ .ctx = null };
             entry.conv_b = 0;
             entry.ssm_b = 0;
-            entry.conv_ctxs = @splat(null);
-            entry.ssm_ctxs = @splat(null);
+            @memset(&entry.conv_ctxs, null);
+            @memset(&entry.ssm_ctxs, null);
         }
         cmm.freeArr(&old_conv);
         cmm.freeArr(&old_ssm);
@@ -1029,8 +1059,7 @@ pub const GdnScratch = struct {
         _ = std.c.pthread_mutex_lock(&self.bat_mu);
         const bcp = self.bat_cache;
         self.bat_cache = null;
-        const w1p = self.w1_persist;
-        self.w1_persist = null;
+        const w1p = self.w1_persist.swap(null, .acq_rel);
         _ = std.c.pthread_mutex_unlock(&self.bat_mu);
         if (bcp) |bc| {
             for (bc) |*entry| entry.deinit();
@@ -1541,7 +1570,7 @@ fn gdnDecodeBatchSingleDispatchI8(
         break :blk_ks ks_sq;
     };
 
-    const gt: mlx.mlx_dtype = if (dt == .bfloat16) st_dt else dt;
+    const gt: mlx.mlx_dtype = .float32;
     const kern = try getW1DecodeI8Kernel();
     const eps_bits: u32 = @bitCast(eps);
     const key = W1DecodeI8CfgKey{
@@ -2938,7 +2967,7 @@ pub fn forwardWithPreQuant(
     }
 
     // Decode K1 fused prework + recurrence (with sigmoid gdnNormGateFused epilogue).
-    if (batch == 1 and seq_len == 1) {
+    if (batch == 1 and seq_len == 1 and c.ssm_state_f32) {
         var qkv_s = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qkv_s);
         try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, pre_qkv_off }, 3, &[_]c_int{ 1, 1, pre_qkv_off + conv_dim }, 3, &st3, 3, s));
@@ -3133,7 +3162,7 @@ pub fn forwardWithPreQuant(
             .seq = seq_len,
             .batch = batch,
             .gate = true,
-            .g_dtype = state_dt,
+            .g_dtype = .float32,
         })) |pre| {
             q_scaled = pre.q;
             k_scaled = pre.k;
@@ -3204,7 +3233,7 @@ pub fn forwardWithPreQuant(
             try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, sc.q_scale, s));
             try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, sc.k_scale, s));
 
-            g = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+            g = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, .float32, s);
             try mlx.check(mlx.mlx_sigmoid(&beta, b_s, s));
         }
 
@@ -3431,7 +3460,7 @@ pub fn forwardRecurrenceFromPreProj(
         try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
     }
 
-    if (seq_len == 1) {
+    if (seq_len == 1 and c.ssm_state_f32) {
         var qkv_s = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qkv_s);
         try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, pre_qkv_off }, 3, &[_]c_int{ 1, 1, pre_qkv_off + conv_dim }, 3, &st3, 3, s));
@@ -3580,7 +3609,7 @@ pub fn forwardRecurrenceFromPreProj(
             .seq = seq_len,
             .batch = batch,
             .gate = true,
-            .g_dtype = state_dt,
+            .g_dtype = .float32,
         })) |pre| {
             q_scaled = pre.q;
             k_scaled = pre.k;
@@ -3651,7 +3680,7 @@ pub fn forwardRecurrenceFromPreProj(
             try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, sc.q_scale, s));
             try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, sc.k_scale, s));
 
-            g_arr = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+            g_arr = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, .float32, s);
             try mlx.check(mlx.mlx_sigmoid(&beta_arr, b_s, s));
         }
 

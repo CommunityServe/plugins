@@ -23,6 +23,7 @@ const ple_table = @import("ple_table.zig");
 const hessian = @import("hessian.zig");
 const load_mod = @import("load.zig");
 const mtp_mod = @import("mtp.zig");
+const draft_overlap = @import("draft_overlap.zig");
 const dflash2_mod = @import("dflash2.zig");
 const wide_reserve = @import("wide_reserve.zig");
 const round_writes = @import("round_writes.zig");
@@ -1685,6 +1686,7 @@ pub fn forwardPrefillGroup(
                     prev.deinit();
                     ms.open_verify = null;
                 }
+                draft_overlap.drop(&ms.pre_draft);
             }
         }
         slots[k].round_writes.flushNext();
@@ -3953,7 +3955,7 @@ pub fn gdnFromPreProj(
         return try h8l.matmulWithPreRotated(d1.x_rot, &gw.out_proj, 1, seq_len, out_dt, s);
     }
 
-    if (seq_len == 1) {
+    if (seq_len == 1 and c.ssm_state_f32) {
         var qkv_s = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qkv_s);
         try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, conv_dim }, 3, &st3, 3, s));
@@ -4033,7 +4035,7 @@ pub fn gdnFromPreProj(
         .seq = seq_len,
         .batch = 1,
         .gate = true,
-        .g_dtype = state_dt,
+        .g_dtype = .float32,
     })) |pre| {
         q_scaled = pre.q;
         k_scaled = pre.k;
@@ -4102,7 +4104,7 @@ pub fn gdnFromPreProj(
         try mlx.check(mlx.mlx_multiply(&q_scaled, q_norm, sc.q_scale, s));
         try mlx.check(mlx.mlx_multiply(&k_scaled, k_norm, sc.k_scale, s));
 
-        g_arr = try computeGdnGateLocal(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+        g_arr = try computeGdnGateLocal(gw.a_log, a_s, gw.dt_bias, .float32, s);
         beta = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_sigmoid(&beta, b_s, s));
     }
@@ -5691,6 +5693,235 @@ pub fn runWave13BatchPrefillParity(allocator: std.mem.Allocator, s: Stream) !voi
             try helper.assertClose(solo_caches[k].ssm, bat1_caches[k].ssm, 0.05, s);
             try helper.assertClose(solo_caches[k].k, bat1_caches[k].k, 0.05, s);
             try helper.assertClose(solo_caches[k].v, bat1_caches[k].v, 0.05, s);
+        }
+    }
+
+    // Continuation (`offset > 0` after chunk 0) with mixed `seq_len == 1` `.decode` row,
+    // verified under both FP32 (`ssm_state_f32 = true`) and BF16 (`ssm_state_f32 = false`) SSM states.
+    for ([_]bool{ true, false }, 0..) |st_f32, mi| {
+        var cfg_m = cfg;
+        cfg_m.ssm_state_f32 = st_f32;
+        const exp_ssm_dt: mlx.mlx_dtype = if (st_f32) .float32 else .bfloat16;
+
+        var mdl_m: load_mod.LoadedModel = .{
+            .allocator = allocator,
+            .config = &cfg_m,
+            .s = s,
+            .embed_w = try cmm.cloneArr(embed_w),
+            .lm_head = .{ .bf16 = try cmm.cloneArr(lm_w) },
+            .layers = &mdl_layers,
+            .mixer = mix_hc,
+            .ones_hidden = try cmm.cloneArr(ones_h),
+            .ple_hash = mdl.ple_hash,
+            .ple_table = mdl.ple_table,
+        };
+        defer {
+            cmm.freeArr(&mdl_m.embed_w);
+            mdl_m.lm_head.deinit();
+            cmm.freeArr(&mdl_m.ones_hidden);
+            mdl_m.gdn_scratch.deinit();
+        }
+        try gdn.ensureScratch(&cfg_m, &mdl_m.gdn_scratch, s);
+        syncArrs(&.{ mdl_m.gdn_scratch.eps_arr, mdl_m.gdn_scratch.ssm_zero_init });
+
+        const nl_c: usize = 3;
+        const chunk0_lens = [3]u32{ 32, 48, 16 };
+        const chunk1_lens = [3]u32{ 16, 1, 24 };
+        const chunk1_modes = [3]abi.Mode{ .prefill, .decode, .prefill };
+        const want_hid0 = [3]bool{ false, true, false };
+        const want_hid1 = [3]bool{ true, true, false };
+        const log_mode0 = [3]abi.Logits{ .last_row, .last_row, .last_row };
+        const log_mode1 = [3]abi.Logits{ .last_row, .last_row, .last_row };
+
+        var tok0_bufs: [3][]u32 = @splat(&.{});
+        defer for (&tok0_bufs) |tb| {
+            if (tb.len > 0) allocator.free(tb);
+        };
+        var tok1_bufs: [3][]u32 = @splat(&.{});
+        defer for (&tok1_bufs) |tb| {
+            if (tb.len > 0) allocator.free(tb);
+        };
+        for (0..nl_c) |k| {
+            tok0_bufs[k] = try allocator.alloc(u32, chunk0_lens[k]);
+            for (tok0_bufs[k], 0..) |*tk, ti| {
+                tk.* = @intCast((mi * 173 + k * 41 + ti * 11 + 5) % @as(usize, @intCast(vocab)));
+            }
+            tok1_bufs[k] = try allocator.alloc(u32, chunk1_lens[k]);
+            for (tok1_bufs[k], 0..) |*tk, ti| {
+                tk.* = @intCast((mi * 197 + k * 53 + ti * 13 + 9) % @as(usize, @intCast(vocab)));
+            }
+        }
+
+        var solo_c: [3]MockCache = @splat(.{});
+        defer for (&solo_c) |*mc| mc.deinit();
+        var bat1_c: [3]MockCache = @splat(.{});
+        defer for (&bat1_c) |*mc| mc.deinit();
+        var bat2_c: [3]MockCache = @splat(.{});
+        defer for (&bat2_c) |*mc| mc.deinit();
+
+        var solo_s: [3]SlotState = undefined;
+        var bat1_s: [3]SlotState = undefined;
+        var bat2_s: [3]SlotState = undefined;
+        var init_c: usize = 0;
+        defer for (0..init_c) |k| {
+            solo_s[k].deinit();
+            bat1_s[k].deinit();
+            bat2_s[k].deinit();
+        };
+        for (0..nl_c) |k| {
+            solo_s[k] = try SlotState.init(allocator, mdl_m.layers.len);
+            bat1_s[k] = try SlotState.init(allocator, mdl_m.layers.len);
+            bat2_s[k] = try SlotState.init(allocator, mdl_m.layers.len);
+            init_c = k + 1;
+        }
+
+        var solo_o: [3]abi.ForwardOut = @splat(.{});
+        defer for (&solo_o) |*o| helper.freeOut(o);
+        var bat1_o: [3]abi.ForwardOut = @splat(.{});
+        defer for (&bat1_o) |*o| helper.freeOut(o);
+        var bat2_o: [3]abi.ForwardOut = @splat(.{});
+        defer for (&bat2_o) |*o| helper.freeOut(o);
+
+        const pos0_z: [3]u32 = @splat(0);
+        const pos1_off: [3]u32 = chunk0_lens;
+        const sids_s: [3]u32 = .{ 40, 41, 42 };
+        const sids_b1: [3]u32 = .{ 50, 51, 52 };
+        const sids_b2: [3]u32 = .{ 60, 61, 62 };
+        var solo_h: [3]abi.Handle = undefined;
+        var bat1_h: [3]abi.Handle = undefined;
+        var bat2_h: [3]abi.Handle = undefined;
+        var fs_b1: [3]abi.Forward = undefined;
+        var fs_b2: [3]abi.Forward = undefined;
+        var bat1_p: [3]*SlotState = undefined;
+        var bat2_p: [3]*SlotState = undefined;
+        const mtp_n: [3]?*mtp_mod.MtpSlotState = @splat(null);
+
+        // Chunk 0 (offset = 0).
+        for (0..nl_c) |k| {
+            solo_h[k] = &solo_c[k];
+            bat1_h[k] = &bat1_c[k];
+            bat2_h[k] = &bat2_c[k];
+            bat1_p[k] = &bat1_s[k];
+            bat2_p[k] = &bat2_s[k];
+
+            const f_s0: abi.Forward = .{
+                .mode = .prefill,
+                .rows = chunk0_lens[k],
+                .tokens = .of(tok0_bufs[k]),
+                .positions = .of(pos0_z[k .. k + 1]),
+                .slots = .of(sids_s[k .. k + 1]),
+                .caches = .of(solo_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode0[k],
+                .want_hidden = want_hid0[k],
+            };
+            try forward(&mdl_m, &solo_s[k], null, &f_s0, &solo_o[k]);
+
+            fs_b1[k] = .{
+                .mode = .prefill,
+                .rows = chunk0_lens[k],
+                .tokens = .of(tok0_bufs[k]),
+                .positions = .of(pos0_z[k .. k + 1]),
+                .slots = .of(sids_b1[k .. k + 1]),
+                .caches = .of(bat1_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode0[k],
+                .want_hidden = want_hid0[k],
+            };
+            fs_b2[k] = .{
+                .mode = .prefill,
+                .rows = chunk0_lens[k],
+                .tokens = .of(tok0_bufs[k]),
+                .positions = .of(pos0_z[k .. k + 1]),
+                .slots = .of(sids_b2[k .. k + 1]),
+                .caches = .of(bat2_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode0[k],
+                .want_hidden = want_hid0[k],
+            };
+        }
+
+        try forwardPrefillGroup(&mdl_m, &bat1_p, &mtp_n, &fs_b1, &bat1_o);
+        try forwardPrefillGroup(&mdl_m, &bat2_p, &mtp_n, &fs_b2, &bat2_o);
+
+        for (0..nl_c) |k| {
+            if (mlx.mlx_array_dtype(bat1_c[k].ssm) != exp_ssm_dt) return error.BatchPrefillParityMismatch;
+            try helper.assertBitEqual(.{ .ctx = bat1_o[k].logits.ctx }, .{ .ctx = bat2_o[k].logits.ctx }, s);
+            try helper.assertBitEqual(.{ .ctx = bat1_o[k].hidden.ctx }, .{ .ctx = bat2_o[k].hidden.ctx }, s);
+            try helper.assertBitEqual(bat1_c[k].conv, bat2_c[k].conv, s);
+            try helper.assertBitEqual(bat1_c[k].ssm, bat2_c[k].ssm, s);
+            try helper.assertBitEqual(bat1_c[k].k, bat2_c[k].k, s);
+            try helper.assertBitEqual(bat1_c[k].v, bat2_c[k].v, s);
+
+            try helper.assertClose(.{ .ctx = solo_o[k].logits.ctx }, .{ .ctx = bat1_o[k].logits.ctx }, 0.05, s);
+            try helper.assertClose(.{ .ctx = solo_o[k].hidden.ctx }, .{ .ctx = bat1_o[k].hidden.ctx }, 0.05, s);
+            try helper.assertClose(solo_c[k].conv, bat1_c[k].conv, 0.05, s);
+            try helper.assertClose(solo_c[k].ssm, bat1_c[k].ssm, 0.05, s);
+            try helper.assertClose(solo_c[k].k, bat1_c[k].k, 0.05, s);
+            try helper.assertClose(solo_c[k].v, bat1_c[k].v, 0.05, s);
+
+            helper.freeOut(&solo_o[k]);
+            helper.freeOut(&bat1_o[k]);
+            helper.freeOut(&bat2_o[k]);
+        }
+
+        // Chunk 1 (continuation `offset > 0` with mixed `seq_len == 1` `.decode` row on lane 1).
+        for (0..nl_c) |k| {
+            const f_s1: abi.Forward = .{
+                .mode = chunk1_modes[k],
+                .rows = chunk1_lens[k],
+                .tokens = .of(tok1_bufs[k]),
+                .positions = .of(pos1_off[k .. k + 1]),
+                .slots = .of(sids_s[k .. k + 1]),
+                .caches = .of(solo_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode1[k],
+                .want_hidden = want_hid1[k],
+            };
+            try forward(&mdl_m, &solo_s[k], null, &f_s1, &solo_o[k]);
+
+            fs_b1[k] = .{
+                .mode = chunk1_modes[k],
+                .rows = chunk1_lens[k],
+                .tokens = .of(tok1_bufs[k]),
+                .positions = .of(pos1_off[k .. k + 1]),
+                .slots = .of(sids_b1[k .. k + 1]),
+                .caches = .of(bat1_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode1[k],
+                .want_hidden = want_hid1[k],
+            };
+            fs_b2[k] = .{
+                .mode = chunk1_modes[k],
+                .rows = chunk1_lens[k],
+                .tokens = .of(tok1_bufs[k]),
+                .positions = .of(pos1_off[k .. k + 1]),
+                .slots = .of(sids_b2[k .. k + 1]),
+                .caches = .of(bat2_h[k .. k + 1]),
+                .cache_ops = &MockCache.ops,
+                .logits = log_mode1[k],
+                .want_hidden = want_hid1[k],
+            };
+        }
+
+        try forwardPrefillGroup(&mdl_m, &bat1_p, &mtp_n, &fs_b1, &bat1_o);
+        try forwardPrefillGroup(&mdl_m, &bat2_p, &mtp_n, &fs_b2, &bat2_o);
+
+        for (0..nl_c) |k| {
+            if (mlx.mlx_array_dtype(bat1_c[k].ssm) != exp_ssm_dt) return error.BatchPrefillParityMismatch;
+            try helper.assertBitEqual(.{ .ctx = bat1_o[k].logits.ctx }, .{ .ctx = bat2_o[k].logits.ctx }, s);
+            try helper.assertBitEqual(.{ .ctx = bat1_o[k].hidden.ctx }, .{ .ctx = bat2_o[k].hidden.ctx }, s);
+            try helper.assertBitEqual(bat1_c[k].conv, bat2_c[k].conv, s);
+            try helper.assertBitEqual(bat1_c[k].ssm, bat2_c[k].ssm, s);
+            try helper.assertBitEqual(bat1_c[k].k, bat2_c[k].k, s);
+            try helper.assertBitEqual(bat1_c[k].v, bat2_c[k].v, s);
+
+            try helper.assertClose(.{ .ctx = solo_o[k].logits.ctx }, .{ .ctx = bat1_o[k].logits.ctx }, 0.05, s);
+            try helper.assertClose(.{ .ctx = solo_o[k].hidden.ctx }, .{ .ctx = bat1_o[k].hidden.ctx }, 0.05, s);
+            try helper.assertClose(solo_c[k].conv, bat1_c[k].conv, 0.05, s);
+            try helper.assertClose(solo_c[k].ssm, bat1_c[k].ssm, 0.05, s);
+            try helper.assertClose(solo_c[k].k, bat1_c[k].k, 0.05, s);
+            try helper.assertClose(solo_c[k].v, bat1_c[k].v, 0.05, s);
         }
     }
 }

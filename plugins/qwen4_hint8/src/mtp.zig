@@ -5450,7 +5450,7 @@ fn gdnVerifyLayer(
     defer for (&node_ssms) |*a| cmm.freeArr(a);
     defer for (&node_ys) |*a| cmm.freeArr(a);
 
-    const g_gate_all = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, state_dt, s);
+    const g_gate_all = try computeGdnGate(gw.a_log, a_s, gw.dt_bias, .float32, s);
     defer _ = mlx.mlx_array_free(g_gate_all);
     var beta_all = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(beta_all);
@@ -9033,9 +9033,9 @@ pub fn trunkVerifyForwardGroup(
     const st3 = [_]c_int{ 1, 1, 1 };
     var verify_repacked = false;
     if (m.gdn_scratch.hasActiveW1Persist()) {
-        const w1_ep_before = if (m.gdn_scratch.w1_persist) |p| p.epoch() else 0;
+        const w1_ep_before = m.gdn_scratch.w1PersistEpoch();
         for (0..n_lanes) |k_w1| try m.gdn_scratch.flushW1HandleIfBound(cache_ops, caches[k_w1], s);
-        const w1_ep_after = if (m.gdn_scratch.w1_persist) |p| p.epoch() else 0;
+        const w1_ep_after = m.gdn_scratch.w1PersistEpoch();
         if (w1_ep_after != w1_ep_before) verify_repacked = true;
     }
 
@@ -13098,7 +13098,7 @@ pub fn draftStepGroup(
             }
         }
         const w1_pre_active = m.gdn_scratch.hasActiveW1Persist();
-        const w1_ep_before: u64 = if (m.gdn_scratch.w1_persist) |wp| wp.epoch() else 0;
+        const w1_ep_before: u64 = m.gdn_scratch.w1PersistEpoch();
         var tok_buf: [max_group_lanes]u32 = undefined;
         var pos_buf: [max_group_lanes]u32 = undefined;
         var cache_buf: [max_group_lanes]abi.Handle = undefined;
@@ -13170,7 +13170,7 @@ pub fn draftStepGroup(
         if (planner_on) {
             const elapsed_ns = mtpProfNowNs() -| t0;
             const round_ms: f32 = @as(f32, @floatFromInt(elapsed_ns)) / 1e6;
-            const w1_ep_after: u64 = if (m.gdn_scratch.w1_persist) |wp| wp.epoch() else 0;
+            const w1_ep_after: u64 = m.gdn_scratch.w1PersistEpoch();
             const did_repack_w1 = any_persist_bound_w1 or
                 (!w1_pre_active and m.gdn_scratch.hasActiveW1Persist()) or
                 (w1_ep_after != w1_ep_before);
@@ -13811,7 +13811,7 @@ pub fn draftVerifyGroup(
             }
         }
         const w1_pre_active = m.gdn_scratch.hasActiveW1Persist();
-        const w1_ep_before: u64 = if (m.gdn_scratch.w1_persist) |wp| wp.epoch() else 0;
+        const w1_ep_before: u64 = m.gdn_scratch.w1PersistEpoch();
         var tok_buf: [max_group_lanes]u32 = undefined;
         var pos_buf: [max_group_lanes]u32 = undefined;
         var cache_buf: [max_group_lanes]abi.Handle = undefined;
@@ -13865,7 +13865,7 @@ pub fn draftVerifyGroup(
             }
             built_logits[k] = lf32;
         }
-        const w1_ep_after: u64 = if (m.gdn_scratch.w1_persist) |wp| wp.epoch() else 0;
+        const w1_ep_after: u64 = m.gdn_scratch.w1PersistEpoch();
         const did_repack_w1 = any_persist_bound_w1 or
             (!w1_pre_active and m.gdn_scratch.hasActiveW1Persist()) or
             (w1_ep_after != w1_ep_before);

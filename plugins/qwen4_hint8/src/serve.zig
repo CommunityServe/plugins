@@ -554,8 +554,11 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         if (fk.cache_ops.? != cache_ops0) return forwardGroupSerial(mp, fs, outs, nu);
         if (fk.slots.len == 0) return forwardGroupSerial(mp, fs, outs, nu);
         const sid_k = fk.slots.slice()[0];
+        const cache_k = fk.caches.slice()[0];
         for (0..k) |j| {
-            if (fs[j].slots.slice()[0] == sid_k) return forwardGroupSerial(mp, fs, outs, nu);
+            if (fs[j].slots.slice()[0] == sid_k or fs[j].caches.slice()[0] == cache_k) {
+                return forwardGroupSerial(mp, fs, outs, nu);
+            }
         }
     }
     sv.maybeRaiseWarmPoolCap(nu);
