@@ -16601,7 +16601,7 @@ fn runOverlapParity(st: Stream, n_taps: usize) !void {
         t1: u32 = 3,
         pos: u32 = 96,
     };
-    var arms: [2]Arm = undefined;
+    var arms: [3]Arm = undefined; // [2]: the tap-forms experiment's own slot
     var built: usize = 0;
     defer for (arms[0..built]) |*a| {
         a.mtp.deinit();
@@ -16610,7 +16610,7 @@ fn runOverlapParity(st: Stream, n_taps: usize) !void {
     };
     const seed_cap = try mtp_test_c.makeBf16(0x7B90, &[_]c_int{ 1, 64, hidden_g }, 0.5, st);
     defer _ = mlx.mlx_array_free(seed_cap);
-    for (0..2) |ai| {
+    for (0..3) |ai| {
         _ = dflash2_mod.setOverlapOverrideForTest(if (ai == 1) 2 else 1);
         arms[ai] = .{
             .slot = try model_mod.SlotState.init(alloc, 2),
@@ -16637,6 +16637,7 @@ fn runOverlapParity(st: Stream, n_taps: usize) !void {
         a.mtp.last_pos = 95;
     }
     try mlx.check(mlx.mlx_synchronize(st));
+    try overlapTapForms(&mdl, &arms[2].slot, &arms[2].cache, mask, n_taps, st);
 
     const rounds: usize = 400;
     const kept0 = draft_overlap.g_kept.load(.monotonic);
@@ -16705,7 +16706,8 @@ fn runOverlapParity(st: Stream, n_taps: usize) !void {
             const wk = walks[0];
             const seq = isSequentialPrefix(wk.path[0..wk.path_len]);
             const form: []const u8 = if (seq and wk.path_len == trees[0].len) "whole tap" else if (seq) "prefix view" else "gather";
-            std.debug.print("  [overlap parity] taps={d} round {d}: the drafters' live context rows differ (L={d} of {d} rows, depth {d}, serial rows by {s}, path {any})\n", .{ n_taps, r, wk.path_len, trees[0].len, trees[0].max_depth, form, wk.path[0..wk.path_len] });
+            const rd = try draft_overlap.ringRowDiff(&arms[0].mtp.dflash2_state.?, dsb, st);
+            std.debug.print("  [overlap parity] taps={d} round {d}: the drafters' live context rows differ (L={d} of {d} rows, depth {d}, serial rows by {s}, path {any}); {d} of {d} window rows differ, oldest-first index {d}..{d} (the round's own rows are the last {d})\n", .{ n_taps, r, wk.path_len, trees[0].len, trees[0].max_depth, form, wk.path[0..wk.path_len], rd.count, rd.len, rd.first, rd.last, wk.path_len });
             return error.OverlapContextDiffers;
         }
     }
@@ -16713,6 +16715,105 @@ fn runOverlapParity(st: Stream, n_taps: usize) !void {
     std.debug.print("  [overlap parity] {d} rounds, queued drafts used {d}, accepted 0..7+: {any}\n", .{ rounds, kept, acc_hist });
     try std.testing.expect(kept >= rounds - 1);
     try std.testing.expect(acc_hist[0] < rounds);
+}
+
+/// The experiment behind `draft_overlap.arm`'s two-tap rule. One real verify of an 8-row chain on `slot` (not
+/// committed); then, for every accepted length L and both gathers the commit uses (`gatherRowsAxisWithIdx`: the whole
+/// tap or a prefix view for a sequential path, a gather otherwise), the context rows the serial commit computes from
+/// its input are compared with the rows from a fresh gathered copy at the same M (what calibration and the overlap
+/// read) and with the overlap's padded class rows. Prints each tap's layout. With two or more taps every comparison
+/// must hold; with one the counts are reported.
+fn overlapTapForms(mdl: *load_mod.LoadedModel, slot: *model_mod.SlotState, cache: *RwTestCache, mask: Array, n_taps: usize, st: Stream) !void {
+    const c = mdl.config;
+    const dw = &mdl.dflash2.?;
+    const tree = TreeSpec.initLinear(&[_]u32{ 3, 7, 11, 13, 3, 7, 11, 13 });
+    var cap: VerifyCapture = undefined;
+    try cap.initInPlace(c.linearLayerCount(), c.attnCacheLayerCount());
+    defer cap.deinit();
+    var lo: Array = .{ .ctx = null };
+    defer cmm.freeArr(&lo);
+    var so: Array = .{ .ctx = null };
+    defer cmm.freeArr(&so);
+    try trunkVerifyForward(mdl, slot, &RwTestCache.ops, cache, &tree, @intCast(cache.len_val), true, .{ .ctx = mask.ctx }, null, null, &cap, &lo, &so);
+    if (cap.dflash2_cap_n != n_taps) return error.MissingDflash2Capture;
+    const caps = cap.dflash2_caps[0..n_taps];
+    {
+        const ev = mlx.mlx_vector_array_new_data(caps.ptr, caps.len);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+    }
+    for (caps, 0..) |ca, ci| {
+        const nd = mlx.mlx_array_ndim(ca);
+        const sh = mlx.mlx_array_shape(ca)[0..nd];
+        const strd = mlx.mlx_array_strides(ca)[0..nd];
+        const ptr_mod: usize = if (mlx.mlx_array_data_bfloat16(ca)) |p| @intFromPtr(p) % 256 else 999;
+        std.debug.print("  [overlap tap forms] taps={d} tap {d}: dtype {s} shape {any} strides {any} data address mod 256 = {d}\n", .{ n_taps, ci, @tagName(mlx.mlx_array_dtype(ca)), sh, strd, ptr_mod });
+    }
+    const p_rows: usize = 8;
+    const plan = draft_overlap.contextPlan(dw, p_rows, p_rows) orelse return error.CalibrationFailed;
+    const n_layers = dw.layers.len;
+    var differ_same_m: usize = 0;
+    var differ_padded: usize = 0;
+    var cases: usize = 0;
+    const seq_path = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const gat_path = [_]i32{ 0, 7, 6, 5, 4, 3, 2, 1 };
+    for (1..p_rows + 1) |l| {
+        for ([_][]const i32{ seq_path[0..], gat_path[0..] }, 0..) |full_path, fi| {
+            if (fi == 1 and l == 1) continue; // a 1-row gather path is the sequential one
+            const path = full_path[0..l];
+            const form: []const u8 = if (fi == 1) "gather" else if (l == tree.len) "whole tap" else "prefix view";
+            var serial_in: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
+            var fresh_in: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
+            var pad_in: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
+            defer for (0..n_taps) |ci| {
+                cmm.freeArr(&serial_in[ci]);
+                cmm.freeArr(&fresh_in[ci]);
+                cmm.freeArr(&pad_in[ci]);
+            };
+            const m_pad = plan.ms[@intCast(plan.lut[l])];
+            var pad_path: [8]i32 = undefined;
+            for (0..m_pad) |i| pad_path[i] = if (i < l) path[i] else path[l - 1];
+            const idx = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(l)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx);
+            const idx_pad = mlx.mlx_array_new_data(&pad_path, &[_]c_int{@intCast(m_pad)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(idx_pad);
+            for (0..n_taps) |ci| {
+                serial_in[ci] = if (l == tree.len and isSequentialPrefix(path)) try cmm.cloneArr(caps[ci]) else try gatherRowsAxisWithIdx(caps[ci], 1, path, null, st);
+                fresh_in[ci] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(&fresh_in[ci], caps[ci], idx, 1, st));
+                pad_in[ci] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(&pad_in[ci], caps[ci], idx_pad, 1, st));
+            }
+            var rs: [8]Array = @splat(.{ .ctx = null });
+            var rf: [8]Array = @splat(.{ .ctx = null });
+            var rp: [8]Array = @splat(.{ .ctx = null });
+            defer for (0..n_layers) |li| {
+                cmm.freeArr(&rs[li]);
+                cmm.freeArr(&rf[li]);
+                cmm.freeArr(&rp[li]);
+            };
+            _ = try dflash2_mod.contextKvRows(dw, serial_in[0..n_taps], 96, rs[0..n_layers], st);
+            _ = try dflash2_mod.contextKvRows(dw, fresh_in[0..n_taps], 96, rf[0..n_layers], st);
+            _ = try dflash2_mod.contextKvRows(dw, pad_in[0..n_taps], 96, rp[0..n_layers], st);
+            var same_m = true;
+            var same_pad = true;
+            for (0..n_layers) |li| {
+                if (!try draft_overlap.bitsEqual(rs[li], rf[li], st)) same_m = false;
+                if (!try draft_overlap.leadingRowsEqual(rp[li], rs[li], l, st)) same_pad = false;
+            }
+            cases += 1;
+            if (!same_m) differ_same_m += 1;
+            if (!same_pad) differ_padded += 1;
+            if (!same_m or !same_pad) {
+                std.debug.print("  [overlap tap forms] taps={d} L={d} serial rows by {s}: fresh copy at M=L {s}, padded class M={d} {s}\n", .{ n_taps, l, form, if (same_m) "same" else "DIFFERS", m_pad, if (same_pad) "same" else "DIFFERS" });
+            }
+        }
+    }
+    std.debug.print("  [overlap tap forms] taps={d}: {d} cases; serial input vs a fresh copy at the same M differs in {d}; serial vs the overlap's padded class rows differs in {d}\n", .{ n_taps, cases, differ_same_m, differ_padded });
+    if (n_taps >= 2) {
+        try std.testing.expectEqual(@as(usize, 0), differ_same_m);
+        try std.testing.expectEqual(@as(usize, 0), differ_padded);
+    }
 }
 
 test "gpu-q4h8: the INT8 pooled-key reader returns the eager per-block quantization at boundary sizes" {

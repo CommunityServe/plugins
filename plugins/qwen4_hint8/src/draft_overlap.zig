@@ -469,7 +469,7 @@ fn calibrate(w: *const Dflash2Weights, rmax: usize, plans: *[max_rows + 1]Plan) 
     log.info("[qwen4_hint8] DFlash2 overlap: context rows for P={d} padded rows run {d} chain(s), M={s}\n", .{ rmax, classes, fbs.buffered() });
 }
 
-fn leadingRowsEqual(a: Array, b: Array, l: usize, s: Stream) !bool {
+pub fn leadingRowsEqual(a: Array, b: Array, l: usize, s: Stream) !bool {
     // [2, HKV, M, D]: compare the first l rows' bits.
     const ash = mlx.getShape(a);
     const st4 = [_]c_int{ 1, 1, 1, 1 };
@@ -954,7 +954,7 @@ pub const testing_fixture = struct {
     }
 };
 
-fn bitsEqual(a: Array, b: Array, s: Stream) !bool {
+pub fn bitsEqual(a: Array, b: Array, s: Stream) !bool {
     var va = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(va);
     try mlx.check(mlx.mlx_view(&va, a, .uint16, s));
@@ -968,6 +968,51 @@ fn bitsEqual(a: Array, b: Array, s: Stream) !bool {
     var r = false;
     try mlx.check(mlx.mlx_array_item_bool(&r, e));
     return r;
+}
+
+pub const RowDiff = struct { count: usize = 0, first: usize = 0, last: usize = 0, len: usize = 0 };
+
+/// Which live window rows (0 = oldest) of two rings of the same geometry differ in any layer's K or V bits.
+pub fn ringRowDiff(a: *const Dflash2State, b: *const Dflash2State, s: Stream) !RowDiff {
+    var d: RowDiff = .{ .len = a.ctx_len };
+    if (a.ctx_len != b.ctx_len or a.layers.len != b.layers.len) return d;
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    var first_set = false;
+    for (0..a.ctx_len) |row| {
+        var same = true;
+        for (0..a.layers.len) |li| {
+            const va = try a.layerView(li, 0, s);
+            defer {
+                if (va.k.ctx != null) _ = mlx.mlx_array_free(va.k);
+                if (va.v.ctx != null) _ = mlx.mlx_array_free(va.v);
+            }
+            const vb = try b.layerView(li, 0, s);
+            defer {
+                if (vb.k.ctx != null) _ = mlx.mlx_array_free(vb.k);
+                if (vb.v.ctx != null) _ = mlx.mlx_array_free(vb.v);
+            }
+            if (va.k.ctx == null or vb.k.ctx == null) continue;
+            const sh = mlx.getShape(va.k);
+            const lo = [_]c_int{ 0, 0, @intCast(row), 0 };
+            const hi = [_]c_int{ sh[0], sh[1], @intCast(row + 1), sh[3] };
+            for ([_][2]Array{ .{ va.k, vb.k }, .{ va.v, vb.v } }) |pair| {
+                var ra = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ra);
+                try mlx.check(mlx.mlx_slice(&ra, pair[0], &lo, 4, &hi, 4, &st4, 4, s));
+                var rb = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rb);
+                try mlx.check(mlx.mlx_slice(&rb, pair[1], &lo, 4, &hi, 4, &st4, 4, s));
+                if (!try bitsEqual(ra, rb, s)) same = false;
+            }
+        }
+        if (!same) {
+            d.count += 1;
+            if (!first_set) d.first = row;
+            first_set = true;
+            d.last = row;
+        }
+    }
+    return d;
 }
 
 /// The live window rows of two rings are the same bits (and the same geometry).
