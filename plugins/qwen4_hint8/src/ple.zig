@@ -187,7 +187,7 @@ pub fn gatherEmbeddingHostTimed(
     defer allocator.free(rows);
     hash.rowIds(prev[0..ctx_len], ids, rows);
     const t1 = if (timing != null) monoNs() else 0;
-    table.gatherBf16(rows, out_u16);
+    try table.gatherBf16(rows, out_u16);
     if (timing) |tm| {
         const t2 = monoNs();
         tm.hash_ns = t1 - t0;
@@ -265,7 +265,7 @@ pub fn gatherEmbeddingTree(
 
     const out_u16 = try allocator.alloc(u16, ids.len * emb_dim);
     defer allocator.free(out_u16);
-    table.gatherBf16(rows, out_u16);
+    try table.gatherBf16(rows, out_u16);
 
     const shape = [_]c_int{ 1, seq_len, @intCast(emb_dim) };
     return mlx.mlx_array_new_data(out_u16.ptr, &shape, 3, .bfloat16);

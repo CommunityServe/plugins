@@ -58,7 +58,7 @@ that the plugin computes the reference logits.
   on the order the GPU adds in (`TNX_MOE_S2_DET_I32=2`).
 - **PLE n-gram table.** The table has 160,003,584 rows of 128 values in 128 shards: 41 GB of BF16 rows in the
   release, or 11.5 GB of HINT4L rows (L4G16-B128F, 72 bytes a row) or 12.2 GB of HINT4XL rows (L4G16M8-B128F, 76 bytes)
-  in a pack with the `ple_ngram_quant` marker. The plugin holds it in memory or reads rows from the files, and decodes
+  in a pack with the `ple_ngram_quant` marker. The plugin reads the whole table into memory at load and decodes
   quantized rows to BF16 as it gathers them
   (`src/ple_table.zig`, `src/load.zig`; the format is in docs/FORMATS.md).
 - **Attention.** Full-attention layers use gated GQA with QK-norm, partial RoPE and the QSA sparse indexer
@@ -90,20 +90,17 @@ needs:
   to the pack (for example `Qwen4-35B-A3B-NGRAM-HINT4XL/` beside `Qwen4-35B-A3B-HINT4L/`; one table serves every pack). A
   table outside the pack must be the format and digest the pack names; a pack whose table is missing stops the load and
   names the repo to download (`src/ple_table.zig` resolveTableDir, checkTableDir).
-- `MLX_SERVE_QWEN4_NGRAM_RESIDENT` chooses where the PLE n-gram table lives. Unset or empty, it takes the table's
-  default: a BF16 table (about 38 GiB) stays on disk (`off`), and a HINT4L or HINT4XL table (about 10.7 or 11.3 GiB)
-  is held in memory (`auto`).
-  - `0` or `off` keeps the table on disk, with no copy in memory. Rows are read from the
-    shard files with `pread` through an LRU cache of `MLX_SERVE_QWEN4_NGRAM_CACHE_MB` megabytes (default 256, at most
-    4096) on `MLX_SERVE_QWEN4_NGRAM_IO_THREADS` threads (default 32). `MLX_SERVE_QWEN4_NGRAM_OFFLOAD_FAST=0` reads
-    through `mmap` instead, and `MLX_SERVE_QWEN4_NGRAM_NOCACHE=1` turns the cache off.
-  - `1` or `auto` reads the table into memory once at load, if the GPU bytes plus the table fit in 7/8 of physical
-    RAM. If they do not fit, the table stays on disk.
-  - `wired` does the same as `1`, then locks the copy with `mlock`.
-  - Any other value stops the load with `InvalidNgramResidentSetting`.
+- The PLE n-gram table is always held in memory: the plugin reads it once at load (a BF16 table is about 38 GiB, a
+  HINT4L or HINT4XL table about 10.7 or 11.3 GiB). The on-disk reader and its cache are retired. If the weights plus
+  the table do not fit in 7/8 of physical RAM, the load stops, names the table's size and points to the 4-bit table
+  repo `OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL`. The memory planner always counts the whole table.
+- `MLX_SERVE_QWEN4_NGRAM_RESIDENT` sets how the table is held:
+  - unset, empty, `1` or `auto`: in memory;
+  - `wired`: in memory, then locked with `mlock`;
+  - `0` or `off` asked for the retired on-disk reader: the load stops with `NgramOffloadRetired`;
+  - any other value stops the load with `InvalidNgramResidentSetting`.
 
-  The load log names the mode and its source, for example `mode resident (default for a table in HINT4L L4G16-B128F)`.
-  Every mode returns the same rows,
+  The load log names the mode and its source, for example `mode resident (default)`. Both modes return the same rows,
   so the output does not change.
 - `MLX_SERVE_QWEN4_W8A8_MOE=1` runs the routed experts' decode on int8 activations instead of bf16.
 - `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads the DFlash2 drafter pack from `<dir>` (Qwen4-35B-A3B-Dflash2). The served

@@ -88,12 +88,12 @@ pub fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
 
 pub fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
     const c = cfg_mod.of(p);
-    // Leave the vision tower and the PLE n-gram table out of the total safetensors size, so the host memory planner sees
-    // the GPU footprint (~35-72 GB) plus the table when it is held in memory (ple_table.residentPackBytes).
-    const raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |v| std.mem.span(v) else null;
-    const mode = (ple_table.resolveResidentMode(raw, c.ple_ngram_format) catch ple_table.ResidentSetting{ .mode = .off, .from_env = true }).mode;
+    // Leave the vision tower out of the total safetensors size and count the whole PLE n-gram table, which is always held
+    // in memory, so the host memory planner sees the GPU footprint plus the table (ple_table.residentPackBytes).
     const rows: u64 = if (ple_table.NgramHash.init(c.vocab_size, c.ngram_size, c.heads_per_ngram, c.ngram_vocab_base, c.ngram_vocab_divisor, c.ngram_seed, 0, c.ngram_eos)) |h| h.total_rows else |_| 0;
-    out.* = ple_table.residentPackBytes(shards, c.ple_ngram_format, mode, rows, c.ple_ngram_table.present);
+    // A table outside the pack (its block, or MLX_SERVE_QWEN4_NGRAM_TABLE, which load.zig reads first) is not in `shards`.
+    const external = c.ple_ngram_table.present or std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE") != null;
+    out.* = ple_table.residentPackBytes(shards, c.ple_ngram_format, rows, external);
     return .ok;
 }
 

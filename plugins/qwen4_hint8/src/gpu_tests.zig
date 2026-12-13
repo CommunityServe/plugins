@@ -23349,7 +23349,7 @@ test "gpu-q4h8: gpu-nax w4w-parity" {
             defer alloc.free(fast_u16);
             const ctx_l: usize = hash.ngram_size - 1;
             hash.rowIds(st_base.prev[0..ctx_l], ids, ref_rows);
-            tbl.gatherBf16(ref_rows, ref_u16);
+            try tbl.gatherBf16(ref_rows, ref_u16);
             try tbl.gatherHashedBf16Fast(&hash, st_fast.prev[0..ctx_l], ids, fast_u16);
             try testing.expectEqualSlices(u16, ref_u16, fast_u16);
 
