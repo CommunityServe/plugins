@@ -1380,12 +1380,15 @@ pub fn topKQ4G64(
 }
 
 /// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`).
-pub fn topKQ2G64RerankHint8(
+/// When `need_lse` is false, skips all Pass 1 & Pass 2 `exp()`/LSE computation and returns exact HINT8
+/// reranked raw logits in `TopKResult.logprobs`.
+pub fn topKQ2G64RerankHint8WithOpts(
     x: Array,
     q2w: *const tnx.hint8_decode.Q2G64Weight,
     lw: *const LinearWeight,
     vocab: c_int,
     top_k: c_int,
+    need_lse: bool,
     suppress_mask: ?Array,
     s: Stream,
 ) !?tnx.hint8_decode.TopKResult {
@@ -1399,7 +1402,7 @@ pub fn topKQ2G64RerankHint8(
     const prep = (try prepareFlatDraftInput(x, k, vocab, tnx.hint8_decode.q2_max_m, suppress_mask, s)) orelse return null;
     defer prep.deinit();
 
-    return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8(
+    return try tnx.hint8_decode.gemvQ2G64Top32RerankHint8WithOpts(
         prep.flat_x,
         q2w.q,
         q2w.s,
@@ -1409,9 +1412,37 @@ pub fn topKQ2G64RerankHint8(
         prep.out_dt,
         vocab,
         top_k,
+        need_lse,
         suppress_mask,
         s,
     );
+}
+
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank (`M = 1..q2_max_m`, `top_k = 1..32`, with LSE).
+pub fn topKQ2G64RerankHint8(
+    x: Array,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
+    lw: *const LinearWeight,
+    vocab: c_int,
+    top_k: c_int,
+    suppress_mask: ?Array,
+    s: Stream,
+) !?tnx.hint8_decode.TopKResult {
+    return topKQ2G64RerankHint8WithOpts(x, q2w, lw, vocab, top_k, true, suppress_mask, s);
+}
+
+/// Coarse-to-fine Q2-G64 top-32 scan + exact HINT8 32-row rerank without LSE (`M = 1..q2_max_m`, `top_k = 1..32`).
+/// Skips all Pass 1 & Pass 2 `exp()`/LSE computation; returns exact HINT8 reranked raw logits in `TopKResult.logprobs`.
+pub fn topKQ2G64RerankHint8NoLse(
+    x: Array,
+    q2w: *const tnx.hint8_decode.Q2G64Weight,
+    lw: *const LinearWeight,
+    vocab: c_int,
+    top_k: c_int,
+    suppress_mask: ?Array,
+    s: Stream,
+) !?tnx.hint8_decode.TopKResult {
+    return topKQ2G64RerankHint8WithOpts(x, q2w, lw, vocab, top_k, false, suppress_mask, s);
 }
 
 /// Coarse-to-fine Q2-G64 top-32 + exact HINT8 32-row rerank greedy argmax (`M = 1..q2_max_m`, no LSE/reshape).

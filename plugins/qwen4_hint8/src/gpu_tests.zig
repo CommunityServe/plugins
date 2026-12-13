@@ -27828,3 +27828,13 @@ test "gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact" {
     }
     std.debug.print("gpu-q4h8: Wave 3 MoE+QSA+PreRotNAX exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 5B NAX-Q2 + MoE-GrpV2 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 5A: NAX W2A16 Q2-G64 LM Head Parity & Microbench ===\n", .{});
+    try tnx.hint8_decode.runWave5Q2NaxParity(st);
+    std.debug.print("\n=== Wave 5B: HINT4L MoE Reg-LUT V2 (S1 SwiGLU+H256 + S2 DET_I32=5) Parity & 40L Microbench ===\n", .{});
+    try tnx.hint4l.moe.runWave5MoeGrpV2Parity(st);
+    std.debug.print("gpu-q4h8: Wave 5B NAX-Q2 + MoE-GrpV2 exact -> PASS\n", .{});
+}

@@ -218,6 +218,8 @@ var g_group_gdn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 var g_group_gdn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_ple_fused_logged: std.atomic.Value(bool) = .init(false);
+var g_group_commit_lean_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_group_commit_lean_logged: std.atomic.Value(bool) = .init(false);
 var g_verify_build_prof_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_verify_build_prof_round: std.atomic.Value(u64) = .init(0);
 var g_verify_kick_sched_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -269,6 +271,14 @@ pub fn groupGdnFuseI8Enabled() bool {
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_FUSE_I8")) |v| v[0] == '1' else false;
     g_group_gdn_fuse_i8_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn groupCommitLeanEnabled() bool {
+    const cached = g_group_commit_lean_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_COMMIT_LEAN")) |v| v[0] == '1' else false;
+    g_group_commit_lean_flag.store(if (on) 2 else 1, .monotonic);
     return on;
 }
 
@@ -7570,6 +7580,21 @@ fn commitRoundWithEvalBatchOpts2(
     skip_df2_ctx: bool,
     skip_gdn: bool,
 ) !void {
+    return commitRoundWithEvalBatchOpts3(m, mw, trunk_slot, mtp_slot, open, path, eval_batch_opt, skip_df2_ctx, skip_gdn, 0);
+}
+
+fn commitRoundWithEvalBatchOpts3(
+    m: *load_mod.LoadedModel,
+    mw: ?*const MtpWeights,
+    trunk_slot: *model_mod.SlotState,
+    mtp_slot: *MtpSlotState,
+    open: *OpenRound,
+    path: []const i32,
+    eval_batch_opt: ?*CommitEvalBatch,
+    skip_df2_ctx: bool,
+    skip_gdn: bool,
+    skip_qsa_mask: u16,
+) !void {
     if (path.len == 0 or path[0] != 0) return error.InvalidAcceptedCount;
     const accepted: u32 = @intCast(path.len - 1);
     const s = m.s;
@@ -7864,8 +7889,9 @@ fn commitRoundWithEvalBatchOpts2(
                 }
 
                 // 2b. Commit ONLY accepted `path` raw keys to QSA pool.
+                const qsa_skipped = qi < 16 and (skip_qsa_mask & (@as(u16, 1) << @intCast(qi))) != 0;
                 const raw_k = open.verify_cap.qsa_raw_ks[qi];
-                if (raw_k.ctx != null) {
+                if (!qsa_skipped and raw_k.ctx != null) {
                     var rk_kept: Array = .{ .ctx = null };
                     defer cmm.freeArr(&rk_kept);
                     if (qsa_is_batched) {
@@ -7966,8 +7992,12 @@ fn commitRoundWithEvalBatchOpts2(
                     }
                     try ds.appendContext(dw, kept_caps[0..n_caps], @intCast(open.p0));
                     for (ds.layers) |*lkv| {
-                        try w.put(alloc_w, lkv.k_buf, ds_when);
-                        try w.put(alloc_w, lkv.v_buf, ds_when);
+                        if (lkv.k_buf.ctx != null) {
+                            try w.put(alloc_w, lkv.k_buf, ds_when);
+                            try w.put(alloc_w, lkv.v_buf, ds_when);
+                        } else if (lkv.kv_buf.ctx != null) {
+                            try w.put(alloc_w, lkv.kv_buf, ds_when);
+                        }
                     }
                 }
             }
@@ -12487,6 +12517,53 @@ pub fn draftStepGroup(
         }
     }
 
+    const lean_commit_grp = groupCommitLeanEnabled();
+    const qsa_bat_committed_mask: u16 = if (lean_commit_grp and all_seq_prefix and n_lanes >= 2)
+        try commitGroupQsaBatched(m, trunk_slots[0..n_lanes], caps[0..n_lanes], n_lanes, lane_path_lens_i32[0..n_lanes], m.s)
+    else
+        0;
+
+    var shared_df2_taps: [5]Array = @splat(.{ .ctx = null });
+    defer for (&shared_df2_taps) |*tp| cmm.freeArr(tp);
+    var ctx_src_rows: [max_group_lanes * max_tree_nodes]i32 = undefined;
+    var ctx_write_ns: [max_group_lanes]usize = undefined;
+    var ctx_src_n: usize = 0;
+    var can_fast_df2_taps = dflash2_mod.df2BatchCommitKvEnabled() and batch_ctx and !skip_nospec_ctx and n_caps_df2 == 5 and mlx.streamIsGpu(m.s);
+    if (can_fast_df2_taps) {
+        var first_tap_k: ?usize = null;
+        for (0..n_lanes) |k_t| {
+            if (caps[k_t].dflash2_cap_n != 5) continue;
+            if (caps[k_t].dflash2_batch_beg < 0 or lane_path_lens[k_t] == 0 or lane_path_lens[k_t] >= dw.config.sliding_window) {
+                can_fast_df2_taps = false;
+                break;
+            }
+            if (first_tap_k == null) {
+                if (caps[k_t].dflash2_caps[0].ctx == null) {
+                    can_fast_df2_taps = false;
+                    break;
+                }
+                const dt0 = mlx.mlx_array_dtype(caps[k_t].dflash2_caps[0]);
+                for (0..5) |ci_t| {
+                    if (caps[k_t].dflash2_caps[ci_t].ctx == null or mlx.mlx_array_dtype(caps[k_t].dflash2_caps[ci_t]) != dt0) {
+                        can_fast_df2_taps = false;
+                        break;
+                    }
+                }
+                if (!can_fast_df2_taps) break;
+                first_tap_k = k_t;
+            }
+        }
+        if (can_fast_df2_taps) {
+            if (first_tap_k) |fk| {
+                for (0..5) |ci_t| {
+                    shared_df2_taps[ci_t] = try cmm.cloneArr(caps[fk].dflash2_caps[ci_t]);
+                }
+            } else {
+                can_fast_df2_taps = false;
+            }
+        }
+    }
+
     for (0..n_lanes) |k| {
         const tlen = trees[k].len;
         const path_len = lane_path_lens[k];
@@ -12507,49 +12584,62 @@ pub fn draftStepGroup(
         defer open_k.deinit();
 
         const skip_df2_ctx = batch_ctx or skip_nospec_ctx;
-        try commitRoundWithEvalBatchOpts2(m, mw, trunk_slots[k], mtp_slots[k], &open_k, path, &eval_batch, skip_df2_ctx, gdn_bat_committed);
+        try commitRoundWithEvalBatchOpts3(m, mw, trunk_slots[k], mtp_slots[k], &open_k, path, &eval_batch, skip_df2_ctx, gdn_bat_committed, qsa_bat_committed_mask);
         if (batch_ctx and !skip_nospec_ctx and open_k.verify_cap.dflash2_cap_n == n_caps_df2) {
             const ds_k = try mtp_slots[k].ensureDflash2(m.allocator, dw);
             if (ds_k.absLen() == p0s[k]) {
-                const l_k = path_len;
-                const is_seq_k = isSequentialPrefix(path[0..l_k]);
-                var path_idx_k: Array = .{ .ctx = null };
-                defer cmm.freeArr(&path_idx_k);
-                if (!is_seq_k) {
-                    path_idx_k = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(l_k)}, 1, .int32);
-                }
-                const path_idx_opt_k: ?Array = if (path_idx_k.ctx != null) path_idx_k else null;
-                const dbeg = open_k.verify_cap.dflash2_batch_beg;
-                const st3_c = [_]c_int{ 1, 1, 1 };
-                for (0..n_caps_df2) |ci| {
-                    const full_c = open_k.verify_cap.dflash2_caps[ci];
-                    if (full_c.ctx == null) return error.MissingDflash2Capture;
-                    if (dbeg >= 0) {
-                        const fsh = mlx.getShape(full_c);
-                        if (is_seq_k) {
-                            const l_c: c_int = @intCast(l_k);
-                            var cap_sl = mlx.mlx_array_new();
-                            errdefer _ = mlx.mlx_array_free(cap_sl);
-                            try mlx.check(mlx.mlx_slice(&cap_sl, full_c, &[_]c_int{ 0, dbeg, 0 }, 3, &[_]c_int{ 1, dbeg + l_c, fsh[2] }, 3, &st3_c, 3, m.s));
-                            kept_caps_buf[n_ctx][ci] = cap_sl;
-                        } else {
-                            const dend = open_k.verify_cap.dflash2_batch_end;
-                            var cap_sl = mlx.mlx_array_new();
-                            defer _ = mlx.mlx_array_free(cap_sl);
-                            try mlx.check(mlx.mlx_slice(&cap_sl, full_c, &[_]c_int{ 0, dbeg, 0 }, 3, &[_]c_int{ 1, dend, fsh[2] }, 3, &st3_c, 3, m.s));
-                            kept_caps_buf[n_ctx][ci] = try gatherRowsAxisWithIdx(cap_sl, 1, path[0..l_k], path_idx_opt_k, m.s);
-                        }
-                    } else if (l_k == open_k.tree.len and is_seq_k) {
-                        kept_caps_buf[n_ctx][ci] = try cmm.cloneArr(full_c);
-                    } else {
-                        kept_caps_buf[n_ctx][ci] = try gatherRowsAxisWithIdx(full_c, 1, path[0..l_k], path_idx_opt_k, m.s);
+                if (can_fast_df2_taps) {
+                    const dbeg_f = open_k.verify_cap.dflash2_batch_beg;
+                    for (0..path_len) |pi_r| {
+                        ctx_src_rows[ctx_src_n] = dbeg_f + path[pi_r];
+                        ctx_src_n += 1;
                     }
+                    ctx_write_ns[n_ctx] = path_len;
+                    ctx_ds[n_ctx] = ds_k;
+                    ctx_p0s[n_ctx] = @intCast(p0s[k]);
+                    if (open_k.used_copy_drafts) ctx_any_copy = true;
+                    n_ctx += 1;
+                } else {
+                    const l_k = path_len;
+                    const is_seq_k = isSequentialPrefix(path[0..l_k]);
+                    var path_idx_k: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&path_idx_k);
+                    if (!is_seq_k) {
+                        path_idx_k = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(l_k)}, 1, .int32);
+                    }
+                    const path_idx_opt_k: ?Array = if (path_idx_k.ctx != null) path_idx_k else null;
+                    const dbeg = open_k.verify_cap.dflash2_batch_beg;
+                    const st3_c = [_]c_int{ 1, 1, 1 };
+                    for (0..n_caps_df2) |ci| {
+                        const full_c = open_k.verify_cap.dflash2_caps[ci];
+                        if (full_c.ctx == null) return error.MissingDflash2Capture;
+                        if (dbeg >= 0) {
+                            const fsh = mlx.getShape(full_c);
+                            if (is_seq_k) {
+                                const l_c: c_int = @intCast(l_k);
+                                var cap_sl = mlx.mlx_array_new();
+                                errdefer _ = mlx.mlx_array_free(cap_sl);
+                                try mlx.check(mlx.mlx_slice(&cap_sl, full_c, &[_]c_int{ 0, dbeg, 0 }, 3, &[_]c_int{ 1, dbeg + l_c, fsh[2] }, 3, &st3_c, 3, m.s));
+                                kept_caps_buf[n_ctx][ci] = cap_sl;
+                            } else {
+                                const dend = open_k.verify_cap.dflash2_batch_end;
+                                var cap_sl = mlx.mlx_array_new();
+                                defer _ = mlx.mlx_array_free(cap_sl);
+                                try mlx.check(mlx.mlx_slice(&cap_sl, full_c, &[_]c_int{ 0, dbeg, 0 }, 3, &[_]c_int{ 1, dend, fsh[2] }, 3, &st3_c, 3, m.s));
+                                kept_caps_buf[n_ctx][ci] = try gatherRowsAxisWithIdx(cap_sl, 1, path[0..l_k], path_idx_opt_k, m.s);
+                            }
+                        } else if (l_k == open_k.tree.len and is_seq_k) {
+                            kept_caps_buf[n_ctx][ci] = try cmm.cloneArr(full_c);
+                        } else {
+                            kept_caps_buf[n_ctx][ci] = try gatherRowsAxisWithIdx(full_c, 1, path[0..l_k], path_idx_opt_k, m.s);
+                        }
+                    }
+                    ctx_cap_slices[n_ctx] = kept_caps_buf[n_ctx][0..n_caps_df2];
+                    ctx_ds[n_ctx] = ds_k;
+                    ctx_p0s[n_ctx] = @intCast(p0s[k]);
+                    if (open_k.used_copy_drafts) ctx_any_copy = true;
+                    n_ctx += 1;
                 }
-                ctx_cap_slices[n_ctx] = kept_caps_buf[n_ctx][0..n_caps_df2];
-                ctx_ds[n_ctx] = ds_k;
-                ctx_p0s[n_ctx] = @intCast(p0s[k]);
-                if (open_k.used_copy_drafts) ctx_any_copy = true;
-                n_ctx += 1;
             }
         }
         outs[k].round = .{
@@ -12562,19 +12652,36 @@ pub fn draftStepGroup(
         for (0..path_len) |pi| outs[k].round.tokens[pi] = open_k.tree.tokens[@intCast(path[pi])];
     }
     if (n_ctx > 0) {
-        try dflash2_mod.Dflash2State.appendContextBatch(
-            ctx_ds[0..n_ctx],
-            dw,
-            ctx_cap_slices[0..n_ctx],
-            ctx_p0s[0..n_ctx],
-            m.s,
-        );
+        if (can_fast_df2_taps) {
+            try dflash2_mod.Dflash2State.appendContextBatchFromTaps(
+                ctx_ds[0..n_ctx],
+                dw,
+                shared_df2_taps[0..5],
+                ctx_src_rows[0..ctx_src_n],
+                ctx_write_ns[0..n_ctx],
+                ctx_p0s[0..n_ctx],
+                m.s,
+            );
+        } else {
+            try dflash2_mod.Dflash2State.appendContextBatch(
+                ctx_ds[0..n_ctx],
+                dw,
+                ctx_cap_slices[0..n_ctx],
+                ctx_p0s[0..n_ctx],
+                m.s,
+            );
+        }
         const defer_mode = dflash2DeferCommitMode();
         if (defer_mode == 0 or defer_mode == 1 or ctx_any_copy or df2AsyncCtxEnabled()) {
             for (0..n_ctx) |bi| {
                 for (ctx_ds[bi].layers) |*lkv_df| {
-                    const kv_pair = [_]Array{ lkv_df.k_buf, lkv_df.v_buf };
-                    try eval_batch.appendSlice(m.allocator, &kv_pair);
+                    if (lkv_df.k_buf.ctx != null) {
+                        const kv_pair = [_]Array{ lkv_df.k_buf, lkv_df.v_buf };
+                        try eval_batch.appendSlice(m.allocator, &kv_pair);
+                    } else if (lkv_df.kv_buf.ctx != null) {
+                        const kv_one = [_]Array{lkv_df.kv_buf};
+                        try eval_batch.appendSlice(m.allocator, &kv_one);
+                    }
                 }
             }
         }
@@ -13063,6 +13170,10 @@ fn commitGroupGdnBatched(
     const st3 = [_]c_int{ 1, 1, 1 };
     const sc_mut = &m.gdn_scratch;
     const fill_bat_cache = groupGdnBatCacheEnabled() and n_lanes <= gdn.max_bat_cache_batch;
+    const lean_commit = groupCommitLeanEnabled();
+    if (lean_commit and !g_group_commit_lean_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged lean group commit (skip 960 GDN split round_writes + batched QSA commit, B={d})\n", .{n_lanes});
+    }
     const df2_defer: u8 = if (m.dflash2 != null) dflash2DeferCommitMode() else 0;
     const trunk_when: round_writes.When = if (df2_defer == 0) .now else .next_verify;
     const sl_when: round_writes.When = if (gdnSkipSliceEvalEnabled()) .next_verify else trunk_when;
@@ -13074,6 +13185,20 @@ fn commitGroupGdnBatched(
     if (!all_full_accept and (no_root or !all_root_accept)) {
         pl_arr = mlx.mlx_array_new_data(path_lens.ptr, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
     }
+
+    const PendingBatEntry = struct {
+        layer_u32: u32 = 0,
+        conv_bat: Array = .{ .ctx = null },
+        ssm_bat: Array = .{ .ctx = null },
+        conv_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null),
+        ssm_ctxs: [gdn.max_bat_cache_batch]?*anyopaque = @splat(null),
+    };
+    var pending_bat: [max_verify_lin]PendingBatEntry = @splat(.{});
+    var pending_bat_n: usize = 0;
+    defer for (0..pending_bat_n) |pbi| {
+        cmm.freeArr(&pending_bat[pbi].conv_bat);
+        cmm.freeArr(&pending_bat[pbi].ssm_bat);
+    };
 
     var gi: usize = 0;
     for (m.layers, 0..) |*ly, li| {
@@ -13159,8 +13284,13 @@ fn commitGroupGdnBatched(
             if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
             const v_conv = cache_ops.set_state(caches[k], layer_u32, .conv, .{ .ctx = c_sl.ctx });
             if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
-            try trunk_slots[k].round_writes.put(m.allocator, s_sl, sl_when);
-            try trunk_slots[k].round_writes.put(m.allocator, c_sl, sl_when);
+            // Under lean commit, skip 960 redundant per-lane round_writes.put on Split views:
+            // the 60 parent next_conv_bat/next_ssm_bat tensors are evaluated every round below,
+            // and per-lane Split views are overwritten/freed on the very next commit (depth <= 1).
+            if (!lean_commit) {
+                try trunk_slots[k].round_writes.put(m.allocator, s_sl, sl_when);
+                try trunk_slots[k].round_writes.put(m.allocator, c_sl, sl_when);
+            }
             if (ctxs_ok) {
                 const c_ctx = cache_ops.state(caches[k], layer_u32, .conv).ctx;
                 const s_ctx = cache_ops.state(caches[k], layer_u32, .ssm).ctx;
@@ -13182,30 +13312,344 @@ fn commitGroupGdnBatched(
         }
 
         if (ctxs_ok) {
-            var old_conv: Array = .{ .ctx = null };
-            var old_ssm: Array = .{ .ctx = null };
-            {
-                _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
-                defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
-                const entry = &sc_mut.bat_cache[@intCast(layer_u32)];
-                old_conv = entry.conv_bat;
-                old_ssm = entry.ssm_bat;
-                entry.conv_bat = next_conv_bat;
+            if (lean_commit and pending_bat_n < pending_bat.len) {
+                pending_bat[pending_bat_n] = .{
+                    .layer_u32 = layer_u32,
+                    .conv_bat = next_conv_bat,
+                    .ssm_bat = next_ssm_bat,
+                    .conv_ctxs = next_conv_ctxs,
+                    .ssm_ctxs = next_ssm_ctxs,
+                };
                 next_conv_bat = .{ .ctx = null };
-                entry.conv_b = n_lanes;
-                entry.conv_ctxs = next_conv_ctxs;
-                entry.ssm_bat = next_ssm_bat;
                 next_ssm_bat = .{ .ctx = null };
-                entry.ssm_b = n_lanes;
-                entry.ssm_ctxs = next_ssm_ctxs;
+                pending_bat_n += 1;
+            } else {
+                var old_conv: Array = .{ .ctx = null };
+                var old_ssm: Array = .{ .ctx = null };
+                {
+                    _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
+                    const entry = &sc_mut.bat_cache[@intCast(layer_u32)];
+                    old_conv = entry.conv_bat;
+                    old_ssm = entry.ssm_bat;
+                    entry.conv_bat = next_conv_bat;
+                    next_conv_bat = .{ .ctx = null };
+                    entry.conv_b = n_lanes;
+                    entry.conv_ctxs = next_conv_ctxs;
+                    entry.ssm_bat = next_ssm_bat;
+                    next_ssm_bat = .{ .ctx = null };
+                    entry.ssm_b = n_lanes;
+                    entry.ssm_ctxs = next_ssm_ctxs;
+                }
+                cmm.freeArr(&old_conv);
+                cmm.freeArr(&old_ssm);
             }
-            cmm.freeArr(&old_conv);
-            cmm.freeArr(&old_ssm);
         } else {
             cmm.freeArr(&next_conv_bat);
             cmm.freeArr(&next_ssm_bat);
         }
     }
+
+    if (pending_bat_n > 0) {
+        var old_convs: [max_verify_lin]Array = @splat(.{ .ctx = null });
+        var old_ssms: [max_verify_lin]Array = @splat(.{ .ctx = null });
+        {
+            _ = std.c.pthread_mutex_lock(&sc_mut.bat_mu);
+            defer _ = std.c.pthread_mutex_unlock(&sc_mut.bat_mu);
+            for (0..pending_bat_n) |pbi| {
+                const pb = &pending_bat[pbi];
+                const entry = &sc_mut.bat_cache[@intCast(pb.layer_u32)];
+                old_convs[pbi] = entry.conv_bat;
+                old_ssms[pbi] = entry.ssm_bat;
+                entry.conv_bat = pb.conv_bat;
+                pb.conv_bat = .{ .ctx = null };
+                entry.conv_b = n_lanes;
+                entry.conv_ctxs = pb.conv_ctxs;
+                entry.ssm_bat = pb.ssm_bat;
+                pb.ssm_bat = .{ .ctx = null };
+                entry.ssm_b = n_lanes;
+                entry.ssm_ctxs = pb.ssm_ctxs;
+            }
+        }
+        for (0..pending_bat_n) |pbi| {
+            cmm.freeArr(&old_convs[pbi]);
+            cmm.freeArr(&old_ssms[pbi]);
+        }
+    }
+}
+
+/// Batched QSA commit across `n_lanes` for all full-attention layers (`MLX_SERVE_QWEN4_GROUP_COMMIT_LEAN=1`):
+/// - Skips redundant `mlx_slice` + `mlx_contiguous(true)` when `n_new == 0` and `cat_k` is already a fresh concat.
+/// - Batches `reshape -> astype(f32) -> mean -> astype(bf16) -> rmsNorm` across all lanes completing a block per layer.
+/// - Groups `n_new == 1` lanes sharing identical `nb_cached` into a single `mlx_fast_rope` (100% 0-ULP identical).
+/// - Registers only modified QSA arrays (`raw_tail`, `pooled_buf`, or full `putHeld` on cap grow) into `round_writes`
+///   with `trunk_when`, avoiding `.now` stalls on `eval_batch.flush()` while preserving the round-writes invariant.
+fn commitGroupQsaBatched(
+    m: *load_mod.LoadedModel,
+    trunk_slots: []*model_mod.SlotState,
+    caps: []const VerifyCapture,
+    n_lanes: usize,
+    lane_path_lens: []const i32,
+    s: Stream,
+) !u16 {
+    const c = m.config;
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const idx_hd: c_int = @intCast(c.indexer_head_dim);
+    const rope_dims: c_int = @intCast(c.rotaryDims());
+    if (ratio <= 0 or idx_hd <= 0) return 0;
+
+    const df2_defer: u8 = if (m.dflash2 != null) dflash2DeferCommitMode() else 0;
+    const trunk_when: round_writes.When = if (df2_defer == 0) .now else .next_verify;
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const rope_base = mlx.mlx_optional_float{ .value = c.rope_theta, .has_value = true };
+    const none_freqs = mlx.mlx_array{ .ctx = null };
+
+    var committed_mask: u16 = 0;
+    var qi: usize = 0;
+    for (m.layers, 0..) |*ly, li| {
+        if (ly.attn != .full) continue;
+        defer qi += 1;
+        if (qi >= 16) continue;
+        const aw = &ly.attn.full;
+        const layer_bit: u16 = @as(u16, 1) << @intCast(qi);
+
+        var layer_batched = true;
+        for (0..n_lanes) |k| {
+            if (caps[k].qsa_raw_ks[qi].ctx == null or caps[k].qsa_batch_beg < 0 or (caps[k].qsa_batch_mask & layer_bit) == 0) {
+                layer_batched = false;
+                break;
+            }
+        }
+        if (!layer_batched) continue;
+
+        const raw_k_all = caps[0].qsa_raw_ks[qi];
+        const rsh = mlx.getShape(raw_k_all);
+
+        var full_k_parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
+        defer for (0..n_lanes) |k_f| cmm.freeArr(&full_k_parts[k_f]);
+        var blk_lanes: [max_group_lanes]usize = @splat(0);
+        var blk_n_new: [max_group_lanes]c_int = @splat(0);
+        var blk_nb: [max_group_lanes]c_int = @splat(0);
+        var lane_rem: [max_group_lanes]c_int = @splat(0);
+        var lane_n_new: [max_group_lanes]c_int = @splat(0);
+        var lane_prev_cap: [max_group_lanes]c_int = @splat(0);
+        var n_blk_lanes: usize = 0;
+        var total_blocks: c_int = 0;
+
+        for (0..n_lanes) |k| {
+            const ql = &trunk_slots[k].qsa_layers[li];
+            if (ql.pending_k_len > 0) try attn.flushQsaPending(c, aw, ql, s);
+            lane_prev_cap[k] = ql.pooled_cap;
+            const prev_qsa_hist = ql.hist_len;
+            const qb = caps[k].qsa_batch_beg;
+            const l_c = lane_path_lens[k];
+
+            var rk_kept = mlx.mlx_array_new();
+            defer cmm.freeArr(&rk_kept);
+            try mlx.check(mlx.mlx_slice(&rk_kept, raw_k_all, &[_]c_int{ 0, qb, 0 }, 3, &[_]c_int{ 1, qb + l_c, rsh[2] }, 3, &st3, 3, s));
+
+            const had_tail = ql.raw_tail.ctx != null;
+            const tail_len: c_int = if (had_tail) mlx.getShape(ql.raw_tail)[1] else 0;
+            var cat_k: Array = if (had_tail) try concatSeq(ql.raw_tail, rk_kept, 1, s) else .{ .ctx = null };
+            defer cmm.freeArr(&cat_k);
+            const cat_src: Array = if (had_tail) cat_k else rk_kept;
+            const cat_len: c_int = tail_len + l_c;
+            const n_new: c_int = @divTrunc(cat_len, ratio);
+            const rem: c_int = @rem(cat_len, ratio);
+            lane_n_new[k] = n_new;
+            lane_rem[k] = rem;
+
+            if (n_new > 0) {
+                if (rem == 0) {
+                    if (had_tail) {
+                        full_k_parts[n_blk_lanes] = cat_k;
+                        cat_k = .{ .ctx = null };
+                    } else {
+                        full_k_parts[n_blk_lanes] = rk_kept;
+                        rk_kept = .{ .ctx = null };
+                    }
+                } else {
+                    var fk = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(fk);
+                    try mlx.check(mlx.mlx_slice(&fk, cat_src, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n_new * ratio, idx_hd }, 3, &st3, 3, s));
+                    full_k_parts[n_blk_lanes] = fk;
+                }
+                blk_lanes[n_blk_lanes] = k;
+                blk_n_new[n_blk_lanes] = n_new;
+                blk_nb[n_blk_lanes] = ql.pooledCount();
+                n_blk_lanes += 1;
+                total_blocks += n_new;
+            }
+
+            if (rem > 0) {
+                if (n_new == 0 and had_tail) {
+                    cmm.freeArr(&ql.raw_tail);
+                    ql.raw_tail = cat_k;
+                    cat_k = .{ .ctx = null };
+                } else if (n_new == 0) {
+                    var owned_tail = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(owned_tail);
+                    try mlx.check(mlx.mlx_contiguous(&owned_tail, rk_kept, true, s));
+                    cmm.freeArr(&ql.raw_tail);
+                    ql.raw_tail = owned_tail;
+                } else {
+                    var tail = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(tail);
+                    try mlx.check(mlx.mlx_slice(&tail, cat_src, &[_]c_int{ 0, n_new * ratio, 0 }, 3, &[_]c_int{ 1, cat_len, idx_hd }, 3, &st3, 3, s));
+                    var owned_tail = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(owned_tail);
+                    try mlx.check(mlx.mlx_contiguous(&owned_tail, tail, true, s));
+                    cmm.freeArr(&ql.raw_tail);
+                    ql.raw_tail = owned_tail;
+                }
+            } else {
+                cmm.freeArr(&ql.raw_tail);
+            }
+            ql.hist_len = prev_qsa_hist + l_c;
+        }
+
+        if (n_blk_lanes > 0) {
+            // Sort by (n_new != 1, nb_cached) so `n_new == 1` lanes sharing `nb_cached` are contiguous.
+            var order: [max_group_lanes]usize = undefined;
+            for (0..n_blk_lanes) |oi| order[oi] = oi;
+            var si: usize = 1;
+            while (si < n_blk_lanes) : (si += 1) {
+                const key_idx = order[si];
+                const key_multi = blk_n_new[key_idx] != 1;
+                const key_nb = blk_nb[key_idx];
+                var sj: usize = si;
+                while (sj > 0) {
+                    const prev_idx = order[sj - 1];
+                    const prev_multi = blk_n_new[prev_idx] != 1;
+                    const prev_nb = blk_nb[prev_idx];
+                    const gt = if (prev_multi != key_multi) prev_multi else prev_nb > key_nb;
+                    if (!gt) break;
+                    order[sj] = prev_idx;
+                    sj -= 1;
+                }
+                order[sj] = key_idx;
+            }
+
+            var all_full_k_own: Array = .{ .ctx = null };
+            defer cmm.freeArr(&all_full_k_own);
+            const all_full_k: Array = if (n_blk_lanes == 1)
+                full_k_parts[0]
+            else blk_cat: {
+                var ordered_parts: [max_group_lanes]Array = undefined;
+                for (0..n_blk_lanes) |oi| ordered_parts[oi] = full_k_parts[order[oi]];
+                const vec = mlx.mlx_vector_array_new_data(&ordered_parts, n_blk_lanes);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                all_full_k_own = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_concatenate_axis(&all_full_k_own, vec, 1, s));
+                break :blk_cat all_full_k_own;
+            };
+
+            var kb4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kb4);
+            try mlx.check(mlx.mlx_reshape(&kb4, all_full_k, &[_]c_int{ 1, total_blocks, ratio, idx_hd }, 4, s));
+
+            var kf32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kf32);
+            try mlx.check(mlx.mlx_astype(&kf32, kb4, .float32, s));
+            var mean32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean32);
+            try mlx.check(mlx.mlx_mean_axis(&mean32, kf32, 2, false, s));
+            var mean_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mean_bf);
+            try mlx.check(mlx.mlx_astype(&mean_bf, mean32, .bfloat16, s));
+
+            const normed_all = try cmm.rmsNorm(mean_bf, aw.idx_k_norm, c.rms_norm_eps, s);
+            defer _ = mlx.mlx_array_free(normed_all);
+
+            var blk_off: c_int = 0;
+            var oi: usize = 0;
+            while (oi < n_blk_lanes) {
+                const idx0 = order[oi];
+                const nn0 = blk_n_new[idx0];
+                const nb0 = blk_nb[idx0];
+                if (nn0 == 1 and rope_dims > 0) {
+                    var oj: usize = oi + 1;
+                    while (oj < n_blk_lanes and blk_n_new[order[oj]] == 1 and blk_nb[order[oj]] == nb0) : (oj += 1) {}
+                    const run_cnt = oj - oi;
+                    const run_c: c_int = @intCast(run_cnt);
+
+                    var run_norm_own: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&run_norm_own);
+                    const run_norm: Array = if (blk_off == 0 and run_c == total_blocks)
+                        normed_all
+                    else blk_rn: {
+                        run_norm_own = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice(&run_norm_own, normed_all, &[_]c_int{ 0, blk_off, 0 }, 3, &[_]c_int{ 1, blk_off + run_c, idx_hd }, 3, &st3, 3, s));
+                        break :blk_rn run_norm_own;
+                    };
+
+                    var rn4 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(rn4);
+                    try mlx.check(mlx.mlx_reshape(&rn4, run_norm, &[_]c_int{ run_c, 1, 1, idx_hd }, 4, s));
+
+                    var roped4 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(roped4);
+                    try mlx.check(mlx.mlx_fast_rope(&roped4, rn4, rope_dims, false, rope_base, @floatFromInt(ratio), nb0, none_freqs, s));
+
+                    if (run_cnt == 1) {
+                        var np1 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(np1);
+                        try mlx.check(mlx.mlx_reshape(&np1, roped4, &[_]c_int{ 1, 1, idx_hd }, 3, s));
+                        try trunk_slots[blk_lanes[idx0]].qsa_layers[li].appendPooled(np1, s);
+                    } else {
+                        var roped3 = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(roped3);
+                        try mlx.check(mlx.mlx_reshape(&roped3, roped4, &[_]c_int{ run_c, 1, idx_hd }, 3, s));
+                        var r_vec = mlx.mlx_vector_array_new();
+                        defer _ = mlx.mlx_vector_array_free(r_vec);
+                        try mlx.check(mlx.mlx_split(&r_vec, roped3, run_c, 0, s));
+                        for (0..run_cnt) |ri| {
+                            var np_k = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(np_k);
+                            try mlx.check(mlx.mlx_vector_array_get(&np_k, r_vec, ri));
+                            try trunk_slots[blk_lanes[order[oi + ri]]].qsa_layers[li].appendPooled(np_k, s);
+                        }
+                    }
+                    blk_off += run_c;
+                    oi = oj;
+                } else {
+                    var norm_i_own: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&norm_i_own);
+                    const norm_i: Array = if (blk_off == 0 and nn0 == total_blocks)
+                        normed_all
+                    else blk_ni: {
+                        norm_i_own = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_slice(&norm_i_own, normed_all, &[_]c_int{ 0, blk_off, 0 }, 3, &[_]c_int{ 1, blk_off + nn0, idx_hd }, 3, &st3, 3, s));
+                        break :blk_ni norm_i_own;
+                    };
+                    const new_pooled_i = try ropePooledBlocks(norm_i, rope_dims, c.rope_theta, 0, nb0, ratio, s);
+                    defer _ = mlx.mlx_array_free(new_pooled_i);
+                    try trunk_slots[blk_lanes[idx0]].qsa_layers[li].appendPooled(new_pooled_i, s);
+                    blk_off += nn0;
+                    oi += 1;
+                }
+            }
+        }
+
+        for (0..n_lanes) |k| {
+            const ql = &trunk_slots[k].qsa_layers[li];
+            const w_k = &trunk_slots[k].round_writes;
+            if (ql.pooled_cap != lane_prev_cap[k]) {
+                try ql.putHeld(w_k, m.allocator, trunk_when);
+            } else {
+                if (lane_rem[k] > 0) try w_k.put(m.allocator, ql.raw_tail, trunk_when);
+                if (lane_n_new[k] > 0) {
+                    if (ql.pooled_buf.ctx != null) {
+                        try w_k.put(m.allocator, ql.pooled_buf, trunk_when);
+                    } else if (ql.pooled.ctx != null) {
+                        try w_k.put(m.allocator, ql.pooled, trunk_when);
+                    }
+                }
+            }
+        }
+        committed_mask |= layer_bit;
+    }
+    return committed_mask;
 }
 
 fn updateBatCacheFromGroupCommit(

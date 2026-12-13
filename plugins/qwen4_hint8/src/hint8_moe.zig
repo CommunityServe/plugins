@@ -898,6 +898,21 @@ pub fn setMoeGroupS2FuseOverrideForTest(val: u8) u8 {
     return g_moe_group_s2_fuse_flag.swap(val, .monotonic);
 }
 
+var g_h4l_grp_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_h4l_grp_v2_logged: std.atomic.Value(bool) = .init(false);
+
+/// Opt-in grouped Reg-LUT V2 HINT4L MoE (fused S1 SwiGLU+H256+sorted + S2 SMEM Reg-LUT det_i32 scatter, `MLX_SERVE_QWEN4_H4L_GRP_V2=1`, default OFF).
+pub fn h4lGrpV2Enabled() bool {
+    const cached = g_h4l_grp_v2_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_H4L_GRP_V2")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_h4l_grp_v2_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 fn moeUstatsEnabled() bool {
     const cached = g_moe_ustats_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -1977,7 +1992,8 @@ fn forwardRoutedHint4lWithSharedDeferred(
 
     const min_grouped_m: c_int = groupedMinM();
     const xrot_dt: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
-    if (x_2d.ctx != null and groupedMoeEnabled() and m >= min_grouped_m and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
+    const use_h4l_grp_v2 = h4lGrpV2Enabled() and m >= 17 and inter == 512 and k == 2048 and topk == 8 and w.group_size == 16 and hint4lNLut(w) == 16;
+    if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2) and m <= moeDecodeMaxM() and e <= 256 and total_pairs <= 1024 and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
         const gu_m_dec = w.decodeGuM();
         const gu_s_dec = w.decodeGuS();
@@ -1985,12 +2001,25 @@ fn forwardRoutedHint4lWithSharedDeferred(
         const dn_m_dec = w.decodeDnM();
         const dn_s_dec = w.decodeDnS();
         _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
-        if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
+        if (use_h4l_grp_v2) {
+            if (!g_h4l_grp_v2_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged grouped Reg-LUT V2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
+            }
+        } else if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
         }
         const x_rot = if (h8l.xrotF32Enabled()) try ac.getRotF32(x_2d.ctx, x_2d, s) else try ac.getRotBf16(x_2d.ctx, x_2d, s);
         var grp = try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32, total_pairs, e, s);
         defer grp.deinit();
+        if (use_h4l_grp_v2) {
+            const act_rot_sorted = try tnx.hint4l.moe.groupedS1SwigluRotRegLut(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &grp, total_pairs, inter, k, topk, xrot_dt, s);
+            defer _ = mlx.mlx_array_free(act_rot_sorted);
+            if (shared_fuse) |sf| {
+                shared_fused_out.* = true;
+                return try tnx.hint4l.moe.groupedS2RegLutDet5WithShared(act_rot_sorted, dn_q_dec, dn_m_dec, dn_s_dec, &grp, scores, sf.s_down, sf.gate, m, k, inter, topk, out_dt, s);
+            }
+            return try tnx.hint4l.moe.groupedS2RegLutDet5(act_rot_sorted, dn_q_dec, dn_m_dec, dn_s_dec, &grp, scores, m, k, inter, topk, out_dt, s);
+        }
         const y1 = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(x_rot, gu_q_dec, gu_m_dec, gu_s_dec, &grp, null, total_pairs, inter * 2, k, topk, true, w.group_size, out_dt, s);
         defer _ = mlx.mlx_array_free(y1);
         const grp_s2_fuse = moeGroupS2FuseMode();
