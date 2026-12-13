@@ -3866,7 +3866,7 @@ pub const Dflash2State = struct {
         out_probs: []Array,
     ) !void {
         if (states.len == 0 or states.len > 16) return error.InvalidDflash2Batch;
-        var seed_buf: [16]u64 = @splat(seed);
+        const seed_buf: [16]u64 = @splat(seed);
         return draftBlockBatchSampledSeeds(
             states,
             w,
@@ -4195,7 +4195,7 @@ pub const Dflash2State = struct {
         out_chosen_q: ?[][max_block_size]f32,
     ) !void {
         if (anchor_tokens.len == 0 or anchor_tokens.len > 16) return error.InvalidDflash2Batch;
-        var seed_buf: [16]u64 = @splat(seed);
+        const seed_buf: [16]u64 = @splat(seed);
         return sampleDraftCompactOrFullSeeds(
             w,
             draft_hidden,
@@ -7576,7 +7576,7 @@ pub fn sampledSelectFused(
     s: Stream,
 ) !struct { picks: Array, probs: Array, chosen_q: Array } {
     if (anchor_tokens.len == 0 or anchor_tokens.len > 16) return error.InvalidDflash2SelectorTopK;
-    var seed_buf: [16]u64 = @splat(seed);
+    const seed_buf: [16]u64 = @splat(seed);
     return sampledSelectFusedSeeds(
         cands,
         unary,
