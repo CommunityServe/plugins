@@ -1624,13 +1624,188 @@ pub fn forwardBatchedDecode(
     return forwardBatchedDecodeWithPrecomputed(allocator, c, aw, qsa_slots, x, x_rot_opt, cache_ops, caches, layer, offsets, eps_arr_opt, null, s);
 }
 
+pub const max_batched_decode_lanes: usize = 64;
+
+/// Batched QSA score + top-k block selection over `1..max_batched_decode_lanes` lanes.
+/// Fast path (`<= 16` lanes) dispatches directly with zero extra slices/concats.
+pub fn qsaScoreAndSelectBatchChunked(
+    q_idx: Array, // [1, 4, m_tot, 128]
+    k_raw: Array, // [1, m_tot, 128]
+    idx_k_norm: Array, // [128]
+    sc_lanes: []const tnx.qsa.QsaScoreBatchLane,
+    sel_lanes: []const tnx.qsa.QsaSelectBatchLane,
+    ratio: c_int,
+    block_topk: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    m_c: c_int,
+    s: Stream,
+) !Array {
+    const n_lanes = sc_lanes.len;
+    if (n_lanes == 0 or n_lanes > max_batched_decode_lanes or sel_lanes.len != n_lanes) {
+        return error.InvalidBatchSize;
+    }
+    if (n_lanes <= 16) {
+        const scores = try tnx.qsa.qsaScoreDecodeWithExtraBatch(q_idx, k_raw, idx_k_norm, sc_lanes, ratio, rope_dims, rope_theta, eps, s);
+        defer _ = mlx.mlx_array_free(scores);
+        return tnx.qsa.qsaSelectTopBlocksBatch(scores, sel_lanes, ratio, block_topk, m_c, s);
+    }
+
+    var global_max_nb: c_int = 1;
+    for (sel_lanes) |sl| global_max_nb = @max(global_max_nb, sl.nb);
+    const kb_global: c_int = @min(global_max_nb, block_topk);
+
+    var blk_chunks: [(max_batched_decode_lanes + 15) / 16]Array = @splat(.{ .ctx = null });
+    var n_blk_chunks: usize = 0;
+    defer for (0..n_blk_chunks) |ci| cmm.freeArr(&blk_chunks[ci]);
+
+    var total_m: c_int = 0;
+    var c_start: usize = 0;
+    while (c_start < n_lanes) : (c_start += 16) {
+        const c_end = @min(c_start + 16, n_lanes);
+        const n_sub = c_end - c_start;
+        const chunk_row0 = sel_lanes[c_start].row_off;
+        if (chunk_row0 != total_m) return error.InvalidShape;
+        var sel_sub: [16]tnx.qsa.QsaSelectBatchLane = undefined;
+        var chunk_m: c_int = 0;
+        for (0..n_sub) |bi| {
+            sel_sub[bi] = sel_lanes[c_start + bi];
+            if (sel_sub[bi].row_off != chunk_row0 + chunk_m) return error.InvalidShape;
+            sel_sub[bi].row_off = chunk_m;
+            chunk_m += sel_sub[bi].n_q;
+        }
+        total_m += chunk_m;
+        const sc_sub = try tnx.qsa.qsaScoreDecodeWithExtraBatch(q_idx, k_raw, idx_k_norm, sc_lanes[c_start..c_end], ratio, rope_dims, rope_theta, eps, s);
+        defer _ = mlx.mlx_array_free(sc_sub);
+        const sel_blk = try tnx.qsa.qsaSelectTopBlocksBatch(sc_sub, sel_sub[0..n_sub], ratio, block_topk, chunk_m, s);
+        const sel_kb = mlx.getShape(sel_blk)[2];
+        if (sel_kb == kb_global) {
+            blk_chunks[n_blk_chunks] = sel_blk;
+        } else {
+            defer _ = mlx.mlx_array_free(sel_blk);
+            const sent_val = mlx.mlx_array_new_int(std.math.maxInt(i32));
+            defer _ = mlx.mlx_array_free(sent_val);
+            var pad = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pad);
+            try mlx.check(mlx.mlx_full(&pad, &[_]c_int{ 1, chunk_m, kb_global - sel_kb }, 3, sent_val, .int32, s));
+            const pair = [_]Array{ sel_blk, pad };
+            const pv = mlx.mlx_vector_array_new_data(&pair, 2);
+            defer _ = mlx.mlx_vector_array_free(pv);
+            var padded = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(padded);
+            try mlx.check(mlx.mlx_concatenate_axis(&padded, pv, 2, s));
+            blk_chunks[n_blk_chunks] = padded;
+        }
+        n_blk_chunks += 1;
+    }
+    if (total_m != m_c) return error.InvalidShape;
+
+    const cv = mlx.mlx_vector_array_new_data(&blk_chunks, n_blk_chunks);
+    defer _ = mlx.mlx_vector_array_free(cv);
+    var cat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, cv, 1, s));
+    return cat;
+}
+
+/// Batched QSA gather-SDPA over `1..max_batched_decode_lanes` lanes.
+/// Fast path (`<= 16` lanes) dispatches directly with zero extra slices/concats.
+pub fn qsaGatherSdpaTreeBatchChunked(
+    q_all: Array, // [1, hq, m_tot, 256]
+    new_k_all: Array, // [1, hkv, m_tot, 256]
+    new_v_all: Array, // [1, hkv, m_tot, 256]
+    blocks_all: Array, // [1, m_tot, kb_stride]
+    anc_mask_all: ?Array, // optional [m_tot] uint32
+    lanes: []const tnx.qsa.QsaTreeBatchLane,
+    ratio: c_int,
+    scale: f32,
+    s: Stream,
+) !Array {
+    const n_lanes = lanes.len;
+    if (n_lanes == 0 or n_lanes > max_batched_decode_lanes) return error.InvalidBatchSize;
+    if (n_lanes <= 16) {
+        return tnx.qsa.qsaGatherSdpaTreeBatch(q_all, new_k_all, new_v_all, blocks_all, anc_mask_all, lanes, ratio, scale, s);
+    }
+
+    const qs = mlx.getShape(q_all);
+    const nks = mlx.getShape(new_k_all);
+    const bs = mlx.getShape(blocks_all);
+    if (qs.len != 4 or nks.len != 4 or bs.len != 3) return error.InvalidShape;
+    if (anc_mask_all) |am| {
+        if (mlx.mlx_array_ndim(am) != 1) return error.InvalidShape;
+    }
+    const hq = qs[1];
+    const hd = qs[3];
+    const hkv = nks[1];
+    const kb_stride = bs[2];
+
+    var out_chunks: [(max_batched_decode_lanes + 15) / 16]Array = @splat(.{ .ctx = null });
+    var n_chunks: usize = 0;
+    defer for (0..n_chunks) |ci| cmm.freeArr(&out_chunks[ci]);
+
+    const st1 = [_]c_int{1};
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+
+    var c_start: usize = 0;
+    while (c_start < n_lanes) : (c_start += 16) {
+        const c_end = @min(c_start + 16, n_lanes);
+        const n_sub = c_end - c_start;
+        const row0 = lanes[c_start].row_off;
+        var tr_sub: [16]tnx.qsa.QsaTreeBatchLane = undefined;
+        var chunk_m: c_int = 0;
+        for (0..n_sub) |bi| {
+            tr_sub[bi] = lanes[c_start + bi];
+            if (tr_sub[bi].row_off != row0 + chunk_m) return error.InvalidShape;
+            tr_sub[bi].row_off = chunk_m;
+            chunk_m += tr_sub[bi].q_len;
+        }
+        const row1 = row0 + chunk_m;
+
+        var q_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_sub);
+        try mlx.check(mlx.mlx_slice(&q_sub, q_all, &[_]c_int{ 0, 0, row0, 0 }, 4, &[_]c_int{ 1, hq, row1, hd }, 4, &st4, 4, s));
+
+        var nk_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nk_sub);
+        try mlx.check(mlx.mlx_slice(&nk_sub, new_k_all, &[_]c_int{ 0, 0, row0, 0 }, 4, &[_]c_int{ 1, hkv, row1, hd }, 4, &st4, 4, s));
+
+        var nv_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(nv_sub);
+        try mlx.check(mlx.mlx_slice(&nv_sub, new_v_all, &[_]c_int{ 0, 0, row0, 0 }, 4, &[_]c_int{ 1, hkv, row1, hd }, 4, &st4, 4, s));
+
+        var blk_sub = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_sub);
+        try mlx.check(mlx.mlx_slice(&blk_sub, blocks_all, &[_]c_int{ 0, row0, 0 }, 3, &[_]c_int{ 1, row1, kb_stride }, 3, &st3, 3, s));
+
+        var anc_sub: Array = .{ .ctx = null };
+        defer cmm.freeArr(&anc_sub);
+        const anc_opt: ?Array = if (anc_mask_all) |am| blk_as: {
+            anc_sub = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&anc_sub, am, &[_]c_int{row0}, 1, &[_]c_int{row1}, 1, &st1, 1, s));
+            break :blk_as anc_sub;
+        } else null;
+
+        out_chunks[n_chunks] = try tnx.qsa.qsaGatherSdpaTreeBatch(q_sub, nk_sub, nv_sub, blk_sub, anc_opt, tr_sub[0..n_sub], ratio, scale, s);
+        n_chunks += 1;
+    }
+
+    const ov = mlx.mlx_vector_array_new_data(&out_chunks, n_chunks);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    var cat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, ov, 2, s));
+    return cat;
+}
+
 /// Rank complete blocks after each lane's newest raw key has been pooled.
 pub fn selectSparseBatch(
     qk: Array, q_norm: Array, k_norm: Array, pools: []const Array, offsets: []const c_int,
     rope_dims: c_int, theta: f32, eps: f32, s: Stream,
 ) !Array {
     const n = pools.len;
-    if (n == 0 or n > 16 or offsets.len != n) return error.InvalidBatchSize;
+    if (n == 0 or n > max_batched_decode_lanes or offsets.len != n) return error.InvalidBatchSize;
     const b: c_int = @intCast(n);
     const pos = mlx.mlx_array_new_data(offsets.ptr, &[_]c_int{b}, 1, .int32);
     defer _ = mlx.mlx_array_free(pos);
@@ -1639,17 +1814,15 @@ pub fn selectSparseBatch(
     var k = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(k);
     try mlx.check(mlx.mlx_slice(&k, qk, &[_]c_int{ 0, 0, 512 }, 3, &[_]c_int{ 1, b, 640 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    var score_lanes: [16]tnx.qsa.QsaScoreBatchLane = undefined;
-    var sel_lanes: [16]tnx.qsa.QsaSelectBatchLane = undefined;
+    var score_lanes: [max_batched_decode_lanes]tnx.qsa.QsaScoreBatchLane = undefined;
+    var sel_lanes: [max_batched_decode_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
     for (pools, offsets, 0..) |pool, off, i| {
         const nb = @divTrunc(off + 1, 4);
         score_lanes[i] = .{ .row_off = @intCast(i), .n_q = 1, .pooled_k = pool, .tail_opt = null,
             .gather_ids = null, .vis_flags = null, .nb_hist = nb, .n_extra = 0, .n_htail = 0, .abs_blk0 = nb * 4 };
         sel_lanes[i] = .{ .row_off = @intCast(i), .n_q = 1, .nb = nb, .offset = off };
     }
-    const scores = try tnx.qsa.qsaScoreDecodeWithExtraBatch(q, k, k_norm, score_lanes[0..n], 4, rope_dims, theta, eps, s);
-    defer _ = mlx.mlx_array_free(scores);
-    return tnx.qsa.qsaSelectTopBlocksBatch(scores, sel_lanes[0..n], 4, 512, b, s);
+    return qsaScoreAndSelectBatchChunked(q, k, k_norm, score_lanes[0..n], sel_lanes[0..n], 4, 512, rope_dims, theta, eps, b, s);
 }
 
 /// Batched single-token full-attention decode with optional step-hoisted RoPE angle table `ang_all_opt`.
@@ -1669,7 +1842,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
     s: Stream,
 ) !Array {
     const b_cnt = caches.len;
-    if (b_cnt == 0 or b_cnt > 16 or qsa_slots.len != b_cnt or offsets.len != b_cnt) return error.InvalidBatchSize;
+    if (b_cnt == 0 or b_cnt > max_batched_decode_lanes or qsa_slots.len != b_cnt or offsets.len != b_cnt) return error.InvalidBatchSize;
     if (b_cnt == 1) {
         var ang_owned: Array = .{ .ctx = null };
         defer cmm.freeArr(&ang_owned);
@@ -1725,7 +1898,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
 
-    var ao_slots: [16]Array = @splat(.{ .ctx = null });
+    var ao_slots: [max_batched_decode_lanes]Array = @splat(.{ .ctx = null });
     defer for (ao_slots[0..b_cnt]) |ao| {
         if (ao.ctx != null) _ = mlx.mlx_array_free(ao);
     };
@@ -1739,7 +1912,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
             var ang_owned: Array = .{ .ctx = null };
             defer cmm.freeArr(&ang_owned);
             const ang_all: Array = if (ang_all_opt) |aa| aa else blk_ang: {
-                var ang_slots: [16]Array = @splat(.{ .ctx = null });
+                var ang_slots: [max_batched_decode_lanes]Array = @splat(.{ .ctx = null });
                 defer for (ang_slots[0..b_cnt]) |ang| {
                     if (ang.ctx != null) _ = mlx.mlx_array_free(ang);
                 };
@@ -1771,12 +1944,12 @@ pub fn forwardBatchedDecodeWithPrecomputed(
         const dense_kv_limit: c_int = budget_tok + ratio - 1;
         // Largest per-lane selected-block count under that threshold: `(dense_kv_limit) / ratio` (= budget / ratio).
         const dense_kb_cap: c_int = @divTrunc(dense_kv_limit, ratio);
-        var kv_views: [16]abi.KvView = @splat(.{});
-        var kv_has_hist: [16]bool = @splat(false);
+        var kv_views: [max_batched_decode_lanes]abi.KvView = @splat(.{});
+        var kv_has_hist: [max_batched_decode_lanes]bool = @splat(false);
         defer for (0..b_cnt) |bi| {
             if (kv_has_hist[bi]) cache_ops.release(&kv_views[bi]);
         };
-        var tr_lanes: [16]tnx.qsa.QsaTreeBatchLane = undefined;
+        var tr_lanes: [max_batched_decode_lanes]tnx.qsa.QsaTreeBatchLane = undefined;
         var max_nb: c_int = 0;
         var can_batch = true;
         // Select before mutating any slot. Mixed lengths use the original per-lane path.
@@ -1833,7 +2006,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
             defer _ = mlx.mlx_array_free(blocks_all);
             if (sparse) {
                 // Keep each lane's own sparse block order and concatenate only the selectors.
-                var rows: [16]Array = @splat(.{ .ctx = null });
+                var rows: [max_batched_decode_lanes]Array = @splat(.{ .ctx = null });
                 const direct_rows = batch_select and sparse_mode == '4';
                 defer {
                     if (!direct_rows) for (&rows) |*row| cmm.freeArr(row);
@@ -1880,7 +2053,7 @@ pub fn forwardBatchedDecodeWithPrecomputed(
                 try mlx.check(mlx.mlx_broadcast_to(&blocks_all, row_arr, &[_]c_int{ 1, b_c, kb_stride }, 3, s));
             }
 
-            const attn_all = try tnx.qsa.qsaGatherSdpaTreeBatch(q_bat_rope, k_bat_rope, v_t, blocks_all, null, tr_lanes[0..b_cnt], ratio, attn_scale, s);
+            const attn_all = try qsaGatherSdpaTreeBatchChunked(q_bat_rope, k_bat_rope, v_t, blocks_all, null, tr_lanes[0..b_cnt], ratio, attn_scale, s);
             defer _ = mlx.mlx_array_free(attn_all);
 
             for (0..b_cnt) |bi| {

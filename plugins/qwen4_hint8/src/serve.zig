@@ -196,12 +196,12 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows requires rows==1");
         }
         const n_slots = f.positions.len;
-        if (n_slots == 0 or n_slots > 16) {
-            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..16 slots");
+        if (n_slots == 0 or n_slots > mtp_mod.max_group_lanes) {
+            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..64 slots");
         }
         if (n_slots > 1) {
-            var slots_buf: [16]*model_mod.SlotState = undefined;
-            var mtp_buf: [16]?*mtp_mod.MtpSlotState = undefined;
+            var slots_buf: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
+            var mtp_buf: [mtp_mod.max_group_lanes]?*mtp_mod.MtpSlotState = undefined;
             const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
             for (0..n_slots) |si| {
                 const sid: u32 = if (f.slots.len > si) f.slots.slice()[si] else @intCast(si);

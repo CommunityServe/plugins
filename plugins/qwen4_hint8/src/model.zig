@@ -130,7 +130,7 @@ fn asyncPrefillEnabled() bool {
     return enabled;
 }
 
-var g_decode_batch_rl_cnt: [17]std.atomic.Value(u32) = @splat(.init(0));
+var g_decode_batch_rl_cnt: [mtp_mod.max_group_lanes + 1]std.atomic.Value(u32) = @splat(.init(0));
 
 pub fn rooflineEnabled() bool {
     const cached = roofline_flag.load(.monotonic);
@@ -1251,14 +1251,18 @@ pub fn forwardBatched(
     f: *const abi.Forward,
     out: *abi.ForwardOut,
 ) !void {
+    const max_batch_slots: usize = mtp_mod.max_group_lanes;
     const b_cnt = f.positions.len;
-    if (b_cnt == 0 or b_cnt > 16 or slots.len != b_cnt or mtp_slots.len != b_cnt) return error.InvalidBatchSize;
+    if (b_cnt == 0 or b_cnt > max_batch_slots or slots.len != b_cnt or mtp_slots.len != b_cnt) return error.InvalidBatchSize;
     if (f.rows != 1) return error.InvalidBatchRows;
     const tok_slice = f.tokens.slice();
     if (tok_slice.len != b_cnt) return error.InvalidTokenCount;
     const cache_ops = f.cache_ops orelse return error.MissingCacheOps;
     if (f.caches.len < b_cnt) return error.MissingCacheHandle;
     const caches = f.caches.slice()[0..b_cnt];
+
+    const prev_ms_grp = cmm.setMultiStreamGroup(b_cnt >= 2);
+    defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
 
     const s = m.s;
     const c = m.config;
@@ -1269,8 +1273,8 @@ pub fn forwardBatched(
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
-    var off_buf: [16]c_int = undefined;
-    var ple_buf: [16]*ple.PleSlotState = undefined;
+    var off_buf: [max_batch_slots]c_int = undefined;
+    var ple_buf: [max_batch_slots]*ple.PleSlotState = undefined;
     for (0..b_cnt) |bi| {
         off_buf[bi] = @intCast(pos_slice[bi]);
         if (off_buf[bi] == 0) {
@@ -1292,7 +1296,7 @@ pub fn forwardBatched(
         if (b_cnt == 1) {
             ang_all_owned = try qk_norm_rope.ropeAngleRows(s, rope_dims, rope_base, none_freqs, off_buf[0], 1, m.allocator, 1.0, 1.0);
         } else {
-            var ang_slots: [16]Array = @splat(.{ .ctx = null });
+            var ang_slots: [max_batch_slots]Array = @splat(.{ .ctx = null });
             defer for (ang_slots[0..b_cnt]) |ang| {
                 if (ang.ctx != null) _ = mlx.mlx_array_free(ang);
             };
@@ -1339,7 +1343,7 @@ pub fn forwardBatched(
     var ns_attn: i64 = 0;
     var ns_moe: i64 = 0;
     var ns_lm: i64 = 0;
-    var qsa_buf: [16]*attn.QsaSlotLayer = undefined;
+    var qsa_buf: [max_batch_slots]*attn.QsaSlotLayer = undefined;
 
     var qi: u32 = 0;
 
