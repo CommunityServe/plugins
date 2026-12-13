@@ -3460,55 +3460,10 @@ pub fn forwardRecurrenceFromPreProj(
         try mlx.check(mlx.mlx_zeros(&ssm_in, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
     }
 
-    if (seq_len == 1 and c.ssm_state_f32) {
-        var qkv_s = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(qkv_s);
-        try mlx.check(mlx.mlx_slice(&qkv_s, pre_qkv, &[_]c_int{ 0, 0, pre_qkv_off }, 3, &[_]c_int{ 1, 1, pre_qkv_off + conv_dim }, 3, &st3, 3, s));
-        var z_dummy = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z_dummy);
-        try mlx.check(mlx.mlx_zeros(&z_dummy, &[_]c_int{ 1, 1, value_dim }, 3, gdn_out_dt, s));
-        var a_s = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(a_s);
-        try mlx.check(mlx.mlx_slice(&a_s, pre_a, &[_]c_int{ 0, 0, pre_a_off }, 3, &[_]c_int{ 1, 1, pre_a_off + hv }, 3, &st3, 3, s));
-        var b_s = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(b_s);
-        try mlx.check(mlx.mlx_slice(&b_s, pre_b, &[_]c_int{ 0, 0, pre_b_off }, 3, &[_]c_int{ 1, 1, pre_b_off + hv }, 3, &st3, 3, s));
-        const dec_in = gdn_dec.Inputs{
-            .qkv = qkv_s,
-            .z = z_dummy,
-            .a = a_s,
-            .b = b_s,
-            .conv_state = conv_in,
-            .ssm_state = ssm_in,
-            .conv_w = gw.conv1d_w,
-            .A_log = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log,
-            .dt_bias = gw.dt_bias,
-            .q_scale = sc.q_scale,
-            .k_scale = sc.k_scale,
-            .norm_w = gw.norm_w,
-            .eps = sc.eps_arr,
-            .signs = .{ .ctx = null },
-        };
-        if (try gdn_dec.recur(.{ .hk = hk, .hv = hv, .dk = dk, .dv = dv }, dec_in, s)) |rec| {
-            defer _ = mlx.mlx_array_free(rec.conv_state);
-            defer _ = mlx.mlx_array_free(rec.ssm_state);
-            var y_rec = rec.y;
-            errdefer cmm.freeArr(&y_rec);
-            const v_sc = cache_ops.set_state(cache, layer, .conv, .{ .ctx = rec.conv_state.ctx });
-            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
-            const v_ss = cache_ops.set_state(cache, layer, .ssm, .{ .ctx = rec.ssm_state.ctx });
-            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
-            sc.invalidateBatLayer(layer);
-            if (mlx.mlx_array_dtype(y_rec) != gdn_out_dt) {
-                var y_cast = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(y_cast);
-                try mlx.check(mlx.mlx_astype(&y_cast, y_rec, gdn_out_dt, s));
-                cmm.freeArr(&y_rec);
-                return y_cast;
-            }
-            return y_rec;
-        }
-    }
+    // Note: do NOT dispatch `gdn_dec.recur` here when `seq_len == 1`: `gdn_dec.recur` fuses
+    // RMSNorm * silu(z) into `rec.y`, whereas `forwardRecurrenceFromPreProj` must return un-gated
+    // `y_bthd [1, seq_len, hv, dv]` for batched `finishGdnPrefillGroupOut`. Falling through to
+    // `gdnPreworkFused` + `gdnRecur` handles `seq_len == 1` with exact FP32 gates for both FP32 & BF16 SSM.
 
     var y_bthd: Array = .{ .ctx = null };
     defer cmm.freeArr(&y_bthd);
