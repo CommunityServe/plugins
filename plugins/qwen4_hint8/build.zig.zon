@@ -6,8 +6,8 @@
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/604e6446c63dacadf9b21c3c0b3f7126badb2030.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxLsccgC2XNdV9iZ8u8Dc1FjzpuIctweWBzNAsO3-",
+            .url = "https://github.com/davidtai/turbonax/archive/8460557acd171e4de4f7de44e6291ec2481fb28e.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxA0JdACN2VE0ZJhfcrEnQHVzwA916NCBptqCQ7te",
             .lazy = true,
         },
     },

@@ -84,6 +84,7 @@ var g_card_true_mass_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(de
 var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=default, else 1..64
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -512,6 +513,61 @@ pub fn df2BatchCtxEnabled() bool {
 pub fn df2SkipNospecCtxEnabled() bool {
     return envFlagEnabled(&g_df2_skip_nospec_ctx_flag, "MLX_SERVE_QWEN4_DF2_SKIP_NOSPEC_CTX");
 }
+
+/// The served DFlash2 overlap when `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` is unset: on, accepted by the standard cell on
+/// M5 Ultra (greedy decode +3.16%, the same text on p01/p14/p21; card unchanged).
+pub const default_dflash2_overlap: bool = true;
+
+/// `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` (unset: `default_dflash2_overlap`; `0` turns it off, `1` on): a greedy tree round
+/// queues the next round's drafter work on the GPU behind its verify (`draft_overlap.zig`).
+pub fn overlapEnabled() bool {
+    const cached = g_overlap_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_OVERLAP")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (val.len == 0) break :blk default_dflash2_overlap;
+        break :blk val[0] == '1';
+    } else default_dflash2_overlap;
+    g_overlap_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setOverlapOverrideForTest(mode: u8) u8 {
+    return g_overlap_flag.swap(mode, .monotonic);
+}
+
+/// Test seam: the cached `layerShift()` (127 = read the environment again).
+pub fn setLayerShiftForTest(shift: i8) i8 {
+    return g_layer_shift_flag.swap(shift, .monotonic);
+}
+
+/// Test seam: the served drafter's switches (fused conv, attention, QK RoPE, context KV and SwiGLU on; tree width
+/// `tree_w`), returning the cached values `restoreServedFlagsForTest` puts back.
+pub const ServedFlags = struct { conv: u8, attn: u8, qkv: u8, ctx_kv: u8, swiglu: u8, tree_w: u32 };
+
+pub fn setServedFlagsForTest(tree_w: u32) ServedFlags {
+    return .{
+        .conv = g_fused_conv_flag.swap(2, .monotonic),
+        .attn = g_fused_attn_flag.swap(2, .monotonic),
+        .qkv = g_fused_qkv_rope_flag.swap(2, .monotonic),
+        .ctx_kv = g_fused_ctx_kv_flag.swap(2, .monotonic),
+        .swiglu = g_fused_swiglu_flag.swap(2, .monotonic),
+        .tree_w = g_tree_w_flag.swap(tree_w, .monotonic),
+    };
+}
+
+pub fn restoreServedFlagsForTest(p: ServedFlags) void {
+    g_fused_conv_flag.store(p.conv, .monotonic);
+    g_fused_attn_flag.store(p.attn, .monotonic);
+    g_fused_qkv_rope_flag.store(p.qkv, .monotonic);
+    g_fused_ctx_kv_flag.store(p.ctx_kv, .monotonic);
+    g_fused_swiglu_flag.store(p.swiglu, .monotonic);
+    g_tree_w_flag.store(p.tree_w, .monotonic);
+}
+
+/// Free ring rows kept past the live window while the overlap is on: a round writes up to `max_block_size` padded
+/// context rows there before its accepted count is known, so they never land on a live row.
+pub const overlap_pad_rows: usize = max_block_size;
 
 pub fn df2BatchCommitKvEnabled() bool {
     return envFlagEnabled(&g_df2_batch_commit_kv_flag, "MLX_SERVE_QWEN4_DF2_BATCH_COMMIT_KV");
@@ -1264,6 +1320,30 @@ pub const LayerKv = struct {
     }
 };
 
+/// Next-round drafter inputs computed on the GPU from the current round's verify (`draft_overlap.zig`).
+pub const LazyAnchor = struct {
+    ids: Array, // [q_len] int32: the anchor id, then mask ids
+    anchor_id: Array, // [1] int32
+    pos: Array, // [1] int32: the anchor's position (the block's first RoPE position)
+    meta: Array, // [5] int32: the fused attention's window meta
+    q_len: u32,
+    eff_ctx_len: usize,
+    kps: c_int,
+    splits: c_int,
+};
+
+pub const Anchor = union(enum) {
+    host: u32,
+    lazy: *const LazyAnchor,
+};
+
+pub const LazyWindow = struct {
+    skip: usize,
+    eff_ctx_len: usize,
+    kps: c_int,
+    splits: c_int,
+};
+
 pub const Dflash2State = struct {
     allocator: std.mem.Allocator,
     layers: []LayerKv,
@@ -1273,6 +1353,9 @@ pub const Dflash2State = struct {
     base_pos: usize = 0, // absolute trunk position of active row 0
     sliding_window: usize = 2048,
     pool_gen: u64 = 0, // bumped on non-pool mutation/reset/truncate so Dflash2GroupKvPool detects staleness
+    /// Bumped by every change to the ring's contents or geometry; a queued next-round draft is valid only for the
+    /// epoch it was built against (`draft_overlap.zig`).
+    epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, w: *const Dflash2Weights) !Dflash2State {
         const kv_layers = try allocator.alloc(LayerKv, w.layers.len);
@@ -1291,6 +1374,12 @@ pub const Dflash2State = struct {
         self.cap = 0;
         self.base_pos = 0;
         self.pool_gen +%= 1;
+        self.epoch +%= 1;
+    }
+
+    /// Row capacity the ring grows to: the window, plus the padded-write gap while the overlap is on.
+    pub fn capLimit(self: *const Dflash2State) usize {
+        return self.sliding_window + (if (overlapEnabled()) overlap_pad_rows else 0);
     }
 
     pub fn deinit(self: *Dflash2State) void {
@@ -1307,6 +1396,7 @@ pub const Dflash2State = struct {
     /// `truncate` so the pool row is materialized back into `self.layers` and tombstoned;
     /// otherwise bumping `pool_gen` orphans the pool-resident KV history.
     pub fn truncate(self: *Dflash2State, keep_ctx_len: usize) void {
+        self.epoch +%= 1;
         if (keep_ctx_len < self.ctx_len) {
             self.ctx_len = keep_ctx_len;
             if (keep_ctx_len == 0) {
@@ -1328,7 +1418,7 @@ pub const Dflash2State = struct {
         }
     }
 
-    fn layerView(self: *const Dflash2State, layer_idx: usize, skip: usize, s: Stream) !struct { k: Array, v: Array } {
+    pub fn layerView(self: *const Dflash2State, layer_idx: usize, skip: usize, s: Stream) !struct { k: Array, v: Array } {
         const lkv = &self.layers[layer_idx];
         if (self.ctx_len <= skip or (lkv.k_buf.ctx == null and lkv.kv_buf.ctx == null) or self.cap == 0) {
             return .{ .k = .{ .ctx = null }, .v = .{ .ctx = null } };
@@ -1413,6 +1503,19 @@ pub const Dflash2State = struct {
     fn computeAppendRingGeom(self: *const Dflash2State, write_n: usize, rope_first_pos: usize) RingGeom {
         const win = self.sliding_window;
         if (write_n >= win) {
+            // A whole window of new rows. With the overlap's gap the ring keeps `capLimit()` rows: a fresh buffer
+            // with the rows at [0, win), so the next round can write its padded rows after them.
+            const cap_lim = self.capLimit();
+            if (cap_lim > win) return .{
+                .full_replace = false,
+                .need_realloc = true,
+                .next_cap = cap_lim,
+                .next_head = 0,
+                .next_len = win,
+                .next_base_pos = rope_first_pos,
+                .drop = self.ctx_len,
+                .old_keep = 0,
+            };
             return .{
                 .full_replace = true,
                 .need_realloc = false,
@@ -1427,12 +1530,15 @@ pub const Dflash2State = struct {
         const total_len = self.ctx_len + write_n;
         const drop = total_len -| win;
         const target_len = @min(win, total_len);
-        if (self.cap < target_len) {
+        // A full window grows to `capLimit()`: the window itself, or the window plus the overlap's padded-write gap.
+        const cap_lim = self.capLimit();
+        const want_cap = if (target_len >= win) cap_lim else target_len;
+        if (self.cap < want_cap) {
             var grown: usize = if (self.cap == 0) 256 else self.cap;
-            while (grown < target_len and grown < win) {
-                grown = @min(win, grown * 2);
+            while (grown < want_cap and grown < cap_lim) {
+                grown = @min(cap_lim, grown * 2);
             }
-            if (grown < target_len) grown = target_len;
+            if (grown < want_cap) grown = want_cap;
             return .{
                 .full_replace = false,
                 .need_realloc = true,
@@ -1533,39 +1639,7 @@ pub const Dflash2State = struct {
             nkv_fin = .{ .ctx = null };
         } else {
             const write_start: usize = (self.head + self.ctx_len) % self.cap;
-            if (write_start + write_n <= self.cap) {
-                const dst_lo: c_int = @intCast(write_start);
-                const dst_hi: c_int = @intCast(write_start + write_n);
-                var nkv = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv);
-                try mlx.check(mlx.mlx_slice_update(&nkv, lkv.kv_buf, kv_in.*, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-                out.kv_buf = nkv;
-                nkv = .{ .ctx = null };
-            } else {
-                const first_u: usize = self.cap - write_start;
-                const first_c: c_int = @intCast(first_u);
-                const wn_c: c_int = @intCast(write_n);
-                const ws_c: c_int = @intCast(write_start);
-                const cap_c: c_int = @intCast(self.cap);
-                const sec_c: c_int = @intCast(write_n - first_u);
-
-                var kv_p1 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(kv_p1);
-                try mlx.check(mlx.mlx_slice(&kv_p1, kv_in.*, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, first_c, hd }, 4, &st4, 4, s));
-                var kv_p2 = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(kv_p2);
-                try mlx.check(mlx.mlx_slice(&kv_p2, kv_in.*, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 2, kv_h, wn_c, hd }, 4, &st4, 4, s));
-                var nkv1 = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv1);
-                try mlx.check(mlx.mlx_slice_update(&nkv1, lkv.kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
-                var nkv2 = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv2);
-                try mlx.check(mlx.mlx_slice_update(&nkv2, nkv1, kv_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, sec_c, hd }, 4, &st4, 4, s));
-                cmm.freeArr(&nkv1);
-
-                out.kv_buf = nkv2;
-                nkv2 = .{ .ctx = null };
-            }
+            out.kv_buf = try ringWrite(lkv.kv_buf, kv_in.*, write_start, write_n, self.cap, kv_h, hd, s);
         }
 
         if (!skip_kv_views) {
@@ -1664,28 +1738,17 @@ pub const Dflash2State = struct {
             }
         }
 
-        var cat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cat);
-        {
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            if (trim_off > 0) {
-                for (trimmed_caps[0..captures.len]) |tc_arr| _ = mlx.mlx_vector_array_append_value(vec, tc_arr);
-            } else {
-                for (captures) |cap_arr| _ = mlx.mlx_vector_array_append_value(vec, cap_arr);
-            }
-            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
+        const use_caps: []const Array = if (trim_off > 0) trimmed_caps[0..captures.len] else captures;
+        const kv_rows = try self.allocator.alloc(Array, w.layers.len);
+        @memset(kv_rows, .{ .ctx = null });
+        defer {
+            for (kv_rows) |*a| cmm.freeArr(a);
+            self.allocator.free(kv_rows);
         }
-        const cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
-        defer _ = mlx.mlx_array_free(cat_bf);
-        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
-        defer _ = mlx.mlx_array_free(projected);
-        const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
-        defer _ = mlx.mlx_array_free(enc);
+        const dt = try contextKvRows(w, use_caps, rope_first_pos, kv_rows, s);
 
         const kv_h: c_int = @intCast(cfg.num_key_value_heads);
         const hd: c_int = @intCast(cfg.head_dim);
-        const dt = mlx.mlx_array_dtype(enc);
         const geom = self.computeAppendRingGeom(write_n, rope_first_pos);
 
         const staged = try self.allocator.alloc(LayerKv, w.layers.len);
@@ -1695,74 +1758,8 @@ pub const Dflash2State = struct {
             self.allocator.free(staged);
         }
 
-        const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
-        const use_fused_ctx_kv = fusedCtxKvEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
-        for (w.layers, 0..) |*lw, li| {
-            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
-            defer _ = mlx.mlx_array_free(kv_proj_out);
-            var k_full: Array = .{ .ctx = null };
-            defer cmm.freeArr(&k_full);
-            var v_full: Array = .{ .ctx = null };
-            defer cmm.freeArr(&v_full);
-            const used_fused = use_fused_ctx_kv and lw.k_norm.ctx != null;
-            if (used_fused) {
-                const kv_fused = try dflashKvNormRopeFused(
-                    kv_proj_out,
-                    lw.k_norm,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                    rope_first_pos,
-                    cfg.rope_traditional,
-                    s,
-                );
-                k_full = kv_fused.k;
-                v_full = kv_fused.v;
-            } else {
-                const k_raw = try sliceLastAxis(kv_proj_out, 0, kv_dim, s);
-                defer _ = mlx.mlx_array_free(k_raw);
-                const v_raw = try sliceLastAxis(kv_proj_out, kv_dim, 2 * kv_dim, s);
-                defer _ = mlx.mlx_array_free(v_raw);
-
-                k_full = try normAndRopeHeads(
-                    k_raw,
-                    lw.k_norm,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                    rope_first_pos,
-                    true,
-                    cfg.rope_traditional,
-                    s,
-                );
-                v_full = try normAndRopeHeads(
-                    v_raw,
-                    null,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                    cfg.rope_theta,
-                    0,
-                    false,
-                    false,
-                    s,
-                );
-            }
-
-            var kv_full = mlx.mlx_array_new();
-            defer cmm.freeArr(&kv_full);
-            {
-                const kv_pair = [_]Array{ k_full, v_full };
-                const kv_vec = mlx.mlx_vector_array_new_data(&kv_pair, 2);
-                defer _ = mlx.mlx_vector_array_free(kv_vec);
-                try mlx.check(mlx.mlx_concatenate_axis(&kv_full, kv_vec, 0, s));
-            }
-            cmm.freeArr(&k_full);
-            cmm.freeArr(&v_full);
-
-            staged[li] = try self.stageLayerKvUpdate(li, &kv_full, write_n, geom, kv_h, hd, dt, s);
+        for (0..w.layers.len) |li| {
+            staged[li] = try self.stageLayerKvUpdate(li, &kv_rows[li], write_n, geom, kv_h, hd, dt, s);
         }
 
         for (w.layers, 0..) |_, li| {
@@ -1775,6 +1772,57 @@ pub const Dflash2State = struct {
         self.ctx_len = geom.next_len;
         self.base_pos = geom.next_base_pos;
         self.pool_gen +%= 1;
+        self.epoch +%= 1;
+    }
+
+    /// Whether a padded write of `p_rows` rows fits the free gap after a full live window without touching a live row.
+    pub fn paddedWriteFits(self: *const Dflash2State, p_rows: usize) bool {
+        return p_rows >= 1 and p_rows <= overlap_pad_rows and
+            self.ctx_len == self.sliding_window and self.cap >= self.ctx_len + p_rows and
+            self.layers.len > 0 and self.layers[0].kv_buf.ctx != null;
+    }
+
+    /// The overlap's padded write (`draft_overlap.zig`): `kv_rows[li]` (`[2, HKV, p_rows, D]`, from `contextKvRows`)
+    /// go into the free gap after the full live window, at `(head + ctx_len) % cap`. The geometry does not move:
+    /// `advancePadded` says how many of the rows are real once the round's accept count is known, and the rest stay
+    /// past the live window until the next write covers them.
+    pub fn writePaddedRows(self: *Dflash2State, w: *const Dflash2Weights, kv_rows: []const Array, p_rows: usize, s: Stream) !void {
+        if (!self.paddedWriteFits(p_rows) or kv_rows.len != w.layers.len or kv_rows.len != self.layers.len) return error.Dflash2PaddedWriteNoRoom;
+        const kv_h: c_int = @intCast(w.config.num_key_value_heads);
+        const hd: c_int = @intCast(w.config.head_dim);
+        const st4 = [_]c_int{ 1, 1, 1, 1 };
+        const cap_c: c_int = @intCast(self.cap);
+        const write_start: usize = (self.head + self.ctx_len) % self.cap;
+        const staged = try self.allocator.alloc(LayerKv, self.layers.len);
+        @memset(staged, LayerKv{});
+        defer {
+            for (staged) |*sl| sl.reset();
+            self.allocator.free(staged);
+        }
+        for (self.layers, 0..) |*lkv, li| {
+            staged[li].kv_buf = try ringWrite(lkv.kv_buf, kv_rows[li], write_start, p_rows, self.cap, kv_h, hd, s);
+            staged[li].k_buf = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&staged[li].k_buf, staged[li].kv_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
+            staged[li].v_buf = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&staged[li].v_buf, staged[li].kv_buf, &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
+        }
+        for (self.layers, 0..) |*lkv, li| {
+            lkv.reset();
+            lkv.* = staged[li];
+            staged[li] = .{};
+        }
+        self.pool_gen +%= 1;
+        self.epoch +%= 1;
+    }
+
+    /// After a padded write: `n_real` of its rows are this round's accepted rows. The window stays full, so the
+    /// `n_real` oldest rows leave it.
+    pub fn advancePadded(self: *Dflash2State, n_real: usize) void {
+        std.debug.assert(self.ctx_len == self.sliding_window and n_real >= 1 and n_real <= overlap_pad_rows);
+        self.head = (self.head + n_real) % self.cap;
+        self.base_pos += n_real;
+        self.pool_gen +%= 1;
+        self.epoch +%= 1;
     }
 
     /// Batched context append across multiple lanes (`states.len >= 2`), fusing `fc`, `hidden_norm`,
@@ -2056,6 +2104,7 @@ pub const Dflash2State = struct {
             st.ctx_len = lanes[k].geom.next_len;
             st.base_pos = lanes[k].geom.next_base_pos;
             st.pool_gen +%= 1;
+            st.epoch +%= 1;
         }
     }
 
@@ -2253,6 +2302,7 @@ pub const Dflash2State = struct {
             st.ctx_len = lanes[k].geom.next_len;
             st.base_pos = lanes[k].geom.next_base_pos;
             st.pool_gen +%= 1;
+            st.epoch +%= 1;
         }
     }
 
@@ -2449,6 +2499,7 @@ pub const Dflash2State = struct {
             st.head = next_heads[k];
             st.ctx_len = next_lens[k];
             st.base_pos = next_base_pos[k];
+            st.epoch +%= 1;
         }
         return true;
     }
@@ -2503,6 +2554,30 @@ pub const Dflash2State = struct {
         prof_l0: ?*Df2LayerProf,
         s: Stream,
     ) !Array {
+        return self.forwardDraftHiddenAt(w, .{ .host = anchor_token }, embed_w, eff_drafts, prof_l0, s);
+    }
+
+    /// The block forward. `.host`: the anchor and its position come from the host and this state's geometry. `.lazy`:
+    /// they are arrays from the current round's verify (`draft_overlap.zig`), the ring holds this round's padded rows,
+    /// and the window is the full one the round leaves (`lazyWindow`); only the fused attention and fused QK RoPE read
+    /// those arrays, so the lazy form needs both (`draft_overlap.arm` checks).
+    fn forwardDraftHiddenAt(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor: Anchor,
+        embed_w: Array,
+        eff_drafts: usize,
+        prof_l0: ?*Df2LayerProf,
+        s: Stream,
+    ) !Array {
+        const lazy: ?*const LazyAnchor = switch (anchor) {
+            .lazy => |lz| lz,
+            .host => null,
+        };
+        const anchor_token: u32 = switch (anchor) {
+            .host => |t| t,
+            .lazy => 0,
+        };
         const cfg = &w.config;
         const is_causal = causalEnabled(cfg.is_causal);
         const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
@@ -2525,8 +2600,12 @@ pub const Dflash2State = struct {
         for (1..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
 
         var x = blk_emb: {
-            const ids_arr = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
-            defer _ = mlx.mlx_array_free(ids_arr);
+            var host_ids: Array = .{ .ctx = null };
+            defer cmm.freeArr(&host_ids);
+            const ids_arr = if (lazy) |lz| lz.ids else blk_hid: {
+                host_ids = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{q_len_c}, 1, .int32);
+                break :blk_hid host_ids;
+            };
             var emb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(emb);
             try mlx.check(mlx.mlx_take_axis(&emb, embed_w, ids_arr, 0, s));
@@ -2556,18 +2635,23 @@ pub const Dflash2State = struct {
             cfg.head_dim % 8 == 0 and
             cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
             (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
-        const skip: usize = if (self.ctx_len > 0)
+        if (lazy) |lz| {
+            if (!use_fused_attn or lz.q_len != q_len) return error.Dflash2LazyDraftUnsupported;
+        }
+        const skip: usize = if (lazy != null) 0 else if (self.ctx_len > 0)
             @min(self.ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| self.base_pos)
         else
             0;
-        const eff_ctx_len = self.ctx_len - skip;
+        const eff_ctx_len = if (lazy) |lz| lz.eff_ctx_len else self.ctx_len - skip;
         const hoisted_has_ctx = eff_ctx_len > 0 and (self.layers[0].kv_buf.ctx != null or self.layers[0].k_buf.ctx != null);
         const hoisted_ctx_start: usize = if (hoisted_has_ctx) (self.head + skip) % self.cap else 0;
         const hoisted_ctx_len: usize = if (hoisted_has_ctx) eff_ctx_len else 0;
         const hoisted_cap: c_int = @intCast(self.cap);
         const hoisted_hkv: c_int = @intCast(cfg.num_key_value_heads);
         const hoisted_splits_cfg: c_int = attnSplitsCfg();
-        const hoisted_attn = if (use_fused_attn)
+        const hoisted_attn = if (lazy) |lz|
+            AttnMetaAndSplits{ .meta_arr = try cmm.cloneArr(lz.meta), .kps = lz.kps, .splits = lz.splits }
+        else if (use_fused_attn)
             computeAttnSplitsAndMeta(hoisted_ctx_start, hoisted_ctx_len, hoisted_cap, q_len_c, hoisted_hkv, cfg.sliding_window, hoisted_splits_cfg)
         else
             AttnMetaAndSplits{ .meta_arr = .{ .ctx = null }, .kps = 32, .splits = 1 };
@@ -2582,13 +2666,15 @@ pub const Dflash2State = struct {
             _ = mlx.mlx_array_free(m_arr);
         };
 
-        const hoisted_qkv_pos: Array = if (use_fused_qkv_rope) blk_qp: {
+        // The block's first RoPE position: the lazy anchor's (written by the overlap's verdict on the GPU), or the host's.
+        const host_qkv_pos: Array = if (use_fused_qkv_rope and lazy == null) blk_qp: {
             const pos_i32: i32 = @intCast(anchor_pos);
             break :blk_qp mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
         } else .{ .ctx = null };
-        defer if (hoisted_qkv_pos.ctx != null) {
-            _ = mlx.mlx_array_free(hoisted_qkv_pos);
+        defer if (host_qkv_pos.ctx != null) {
+            _ = mlx.mlx_array_free(host_qkv_pos);
         };
+        const hoisted_qkv_pos: Array = if (lazy) |lz| lz.pos else host_qkv_pos;
         const hoisted_qkv_fmeta: Array = if (use_fused_qkv_rope) blk_qf: {
             const fmeta_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
             break :blk_qf mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
@@ -2645,6 +2731,7 @@ pub const Dflash2State = struct {
             defer cmm.freeArr(&bv);
 
             const can_fused_qkv = use_fused_qkv_rope and lw.q_norm.ctx != null and lw.k_norm.ctx != null;
+            if (lazy != null and !can_fused_qkv) return error.Dflash2LazyDraftUnsupported;
             if (can_fused_qkv) {
                 const qkv_heads = try dflashQkvNormRopeFusedWithMeta(
                     qkv,
@@ -3164,39 +3251,13 @@ pub const Dflash2State = struct {
             return res;
         }
 
-        const sel = &w.selector.?;
-        const tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
-        defer {
-            _ = mlx.mlx_array_free(tk.ids);
-            _ = mlx.mlx_array_free(tk.logprobs);
-        }
-        const topk_ns: u64 = if (do_prof) df2Mark(&[_]Array{ tk.ids, tk.logprobs }, &t_p) else 0;
-
-        const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
-        defer _ = mlx.mlx_array_free(hp);
-        const hp_ns: u64 = if (do_prof) df2Mark(&[_]Array{hp}, &t_p) else 0;
-
-        var cands_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cands_flat);
-        try mlx.check(mlx.mlx_reshape(&cands_flat, tk.ids, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
-
-        var unary_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(unary_flat);
-        try mlx.check(mlx.mlx_reshape(&unary_flat, tk.logprobs, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
-
-        const probs = try dflashEdgesProbsFusedWithMass(
-            cands_flat,
-            unary_flat,
-            hp,
-            sel.predecessor_codebook,
-            sel.successor_codebook,
-            anchor_token,
-            eff_drafts,
-            tk.k,
-            trueMassEnabled(),
-            s,
-        );
-        defer _ = mlx.mlx_array_free(probs);
+        var topk_ns: u64 = 0;
+        var hp_ns: u64 = 0;
+        var dc = try candidatesFromHidden(w, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, .{ .host = anchor_token }, if (do_prof) &t_p else null, &topk_ns, &hp_ns, s);
+        defer dc.deinit();
+        const cands_flat = dc.cands_flat;
+        const probs = dc.probs;
+        const tk_k = dc.k;
 
         {
             const eval_vec = mlx.mlx_vector_array_new();
@@ -3212,23 +3273,7 @@ pub const Dflash2State = struct {
             break :blk_ed dt;
         } else 0;
 
-        const cptr = mlx.mlx_array_data_int32(cands_flat) orelse return error.MlxArrayDataNull;
-        const pptr = mlx.mlx_array_data_float32(probs) orelse return error.MlxArrayDataNull;
-        const tree_out = buildBestFirstTreeEv(
-            anchor_token,
-            cptr[0 .. eff_drafts * tk.k],
-            pptr[0 .. eff_drafts * tk.k * tk.k],
-            eff_drafts,
-            tk.k,
-            target_w,
-            max_children,
-            stops,
-            calibSlope(),
-            calibDecay(),
-            evStepMs(),
-            evBaseMs(),
-            evMinWidth(),
-        );
+        const tree_out = try treeFromCandidates(anchor_token, cands_flat, probs, eff_drafts, tk_k, target_w, max_children, stops);
         if (do_prof) {
             const t_end = df2NowNs();
             const tree_cpu_ns = t_end - t_p;
@@ -3264,6 +3309,127 @@ pub const Dflash2State = struct {
             );
         }
         return tree_out;
+    }
+
+    pub const DraftCandidates = struct {
+        cands_flat: Array, // [eff_drafts * k] int32
+        probs: Array, // [eff_drafts * k * k] float32
+        k: usize,
+
+        pub fn deinit(self: *DraftCandidates) void {
+            cmm.freeArr(&self.cands_flat);
+            cmm.freeArr(&self.probs);
+        }
+    };
+
+    pub const AnchorId = union(enum) {
+        host: u32,
+        lazy: Array, // [1] int32
+    };
+
+    /// The selector's inputs from the block's draft hidden rows: top-k candidates (Q2 + HINT8 rerank when on), the
+    /// hidden projection and the edge probabilities. Nothing is evaluated. The serial tree draft and the overlap's
+    /// queued draft both run this one path.
+    fn candidatesFromHidden(
+        w: *const Dflash2Weights,
+        draft_hidden: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+        anchor_id: AnchorId,
+        t_p: ?*u64,
+        topk_ns: *u64,
+        hp_ns: *u64,
+        s: Stream,
+    ) !DraftCandidates {
+        const cfg = &w.config;
+        const sel: *const CandidateSelector = if (w.selector) |*sp| sp else return error.Dflash2NoSelector;
+        const tk = try extractDraftTopK(cfg, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, s);
+        defer {
+            _ = mlx.mlx_array_free(tk.ids);
+            _ = mlx.mlx_array_free(tk.logprobs);
+        }
+        if (t_p) |tp| topk_ns.* = df2Mark(&[_]Array{ tk.ids, tk.logprobs }, tp);
+
+        const hp = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer _ = mlx.mlx_array_free(hp);
+        if (t_p) |tp| hp_ns.* = df2Mark(&[_]Array{hp}, tp);
+
+        var cands_flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cands_flat);
+        try mlx.check(mlx.mlx_reshape(&cands_flat, tk.ids, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
+
+        var unary_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(unary_flat);
+        try mlx.check(mlx.mlx_reshape(&unary_flat, tk.logprobs, &[_]c_int{@intCast(eff_drafts * tk.k)}, 1, s));
+
+        const probs = switch (anchor_id) {
+            .host => |aid| try dflashEdgesProbsFusedWithMass(cands_flat, unary_flat, hp, sel.predecessor_codebook, sel.successor_codebook, aid, eff_drafts, tk.k, trueMassEnabled(), s),
+            .lazy => |aid_arr| try dflashEdgesProbsFusedWithMassArr(cands_flat, unary_flat, hp, sel.predecessor_codebook, sel.successor_codebook, aid_arr, eff_drafts, tk.k, trueMassEnabled(), s),
+        };
+        return .{ .cands_flat = cands_flat, .probs = probs, .k = tk.k };
+    }
+
+    /// The overlap's queued draft (`draft_overlap.zig`): the block forward and the selector inputs for the next round,
+    /// from `lazy`'s arrays. Nothing is evaluated.
+    pub fn draftCandidatesLazy(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        lazy: *const LazyAnchor,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !DraftCandidates {
+        const draft_hidden = try self.forwardDraftHiddenAt(w, .{ .lazy = lazy }, embed_w, eff_drafts, null, w.s);
+        defer _ = mlx.mlx_array_free(draft_hidden);
+        var topk_ns: u64 = 0;
+        var hp_ns: u64 = 0;
+        return candidatesFromHidden(w, draft_hidden, lm_head, q2_draft_head, suppress_mask, eff_drafts, .{ .lazy = lazy.anchor_id }, null, &topk_ns, &hp_ns, w.s);
+    }
+
+    /// The best-first EV tree from evaluated candidates (`cands_flat`, `probs`).
+    pub fn treeFromCandidates(
+        anchor_token: u32,
+        cands_flat: Array,
+        probs: Array,
+        eff_drafts: usize,
+        k: usize,
+        target_w: usize,
+        max_children: usize,
+        stops: []const u32,
+    ) !TreeResult {
+        const cptr = mlx.mlx_array_data_int32(cands_flat) orelse return error.MlxArrayDataNull;
+        const pptr = mlx.mlx_array_data_float32(probs) orelse return error.MlxArrayDataNull;
+        return buildBestFirstTreeEv(
+            anchor_token,
+            cptr[0 .. eff_drafts * k],
+            pptr[0 .. eff_drafts * k * k],
+            eff_drafts,
+            k,
+            target_w,
+            max_children,
+            stops,
+            calibSlope(),
+            calibDecay(),
+            evStepMs(),
+            evBaseMs(),
+            evMinWidth(),
+        );
+    }
+
+    /// The window the next round's draft reads once a padded write's real rows are known: the ring stays full, so
+    /// the skip, the window length and the attention split do not depend on the accept count; only the window's
+    /// start does (`head + accepted + skip`, computed on the GPU).
+    pub fn lazyWindow(self: *const Dflash2State, w: *const Dflash2Weights, q_len: u32) LazyWindow {
+        const win: usize = w.config.sliding_window;
+        const anchor_rel: usize = self.ctx_len; // anchor position minus the advanced base
+        const skip: usize = @min(self.ctx_len, anchor_rel -| (win - 1));
+        const eff = self.ctx_len - skip;
+        const sk = computeSplitsAndKps(@as(c_int, @intCast(eff)) + @as(c_int, @intCast(q_len)), @intCast(w.config.num_key_value_heads), attnSplitsCfg());
+        return .{ .skip = skip, .eff_ctx_len = eff, .kps = sk.kps, .splits = sk.splits };
     }
 
     fn applyConvPrepBatch(
@@ -5601,6 +5767,140 @@ pub const Dflash2State = struct {
 };
 
 // ── Attention, RoPE, Mask, MLP Helpers ──
+
+/// The context K/V rows for `caps` (`[1, M, hidden]` per target layer, already trimmed to the window): `fc` and
+/// `hidden_norm`, then per layer `kv_proj` with the K norm and RoPE from `rope_first_pos`. `out[li]` gets that layer's
+/// `[2, HKV, M, D]` rows (K then V). The serial append and the overlap's padded append (`draft_overlap.zig`) both run
+/// this one path. Returns the rows' dtype.
+pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_pos: usize, out: []Array, s: Stream) !mlx.mlx_dtype {
+    const cfg = &w.config;
+    if (out.len != w.layers.len) return error.InvalidDflash2CaptureCount;
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (caps) |cap_arr| _ = mlx.mlx_vector_array_append_value(vec, cap_arr);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 2, s));
+    }
+    const cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
+    defer _ = mlx.mlx_array_free(cat_bf);
+    const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+    defer _ = mlx.mlx_array_free(projected);
+    const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
+    defer _ = mlx.mlx_array_free(enc);
+    const dt = mlx.mlx_array_dtype(enc);
+
+    const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
+    const use_fused_ctx_kv = fusedCtxKvEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
+    errdefer for (out) |*a| cmm.freeArr(a);
+    for (w.layers, 0..) |*lw, li| {
+        const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+        defer _ = mlx.mlx_array_free(kv_proj_out);
+        var k_full: Array = .{ .ctx = null };
+        defer cmm.freeArr(&k_full);
+        var v_full: Array = .{ .ctx = null };
+        defer cmm.freeArr(&v_full);
+        const used_fused = use_fused_ctx_kv and lw.k_norm.ctx != null;
+        if (used_fused) {
+            const kv_fused = try dflashKvNormRopeFused(
+                kv_proj_out,
+                lw.k_norm,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                rope_first_pos,
+                cfg.rope_traditional,
+                s,
+            );
+            k_full = kv_fused.k;
+            v_full = kv_fused.v;
+        } else {
+            const k_raw = try sliceLastAxis(kv_proj_out, 0, kv_dim, s);
+            defer _ = mlx.mlx_array_free(k_raw);
+            const v_raw = try sliceLastAxis(kv_proj_out, kv_dim, 2 * kv_dim, s);
+            defer _ = mlx.mlx_array_free(v_raw);
+
+            k_full = try normAndRopeHeads(
+                k_raw,
+                lw.k_norm,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                rope_first_pos,
+                true,
+                cfg.rope_traditional,
+                s,
+            );
+            v_full = try normAndRopeHeads(
+                v_raw,
+                null,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+                cfg.rope_theta,
+                0,
+                false,
+                false,
+                s,
+            );
+        }
+
+        var kv_full = mlx.mlx_array_new();
+        defer cmm.freeArr(&kv_full);
+        {
+            const kv_pair = [_]Array{ k_full, v_full };
+            const kv_vec = mlx.mlx_vector_array_new_data(&kv_pair, 2);
+            defer _ = mlx.mlx_vector_array_free(kv_vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&kv_full, kv_vec, 0, s));
+        }
+        cmm.freeArr(&k_full);
+        cmm.freeArr(&v_full);
+
+        out[li] = kv_full;
+        kv_full = .{ .ctx = null };
+    }
+    return dt;
+}
+
+/// Writes `write_n` rows of `kv_in` (`[2, HKV, write_n, D]`) into the ring buffer `kv_buf` (`[2, HKV, cap, D]`) from
+/// row `write_start`, wrapping once at `cap`. Returns the updated buffer.
+fn ringWrite(kv_buf: Array, kv_in: Array, write_start: usize, write_n: usize, cap: usize, kv_h: c_int, hd: c_int, s: Stream) !Array {
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    if (write_start + write_n <= cap) {
+        const dst_lo: c_int = @intCast(write_start);
+        const dst_hi: c_int = @intCast(write_start + write_n);
+        var nkv = mlx.mlx_array_new();
+        errdefer cmm.freeArr(&nkv);
+        try mlx.check(mlx.mlx_slice_update(&nkv, kv_buf, kv_in, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+        return nkv;
+    } else {
+        const first_u: usize = cap - write_start;
+        const first_c: c_int = @intCast(first_u);
+        const wn_c: c_int = @intCast(write_n);
+        const ws_c: c_int = @intCast(write_start);
+        const cap_c: c_int = @intCast(cap);
+        const sec_c: c_int = @intCast(write_n - first_u);
+
+        var kv_p1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kv_p1);
+        try mlx.check(mlx.mlx_slice(&kv_p1, kv_in, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, first_c, hd }, 4, &st4, 4, s));
+        var kv_p2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(kv_p2);
+        try mlx.check(mlx.mlx_slice(&kv_p2, kv_in, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 2, kv_h, wn_c, hd }, 4, &st4, 4, s));
+        var nkv1 = mlx.mlx_array_new();
+        errdefer cmm.freeArr(&nkv1);
+        try mlx.check(mlx.mlx_slice_update(&nkv1, kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
+        var nkv2 = mlx.mlx_array_new();
+        errdefer cmm.freeArr(&nkv2);
+        try mlx.check(mlx.mlx_slice_update(&nkv2, nkv1, kv_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, sec_c, hd }, 4, &st4, 4, s));
+        cmm.freeArr(&nkv1);
+
+        return nkv2;
+    }
+}
 
 fn toDtypeLike(x: Array, like: Array, s: Stream) !Array {
     var out = mlx.mlx_array_new();
@@ -8127,6 +8427,7 @@ pub const Dflash2GroupKvPool = struct {
         st.ctx_len = ent.ctx_len;
         st.base_pos = ent.base_pos;
         st.pool_gen +%= 1;
+        st.epoch +%= 1;
         self.tombstoneRow(row);
         return true;
     }
@@ -10654,15 +10955,31 @@ pub fn dflashEdgesProbsFusedWithMass(
     true_mass: bool,
     s: Stream,
 ) !Array {
+    const aid: i32 = @intCast(anchor_id);
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+    return dflashEdgesProbsFusedWithMassArr(cands_flat, unary_flat, hp, pred_codebook, succ_codebook, aid_arr, r, k, true_mass, s);
+}
+
+/// `dflashEdgesProbsFusedWithMass` with the anchor id read from `aid_arr` (`[1]` int32) on the GPU.
+pub fn dflashEdgesProbsFusedWithMassArr(
+    cands_flat: Array, // [r * k] int32
+    unary_flat: Array, // [r * k] float32
+    hp: Array, // [1, r, rank]
+    pred_codebook: Array, // [vocab, rank]
+    succ_codebook: Array, // [vocab, rank]
+    aid_arr: Array, // [1] int32
+    r: usize,
+    k: usize,
+    true_mass: bool,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (r == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
     const hp_cast = try toDtypeLike(hp, pred_codebook, s);
     defer _ = mlx.mlx_array_free(hp_cast);
     const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
     defer _ = mlx.mlx_array_free(succ_cast);
-    const aid: i32 = @intCast(anchor_id);
-    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(aid_arr);
 
     const rank = mlx.getShape(hp_cast)[2];
     const dt = mlx.mlx_array_dtype(pred_codebook);
@@ -12142,6 +12459,39 @@ test "gpu-q4h8: dflash2 card Q2 top-32 sampled draft validity" {
         const tok_i = toks1[0][di];
         try testing.expect(tok_i < vocab_u);
         try testing.expect(p1[di * vocab_u + tok_i] > 0.0);
+    }
+}
+
+test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const name = "MLX_SERVE_QWEN4_DFLASH2_OVERLAP";
+    const prev_flag = g_overlap_flag.swap(0, .monotonic);
+    defer _ = g_overlap_flag.swap(prev_flag, .monotonic);
+    const prev_env: ?[:0]u8 = if (std.c.getenv(name)) |raw| try testing.allocator.dupeSentinel(u8, std.mem.span(raw), 0) else null;
+    defer {
+        if (prev_env) |v| {
+            _ = env.setenv(name, v.ptr, 1);
+            testing.allocator.free(v);
+        } else _ = env.unsetenv(name);
+    }
+
+    const cases = [_]struct { val: ?[*:0]const u8, on: bool }{
+        .{ .val = null, .on = true },
+        .{ .val = "", .on = true },
+        .{ .val = "0", .on = false },
+        .{ .val = "1", .on = true },
+    };
+    for (cases) |c| {
+        if (c.val) |v| _ = env.setenv(name, v, 1) else _ = env.unsetenv(name);
+        g_overlap_flag.store(0, .monotonic);
+        try testing.expectEqual(c.on, overlapEnabled());
+        // The ring grows to the window plus the padded-write gap exactly while the overlap is on.
+        var st: Dflash2State = undefined;
+        st.sliding_window = 2048;
+        try testing.expectEqual(@as(usize, 2048) + (if (c.on) overlap_pad_rows else 0), st.capLimit());
     }
 }
 

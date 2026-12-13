@@ -3912,7 +3912,7 @@ fn w1TestRandBf16(alloc: std.mem.Allocator, seed: u64, shape: []const c_int, sca
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (raw) |*p| p.* = w1TestBf16Bits(rng.floatNorm(f32) * scale);
-    return mlx.mlx_array_new_data(raw.ptr, shape.ptr, shape.len, .bfloat16);
+    return mlx.mlx_array_new_data(raw.ptr, shape.ptr, @intCast(shape.len), .bfloat16);
 }
 
 fn w1TestHint8Linear(alloc: std.mem.Allocator, seed: u64, rows: c_int, cols: c_int, s: Stream) !LinearWeight {
@@ -4001,6 +4001,7 @@ pub fn runWave12W1GdnPersistParity(s: Stream) !void {
             }
             return .ok;
         }
+        fn opRelease(_: *abi.KvView) callconv(.c) void {}
         fn opStateRows(_: [*]const abi.Handle, _: u32, _: u32, _: abi.StateSlot, _: abi.Stream) callconv(.c) abi.Array {
             return .{ .ctx = null };
         }
@@ -4012,6 +4013,7 @@ pub fn runWave12W1GdnPersistParity(s: Stream) !void {
             .append = &opAppend,
             .append_ring = &opAppendRing,
             .view = &opView,
+            .release = &opRelease,
             .append_rows = &opAppendRows,
             .state = &opState,
             .set_state = &opSetState,
