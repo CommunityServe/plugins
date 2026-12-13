@@ -901,6 +901,20 @@ pub fn setMoeGroupS2FuseOverrideForTest(val: u8) u8 {
 var g_h4l_grp_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_h4l_grp_v2_logged: std.atomic.Value(bool) = .init(false);
 var g_h4l_m17_reglut_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_quant_with_rot_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_moe_quant_with_rot_logged: std.atomic.Value(bool) = .init(false);
+
+/// Opt-in fused `quantizeI8WithRot` for MoE small-M grouped path (`MLX_SERVE_QWEN4_MOE_QUANT_WITH_ROT=1`, default OFF).
+pub fn moeQuantWithRotEnabled() bool {
+    const cached = g_moe_quant_with_rot_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_QUANT_WITH_ROT")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_quant_with_rot_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 /// Opt-in grouped Reg-LUT V2 HINT4L MoE (fused S1 SwiGLU+H256+sorted + S2 SMEM Reg-LUT det_i32 scatter, `MLX_SERVE_QWEN4_H4L_GRP_V2=1`, default OFF).
 pub fn h4lGrpV2Enabled() bool {
@@ -3307,6 +3321,13 @@ fn forwardAtLayer(
     }
 
     // Shared expert (on prefill fuse Stage-1+SwiGLU+H256+quant -> gemmI8Block when HINT8, else swigluQuantHint8 -> gemmI8Block; on decode fuse swigluRotHint8 -> gemvHint8PreRotated).
+    const xrot_dt_moe: mlx.mlx_dtype = if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
+    const want_quant_with_rot = moeQuantWithRotEnabled() and
+        x_2d.ctx != null and
+        m > tnx.hint8_gemv.max_m and
+        m <= moeDecodeMaxM() and
+        @rem(k, 256) == 0 and
+        (mw.routed == .hint4l or mw.routed == .hint8);
     var s_down = if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
@@ -3322,10 +3343,25 @@ fn forwardAtLayer(
             mw.shared_gate_up.?.hint8.rows == 2 * s_inter and dn_hw.cols == s_inter)
         blk_fused_s1: {
             const sgu_hw = &mw.shared_gate_up.?.hint8;
-            const qx = try x_cache.getQuant(x_key, x_2d, sgu_hw.fmt, s);
+            const qx = if (want_quant_with_rot) blk_qwr: {
+                if (!g_moe_quant_with_rot_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged fused quantizeI8WithRot for MoE small-M (M={d}, K={d})\n", .{ m, k });
+                }
+                break :blk_qwr try x_cache.getQuantWithRot(x_key, x_2d, sgu_hw.fmt, xrot_dt_moe, s);
+            } else try x_cache.getQuant(x_key, x_2d, sgu_hw.fmt, s);
             break :blk_fused_s1 try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx.q, sgu_hw.q, qx.s, sgu_hw.s, sh_s);
         } else blk_unfused_s1: {
             if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
+            if (want_quant_with_rot and mw.shared_gate_up.? == .hint8 and
+                mw.shared_gate_up.?.hint8.fmt.scale == .block and
+                mw.shared_gate_up.?.hint8.fmt.h == 256 and
+                mw.shared_gate_up.?.hint8.fmt.b == 256)
+            {
+                if (!g_moe_quant_with_rot_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged fused quantizeI8WithRot for MoE small-M (M={d}, K={d})\n", .{ m, k });
+                }
+                _ = try x_cache.getQuantWithRot(x_key, x_2d, mw.shared_gate_up.?.hint8.fmt, xrot_dt_moe, s);
+            }
             const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
             break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, sh_s);
@@ -3417,7 +3453,12 @@ fn forwardAtLayer(
             mw.shared_gate_up.?.hint8.fmt
         else
             .{ .h = 256, .scale = .block, .b = 256 };
-        const qx = try x_cache.getQuant(x_key, x_2d, fmt_r, s);
+        const qx = if (want_quant_with_rot) blk_qwr_r: {
+            if (!g_moe_quant_with_rot_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged fused quantizeI8WithRot for MoE small-M (M={d}, K={d})\n", .{ m, k });
+            }
+            break :blk_qwr_r try x_cache.getQuantWithRot(x_key, x_2d, fmt_r, xrot_dt_moe, s);
+        } else try x_cache.getQuant(x_key, x_2d, fmt_r, s);
         if (!g_moe_router_i8_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged HINT8 NAX fused moeRouterTopKGatePrefillI8 (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
         }

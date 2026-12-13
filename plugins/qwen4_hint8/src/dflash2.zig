@@ -3612,9 +3612,15 @@ pub const Dflash2State = struct {
                 lw.mlp_down.hint8.cols == @as(u32, @intCast(inter_c)) and
                 lw.mlp_down.hint8.rows == @as(u32, @intCast(hidden_c)) and
                 @rem(hidden_c, 256) == 0 and @rem(inter_c, 256) == 0)
-                tnx.blockConfigFor(lw.mlp_down.hint8.fmt, tot_q_c, @intCast(lw.mlp_down.hint8.rows), @intCast(lw.mlp_down.hint8.cols))
-            else
-                null;
+            blk_dn_cfg: {
+                const tile_mode_df = h8l.smallMBlockTileMode();
+                const dn_n: c_int = @intCast(lw.mlp_down.hint8.rows);
+                const dn_k: c_int = @intCast(lw.mlp_down.hint8.cols);
+                break :blk_dn_cfg (if (tile_mode_df > 0)
+                    tnx.tune.qwen4SmallMBlockConfig(tile_mode_df, lw.mlp_down.hint8.fmt, tot_q_c, dn_n, dn_k)
+                else
+                    null) orelse tnx.blockConfigFor(lw.mlp_down.hint8.fmt, tot_q_c, dn_n, dn_k);
+            } else null;
             const down = if (nax_dn_cfg) |blk_cfg| blk_nax_mlp: {
                 const gu_hw = &lw.gate_up_proj.hint8;
                 const dn_hw = &lw.mlp_down.hint8;

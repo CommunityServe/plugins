@@ -27838,3 +27838,18 @@ test "gpu-q4h8: Wave 5B NAX-Q2 + MoE-GrpV2 exact" {
     try tnx.hint4l.moe.runWave5MoeGrpV2Parity(st);
     std.debug.print("gpu-q4h8: Wave 5B NAX-Q2 + MoE-GrpV2 exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 7 exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    std.debug.print("\n=== Wave 7A: MODE-17 32-bit Antisym Reg-LUT + Prefetch + P8 + S2_ITERS=2/4 ===\n", .{});
+    try tnx.hint4l.moe.runWave6MoeM17RegLutParity(st);
+    std.debug.print("\n=== Wave 7B: quantizeI8WithRot + 64-TG Router1TG + GroupDesc ===\n", .{});
+    try tnx.hint8_moe_fused.runWave7BMoeFrontendParity(st);
+    std.debug.print("\n=== Wave 7C: Fused GDN Lazy-Commit (EPI_MODE=11 LAZY_COMMIT=1) ===\n", .{});
+    try tnx.qwen4.epilogue.runWave7CGdnLazyCommitParity(st);
+    std.debug.print("\n=== Wave 7D: HC Down BN=32 (128-TG) & QSA K37 8+8 + Reg-Q ===\n", .{});
+    try tnx.qwen4.hc.runWave7DHcDownBn32Parity(st);
+    try tnx.qsa.runWave7DQsaK37FastParity(st);
+    std.debug.print("gpu-q4h8: Wave 7 exact -> PASS\n", .{});
+}

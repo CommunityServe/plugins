@@ -814,6 +814,52 @@ pub const ActCache = struct {
         return self.qa_b256.?;
     }
 
+    /// Computes both `(q, s)` and rotated `rot_bf16`/`rot_f32` in one fused launch (`quantizeI8WithRot`)
+    /// when neither is cached yet, populating both slots in `ActCache` so downstream consumers skip `rotateHint8`.
+    pub fn getQuantWithRot(
+        self: *ActCache,
+        key_ctx: ?*anyopaque,
+        x_2d: Array,
+        fmt: Format,
+        rot_dt: mlx.mlx_dtype,
+        s: Stream,
+    ) !tnx.QuantI8 {
+        if (x_2d.ctx == null) {
+            return self.getQuant(key_ctx, x_2d, fmt, s);
+        }
+        self.prepareFor(key_ctx, x_2d);
+        const want_f32 = rot_dt == .float32;
+        const has_rot = if (want_f32) self.rot_f32.ctx != null else self.rot_bf16.ctx != null;
+        if (fmt.scale == .row) {
+            if (self.qa_rf) |qa| return qa;
+            if (!has_rot and (rot_dt == .bfloat16 or rot_dt == .float32)) {
+                const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
+                self.qa_rf = .{ .q = qr.q, .s = qr.s };
+                if (want_f32) {
+                    self.rot_f32 = qr.x_rot;
+                } else {
+                    self.rot_bf16 = qr.x_rot;
+                }
+                return self.qa_rf.?;
+            }
+            self.qa_rf = try tnx.quantizeI8(x_2d, fmt, .x, s);
+            return self.qa_rf.?;
+        }
+        if (self.qa_b256) |qa| return qa;
+        if (!has_rot and (rot_dt == .bfloat16 or rot_dt == .float32)) {
+            const qr = try tnx.quantizeI8WithRot(x_2d, fmt, .x, rot_dt, s);
+            self.qa_b256 = .{ .q = qr.q, .s = qr.s };
+            if (want_f32) {
+                self.rot_f32 = qr.x_rot;
+            } else {
+                self.rot_bf16 = qr.x_rot;
+            }
+            return self.qa_b256.?;
+        }
+        self.qa_b256 = try tnx.quantizeI8(x_2d, fmt, .x, s);
+        return self.qa_b256.?;
+    }
+
     pub fn getQuantSmallB256(self: *ActCache, key_ctx: ?*anyopaque, x_2d: Array, s: Stream) !tnx.QuantI8 {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
         self.prepareFor(key_ctx, x_2d);
