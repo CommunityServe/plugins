@@ -6176,6 +6176,40 @@ fn verifyKicksAfter(li: usize, n_layers: usize, kick_sched: bool, kick: usize, e
     return (ev_every > 0 and li + 1 < n_layers and (li + 1) % ev_every == 0) or next_ple_ids;
 }
 
+const GroupCadence = struct {
+    kick: usize,
+    schedule: bool,
+    every: usize,
+
+    fn resolve(multi: bool, override: i32, inherited: GroupCadence) GroupCadence {
+        if (!multi or override < 0) return inherited;
+        return .{ .kick = @intCast(override), .schedule = false, .every = 0 };
+    }
+};
+
+test "gpu-q4h8: group cadence preserves solo and last write step" {
+    const inherited: GroupCadence = .{ .kick = 3, .schedule = false, .every = 4 };
+    const fixed: GroupCadence = .{ .kick = 0, .schedule = true, .every = 2 };
+    for ([_]GroupCadence{ inherited, fixed }) |original| {
+        try std.testing.expectEqual(original, GroupCadence.resolve(false, 1, original));
+        try std.testing.expectEqual(original, GroupCadence.resolve(true, -1, original));
+        try std.testing.expectEqual(GroupCadence{ .kick = 0, .schedule = false, .every = 0 }, GroupCadence.resolve(true, 0, original));
+    }
+    for ([_]i32{ 1, 3, 5 }, [_]usize{ 39, 14, 8 }, [_]usize{ 38, 38, 34 }) |interval, expected, final_layer| {
+        const cadence = GroupCadence.resolve(true, interval, fixed);
+        var count: usize = 0;
+        var last: usize = 0;
+        for (0..40) |li| {
+            if (verifyKicksAfter(li, 40, cadence.schedule, cadence.kick, 0, false)) {
+                last = li;
+                count += 1;
+            }
+        }
+        try std.testing.expectEqual(expected, count);
+        try std.testing.expectEqual(final_layer, last);
+    }
+}
+
 pub fn trunkVerifyForward(
     m: *load_mod.LoadedModel,
     trunk_slot: *model_mod.SlotState,
@@ -8810,9 +8844,12 @@ pub fn trunkVerifyForwardGroup(
     var pending: ?hc.HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const kick: usize = verifyEvalKick();
-    const kick_sched = verifyKickSchedEnabled();
-    const ev_every = verifyEvalEvery();
+    const cadence = GroupCadence.resolve(cmm.inMultiStreamGroup(), groupEvalKick(), .{
+        .kick = verifyEvalKick(), .schedule = verifyKickSchedEnabled(), .every = verifyEvalEvery(),
+    });
+    const kick = cadence.kick;
+    const kick_sched = cadence.schedule;
+    const ev_every = cadence.every;
 
     // Each lane's deferred writes from its last commit ride this verify's last async step (see trunkVerifyForward).
     var last_kick: ?usize = null;
