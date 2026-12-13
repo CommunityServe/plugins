@@ -13438,7 +13438,7 @@ fn tryTakeLazyGdnLayer(
     layer_u32: u32,
     conv_ins: []const Array,
     ssm_ins: []const Array,
-    trunk_slots: []*model_mod.SlotState,
+    trunk_slots: []const *model_mod.SlotState,
 ) !?LazyGdnLayerHit {
     if (!g_lazy_gdn_active.load(.acquire)) return null;
     var old_pl: Array = .{ .ctx = null };
