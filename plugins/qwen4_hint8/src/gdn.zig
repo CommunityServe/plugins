@@ -2058,7 +2058,7 @@ pub fn forwardBatchedDecodePersist(
         const det = ly.detachArraysLocked();
         drop_conv = det.conv;
         drop_ssm = det.ssm;
-        if (det.ssm_scale) |sc| drop_ssm_sc = sc;
+        if (det.ssm_scale) |ssm_sc| drop_ssm_sc = ssm_sc;
         if (pool.persist_epoch.load(.acquire) == epoch_snap) {
             ly.has_data = true;
             ly.cap = b_cnt;
