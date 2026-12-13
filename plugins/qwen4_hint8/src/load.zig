@@ -758,6 +758,18 @@ fn releaseUnjoinedParts(layers: []Layer, mtp_w: ?*mtp_mod.MtpWeights) void {
 
 pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_dir: []const u8, src: *const Source, s: Stream) !LoadedModel {
     const prefix = probePrefix(src) orelse return error.MissingWeight;
+    // Every table is held in memory (ple_table.holdResident): the mode only says whether the copy is mlock'd, and a table
+    // that does not fit beside the weights stops the load. Resolved before any weight loads, so a retired or unknown
+    // setting refuses at once.
+    const resident_raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |p| std.mem.span(p) else null;
+    const resident = ple_table.resolveResidentMode(resident_raw) catch |e| {
+        if (e == error.NgramOffloadRetired) {
+            log.err("[qwen4_hint8] MLX_SERVE_QWEN4_NGRAM_RESIDENT={s}: the on-disk PLE n-gram reader (offload) is retired; every table is held in memory. Unset it, or set 1 or wired\n", .{resident_raw.?});
+        } else {
+            log.err("[qwen4_hint8] MLX_SERVE_QWEN4_NGRAM_RESIDENT={s} is not a setting: unset, 1, auto or wired\n", .{resident_raw.?});
+        }
+        return e;
+    };
     var eval_list: std.ArrayList(Array) = .empty;
     defer eval_list.deinit(allocator);
     var hint4l_packed_src: std.ArrayList(Array) = .empty;
@@ -958,7 +970,30 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     var hash = try ple_table.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, config.ngram_eos);
     try overrideHashFromCheckpoint(src, try std.fmt.bufPrint(&nb, "{s}.layers.{d}", .{ prefix, ple_idx }), &hash);
 
-    var table = try ple_table.EmbeddedBf16Table.open(allocator, model_dir, ple_idx, config.split_ngram_parts);
+    // Where the table is (ple_table.resolveTableDir): MLX_SERVE_QWEN4_NGRAM_TABLE, the pack itself, or the directory the
+    // pack's ple_ngram_table names next to it; a table outside the pack must be the format (and digest) the pack expects.
+    const env_table: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_TABLE")) |p| std.mem.span(p) else null;
+    var table_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ext = &config.ple_ngram_table;
+    const table_loc = ple_table.resolveTableDir(allocator, &table_dir_buf, model_dir, env_table, ext) catch |e| {
+        if (e == error.NgramTableNotFound) {
+            if (ext.present) {
+                log.err("[qwen4_hint8] this pack's PLE n-gram table is the repo {s}: download it as {s}/ next to the pack (or set MLX_SERVE_QWEN4_NGRAM_TABLE=<its directory>); not found beside {s}\n", .{ ext.repo(), ext.dir(), model_dir });
+            } else {
+                log.err("[qwen4_hint8] {s} holds no PLE n-gram table and names none: set MLX_SERVE_QWEN4_NGRAM_TABLE=<the table directory>\n", .{model_dir});
+            }
+        }
+        return e;
+    };
+    ple_table.checkTableDir(allocator, table_loc, config.ple_ngram_format, ext) catch |e| {
+        log.err("[qwen4_hint8] the PLE n-gram table at {s} ({s}) is not the one this pack expects ({s}{s}{s}): {s}\n", .{
+            table_loc.dir, @tagName(table_loc.kind), config.ple_ngram_format.label(), if (ext.present) ", sha256 " else "", if (ext.present) ext.sha256[0..16] else "", @errorName(e),
+        });
+        return e;
+    };
+    log.info("[qwen4_hint8] PLE n-gram table: {s} at {s} ({s})\n", .{ @tagName(table_loc.kind), table_loc.dir, config.ple_ngram_format.label() });
+
+    var table = try ple_table.EmbeddedBf16Table.open(allocator, table_loc.dir, ple_idx, config.split_ngram_parts, config.ple_ngram_format);
     errdefer table.close();
 
     var gpu_bytes: u64 = cmm.arrayNbytes(emb_w);
@@ -990,57 +1025,43 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
     if (mtp_w) |*mw| gpu_bytes += mw.residentBytes();
     if (dflash2_w) |*dw| gpu_bytes += dw.residentBytes();
 
-    const resident_raw: ?[]const u8 = if (std.c.getenv("MLX_SERVE_QWEN4_NGRAM_RESIDENT")) |p| std.mem.span(p) else null;
-    const resident = try ple_table.resolveResidentMode(resident_raw);
     const resident_mode = resident.mode;
     // "(default)" or "(MLX_SERVE_QWEN4_NGRAM_RESIDENT=<value>)": where the mode came from.
     const mode_src: [2][]const u8 = if (resident.from_env) .{ "MLX_SERVE_QWEN4_NGRAM_RESIDENT=", resident_raw.? } else .{ "default", "" };
     const total_ram = ple_table.totalRamBytes();
-    const ple_gib = @as(f64, @floatFromInt(table.payload_bytes)) / (1024.0 * 1024.0 * 1024.0);
-    if (resident_mode == .off) {
-        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}), rows read from disk per lookup\n", .{
-            ple_gib, resident_mode.label(), mode_src[0], mode_src[1],
-        });
-    } else if (!ple_table.residentFits(gpu_bytes, table.payload_bytes, total_ram)) {
-        log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}) does not fit beside {d:.2} GiB weights / {d:.2} GiB RAM, rows read from disk per lookup\n", .{
-            ple_gib,
-            resident_mode.label(),
-            mode_src[0],
-            mode_src[1],
-            @as(f64, @floatFromInt(gpu_bytes)) / (1024.0 * 1024.0 * 1024.0),
-            @as(f64, @floatFromInt(total_ram)) / (1024.0 * 1024.0 * 1024.0),
-        });
-    } else {
-        var ts0: std.c.timespec = undefined;
-        _ = std.c.clock_gettime(.MONOTONIC, &ts0);
-        const t0_ms = @as(i64, @intCast(ts0.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts0.nsec)), 1_000_000);
-        if (table.hold(32, resident_mode == .wired)) |_| {
-            var ts1: std.c.timespec = undefined;
-            _ = std.c.clock_gettime(.MONOTONIC, &ts1);
-            const t1_ms = @as(i64, @intCast(ts1.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts1.nsec)), 1_000_000);
-            log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB): mode {s} ({s}{s}), held in memory, read in {d} ms\n", .{
+    const gib = 1024.0 * 1024.0 * 1024.0;
+    const ple_gib = @as(f64, @floatFromInt(table.payload_bytes)) / gib;
+    var ts0: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts0);
+    const t0_ms = @as(i64, @intCast(ts0.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts0.nsec)), 1_000_000);
+    table.holdResident(resident_mode, gpu_bytes, total_ram) catch |e| {
+        if (e == error.NgramTableDoesNotFit) {
+            const four_bit = table.format != .bf16;
+            log.err("[qwen4_hint8] the PLE n-gram table ({s}, {d:.2} GiB) does not fit beside {d:.2} GiB of weights in 7/8 of {d:.2} GiB RAM; every table is held in memory. {s}{s}{s}\n", .{
+                table.format.label(),
                 ple_gib,
-                resident_mode.label(),
-                mode_src[0],
-                mode_src[1],
-                @max(@as(i64, 0), t1_ms - t0_ms),
+                @as(f64, @floatFromInt(gpu_bytes)) / gib,
+                @as(f64, @floatFromInt(total_ram)) / gib,
+                if (four_bit) "It is already a 4-bit table: this box needs more memory" else "The 4-bit table ",
+                if (four_bit) "" else ple_table.four_bit_table_repo,
+                if (four_bit) "." else " (about 11.3 GiB) serves every pack: download it next to the pack or set MLX_SERVE_QWEN4_NGRAM_TABLE=<its directory>",
             });
-        } else |err| {
-            log.warn("[qwen4_hint8] PLE n-gram table hold failed ({s}); reading from disk per lookup\n", .{@errorName(err)});
+        } else {
+            log.err("[qwen4_hint8] reading the PLE n-gram table ({d:.2} GiB) into memory failed: {s}\n", .{ ple_gib, @errorName(e) });
         }
-    }
-    if (!table.isHeld() and ple_table.offloadFastEnabled()) {
-        if (table.enableOffload()) |_| {
-            const info = table.offloadInfo();
-            log.info("[qwen4_hint8] PLE offload cache: {d} MiB LRU ({d} rows), {d} IO threads, MADV_RANDOM+F_RDAHEAD=0\n", .{
-                info.cache_mb,
-                info.lru_cap,
-                info.io_threads,
-            });
-        } else |err| {
-            log.warn("[qwen4_hint8] PLE offload cache init failed ({s}); using legacy mmap\n", .{@errorName(err)});
-        }
-    }
+        return e;
+    };
+    var ts1: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts1);
+    const t1_ms = @as(i64, @intCast(ts1.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts1.nsec)), 1_000_000);
+    log.info("[qwen4_hint8] PLE n-gram table ({d:.2} GiB, {s}): mode {s} ({s}{s}), held in memory, read in {d} ms\n", .{
+        ple_gib,
+        table.format.label(),
+        resident_mode.label(),
+        mode_src[0],
+        mode_src[1],
+        @max(@as(i64, 0), t1_ms - t0_ms),
+    });
 
     log.info("[qwen4_hint8] loaded {s}: {d} layers ({d} linear, {d} full), HINT8 linears={d}, BF16 linears={d}, HINT8 MoEs={d}, HINT4L MoEs={d}, GPU={d:.2} GiB, PLE={d:.2} GiB ({s})\n", .{
         if (r.hint4l_moes > 0) "HINT4L" else if (config.hint8.enabled) "HINT8" else "BF16",
@@ -1053,7 +1074,7 @@ pub fn load(allocator: std.mem.Allocator, config: *const cfg_mod.Config, model_d
         r.hint4l_moes,
         @as(f64, @floatFromInt(gpu_bytes)) / (1024.0 * 1024.0 * 1024.0),
         ple_gib,
-        if (table.isHeld()) "in-memory" else "mmap-disk",
+        "in-memory",
     });
     logPrecision();
 

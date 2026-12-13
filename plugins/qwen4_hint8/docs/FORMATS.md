@@ -43,6 +43,16 @@ and 256 must divide K.
 | HINT4XL, stacked experts | `.weight`, `.mscales`, `.scales` | U8 [E, N, K/2]; U8 [E, N, K/16]; F32 [E, N, K/256] |
 | HINT4L, stacked experts | `.weight`, `.mscales`, `.scales` | U8 [E, N, K/2]; U64 [E, N, K/256]; F32 [E, N, K/256] |
 | HINT4M, stacked experts | `.weight`, `.mscales`, `.scales` | U8 [E, N, K/2]; U32 [E, N, K/256]; F32 [E, N, K/256] |
+| PLE n-gram table, BF16 | `…ngram_embedding.shard_<i>.weight` | BF16 [rows, 128] |
+| PLE n-gram table, HINT4L (L4G16-B128F) | `…ngram_embedding.shard_<i>.weight` | U8 [rows, 72] |
+| PLE n-gram table, HINT4XL (L4G16M8-B128F) | `…ngram_embedding.shard_<i>.weight` | U8 [rows, 76] |
+
+An L4G16-B128F row holds 128 values in 72 bytes, with no rotation. Bytes 0–63 are the 4-bit codes (value k in byte k/2,
+even k in the low nibble). Bytes 64–67 are a little-endian u32 whose nibble g selects the `HINT4_LUT_G16` row for
+values 16g to 16g+15. Bytes 68–71 are the f32 scale s. Value k = bf16_rne(s × LUT[row][code]). An L4G16M8-B128F row
+(76 bytes) has the same codes, then one byte per group at 64 + g naming a row of the 256-row `HINT4_LUT_G16_M8` (the
+HINT4XL experts' table), then the f32 scale at bytes 72–75. The plugin decodes each row to BF16 as it gathers it, so the
+PLE projection reads the same BF16 embedding as from a BF16 table.
 
 A single matrix stores its scales block-major, [K/256, N], the layout TurboNAX's `gemmI8Block` reads. Stacked experts
 store scales and selectors row-contiguous per expert, [E, N, …], so one expert row stays together for the MoE gather
@@ -81,6 +91,31 @@ present (a missing field counts as 256); any other value is a named error (`conf
 decoder (Section 1). Unless `emit_as_hint8` is true, the plugin also refuses an `expert_format` other than
 `hint4l-g16`, `hint4l-g16-m8`, `hint4l-g32`, `hint8` or `raw`, and a `trunk_format` other than `hint8` or `raw`, with
 `UnsupportedHint4lFormat`.
+
+A pack whose n-gram table is HINT4L carries this block (TurboNAX `tools/quantize/quantize_ple_ngram.py`, which rounds
+each row by GPTQ on the PLE projection's Gram matrix; other fields record the rounding):
+
+```json
+"ple_ngram_quant": { "format": "L4G16-B128F", "row_width": 128, "row_bytes": 72, "lut": "HINT4_LUT_G16",
+  "rotation": "none", "lut_sha256": "3f7de03b…", "rounding": "gptq", ... }
+```
+
+A HINT4XL table's block has `"format": "L4G16M8-B128F"`, `"row_bytes": 76`, `"lut": "HINT4_LUT_G16_M8"` and that table's
+sha256 (5cce5a5b…). The plugin requires each format's own values, the sha256 of the table it decodes with, and
+`ple_embed_dim` = 128 × the n-gram heads.
+
+A pack whose table ships in its own repo leaves the shard tensors out and adds a block naming it:
+
+```json
+"ple_ngram_table": { "repo": "OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", "dir": "Qwen4-35B-A3B-NGRAM-HINT4XL",
+  "sha256": "<sha256 of the table's ple_ngram_table.json>" }
+```
+
+The table directory holds the shard tensors (with their own `model.safetensors.index.json`) and `ple_ngram_table.json`,
+whose `format` object is the `ple_ngram_quant` marker of its rows. The plugin looks for the directory in
+`MLX_SERVE_QWEN4_NGRAM_TABLE`, then in the pack, then next to the pack under `dir`. A table outside the pack must match
+the pack's `ple_ngram_quant` format and, when the pack names one, its `sha256`; otherwise the load stops by name. Anything else is refused with `UnsupportedPleNgramFormat`. Without the block, the table must
+be BF16.
 
 ## 4. Activations
 

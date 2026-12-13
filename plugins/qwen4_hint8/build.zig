@@ -88,6 +88,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "mlx_serve", .module = mlx_serve },
                 .{ .name = "mlx_c", .module = mlx_c },
+                .{ .name = "turbonax", .module = turbonax_mod },
             },
         }),
     });

@@ -8,6 +8,7 @@ const abi = kit.abi.plugin;
 const sdk = kit.sdk;
 const generation = kit.generation;
 const env_file = @import("src/env_file.zig");
+const ple_table = @import("src/ple_table.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_moe", "qwen4_moe_text" };
 
@@ -257,6 +258,10 @@ pub const Config = struct {
     norm_convention: NormConvention = .delta,
     hint8: Hint8QuantMeta = .{},
     embedded_ngram: bool = false,
+    /// The PLE n-gram table's row format: BF16 unless the pack carries a `ple_ngram_quant` marker.
+    ple_ngram_format: ple_table.RowFormat = .bf16,
+    /// The pack's `ple_ngram_table` block: the table lives in its own directory (ple_table.resolveTableDir).
+    ple_ngram_table: ple_table.ExternalTable = .{},
 
     pub fn isLinearLayer(self: *const Config, layer_idx: u32) bool {
         if (self.has_explicit_layer_types and layer_idx < self.layer_is_global.len) {
@@ -317,6 +322,7 @@ pub const ParseError = error{
     Unsupported,
     UnsupportedHint8Config,
     UnsupportedHint4lFormat,
+    UnsupportedPleNgramFormat,
     InvalidNormConvention,
     InvalidPleLayer,
     OutOfMemory,
@@ -337,6 +343,71 @@ fn checkHint4lFormat(obj: std.json.ObjectMap, key: []const u8, allowed: []const 
     }
     kit.log.err("qwen4_hint8: hint4l_quant.{s} \"{s}\" is not a format this plugin decodes (docs/FORMATS.md section 1)\n", .{ key, v.string });
     return error.UnsupportedHint4lFormat;
+}
+
+/// The `ple_ngram_quant` marker (TurboNAX tools/quantize/quantize_ple_ngram.py) of a quantized n-gram table: its `format`
+/// names one of `ple_table.RowFormat.quantized` (L4G16-B128F or L4G16M8-B128F), and every other field must be that
+/// format's own (RowFormat owns the values). Any other value is refused by name: the loader would read the rows wrong.
+fn parsePleNgramQuant(v: std.json.Value) ParseError!ple_table.RowFormat {
+    if (v != .object) return error.InvalidConfigField;
+    const fv = field(v.object, "format") orelse return error.UnsupportedPleNgramFormat;
+    if (fv != .string) return error.UnsupportedPleNgramFormat;
+    const fmt: ple_table.RowFormat = for (ple_table.RowFormat.quantized) |q| {
+        if (std.mem.eql(u8, fv.string, q.markerFormat().?)) break q;
+    } else {
+        kit.log.err("qwen4_hint8: ple_ngram_quant.format \"{s}\" is not an n-gram table format this plugin decodes\n", .{fv.string});
+        return error.UnsupportedPleNgramFormat;
+    };
+    const strings = [_][2][]const u8{ .{ "lut", fmt.lutName() }, .{ "rotation", "none" } };
+    for (strings) |kv| {
+        const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
+        if (got != .string or !std.mem.eql(u8, got.string, kv[1])) {
+            kit.log.err("qwen4_hint8: ple_ngram_quant.{s} is not \"{s}\", the n-gram table format this plugin decodes\n", .{ kv[0], kv[1] });
+            return error.UnsupportedPleNgramFormat;
+        }
+    }
+    const ints = [_]struct { []const u8, u64 }{
+        .{ "row_width", ple_table.RowFormat.hint4l_row_width },
+        .{ "row_bytes", fmt.rowBytes(ple_table.RowFormat.hint4l_row_width) },
+    };
+    for (ints) |kv| {
+        const got = field(v.object, kv[0]) orelse return error.UnsupportedPleNgramFormat;
+        if (try u64Of(got) != kv[1]) {
+            kit.log.err("qwen4_hint8: ple_ngram_quant.{s} is not {d}\n", .{ kv[0], kv[1] });
+            return error.UnsupportedPleNgramFormat;
+        }
+    }
+    const want_sha = fmt.lutSha256Hex();
+    const sha = field(v.object, "lut_sha256") orelse return error.UnsupportedPleNgramFormat;
+    if (sha != .string or !std.mem.eql(u8, sha.string, &want_sha)) {
+        kit.log.err("qwen4_hint8: ple_ngram_quant.lut_sha256 is not {s}, the {s} this plugin decodes with\n", .{ &want_sha, fmt.lutName() });
+        return error.UnsupportedPleNgramFormat;
+    }
+    return fmt;
+}
+
+/// The `ple_ngram_table` block of a pack whose n-gram table ships in its own repo: `repo` (the HF id to download),
+/// `dir` (that directory's name, looked for next to the pack) and `sha256` (64 lowercase hex, the digest of the table's
+/// ple_ngram_table.json). Untrusted: bounded lengths and character sets; `dir` is one path component.
+fn parsePleNgramTable(v: std.json.Value) ParseError!ple_table.ExternalTable {
+    if (v != .object) return error.InvalidConfigField;
+    var t: ple_table.ExternalTable = .{ .present = true };
+    const r = field(v.object, "repo") orelse return error.InvalidConfigField;
+    const d = field(v.object, "dir") orelse return error.InvalidConfigField;
+    const h = field(v.object, "sha256") orelse return error.InvalidConfigField;
+    if (r != .string or d != .string or h != .string) return error.InvalidConfigField;
+    if (r.string.len == 0 or r.string.len > t.repo_buf.len or d.string.len == 0 or d.string.len > t.dir_buf.len or h.string.len != 64)
+        return error.InvalidConfigField;
+    for (r.string) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '/')) return error.InvalidConfigField;
+    for (d.string) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return error.InvalidConfigField;
+    if (std.mem.eql(u8, d.string, ".") or std.mem.eql(u8, d.string, "..")) return error.InvalidConfigField;
+    for (h.string) |ch| if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return error.InvalidConfigField;
+    @memcpy(t.repo_buf[0..r.string.len], r.string);
+    t.repo_len = r.string.len;
+    @memcpy(t.dir_buf[0..d.string.len], d.string);
+    t.dir_len = d.string.len;
+    @memcpy(&t.sha256, h.string[0..64]);
+    return t;
 }
 
 fn field(obj: std.json.ObjectMap, key: []const u8) ?std.json.Value {
@@ -505,10 +576,25 @@ pub fn parseJson(c: *Config, root: std.json.ObjectMap) ParseError!void {
         if (c.hint8.block_size != 256 or c.hint8.hadamard != 256) return error.UnsupportedHint8Config;
     }
 
+    if (field(root, "ple_ngram_quant")) |pq| c.ple_ngram_format = try parsePleNgramQuant(pq);
+    if (field(root, "ple_ngram_table")) |pt| {
+        c.ple_ngram_table = try parsePleNgramTable(pt);
+        if (c.ple_ngram_format == .bf16) {
+            kit.log.err("qwen4_hint8: ple_ngram_table names an external n-gram table, but the pack has no ple_ngram_quant format\n", .{});
+            return error.UnsupportedPleNgramFormat;
+        }
+    }
+
     if (c.num_hidden_layers == 0 or c.num_hidden_layers > 128) return error.InvalidConfigField;
     if (c.hidden_size == 0 or c.head_dim == 0 or c.num_attention_heads == 0 or c.num_key_value_heads == 0) return error.InvalidConfigField;
     if (c.ngram_size < 2 or c.ngram_size > max_ngram_size) return error.InvalidConfigField;
     if (c.heads_per_ngram == 0 or (c.ngram_size - 1) * c.heads_per_ngram > max_heads) return error.InvalidConfigField;
+    if (c.ple_ngram_format != .bf16 and
+        c.ple_embed_dim != (c.ngram_size - 1) * c.heads_per_ngram * ple_table.RowFormat.hint4l_row_width)
+    {
+        kit.log.err("qwen4_hint8: a quantized n-gram table needs ple_embed_dim = heads x 128, got {d}\n", .{c.ple_embed_dim});
+        return error.UnsupportedPleNgramFormat;
+    }
 }
 
 const gpa = std.heap.c_allocator;
@@ -711,6 +797,110 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
         try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
         try std.testing.expectEqual(case.block, p.spec.native_block);
     }
+}
+
+test "qwen4_hint8: ple_ngram_quant selects the HINT4L or HINT4XL n-gram table and refuses by name any other table format" {
+    const head =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ple_embed_dim":
+    ;
+    const mid =
+        \\,"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}
+    ;
+    const sha = ple_table.RowFormat.hint4l_g16_b128f.lutSha256Hex();
+    // The digest of the 256 table bytes, as TurboNAX's quantizer records it (hashlib.sha256(HINT4_LUT_G16.tobytes())).
+    try std.testing.expectEqualStrings("3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444", &sha);
+    // The M8 table's 4,096 bytes: g16-m8-v1 (TurboNAX docs/formats/hint4.md, src/hint4l/lut_g16_m8_v1.npy).
+    const sha_m8 = ple_table.RowFormat.hint4xl_g16m8_b128f.lutSha256Hex();
+    try std.testing.expectEqualStrings("5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc", &sha_m8);
+    const Case = struct { dim: []const u8, marker: []const u8, want: ParseError!ple_table.RowFormat };
+    const good_xl = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\",\"rounding\":\"gptq\"}";
+    const good = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\",\"rounding\":\"gptq\"}";
+    const cases = [_]Case{
+        .{ .dim = "2048", .marker = "", .want = .bf16 },
+        .{ .dim = "2048", .marker = good, .want = .hint4l_g16_b128f },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-H256-B256F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"h128\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":70,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"00\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16-B128F\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "7", .want = error.InvalidConfigField },
+        // 16 heads x 128 values must be the embedding width.
+        .{ .dim = "1024", .marker = good, .want = error.UnsupportedPleNgramFormat },
+        // HINT4XL: its own table name, row size and table digest, and none of HINT4L's.
+        .{ .dim = "2048", .marker = good_xl, .want = .hint4xl_g16m8_b128f },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":72,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "2048", .marker = "{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"3f7de03b14fdf445f776b71b0ffc23caf3621a2196819e2cd412223abfe91444\"}", .want = error.UnsupportedPleNgramFormat },
+        .{ .dim = "1024", .marker = good_xl, .want = error.UnsupportedPleNgramFormat },
+    };
+    for (cases) |k| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.dim, mid, if (k.marker.len > 0) ",\"ple_ngram_quant\":" else "", k.marker, "}" });
+        defer std.testing.allocator.free(json);
+        var c: Config = .{};
+        if (k.want) |fmt| {
+            try parseInto(&c, null, json, true);
+            try std.testing.expectEqual(fmt, c.ple_ngram_format);
+        } else |err| {
+            try std.testing.expectError(err, parseInto(&c, null, json, true));
+        }
+    }
+}
+
+test "qwen4_hint8: ple_ngram_table names the table's repo, directory and digest, bounded, and needs a quantized table format" {
+    const head =
+        \\{"model_type":"qwen4_moe","text_config":{"vocab_size":248320,"hidden_size":2048,"num_hidden_layers":40,
+        \\"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,
+        \\"hc_count":4,"hc_lowrank":256,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ple_embed_dim":2048,
+        \\"ngram_vocab_size_base":10000000,"make_ngram_vocab_size_divisible_by":512,"split_ngram_parts":128,
+        \\"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\"linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\"linear_conv_kernel_dim":4,"max_position_embeddings":1048576,"bos_token_id":248044,"eos_token_id":248044,
+        \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
+        \\"hint4l_quant":{"trunk_format":"hint8","expert_format":"hint4l-g16","hadamard":256,"block_size":256}
+    ;
+    const quant = ",\"ple_ngram_quant\":{\"format\":\"L4G16M8-B128F\",\"row_width\":128,\"row_bytes\":76,\"lut\":\"HINT4_LUT_G16_M8\",\"rotation\":\"none\",\"lut_sha256\":\"5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc\"}";
+    const Case = struct { quant: []const u8, table: []const u8, want: ?ParseError };
+    const cases = [_]Case{
+        .{ .quant = quant, .table = "{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL\",\"dir\":\"Qwen4-35B-A3B-NGRAM-HINT4XL\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\"}", .want = null },
+        .{ .quant = quant, .table = "{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL\",\"dir\":\"..\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\"}", .want = error.InvalidConfigField },
+        .{ .quant = quant, .table = "{\"repo\":\"OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL\",\"dir\":\"a/b\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\"}", .want = error.InvalidConfigField },
+        .{ .quant = quant, .table = "{\"repo\":\"Opensource WTF\",\"dir\":\"t\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\"}", .want = error.InvalidConfigField },
+        .{ .quant = quant, .table = "{\"repo\":\"r\",\"dir\":\"t\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1\"}", .want = error.InvalidConfigField },
+        .{ .quant = quant, .table = "{\"repo\":\"r\",\"dir\":\"t\",\"sha256\":\"1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F1F\"}", .want = error.InvalidConfigField },
+        .{ .quant = quant, .table = "{\"repo\":\"r\",\"dir\":\"t\"}", .want = error.InvalidConfigField },
+        // An external table is a quantized table: without ple_ngram_quant the pack is refused by name.
+        .{ .quant = "", .table = "{\"repo\":\"r\",\"dir\":\"t\",\"sha256\":\"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f\"}", .want = error.UnsupportedPleNgramFormat },
+    };
+    for (cases) |k| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ head, k.quant, ",\"ple_ngram_table\":", k.table, "}" });
+        defer std.testing.allocator.free(json);
+        var c: Config = .{};
+        if (k.want) |err| {
+            try std.testing.expectError(err, parseInto(&c, null, json, true));
+        } else {
+            try parseInto(&c, null, json, true);
+            try std.testing.expect(c.ple_ngram_table.present);
+            try std.testing.expectEqual(ple_table.RowFormat.hint4xl_g16m8_b128f, c.ple_ngram_format);
+            try std.testing.expectEqualStrings("OpensourceWTF/Qwen4-35B-A3B-NGRAM-HINT4XL", c.ple_ngram_table.repo());
+            try std.testing.expectEqualStrings("Qwen4-35B-A3B-NGRAM-HINT4XL", c.ple_ngram_table.dir());
+            try std.testing.expectEqualStrings("1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f", &c.ple_ngram_table.sha256);
+        }
+    }
+    // A pack without the block keeps its table in the pack.
+    const plain = try std.mem.concat(std.testing.allocator, u8, &.{ head, quant, "}" });
+    defer std.testing.allocator.free(plain);
+    var c: Config = .{};
+    try parseInto(&c, null, plain, true);
+    try std.testing.expect(!c.ple_ngram_table.present);
 }
 
 test "qwen4_hint8: hint4l_quant refuses by name an expert or trunk format the loader would decode wrongly" {
