@@ -75,3 +75,17 @@ pub fn hcGroupNorm(x: Array, norm_w: Array, ones_hidden: Array, hc: c_int, hidde
     try mlx.check(mlx.mlx_multiply(&out, n4, norm_w, s));
     return out;
 }
+
+/// Thread-local guard marking multi-stream batched verify / batched draft (`B >= 2`) so
+/// multi-stream small-M kernels never fire during single-stream (`B=1`) short-prompt prefill.
+threadlocal var g_multi_stream_group: bool = false;
+
+pub fn inMultiStreamGroup() bool {
+    return g_multi_stream_group;
+}
+
+pub fn setMultiStreamGroup(on: bool) bool {
+    const prev = g_multi_stream_group;
+    g_multi_stream_group = on;
+    return prev;
+}

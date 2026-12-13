@@ -81,7 +81,7 @@ pub const RoundWrites = struct {
 /// set in ONE `async_eval`, from a fixed buffer (no allocation); the deferred handles are released after it. Arrays the
 /// verify's earlier steps already scheduled cost only a status check there.
 pub fn evalWithNext(writes: []const *RoundWrites, step: []const Array) void {
-    var buf: [384]Array = undefined;
+    var buf: [2048]Array = undefined;
     var n: usize = step.len;
     for (writes) |wr| n += wr.next.items.len;
     if (n == step.len) {
