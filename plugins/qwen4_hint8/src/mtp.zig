@@ -6739,7 +6739,7 @@ pub fn trunkVerifyForward(
                 break :blk_lin ao;
             },
             .full => |*aw| blk_full: {
-                const ao = try trunkFullAttnVerifyLayer(c, aw, &trunk_slot.qsa_layers[li], pre_a.mixed, a_rot_opt, pre_j_opt, cache_ops, cache, @as(u32, @intCast(qi)), offset, batch, seq_len, tree, is_linear, tree_paths_slice, depth_arr, path_arr, anc_arr, angles_opt, eps_arr_opt, &cached_tree_mask, &cached_tree_mask_hist, &qsa_cache, none_mask, s, &cap_out.qsa_raw_ks[qi], &cap_out.kv_ks[qi], &cap_out.kv_vs[qi]);
+                const ao = try trunkFullAttnVerifyLayer(c, aw, &trunk_slot.qsa_layers[li], pre_a.mixed, a_rot_opt, pre_j_opt, cache_ops, cache, attn.kvCacheLayerIdx(@intCast(qi), li), offset, batch, seq_len, tree, is_linear, tree_paths_slice, depth_arr, path_arr, anc_arr, angles_opt, eps_arr_opt, &cached_tree_mask, &cached_tree_mask_hist, &qsa_cache, none_mask, s, &cap_out.qsa_raw_ks[qi], &cap_out.kv_ks[qi], &cap_out.kv_vs[qi]);
                 qi += 1;
                 if (bp_on) bp_attn_ns += mtpProfNowNs() - bp_att_0;
                 break :blk_full ao;
@@ -8230,7 +8230,7 @@ fn commitRoundWithEvalBatchOpts5(
                         v_acc = try gatherRowsAxisWithIdx(v_ver, 2, path, path_idx_opt, s);
                     }
                     var kv_v: abi.KvView = .{};
-                    const v_app = open.cache_ops.append(open.cache, @intCast(qi), .{ .ctx = k_acc.ctx }, .{ .ctx = v_acc.ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
+                    const v_app = open.cache_ops.append(open.cache, attn.kvCacheLayerIdx(@intCast(qi), li), .{ .ctx = k_acc.ctx }, .{ .ctx = v_acc.ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
                     if (!v_app.isOk()) return error.CacheAppendFailed;
                     open.cache_ops.release(&kv_v);
                 }
@@ -9515,6 +9515,7 @@ pub fn trunkVerifyForwardGroup(
         const rd_top: c_int = @intCast(c.rotaryDims());
         const qsa_budget_top: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
         var want_kv_pool = attn.groupKvPoolEnabled() and
+            @hasField(abi.Caps, "slot_state") and
             greedy_only and
             n_lanes >= 2 and
             n_lanes <= attn.TrunkGroupKvPool.max_pool_cap and
@@ -9547,7 +9548,11 @@ pub fn trunkVerifyForwardGroup(
                 }
                 if (!want_kv_pool) break;
                 if (!trunk_slots[k].kv_pool_bound) {
-                    if (@as(c_int, @intCast(cache_ops.len(caches[k], 0))) != h0) {
+                    // Host `settleNativeRound` guard: never bind an unbound slot that already has
+                    // rows in host KVCache (e.g. serial prefill). Only slots already bound in
+                    // `TrunkGroupKvPool` (from `forwardPrefillGroup`) or brand-new empty slots
+                    // (`h0 == 0` and host KV len == 0) may use `TrunkGroupKvPool`.
+                    if (h0 != 0 or cache_ops.len(caches[k], attn.kvCacheLayerIdx(0, li0)) != 0) {
                         want_kv_pool = false;
                         break;
                     }
@@ -11284,7 +11289,7 @@ pub fn trunkVerifyForwardGroup(
                             qsa_is_sparse[k] = lane_sparse;
                             if (!lane_sparse and !qsa_mixed_on) break :blk_qb false;
                             if (offsets[k] != qsa_s.hist_len) break :blk_qb false;
-                            const kv_hist_len = cache_ops.len(caches[k], @intCast(qi));
+                            const kv_hist_len = cache_ops.len(caches[k], attn.kvCacheLayerIdx(@intCast(qi), li));
                             if (lane_sparse) {
                                 n_qsa_sparse += 1;
                                 const nb_hist = @divTrunc(qsa_s.hist_len, ratio);
@@ -11313,7 +11318,7 @@ pub fn trunkVerifyForwardGroup(
                         defer for (0..n_lanes) |k| {
                             if (kv_has_hist[k]) cache_ops.release(&kv_views[k]);
                         };
-                        const kv_layer: u32 = @intCast(qi);
+                        const kv_layer: u32 = attn.kvCacheLayerIdx(@intCast(qi), li);
                         var all_pv_ok = true;
                         for (0..n_lanes) |k| {
                             if (qsa_is_sparse[k]) {
@@ -11499,7 +11504,7 @@ pub fn trunkVerifyForwardGroup(
                             const qsa_s = &trunk_slots[k].qsa_layers[li];
                             if (qsa_s.hist_len + wk > qsa_budget_lim) break :blk_db false;
                             if (offsets[k] != qsa_s.hist_len) break :blk_db false;
-                            const hist_len: c_int = @intCast(cache_ops.len(caches[k], @intCast(qi)));
+                            const hist_len: c_int = @intCast(cache_ops.len(caches[k], attn.kvCacheLayerIdx(@intCast(qi), li)));
                             if (hist_len != qsa_s.hist_len) break :blk_db false;
                         }
                         break :blk_db true;
@@ -11516,7 +11521,7 @@ pub fn trunkVerifyForwardGroup(
                             if (kv_has_hist[k]) cache_ops.release(&kv_views[k]);
                         };
 
-                        const kv_layer: u32 = @intCast(qi);
+                        const kv_layer: u32 = attn.kvCacheLayerIdx(@intCast(qi), li);
                         var max_nb: c_int = 0;
                         var all_kv_bf16 = true;
                         for (0..n_lanes) |k| {
@@ -11694,7 +11699,7 @@ pub fn trunkVerifyForwardGroup(
                             _ = mlx.mlx_array_free(qsa_blocks);
                         };
 
-                        const kv_layer: u32 = @intCast(qi);
+                        const kv_layer: u32 = attn.kvCacheLayerIdx(@intCast(qi), li);
                         const hist_len: c_int = @intCast(cache_ops.len(caches[k], kv_layer));
                         var kv_view: abi.KvView = .{};
                         var has_hist = false;
@@ -11802,7 +11807,7 @@ pub fn trunkVerifyForwardGroup(
                     // Fallback per-lane separate Q/K/V/idx projections.
                     var o_parts: [max_group_lanes]Array = @splat(.{ .ctx = null });
                     defer for (0..n_lanes) |k| cmm.freeArr(&o_parts[k]);
-                    const kv_layer: u32 = @intCast(qi);
+                    const kv_layer: u32 = attn.kvCacheLayerIdx(@intCast(qi), li);
                     for (0..n_lanes) |k| {
                         const beg = row_off[k];
                         const wk = row_len[k];

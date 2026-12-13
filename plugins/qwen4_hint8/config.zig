@@ -204,6 +204,11 @@ pub fn batchPrefillEnabled() bool {
     return parseEnvBoolOpt("MLX_SERVE_QWEN4_BATCH_PREFILL") orelse false;
 }
 
+/// Opt-in persistent trunk `GroupKvPool` (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`, default OFF).
+pub fn groupKvPoolEnabled() bool {
+    return parseEnvBoolOpt("MLX_SERVE_QWEN4_GROUP_KV_POOL") orelse false;
+}
+
 pub const NormConvention = enum { delta, folded };
 
 pub const Hint8QuantMeta = struct {
@@ -643,6 +648,16 @@ pub fn facts(c: *Config) abi.Parsed {
             p.caps.batches_prefill = true;
         }
     }
+    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled()) {
+        // Pool-bound batched slots store full-attention KV directly in `TrunkGroupKvPool` without
+        // populating host `KVCache.entries`, so `settleNativeRound` skips them cleanly while
+        // `owns_decode_state + slot_state` lets the host track per-slot `cache.step` in
+        // `settleRow`/`forwardBatched` with full concurrent batching. Any non-pooled fallback or
+        // pool export writes to `attn.kvCacheLayerIdx(qi, li)` (never layer 0) so `KVCache.update`
+        // never double-increments `cache.step`.
+        p.caps.owns_decode_state = true;
+        p.caps.slot_state = true;
+    }
     p.shell = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,
@@ -976,19 +991,26 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
     ;
     _ = unsetenv("MLX_SERVE_GDN_STATE_F32");
     _ = unsetenv("MLX_SERVE_QWEN4_BATCH_PREFILL");
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_KV_POOL");
     defer _ = unsetenv("MLX_SERVE_GDN_STATE_F32");
     defer _ = unsetenv("MLX_SERVE_QWEN4_BATCH_PREFILL");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_GROUP_KV_POOL");
 
-    // Defaults: FP32 GDN SSM state ON, batched prefill OFF.
+    // Defaults: FP32 GDN SSM state ON, batched prefill OFF, group KV pool OFF.
     var c: Config = .{};
     try std.testing.expect(c.ssm_state_f32);
     try std.testing.expect(gdnStateF32Enabled());
     try std.testing.expect(!batchPrefillEnabled());
+    try std.testing.expect(!groupKvPoolEnabled());
     try parseInto(&c, null, sample, true);
     try std.testing.expect(c.ssm_state_f32);
     const p_def = facts(&c);
     try std.testing.expect(p_def.shell.state_dtype == .f32);
     try std.testing.expect(p_def.cache.ssm_state.dtype == .f32);
+    try std.testing.expect(!p_def.caps.owns_decode_state);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(!p_def.caps.slot_state);
+    }
     if (@hasField(abi.Caps, "batches_prefill")) {
         try std.testing.expect(!p_def.caps.batches_prefill);
     }
@@ -1014,5 +1036,14 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
     const p_bp = facts(&c);
     if (@hasField(abi.Caps, "batches_prefill")) {
         try std.testing.expect(p_bp.caps.batches_prefill);
+    }
+
+    // Opt-in GroupKvPool sets owns_decode_state + slot_state (when supported by kit ABI).
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_GROUP_KV_POOL", "1", 1));
+    try std.testing.expect(groupKvPoolEnabled());
+    const p_kvp = facts(&c);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(p_kvp.caps.owns_decode_state);
+        try std.testing.expect(p_kvp.caps.slot_state);
     }
 }
