@@ -8084,7 +8084,7 @@ pub fn draftStep(
     try commitRound(m, mw, trunk_slot, mtp_slot, &open, path[0..path_len]);
     if (draft_overlap.test_shadow_check and open.df2_padded) {
         const n_caps = open.verify_cap.dflash2_cap_n;
-        _ = try draft_overlap.shadowCheck(&mtp_slot.dflash2_state.?, &m.dflash2.?, open.verify_cap.dflash2_caps[0..n_caps], path[0..path_len], open.tree.len, @intCast(open.p0), m.s);
+        _ = try draft_overlap.shadowCheck(&mtp_slot.dflash2_state.?, &m.dflash2.?, open.verify_cap.dflash2_caps[0..n_caps], path[0..path_len], open.tree.len, @intCast(open.p0), if (queued) |*qd| qd else null, m.s);
     }
     if (queued) |*qd| {
         if (open.df2_padded) {
@@ -16653,8 +16653,10 @@ fn runOverlapParity(st: Stream, n_taps: usize, b_overlap: bool) !void {
 
     const rounds: usize = 400;
     const kept0 = draft_overlap.g_kept.load(.monotonic);
-    const shadow0 = draft_overlap.g_shadow_checked.load(.monotonic);
-    const shadow_bad0 = draft_overlap.g_shadow_mismatch.load(.monotonic);
+    draft_overlap.g_shadow_checked.store(0, .monotonic);
+    draft_overlap.g_shadow_mismatch.store(0, .monotonic);
+    const shadow0: u64 = 0;
+    const shadow_bad0: u64 = 0;
     draft_overlap.test_shadow_check = true;
     defer draft_overlap.test_shadow_check = false;
     var acc_hist: [8]usize = @splat(0);
@@ -16757,6 +16759,7 @@ fn runOverlapParity(st: Stream, n_taps: usize, b_overlap: bool) !void {
                 dsb.head = dsa.head;
                 dsb.base_pos = dsa.base_pos;
                 dsb.epoch +%= 1;
+                draft_overlap.drop(&arms[1].mtp.pre_draft);
             }
         }
     }

@@ -369,7 +369,7 @@ pub var g_shadow_mismatch: std.atomic.Value(u64) = .init(0);
 
 /// The serial commit's rows for `path` from `caps` (its gather: the whole tap for a full sequential path, a prefix
 /// view for a shorter one, a gather otherwise), compared with the newest L live rows of `ds`.
-pub fn shadowCheck(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []const Array, path: []const i32, tree_len: usize, first_pos: usize, s: Stream) !bool {
+pub fn shadowCheck(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []const Array, path: []const i32, tree_len: usize, first_pos: usize, pd: ?*const PreDraft, s: Stream) !bool {
     const l = path.len;
     var seq = true;
     for (path, 0..) |pv, i| {
@@ -413,8 +413,74 @@ pub fn shadowCheck(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []co
         if (!try bitsEqual(rk, v.k, s) or !try bitsEqual(rv, v.v, s)) same = false;
     }
     _ = g_shadow_checked.fetchAdd(1, .monotonic);
-    if (!same) _ = g_shadow_mismatch.fetchAdd(1, .monotonic);
+    if (!same) {
+        const nth = g_shadow_mismatch.fetchAdd(1, .monotonic);
+        if (nth == 0) if (pd) |q| try shadowExplain(ds, w, caps, path, first_pos, rows[0..w.layers.len], q, s);
+    }
     return same;
+}
+
+/// The first shadow mismatch, taken apart: the GPU verdict's path and class, each class chain against the serial rows,
+/// the padded rows recomputed from the host-read path and class, and those against the ring.
+fn shadowExplain(ds: *const Dflash2State, w: *const Dflash2Weights, caps: []const Array, path: []const i32, first_pos: usize, serial_rows: []const Array, pd: *const PreDraft, s: Stream) !void {
+    const l = path.len;
+    const p_rows = pd.p_rows;
+    const plan = &pd.plan;
+    const n_layers = w.layers.len;
+    const vp = mlx.mlx_array_data_int32(pd.verdict.path) orelse return;
+    const vi_p = mlx.mlx_array_data_int32(pd.verdict.vidx) orelse return;
+    const info = mlx.mlx_array_data_int32(pd.verdict.info) orelse return;
+    std.debug.print("  [overlap shadow] P={d} L={d} host path {any}; GPU path {any} info {any} class {d}; plan M {any} lut {any}\n", .{ p_rows, l, path, vp[0..p_rows], info[0..4], vi_p[0], plan.ms[0..plan.n], plan.lut[0 .. p_rows + 1] });
+    var host_path: [max_rows]i32 = undefined;
+    for (0..p_rows) |i| host_path[i] = vp[i];
+    for (0..plan.n) |vi| {
+        const m = plan.ms[vi];
+        const idx = mlx.mlx_array_new_data(&host_path, &[_]c_int{@intCast(m)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(idx);
+        var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
+        defer for (&sub) |*a| cmm.freeArr(a);
+        for (caps, 0..) |cf, ci| {
+            sub[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&sub[ci], cf, idx, 1, s));
+        }
+        var r: [16]Array = @splat(.{ .ctx = null });
+        defer for (&r) |*a| cmm.freeArr(a);
+        _ = try dflash2.contextKvRows(w, sub[0..caps.len], first_pos, r[0..n_layers], s);
+        var same = true;
+        if (m >= l) {
+            for (0..n_layers) |li| if (!try leadingRowsEqual(r[li], serial_rows[li], l, s)) {
+                same = false;
+            };
+        }
+        std.debug.print("  [overlap shadow] class {d} (M={d}) leading {d} rows vs serial: {s}\n", .{ vi, m, l, if (m < l) "n/a (M < L)" else if (same) "same" else "DIFFER" });
+    }
+    const path_arr = mlx.mlx_array_new_data(&host_path, &[_]c_int{@intCast(p_rows)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(path_arr);
+    const vidx_arr = mlx.mlx_array_new_data(vi_p, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(vidx_arr);
+    var re: [16]Array = @splat(.{ .ctx = null });
+    defer for (&re) |*a| cmm.freeArr(a);
+    try paddedContextRows(w, caps, path_arr, vidx_arr, plan, p_rows, first_pos, re[0..n_layers], s);
+    var vs_serial = true;
+    var vs_ring = true;
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+    for (0..n_layers) |li| {
+        if (!try leadingRowsEqual(re[li], serial_rows[li], l, s)) vs_serial = false;
+        const v = try ds.layerView(li, ds.ctx_len - l, s);
+        defer {
+            if (v.k.ctx != null) _ = mlx.mlx_array_free(v.k);
+            if (v.v.ctx != null) _ = mlx.mlx_array_free(v.v);
+        }
+        const sh = mlx.getShape(re[li]);
+        var rk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rk);
+        try mlx.check(mlx.mlx_slice(&rk, re[li], &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh[1], @intCast(l), sh[3] }, 4, &st4, 4, s));
+        var rv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rv);
+        try mlx.check(mlx.mlx_slice(&rv, re[li], &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, sh[1], @intCast(l), sh[3] }, 4, &st4, 4, s));
+        if (!try bitsEqual(rk, v.k, s) or !try bitsEqual(rv, v.v, s)) vs_ring = false;
+    }
+    std.debug.print("  [overlap shadow] padded rows recomputed from the host-read path and class: vs serial {s}, vs the ring's newest rows {s}\n", .{ if (vs_serial) "same" else "DIFFER", if (vs_ring) "same" else "DIFFER" });
 }
 
 /// Test seam: when set, every plan uses one chain of P rows (no class select), which is what the overlap would do
@@ -664,6 +730,9 @@ pub const PreDraft = struct {
     cands: Dflash2State.DraftCandidates,
     verdict: Verdict,
     eff_drafts: usize,
+    /// The round's padded rows and context plan (kept for the test seam `shadowCheck`).
+    p_rows: usize = 0,
+    plan: Plan = .{},
     /// Set by `seal` after the round's commit; until then the draft is not usable.
     key: Key = .{},
     sealed: bool = false,
@@ -801,7 +870,7 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
         n_ev += 2;
     }
     asyncEval(ev[0..n_ev]);
-    return .{ .cands = cands, .verdict = v, .eff_drafts = a.eff_drafts };
+    return .{ .cands = cands, .verdict = v, .eff_drafts = a.eff_drafts, .p_rows = a.p_rows, .plan = a.plan };
 }
 
 /// Step 3: the host walk must equal the GPU's. `info` was evaluated with the picks.
