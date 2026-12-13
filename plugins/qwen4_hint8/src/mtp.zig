@@ -16500,7 +16500,7 @@ test "mtp: Wave 12B flags default OFF and rightPadRaggedTrees pads ragged linear
     defer g_group_ragged_pad_flag.store(prev_flag, .monotonic);
 
     // Disabled -> no-op
-    g_group_ragged_pad_flag.store(-1, .monotonic);
+    g_group_ragged_pad_flag.store(1, .monotonic);
     var trees_off = [_]TreeSpec{
         TreeSpec.initLinear(&.{ 10, 11, 12, 13 }),
         TreeSpec.initLinear(&.{ 20, 21 }),
@@ -16511,7 +16511,7 @@ test "mtp: Wave 12B flags default OFF and rightPadRaggedTrees pads ragged linear
     try std.testing.expectEqual(@as(usize, 2), trees_off[1].len);
 
     // Enabled -> right-pads shorter chains with dummy token 0 up to max_w (<= 8)
-    g_group_ragged_pad_flag.store(1, .monotonic);
+    g_group_ragged_pad_flag.store(2, .monotonic);
     var trees_on = [_]TreeSpec{
         TreeSpec.initLinear(&.{ 10, 11, 12, 13 }),
         TreeSpec.initLinear(&.{ 20, 21 }),
