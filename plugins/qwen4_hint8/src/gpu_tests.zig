@@ -34928,6 +34928,7 @@ test "gpu-q4h8: Wave 29B HC MODE 24/6/22 deterministic parity" {
         try SavedEnvW29.save(alloc, "TNX_HC_SMALLM_UP_BN"),
         try SavedEnvW29.save(alloc, "TNX_HC_SMALLM_DOWN_BN"),
         try SavedEnvW29.save(alloc, "TNX_HC_SOLO_FUSE"),
+        try SavedEnvW29.save(alloc, "MLX_SERVE_QWEN4_HC_SMALLM_MAX_M"),
     };
     defer {
         for (saved_env) |sv| sv.restore(alloc);
@@ -34965,6 +34966,7 @@ test "gpu-q4h8: Wave 29B HC MODE 24/6/22 deterministic parity" {
 
     const resetBaseEnv = struct {
         fn go() void {
+            _ = c_env.setenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M", "512", 1);
             _ = c_env.unsetenv("TNX_HC_FUSE_L34_BM64");
             _ = c_env.unsetenv("TNX_HC_SMALLM_FUSE_L12");
             _ = c_env.unsetenv("TNX_HC_SMALLM_M192_T64");

@@ -282,7 +282,7 @@ pub fn setW45ThreshOverrideForTest(val_opt: ?f32) ?f32 {
     else
         0;
     const prev = g_w45_thresh_cache.swap(next, .monotonic);
-    return if (prev == 0) null else @bitCast(prev);
+    return if (prev == 0) null else @as(f32, @bitCast(prev));
 }
 
 /// Effective maximum width supported by the currently active group planner
