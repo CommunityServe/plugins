@@ -15374,15 +15374,9 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         k40_max_ns = @max(k40_max_ns, @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch)));
     }
     if (k40_max_ns < 1 or k40_max_ns > 4096) return .decline_to_segs;
-    // Coarsen `k40_ns` into 2 buckets across the entire dense window (`<= 3` covers 0..768t
-    // with ch=256 in ONE compiled 40L graph; `<= 8` covers 769..2051t) so dense runs never
-    // stall mid-generation recompiling the 40-layer graph at hist_len=252 / 508.
-    const k40_ns_bucket: c_int = if (k40_max_ns <= 3)
-        3
-    else if (k40_max_ns <= 8)
-        8
-    else
-        k40_max_ns;
+    // Keep exact `k40_max_ns` (NS=1 skips QSA_KERNEL==10 merge_kern and preserves exact 0-ULP
+    // reduction order vs eager/11-segment K40; Pass 2 hits cached NS=1/2/3 with zero recompiles).
+    const k40_ns_bucket: c_int = k40_max_ns;
 
     const k40_mode: u8 =
         (@as(u8, @intCast(@min(@max(multiq_mode_i, 0), 3))) << 0) |
