@@ -288,11 +288,14 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     while (it.next()) |s| destroySlot(ld, s.*);
     ld.slots.deinit(gpa);
     deinitCheckpoints(ld);
-    if (ld.m.dspark) |*d| gpa.free(d.layers);
     hc.deinitCompiled();
     attn.deinitCompiled();
     moe.deinitCompiled();
+    // Free array elements BEFORE the slices that hold them: freeArrays walks
+    // ld.m.dspark.layers, so freeing that slice first is a use-after-free
+    // (live: mlx_array_free PAC crash in unload).
     freeArrays(ld.m);
+    if (ld.m.dspark) |*d| gpa.free(d.layers);
     gpa.free(ld.m.layers);
     gpa.destroy(ld);
 }
