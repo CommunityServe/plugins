@@ -457,7 +457,7 @@ pub fn forward(
             offset >= 0 and
             ((offset == 0 and seq_len >= 2) or (offset > 0 and slot.kv_pool_bound and (seq_len >= 2 or (seq_len == 1 and is_prefill_fwd)))) and
             offset + seq_len <= kv_pool_cap_cfg and
-            !(offset == 0 and f.logits == .none and (seq_len >= kv_pool_cap_cfg or f.want_hidden)) and
+            !(offset == 0 and f.logits == .none and seq_len >= kv_pool_cap_cfg) and
             n_full_pool > 0 and
             n_full_pool <= attn.TrunkGroupKvPool.max_pool_layers and
             mlx.streamIsGpu(s) and
