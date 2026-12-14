@@ -49,10 +49,10 @@ pub fn setPleGpuGatherOverrideForTest(val: u8) u8 {
 pub fn pleGpuSoloEnabled() bool {
     const cached = g_ple_gpu_solo_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_PLE_GPU_SOLO")) |v|
-        (v[0] == '1' or std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.span(v), " \t\r\n"), "true"))
-    else
-        false;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_PLE_GPU_SOLO")) |v| blk_s: {
+        const trimmed = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        break :blk_s std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+    } else false;
     g_ple_gpu_solo_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
@@ -795,7 +795,8 @@ pub fn gatherBatchGpuImpl(
     return out_arr;
 }
 
-/// Batched GPU zero-copy PLE table gather across `lanes.len >= 2` lanes (gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`).
+/// Batched/solo GPU zero-copy PLE table gather (`lanes.len >= 2` gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`;
+/// `lanes.len == 1` gated on `MLX_SERVE_QWEN4_PLE_GPU_SOLO=1`).
 /// Returns `[1, sum_k lanes[k].ids.len, n_heads * dim]` bf16, or `null` to fall back to CPU gather.
 pub fn gatherBatchGpu(
     allocator: std.mem.Allocator,

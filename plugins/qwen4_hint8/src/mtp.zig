@@ -655,7 +655,8 @@ pub fn setSoloEagerTrunkCommitOverrideForTest(val: u8) u8 {
 }
 
 /// Opt-in solo `B=1` Splash budget observation (`MLX_SERVE_QWEN4_SOLO_SPLASH_ADAPT=1`, default OFF).
-/// Records verified DFlash2 tree outcomes into `dflash2.observeSoloSplashOutcomeGlobal` with zero extra GPU syncs.
+/// Records verified DFlash2 tree outcomes into `dflash2.observeSoloSplashOutcomeGlobal` with zero extra GPU syncs;
+/// pair with `MLX_SERVE_QWEN4_SPLASH_BUDGET=1` so `buildBestFirstTreeEv` consumes the recorded calibration and step costs.
 pub fn soloSplashAdaptEnabled() bool {
     const cached = g_solo_splash_adapt_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -8015,17 +8016,36 @@ fn tryTrunkVerifyForwardPrecompiled(
             ensureInputsScheduled(inputs[0..n_in]);
             inputs_scheduled = true;
 
-            // Fold non-unit-dim input strides (e.g. transposed SDPA vs contiguous QSA `cur_attn_out`)
-            // into `flags_a` bits 21..28 using avalanche mixing (never low-byte blind to 256B-aligned strides).
+            // Fold non-unit-dim input strides into `flags_a` bits 21..28 using avalanche mixing
+            // (never low-byte blind to 256B-aligned strides). Never read `mlx_array_strides` on
+            // unmaterialized arrays (e.g. GPU-gathered `pre_ple_emb` or gathered `angles` under
+            // `HYBRID_KICK=1` / `LAZY=0`): skip `cur_attn_out` (already keyed via `prev_attn_layout`)
+            // and fold canonical row-major strides from `sh_in` for `!is_avail` inputs.
             var stride_h64: u64 = 0xcbf29ce484222325;
-            for (inputs[0..n_in]) |in_a| {
+            for (inputs[0..n_in], 0..) |in_a, in_i| {
                 if (in_a.ctx == null) continue;
+                if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
                 const nd_in = mlx.mlx_array_ndim(in_a);
                 const sh_in = mlx.getShape(in_a);
-                const st_in = mlx.mlx_array_strides(in_a);
-                for (0..nd_in) |di| {
+                var in_avail = false;
+                const is_avail = (mlx._mlx_array_is_available(&in_avail, in_a) == 0 and in_avail);
+                var eff_st: [8]i64 = @splat(1);
+                const lim_d = @min(nd_in, eff_st.len);
+                if (is_avail) {
+                    const st_in = mlx.mlx_array_strides(in_a);
+                    for (0..lim_d) |di| eff_st[di] = @intCast(st_in[di]);
+                } else if (nd_in > 0 and nd_in <= eff_st.len) {
+                    var run_st: i64 = 1;
+                    var ri: usize = nd_in;
+                    while (ri > 0) {
+                        ri -= 1;
+                        eff_st[ri] = run_st;
+                        run_st *= @as(i64, @intCast(sh_in[ri]));
+                    }
+                }
+                for (0..lim_d) |di| {
                     if (sh_in[di] > 1) {
-                        const s_u64: u64 = @bitCast(@as(i64, @intCast(st_in[di])));
+                        const s_u64: u64 = @bitCast(eff_st[di]);
                         stride_h64 ^= s_u64 +% 0x9e3779b97f4a7c15;
                         stride_h64 = (stride_h64 ^ (stride_h64 >> 30)) *% 0xbf58476d1ce4e5b9;
                         stride_h64 = (stride_h64 ^ (stride_h64 >> 27)) *% 0x94d049bb133111eb;
@@ -10880,12 +10900,14 @@ pub fn draftStep(
             obs_probs[obs_len] = open.df2_raw_probs[node_u];
             obs_len += 1;
         }
-        const last_node: i32 = path[path_len - 1];
-        for (1..open.tree.len) |n_idx| {
-            if (open.tree.parents[n_idx] == last_node) {
-                obs_probs[obs_len] = open.df2_raw_probs[n_idx];
-                obs_len += 1;
-                break;
+        if (@as(usize, accepted) < max_accept and std.mem.indexOfScalar(u32, stops, next_token) == null) {
+            const last_node: i32 = path[path_len - 1];
+            for (1..open.tree.len) |n_idx| {
+                if (open.tree.parents[n_idx] == last_node) {
+                    obs_probs[obs_len] = open.df2_raw_probs[n_idx];
+                    obs_len += 1;
+                    break;
+                }
             }
         }
         const splash_ms: f32 = @floatCast(@as(f64, @floatFromInt(t3 - t0)) / 1e6);

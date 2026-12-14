@@ -31,7 +31,8 @@ pub inline fn treeGatherLaneOf(state: *const PleSlotState, ids: []const u32, par
     };
 }
 
-/// Batched GPU zero-copy PLE table gather across `lanes.len >= 2` lanes (gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`).
+/// Batched/solo GPU zero-copy PLE table gather (`lanes.len >= 2` gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`;
+/// `lanes.len == 1` gated on `MLX_SERVE_QWEN4_PLE_GPU_SOLO=1`).
 /// Computes exact integer n-gram hash + table lookup + BF16 RNE decode for all `[sum_k lanes[k].ids.len]` tokens
 /// in ONE Metal dispatch, returning `[1, total_tokens, n_heads * dim]` bf16 (or `null` for CPU fallback).
 pub fn gatherBatchGpu(
@@ -1185,12 +1186,13 @@ const PLE_TREE_CONV_HDR_PREV: [:0]const u8 =
 // Single-dispatch branching-tree PLE dilated conv + SiLU + gv + stream residual add (`B=1`).
 // Arithmetic order matches eager `mtp.pleVerifyLayer` (`mlx_multiply` + `mlx_sum_axis(axis=1)`
 // `col_reduce_small` + `mlx_astype(bf16)` + `cmm.silu` + `mlx_add` + `mlx_add`) 0-ULP bit-for-bit:
-//   - `#pragma clang fp contract(off)` prevents FMA contraction
+//   - `#pragma clang fp contract(off)` and `#pragma clang fp reassociate(off)` prevent FMA contraction and reassociation
 //   - sequential non-FMA FP32 accumulation `acc = (float(xv) * float(w)) + acc` for `k = 0..K_SIZE-1`
 //   - exact MLX `Sigmoid<bfloat>` (`q4_ple_mlx_sigmoid_bf`) + `bfloat` mul & adds
 //   - direct subscripting on small `tap_idx` array (zero `const device T*` pointer casts).
 const PLE_TREE_CONV_SOURCE: [*:0]const u8 =
     \\#pragma clang fp contract(off)
+    \\#pragma clang fp reassociate(off)
     \\static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");
     \\static_assert(K_SIZE >= 1 && K_SIZE <= 8, "K_SIZE must be 1..8");
     \\
@@ -1258,6 +1260,10 @@ const ConvAddTreeCfgKey = struct {
 };
 
 var g_tree_conv_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+// Process-lifetime kernel handles created via `sdk_mlx_wrap.zig` / `metal_launch.mlx_fast_metal_kernel_new`.
+// Capture-only invariant: `pleDilatedConvAddTree` is invoked inside `PrecompiledGraph` capture (and parity tests);
+// when host `mlxlc` is bound, `metal_launch` pairs the host handle with a raw MLX kernel handle so
+// `enterPgCapture()` routes `mlx_fast_metal_kernel_apply` through libmlx's CommandEncoder hooks cleanly.
 var g_tree_conv_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 var g_tree_conv_cfgs: std.AutoHashMapUnmanaged(ConvAddTreeCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
@@ -1289,6 +1295,8 @@ fn getTreeConvAddKernel(has_prev: bool) !mlx.mlx_fast_metal_kernel {
 /// Fused branching-tree PLE dilated conv1d + SiLU + `gv` + `stream_in` residual add (`B=1`).
 /// `tap_idx` is a dynamic runtime `[seq_len, k_size]` int32 tensor (built by `fillPleTreeTapIdx`)
 /// so all branching tree topologies of the same width `seq_len` share ONE compiled graph.
+/// Capture-only `metal_launch` invariant: `g_tree_conv_kernels` holds process-lifetime handles whose
+/// paired raw MLX kernel is recorded during `PrecompiledGraph` capture when host `mlxlc` is bound.
 /// 0-ULP bit-for-bit identical to eager branching-tree PLE conv (`mtp.pleVerifyLayer`).
 pub fn pleDilatedConvAddTree(
     prev_state_opt: ?Array,
@@ -1303,10 +1311,32 @@ pub fn pleDilatedConvAddTree(
     dilation: c_int,
     s: Stream,
 ) !Array {
-    if (seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 1 or k_size > 8 or dilation < 1) {
+    if (!mlx.streamIsGpu(s) or seq_len < 1 or c_tot < 4 or @rem(c_tot, 4) != 0 or k_size < 1 or k_size > 8 or dilation < 1) {
+        return error.TurboNaxBadShape;
+    }
+    if (gvn.ctx == null or gv.ctx == null or stream_in.ctx == null or conv_w.ctx == null or tap_idx.ctx == null) {
+        return error.TurboNaxBadShape;
+    }
+    if (mlx.mlx_array_dtype(gvn) != .bfloat16 or
+        mlx.mlx_array_dtype(gv) != .bfloat16 or
+        mlx.mlx_array_dtype(stream_in) != .bfloat16 or
+        mlx.mlx_array_dtype(conv_w) != .bfloat16 or
+        mlx.mlx_array_dtype(tap_idx) != .int32)
+    {
+        return error.TurboNaxBadShape;
+    }
+    const need_taps: usize = @as(usize, @intCast(seq_len)) * @as(usize, @intCast(k_size));
+    if (mlx.mlx_array_size(tap_idx) < need_taps) {
         return error.TurboNaxBadShape;
     }
     const state_len: c_int = (k_size - 1) * dilation;
+    if (prev_state_opt) |ps| {
+        if (ps.ctx == null or mlx.mlx_array_dtype(ps) != .bfloat16) return error.TurboNaxBadShape;
+        const psh = mlx.getShape(ps);
+        if (psh.len != 3 or psh[0] != 1 or psh[1] != state_len or psh[2] != c_tot) {
+            return error.TurboNaxBadShape;
+        }
+    }
     const has_prev = prev_state_opt != null;
     const kern = try getTreeConvAddKernel(has_prev);
     const cfg_key: ConvAddTreeCfgKey = .{
