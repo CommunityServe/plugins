@@ -19,6 +19,7 @@ const gdn_dec = kit.blocks.gdn.decode;
 const gdn_fused = kit.blocks.gdn.decode_fused;
 const row_attn = kit.blocks.attention.row_attn;
 const dflash2 = @import("dflash2.zig");
+const draft_overlap = @import("draft_overlap.zig");
 const load_mod = @import("load.zig");
 const model_mod = @import("model.zig");
 const precompiled_graph = @import("precompiled_graph.zig");
@@ -34372,4 +34373,174 @@ test "gpu-q4h8: Wave 26 pleDilatedConvAddTree and solo GPU PLE gather 0-ULP pari
     // Verify `gatherBatchGpu(lanes.len=1)` 0-ULP parity across all 3 formats & branching trees.
     try ple.runWave26SoloPleGpuGatherParity(st);
     std.debug.print("gpu-q4h8: Wave 26 pleDilatedConvAddTree & solo GPU PLE gather 0-ULP parity -> PASS\n", .{});
+}
+
+test "gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn dep + PG)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+
+    // Default MUST be strictly OFF when env is unset.
+    const prev_rw = dflash2.setDf2InplaceRingWriteOverrideForTest(0);
+    defer _ = dflash2.setDf2InplaceRingWriteOverrideForTest(prev_rw);
+    if (std.c.getenv("MLX_SERVE_QWEN4_DF2_INPLACE_RING_WRITE") == null) {
+        try testing.expect(!dflash2.df2InplaceRingWriteEnabled());
+    }
+
+    const prev_ov = dflash2.setOverlapOverrideForTest(2);
+    defer _ = dflash2.setOverlapOverrideForTest(prev_ov);
+    const prev_fa = dflash2.setFusedAttnOverrideForTest(2);
+    defer _ = dflash2.setFusedAttnOverrideForTest(prev_fa);
+    const prev_fq = dflash2.setFusedQkvRopeOverrideForTest(2);
+    defer _ = dflash2.setFusedQkvRopeOverrideForTest(prev_fq);
+    const prev_pg = precompiled_graph.setDflash2OverrideForTest(1);
+    defer _ = precompiled_graph.setDflash2OverrideForTest(prev_pg);
+
+    const n_layers: usize = 5;
+    const n_taps: usize = 2;
+    const hid: c_int = 256;
+    const vocab: c_int = 256;
+    const hkv: c_int = 2;
+    const hd: c_int = 128;
+    const win_len: u32 = 64;
+    const q_len: u32 = 8;
+    const eff_drafts: usize = 7;
+
+    const dcfg: dflash2.Dflash2Config = .{
+        .hidden_size = @intCast(hid),
+        .vocab_size = @intCast(vocab),
+        .num_hidden_layers = @intCast(n_layers),
+        .num_attention_heads = 16,
+        .num_key_value_heads = @intCast(hkv),
+        .head_dim = @intCast(hd),
+        .intermediate_size = 512,
+        .sliding_window = win_len,
+        .block_size = q_len,
+        .mask_token_id = 1,
+        .num_target_layers = @intCast(n_taps),
+        .conv_kernel_size = 2,
+        .conv_group_size = 16,
+        .selector_rank = 64,
+        .selector_top_k = 8,
+    };
+    var dw = try draft_overlap.testing_fixture.drafter(alloc, dcfg, false, 0x2700, st);
+    defer dw.deinit();
+
+    const embed_w = try draft_overlap.testing_fixture.randBf16(0x2710, &[_]c_int{ vocab, hid }, 0.2, st);
+    defer _ = mlx.mlx_array_free(embed_w);
+    const lm_w = try draft_overlap.testing_fixture.randBf16(0x2711, &[_]c_int{ vocab, hid }, 0.1, st);
+    var lm_head: h8l.LinearWeight = .{ .bf16 = lm_w };
+    defer lm_head.deinit();
+
+    var seed_caps: [n_taps]mlx.mlx_array = undefined;
+    for (0..n_taps) |ci| {
+        seed_caps[ci] = try draft_overlap.testing_fixture.randBf16(0x2720 + ci, &[_]c_int{ 1, @intCast(win_len), hid }, 1.5, st);
+    }
+    defer for (&seed_caps) |*ca| cmm.freeArr(ca);
+
+    const pg_modes = if (precompiled_graph.isAvailable())
+        &[_]u8{ 1, 2 }
+    else
+        &[_]u8{1};
+
+    for (pg_modes) |pg_mode| {
+        _ = precompiled_graph.setDflash2OverrideForTest(pg_mode);
+        var st_ref = try dflash2.Dflash2State.init(alloc, &dw);
+        defer st_ref.deinit();
+        var st_inp = try dflash2.Dflash2State.init(alloc, &dw);
+        defer st_inp.deinit();
+
+        try st_ref.appendContext(&dw, seed_caps[0..n_taps], 0);
+        try st_inp.appendContext(&dw, seed_caps[0..n_taps], 0);
+
+        // 24 rounds across p_rows=1..8 and L=1..p_rows wraps the 96-row ring multiple times.
+        for (0..24) |step| {
+            const p_rows: usize = 1 + (step % 8);
+            const l_acc: usize = 1 + ((step * 3) % p_rows);
+            var kv_rows: [n_layers]mlx.mlx_array = undefined;
+            for (0..n_layers) |li| {
+                kv_rows[li] = try draft_overlap.testing_fixture.randBf16(
+                    0x2740 + @as(u64, pg_mode) * 10000 + step * 16 + li,
+                    &[_]c_int{ 2, hkv, @intCast(p_rows), hd },
+                    1.0,
+                    st,
+                );
+            }
+            defer for (&kv_rows) |*r| cmm.freeArr(r);
+
+            try testing.expect(st_ref.paddedWriteFits(p_rows));
+            try testing.expect(st_inp.paddedWriteFits(p_rows));
+
+            // Reference path: mlx_slice_update (flag OFF).
+            _ = dflash2.setDf2InplaceRingWriteOverrideForTest(1);
+            try st_ref.writePaddedRows(&dw, kv_rows[0..n_layers], p_rows, st);
+            try testing.expect(st_ref.layers[0].ring_dep.ctx == null);
+
+            // Candidate path: zero-copy in-place Metal scatter (flag ON).
+            _ = dflash2.setDf2InplaceRingWriteOverrideForTest(2);
+            try st_inp.writePaddedRows(&dw, kv_rows[0..n_layers], p_rows, st);
+            for (st_inp.layers) |*lkv| {
+                try testing.expect(lkv.ring_dep.ctx != null);
+            }
+
+            // Immediately run downstream `draftCandidatesLazy` reading the newly written rows
+            // WITHOUT any host sync between `writePaddedRows` and attention (tests hardware MTL::Fence via dep!).
+            const win = st_ref.lazyWindow(&dw, q_len);
+            const anchor_tok: i32 = @intCast(2 + ((step * 17) % (@as(usize, @intCast(vocab)) - 2)));
+            var ids_host: [q_len]i32 = @splat(@intCast(dcfg.mask_token_id));
+            ids_host[0] = anchor_tok;
+            const ids_arr = mlx.mlx_array_new_data(&ids_host, &[_]c_int{@intCast(q_len)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(ids_arr);
+            const aid_arr = mlx.mlx_array_new_data(&anchor_tok, &[_]c_int{1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(aid_arr);
+            const next_pos: i32 = @intCast(st_ref.absLen() + l_acc);
+            const pos_arr = mlx.mlx_array_new_data(&next_pos, &[_]c_int{1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(pos_arr);
+            const meta_host = [_]i32{
+                @intCast((st_ref.head + l_acc + win.skip) % st_ref.cap),
+                @intCast(win.eff_ctx_len),
+                @intCast(st_ref.cap),
+                win.kps,
+                @intCast(win_len),
+            };
+            const meta_arr = mlx.mlx_array_new_data(&meta_host, &[_]c_int{5}, 1, .int32);
+            defer _ = mlx.mlx_array_free(meta_arr);
+            const lazy: dflash2.LazyAnchor = .{
+                .ids = ids_arr,
+                .anchor_id = aid_arr,
+                .pos = pos_arr,
+                .meta = meta_arr,
+                .q_len = q_len,
+                .eff_ctx_len = win.eff_ctx_len,
+                .kps = win.kps,
+                .splits = win.splits,
+            };
+
+            var dc_ref = try st_ref.draftCandidatesLazy(&dw, &lazy, embed_w, &lm_head, null, null, eff_drafts);
+            defer dc_ref.deinit();
+            var dc_inp = try st_inp.draftCandidatesLazy(&dw, &lazy, embed_w, &lm_head, null, null, eff_drafts);
+            defer dc_inp.deinit();
+
+            const ev_all = [_]mlx.mlx_array{ dc_ref.cands_flat, dc_ref.probs, dc_inp.cands_flat, dc_inp.probs };
+            try evalAllVec(&ev_all);
+
+            const n_cands = eff_drafts * dc_ref.k;
+            const n_probs = eff_drafts * dc_ref.k * dc_ref.k;
+            try testing.expectEqual(dc_ref.k, dc_inp.k);
+            const cr_p = mlx.mlx_array_data_int32(dc_ref.cands_flat) orelse return error.Unreadable;
+            const ci_p = mlx.mlx_array_data_int32(dc_inp.cands_flat) orelse return error.Unreadable;
+            try testing.expectEqualSlices(i32, cr_p[0..n_cands], ci_p[0..n_cands]);
+            const pr_p = mlx.mlx_array_data_float32(dc_ref.probs) orelse return error.Unreadable;
+            const pi_p = mlx.mlx_array_data_float32(dc_inp.probs) orelse return error.Unreadable;
+            for (0..n_probs) |pi| {
+                try testing.expectEqual(@as(u32, @bitCast(pr_p[pi])), @as(u32, @bitCast(pi_p[pi])));
+            }
+
+            st_ref.advancePadded(l_acc);
+            st_inp.advancePadded(l_acc);
+            try testing.expect(try draft_overlap.ringsEqual(&st_ref, &st_inp, st));
+        }
+        std.debug.print("  [wave27 df2 inplace ring write pg_mode={d}] 24 wrap rounds + attn dep 0-ULP=OK\n", .{pg_mode});
+    }
+    std.debug.print("gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn dep + PG) -> PASS\n", .{});
 }

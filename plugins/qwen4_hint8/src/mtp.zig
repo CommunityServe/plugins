@@ -9545,7 +9545,10 @@ fn openRound(
         const ds = try mtp_slot.ensureDflash2(m.allocator, dw);
         _ = try m.df2_kv_pool.exportSlotIfBound(ds, s);
         if (ds.absLen() == p0) {
-            const tw: usize = @min(dflash2_mod.treeWidth(), max_tree_nodes);
+            const qsa_min_ctx = dflash2_mod.qsaMinCtxFromConfig(c.indexer_budget, c.indexer_compress_ratio);
+            const hist_usize: usize = @intCast(p0);
+            const tw: usize = @min(dflash2_mod.treeWidthForCtx(hist_usize, qsa_min_ctx), max_tree_nodes);
+            const ev_cost = dflash2_mod.evCostForCtx(hist_usize, qsa_min_ctx);
             const max_d = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), @as(usize, cap));
             const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
             const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
@@ -9566,8 +9569,8 @@ fn openRound(
             const t_res = if (draft_overlap.take(&queued_draft, key)) |pd_taken| blk_q: {
                 var pd = pd_taken;
                 defer pd.deinit();
-                break :blk_q try draft_overlap.treeOf(&pd, t1_tok, tw, max_ch, stops);
-            } else try ds.draftTreeBlock(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, max_ch);
+                break :blk_q try draft_overlap.treeOfWithEv(&pd, t1_tok, tw, max_ch, stops, ev_cost.step_ms, ev_cost.base_ms);
+            } else try ds.draftTreeBlockWithEv(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, max_ch, ev_cost.step_ms, ev_cost.base_ms);
             tree = .{ .len = t_res.len };
             @memcpy(tree.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
             @memcpy(tree.parents[0..t_res.len], t_res.parents[0..t_res.len]);
@@ -10605,6 +10608,9 @@ fn commitRoundWithEvalBatchOpts5(
                         try ds.appendContext(dw, kept_caps[0..n_caps], @intCast(open.p0));
                     }
                     for (ds.layers) |*lkv| {
+                        if (lkv.ring_dep.ctx != null) {
+                            try w.put(alloc_w, lkv.ring_dep, ds_when);
+                        }
                         if (lkv.k_buf.ctx != null) {
                             try w.put(alloc_w, lkv.k_buf, ds_when);
                             try w.put(alloc_w, lkv.v_buf, ds_when);
@@ -26106,7 +26112,8 @@ pub fn prewarmVerifyDecodeIfEnabled(m: *const load_mod.LoadedModel, s: Stream) v
     if (m.dflash2 == null and (m.mtp == null or configuredDraftDepth() == 0)) return;
     if (m.dflash2 == null and !qsaFuseDecEnabled() and !gdnStateFastCommitEnabled() and !prewarmQsaDecEnvEnabled() and !sampledFastVerifyEnabled()) return;
     if (g_mtp_verify_dec_prewarmed.swap(true, .acq_rel)) return;
-    const tw = dflash2_mod.treeWidth();
+    const tw_base = dflash2_mod.treeWidth();
+    const tw = if (tw_base > 1) @max(tw_base, dflash2_mod.treeWidthDense()) else tw_base;
     const max_w: c_int = @intCast(@min(@max(tw, 8), 16));
     prewarmVerifyDecode(m, max_w, s) catch |e| {
         log.warn("[qwen4_hint8] MTP verify decode prewarm failed: {s}\n", .{@errorName(e)});

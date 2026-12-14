@@ -187,7 +187,10 @@ pub fn configuredDraftDepth() u32 {
 }
 
 fn configuredDflash2TreeW() u32 {
-    return parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
+    const base_w = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
+    if (base_w == 0) return 0;
+    const dense_w = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", 2, abi.max_round_tokens) orelse 0;
+    return @max(base_w, dense_w);
 }
 
 pub fn dflash2SampleDraftEnabled() bool {
@@ -822,6 +825,7 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", "/nonexistent/dflash2", 1));
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE");
     // The width is clamped to max_round_tokens (32); the block is the root plus at most 31 drafts.
     const Case = struct { tree_w: [*:0]const u8, block: u32 };
     for ([_]Case{ .{ .tree_w = "31", .block = 31 }, .{ .tree_w = "32", .block = 32 }, .{ .tree_w = "33", .block = 32 } }) |case| {
@@ -830,6 +834,12 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
         try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
         try std.testing.expectEqual(case.block, p.spec.native_block);
     }
+    // TREE_W_DENSE widens native_block when TREE_W is enabled, and stays a no-op when TREE_W is unset.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "12", 1));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", "16", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
+    try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
 }
 
 test "qwen4_hint8: ple_ngram_quant selects the HINT4L or HINT4XL n-gram table and refuses by name any other table format" {

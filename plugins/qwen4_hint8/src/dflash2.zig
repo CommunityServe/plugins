@@ -57,6 +57,7 @@ var g_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default
 var g_fused_qkv_rope_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_tree_w_flag: std.atomic.Value(u32) = .init(255); // 255=unset, 0=off, 2..max_block_size
+var g_tree_w_dense_flag: std.atomic.Value(u32) = .init(255); // 255=unset, 0=off(use TREE_W), 2..max_block_size
 var g_tree_max_ch_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..8 (default 3)
 var g_calib_slope_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_calib_decay_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
@@ -66,7 +67,10 @@ var g_nax_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(defaul
 var g_nax_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_ev_step_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32)
 var g_ev_base_ms_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
+var g_ev_step_dense_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32) (0.0=off)
+var g_ev_base_dense_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, 0=off(fallback to evBaseMs), else @bitCast(f32)
 var g_ev_min_w_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..max_block_size (default 2)
+var g_df2_inplace_ring_write_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_true_mass_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_fused_ctx_kv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_batch_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -389,6 +393,10 @@ pub fn fusedAttnEnabled() bool {
     return envFlagEnabled(&g_fused_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_ATTN");
 }
 
+pub fn setFusedAttnOverrideForTest(mode: u8) u8 {
+    return g_fused_attn_flag.swap(mode, .monotonic);
+}
+
 pub fn fusedSelEnabled() bool {
     return envFlagEnabled(&g_fused_sel_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_SEL");
 }
@@ -409,6 +417,10 @@ pub fn fusedQkvRopeEnabled() bool {
     return envFlagEnabled(&g_fused_qkv_rope_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_QKV_ROPE");
 }
 
+pub fn setFusedQkvRopeOverrideForTest(mode: u8) u8 {
+    return g_fused_qkv_rope_flag.swap(mode, .monotonic);
+}
+
 pub fn fusedSwigluEnabled() bool {
     return envFlagEnabled(&g_fused_swiglu_flag, "MLX_SERVE_QWEN4_DFLASH2_FUSED_SWIGLU");
 }
@@ -425,6 +437,26 @@ pub fn treeWidth() usize {
         g_tree_w_flag.store(cached, .monotonic);
     }
     return @intCast(cached);
+}
+
+/// Opt-in dense-context tree width override (`MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE`, default 0 = use `TREE_W`).
+/// Engaged only when `hist < qsa_min_ctx` (dense attention regime) and `treeWidth() > 1`.
+pub fn treeWidthDense() usize {
+    var cached = g_tree_w_dense_flag.load(.monotonic);
+    if (cached == 255) {
+        cached = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE")) |raw| blk: {
+            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            const parsed = std.fmt.parseInt(u32, val, 10) catch 0;
+            if (parsed < 2) break :blk 0;
+            break :blk @min(parsed, @as(u32, @intCast(max_block_size)));
+        } else 0;
+        g_tree_w_dense_flag.store(cached, .monotonic);
+    }
+    return @intCast(cached);
+}
+
+pub fn setTreeWidthDenseOverrideForTest(val: u32) u32 {
+    return g_tree_w_dense_flag.swap(val, .monotonic);
 }
 
 pub fn treeMaxChildren() usize {
@@ -528,6 +560,116 @@ pub fn evStepMs() f32 {
 
 pub fn evBaseMs() f32 {
     return envFloatClamped(&g_ev_base_ms_bits, "MLX_SERVE_QWEN4_DFLASH2_EV_BASE_MS", 9.0, 1.0, 40.0);
+}
+
+/// Opt-in dense-context EV marginal step cost (`MLX_SERVE_QWEN4_DFLASH2_EV_STEP_DENSE_MS`, default 0.0 = OFF).
+/// Engaged only when `> 0.0` and solo trunk history `hist < qsa_min_ctx` (dense attention regime).
+pub fn evStepDenseMs() f32 {
+    const cached = g_ev_step_dense_ms_bits.load(.monotonic);
+    if (cached != std.math.maxInt(u32)) return @bitCast(cached);
+    const val: f32 = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_EV_STEP_DENSE_MS")) |raw| blk: {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseFloat(f32, s) catch 0.0;
+        if (!std.math.isFinite(parsed) or parsed <= 0.0) break :blk 0.0;
+        break :blk std.math.clamp(parsed, 0.0, 10.0);
+    } else 0.0;
+    g_ev_step_dense_ms_bits.store(@bitCast(val), .monotonic);
+    return val;
+}
+
+pub fn setEvStepDenseMsOverrideForTest(bits: u32) u32 {
+    return g_ev_step_dense_ms_bits.swap(bits, .monotonic);
+}
+
+/// Opt-in dense-context EV base cost (`MLX_SERVE_QWEN4_DFLASH2_EV_BASE_DENSE_MS`, default null = fallback to `evBaseMs()`).
+pub fn evBaseDenseMs() ?f32 {
+    const cached = g_ev_base_dense_ms_bits.load(.monotonic);
+    if (cached != std.math.maxInt(u32)) {
+        if (cached == 0) return null;
+        return @bitCast(cached);
+    }
+    const bits: u32 = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_EV_BASE_DENSE_MS")) |raw| blk: {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseFloat(f32, s) catch 0.0;
+        if (!std.math.isFinite(parsed) or parsed <= 0.0) break :blk 0;
+        break :blk @bitCast(std.math.clamp(parsed, 1.0, 40.0));
+    } else 0;
+    g_ev_base_dense_ms_bits.store(bits, .monotonic);
+    if (bits == 0) return null;
+    return @bitCast(bits);
+}
+
+pub fn setEvBaseDenseMsOverrideForTest(bits: u32) u32 {
+    return g_ev_base_dense_ms_bits.swap(bits, .monotonic);
+}
+
+pub const EvCostParams = struct {
+    step_ms: f32,
+    base_ms: f32,
+    is_dense: bool,
+};
+
+/// Exact dense vs sparse QSA threshold from trunk config: `indexer_budget + indexer_compress_ratio - 1`
+/// (`2048 + 4 - 1 = 2051` for Qwen4-35B-A3B). Returns `0` when sparse QSA is unconfigured (`indexer_budget == 0`).
+pub fn qsaMinCtxFromConfig(indexer_budget: u32, indexer_compress_ratio: u32) usize {
+    if (indexer_budget == 0) return 0;
+    return (@as(usize, indexer_budget) + @as(usize, indexer_compress_ratio)) -| 1;
+}
+
+/// Pure selection of EV `(step_ms, base_ms)` given current trunk history length `hist` and sparse QSA threshold `qsa_min_ctx`.
+/// When `dense_step_ms <= 0.0` (default OFF) or `hist >= qsa_min_ctx` (sparse QSA active), returns `(sparse_step_ms, sparse_base_ms)`.
+/// When `dense_step_ms > 0.0` and `hist < qsa_min_ctx` (dense attention regime), returns `(dense_step_ms, dense_base_ms orelse sparse_base_ms)`.
+pub fn selectEvCostForCtx(
+    hist: usize,
+    qsa_min_ctx: usize,
+    sparse_step_ms: f32,
+    sparse_base_ms: f32,
+    dense_step_ms: f32,
+    dense_base_ms: ?f32,
+) EvCostParams {
+    if (dense_step_ms > 0.0 and hist < qsa_min_ctx) {
+        return .{
+            .step_ms = dense_step_ms,
+            .base_ms = dense_base_ms orelse sparse_base_ms,
+            .is_dense = true,
+        };
+    }
+    return .{
+        .step_ms = sparse_step_ms,
+        .base_ms = sparse_base_ms,
+        .is_dense = false,
+    };
+}
+
+/// Context-aware EV cost lookup reading process env defaults.
+pub fn evCostForCtx(hist: usize, qsa_min_ctx: usize) EvCostParams {
+    return selectEvCostForCtx(hist, qsa_min_ctx, evStepMs(), evBaseMs(), evStepDenseMs(), evBaseDenseMs());
+}
+
+/// Pure selection of tree width given current trunk history length `hist` and sparse QSA threshold `qsa_min_ctx`.
+/// When `base_w <= 1` (tree disabled), `dense_w < 2` (default OFF), or `hist >= qsa_min_ctx`, returns `base_w`.
+pub fn selectTreeWidthForCtx(hist: usize, qsa_min_ctx: usize, base_w: usize, dense_w: usize) usize {
+    if (base_w > 1 and dense_w >= 2 and hist < qsa_min_ctx) {
+        return @min(dense_w, max_block_size);
+    }
+    return base_w;
+}
+
+/// Context-aware tree width lookup reading process env defaults.
+pub fn treeWidthForCtx(hist: usize, qsa_min_ctx: usize) usize {
+    return selectTreeWidthForCtx(hist, qsa_min_ctx, treeWidth(), treeWidthDense());
+}
+
+/// Opt-in zero-copy in-place ring scatter for `Dflash2State.writePaddedRows`
+/// (`MLX_SERVE_QWEN4_DF2_INPLACE_RING_WRITE=1`, default OFF).
+/// Replaces 5 full-ring `mlx_slice_update` copies (~20.31 MiB R+W/rd) with a 0-ULP Metal scatter
+/// returning an explicit `[1] int32` `ring_dep` token bound via `set_input_array` on downstream readers.
+pub fn df2InplaceRingWriteEnabled() bool {
+    return envFlagEnabled(&g_df2_inplace_ring_write_flag, "MLX_SERVE_QWEN4_DF2_INPLACE_RING_WRITE");
+}
+
+pub fn setDf2InplaceRingWriteOverrideForTest(mode: u8) u8 {
+    return g_df2_inplace_ring_write_flag.swap(mode, .monotonic);
 }
 
 pub fn evMinWidth() usize {
@@ -1150,7 +1292,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}/{d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, ev_dense={d:.2}/{d:.1}, inplace_rw={d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -1172,11 +1314,15 @@ pub const Dflash2Weights = struct {
                 @intFromBool(naxAttnEnabled()),
                 @intFromBool(naxAttnWideEnabled()),
                 treeWidth(),
+                treeWidthDense(),
                 calibSlope(),
                 calibDecay(),
                 evStepMs(),
                 evBaseMs(),
                 evMinWidth(),
+                evStepDenseMs(),
+                evBaseDenseMs() orelse 0.0,
+                @intFromBool(df2InplaceRingWriteEnabled()),
                 @intFromBool(trueMassEnabled()),
                 @intFromBool(fusedCtxKvEnabled()),
                 @intFromBool(fusedConvNormEnabled()),
@@ -1489,11 +1635,16 @@ pub const LayerKv = struct {
     k_buf: Array = .{ .ctx = null },
     v_buf: Array = .{ .ctx = null },
     kv_buf: Array = .{ .ctx = null },
+    /// Optional `[1] int32` GPU sync token produced by `dflashRingWriteInplace` (`MLX_SERVE_QWEN4_DF2_INPLACE_RING_WRITE=1`).
+    /// Always null when the opt-in flag is OFF. Downstream readers bind this via `set_input_array` (emitting an explicit
+    /// `MTL::Fence`) or evaluate it before reading `kv_buf`.
+    ring_dep: Array = .{ .ctx = null },
 
     pub fn reset(self: *LayerKv) void {
         cmm.freeArr(&self.k_buf);
         cmm.freeArr(&self.v_buf);
         cmm.freeArr(&self.kv_buf);
+        cmm.freeArr(&self.ring_dep);
     }
 };
 
@@ -1602,6 +1753,9 @@ pub const Dflash2State = struct {
 
     pub fn appendEvalArrays(self: *const Dflash2State, vec: mlx.mlx_vector_array) void {
         for (self.layers) |*lkv| {
+            if (lkv.ring_dep.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, lkv.ring_dep);
+            }
             if (lkv.k_buf.ctx != null) {
                 _ = mlx.mlx_vector_array_append_value(vec, lkv.k_buf);
                 if (lkv.v_buf.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, lkv.v_buf);
@@ -1616,7 +1770,10 @@ pub const Dflash2State = struct {
         if (self.ctx_len <= skip or (lkv.k_buf.ctx == null and lkv.kv_buf.ctx == null) or self.cap == 0) {
             return .{ .k = .{ .ctx = null }, .v = .{ .ctx = null } };
         }
-        const use_unified = (lkv.k_buf.ctx == null);
+        if (lkv.ring_dep.ctx != null) {
+            try mlx.check(mlx.mlx_array_eval(lkv.ring_dep));
+        }
+        const use_unified = (lkv.k_buf.ctx == null or lkv.ring_dep.ctx != null);
         const src_k = if (use_unified) lkv.kv_buf else lkv.k_buf;
         const src_v = if (use_unified) lkv.kv_buf else lkv.v_buf;
         const v_d0_lo: c_int = if (use_unified) 1 else 0;
@@ -1783,6 +1940,9 @@ pub const Dflash2State = struct {
     ) !LayerKv {
         const st4 = [_]c_int{ 1, 1, 1, 1 };
         const lkv = &self.layers[li];
+        if (lkv.ring_dep.ctx != null) {
+            try mlx.check(mlx.mlx_array_eval(lkv.ring_dep));
+        }
         var out: LayerKv = .{};
         errdefer out.reset();
 
@@ -1986,6 +2146,108 @@ pub const Dflash2State = struct {
         const st4 = [_]c_int{ 1, 1, 1, 1 };
         const cap_c: c_int = @intCast(self.cap);
         const write_start: usize = (self.head + self.ctx_len) % self.cap;
+
+        if (df2InplaceRingWriteEnabled() and mlx.streamIsGpu(s) and hd > 0 and hd <= 1024 and kv_h > 0 and p_rows >= 1 and p_rows <= self.cap) {
+            var inp_ok = true;
+            const p_rows_c: c_int = @intCast(p_rows);
+            for (self.layers, 0..) |*lkv_chk, chk_li| {
+                if (lkv_chk.kv_buf.ctx == null or kv_rows[chk_li].ctx == null) {
+                    inp_ok = false;
+                    break;
+                }
+                const ksh_i = mlx.getShape(lkv_chk.kv_buf);
+                const rsh_i = mlx.getShape(kv_rows[chk_li]);
+                if (ksh_i.len != 4 or ksh_i[0] != 2 or ksh_i[1] != kv_h or ksh_i[2] != cap_c or ksh_i[3] != hd or
+                    rsh_i.len != 4 or rsh_i[0] != 2 or rsh_i[1] != kv_h or rsh_i[2] != p_rows_c or rsh_i[3] != hd or
+                    mlx.mlx_array_dtype(lkv_chk.kv_buf) != mlx.mlx_array_dtype(kv_rows[chk_li]))
+                {
+                    inp_ok = false;
+                    break;
+                }
+            }
+            if (inp_ok) {
+                // One-time materialization if kv_buf/k_buf/v_buf came lazily from prefill/appendContext.
+                // Once evaluated on the first overlap round, `avail == true` on every subsequent round (0 host syncs).
+                const eval_vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(eval_vec);
+                var need_eval = false;
+                for (self.layers) |*lkv_ev| {
+                    var avail_kv = false;
+                    if (mlx._mlx_array_is_available(&avail_kv, lkv_ev.kv_buf) != 0 or !avail_kv) {
+                        _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.kv_buf);
+                        need_eval = true;
+                    }
+                    if (lkv_ev.k_buf.ctx != null) {
+                        var avail_k = false;
+                        if (mlx._mlx_array_is_available(&avail_k, lkv_ev.k_buf) != 0 or !avail_k) {
+                            _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.k_buf);
+                            need_eval = true;
+                        }
+                    }
+                    if (lkv_ev.v_buf.ctx != null) {
+                        var avail_v = false;
+                        if (mlx._mlx_array_is_available(&avail_v, lkv_ev.v_buf) != 0 or !avail_v) {
+                            _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.v_buf);
+                            need_eval = true;
+                        }
+                    }
+                }
+                if (need_eval) {
+                    try mlx.check(mlx.mlx_eval(eval_vec));
+                }
+
+                // Verify strict row-major contiguity on every backing `kv_buf` so MLX passes the
+                // existing MTLBuffer directly to `dflashRingWriteInplace` without a temp copy.
+                const exp_s3: usize = 1;
+                const exp_s2: usize = @intCast(hd);
+                const exp_s1: usize = self.cap * exp_s2;
+                const exp_s0: usize = @as(usize, @intCast(kv_h)) * exp_s1;
+                for (self.layers) |*lkv_st| {
+                    const st_i = mlx.mlx_array_strides(lkv_st.kv_buf);
+                    if (st_i[0] != exp_s0 or (kv_h > 1 and st_i[1] != exp_s1) or (self.cap > 1 and st_i[2] != exp_s2) or (hd > 1 and st_i[3] != exp_s3)) {
+                        inp_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (inp_ok) {
+                const meta_vals = [4]i32{ @intCast(write_start), p_rows_c, cap_c, 0 };
+                const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{4}, 1, .int32);
+                defer _ = mlx.mlx_array_free(meta_arr);
+                const zero_dep_val: i32 = 0;
+                const zero_dep = mlx.mlx_array_new_data(&zero_dep_val, &[_]c_int{1}, 1, .int32);
+                defer _ = mlx.mlx_array_free(zero_dep);
+
+                const next_deps = try self.allocator.alloc(Array, self.layers.len);
+                @memset(next_deps, .{ .ctx = null });
+                defer {
+                    for (next_deps) |*nd| cmm.freeArr(nd);
+                    self.allocator.free(next_deps);
+                }
+                for (self.layers, 0..) |*lkv_w, inp_li| {
+                    const dep_in = if (lkv_w.ring_dep.ctx != null) lkv_w.ring_dep else zero_dep;
+                    next_deps[inp_li] = try dflashRingWriteInplace(
+                        kv_rows[inp_li],
+                        lkv_w.kv_buf,
+                        dep_in,
+                        meta_arr,
+                        kv_h,
+                        hd,
+                        p_rows_c,
+                        s,
+                    );
+                }
+                for (self.layers, 0..) |*lkv_c, inp_li| {
+                    cmm.freeArr(&lkv_c.ring_dep);
+                    lkv_c.ring_dep = next_deps[inp_li];
+                    next_deps[inp_li] = .{ .ctx = null };
+                }
+                self.pool_gen +%= 1;
+                self.epoch +%= 1;
+                return;
+            }
+        }
+
         const staged = try self.allocator.alloc(LayerKv, self.layers.len);
         @memset(staged, LayerKv{});
         defer {
@@ -1993,6 +2255,9 @@ pub const Dflash2State = struct {
             self.allocator.free(staged);
         }
         for (self.layers, 0..) |*lkv, li| {
+            if (lkv.ring_dep.ctx != null) {
+                try mlx.check(mlx.mlx_array_eval(lkv.ring_dep));
+            }
             staged[li].kv_buf = try ringWrite(lkv.kv_buf, kv_rows[li], write_start, p_rows, self.cap, kv_h, hd, s);
             staged[li].k_buf = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_slice(&staged[li].k_buf, staged[li].kv_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, kv_h, cap_c, hd }, 4, &st4, 4, s));
@@ -2982,18 +3247,20 @@ pub const Dflash2State = struct {
             if (use_fused_attn) {
                 const lkv_s = &self.layers[li];
                 const has_ctx = eff_ctx_len > 0 and (lkv_s.k_buf.ctx != null or lkv_s.kv_buf.ctx != null);
+                const ring_dep_opt: ?Array = if (has_ctx and lkv_s.ring_dep.ctx != null) lkv_s.ring_dep else null;
                 var tmp_ctx_k: Array = .{ .ctx = null };
                 defer cmm.freeArr(&tmp_ctx_k);
                 var tmp_ctx_v: Array = .{ .ctx = null };
                 defer cmm.freeArr(&tmp_ctx_v);
-                const ctx_k = if (!has_ctx) bk else if (lkv_s.k_buf.ctx != null) lkv_s.k_buf else blk_sk: {
+                const use_unified_ctx = (lkv_s.k_buf.ctx == null or ring_dep_opt != null);
+                const ctx_k = if (!has_ctx) bk else if (!use_unified_ctx) lkv_s.k_buf else blk_sk: {
                     const sh_u = mlx.getShape(lkv_s.kv_buf);
                     const st4_u = [_]c_int{ 1, 1, 1, 1 };
                     tmp_ctx_k = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_slice(&tmp_ctx_k, lkv_s.kv_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh_u[1], sh_u[2], sh_u[3] }, 4, &st4_u, 4, s));
                     break :blk_sk tmp_ctx_k;
                 };
-                const ctx_v = if (!has_ctx) bv else if (lkv_s.v_buf.ctx != null) lkv_s.v_buf else blk_sv: {
+                const ctx_v = if (!has_ctx) bv else if (!use_unified_ctx) lkv_s.v_buf else blk_sv: {
                     const sh_u = mlx.getShape(lkv_s.kv_buf);
                     const st4_u = [_]c_int{ 1, 1, 1, 1 };
                     tmp_ctx_v = mlx.mlx_array_new();
@@ -3002,7 +3269,7 @@ pub const Dflash2State = struct {
                 };
                 const use_nax_layer = use_nax_attn and mlx.mlx_array_dtype(q) == .bfloat16;
                 const fused_flat = if (has_ctx == hoisted_has_ctx and hoisted_attn.meta_arr.ctx != null)
-                    try dflashAttnWithMetaSplits(
+                    try dflashAttnWithMetaSplitsDep(
                         q,
                         bk,
                         bv,
@@ -3012,23 +3279,11 @@ pub const Dflash2State = struct {
                         hoisted_attn.splits,
                         is_causal,
                         use_nax_layer,
-                        s,
-                    )
-                else if (use_nax_layer)
-                    try dflashAttnNax(
-                        q,
-                        bk,
-                        bv,
-                        ctx_k,
-                        ctx_v,
-                        if (has_ctx) (self.head + skip) % self.cap else 0,
-                        if (has_ctx) eff_ctx_len else 0,
-                        cfg.sliding_window,
-                        is_causal,
+                        ring_dep_opt,
                         s,
                     )
                 else
-                    try dflashAttnFused(
+                    try dflashAttnImplDep(
                         q,
                         bk,
                         bv,
@@ -3038,6 +3293,9 @@ pub const Dflash2State = struct {
                         if (has_ctx) eff_ctx_len else 0,
                         cfg.sliding_window,
                         is_causal,
+                        use_nax_layer,
+                        null,
+                        ring_dep_opt,
                         s,
                     );
                 _ = mlx.mlx_array_free(attn_flat);
@@ -3393,6 +3651,24 @@ pub const Dflash2State = struct {
         tree_w: usize,
         max_children: usize,
     ) !TreeResult {
+        return self.draftTreeBlockWithEv(w, anchor_token, embed_w, lm_head, q2_draft_head, suppress_mask, stops, max_depth, tree_w, max_children, evStepMs(), evBaseMs());
+    }
+
+    pub fn draftTreeBlockWithEv(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_token: u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        stops: []const u32,
+        max_depth: usize,
+        tree_w: usize,
+        max_children: usize,
+        ev_step_ms: f32,
+        ev_base_ms: f32,
+    ) !TreeResult {
         const s = w.s;
         const cfg = &w.config;
         const target_w: usize = @min(@max(tree_w, 1), max_block_size);
@@ -3414,7 +3690,7 @@ pub const Dflash2State = struct {
                 _ = mlx.mlx_vector_array_append_value(eval_vec, pg_dc.cands_flat);
                 _ = mlx.mlx_vector_array_append_value(eval_vec, pg_dc.probs);
                 try mlx.check(mlx.mlx_eval(eval_vec));
-                return try treeFromCandidates(anchor_token, pg_dc.cands_flat, pg_dc.probs, eff_drafts, pg_dc.k, target_w, max_children, stops);
+                return try treeFromCandidatesWithEv(anchor_token, pg_dc.cands_flat, pg_dc.probs, eff_drafts, pg_dc.k, target_w, max_children, stops, ev_step_ms, ev_base_ms);
             }
         }
         var l0_prof: Df2LayerProf = .{};
@@ -3467,7 +3743,7 @@ pub const Dflash2State = struct {
             break :blk_ed dt;
         } else 0;
 
-        const tree_out = try treeFromCandidates(anchor_token, cands_flat, probs, eff_drafts, tk_k, target_w, max_children, stops);
+        const tree_out = try treeFromCandidatesWithEv(anchor_token, cands_flat, probs, eff_drafts, tk_k, target_w, max_children, stops, ev_step_ms, ev_base_ms);
         if (do_prof) {
             const t_end = df2NowNs();
             const tree_cpu_ns = t_end - t_p;
@@ -3603,6 +3879,7 @@ pub const Dflash2State = struct {
         use_fused_conv: bool,
         use_fused_swiglu: bool,
         use_nax_attn: bool,
+        has_ring_dep: bool,
         has_sm: bool,
         out_k: usize = 0,
     };
@@ -3621,7 +3898,8 @@ pub const Dflash2State = struct {
         const anchor_id_arr = in_arrs[1];
         const pos_arr = in_arrs[2];
         const meta_arr = in_arrs[3];
-        const sm_opt: ?Array = if (ctx.has_sm) in_arrs[4 + n_layers] else null;
+        const sm_idx: usize = if (ctx.has_ring_dep) 4 + 2 * n_layers else 4 + n_layers;
+        const sm_opt: ?Array = if (ctx.has_sm) in_arrs[sm_idx] else null;
 
         var x = blk_emb: {
             var emb = mlx.mlx_array_new();
@@ -3697,7 +3975,8 @@ pub const Dflash2State = struct {
             try mlx.check(mlx.mlx_slice(&ctx_v, kv_in, &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, sh_u[1], sh_u[2], sh_u[3] }, 4, &st4_u, 4, s));
 
             const use_nax_layer = ctx.use_nax_attn and mlx.mlx_array_dtype(qkv_heads.q) == .bfloat16;
-            const attn_flat = try dflashAttnWithMetaSplits(
+            const ring_dep_opt: ?Array = if (ctx.has_ring_dep) in_arrs[4 + n_layers + li] else null;
+            const attn_flat = try dflashAttnWithMetaSplitsDep(
                 qkv_heads.q,
                 qkv_heads.k,
                 qkv_heads.v,
@@ -3707,6 +3986,7 @@ pub const Dflash2State = struct {
                 ctx.splits,
                 ctx.is_causal,
                 use_nax_layer,
+                ring_dep_opt,
                 s,
             );
             defer _ = mlx.mlx_array_free(attn_flat);
@@ -3899,6 +4179,7 @@ pub const Dflash2State = struct {
         const hd_c: c_int = @intCast(cfg.head_dim);
         const cap_c: c_int = @intCast(self.cap);
         var kv_dt_u8: u8 = 0;
+        var ring_dep_cnt: usize = 0;
         for (0..n_layers) |li| {
             if (w.layers[li].q_norm.ctx == null or w.layers[li].k_norm.ctx == null) return null;
             const kvb = self.layers[li].kv_buf;
@@ -3907,7 +4188,14 @@ pub const Dflash2State = struct {
             if (ksh.len != 4 or ksh[0] != 2 or ksh[1] != kv_h_c or ksh[2] != cap_c or ksh[3] != hd_c) return null;
             const cur_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(kvb)));
             if (li == 0) kv_dt_u8 = cur_dt else if (cur_dt != kv_dt_u8) return null;
+            if (self.layers[li].ring_dep.ctx != null) {
+                const dsh = mlx.getShape(self.layers[li].ring_dep);
+                if (dsh.len != 1 or dsh[0] != 1 or mlx.mlx_array_dtype(self.layers[li].ring_dep) != .int32) return null;
+                ring_dep_cnt += 1;
+            }
         }
+        if (ring_dep_cnt != 0 and ring_dep_cnt != n_layers) return null;
+        const has_ring_dep = (ring_dep_cnt == n_layers);
 
         const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
         const has_sm = sm_opt != null;
@@ -3934,6 +4222,10 @@ pub const Dflash2State = struct {
         inputs[3] = meta_arr;
         for (0..n_layers) |li| inputs[4 + li] = self.layers[li].kv_buf;
         var n_in: usize = 4 + n_layers;
+        if (has_ring_dep) {
+            for (0..n_layers) |li| inputs[n_in + li] = self.layers[li].ring_dep;
+            n_in += n_layers;
+        }
         if (sm_opt) |sm| {
             inputs[n_in] = sm;
             n_in += 1;
@@ -3959,6 +4251,7 @@ pub const Dflash2State = struct {
         if (tnx.hint8_decode.q2WideNaxEnabled()) flags_a |= (1 << 10);
         if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
         if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
+        if (has_ring_dep) flags_a |= (1 << 13);
         flags_a |= (tile_mode_u32 << 16);
         flags_a |= (@as(u32, @intCast(n_layers)) << 20);
 
@@ -4005,6 +4298,7 @@ pub const Dflash2State = struct {
                     .use_fused_conv = use_fused_conv,
                     .use_fused_swiglu = use_fused_swiglu,
                     .use_nax_attn = use_nax_attn,
+                    .has_ring_dep = has_ring_dep,
                     .has_sm = has_sm,
                 };
                 const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
@@ -4178,6 +4472,22 @@ pub const Dflash2State = struct {
         max_children: usize,
         stops: []const u32,
     ) !TreeResult {
+        return treeFromCandidatesWithEv(anchor_token, cands_flat, probs, eff_drafts, k, target_w, max_children, stops, evStepMs(), evBaseMs());
+    }
+
+    /// The best-first EV tree from evaluated candidates using caller-selected `(ev_step_ms, ev_base_ms)`.
+    pub fn treeFromCandidatesWithEv(
+        anchor_token: u32,
+        cands_flat: Array,
+        probs: Array,
+        eff_drafts: usize,
+        k: usize,
+        target_w: usize,
+        max_children: usize,
+        stops: []const u32,
+        ev_step_ms: f32,
+        ev_base_ms: f32,
+    ) !TreeResult {
         const cptr = mlx.mlx_array_data_int32(cands_flat) orelse return error.MlxArrayDataNull;
         const pptr = mlx.mlx_array_data_float32(probs) orelse return error.MlxArrayDataNull;
         return buildBestFirstTreeEv(
@@ -4191,8 +4501,8 @@ pub const Dflash2State = struct {
             stops,
             calibSlope(),
             calibDecay(),
-            evStepMs(),
-            evBaseMs(),
+            ev_step_ms,
+            ev_base_ms,
             evMinWidth(),
         );
     }
@@ -4681,18 +4991,20 @@ pub const Dflash2State = struct {
                     if (use_fused_attn) {
                         const lkv_b = &st.layers[li];
                         const has_ctx = eff_ctx_b[bi] > 0 and (lkv_b.k_buf.ctx != null or lkv_b.kv_buf.ctx != null);
+                        const ring_dep_opt: ?Array = if (has_ctx and lkv_b.ring_dep.ctx != null) lkv_b.ring_dep else null;
                         var tmp_ctx_k: Array = .{ .ctx = null };
                         defer cmm.freeArr(&tmp_ctx_k);
                         var tmp_ctx_v: Array = .{ .ctx = null };
                         defer cmm.freeArr(&tmp_ctx_v);
-                        const ctx_k = if (!has_ctx) bk else if (lkv_b.k_buf.ctx != null) lkv_b.k_buf else blk_bk: {
+                        const use_unified_b = (lkv_b.k_buf.ctx == null or ring_dep_opt != null);
+                        const ctx_k = if (!has_ctx) bk else if (!use_unified_b) lkv_b.k_buf else blk_bk: {
                             const sh_u = mlx.getShape(lkv_b.kv_buf);
                             const st4_u = [_]c_int{ 1, 1, 1, 1 };
                             tmp_ctx_k = mlx.mlx_array_new();
                             try mlx.check(mlx.mlx_slice(&tmp_ctx_k, lkv_b.kv_buf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh_u[1], sh_u[2], sh_u[3] }, 4, &st4_u, 4, s));
                             break :blk_bk tmp_ctx_k;
                         };
-                        const ctx_v = if (!has_ctx) bv else if (lkv_b.v_buf.ctx != null) lkv_b.v_buf else blk_bv: {
+                        const ctx_v = if (!has_ctx) bv else if (!use_unified_b) lkv_b.v_buf else blk_bv: {
                             const sh_u = mlx.getShape(lkv_b.kv_buf);
                             const st4_u = [_]c_int{ 1, 1, 1, 1 };
                             tmp_ctx_v = mlx.mlx_array_new();
@@ -4701,11 +5013,9 @@ pub const Dflash2State = struct {
                         };
                         const use_nax_layer = use_nax_attn and mlx.mlx_array_dtype(q) == .bfloat16;
                         lane_attns[bi] = if (has_ctx == hoisted_has_ctx[bi] and hoisted_attn[bi].meta_arr.ctx != null)
-                            try dflashAttnWithMetaSplits(q, bk, bv, ctx_k, ctx_v, hoisted_attn[bi].meta_arr, hoisted_attn[bi].splits, is_causal, use_nax_layer, s)
-                        else if (use_nax_layer)
-                            try dflashAttnNax(q, bk, bv, ctx_k, ctx_v, if (has_ctx) (st.head + skip_b[bi]) % st.cap else 0, if (has_ctx) eff_ctx_b[bi] else 0, cfg.sliding_window, is_causal, s)
+                            try dflashAttnWithMetaSplitsDep(q, bk, bv, ctx_k, ctx_v, hoisted_attn[bi].meta_arr, hoisted_attn[bi].splits, is_causal, use_nax_layer, ring_dep_opt, s)
                         else
-                            try dflashAttnFused(q, bk, bv, ctx_k, ctx_v, if (has_ctx) (st.head + skip_b[bi]) % st.cap else 0, if (has_ctx) eff_ctx_b[bi] else 0, cfg.sliding_window, is_causal, s);
+                            try dflashAttnImplDep(q, bk, bv, ctx_k, ctx_v, if (has_ctx) (st.head + skip_b[bi]) % st.cap else 0, if (has_ctx) eff_ctx_b[bi] else 0, cfg.sliding_window, is_causal, use_nax_layer, null, ring_dep_opt, s);
                     } else {
                         const ctx_view = try st.layerView(li, skip_b[bi], s);
                         defer if (ctx_view.k.ctx != null) {
@@ -8690,10 +9000,11 @@ fn applyFinishConvAddAndNorm(
 const DFLASH_ATTN_HEADER: [*:0]const u8 =
     "#include <metal_simdgroup>\n#include <metal_simdgroup_matrix>\n";
 
-const AttnSourceMode = enum { single, batch, pool };
+const AttnSourceMode = enum { single, single_dep, batch, pool };
 
 fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMode) [*:0]const u8 {
-    const is_batch = (mode != .single);
+    const is_batch = (mode == .batch or mode == .pool);
+    const has_dep = (mode == .pool or mode == .single_dep);
     const prologue = switch (mode) {
         .pool =>
         \\using M = metal::conditional_t<metal::is_same_v<T, float>, float, half>;
@@ -8769,7 +9080,7 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMod
         \\const device T* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         \\const device T* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         ,
-        .single =>
+        .single, .single_dep =>
         \\using M = metal::conditional_t<metal::is_same_v<T, float>, float, half>;
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
@@ -8946,7 +9257,7 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMod
         \\}
     );
 
-    const dep_tail = if (mode == .pool) (if (single_pass)
+    const dep_tail = if (has_dep) (if (single_pass)
         \\
         \\if (tid == 0xFFFFFFFFu) out[0] = T(float(dep[0]));
     else
@@ -8959,6 +9270,8 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMod
 
 const DFLASH_ATTN_PART_SOURCE = dflashAttnPartSource(false, .single);
 const DFLASH_ATTN_PART_SP_SOURCE = dflashAttnPartSource(true, .single);
+const DFLASH_ATTN_PART_DEP_SOURCE = dflashAttnPartSource(false, .single_dep);
+const DFLASH_ATTN_PART_SP_DEP_SOURCE = dflashAttnPartSource(true, .single_dep);
 const DFLASH_ATTN_BATCH_PART_SOURCE = dflashAttnPartSource(false, .batch);
 const DFLASH_ATTN_BATCH_PART_SP_SOURCE = dflashAttnPartSource(true, .batch);
 const DFLASH_ATTN_POOL_PART_SOURCE = dflashAttnPartSource(false, .pool);
@@ -8992,7 +9305,8 @@ const DFLASH_ATTN_NAX_HEADER: [*:0]const u8 =
     "#include <metal_simdgroup>\n" ++ tnx.hint8_w8a16_b256.HEADER ++ "\n";
 
 fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSourceMode) [*:0]const u8 {
-    const is_batch = (mode != .single);
+    const is_batch = (mode == .batch or mode == .pool);
+    const has_dep = (mode == .pool or mode == .single_dep);
     const prologue = switch (mode) {
         .pool =>
         \\constexpr float LOG2E = 1.4426950408889634f;
@@ -9064,7 +9378,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\const device bfloat* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         \\const device bfloat* v_own = vb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
         ,
-        .single =>
+        .single, .single_dep =>
         \\constexpr float LOG2E = 1.4426950408889634f;
         \\constexpr int BK = 16;
         \\constexpr int LDKV = D + 8;
@@ -9306,7 +9620,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\}
     );
 
-    const dep_tail = if (mode == .pool) (if (single_pass)
+    const dep_tail = if (has_dep) (if (single_pass)
         \\
         \\if (tid == -1) out[0] = T(float(dep[0]));
     else
@@ -9319,6 +9633,8 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
 
 const DFLASH_ATTN_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .single);
 const DFLASH_ATTN_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, .single);
+const DFLASH_ATTN_NAX_PART_DEP_SOURCE = dflashAttnNaxPartSource(false, .single_dep);
+const DFLASH_ATTN_NAX_PART_SP_DEP_SOURCE = dflashAttnNaxPartSource(true, .single_dep);
 const DFLASH_ATTN_BATCH_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .batch);
 const DFLASH_ATTN_BATCH_NAX_PART_SP_SOURCE = dflashAttnNaxPartSource(true, .batch);
 const DFLASH_ATTN_POOL_NAX_PART_SOURCE = dflashAttnNaxPartSource(false, .pool);
@@ -9359,6 +9675,10 @@ var g_dflash_attn_part_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_nax_part_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_nax_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_part_dep_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_part_sp_dep_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_nax_part_dep_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_attn_nax_part_sp_dep_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_part_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_part_sp_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_dflash_attn_batch_nax_part_kern: ?mlx.mlx_fast_metal_kernel = null;
@@ -9433,6 +9753,7 @@ fn newDflashAttnKernel(
 
 fn getDflashAttnKernelsAndCfgs(
     pkey: DflashAttnPartKey,
+    has_dep: bool,
 ) !struct {
     pkern: mlx.mlx_fast_metal_kernel,
     pcfg: mlx.mlx_fast_metal_kernel_config,
@@ -9443,24 +9764,41 @@ fn getDflashAttnKernelsAndCfgs(
     defer _ = std.c.pthread_mutex_unlock(&g_dflash_attn_mu);
 
     const single_pass = (pkey.splits == 1);
-    const ins = [_][*:0]const u8{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" };
-    const pkern = if (single_pass) (if (pkey.use_nax) (g_dflash_attn_nax_part_sp_kern orelse blk: {
-        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_sp", &ins, true, DFLASH_ATTN_NAX_PART_SP_SOURCE, DFLASH_ATTN_NAX_HEADER);
+    const ins6 = [_][*:0]const u8{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta" };
+    const ins7 = [_][*:0]const u8{ "q", "kb", "vb", "k_ctx", "v_ctx", "meta", "dep" };
+    const pkern = if (has_dep) (if (single_pass) (if (pkey.use_nax) (g_dflash_attn_nax_part_sp_dep_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_sp_dep", &ins7, true, DFLASH_ATTN_NAX_PART_SP_DEP_SOURCE, DFLASH_ATTN_NAX_HEADER);
+        g_dflash_attn_nax_part_sp_dep_kern = k;
+        break :blk k;
+    }) else (g_dflash_attn_part_sp_dep_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_sp_dep", &ins7, true, DFLASH_ATTN_PART_SP_DEP_SOURCE, DFLASH_ATTN_HEADER);
+        g_dflash_attn_part_sp_dep_kern = k;
+        break :blk k;
+    })) else (if (pkey.use_nax) (g_dflash_attn_nax_part_dep_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_part_dep", &ins7, false, DFLASH_ATTN_NAX_PART_DEP_SOURCE, DFLASH_ATTN_NAX_HEADER);
+        g_dflash_attn_nax_part_dep_kern = k;
+        break :blk k;
+    }) else (g_dflash_attn_part_dep_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_part_dep", &ins7, false, DFLASH_ATTN_PART_DEP_SOURCE, DFLASH_ATTN_HEADER);
+        g_dflash_attn_part_dep_kern = k;
+        break :blk k;
+    }))) else (if (single_pass) (if (pkey.use_nax) (g_dflash_attn_nax_part_sp_kern orelse blk: {
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_sp", &ins6, true, DFLASH_ATTN_NAX_PART_SP_SOURCE, DFLASH_ATTN_NAX_HEADER);
         g_dflash_attn_nax_part_sp_kern = k;
         break :blk k;
     }) else (g_dflash_attn_part_sp_kern orelse blk: {
-        const k = try newDflashAttnKernel("msv_q4dflash2_attn_sp", &ins, true, DFLASH_ATTN_PART_SP_SOURCE, DFLASH_ATTN_HEADER);
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_sp", &ins6, true, DFLASH_ATTN_PART_SP_SOURCE, DFLASH_ATTN_HEADER);
         g_dflash_attn_part_sp_kern = k;
         break :blk k;
     })) else (if (pkey.use_nax) (g_dflash_attn_nax_part_kern orelse blk: {
-        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_part", &ins, false, DFLASH_ATTN_NAX_PART_SOURCE, DFLASH_ATTN_NAX_HEADER);
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_nax_part", &ins6, false, DFLASH_ATTN_NAX_PART_SOURCE, DFLASH_ATTN_NAX_HEADER);
         g_dflash_attn_nax_part_kern = k;
         break :blk k;
     }) else (g_dflash_attn_part_kern orelse blk: {
-        const k = try newDflashAttnKernel("msv_q4dflash2_attn_part", &ins, false, DFLASH_ATTN_PART_SOURCE, DFLASH_ATTN_HEADER);
+        const k = try newDflashAttnKernel("msv_q4dflash2_attn_part", &ins6, false, DFLASH_ATTN_PART_SOURCE, DFLASH_ATTN_HEADER);
         g_dflash_attn_part_kern = k;
         break :blk k;
-    }));
+    })));
 
     const g_cnt = @divExact(pkey.hq, pkey.hkv);
     const rows = pkey.b * pkey.hq;
@@ -9629,6 +9967,99 @@ fn getDflashAttnPoolKernelsAndCfgs(
     }
     const m = try getOrCreateAttnMergeKernelAndCfgLocked(.{ .dt = pkey.dt, .b = total_q, .hq = pkey.hq, .d = pkey.d });
     return .{ .pkern = pkern, .pcfg = pcfg, .mkern = m.mkern, .mcfg = m.mcfg };
+}
+
+const DFLASH_RING_WRITE_INPLACE_SOURCE: [*:0]const u8 =
+    \\const int d = int(thread_position_in_threadgroup.x);
+    \\const int kh = int(threadgroup_position_in_grid.y);
+    \\const int m = int(threadgroup_position_in_grid.z);
+    \\const int write_start = meta[0];
+    \\const int p_rows = meta[1];
+    \\const int cap = meta[2];
+    \\if (d >= D || m >= p_rows) return;
+    \\const int kv_idx = kh / HKV;
+    \\const int h = kh - kv_idx * HKV;
+    \\int dst_pos = write_start + m;
+    \\if (dst_pos >= cap) dst_pos -= cap;
+    \\const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(p_rows) + size_t(m)) * size_t(D) + size_t(d);
+    \\const size_t dst_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(cap) + size_t(dst_pos)) * size_t(D) + size_t(d);
+    \\((device T*)kv_buf)[dst_off] = kv_in[src_off];
+    \\if (m == 0 && kh == 0 && d == 0) {
+    \\  dep_out[0] = dep_in[0] + 1;
+    \\}
+;
+
+const DflashRingWriteInplaceCfgKey = struct {
+    dt: mlx.mlx_dtype,
+    hkv: c_int,
+    d: c_int,
+    p_rows: c_int,
+};
+
+var g_dflash_ring_write_inplace_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_dflash_ring_write_inplace_cfgs: std.AutoHashMapUnmanaged(DflashRingWriteInplaceCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+/// Zero-copy 0-ULP in-place scatter of `kv_in` (`[2, HKV, p_rows, D]`) into pre-evaluated
+/// row-contiguous `kv_buf` (`[2, HKV, cap, D]`) starting at `meta[0]` (wrapping at `meta[2]=cap`).
+/// Returns a `[1] int32` `dep_out` sync token that downstream readers bind via `set_input_array`.
+fn dflashRingWriteInplace(
+    kv_in: Array,
+    kv_buf: Array,
+    dep_in: Array,
+    meta_arr: Array,
+    hkv: c_int,
+    d_dim: c_int,
+    p_rows: c_int,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    const dt = mlx.mlx_array_dtype(kv_in);
+    if (p_rows <= 0 or d_dim <= 0 or d_dim > 1024 or hkv <= 0) return error.InvalidDflash2Batch;
+
+    _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
+    const kern = g_dflash_ring_write_inplace_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "kv_in", "kv_buf", "dep_in", "meta" };
+        const outs = [_][*:0]const u8{"dep_out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_df2_ring_write_inplace", iv, ov, DFLASH_RING_WRITE_INPLACE_SOURCE, "", true, false);
+        if (k.ctx == null) {
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+            return error.MetalKernelCompileFailed;
+        }
+        g_dflash_ring_write_inplace_kern = k;
+        break :blk_k k;
+    };
+    const key = DflashRingWriteInplaceCfgKey{ .dt = dt, .hkv = hkv, .d = d_dim, .p_rows = p_rows };
+    const cfg = g_dflash_ring_write_inplace_cfgs.get(key) orelse blk_c: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer {
+            _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{1}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, d_dim, 2 * hkv, p_rows));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, d_dim, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", hkv));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", d_dim));
+        try g_dflash_ring_write_inplace_cfgs.put(std.heap.c_allocator, key, c_new);
+        break :blk_c c_new;
+    };
+    _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+
+    const ins = [_]Array{ kv_in, kv_buf, dep_in, meta_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var out_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_vec);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    var dep_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(dep_out);
+    try mlx.check(mlx.mlx_vector_array_get(&dep_out, out_vec, 0));
+    return dep_out;
 }
 
 // ── Persistent Tombstoned Batched DFlash2 KV Ring Pool (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`) ──
@@ -10175,6 +10606,9 @@ pub const Dflash2GroupKvPool = struct {
             const src_head = (st.head + skip) % st.cap;
             for (0..self.n_layers) |li| {
                 const lkv = &st.layers[li];
+                if (lkv.ring_dep.ctx != null) {
+                    try mlx.check(mlx.mlx_array_eval(lkv.ring_dep));
+                }
                 var cat_own: Array = .{ .ctx = null };
                 defer cmm.freeArr(&cat_own);
                 const src_kv: Array = if (lkv.kv_buf.ctx != null)
@@ -10520,6 +10954,22 @@ fn dflashAttnWithMetaSplits(
     use_nax: bool,
     s: Stream,
 ) !Array {
+    return dflashAttnWithMetaSplitsDep(q, kb, vb, k_ctx, v_ctx, meta_arr, splits, is_causal, use_nax, null, s);
+}
+
+fn dflashAttnWithMetaSplitsDep(
+    q: Array, // [1, HQ, B, D]
+    kb: Array, // [1, HKV, B, D]
+    vb: Array, // [1, HKV, B, D]
+    k_ctx: Array, // [1, HKV, CAP, D]
+    v_ctx: Array, // [1, HKV, CAP, D]
+    meta_arr: Array,
+    splits: c_int,
+    is_causal: bool,
+    use_nax: bool,
+    dep_opt: ?Array,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (splits <= 0) return error.FusedAttnUnsupported;
     const dt = mlx.mlx_array_dtype(q);
@@ -10533,6 +10983,7 @@ fn dflashAttnWithMetaSplits(
     if (!use_nax and b_len > 8) return error.FusedAttnUnsupported;
     if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or b_len > 16)) return error.NaxAttnUnsupported;
 
+    const dep_arr_opt: ?Array = if (dep_opt) |d_a| (if (d_a.ctx != null) d_a else null) else null;
     const kcs = try getDflashAttnKernelsAndCfgs(.{
         .dt = dt,
         .d = d_dim,
@@ -10542,10 +10993,21 @@ fn dflashAttnWithMetaSplits(
         .is_causal = if (is_causal) 1 else 0,
         .splits = splits,
         .use_nax = use_nax,
-    });
+    }, dep_arr_opt != null);
 
-    const p_ins = [_]Array{ q, kb, vb, k_ctx, v_ctx, meta_arr };
-    const p_vec = mlx.mlx_vector_array_new_data(&p_ins, p_ins.len);
+    var p_ins7: [7]Array = undefined;
+    p_ins7[0] = q;
+    p_ins7[1] = kb;
+    p_ins7[2] = vb;
+    p_ins7[3] = k_ctx;
+    p_ins7[4] = v_ctx;
+    p_ins7[5] = meta_arr;
+    var p_n: usize = 6;
+    if (dep_arr_opt) |dep_a| {
+        p_ins7[6] = dep_a;
+        p_n = 7;
+    }
+    const p_vec = mlx.mlx_vector_array_new_data(&p_ins7, p_n);
     defer _ = mlx.mlx_vector_array_free(p_vec);
     var p_outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(p_outs);
@@ -10713,6 +11175,9 @@ fn dflashAttnBatchWithMetaImpl(
             const lkv = &st.layers[layer_idx];
             const has_c = eff_ctx_lens[bi] > 0 and (lkv.kv_buf.ctx != null or lkv.k_buf.ctx != null);
             if (has_c) {
+                if (lkv.ring_dep.ctx != null) {
+                    try mlx.check(mlx.mlx_array_eval(lkv.ring_dep));
+                }
                 const cs: usize = (st.head + skips[bi]) % st.cap;
                 meta_vals[bi * 5 + 0] = @intCast(cs);
                 meta_vals[bi * 5 + 1] = @intCast(eff_ctx_lens[bi]);
@@ -10811,6 +11276,24 @@ fn dflashAttnImpl(
     splits_override: ?c_int,
     s: Stream,
 ) !Array {
+    return dflashAttnImplDep(q, kb, vb, k_ctx, v_ctx, ctx_start, ctx_len, window, is_causal, use_nax, splits_override, null, s);
+}
+
+fn dflashAttnImplDep(
+    q: Array, // [1, HQ, B, D]
+    kb: Array, // [1, HKV, B, D]
+    vb: Array, // [1, HKV, B, D]
+    k_ctx: Array, // [1, HKV, CAP, D]
+    v_ctx: Array, // [1, HKV, CAP, D]
+    ctx_start: usize,
+    ctx_len: usize,
+    window: u32,
+    is_causal: bool,
+    use_nax: bool,
+    splits_override: ?c_int,
+    dep_opt: ?Array,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     const dt = mlx.mlx_array_dtype(q);
     if (use_nax and (!tnx.nax() or dt != .bfloat16)) return error.NaxAttnUnsupported;
@@ -10825,13 +11308,10 @@ fn dflashAttnImpl(
     if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
     if (!use_nax and b_len > 8) return error.FusedAttnUnsupported;
     if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or b_len > 16)) return error.NaxAttnUnsupported;
-    if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
-    if (!use_nax and b_len > 8) return error.FusedAttnUnsupported;
-    if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or b_len > 16)) return error.NaxAttnUnsupported;
 
     const ms = computeAttnSplitsAndMeta(ctx_start, ctx_len, cap, b_len, hkv, window, splits_override orelse attnSplitsCfg());
     defer _ = mlx.mlx_array_free(ms.meta_arr);
-    return dflashAttnWithMetaSplits(q, kb, vb, k_ctx, v_ctx, ms.meta_arr, ms.splits, is_causal, use_nax, s);
+    return dflashAttnWithMetaSplitsDep(q, kb, vb, k_ctx, v_ctx, ms.meta_arr, ms.splits, is_causal, use_nax, dep_opt, s);
 }
 
 pub fn dflashAttnWithSplitsOverride(
@@ -13404,7 +13884,8 @@ fn makePrewarmZeros(shape: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
 fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelector, s: Stream) !void {
     if (!mlx.streamIsGpu(s)) return;
     var eff_drafts = maxDraftTokens(cfg.draftCount());
-    const tw = treeWidth();
+    const tw_base = treeWidth();
+    const tw = if (tw_base > 1) @max(tw_base, treeWidthDense()) else tw_base;
     if (tw > 1) eff_drafts = @min(eff_drafts, tw -| 1);
     if (eff_drafts == 0) return;
 
@@ -14859,6 +15340,134 @@ test "qwen4_hint8: dflash2 splash budget defaults off with exact parity and cali
     try testing.expect(splashBudgetEnabled());
     const on_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
     try testing.expect(on_tree.len >= 2 and on_tree.len < off_tree.len);
+}
+
+test "qwen4_hint8: dflash2 context-aware dense vs sparse EV cost, tree width, and inplace ring defaults" {
+    const EnvApi = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const env_keys = [_][*:0]const u8{
+        "MLX_SERVE_QWEN4_DFLASH2_EV_STEP_DENSE_MS",
+        "MLX_SERVE_QWEN4_DFLASH2_EV_BASE_DENSE_MS",
+        "MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE",
+        "MLX_SERVE_QWEN4_DF2_INPLACE_RING_WRITE",
+    };
+    var saved_env: [env_keys.len]?[:0]u8 = @splat(null);
+    var saved_n: usize = 0;
+    const alloc = std.testing.allocator;
+    defer {
+        for (env_keys[0..saved_n], saved_env[0..saved_n]) |ek, ev_opt| {
+            if (ev_opt) |vz| {
+                _ = EnvApi.setenv(ek, vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = EnvApi.unsetenv(ek);
+            }
+        }
+    }
+    for (env_keys, 0..) |ek, ei| {
+        if (std.c.getenv(ek)) |raw_v| {
+            saved_env[ei] = try alloc.dupeSentinel(u8, std.mem.span(raw_v), 0);
+        }
+        saved_n += 1;
+        _ = EnvApi.unsetenv(ek);
+    }
+
+    // 1) All Wave 27 flags default strictly OFF when unset.
+    const prev_ev_sd = setEvStepDenseMsOverrideForTest(std.math.maxInt(u32));
+    const prev_ev_bd = setEvBaseDenseMsOverrideForTest(std.math.maxInt(u32));
+    const prev_tw_d = setTreeWidthDenseOverrideForTest(255);
+    const prev_rw = setDf2InplaceRingWriteOverrideForTest(0);
+    const prev_ev_s = g_ev_step_ms_bits.swap(@bitCast(@as(f32, 1.40)), .monotonic);
+    const prev_ev_b = g_ev_base_ms_bits.swap(@bitCast(@as(f32, 7.5)), .monotonic);
+    const prev_tw = g_tree_w_flag.swap(12, .monotonic);
+    defer {
+        _ = setEvStepDenseMsOverrideForTest(prev_ev_sd);
+        _ = setEvBaseDenseMsOverrideForTest(prev_ev_bd);
+        _ = setTreeWidthDenseOverrideForTest(prev_tw_d);
+        _ = setDf2InplaceRingWriteOverrideForTest(prev_rw);
+        _ = g_ev_step_ms_bits.swap(prev_ev_s, .monotonic);
+        _ = g_ev_base_ms_bits.swap(prev_ev_b, .monotonic);
+        _ = g_tree_w_flag.swap(prev_tw, .monotonic);
+    }
+
+    try testing.expectEqual(@as(f32, 0.0), evStepDenseMs());
+    try testing.expectEqual(@as(?f32, null), evBaseDenseMs());
+    try testing.expectEqual(@as(usize, 0), treeWidthDense());
+    try testing.expect(!df2InplaceRingWriteEnabled());
+
+    // Exact Qwen4-35B-A3B QSA threshold: indexer_budget(2048) + indexer_compress_ratio(4) - 1 = 2051.
+    const qsa_min = qsaMinCtxFromConfig(2048, 4);
+    try testing.expectEqual(@as(usize, 2051), qsa_min);
+    try testing.expectEqual(@as(usize, 0), qsaMinCtxFromConfig(0, 4));
+
+    // When OFF, every hist uses sparse EV cost (1.40 / 7.5) and base TREE_W (12).
+    for ([_]usize{ 27, 2050, 2051, 2052, 17725 }) |hist| {
+        const ec_off = evCostForCtx(hist, qsa_min);
+        try testing.expect(!ec_off.is_dense);
+        try testing.expectEqual(@as(f32, 1.40), ec_off.step_ms);
+        try testing.expectEqual(@as(f32, 7.5), ec_off.base_ms);
+        try testing.expectEqual(@as(usize, 12), treeWidthForCtx(hist, qsa_min));
+    }
+
+    // 2) Dense step configured (0.55 ms) with base unset (null -> falls back to sparse base 7.5 ms).
+    _ = setEvStepDenseMsOverrideForTest(@bitCast(@as(f32, 0.55)));
+    _ = setEvBaseDenseMsOverrideForTest(0);
+    try testing.expectEqual(@as(f32, 0.55), evStepDenseMs());
+    try testing.expectEqual(@as(?f32, null), evBaseDenseMs());
+    for ([_]usize{ 27, 2050 }) |hist_d| {
+        const ec = evCostForCtx(hist_d, qsa_min);
+        try testing.expect(ec.is_dense);
+        try testing.expectEqual(@as(f32, 0.55), ec.step_ms);
+        try testing.expectEqual(@as(f32, 7.5), ec.base_ms);
+    }
+    for ([_]usize{ 2051, 2052, 17725 }) |hist_s| {
+        const ec = evCostForCtx(hist_s, qsa_min);
+        try testing.expect(!ec.is_dense);
+        try testing.expectEqual(@as(f32, 1.40), ec.step_ms);
+        try testing.expectEqual(@as(f32, 7.5), ec.base_ms);
+    }
+
+    // 3) Both dense step (0.55 ms), dense base (6.0 ms), and TREE_W_DENSE (16) configured.
+    _ = setEvBaseDenseMsOverrideForTest(@bitCast(@as(f32, 6.0)));
+    _ = setTreeWidthDenseOverrideForTest(16);
+    try testing.expectEqual(@as(?f32, 6.0), evBaseDenseMs());
+    try testing.expectEqual(@as(usize, 16), treeWidthDense());
+    for ([_]usize{ 27, 2050 }) |hist_d| {
+        const ec = evCostForCtx(hist_d, qsa_min);
+        try testing.expect(ec.is_dense);
+        try testing.expectEqual(@as(f32, 0.55), ec.step_ms);
+        try testing.expectEqual(@as(f32, 6.0), ec.base_ms);
+        try testing.expectEqual(@as(usize, 16), treeWidthForCtx(hist_d, qsa_min));
+    }
+    for ([_]usize{ 2051, 2052, 17725 }) |hist_s| {
+        const ec = evCostForCtx(hist_s, qsa_min);
+        try testing.expect(!ec.is_dense);
+        try testing.expectEqual(@as(f32, 1.40), ec.step_ms);
+        try testing.expectEqual(@as(f32, 7.5), ec.base_ms);
+        try testing.expectEqual(@as(usize, 12), treeWidthForCtx(hist_s, qsa_min));
+    }
+
+    // TREE_W=0 (tree disabled) must remain 0 even when TREE_W_DENSE=16.
+    try testing.expectEqual(@as(usize, 0), selectTreeWidthForCtx(27, qsa_min, 0, 16));
+
+    // 4) End-to-end EV tree pruning difference: dense (0.55/6.0) expands deeper than sparse (1.40/7.5) on moderate probs.
+    const prev_sp = setSplashBudgetOverrideForTest(1);
+    defer _ = setSplashBudgetOverrideForTest(prev_sp);
+    const r_val: usize = 6;
+    const k_val: usize = 2;
+    const cands = [_]i32{ 10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61 };
+    var probs: [r_val * k_val * k_val]f32 = @splat(0.0);
+    for (0..r_val) |di| {
+        probs[(di * k_val + 0) * k_val + 0] = 0.72;
+        probs[(di * k_val + 0) * k_val + 1] = 0.22;
+    }
+    const ec_dense = evCostForCtx(27, qsa_min);
+    const ec_sparse = evCostForCtx(17725, qsa_min);
+    const dense_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, treeWidthForCtx(27, qsa_min), 3, &.{}, 1.0, 1.0, ec_dense.step_ms, ec_dense.base_ms, 2);
+    const sparse_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, treeWidthForCtx(17725, qsa_min), 3, &.{}, 1.0, 1.0, ec_sparse.step_ms, ec_sparse.base_ms, 2);
+    try testing.expect(dense_tree.len > sparse_tree.len);
 }
 
 test "gpu-q4h8: dflash2 card fused selector & true-mass sampled draft validity" {

@@ -794,10 +794,20 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
     ev[1] = cands.probs;
     var n_ev: usize = 2;
     for (ds.layers) |*lkv| {
-        if (n_ev + 2 > ev.len) break;
-        ev[n_ev] = lkv.k_buf;
-        ev[n_ev + 1] = lkv.v_buf;
-        n_ev += 2;
+        if (lkv.ring_dep.ctx != null) {
+            if (n_ev + 1 > ev.len) break;
+            ev[n_ev] = lkv.ring_dep;
+            n_ev += 1;
+        } else if (lkv.k_buf.ctx != null and lkv.v_buf.ctx != null) {
+            if (n_ev + 2 > ev.len) break;
+            ev[n_ev] = lkv.k_buf;
+            ev[n_ev + 1] = lkv.v_buf;
+            n_ev += 2;
+        } else if (lkv.kv_buf.ctx != null) {
+            if (n_ev + 1 > ev.len) break;
+            ev[n_ev] = lkv.kv_buf;
+            n_ev += 1;
+        }
     }
     asyncEval(ev[0..n_ev]);
     return .{ .cands = cands, .verdict = v, .eff_drafts = a.eff_drafts, .p_rows = a.p_rows, .n_chains = n_chains };
@@ -851,12 +861,25 @@ pub fn drop(slot_pd: *?PreDraft) void {
 
 /// The next round's tree from a taken draft: wait for its candidates and build the tree on the host.
 pub fn treeOf(pd: *PreDraft, anchor_token: u32, tree_w: usize, max_children: usize, stops: []const u32) !Dflash2State.TreeResult {
+    return treeOfWithEv(pd, anchor_token, tree_w, max_children, stops, dflash2.evStepMs(), dflash2.evBaseMs());
+}
+
+/// The next round's tree from a taken draft using caller-selected `(ev_step_ms, ev_base_ms)`.
+pub fn treeOfWithEv(
+    pd: *PreDraft,
+    anchor_token: u32,
+    tree_w: usize,
+    max_children: usize,
+    stops: []const u32,
+    ev_step_ms: f32,
+    ev_base_ms: f32,
+) !Dflash2State.TreeResult {
     const ev = [_]Array{ pd.cands.cands_flat, pd.cands.probs };
     const vec = mlx.mlx_vector_array_new_data(&ev, ev.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_eval(vec));
     const target_w: usize = @min(@max(tree_w, 1), max_rows);
-    return Dflash2State.treeFromCandidates(anchor_token, pd.cands.cands_flat, pd.cands.probs, pd.eff_drafts, pd.cands.k, target_w, max_children, stops);
+    return Dflash2State.treeFromCandidatesWithEv(anchor_token, pd.cands.cands_flat, pd.cands.probs, pd.eff_drafts, pd.cands.k, target_w, max_children, stops, ev_step_ms, ev_base_ms);
 }
 
 fn asyncEval(arrs: []const Array) void {
