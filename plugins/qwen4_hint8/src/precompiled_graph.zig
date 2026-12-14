@@ -748,6 +748,27 @@ pub const LookupResult = union(enum) {
     miss: void,
 };
 
+pub const max_model_entries: usize = 256;
+pub const max_df2_entries: usize = 64;
+pub const max_batch_hits: usize = 4096;
+pub const max_blocked_entries: usize = 512;
+
+fn pruneBatchHitsMap(comptime K: type, map: *std.AutoHashMapUnmanaged(K, u32), min_hits: u32) void {
+    var kept: std.AutoHashMapUnmanaged(K, u32) = .{};
+    var it = map.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* >= min_hits) {
+            kept.put(std.heap.c_allocator, kv.key_ptr.*, kv.value_ptr.*) catch {
+                kept.deinit(std.heap.c_allocator);
+                map.clearRetainingCapacity();
+                return;
+            };
+        }
+    }
+    map.deinit(std.heap.c_allocator);
+    map.* = kept;
+}
+
 pub const ModelGraphCache = struct {
     fp: ModelFingerprint,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
@@ -755,6 +776,7 @@ pub const ModelGraphCache = struct {
     batch_hits: std.AutoHashMapUnmanaged(u64, u32) = .{},
     batch_inplace_blocked: std.AutoHashMapUnmanaged(u64, void) = .{},
     solo_inplace_blocked: std.AutoHashMapUnmanaged(u64, void) = .{},
+    cap_logged: bool = false,
 
     /// Returns true once `shape_key` has been observed at least `batchMinHits()` times,
     /// avoiding one-off capture storms on transient tail-drain batch sizes (`B=63..2`).
@@ -763,37 +785,64 @@ pub const ModelGraphCache = struct {
         if (min_hits <= 1) return true;
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        const gop = self.batch_hits.getOrPut(std.heap.c_allocator, shape_key) catch return false;
-        if (!gop.found_existing) {
-            gop.value_ptr.* = 1;
-        } else if (gop.value_ptr.* < min_hits) {
-            gop.value_ptr.* += 1;
+        if (self.batch_hits.getPtr(shape_key)) |cnt| {
+            if (cnt.* < min_hits) cnt.* += 1;
+            return cnt.* >= min_hits;
         }
-        return gop.value_ptr.* >= min_hits;
+        if (self.batch_hits.count() >= max_batch_hits) {
+            pruneBatchHitsMap(u64, &self.batch_hits, min_hits);
+            if (self.batch_hits.count() >= max_batch_hits) return false;
+        }
+        self.batch_hits.put(std.heap.c_allocator, shape_key, 1) catch return false;
+        return 1 >= min_hits;
     }
 
     pub fn isBatchInplaceBlocked(self: *ModelGraphCache, shape_key: u64) bool {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.batch_inplace_blocked.count() >= max_blocked_entries) return true;
         return self.batch_inplace_blocked.contains(shape_key);
     }
 
     pub fn markBatchInplaceBlocked(self: *ModelGraphCache, shape_key: u64) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.batch_inplace_blocked.contains(shape_key)) return;
+        if (self.batch_inplace_blocked.count() >= max_blocked_entries) return;
         self.batch_inplace_blocked.put(std.heap.c_allocator, shape_key, {}) catch {};
     }
 
     pub fn isSoloInplaceBlocked(self: *ModelGraphCache, shape_key: u64) bool {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.solo_inplace_blocked.count() >= max_blocked_entries) return true;
         return self.solo_inplace_blocked.contains(shape_key);
     }
 
     pub fn markSoloInplaceBlocked(self: *ModelGraphCache, shape_key: u64) void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.solo_inplace_blocked.contains(shape_key)) return;
+        if (self.solo_inplace_blocked.count() >= max_blocked_entries) return;
         self.solo_inplace_blocked.put(std.heap.c_allocator, shape_key, {}) catch {};
+    }
+
+    /// Returns true if the cache has enough free slots to admit `n_new` additional segments
+    /// without exceeding `max_model_entries`.
+    pub fn hasHeadroomFor(self: *ModelGraphCache, n_new: usize) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const used: usize = self.map.count();
+        if (n_new > max_model_entries or used > max_model_entries - n_new) {
+            if (!self.cap_logged) {
+                self.cap_logged = true;
+                log.info("[qwen4_hint8] PrecompiledGraph ModelGraphCache reached cap ({d} entries, used={d}, need={d}); falling back to eager for additional shapes\n", .{
+                    max_model_entries, used, n_new,
+                });
+            }
+            return false;
+        }
+        return true;
     }
 
     pub fn lookup(self: *ModelGraphCache, key: SegmentKey) LookupResult {
@@ -802,6 +851,13 @@ pub const ModelGraphCache = struct {
         if (self.map.get(key)) |entry| {
             if (entry.unsupported) return .unsupported;
             return .{ .hit = entry };
+        }
+        if (self.map.count() >= max_model_entries) {
+            if (!self.cap_logged) {
+                self.cap_logged = true;
+                log.info("[qwen4_hint8] PrecompiledGraph ModelGraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_model_entries});
+            }
+            return .unsupported;
         }
         return .miss;
     }
@@ -815,6 +871,12 @@ pub const ModelGraphCache = struct {
                 dup_g.deinit();
                 return existing;
             }
+        } else if (self.map.count() >= max_model_entries) {
+            if (!self.cap_logged) {
+                self.cap_logged = true;
+                log.info("[qwen4_hint8] PrecompiledGraph ModelGraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_model_entries});
+            }
+            return error.PrecompiledGraphCacheFull;
         }
         const entry: CachedSegment = .{
             .unsupported = false,
@@ -829,6 +891,7 @@ pub const ModelGraphCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.map.contains(key)) return;
+        if (self.map.count() >= max_model_entries) return;
         self.map.put(std.heap.c_allocator, key, .{ .unsupported = true }) catch {};
     }
 
@@ -886,6 +949,34 @@ pub fn freeForModel(m: *const anyopaque) void {
         entry.deinit();
         std.heap.c_allocator.destroy(entry);
     }
+}
+
+/// Returns true if `arr` is row-contiguous (or scalar / empty).
+pub fn isRowContiguous(arr: mlx.mlx_array) bool {
+    if (arr.ctx == null) return true;
+    const ndim = mlx.mlx_array_ndim(arr);
+    if (ndim == 0) return true;
+    const st = mlx.mlx_array_strides(arr);
+    const sh = mlx.getShape(arr);
+    if (ndim == 1) return st[0] == 1 or sh[0] <= 1;
+    var expected: usize = 1;
+    var i: usize = ndim;
+    while (i > 0) {
+        i -= 1;
+        if (sh[i] < 0) return false;
+        const dim: usize = @intCast(sh[i]);
+        if (dim > 1 and st[i] != expected) return false;
+        expected *= dim;
+    }
+    return true;
+}
+
+/// Returns true if `arr` is either unevaluated (no materialized strides yet) or row-contiguous.
+pub fn isRowContiguousIfAvailable(arr: mlx.mlx_array) bool {
+    if (arr.ctx == null) return true;
+    var avail = false;
+    if (mlx._mlx_array_is_available(&avail, arr) != 0 or !avail) return true;
+    return isRowContiguous(arr);
 }
 
 /// Asynchronously schedules any unevaluated input arrays on their MLX stream before
@@ -1002,6 +1093,7 @@ pub const Dflash2GraphCache = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(Dflash2Key, Dflash2CachedEntry) = .{},
     batch_hits: std.AutoHashMapUnmanaged(Dflash2Key, u32) = .{},
+    cap_logged: bool = false,
 
     /// Returns true once `key` has been observed at least `batchMinHits()` times (or is already compiled).
     pub fn shouldEngageBatch(self: *Dflash2GraphCache, key: Dflash2Key) bool {
@@ -1012,13 +1104,16 @@ pub const Dflash2GraphCache = struct {
         if (self.map.get(key)) |entry| {
             return !entry.unsupported;
         }
-        const gop = self.batch_hits.getOrPut(std.heap.c_allocator, key) catch return false;
-        if (!gop.found_existing) {
-            gop.value_ptr.* = 1;
-        } else if (gop.value_ptr.* < min_hits) {
-            gop.value_ptr.* += 1;
+        if (self.batch_hits.getPtr(key)) |cnt| {
+            if (cnt.* < min_hits) cnt.* += 1;
+            return cnt.* >= min_hits;
         }
-        return gop.value_ptr.* >= min_hits;
+        if (self.batch_hits.count() >= max_batch_hits) {
+            pruneBatchHitsMap(Dflash2Key, &self.batch_hits, min_hits);
+            if (self.batch_hits.count() >= max_batch_hits) return false;
+        }
+        self.batch_hits.put(std.heap.c_allocator, key, 1) catch return false;
+        return 1 >= min_hits;
     }
 
     pub fn lookup(self: *Dflash2GraphCache, key: Dflash2Key) Dflash2LookupResult {
@@ -1027,6 +1122,13 @@ pub const Dflash2GraphCache = struct {
         if (self.map.get(key)) |entry| {
             if (entry.unsupported) return .unsupported;
             return .{ .hit = entry };
+        }
+        if (self.map.count() >= max_df2_entries) {
+            if (!self.cap_logged) {
+                self.cap_logged = true;
+                log.info("[qwen4_hint8] PrecompiledGraph Dflash2GraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_df2_entries});
+            }
+            return .unsupported;
         }
         return .miss;
     }
@@ -1047,6 +1149,12 @@ pub const Dflash2GraphCache = struct {
                 dup_g.deinit();
                 return existing;
             }
+        } else if (self.map.count() >= max_df2_entries) {
+            if (!self.cap_logged) {
+                self.cap_logged = true;
+                log.info("[qwen4_hint8] PrecompiledGraph Dflash2GraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_df2_entries});
+            }
+            return error.PrecompiledGraphCacheFull;
         }
         const entry: Dflash2CachedEntry = .{
             .unsupported = false,
@@ -1063,6 +1171,7 @@ pub const Dflash2GraphCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         if (self.map.contains(key)) return;
+        if (self.map.count() >= max_df2_entries) return;
         self.map.put(std.heap.c_allocator, key, .{ .unsupported = true }) catch {};
     }
 
@@ -1443,4 +1552,99 @@ test "qwen4_hint8: precompiled_graph isBranchTreeEnabled defaults OFF and honors
     try testing.expect(isBranchTreeEnabled());
     _ = setBranchTreeOverrideForTest(1);
     try testing.expect(!isBranchTreeEnabled());
+}
+
+test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape caps" {
+    const testing = std.testing;
+
+    // 1. ModelGraphCache map cap (max_model_entries), headroom check, and blocked-shape caps.
+    {
+        var mc: ModelGraphCache = .{ .fp = .{ .layers_ptr = 0x10, .layers_len = 40 } };
+        defer mc.deinit();
+
+        try testing.expect(mc.hasHeadroomFor(max_model_entries));
+        for (0..max_model_entries) |i| {
+            const k: SegmentKey = .{ .seg_idx = @intCast(i), .w_rows = 4 };
+            try testing.expect(mc.lookup(k) == .miss);
+            _ = try mc.putCompiled(k, .{}, .{ .n_inputs = 1, .n_outputs = 1 });
+        }
+        try testing.expectEqual(@as(u32, max_model_entries), mc.map.count());
+        try testing.expect(!mc.hasHeadroomFor(1));
+
+        // Existing entries still hit; new unseen keys fall back without growing map.
+        const first_k: SegmentKey = .{ .seg_idx = 0, .w_rows = 4 };
+        try testing.expect(mc.lookup(first_k) == .hit);
+        const overflow_k: SegmentKey = .{ .seg_idx = @intCast(max_model_entries + 1), .w_rows = 4 };
+        try testing.expect(mc.lookup(overflow_k) == .unsupported);
+        try testing.expectError(error.PrecompiledGraphCacheFull, mc.putCompiled(overflow_k, .{}, .{}));
+        mc.markUnsupported(overflow_k);
+        try testing.expectEqual(@as(u32, max_model_entries), mc.map.count());
+
+        // Blocked-shape maps cap at max_blocked_entries and conservatively return true when full.
+        for (0..max_blocked_entries) |bi| {
+            const sk: u64 = @intCast(bi + 1);
+            try testing.expect(!mc.isBatchInplaceBlocked(sk));
+            try testing.expect(!mc.isSoloInplaceBlocked(sk));
+            mc.markBatchInplaceBlocked(sk);
+            mc.markSoloInplaceBlocked(sk);
+        }
+        try testing.expectEqual(@as(u32, max_blocked_entries), mc.batch_inplace_blocked.count());
+        try testing.expectEqual(@as(u32, max_blocked_entries), mc.solo_inplace_blocked.count());
+        const unseen_sk: u64 = 0xdeadbeef;
+        try testing.expect(mc.isBatchInplaceBlocked(unseen_sk));
+        try testing.expect(mc.isSoloInplaceBlocked(unseen_sk));
+        mc.markBatchInplaceBlocked(unseen_sk);
+        mc.markSoloInplaceBlocked(unseen_sk);
+        try testing.expectEqual(@as(u32, max_blocked_entries), mc.batch_inplace_blocked.count());
+        try testing.expectEqual(@as(u32, max_blocked_entries), mc.solo_inplace_blocked.count());
+
+        // batch_hits prunes cold entries (< min_hits) once reaching max_batch_hits while preserving hot keys.
+        const min_hits = batchMinHits();
+        if (min_hits > 1) {
+            const hot_sk: u64 = 0x7777_0001;
+            for (0..@as(usize, min_hits)) |_| _ = mc.shouldEngageBatch(hot_sk);
+            try testing.expect(mc.shouldEngageBatch(hot_sk));
+            for (0..max_batch_hits) |hi| {
+                const cold_sk: u64 = @intCast(hi + 100);
+                try testing.expect(!mc.shouldEngageBatch(cold_sk));
+            }
+            // After pruning cold entries on overflow, hot_sk stays engaged and count stays bounded.
+            try testing.expect(mc.batch_hits.count() <= max_batch_hits);
+            try testing.expect(mc.shouldEngageBatch(hot_sk));
+        }
+    }
+
+    // 2. Dflash2GraphCache map cap (max_df2_entries) and batch_hits pruning.
+    {
+        var dc: Dflash2GraphCache = .{ .fp = .{ .layers_ptr = 0x20, .layers_len = 5 } };
+        defer dc.deinit();
+
+        for (0..max_df2_entries) |i| {
+            const dk: Dflash2Key = .{ .cap = @intCast(i + 1), .batch = 1, .q_len = 4 };
+            try testing.expect(dc.lookup(dk) == .miss);
+            _ = try dc.putCompiled(dk, .{}, 8, 2, 16);
+        }
+        try testing.expectEqual(@as(u32, max_df2_entries), dc.map.count());
+
+        const first_dk: Dflash2Key = .{ .cap = 1, .batch = 1, .q_len = 4 };
+        try testing.expect(dc.lookup(first_dk) == .hit);
+        const overflow_dk: Dflash2Key = .{ .cap = @intCast(max_df2_entries + 99), .batch = 1, .q_len = 4 };
+        try testing.expect(dc.lookup(overflow_dk) == .unsupported);
+        try testing.expectError(error.PrecompiledGraphCacheFull, dc.putCompiled(overflow_dk, .{}, 8, 2, 16));
+        dc.markUnsupported(overflow_dk);
+        try testing.expectEqual(@as(u32, max_df2_entries), dc.map.count());
+
+        const min_hits = batchMinHits();
+        if (min_hits > 1) {
+            const hot_dk: Dflash2Key = .{ .cap = 99999, .batch = 16, .q_len = 4 };
+            for (0..@as(usize, min_hits)) |_| _ = dc.shouldEngageBatch(hot_dk);
+            try testing.expect(dc.shouldEngageBatch(hot_dk));
+            for (0..max_batch_hits) |hi| {
+                const cold_dk: Dflash2Key = .{ .cap = @intCast(100000 + hi), .batch = 8, .q_len = 4 };
+                try testing.expect(!dc.shouldEngageBatch(cold_dk));
+            }
+            try testing.expect(dc.batch_hits.count() <= max_batch_hits);
+            try testing.expect(dc.shouldEngageBatch(hot_dk));
+        }
+    }
 }

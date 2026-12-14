@@ -4512,6 +4512,9 @@ pub const Dflash2State = struct {
             inputs[n_in] = sm;
             n_in += 1;
         }
+        for (inputs[0..n_in]) |in_arr| {
+            if (!precompiled_graph.isRowContiguousIfAvailable(in_arr)) return null;
+        }
 
         const eff_top_k: u32 = @min(cfg.selector_top_k, cfg.vocab_size);
         if (eff_top_k > std.math.maxInt(u16)) return null;
@@ -4612,6 +4615,7 @@ pub const Dflash2State = struct {
                 }
                 const put_entry = df2_cache.putCompiled(key, compiled_g, @intCast(n_in), 2, @intCast(bctx.out_k)) catch |err| {
                     compiled_g.deinit();
+                    if (err == error.PrecompiledGraphCacheFull) return null;
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -4629,12 +4633,26 @@ pub const Dflash2State = struct {
             precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [2]Array = @splat(.{ .ctx = null });
-        const n_out = if (lazy_mode)
-            try cached.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
+        const n_out = (if (lazy_mode)
+            cached.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
         else
-            try cached.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
+            cached.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
+            if (!g_df2_pg_solo_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph DFlash2 solo replay fallback to eager (Q={d}, splits={d}, lazy={}): {s}\n", .{
+                    q_len, splits, lazy_mode, @errorName(err),
+                });
+            }
+            return null;
+        };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-        if (n_out != 2) return error.PrecompiledGraphOutputMismatch;
+        if (n_out != 2) {
+            if (!g_df2_pg_solo_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph DFlash2 solo replay output mismatch (Q={d}, splits={d}, got={d}, want=2)\n", .{
+                    q_len, splits, n_out,
+                });
+            }
+            return null;
+        }
 
         const cands_flat = out_buf[0];
         out_buf[0] = .{ .ctx = null };
@@ -6385,6 +6403,8 @@ pub const Dflash2State = struct {
         if (pool.n_layers != n_layers or pool.cap == 0 or pool.cap > std.math.maxInt(u16) or pool.ring_cap == 0 or pool.ring_cap > std.math.maxInt(u32)) return null;
         for (0..n_layers) |li| {
             if (pool.kv[li].ctx == null or pool.sync[li].ctx == null) return null;
+            if (!precompiled_graph.isRowContiguousIfAvailable(pool.kv[li]) or
+                !precompiled_graph.isRowContiguousIfAvailable(pool.sync[li])) return null;
         }
 
         var pos_buf: [max_dflash_batch]i32 = @splat(0);
@@ -6569,6 +6589,9 @@ pub const Dflash2State = struct {
             inputs[n_in] = sm;
             n_in += 1;
         }
+        for (inputs[0..n_in]) |in_arr| {
+            if (!precompiled_graph.isRowContiguousIfAvailable(in_arr)) return null;
+        }
 
         const cached: precompiled_graph.Dflash2CachedEntry = switch (lookup_res) {
             .unsupported => unreachable,
@@ -6617,6 +6640,7 @@ pub const Dflash2State = struct {
                 }
                 const put_entry = df2_cache.putCompiled(key, compiled_g, @intCast(n_in), @intCast(expected_outs), @intCast(eff_top_k)) catch |err| {
                     compiled_g.deinit();
+                    if (err == error.PrecompiledGraphCacheFull) return null;
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -6633,13 +6657,25 @@ pub const Dflash2State = struct {
         if (!lazy_mode) {
             precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
         }
-        const n_out = if (lazy_mode)
-            try cached.graph.runLazyIntoBuf(inputs[0..n_in], out_buf)
+        const n_out = (if (lazy_mode)
+            cached.graph.runLazyIntoBuf(inputs[0..n_in], out_buf)
         else
-            try cached.graph.runIntoBuf(inputs[0..n_in], out_buf, true);
+            cached.graph.runIntoBuf(inputs[0..n_in], out_buf, true)) catch |err| {
+            if (!g_df2_pg_batch_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph DFlash2 batch replay fallback to eager (B={d}, Q={d}, fork={}, splits={d}, lazy={}): {s}\n", .{
+                    b_cnt, q_len, is_fork, sk.splits, lazy_mode, @errorName(err),
+                });
+            }
+            return null;
+        };
         if (n_out != expected_outs) {
             for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-            return error.PrecompiledGraphOutputMismatch;
+            if (!g_df2_pg_batch_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph DFlash2 batch replay output mismatch (B={d}, Q={d}, fork={}, got={d}, want={d})\n", .{
+                    b_cnt, q_len, is_fork, n_out, expected_outs,
+                });
+            }
+            return null;
         }
         return n_out;
     }
@@ -6673,7 +6709,7 @@ pub const Dflash2State = struct {
         )) orelse return null;
         if (n_out != 1) {
             for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-            return error.PrecompiledGraphOutputMismatch;
+            return null;
         }
         return .{ .picks = out_buf[0], .eff_drafts = eff_drafts };
     }
@@ -6709,7 +6745,7 @@ pub const Dflash2State = struct {
         )) orelse return null;
         if (n_out != 4) {
             for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-            return error.PrecompiledGraphOutputMismatch;
+            return null;
         }
         return .{
             .picks = out_buf[0],

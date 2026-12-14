@@ -8887,6 +8887,10 @@ fn tryTrunkVerifyForwardPrecompiled(
             },
             .hit => |entry| entry,
             .miss => blk_compile: {
+                if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
+                    try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                    return false;
+                }
                 ensureConstantEvaluated(sc_ver.q_scale);
                 ensureConstantEvaluated(sc_ver.k_scale);
                 ensureConstantEvaluated(m.ones_hidden);
@@ -8979,6 +8983,14 @@ fn tryTrunkVerifyForwardPrecompiled(
                 }
                 const put_entry = model_cache.putCompiled(seg_key, compiled_g, bctx.layout) catch |err| {
                     compiled_g.deinit();
+                    if (err == error.PrecompiledGraphCacheFull) {
+                        if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                            if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                            model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                        }
+                        try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                        return false;
+                    }
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -14543,7 +14555,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     var gi_base: usize = 0;
     var pgdn_mutated_any: bool = false;
     var pgdn_lazy_pending: bool = false;
-    errdefer if (pgdn_mutated_any) {
+    errdefer if (pgdn_mutated_any or pgdn_lazy_pending) {
         model_cache.markBatchInplaceBlocked(inplace_shape_key);
         discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
         log.err("[qwen4_hint8] B_PG in-place GDN aborted mid-round after mutating persistent SSM; blocked shape and discarded torn pool\n", .{});
@@ -14587,7 +14599,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             ple_prev_conv = ple_prev_conv_once;
             ple_prev_conv_once = .{ .ctx = null };
             if (ple_prev_conv.ctx == null) {
-                if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                 return false;
             }
@@ -14655,7 +14667,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 const lh = &all_lin_hits[gi_base + j_in];
                 const need_extra: usize = if (has_prev_ssm_scale or seg_use_gdn_inplace) 6 else 5;
                 if (n_in + need_extra + 6 > inputs.len) {
-                    if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                    if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                     return false;
                 }
@@ -14737,7 +14749,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         const sm_dim0_u16: u16 = if (has_sm) sm_dim0_final else 0;
         for (inputs[0..n_in]) |in_arr| {
             if (!isRowContiguousIfAvailable(in_arr)) {
-                if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                 return false;
             }
@@ -14775,12 +14787,16 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         var inputs_scheduled = false;
         const cached_seg: precompiled_graph.CachedSegment = switch (model_cache.lookup(seg_key)) {
             .unsupported => {
-                if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                 return false;
             },
             .hit => |entry| entry,
             .miss => blk_compile: {
+                if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
+                    try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                    return false;
+                }
                 // Ensure constant helper arrays are evaluated before graph capture so no lazy squeeze/ones node is captured.
                 ensureConstantEvaluated(sc_ver.q_scale);
                 ensureConstantEvaluated(sc_ver.k_scale);
@@ -14810,7 +14826,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     try mlx.check(mlx.mlx_eval(z_ev));
                     for (0..n_seg_lin) |j_rc| {
                         if (!isRowContiguous(dummy_ssms[j_rc])) {
-                            if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                            if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                             try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                             return false;
                         }
@@ -14865,7 +14881,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                             seg_idx, n_lanes, wk_bat, seg_lazy_mode, seg_use_gdn_inplace, @errorName(err),
                         });
                     }
-                    if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+                    if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                     return false;
                 };
@@ -14876,6 +14892,11 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 }
                 const put_entry = model_cache.putCompiled(seg_key, compiled_g, bctx.layout) catch |err| {
                     compiled_g.deinit();
+                    if (err == error.PrecompiledGraphCacheFull) {
+                        if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
+                        try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                        return false;
+                    }
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -14902,7 +14923,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     seg_idx, n_lanes, wk_bat, seg_lazy_mode, seg_use_gdn_inplace, @errorName(err),
                 });
             }
-            if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+            if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
             try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
             return false;
         };
@@ -14922,7 +14943,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     seg_idx, n_lanes, wk_bat, n_out, layout.n_outputs,
                 });
             }
-            if (pgdn_mutated_any) return error.BpgInplaceMidRoundFallback;
+            if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
             try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
             return false;
         }
@@ -15544,7 +15565,7 @@ fn trunkVerifyForwardGroupWithIds(
             }
         }
         if (can_persist_gdn_round) {
-            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, require_path_packs_gdn, allow_path_packs_gdn, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse, &pgdn_uses_path_packs)) {
+            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, caches, greedy_only, require_path_packs_gdn, allow_path_packs_gdn, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse, &pgdn_uses_path_packs)) {
                 persist_gdn_hit = true;
                 if (pgdn_is_sparse) {
                     pgdn_row_map_arr = mlx.mlx_array_new_data(&pgdn_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
@@ -15898,7 +15919,12 @@ fn trunkVerifyForwardGroupWithIds(
         streams_out,
     )) {
         if (pgdn_used_inplace) {
-            try advancePersistGdnAfterInPlaceVerify(@intFromPtr(m), pgdn_gen, pgdn_cap, n_lin_cfg, &caps_out[0]);
+            advancePersistGdnAfterInPlaceVerify(@intFromPtr(m), pgdn_gen, pgdn_cap, n_lin_cfg, &caps_out[0]) catch |err| {
+                pgdn_used_inplace = false;
+                discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
+                return err;
+            };
+            pgdn_used_inplace = false;
         }
         return;
     }
@@ -15917,6 +15943,11 @@ fn trunkVerifyForwardGroupWithIds(
     };
     defer cmm.freeArr(&h);
     cmm.freeArr(&ids_arr);
+
+    errdefer if (pgdn_used_inplace) {
+        discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
+        log.err("[qwen4_hint8] Eager batched in-place GDN aborted mid-round; discarded torn persistent pool\n", .{});
+    };
 
     for (m.layers, 0..) |*l, li| {
         const layer_u32: u32 = @intCast(li);
@@ -18720,7 +18751,12 @@ fn trunkVerifyForwardGroupWithIds(
     }
 
     if (pgdn_used_inplace) {
-        try advancePersistGdnAfterInPlaceVerify(@intFromPtr(m), pgdn_gen, pgdn_cap, n_lin_cfg, &caps_out[0]);
+        advancePersistGdnAfterInPlaceVerify(@intFromPtr(m), pgdn_gen, pgdn_cap, n_lin_cfg, &caps_out[0]) catch |err| {
+            pgdn_used_inplace = false;
+            discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
+            return err;
+        };
+        pgdn_used_inplace = false;
     }
 
     const thc_mix0 = if (do_rl) model_mod.monoNs() else 0;
@@ -20391,7 +20427,7 @@ fn canEngageSplashForkGroup(
             tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k);
         if (cfg_chk == null) return false;
     }
-    if (!canMatchPersistGdnForFork(@intFromPtr(m), trunk_slots[0..n_lanes])) return false;
+    if (!canMatchPersistGdnForFork(@intFromPtr(m), trunk_slots[0..n_lanes], caches[0..n_lanes])) return false;
 
     // 2. Persistent fused PLE conv (when model has PLE).
     if (has_ple) {
@@ -22709,35 +22745,38 @@ pub fn flushSlotFromPersistentGroup(
             const sr: usize = slot.gdn_group_row;
             if (g_persist_gdn.active and g_persist_gdn.model_ptr == @intFromPtr(m) and
                 g_persist_gdn.gen == slot.gdn_group_gen and sr < g_persist_gdn.cap and
-                g_persist_gdn.alive[sr] and g_persist_gdn.slots[sr] == slot and
-                g_persist_gdn.layers != null and g_persist_gdn.prev_path_lens_arr.ctx != null)
+                g_persist_gdn.alive[sr] and g_persist_gdn.slots[sr] == slot)
             {
-                const p = try std.heap.c_allocator.create(PersistGdnLayerArray);
-                p.* = @splat(.{});
-                snap_layers = p;
-                snap_pl = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
-                snap_uses_path_packs = g_persist_gdn.uses_path_packs;
-                const src_l = g_persist_gdn.layers.?;
-                for (0..g_persist_gdn.n_lin) |gi| {
-                    errdefer p[gi].clearFree();
-                    p[gi].layer_u32 = src_l[gi].layer_u32;
-                    p[gi].valid = src_l[gi].valid;
-                    if (src_l[gi].valid) {
-                        p[gi].ssm_state = try cmm.cloneArr(src_l[gi].ssm_state);
-                        if (src_l[gi].ssm_scale) |sc_arr| {
-                            p[gi].ssm_scale = try cmm.cloneArr(sc_arr);
+                if (g_persist_gdn.caches[sr] == cache and
+                    g_persist_gdn.layers != null and g_persist_gdn.prev_path_lens_arr.ctx != null)
+                {
+                    const p = try std.heap.c_allocator.create(PersistGdnLayerArray);
+                    p.* = @splat(.{});
+                    snap_layers = p;
+                    snap_pl = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
+                    snap_uses_path_packs = g_persist_gdn.uses_path_packs;
+                    const src_l = g_persist_gdn.layers.?;
+                    for (0..g_persist_gdn.n_lin) |gi| {
+                        errdefer p[gi].clearFree();
+                        p[gi].layer_u32 = src_l[gi].layer_u32;
+                        p[gi].valid = src_l[gi].valid;
+                        if (src_l[gi].valid) {
+                            p[gi].ssm_state = try cmm.cloneArr(src_l[gi].ssm_state);
+                            if (src_l[gi].ssm_scale) |sc_arr| {
+                                p[gi].ssm_scale = try cmm.cloneArr(sc_arr);
+                            }
+                            if (src_l[gi].ssm_sync) |sy_arr| {
+                                p[gi].ssm_sync = try cmm.cloneArr(sy_arr);
+                            }
+                            p[gi].pk = try cmm.cloneArr(src_l[gi].pk);
+                            p[gi].pv = try cmm.cloneArr(src_l[gi].pv);
+                            p[gi].pg = try cmm.cloneArr(src_l[gi].pg);
+                            p[gi].conv_in = try cmm.cloneArr(src_l[gi].conv_in);
                         }
-                        if (src_l[gi].ssm_sync) |sy_arr| {
-                            p[gi].ssm_sync = try cmm.cloneArr(sy_arr);
-                        }
-                        p[gi].pk = try cmm.cloneArr(src_l[gi].pk);
-                        p[gi].pv = try cmm.cloneArr(src_l[gi].pv);
-                        p[gi].pg = try cmm.cloneArr(src_l[gi].pg);
-                        p[gi].conv_in = try cmm.cloneArr(src_l[gi].conv_in);
+                        snap_n_lin = gi + 1;
                     }
-                    snap_n_lin = gi + 1;
+                    sr_found = @intCast(sr);
                 }
-                sr_found = @intCast(sr);
                 g_persist_gdn.alive[sr] = false;
                 g_persist_gdn.slots[sr] = null;
                 g_persist_gdn.caches[sr] = null;
@@ -23170,6 +23209,7 @@ pub fn flushPersistentGroupsForModel(m: *load_mod.LoadedModel, s: Stream) !void 
 fn tryMatchPersistGdn(
     model_ptr: usize,
     trunk_slots: []const *model_mod.SlotState,
+    caches: []const abi.Handle,
     allow_q8: bool,
     require_path_packs: bool,
     allow_path_packs: bool,
@@ -23182,7 +23222,7 @@ fn tryMatchPersistGdn(
     if (!g_persist_gdn_active.load(.acquire)) return false;
     if (require_path_packs and !allow_path_packs) return false;
     const n_lanes = trunk_slots.len;
-    if (n_lanes < 2 or n_lanes > max_group_lanes) return false;
+    if (n_lanes < 2 or n_lanes > max_group_lanes or caches.len != n_lanes) return false;
     _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
     defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
     if (!g_persist_gdn.active or g_persist_gdn.model_ptr != model_ptr) return false;
@@ -23202,7 +23242,7 @@ fn tryMatchPersistGdn(
     for (trunk_slots, 0..) |sl, k| {
         if (!sl.gdn_group_bound or sl.gdn_group_gen != g_persist_gdn.gen) return false;
         const sr: usize = sl.gdn_group_row;
-        if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl) return false;
+        if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl or g_persist_gdn.caches[sr] != caches[k]) return false;
         if (require_path_packs and !g_persist_gdn.uses_path_packs) {
             const pl_sr = g_persist_gdn.prev_path_lens_host[sr];
             if (pl_sr < 0 or pl_sr > 4) return false;
@@ -23217,13 +23257,13 @@ fn tryMatchPersistGdn(
     return true;
 }
 
-fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.SlotState) bool {
+fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.SlotState, caches: []const abi.Handle) bool {
     var dummy_rows: [max_group_lanes]i32 = undefined;
     var dummy_cap: usize = 0;
     var dummy_gen: u64 = 0;
     var dummy_sparse: bool = false;
     var dummy_uses_packs: bool = false;
-    return tryMatchPersistGdn(model_ptr, trunk_slots, true, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse, &dummy_uses_packs);
+    return tryMatchPersistGdn(model_ptr, trunk_slots, caches, true, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse, &dummy_uses_packs);
 }
 
 fn tryTakePersistGdnLayer(
