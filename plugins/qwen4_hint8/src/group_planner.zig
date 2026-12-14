@@ -293,6 +293,14 @@ pub fn effectiveMaxWidth() u8 {
     return max_width;
 }
 
+/// Returns true if an adaptive group-width planner should govern `n_lanes`:
+/// either `MLX_SERVE_QWEN4_GROUP_W_AUTO=1` (all group sizes) or standalone
+/// `MLX_SERVE_QWEN4_GROUP_W45_ADAPT=1` (for `n_lanes in 32..256`).
+pub fn isPlannerActiveForLanes(n_lanes: usize) bool {
+    if (isAutoPlannerEnabled()) return true;
+    return w45AdaptEnabled() and !splashGroupPlannerEnabled() and n_lanes >= 32 and n_lanes <= 256;
+}
+
 fn insertionSortAsc(buf: []f32) void {
     var i: usize = 1;
     while (i < buf.len) : (i += 1) {

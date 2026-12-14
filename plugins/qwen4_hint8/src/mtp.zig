@@ -129,7 +129,7 @@ pub fn groupBlockWidth(n_lanes: usize) usize {
 
 pub fn groupBlockWidthWithMin(n_lanes: usize, min_auto_w: u8) usize {
     if (n_lanes <= 1) return 8;
-    if (group_planner.isAutoPlannerEnabled()) {
+    if (group_planner.isPlannerActiveForLanes(n_lanes)) {
         return @as(usize, group_planner.chooseGlobalWidth(n_lanes, min_auto_w, group_planner.effectiveMaxWidth()));
     }
     if (n_lanes <= 2) return cachedGroupBlockEnv(&g_group_w2_cache, "MLX_SERVE_QWEN4_GROUP_W2", 4);
@@ -8804,7 +8804,6 @@ fn tryTrunkVerifyForwardSoloDense1Graph(
         const li_f = full_idxs[qi_chk];
         const qsa_l = &trunk_slot.qsa_layers[li_f];
         if (qsa_l.hist_len + tree.max_depth + 1 > qsa_budget_lim) return .decline_to_segs;
-        if (qsa_l.pending_k_len > 0) return .decline_to_segs;
         const kp = pool.kv_pool[qi_chk];
         const kd = pool.kv_dep[qi_chk];
         if (kp.ctx == null or mlx.mlx_array_dtype(kp) != .bfloat16 or !isRowContiguousIfAvailable(kp)) {
@@ -15295,10 +15294,6 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         }
         if (kd.ctx == null or mlx.mlx_array_dtype(kd) != .int32 or mlx.mlx_array_size(kd) < 1 or !isRowContiguousIfAvailable(kd)) {
             return .decline_to_segs;
-        }
-        const li_f = full_idxs[qi_chk];
-        for (0..n_lanes) |k_pk| {
-            if (trunk_slots[k_pk].qsa_layers[li_f].pending_k_len > 0) return .decline_to_segs;
         }
     }
 
@@ -23100,9 +23095,9 @@ pub fn draftStepGroup(
     outs: []abi.ForwardOut,
 ) !abi.Verdict {
     const prof_on = profEnabled();
-    const planner_on = group_planner.isAutoPlannerEnabled();
-    const t0: u64 = if (prof_on or planner_on) mtpProfNowNs() else 0;
     const n_lanes = fs.len;
+    const planner_on = group_planner.isPlannerActiveForLanes(n_lanes);
+    const t0: u64 = if (prof_on or planner_on) mtpProfNowNs() else 0;
     if (n_lanes < 1 or n_lanes > max_group_lanes) {
         return abi.Verdict.refuse(.unsupported, "qwen4_hint8: group size unsupported");
     }
@@ -24283,7 +24278,7 @@ pub fn draftVerifyGroup(
         }
     }
 
-    const planner_on = group_planner.isAutoPlannerEnabled();
+    const planner_on = group_planner.isPlannerActiveForLanes(n_lanes);
     const t0_grp: u64 = if (planner_on) mtpProfNowNs() else 0;
     const dw_opt: ?*const dflash2_mod.Dflash2Weights = if (m.dflash2) |*dw| dw else null;
     const min_auto_w = minAutoWidthForGroup(m, mtp_slots, fs);
@@ -27596,7 +27591,7 @@ pub fn draftFinishGroup(
     var planner_t0_ns: u64 = 0;
     var planner_w: u8 = 0;
     var planner_repacked = false;
-    if (group_planner.isAutoPlannerEnabled()) {
+    if (group_planner.isPlannerActiveForLanes(n_lanes)) {
         if (mtp_slots[0].open_verify) |*open0_pl| {
             if (open0_pl.group_t0_ns > 0 and open0_pl.group_target_w >= group_planner.min_width and open0_pl.group_target_w <= group_planner.effectiveMaxWidth()) {
                 var pl_ok = true;
@@ -27816,7 +27811,7 @@ pub fn draftFinishGroup(
         }
     }
     eval_batch.flush();
-    if (group_planner.isAutoPlannerEnabled() and planner_t0_ns > 0 and
+    if (group_planner.isPlannerActiveForLanes(n_lanes) and planner_t0_ns > 0 and
         planner_w >= group_planner.min_width and planner_w <= group_planner.effectiveMaxWidth())
     {
         const elapsed_ns = mtpProfNowNs() -| planner_t0_ns;
