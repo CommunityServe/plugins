@@ -101,6 +101,8 @@ var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(def
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_overlap_1chain_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_short_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_q4_row_inv_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'/default), 2=ctx('1'), 3=ctx+draft('2')
+var g_q4_row_inv_logged: std.atomic.Value(bool) = .init(false);
 var g_splash_budget_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
 var g_splash_budget_logged: std.atomic.Value(bool) = .init(false);
 var g_splash_fork_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
@@ -974,7 +976,8 @@ pub fn setOverlapOverrideForTest(mode: u8) u8 {
 /// Opt-in 1-chain overlap context KV (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
 /// runs `contextKvRows` once at `M = p_rows` instead of `n_chains` (`1..p_rows`) separate chains in
 /// `draft_overlap.paddedContextRows`. Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows`
-/// per round); may differ by <=1 ULP vs serial `M = L` due to MLX Q4 kernel selection.
+/// per round); when combined with `MLX_SERVE_QWEN4_DFLASH2_Q4_ROW_INV=1` (or `=2`), 1-chain `M = p_rows`
+/// is 0-ULP bit-for-bit identical to serial `M = L`.
 pub fn overlap1ChainEnabled() bool {
     const cached = g_overlap_1chain_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -988,6 +991,39 @@ pub fn overlap1ChainEnabled() bool {
 
 pub fn setOverlap1ChainOverrideForTest(mode: u8) u8 {
     return g_overlap_1chain_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in row-invariant Q4-G64 GEMV (`MLX_SERVE_QWEN4_DFLASH2_Q4_ROW_INV`, default 0 = off):
+/// - `0`: off (MLX `mlx_quantized_matmul`)
+/// - `1`: route `contextKvRows` / context append Q4-G64 linears (`w.fc`, `lw.kv_proj`) at `M <= 64`
+///        through `tnx.qwen4.q4_gemv.gemvQ4G64RowInvariant`, making 1-chain `draft_overlap`
+///        (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`) 0-ULP bit-for-bit identical to serial `M = L`.
+/// - `2`: also route DFlash2 5-layer draft Q4-G64 linears (`qkv_proj`, `o_proj`, `gate_up_proj`, `mlp_down`)
+///        at `M <= 16` through `tnx.qwen4.q4_gemv.gemvQ4G64RowInvariant`.
+pub fn q4RowInvMode() u8 {
+    const cached = g_q4_row_inv_flag.load(.monotonic);
+    if (cached != 0) return cached - 1;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_Q4_ROW_INV")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, val, "2")) break :blk 2;
+        if (std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true")) break :blk 1;
+        break :blk 0;
+    } else 0;
+    g_q4_row_inv_flag.store(mode + 1, .monotonic);
+    return mode;
+}
+
+pub fn q4RowInvEnabled() bool {
+    return q4RowInvMode() >= 1;
+}
+
+pub fn q4RowInvDraftEnabled() bool {
+    return q4RowInvMode() >= 2;
+}
+
+/// Test seam: `0` = unset (re-read env), `1` = off (`0`), `2` = ctx (`1`), `3` = ctx+draft (`2`).
+pub fn setQ4RowInvOverrideForTest(mode: u8) u8 {
+    return g_q4_row_inv_flag.swap(mode, .monotonic);
 }
 
 /// Opt-in 0-ULP short-context overlap (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_SHORT_CTX=1`, default OFF):
@@ -2608,7 +2644,7 @@ pub const Dflash2State = struct {
 
         const cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
         defer _ = mlx.mlx_array_free(cat_bf);
-        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+        const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
         const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
@@ -2648,7 +2684,7 @@ pub const Dflash2State = struct {
         };
 
         for (w.layers, 0..) |*lw, li| {
-            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+            const kv_proj_out = try matmulContextLinear(enc, &lw.kv_proj, s);
             defer _ = mlx.mlx_array_free(kv_proj_out);
 
             const used_fused = use_fused_ctx_kv and lw.k_norm.ctx != null;
@@ -2836,7 +2872,7 @@ pub const Dflash2State = struct {
         const out_dt = mlx.mlx_array_dtype(w.hidden_norm);
         const cat_bf = try dflashGatherAcceptedTaps5(shared_taps[0..5], row_idx_arr, cfg.hidden_size, out_dt, s);
         defer _ = mlx.mlx_array_free(cat_bf);
-        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+        const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
         const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
@@ -2874,7 +2910,7 @@ pub const Dflash2State = struct {
         };
 
         for (w.layers, 0..) |*lw, li| {
-            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+            const kv_proj_out = try matmulContextLinear(enc, &lw.kv_proj, s);
             defer _ = mlx.mlx_array_free(kv_proj_out);
 
             if (use_fused_ctx_kv and lw.k_norm.ctx != null) {
@@ -3095,7 +3131,7 @@ pub const Dflash2State = struct {
 
         const cat_bf = try dflashGatherAcceptedTaps5(shared_taps[0..5], row_idx_arr, cfg.hidden_size, out_dt, s);
         defer _ = mlx.mlx_array_free(cat_bf);
-        const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+        const projected = try matmulContextLinear(cat_bf, &w.fc, s);
         defer _ = mlx.mlx_array_free(projected);
         const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
         defer _ = mlx.mlx_array_free(enc);
@@ -3112,7 +3148,7 @@ pub const Dflash2State = struct {
         };
 
         for (w.layers, 0..) |*lw, li| {
-            const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+            const kv_proj_out = try matmulContextLinear(enc, &lw.kv_proj, s);
             defer _ = mlx.mlx_array_free(kv_proj_out);
 
             const kv_all: Array = if (use_fused_ctx_kv and lw.k_norm.ctx != null)
@@ -3440,7 +3476,7 @@ pub const Dflash2State = struct {
             const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
             if (do_lp and attn_prep != null) prof_l0.?.conv_ns += df2Mark(&[_]Array{ attn_in, attn_prep.?.finish_dyn }, &lp_t);
 
-            const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+            const qkv = try matmulDraftLinear(attn_in, &lw.qkv_proj, s);
             defer _ = mlx.mlx_array_free(qkv);
             if (do_lp) prof_l0.?.qkv_ns += df2Mark(&[_]Array{qkv}, &lp_t);
 
@@ -3620,7 +3656,7 @@ pub const Dflash2State = struct {
                 try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &[_]c_int{ 1, q_len_c, q_dim }, 3, s));
             }
             if (do_lp) prof_l0.?.attn_ns += df2Mark(&[_]Array{attn_flat}, &lp_t);
-            const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+            const o_out = try matmulDraftLinear(attn_flat, &lw.o_proj, s);
             defer _ = mlx.mlx_array_free(o_out);
             if (do_lp) prof_l0.?.o_ns += df2Mark(&[_]Array{o_out}, &lp_t);
 
@@ -3681,7 +3717,7 @@ pub const Dflash2State = struct {
                 }
             }
 
-            const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+            const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
             if (do_lp) prof_l0.?.gu_ns += df2Mark(&[_]Array{gu}, &lp_t);
             const act = if (use_fused_swiglu)
@@ -3695,7 +3731,7 @@ pub const Dflash2State = struct {
             };
             defer _ = mlx.mlx_array_free(act);
             if (do_lp) prof_l0.?.swi_ns += df2Mark(&[_]Array{act}, &lp_t);
-            const down = try h8l.matmul(act, &lw.mlp_down, null, s);
+            const down = try matmulDraftLinear(act, &lw.mlp_down, s);
             defer _ = mlx.mlx_array_free(down);
             if (do_lp) prof_l0.?.dn_ns += df2Mark(&[_]Array{down}, &lp_t);
 
@@ -4219,7 +4255,7 @@ pub const Dflash2State = struct {
             };
             const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
 
-            const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+            const qkv = try matmulDraftLinear(attn_in, &lw.qkv_proj, s);
             defer _ = mlx.mlx_array_free(qkv);
 
             const qkv_heads = try dflashQkvNormRopeFusedWithMeta(
@@ -4266,7 +4302,7 @@ pub const Dflash2State = struct {
             );
             defer _ = mlx.mlx_array_free(attn_flat);
 
-            const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+            const o_out = try matmulDraftLinear(attn_flat, &lw.o_proj, s);
             defer _ = mlx.mlx_array_free(o_out);
 
             var ff_normed: Array = .{ .ctx = null };
@@ -4317,7 +4353,7 @@ pub const Dflash2State = struct {
             };
             const mlp_in = if (mlp_prep) |*cp| cp.hidden else ff_normed;
 
-            const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+            const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
             defer _ = mlx.mlx_array_free(gu);
             const act = if (ctx.use_fused_swiglu)
                 try dflashSwigluFused(gu, s)
@@ -4329,7 +4365,7 @@ pub const Dflash2State = struct {
                 break :blk_sw try swiglu(gate, up, s);
             };
             defer _ = mlx.mlx_array_free(act);
-            const down = try h8l.matmul(act, &lw.mlp_down, null, s);
+            const down = try matmulDraftLinear(act, &lw.mlp_down, s);
             defer _ = mlx.mlx_array_free(down);
 
             if (ctx.use_fused_conv_norm) {
@@ -4578,6 +4614,7 @@ pub const Dflash2State = struct {
         if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
         if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
         if (has_ring_dep) flags_a |= (1 << 13);
+        if (q4RowInvDraftEnabled()) flags_a |= (1 << 15);
         flags_a |= (tile_mode_u32 << 16);
         flags_a |= (@as(u32, @intCast(n_layers)) << 20);
 
@@ -5458,7 +5495,7 @@ pub const Dflash2State = struct {
             };
             const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
 
-            const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+            const qkv = try matmulDraftLinear(attn_in, &lw.qkv_proj, s);
             defer _ = mlx.mlx_array_free(qkv);
 
             const attn_flat = if (use_batch_attn) blk_ba: {
@@ -5651,7 +5688,7 @@ pub const Dflash2State = struct {
             };
             defer _ = mlx.mlx_array_free(attn_flat);
 
-            const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+            const o_out = try matmulDraftLinear(attn_flat, &lw.o_proj, s);
             defer _ = mlx.mlx_array_free(o_out);
             var ff_normed: Array = .{ .ctx = null };
             defer cmm.freeArr(&ff_normed);
@@ -5748,7 +5785,7 @@ pub const Dflash2State = struct {
                 try mlx.check(mlx.mlx_reshape(&dn_3d, dn_2d, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
                 break :blk_nax_mlp dn_3d;
             } else blk_std_mlp: {
-                const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+                const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                 defer _ = mlx.mlx_array_free(gu);
                 const act = if (use_fused_swiglu)
                     try dflashSwigluFused(gu, s)
@@ -5760,7 +5797,7 @@ pub const Dflash2State = struct {
                     break :blk_sw try swiglu(gate, up, s);
                 };
                 defer _ = mlx.mlx_array_free(act);
-                break :blk_std_mlp try h8l.matmul(act, &lw.mlp_down, null, s);
+                break :blk_std_mlp try matmulDraftLinear(act, &lw.mlp_down, s);
             };
             defer _ = mlx.mlx_array_free(down);
 
@@ -6144,7 +6181,7 @@ pub const Dflash2State = struct {
                 };
                 const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
 
-                const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+                const qkv = try matmulDraftLinear(attn_in, &lw.qkv_proj, s);
                 defer _ = mlx.mlx_array_free(qkv);
 
                 const qkv_heads = try dflashQkvNormRopeBatchWithMeta(
@@ -6182,7 +6219,7 @@ pub const Dflash2State = struct {
                 );
                 defer _ = mlx.mlx_array_free(attn_flat);
 
-                const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+                const o_out = try matmulDraftLinear(attn_flat, &lw.o_proj, s);
                 defer _ = mlx.mlx_array_free(o_out);
 
                 var ff_normed: Array = .{ .ctx = null };
@@ -6282,7 +6319,7 @@ pub const Dflash2State = struct {
                     try mlx.check(mlx.mlx_reshape(&dn_3d, dn_2d, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
                     break :blk_nax_mlp dn_3d;
                 } else blk_std_mlp: {
-                    const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+                    const gu = try matmulDraftLinear(mlp_in, &lw.gate_up_proj, s);
                     defer _ = mlx.mlx_array_free(gu);
                     const act = if (ctx.use_fused_swiglu)
                         try dflashSwigluFused(gu, s)
@@ -6294,7 +6331,7 @@ pub const Dflash2State = struct {
                         break :blk_sw try swiglu(gate, up, s);
                     };
                     defer _ = mlx.mlx_array_free(act);
-                    break :blk_std_mlp try h8l.matmul(act, &lw.mlp_down, null, s);
+                    break :blk_std_mlp try matmulDraftLinear(act, &lw.mlp_down, s);
                 };
                 defer _ = mlx.mlx_array_free(down);
 
@@ -6566,6 +6603,7 @@ pub const Dflash2State = struct {
         if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
         if (naxSwigluEnabled()) flags_a |= (1 << 13);
         if (no_selector) flags_a |= (1 << 14);
+        if (q4RowInvDraftEnabled()) flags_a |= (1 << 15);
         flags_a |= (tile_mode_u32 << 16);
         flags_a |= (@as(u32, @intCast(n_layers)) << 20);
 
@@ -8463,6 +8501,49 @@ pub const Dflash2State = struct {
 
 // ── Attention, RoPE, Mask, MLP Helpers ──
 
+fn totalRows(arr: Array) i64 {
+    const sh = mlx.getShape(arr);
+    if (sh.len < 2) return 0;
+    var m_tot: i64 = 1;
+    for (sh[0 .. sh.len - 1]) |dim| {
+        if (dim <= 0) return 0;
+        const prod = @mulWithOverflow(m_tot, @as(i64, dim));
+        if (prod[1] != 0) return 0;
+        m_tot = prod[0];
+    }
+    return m_tot;
+}
+
+fn matmulQ4RowInv(x: Array, lw: *const LinearWeight, max_m: i64, s: Stream) !Array {
+    if (lw.* == .q4 and mlx.streamIsGpu(s)) {
+        const qw = &lw.q4;
+        if (qw.bits == 4 and qw.group_size == 64) {
+            const m_tot = totalRows(x);
+            if (m_tot >= 1 and m_tot <= max_m and
+                tnx.qwen4.q4_gemv.refusalQ4G64RowInvariant(x, qw.w, qw.scales, qw.biases, mlx.mlx_array_dtype(x)) == null)
+            {
+                if (!g_q4_row_inv_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] DFlash2 engaged row-invariant Q4-G64 GEMV (mode={d}, M={d}, N={d}, K={d})\n", .{
+                        q4RowInvMode(), m_tot, qw.rows, qw.cols,
+                    });
+                }
+                return try tnx.qwen4.q4_gemv.gemvQ4G64RowInvariant(x, qw.w, qw.scales, qw.biases, s);
+            }
+        }
+    }
+    return try h8l.matmul(x, lw, null, s);
+}
+
+fn matmulContextLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    return h8l.matmul(x, lw, null, s);
+}
+
+fn matmulDraftLinear(x: Array, lw: *const LinearWeight, s: Stream) !Array {
+    if (q4RowInvDraftEnabled()) return matmulQ4RowInv(x, lw, 16, s);
+    return h8l.matmul(x, lw, null, s);
+}
+
 /// The context K/V rows for `caps` (`[1, M, hidden]` per target layer, already trimmed to the window): `fc` and
 /// `hidden_norm`, then per layer `kv_proj` with the K norm and RoPE from `rope_first_pos`. `out[li]` gets that layer's
 /// `[2, HKV, M, D]` rows (K then V). The serial append and the overlap's padded append (`draft_overlap.zig`) both run
@@ -8480,7 +8561,7 @@ pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_p
     }
     const cat_bf = try toDtypeLike(cat, w.hidden_norm, s);
     defer _ = mlx.mlx_array_free(cat_bf);
-    const projected = try h8l.matmul(cat_bf, &w.fc, null, s);
+    const projected = try matmulContextLinear(cat_bf, &w.fc, s);
     defer _ = mlx.mlx_array_free(projected);
     const enc = try cmm.rmsNorm(projected, w.hidden_norm, cfg.rms_norm_eps, s);
     defer _ = mlx.mlx_array_free(enc);
@@ -8490,7 +8571,7 @@ pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_p
     const use_fused_ctx_kv = fusedCtxKvEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
     errdefer for (out) |*a| cmm.freeArr(a);
     for (w.layers, 0..) |*lw, li| {
-        const kv_proj_out = try h8l.matmul(enc, &lw.kv_proj, null, s);
+        const kv_proj_out = try matmulContextLinear(enc, &lw.kv_proj, s);
         defer _ = mlx.mlx_array_free(kv_proj_out);
         var k_full: Array = .{ .ctx = null };
         defer cmm.freeArr(&k_full);

@@ -515,7 +515,9 @@ pub fn paddedContextRows(
 
     // Opt-in 1-chain fast context (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
     // runs `contextKvRows` once at `M = p_rows` (saving `(n_chains - 1)` redundant `fc` + `kv_proj` + RoPE chains).
-    // Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows` per step).
+    // Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows` per step); with
+    // `MLX_SERVE_QWEN4_DFLASH2_Q4_ROW_INV=1` (or `=2`), 1-chain `M = p_rows` is 0-ULP bit-for-bit
+    // identical to serial `M = L`.
     if (dflash2.overlap1ChainEnabled()) {
         var idx_owned: Array = .{ .ctx = null };
         defer cmm.freeArr(&idx_owned);
@@ -533,7 +535,9 @@ pub fn paddedContextRows(
             try mlx.check(mlx.mlx_take_axis(&sub_1c[ti], cf, idx_use, 1, s));
         }
         if (!g_overlap_1chain_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] DFlash2 overlap 1-chain contextKvRows engaged (p_rows={d}, n_chains={d} -> 1)\n", .{ p_rows, n_chains });
+            log.info("[qwen4_hint8] DFlash2 overlap 1-chain contextKvRows engaged (p_rows={d}, n_chains={d} -> 1, q4_row_inv={d})\n", .{
+                p_rows, n_chains, dflash2.q4RowInvMode(),
+            });
         }
         _ = try dflash2.contextKvRows(w, sub_1c[0..caps_full.len], first_pos, out, s);
         return;
