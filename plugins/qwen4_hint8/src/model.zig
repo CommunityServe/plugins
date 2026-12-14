@@ -427,6 +427,11 @@ fn gdnBatchPreworkAndRecur(
 ) !?Array {
     const b_cnt = caches.len;
     if (b_cnt < 2 or b_cnt > 128 or seq_len < 2 or !mlx.streamIsGpu(s)) return null;
+    for (0..b_cnt) |bi_d| {
+        for (bi_d + 1..b_cnt) |bj_d| {
+            if (caches[bi_d] == caches[bj_d]) return null;
+        }
+    }
     const hk: c_int = @intCast(c.linear_num_key_heads);
     const hv: c_int = @intCast(c.linear_num_value_heads);
     const dk: c_int = @intCast(c.linear_key_head_dim);
@@ -547,7 +552,7 @@ fn gdnBatchPreworkAndRecur(
         break :blk_sc ssm_bat_own;
     };
 
-    const tab = seq_len >= 17;
+    const tab = seq_len >= 10;
     const pre_kern = try getGdnBatchPreworkKernel();
     const pre_cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(pre_cfg);
@@ -2335,7 +2340,11 @@ pub fn forwardPrefillGroup(
                 kv_pool_full_idxs[n_full_pool] = li_p;
             }
             n_full_pool += 1;
-            if (ly_p.attn.full.joined_qkvi == null or ly_p.attn.full.idx_k_norm.ctx == null) {
+            if (ly_p.attn.full.joined_qkvi == null or
+                ly_p.attn.full.idx_k_norm.ctx == null or
+                ly_p.attn.full.q_norm.ctx == null or
+                ly_p.attn.full.k_norm.ctx == null)
+            {
                 all_full_joined_tail = false;
             }
         }
@@ -2343,10 +2352,14 @@ pub fn forwardPrefillGroup(
     const rd_pf: c_int = @intCast(c.rotaryDims());
     const n_idx_pf: c_int = @intCast(c.indexer_n_heads);
     const idx_hd_pf: c_int = @intCast(c.indexer_head_dim);
+    const h_count_pf: c_int = @intCast(c.num_attention_heads);
+    const kv_h_pf: c_int = @intCast(c.num_key_value_heads);
+    const gqa_ok_pf = kv_h_pf > 0 and @rem(h_count_pf, kv_h_pf) == 0 and @divExact(h_count_pf, kv_h_pf) <= 32;
     const can_batched_tail_attn_pre = fast_grp and
         uniform_seq == 1 and
         all_tail_dense and
         all_full_joined_tail and
+        gqa_ok_pf and
         n >= 2 and
         n <= attn.TrunkGroupKvPool.max_pool_cap and
         n_idx_pf > 0 and
@@ -2579,13 +2592,24 @@ pub fn forwardPrefillGroup(
         }
     }
 
+    var caches_distinct = true;
+    if (fast_grp and n >= 2) {
+        outer_cd: for (0..n) |ci_d| {
+            for (ci_d + 1..n) |cj_d| {
+                if (caches[ci_d] == caches[cj_d]) {
+                    caches_distinct = false;
+                    break :outer_cd;
+                }
+            }
+        }
+    }
     var gdn_zero_ssm_bat: Array = .{ .ctx = null };
     defer cmm.freeArr(&gdn_zero_ssm_bat);
     const wy_seq_ok_uniform = gdn.gdnChunkWyEnabled() and uniform_seq > 1 and
         (if (gdn.gdnWyTailEnabled()) uniform_seq >= 64 else (uniform_seq >= 128 and @rem(uniform_seq, 64) == 0));
-    const use_batched_gdn_s1 = fast_grp and uniform_seq == 1 and n >= 2 and n <= gdn.max_bat_cache_batch;
-    const use_batched_gdn_seq = fast_grp and uniform_seq > 1 and !wy_seq_ok_uniform and n >= 2 and n <= 128 and total_tokens <= 16384 and
-        dk == 128 and dv == 128 and c.linear_conv_kernel_dim == 4 and mlx.streamIsGpu(s);
+    const gdn_geom_ok = dk == 128 and dv == 128 and c.linear_conv_kernel_dim == 4 and mlx.streamIsGpu(s);
+    const use_batched_gdn_s1 = fast_grp and caches_distinct and uniform_seq == 1 and n >= 2 and n <= gdn.max_bat_cache_batch and gdn_geom_ok;
+    const use_batched_gdn_seq = fast_grp and caches_distinct and uniform_seq > 1 and !wy_seq_ok_uniform and n >= 2 and n <= 128 and total_tokens <= 16384 and gdn_geom_ok;
     const use_parallel_pool_writes = fast_grp and use_kv_pool_prefill and kv_rows_distinct and !use_batched_tail_attn;
     if (fast_grp and !g_fast_prefill_group_logged.swap(true, .monotonic)) {
         kit.log.info("[qwen4_hint8] engaged Wave 30B fastPrefillGroup (n={d}, S_tot={d}, uniform_seq={d}, ms_grp={any}, bat_gdn_s1={any}, bat_gdn_seq={any}, bat_tail_attn={any}, par_pool={any})\n", .{
@@ -2719,8 +2743,13 @@ pub fn forwardPrefillGroup(
                 const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
                 const tat0 = if (do_rl) monoNs() else 0;
                 if (use_batched_gdn_s1 and pre_a.mixed.ctx != null) {
-                    attn_out = try gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s);
-                } else {
+                    if (gdn.forwardBatchedDecode(c, gw, &m.gdn_scratch, pre_a.mixed, a_rot_opt, cache_ops, caches, layer_u32, s)) |bo| {
+                        attn_out = bo;
+                    } else |err| if (err != error.GdnBatchedRecurUnsupported) {
+                        return err;
+                    }
+                }
+                if (attn_out.ctx == null) {
                     var ps = try gdn.projectGdnInputs(c, gw, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, 1, total_tokens, conv_dim, value_dim, hv, s);
                     defer ps.deinit();
                     var y_cat: Array = .{ .ctx = null };
