@@ -28,6 +28,7 @@ var g_attn_oproj_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=
 var g_qsa_mixed_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_qsa_batch_tail_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_group_kv_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
+var g_kv_pool_async_deps_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'/'true'), 2=disabled(default)
 var g_group_kv_pool_cap: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 512..16384 (default 2048)
 var g_batch_sparse_sdpa_mode: std.atomic.Value(u8) = .init(255); // 255=unset, else 0 or '1'..'4'
 
@@ -60,6 +61,24 @@ pub fn groupKvPoolEnabled() bool {
     const enabled = cfg_mod.groupKvPoolEnabled();
     g_group_kv_pool_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
+}
+
+/// Opt-in non-blocking `mlx_async_eval` dependency flushes for `TrunkGroupKvPool` GPU-only
+/// consumers on the same Metal stream `m.s` (`MLX_SERVE_QWEN4_KV_POOL_ASYNC_DEPS=1`, default OFF).
+pub fn kvPoolAsyncDepsEnabled() bool {
+    const cached = g_kv_pool_async_deps_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_KV_POOL_ASYNC_DEPS")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_kv_pool_async_deps_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Overrides `kvPoolAsyncDepsEnabled()` for unit/GPU tests (`0`=unset, `1`=force on, `2`=force off).
+pub fn setKvPoolAsyncDepsOverrideForTest(val: u8) u8 {
+    return g_kv_pool_async_deps_flag.swap(val, .monotonic);
 }
 
 /// Per-slot KV capacity (`kv_cap`, multiple of 4, default `2048`, clamped `512..16384`) for `TrunkGroupKvPool`
@@ -3434,6 +3453,7 @@ pub const TrunkGroupKvPool = struct {
     kv_cap: c_int = 0,
     max_nb: c_int = 0,
     active_count: usize = 0,
+    kv_dirty: bool = false,
     qsa_dirty: bool = false,
 
     pub fn slotKey(slot_ptr: anytype) usize {
@@ -3500,6 +3520,7 @@ pub const TrunkGroupKvPool = struct {
         self.kv_cap = 0;
         self.max_nb = 0;
         self.active_count = 0;
+        self.kv_dirty = false;
         self.qsa_dirty = false;
     }
 
@@ -3591,6 +3612,7 @@ pub const TrunkGroupKvPool = struct {
             self.kv_cap = kv_cap;
             self.max_nb = max_nb;
             self.active_count = 0;
+            self.kv_dirty = false;
             self.qsa_dirty = false;
             self.free_top = 0;
             var r: usize = want_cap;
@@ -3697,6 +3719,34 @@ pub const TrunkGroupKvPool = struct {
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_eval(ev));
         }
+        self.kv_dirty = false;
+        self.qsa_dirty = false;
+    }
+
+    /// Non-blocking equivalent of `syncDeps()` for GPU-only consumers on the same Metal stream `m.s`.
+    /// Schedules dirty `kv_dep` + `qsa_dep` tokens via `mlx_async_eval` without stalling the CPU;
+    /// MLX's stream FIFO + Metal command-encoder ordering guarantee visibility for subsequent GPU reads,
+    /// while MLX retains the underlying buffers until GPU completion even if `kv_dep`/`qsa_dep` are later freed.
+    pub fn asyncFlushDepsIfDirty(self: *TrunkGroupKvPool) !void {
+        if ((!self.kv_dirty and !self.qsa_dirty) or self.n_layers == 0) return;
+        var buf: [max_pool_layers * 2]Array = @splat(.{ .ctx = null });
+        var n: usize = 0;
+        for (0..self.n_layers) |qi| {
+            if (self.kv_dirty and self.kv_dep[qi].ctx != null) {
+                buf[n] = self.kv_dep[qi];
+                n += 1;
+            }
+            if (self.qsa_dirty and self.qsa_dep[qi].ctx != null) {
+                buf[n] = self.qsa_dep[qi];
+                n += 1;
+            }
+        }
+        if (n > 0) {
+            const ev = mlx.mlx_vector_array_new_data(&buf, n);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_async_eval(ev));
+        }
+        self.kv_dirty = false;
         self.qsa_dirty = false;
     }
 
@@ -3806,6 +3856,7 @@ pub const TrunkGroupKvPool = struct {
         const next_kdep = try trunkKvPoolWriteRow(k_rope, v_t, self.kv_pool[qi], self.kv_dep[qi], row, offset, seq_len, self.kv_cap, self.hkv, s);
         cmm.freeArr(&self.kv_dep[qi]);
         self.kv_dep[qi] = next_kdep;
+        self.kv_dirty = true;
 
         if (qsa.pending_k_len > 0) {
             try flushQsaPending(c, aw, qsa, s);
@@ -3874,6 +3925,7 @@ pub const TrunkGroupKvPool = struct {
         const next_kdep = try trunkKvPoolWriteRow(k_acc, v_acc, self.kv_pool[qi], self.kv_dep[qi], row, offset, path_len, self.kv_cap, self.hkv, s);
         cmm.freeArr(&self.kv_dep[qi]);
         self.kv_dep[qi] = next_kdep;
+        self.kv_dirty = true;
 
         var rk_c = mlx.mlx_array_new();
         defer cmm.freeArr(&rk_c);
@@ -4135,6 +4187,17 @@ pub const TrunkGroupKvPool = struct {
 
 test "qwen4_hint8: groupKvPoolEnabled defaults false and TrunkGroupKvPool O(1) hash insert/find/tombstone" {
     try std.testing.expect(!groupKvPoolEnabled() or std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL") != null);
+    {
+        const prev_async = setKvPoolAsyncDepsOverrideForTest(0);
+        defer _ = setKvPoolAsyncDepsOverrideForTest(prev_async);
+        if (std.c.getenv("MLX_SERVE_QWEN4_KV_POOL_ASYNC_DEPS") == null) {
+            try std.testing.expect(!kvPoolAsyncDepsEnabled());
+        }
+        _ = setKvPoolAsyncDepsOverrideForTest(1);
+        try std.testing.expect(kvPoolAsyncDepsEnabled());
+        _ = setKvPoolAsyncDepsOverrideForTest(2);
+        try std.testing.expect(!kvPoolAsyncDepsEnabled());
+    }
     var pool: TrunkGroupKvPool = .{};
     pool.cap = 16;
     for (0..16) |r| {

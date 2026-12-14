@@ -268,6 +268,7 @@ var g_group_gdn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 var g_group_gdn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_gdn_lazy_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_gdn_lazy_commit_logged: std.atomic.Value(bool) = .init(false);
+var g_group_gdn_early_kick_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
 var g_group_gdn_inplace_logged: std.atomic.Value(bool) = .init(false);
 var g_group_attn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_attn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
@@ -345,6 +346,21 @@ pub fn groupGdnLazyCommitEnabled() bool {
 
 pub fn setGroupGdnLazyCommitOverrideForTest(val: u8) u8 {
     return g_group_gdn_lazy_commit_flag.swap(val, .monotonic);
+}
+
+pub fn groupGdnEarlyKickEnabled() bool {
+    const cached = g_group_gdn_early_kick_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_GDN_EARLY_KICK")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_group_gdn_early_kick_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setGroupGdnEarlyKickOverrideForTest(val: u8) u8 {
+    return g_group_gdn_early_kick_flag.swap(val, .monotonic);
 }
 
 pub fn groupAttnFuseI8Enabled() bool {
@@ -7684,6 +7700,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     const idx_hd: c_int = @intCast(c.indexer_head_dim);
     const early_kick_ops = precompiled_graph.earlyKickOps();
     const lazy_mode = precompiled_graph.isLazyAvailable();
+    const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
 
     // Base static-env topology flags shared across segments.
     var base_flags_a: u32 = 0;
@@ -7712,6 +7729,7 @@ fn tryTrunkVerifyForwardPrecompiled(
 
     var gi_base: usize = 0;
     for (0..n_full + 1) |seg_idx| {
+        const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
         const is_final = (seg_idx == n_full);
         const lin_start_li: usize = if (seg_idx == 0) 0 else full_idxs[seg_idx - 1] + 1;
         const lin_end_li: usize = if (!is_final) full_idxs[seg_idx] else m.layers.len;
@@ -7846,8 +7864,10 @@ fn tryTrunkVerifyForwardPrecompiled(
         }
 
         var stride_tag: u32 = 0;
-        if (!lazy_mode) {
+        var inputs_scheduled = false;
+        if (!seg_lazy_mode) {
             ensureInputsScheduled(inputs[0..n_in]);
+            inputs_scheduled = true;
 
             // Fold non-unit-dim input strides (e.g. transposed SDPA vs contiguous QSA `cur_attn_out`)
             // into `flags_a` bits 21..28 using avalanche mixing (never low-byte blind to 256B-aligned strides).
@@ -7885,7 +7905,7 @@ fn tryTrunkVerifyForwardPrecompiled(
         if (has_sm) flags_a |= (1 << 19);
         if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
         flags_a |= (stride_tag << 21);
-        if (lazy_mode) flags_a |= (1 << 29);
+        if (seg_lazy_mode) flags_a |= (1 << 29);
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
         const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;
@@ -7946,7 +7966,10 @@ fn tryTrunkVerifyForwardPrecompiled(
             },
             .hit => |entry| entry,
             .miss => blk_compile: {
-                ensureInputsScheduled(inputs[0..n_in]);
+                if (!inputs_scheduled) {
+                    ensureInputsScheduled(inputs[0..n_in]);
+                    inputs_scheduled = true;
+                }
                 var bctx: SoloSegBuildCtx = .{
                     .m = m,
                     .sc_ver = sc_ver,
@@ -7998,22 +8021,22 @@ fn tryTrunkVerifyForwardPrecompiled(
         };
 
         if (!g_solo_pg_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, early_kick={d})\n", .{
-                n_full + 1, seq_len, lazy_mode, early_kick_ops,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, hybrid_kick={}, early_kick={d})\n", .{
+                n_full + 1, seq_len, lazy_mode, hybrid_kick, early_kick_ops,
             });
         }
 
-        if (!lazy_mode) {
+        if (!seg_lazy_mode and !inputs_scheduled) {
             ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = (if (lazy_mode)
+        const n_out = (if (seg_lazy_mode)
             cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
         else
             cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
             if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
-                    seg_idx, seq_len, lazy_mode, @errorName(err),
+                    seg_idx, seq_len, seg_lazy_mode, @errorName(err),
                 });
             }
             try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
@@ -8243,7 +8266,11 @@ pub fn trunkVerifyForward(
                     }
                 }
                 if (ok) {
-                    try pool.syncDeps();
+                    if (attn.kvPoolAsyncDepsEnabled()) {
+                        try pool.asyncFlushDepsIfDirty();
+                    } else {
+                        try pool.syncDeps();
+                    }
                     kv_pool_row_solo = existing_row;
                     use_kv_pool_solo = true;
                     cap_out.kv_pool_used = true;
@@ -9694,10 +9721,12 @@ fn openRound(
 
 const CommitEvalBatch = struct {
     items: std.ArrayList(Array) = .empty,
+    flushed_len: usize = 0,
 
     fn deinit(self: *CommitEvalBatch, alloc: std.mem.Allocator) void {
         for (self.items.items) |a| _ = mlx.mlx_array_free(a);
         self.items.deinit(alloc);
+        self.flushed_len = 0;
     }
 
     fn appendSlice(self: *CommitEvalBatch, alloc: std.mem.Allocator, arrs: []const Array) !void {
@@ -9710,10 +9739,15 @@ const CommitEvalBatch = struct {
         }
     }
 
-    fn flush(self: *CommitEvalBatch) void {
-        if (self.items.items.len > 0) {
-            evalAsyncSlice(self.items.items);
+    fn asyncFlush(self: *CommitEvalBatch) void {
+        if (self.items.items.len > self.flushed_len) {
+            evalAsyncSlice(self.items.items[self.flushed_len..]);
+            self.flushed_len = self.items.items.len;
         }
+    }
+
+    fn flush(self: *CommitEvalBatch) void {
+        self.asyncFlush();
     }
 };
 
@@ -12040,7 +12074,11 @@ fn groupAttnExternalQsaSdpa(
 
             if (n_pool_sp > 0) {
                 if (m.trunk_kv_pool.qsa_dirty) {
-                    try m.trunk_kv_pool.syncQsaDeps();
+                    if (attn.kvPoolAsyncDepsEnabled()) {
+                        try m.trunk_kv_pool.asyncFlushQsaDepsIfDirty();
+                    } else {
+                        try m.trunk_kv_pool.syncQsaDeps();
+                    }
                 }
                 var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
                 defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
@@ -12766,6 +12804,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
 
     const early_kick_ops = precompiled_graph.earlyKickOps();
     const lazy_mode = precompiled_graph.isLazyAvailable();
+    const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
     const want_streams = (streams_out.len == n_lanes);
     const skip_gdn_lane_clones = greedy_only and groupGdnBatchCommitEnabled() and
         n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and
@@ -12797,6 +12836,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     var gi_base: usize = 0;
 
     for (0..n_full + 1) |seg_idx| {
+        const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
         const is_final = (seg_idx == n_full);
         const lin_start_li: usize = if (seg_idx == 0) 0 else full_idxs[seg_idx - 1] + 1;
         const lin_end_li: usize = if (!is_final) full_idxs[seg_idx] else m.layers.len;
@@ -13128,6 +13168,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             .qsa_mode = qsa_mode,
         };
 
+        var inputs_scheduled = false;
         const cached_seg: precompiled_graph.CachedSegment = switch (model_cache.lookup(seg_key)) {
             .unsupported => {
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
@@ -13141,6 +13182,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 ensureConstantEvaluated(sc_ver.eps_arr);
                 ensureConstantEvaluated(m.ones_hidden);
                 ensureInputsScheduled(inputs[0..n_in]);
+                inputs_scheduled = true;
                 var bctx: GroupSegBuildCtx = .{
                     .m = m,
                     .sc_ver = sc_ver,
@@ -13201,22 +13243,22 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         };
 
         if (!g_group_pg_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA batched verify (segments={d}, B={d}, W={d}, cap={d}, lazy={}, early_kick={d})\n", .{
-                n_full + 1, n_lanes, wk_bat, pgdn_cap, lazy_mode, early_kick_ops,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA batched verify (segments={d}, B={d}, W={d}, cap={d}, lazy={}, hybrid_kick={}, early_kick={d})\n", .{
+                n_full + 1, n_lanes, wk_bat, pgdn_cap, lazy_mode, hybrid_kick, early_kick_ops,
             });
         }
 
-        if (!lazy_mode) {
+        if (!seg_lazy_mode and !inputs_scheduled) {
             ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = (if (lazy_mode)
+        const n_out = (if (seg_lazy_mode)
             cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
         else
             cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
             if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] PrecompiledGraph batch replay fallback to eager at seg={d} B={d} W={d} (lazy={}): {s}\n", .{
-                    seg_idx, n_lanes, wk_bat, lazy_mode, @errorName(err),
+                    seg_idx, n_lanes, wk_bat, seg_lazy_mode, @errorName(err),
                 });
             }
             try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
@@ -14028,7 +14070,11 @@ fn trunkVerifyForwardGroupWithIds(
                     kv_pool_rows_arr = mlx.mlx_array_new_data(&kv_pool_rows_i32, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
                     kv_pool_hist_arr = mlx.mlx_array_new_data(&kv_pool_hist_i32, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
                     if (any_sparse_pool) {
-                        try m.trunk_kv_pool.syncQsaDeps();
+                        if (attn.kvPoolAsyncDepsEnabled()) {
+                            try m.trunk_kv_pool.asyncFlushQsaDepsIfDirty();
+                        } else {
+                            try m.trunk_kv_pool.syncQsaDeps();
+                        }
                     }
                     use_trunk_kv_pool = true;
                 }
@@ -15959,7 +16005,11 @@ fn trunkVerifyForwardGroupWithIds(
 
                             if (n_pool_sp > 0) {
                                 if (m.trunk_kv_pool.qsa_dirty) {
-                                    try m.trunk_kv_pool.syncQsaDeps();
+                                    if (attn.kvPoolAsyncDepsEnabled()) {
+                                        try m.trunk_kv_pool.asyncFlushQsaDepsIfDirty();
+                                    } else {
+                                        try m.trunk_kv_pool.syncQsaDeps();
+                                    }
                                 }
                                 var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
                                 defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
@@ -19460,6 +19510,11 @@ pub fn draftStepGroup(
             }
         }
     }
+    if (groupGdnEarlyKickEnabled()) {
+        // Wake GPU immediately on batched GDN/PLE/KV+QSA commit ops before the per-lane & DFlash2 CPU loop.
+        eval_batch.asyncFlush();
+        if (n_lanes > 0) trunk_slots[0].round_writes.flushNext();
+    }
 
     const lean_commit_grp = groupCommitLeanEnabled();
     const qsa_bat_committed_mask: u16 = if (kv_bat_committed_mask != 0)
@@ -22534,6 +22589,7 @@ fn commitGroupKvAndQsaPooled(
             );
         cmm.freeArr(&pool.kv_dep[qi]);
         pool.kv_dep[qi] = next_kv_dep;
+        pool.kv_dirty = true;
 
         const next_qsa_dep = if (packs_arr.ctx != null)
             try tnx.qsa.qsaPoolCommitTailsAndBlocksPathPack(
@@ -23260,6 +23316,11 @@ pub fn draftFinishGroup(
         )
     else
         false;
+    if (groupGdnEarlyKickEnabled()) {
+        // Wake GPU immediately on batched GDN/PLE commit ops before the per-lane finish loop.
+        eval_batch.asyncFlush();
+        if (n_lanes > 0) trunk_slots[0].round_writes.flushNext();
+    }
     for (0..n_lanes) |k| {
         try draftFinishWithEvalBatchOpts2(m, mw, trunk_slots[k], mtp_slots[k], accepted[k], &outs[k], &eval_batch, gdn_bat_committed, ple_bat_committed);
     }
@@ -26637,6 +26698,7 @@ test "mtp: wave5c env flags default false and respect =0/=1 overrides" {
         .{ .flag = &g_group_gdn_no_root_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_NO_ROOT", .func = &groupGdnNoRootEnabled },
         .{ .flag = &g_group_gdn_fuse_i8_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_FUSE_I8", .func = &groupGdnFuseI8Enabled },
         .{ .flag = &g_group_gdn_lazy_commit_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_LAZY_COMMIT", .func = &groupGdnLazyCommitEnabled },
+        .{ .flag = &g_group_gdn_early_kick_flag, .name = "MLX_SERVE_QWEN4_GROUP_GDN_EARLY_KICK", .func = &groupGdnEarlyKickEnabled },
         .{ .flag = &g_group_ple_fused_flag, .name = "MLX_SERVE_QWEN4_GROUP_PLE_FUSED", .func = &groupPleFusedEnabled },
     };
     for (entries) |ent| {
