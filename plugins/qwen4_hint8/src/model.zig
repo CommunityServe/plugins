@@ -429,6 +429,80 @@ pub fn forward(
     };
     const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
 
+    var kv_pool_full_idxs: [attn.TrunkGroupKvPool.max_pool_layers]usize = undefined;
+    var n_full_pool: usize = 0;
+    for (m.layers, 0..) |*ly_p, li_p| {
+        if (ly_p.attn == .full) {
+            if (n_full_pool < attn.TrunkGroupKvPool.max_pool_layers) {
+                kv_pool_full_idxs[n_full_pool] = li_p;
+            }
+            n_full_pool += 1;
+        }
+    }
+    var use_kv_pool_solo = false;
+    var kv_pool_row: usize = 0;
+    {
+        const kv_pool_cap_cfg: c_int = attn.groupKvPoolMaxCap();
+        const ratio_p: c_int = @intCast(c.indexer_compress_ratio);
+        const idx_hd_p: c_int = @intCast(c.indexer_head_dim);
+        const hd_p: c_int = @intCast(c.head_dim);
+        const rd_p: c_int = @intCast(c.rotaryDims());
+        const kv_h_p: c_int = @intCast(c.num_key_value_heads);
+        var want_pool_solo = attn.groupKvPoolActiveFor(c) and
+            !compileDecodeEnabled() and
+            offset == 0 and
+            seq_len >= 2 and
+            seq_len <= kv_pool_cap_cfg and
+            !(f.logits == .none and (seq_len >= kv_pool_cap_cfg or f.want_hidden)) and
+            n_full_pool > 0 and
+            n_full_pool <= attn.TrunkGroupKvPool.max_pool_layers and
+            mlx.streamIsGpu(s) and
+            mlx.mlx_array_dtype(m.embed_w) == .bfloat16 and
+            ratio_p == 4 and
+            idx_hd_p == 128 and
+            hd_p == 256 and
+            (rd_p == 64 or rd_p == 0) and
+            m.trunk_kv_pool.active_count + 1 <= attn.TrunkGroupKvPool.max_pool_cap;
+        if (want_pool_solo) {
+            for (0..n_full_pool) |qi_chk| {
+                if (cache_ops.len(cache, attn.kvCacheLayerIdx(c, @intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
+                    want_pool_solo = false;
+                    break;
+                }
+            }
+        }
+        if (want_pool_solo) {
+            const need_cap = @max(@as(usize, 2), m.trunk_kv_pool.active_count + 1);
+            if (m.trunk_kv_pool.ensureCapacity(
+                n_full_pool,
+                kv_pool_full_idxs[0..n_full_pool],
+                need_cap,
+                kv_h_p,
+                kv_pool_cap_cfg,
+                s,
+            )) |_| {
+                try m.trunk_kv_pool.syncDeps();
+                if (m.trunk_kv_pool.bindSlotForPrefill(
+                    attn.TrunkGroupKvPool.slotKey(slot),
+                    &slot.kv_pool_bound,
+                    &slot.kv_pool_epoch,
+                    slot.qsa_layers,
+                    0,
+                    s,
+                )) |row_idx| {
+                    kv_pool_row = row_idx;
+                    use_kv_pool_solo = true;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+    errdefer if (use_kv_pool_solo) {
+        m.trunk_kv_pool.syncDeps() catch {};
+        m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
+        slot.kv_pool_bound = false;
+        slot.kv_pool_epoch +%= 1;
+    };
+
     // Embed token ids and tile across hc residual streams: [1, S, hc * hidden]
     var h = blk: {
         var flat_ids = mlx.mlx_array_new();
@@ -825,7 +899,11 @@ pub fn forward(
                     const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
                     const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
                     const tat0 = if (do_rl) monoNs() else 0;
-                    attn_out = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, attn.kvCacheLayerIdx(c, qi, li), offset, batch, seq_len, angles_opt, eps_arr_opt, s);
+                    const pool_target_solo: ?attn.PrefillKvPoolTarget = if (use_kv_pool_solo)
+                        .{ .pool = &m.trunk_kv_pool, .qi = @intCast(qi), .row = kv_pool_row }
+                    else
+                        null;
+                    attn_out = try attn.forwardWithPreQuantPooled(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, attn.kvCacheLayerIdx(c, qi, li), offset, batch, seq_len, angles_opt, eps_arr_opt, pool_target_solo, s);
                     if (do_rl) {
                         syncArr(attn_out);
                         ns_attn += monoNs() - tat0;
@@ -1146,6 +1224,10 @@ pub fn forward(
     }
 
     try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+    if (use_kv_pool_solo) {
+        m.trunk_kv_pool.finishPrefillSlot(kv_pool_row, seq_len);
+        try m.trunk_kv_pool.syncDeps();
+    }
     const df2_async = df2_active and df2AsyncPrefillEnabled();
     if (df2_active and !df2_async) {
         const dw = &m.dflash2.?;

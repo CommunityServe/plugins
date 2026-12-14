@@ -2772,6 +2772,7 @@ fn forwardCoreFromProjSlice(
     const budget: c_int = @intCast(c.indexer_budget);
     const prefix_len: c_int = budget + ratio;
     const kv: c_int = offset + seq_len;
+    if (kv_pool_target != null and batch != 1) return error.InvalidBatchSize;
 
     const dense_prefix = qsaDensePrefixEnabled() and batch == 1 and offset == 0 and hd == 256 and
         kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and
@@ -3152,7 +3153,7 @@ pub fn forwardCoreFromPreProj(
     return forwardCoreFromPreProjPooled(c, aw, qsa, q_proj_all, k_proj_all, v_proj_all, idx_qk_all, start, seq_len, cache_ops, cache, layer, offset, angles_opt, eps_arr_opt, null, s);
 }
 
-pub fn forwardWithPreQuant(
+pub fn forwardWithPreQuantPooled(
     c: *const cfg_mod.Config,
     aw: *const FullAttnWeights,
     qsa: *QsaSlotLayer,
@@ -3168,6 +3169,7 @@ pub fn forwardWithPreQuant(
     seq_len: c_int,
     angles_opt: ?Array,
     eps_arr_opt: ?Array,
+    kv_pool_target: ?PrefillKvPoolTarget,
     s: Stream,
 ) !Array {
     const h_count: c_int = @intCast(c.num_attention_heads);
@@ -3196,7 +3198,7 @@ pub fn forwardWithPreQuant(
         angles_opt,
         eps_arr_opt,
         &gate,
-        null,
+        kv_pool_target,
         s,
     );
     defer _ = mlx.mlx_array_free(attn_out);
@@ -3204,6 +3206,27 @@ pub fn forwardWithPreQuant(
     const q_epi = if (proj.j_all.ctx != null) proj.j_all else proj.q_proj;
     const q_epi_stride = if (proj.j_all.ctx != null) proj.j_stride else h_count * 2 * hd;
     return finishAttnOutStrided(aw, attn_out, proj.q_proj, q_epi, q_epi_stride, gate, h_count, hd, batch, seq_len, s);
+}
+
+pub fn forwardWithPreQuant(
+    c: *const cfg_mod.Config,
+    aw: *const FullAttnWeights,
+    qsa: *QsaSlotLayer,
+    x: Array,
+    x_rot_opt: ?Array,
+    x_q_opt: ?Array,
+    x_s_opt: ?Array,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    layer: u32,
+    offset: c_int,
+    batch: c_int,
+    seq_len: c_int,
+    angles_opt: ?Array,
+    eps_arr_opt: ?Array,
+    s: Stream,
+) !Array {
+    return forwardWithPreQuantPooled(c, aw, qsa, x, x_rot_opt, x_q_opt, x_s_opt, cache_ops, cache, layer, offset, batch, seq_len, angles_opt, eps_arr_opt, null, s);
 }
 
 // ── Wave 14B Persistent Trunk GroupKvPool + GroupQsaPool (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`) ──
