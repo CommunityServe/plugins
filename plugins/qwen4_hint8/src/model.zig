@@ -434,7 +434,9 @@ fn gdnBatchPreworkAndRecur(
 ) !?Array {
     const b_cnt = caches.len;
     if (b_cnt < 2 or b_cnt > 128 or slot_starts.len != b_cnt or seq_len < 1 or !mlx.streamIsGpu(s)) return null;
+    if (gdn_fused.gdn_prework_override == false) return null;
     if (seq_len < 3 and !gdn_fused.gdnDecodeFusedEnabled()) return null;
+    if (seq_len >= 10 and !gdn_fused.gdnPrefillFusedFor(seq_len, 1)) return null;
     for (0..b_cnt) |bi_d| {
         for (bi_d + 1..b_cnt) |bj_d| {
             if (caches[bi_d] == caches[bj_d]) return null;
@@ -570,7 +572,7 @@ fn gdnBatchPreworkAndRecur(
         break :blk_sc ssm_bat_own;
     };
 
-    const tab = seq_len >= 10;
+    const tab = seq_len >= 17;
     const pre_kern = try getGdnBatchPreworkKernel();
     const pre_cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(pre_cfg);
@@ -769,12 +771,22 @@ fn kvPoolGatherBucket(
     kv_cap: c_int,
     s: Stream,
 ) ![2]Array {
-    if (b_bkt < 1 or kv_len < 1 or kv_len > kv_cap or hkv < 1 or dep_in.ctx == null) {
+    if (b_bkt < 1 or kv_len < 1 or kv_len > kv_cap or hkv < 1 or kv_pool.ctx == null or slot_rows_arr.ctx == null or dep_in.ctx == null) {
         return error.InvalidShape;
     }
+    if (mlx.mlx_array_ndim(kv_pool) != 5) return error.InvalidShape;
     const psh = mlx.getShape(kv_pool);
-    const pool_cap: c_int = psh[0];
     const dt = mlx.mlx_array_dtype(kv_pool);
+    if ((dt != .bfloat16 and dt != .float16) or psh[1] != 2 or psh[2] != hkv or psh[3] != kv_cap or psh[4] != 256) {
+        return error.InvalidShape;
+    }
+    if (mlx.mlx_array_dtype(slot_rows_arr) != .int32 or mlx.mlx_array_size(slot_rows_arr) < @as(usize, @intCast(b_bkt))) {
+        return error.InvalidShape;
+    }
+    if (mlx.mlx_array_dtype(dep_in) != .int32 or mlx.mlx_array_size(dep_in) < 1) {
+        return error.InvalidShape;
+    }
+    const pool_cap: c_int = psh[0];
     const kern = try getKvPoolGatherBucketKernel();
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -2527,8 +2539,9 @@ pub fn forwardPrefillGroup(
         qk_norm_rope.qkNormRopeFusedEnabled() and
         eps_arr_opt != null and
         gqa_ok_pf and
+        hd == 256 and
         n >= 2 and
-        n <= attn.TrunkGroupKvPool.max_pool_cap and
+        n <= @min(attn.TrunkGroupKvPool.max_pool_cap, mtp_mod.max_group_lanes) and
         n_idx_pf > 0 and
         idx_hd_pf == 128 and
         (rd_pf == 32 or rd_pf == 64 or rd_pf == 128 or rd_pf == 256);
@@ -2902,9 +2915,12 @@ pub fn forwardPrefillGroup(
     }
     var gdn_zero_ssm_bat: Array = .{ .ctx = null };
     defer cmm.freeArr(&gdn_zero_ssm_bat);
-    const gdn_geom_ok = dk == 128 and dv == 128 and c.linear_conv_kernel_dim == 4 and mlx.streamIsGpu(s);
+    const gdn_geom_ok = dk == 128 and dv == 128 and c.linear_conv_kernel_dim == 4 and mlx.streamIsGpu(s) and gdn_fused.gdn_prework_override != false;
+    const gdn_uniform_seq_ok = uniform_seq >= 1 and uniform_seq < 64 and
+        ((uniform_seq <= 9 and (uniform_seq >= 3 or gdn_fused.gdnDecodeFusedEnabled())) or
+            (uniform_seq >= 17 and gdn_fused.gdnPrefillFusedFor(uniform_seq, 1)));
     const gdn_uniform_bat = fast_grp and caches_distinct and gdn_geom_ok and
-        uniform_seq >= 1 and uniform_seq < 64 and
+        gdn_uniform_seq_ok and
         n >= 2 and n <= 128 and total_tokens <= 16384;
 
     var gdn_bkt_slots_buf: []usize = &.{};
@@ -2923,7 +2939,7 @@ pub fn forwardPrefillGroup(
         gdn_bkt_starts_buf = try alloc.alloc(i32, n);
         for (0..n) |k| gdn_bkt_starts_buf[k] = @intCast(starts[k]);
         n_gdn_bkts = 1;
-    } else if (fast_grp and caches_distinct and gdn_geom_ok and uniform_seq == 0 and n >= 2) {
+    } else if (fast_grp and caches_distinct and gdn_geom_ok and n >= 2) {
         gdn_bkt_slots_buf = try alloc.alloc(usize, n);
         gdn_bkt_caches_buf = try alloc.alloc(abi.Handle, n);
         gdn_bkt_starts_buf = try alloc.alloc(i32, n);
@@ -2938,7 +2954,10 @@ pub fn forwardPrefillGroup(
         for (0..n) |k0| {
             if (g_vis[k0]) continue;
             const sq = seqs[k0];
-            if (sq < 1 or sq >= 64) continue;
+            const sq_ok = sq >= 1 and sq < 64 and
+                ((sq <= 9 and (sq >= 3 or gdn_fused.gdnDecodeFusedEnabled())) or
+                    (sq >= 17 and gdn_fused.gdnPrefillFusedFor(sq, 1)));
+            if (!sq_ok) continue;
             // Count matching slots first; only form a bucket when >= 2 slots share `sq`.
             var match_cnt: usize = 0;
             for (k0..n) |k1| {

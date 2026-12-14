@@ -35399,3 +35399,11 @@ test "gpu-q4h8: Wave 29C-3 DFlash2 Q4_ROW_INV=1 1-chain overlap 0-ULP ring parit
 test "gpu-q4h8: Wave 30C RegDirect Stage-1 fused rotQuant256 (MODE 40) 0-ULP parity" {
     try tnx.hint4l.moe.suiteRegDirectS1FuseRqParity();
 }
+
+test "gpu-q4h8: Wave 31B HINT8 GEMV fast5 (x_smem) 0-ULP parity" {
+    try tnx.hint8_gemv.suiteGemvFast5Parity();
+}
+
+test "gpu-q4h8: Wave 31B HC B=1 wave-balance (L2 NSG4 + L1 BM2) 0-ULP parity" {
+    try tnx.qwen4.hc.suiteWave31HcB1Parity();
+}
