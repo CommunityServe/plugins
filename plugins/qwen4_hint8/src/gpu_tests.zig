@@ -34855,3 +34855,9 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
     }
     std.debug.print("gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity (all-sparse + mixed + fallback) -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 28C Solo Lazy GDN 0-ULP parity" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    try tnx.qwen4.epilogue.runWave28SoloLazyGdnParity(s);
+}

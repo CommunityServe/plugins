@@ -282,6 +282,8 @@ var g_group_commit_lean_logged: std.atomic.Value(bool) = .init(false);
 var g_group_persist_gdn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_persist_gdn_logged: std.atomic.Value(bool) = .init(false);
 var g_bpg_inplace_gdn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
+var g_solo_lazy_gdn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on
+var g_solo_lazy_gdn_logged: std.atomic.Value(bool) = .init(false);
 var g_persist_gdn_repack_div: std.atomic.Value(u8) = .init(0); // 0=unset, else 2..8 (default 2)
 var g_group_persist_ple_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_persist_ple_logged: std.atomic.Value(bool) = .init(false);
@@ -426,6 +428,21 @@ pub fn bpgInplaceGdnEnabled() bool {
 
 pub fn setBpgInplaceGdnOverrideForTest(val: u8) u8 {
     return g_bpg_inplace_gdn_flag.swap(val, .monotonic);
+}
+
+/// Opt-in Wave 28C gate (`MLX_SERVE_QWEN4_SOLO_LAZY_GDN=1`, default OFF):
+/// enables solo `B=1` fused lazy-commit in-place BF16 GDN verify (`gdnVerifyTreeSoloLazyInplace`)
+/// across both eager and `PrecompiledGraph` verify paths, with zero-GPU-work GDN `commitRound`.
+pub fn soloLazyGdnEnabled() bool {
+    const cached = g_solo_lazy_gdn_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = parseBoolEnvOnOff(if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_LAZY_GDN")) |raw| std.mem.span(raw) else null);
+    g_solo_lazy_gdn_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setSoloLazyGdnOverrideForTest(val: u8) u8 {
+    return g_solo_lazy_gdn_flag.swap(val, .monotonic);
 }
 
 /// Parses `MLX_SERVE_QWEN4_PERSIST_GDN_REPACK_DIV` (default `2`, clamped `2..8`).
@@ -1221,6 +1238,20 @@ fn getGdnZeroSync() !Array {
         g_gdn_zero_sync_arr = mlx.mlx_array_new_data(&z, &[_]c_int{1}, 1, .uint32);
     }
     return try cmm.cloneArr(g_gdn_zero_sync_arr);
+}
+
+var g_solo_lazy_zero_path_arr: Array = .{ .ctx = null };
+
+/// Cached evaluated `[17] int32` all-zeros path (`prev_L = 0`) for solo lazy GDN cold-start
+/// and post-verify reset.
+fn getSoloLazyZeroPath() !Array {
+    _ = std.c.pthread_mutex_lock(&g_lin_tree_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lin_tree_mu);
+    if (g_solo_lazy_zero_path_arr.ctx == null) {
+        const z: [17]i32 = @splat(0);
+        g_solo_lazy_zero_path_arr = mlx.mlx_array_new_data(&z, &[_]c_int{17}, 1, .int32);
+    }
+    return try cmm.cloneArr(g_solo_lazy_zero_path_arr);
 }
 
 const RopeProbeEntry = struct {
@@ -2341,6 +2372,7 @@ pub const VerifyCapture = struct {
     kv_pool_mask: u16 = 0,
     kv_pool_row: i32 = -1,
     kv_pool_hist: c_int = 0,
+    used_solo_lazy_gdn: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, n_lin: usize, n_full: usize) !VerifyCapture {
         _ = alloc;
@@ -2390,6 +2422,7 @@ pub const VerifyCapture = struct {
         self.kv_pool_mask = 0;
         self.kv_pool_row = -1;
         self.kv_pool_hist = 0;
+        self.used_solo_lazy_gdn = false;
     }
 
     pub fn deinit(self: *VerifyCapture) void {
@@ -5309,8 +5342,20 @@ fn gdnVerifyLayer(
         fb_conv_out,
         final_ssm_out,
         final_conv_out,
+        null,
+        null,
     );
 }
+
+const SoloLazyLayerInputs = struct {
+    prev_ssm_state: Array,
+    prev_ssm_sync: Array,
+    prev_pk: Array,
+    prev_pv: Array,
+    prev_pg: Array,
+    prev_conv_in: Array,
+    prev_path: Array,
+};
 
 fn gdnVerifyLayerFromStates(
     c: *const cfg_mod.Config,
@@ -5333,6 +5378,8 @@ fn gdnVerifyLayerFromStates(
     fb_conv_out: *Array,
     final_ssm_out: *Array,
     final_conv_out: *Array,
+    solo_lazy_opt: ?SoloLazyLayerInputs,
+    state_sync_out: ?*Array,
 ) !Array {
     if (sc.q_scale.ctx == null) try gdn.ensureScratch(c, sc, s);
 
@@ -5375,7 +5422,7 @@ fn gdnVerifyLayerFromStates(
         gdnStridedVerifyEnabled() and
         gw.joined_qkvz != null and
         gw.joined_ab != null and gw.joined_ab.? == .bf16 and
-        batch == 1 and nkeep == 3 and tree_table_arr.ctx != null and mlx.streamIsGpu(s) and
+        batch == 1 and nkeep == 3 and (tree_table_arr.ctx != null or (solo_lazy_opt != null and is_linear)) and mlx.streamIsGpu(s) and
         mlx.mlx_array_dtype(x) == .bfloat16 and
         @rem(c.hidden_size, 8) == 0 and
         seq_len >= 1 and (if (is_linear) seq_len <= 32 else seq_len <= 16);
@@ -5541,7 +5588,7 @@ fn gdnVerifyLayerFromStates(
     if (use_fused_ab) {
         const can_superfuse = gdnVerifySuperfuseEnabled() and
             batch == 1 and dv == 128 and dk == 128 and @rem(hv, 2) == 0 and hv >= 2 and
-            (is_linear or (treeVerifyV2Enabled() and gdn.gdnDecode1DispEnabled() and seq_len <= 16) or (seq_len <= 8 and (gdn.gdnDecode1DispEnabled() or !c.ssm_state_f32))) and
+            (is_linear or (solo_lazy_opt != null and seq_len <= tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL) or (treeVerifyV2Enabled() and gdn.gdnDecode1DispEnabled() and seq_len <= 16) or (seq_len <= 8 and (gdn.gdnDecode1DispEnabled() or !c.ssm_state_f32))) and
             @rem(conv_dim, 4) == 0 and @rem(pre_z_stride, 4) == 0 and
             h8l.preRotatedEligible(&gw.out_proj, batch * seq_len, s);
         if (can_superfuse) {
@@ -5551,7 +5598,58 @@ fn gdnVerifyLayerFromStates(
             const use_final_state = use_1disp and is_linear and gdnStateFastCommitEnabled();
             var rec_x_rot: Array = .{ .ctx = null };
             defer cmm.freeArr(&rec_x_rot);
-            if (use_final_state) {
+            if (solo_lazy_opt) |sl| {
+                if (!g_solo_lazy_gdn_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged Wave 28C Solo Lazy-Commit In-Place GDN verify (M={d}, linear={any})\n", .{ seq_len, is_linear });
+                }
+                const sl_dep_opt: ?Array = if (sl.prev_ssm_sync.ctx != null) sl.prev_ssm_sync else null;
+                const sl_tt_opt: ?Array = if (is_linear) null else tree_table_arr;
+                var rec_sl = try tnx.qwen4.epilogue.gdnVerifyTreeSoloLazyInplace(
+                    j_all,
+                    x,
+                    gw.joined_ab.?.bf16,
+                    sl.prev_ssm_state,
+                    sl.prev_pk,
+                    sl.prev_pv,
+                    sl.prev_pg,
+                    sl.prev_conv_in,
+                    sl.prev_path,
+                    gw.conv1d_w,
+                    a_log_use,
+                    gw.dt_bias,
+                    sc.q_scale,
+                    sc.k_scale,
+                    sl_tt_opt,
+                    gw.norm_w,
+                    sl_dep_opt,
+                    c.rms_norm_eps,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    seq_len,
+                    is_linear,
+                    xrot_dt,
+                    s,
+                );
+                errdefer rec_sl.deinit();
+                cmm.freeArr(&rec_sl.committed_state);
+                rec_x_rot = rec_sl.x_rot;
+                rec_sl.x_rot = .{ .ctx = null };
+                conv_input_out.* = rec_sl.conv_input;
+                rec_sl.conv_input = .{ .ctx = null };
+                prework_out.* = .{ .k = rec_sl.k, .v = rec_sl.v, .gb = rec_sl.gb };
+                rec_sl.k = .{ .ctx = null };
+                rec_sl.v = .{ .ctx = null };
+                rec_sl.gb = .{ .ctx = null };
+                if (state_sync_out) |sso| {
+                    cmm.freeArr(sso);
+                    sso.* = rec_sl.state_sync;
+                    rec_sl.state_sync = .{ .ctx = null };
+                } else {
+                    cmm.freeArr(&rec_sl.state_sync);
+                }
+            } else if (use_final_state) {
                 if (!g_gdn_verify_1disp_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] engaged gdnVerifyTreeSingleDispatchWithFinalState 1-dispatch fusion (M={d}, linear={any})\n", .{ seq_len, is_linear });
                 }
@@ -5652,6 +5750,7 @@ fn gdnVerifyLayerFromStates(
             if (tl_mtp_detail) |det| det.gdn_out_ns += MtpDetailStats.mark(&[_]Array{g_out}, &det_t);
             return g_out;
         }
+        if (solo_lazy_opt != null) return error.SoloLazyGdnIneligible;
         if (j_is_2d) {
             var j3 = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(j3);
@@ -5687,6 +5786,8 @@ fn gdnVerifyLayerFromStates(
         rec_y = rec.y;
         conv_input_out.* = rec.conv_input;
         prework_out.* = .{ .k = rec.k, .v = rec.v, .gb = rec.gb };
+    } else if (solo_lazy_opt != null) {
+        return error.SoloLazyGdnIneligible;
     } else if (gdnStridedVerifyEnabled() and gw.joined_qkvz != null and j_all.ctx != null and
         (ab_all.ctx != null or (a_owned.ctx != null and b_owned.ctx != null)) and
         batch == 1 and nkeep == 3 and tree_table_arr.ctx != null and mlx.streamIsGpu(s))
@@ -7343,6 +7444,388 @@ fn takeOutArr(buf: []Array, idx: i16) Array {
     return out;
 }
 
+fn canUseSoloLazyGdn(
+    m: *const load_mod.LoadedModel,
+    sc_ver: *const gdn.GdnScratch,
+    seq_len: c_int,
+    is_linear: bool,
+    greedy_only: bool,
+    s: Stream,
+) bool {
+    _ = is_linear;
+    if (!soloLazyGdnEnabled() or !greedy_only) return false;
+    if (!mlx.streamIsGpu(s)) return false;
+    if (g_force_gdn_rotab_strided_for_test) return false;
+    if (!gdnStridedVerifyEnabled() or !gdnVerifySuperfuseEnabled() or !gdn.gdnDecode1DispEnabled()) return false;
+    if (seq_len < 1 or seq_len > tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL) return false;
+
+    const c = m.config;
+    if (c.ssm_state_f32) return false;
+    if (c.linear_conv_kernel_dim != 4) return false;
+    if (@rem(c.hidden_size, 8) != 0) return false;
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    if (dk != 128 or dv != 128 or hk < 1 or hv < 2 or hv < hk or @rem(hv, hk) != 0 or @rem(hv, 2) != 0) return false;
+    const grp = @divExact(hv, hk);
+    if (grp > 1 and @rem(grp, 2) != 0) return false;
+    const conv_dim: c_int = (hk * dk) * 2 + hv * dv;
+    const value_dim: c_int = hv * dv;
+    if (@rem(conv_dim, 4) != 0 or @rem(conv_dim + value_dim, 4) != 0) return false;
+    if (m.layers.len == 0 or mlx.mlx_array_dtype(m.embed_w) != .bfloat16) return false;
+    if (sc_ver.q_scale.ctx == null or sc_ver.k_scale.ctx == null) return false;
+    if (mlx.mlx_array_dtype(sc_ver.q_scale) != .bfloat16 or mlx.mlx_array_dtype(sc_ver.k_scale) != .bfloat16) return false;
+
+    var n_lin: usize = 0;
+    for (m.layers) |*l| {
+        if (l.attn == .linear) {
+            const gw = &l.attn.linear;
+            if (gw.joined_qkvz == null) return false;
+            if (gw.joined_ab == null or gw.joined_ab.? != .bf16) return false;
+            if (!h8l.preRotatedEligible(&gw.out_proj, seq_len, s)) return false;
+            if (mlx.mlx_array_dtype(gw.conv1d_w) != .bfloat16) return false;
+            const a_log_use = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
+            if (mlx.mlx_array_dtype(a_log_use) != .bfloat16) return false;
+            if (mlx.mlx_array_dtype(gw.dt_bias) != .bfloat16) return false;
+            n_lin += 1;
+        }
+    }
+    return n_lin > 0 and n_lin <= max_verify_lin;
+}
+
+/// Cold-start initialization for per-slot persistent solo lazy GDN state (`prev_L = 0`).
+/// Copies each linear layer's SSM state into an owned, unaliased, row-contiguous `[1, hv, dv, dk]`
+/// BF16 buffer and packs `[1, 3, C]` conv state into the first 3 rows of `[1, 19, C]` `prev_conv_in`.
+/// Returns `false` if any existing cache state has an incompatible shape or dtype (caller falls back).
+fn initSoloLazyGdn(
+    m: *load_mod.LoadedModel,
+    slot: *model_mod.SlotState,
+    cache: abi.Handle,
+    cache_ops: *const abi.CacheOps,
+    s: Stream,
+) !bool {
+    const c = m.config;
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = (hk * dk) * 2 + hv * dv;
+    const max_tl: c_int = tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL;
+
+    // Ensure any deferred writes from a prior non-lazy commit are visible in `cache_ops`.
+    slot.round_writes.flushNext();
+
+    var n_lin: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        if (l.attn == .linear) {
+            const li_u32: u32 = @intCast(li);
+            const ssm_raw = cache_ops.state(cache, li_u32, .ssm);
+            if (ssm_raw.ctx != null) {
+                const ssm_a: Array = .{ .ctx = ssm_raw.ctx };
+                if (mlx.mlx_array_dtype(ssm_a) != .bfloat16) return false;
+                const sh = mlx.getShape(ssm_a);
+                if (sh.len != 4 or sh[0] != 1 or sh[1] != hv or sh[2] != dv or sh[3] != dk) return false;
+            }
+            const conv_raw = cache_ops.state(cache, li_u32, .conv);
+            if (conv_raw.ctx != null) {
+                const conv_a: Array = .{ .ctx = conv_raw.ctx };
+                if (mlx.mlx_array_dtype(conv_a) != .bfloat16) return false;
+                const sh = mlx.getShape(conv_a);
+                if (sh.len != 3 or sh[0] != 1 or sh[1] != 3 or sh[2] != conv_dim) return false;
+            }
+            n_lin += 1;
+        }
+    }
+    if (n_lin == 0 or n_lin > max_verify_lin) return false;
+
+    const layers = try slot.allocator.alloc(model_mod.SoloLazyGdnLayer, n_lin);
+    @memset(layers, .{});
+    var layers_owned = true;
+    defer if (layers_owned) {
+        for (layers) |*lay| lay.deinit();
+        slot.allocator.free(layers);
+    };
+
+    const out_pt: mlx.mlx_dtype = if (tnx.qwen4.epilogue.gdnPreworkBf16Enabled()) .bfloat16 else .float32;
+    var conv_tail_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_tail_raw);
+    try mlx.check(mlx.mlx_zeros(&conv_tail_raw, &[_]c_int{ 1, max_tl, conv_dim }, 3, .bfloat16, s));
+
+    var pk_z_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk_z_raw);
+    try mlx.check(mlx.mlx_zeros(&pk_z_raw, &[_]c_int{ 1, max_tl, hk, dk }, 4, out_pt, s));
+    var dummy_pk = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy_pk);
+    try mlx.check(mlx.mlx_contiguous(&dummy_pk, pk_z_raw, false, s));
+
+    var pv_z_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pv_z_raw);
+    try mlx.check(mlx.mlx_zeros(&pv_z_raw, &[_]c_int{ 1, max_tl, hv, dv }, 4, out_pt, s));
+    var dummy_pv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy_pv);
+    try mlx.check(mlx.mlx_contiguous(&dummy_pv, pv_z_raw, false, s));
+
+    var pg_z_raw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pg_z_raw);
+    try mlx.check(mlx.mlx_zeros(&pg_z_raw, &[_]c_int{ 1, max_tl, hv, 2 }, 4, .float32, s));
+    var dummy_pg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy_pg);
+    try mlx.check(mlx.mlx_contiguous(&dummy_pg, pg_z_raw, false, s));
+
+    var zero_sync = try getGdnZeroSync();
+    defer cmm.freeArr(&zero_sync);
+    var zero_path = try getSoloLazyZeroPath();
+    defer cmm.freeArr(&zero_path);
+
+    const ev_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev_vec);
+    _ = mlx.mlx_vector_array_append_value(ev_vec, dummy_pk);
+    _ = mlx.mlx_vector_array_append_value(ev_vec, dummy_pv);
+    _ = mlx.mlx_vector_array_append_value(ev_vec, dummy_pg);
+
+    var gi: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        if (l.attn != .linear) continue;
+        const li_u32: u32 = @intCast(li);
+        const lay = &layers[gi];
+
+        const ssm_raw = cache_ops.state(cache, li_u32, .ssm);
+        if (ssm_raw.ctx != null) {
+            // Force a fresh, unaliased, row-contiguous BF16 buffer (never alias cache_ops!).
+            var ssm_rc = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ssm_rc);
+            try mlx.check(mlx.mlx_contiguous(&ssm_rc, .{ .ctx = ssm_raw.ctx }, false, s));
+            lay.ssm_state = try detachCopy(s, ssm_rc);
+        } else {
+            var z_raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(z_raw);
+            try mlx.check(mlx.mlx_zeros(&z_raw, &[_]c_int{ 1, hv, dv, dk }, 4, .bfloat16, s));
+            lay.ssm_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&lay.ssm_state, z_raw, false, s));
+        }
+
+        const conv_raw = cache_ops.state(cache, li_u32, .conv);
+        if (conv_raw.ctx != null) {
+            const parts = [_]Array{ .{ .ctx = conv_raw.ctx }, conv_tail_raw };
+            lay.prev_conv_in = try concatList(&parts, 1, s);
+        } else {
+            var cz_raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cz_raw);
+            try mlx.check(mlx.mlx_zeros(&cz_raw, &[_]c_int{ 1, 3 + max_tl, conv_dim }, 3, .bfloat16, s));
+            lay.prev_conv_in = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_contiguous(&lay.prev_conv_in, cz_raw, false, s));
+        }
+
+        lay.ssm_sync = try cmm.cloneArr(zero_sync);
+        lay.prev_pk = try cmm.cloneArr(dummy_pk);
+        lay.prev_pv = try cmm.cloneArr(dummy_pv);
+        lay.prev_pg = try cmm.cloneArr(dummy_pg);
+        _ = mlx.mlx_vector_array_append_value(ev_vec, lay.ssm_state);
+        _ = mlx.mlx_vector_array_append_value(ev_vec, lay.prev_conv_in);
+        gi += 1;
+    }
+
+    try mlx.check(mlx.mlx_eval(ev_vec));
+    if (!isRowContiguous(dummy_pk) or !isRowContiguous(dummy_pv) or !isRowContiguous(dummy_pg)) return false;
+    for (layers) |*lay| {
+        if (!isRowContiguous(lay.ssm_state) or !isRowContiguous(lay.prev_conv_in)) return false;
+    }
+
+    const path_arr_owned = try cmm.cloneArr(zero_path);
+    slot.solo_gdn_lazy.deinit(slot.allocator);
+    slot.solo_gdn_lazy = .{
+        .active = true,
+        .n_lin = n_lin,
+        .layers = layers,
+        .prev_path = @splat(0),
+        .prev_path_arr = path_arr_owned,
+        .has_pending = false,
+        .model_ptr = @intFromPtr(m),
+        .cache_handle = cache,
+    };
+    layers_owned = false;
+    return true;
+}
+
+/// Immediately advances `slot.solo_gdn_lazy` to the post-replay baseline (`prev_L = 0`,
+/// `has_pending = false`, `ssm_sync` = this round's fence token, `prev_conv_in[:, 0..3, :]` =
+/// post-replay 3-row conv prefix) as soon as all linear layers finish verifying, so that even
+/// if `commitRound` is never called (error or direct test call), a subsequent verify or flush
+/// will NEVER double-replay the prior round's `prev_path`.
+fn advanceSoloLazyPostVerify(slot: *model_mod.SlotState, cap: *const VerifyCapture) !void {
+    if (!slot.solo_gdn_lazy.active or !cap.used_solo_lazy_gdn) return;
+    const n_lin = slot.solo_gdn_lazy.n_lin;
+    if (n_lin != cap.n_lin) return error.MissingVerifyCapture;
+    var zero_path = try getSoloLazyZeroPath();
+    errdefer cmm.freeArr(&zero_path);
+
+    var new_syncs: [max_verify_lin]Array = @splat(.{ .ctx = null });
+    var new_convs: [max_verify_lin]Array = @splat(.{ .ctx = null });
+    var built: usize = 0;
+    errdefer {
+        for (0..built) |i| {
+            cmm.freeArr(&new_syncs[i]);
+            cmm.freeArr(&new_convs[i]);
+        }
+    }
+    for (0..n_lin) |gi| {
+        if (cap.gdn_root_ssm_syncs[gi].ctx == null or cap.gdn_conv_inputs[gi].ctx == null) {
+            return error.MissingVerifyCapture;
+        }
+        new_syncs[gi] = try cmm.cloneArr(cap.gdn_root_ssm_syncs[gi]);
+        errdefer cmm.freeArr(&new_syncs[gi]);
+        new_convs[gi] = try cmm.cloneArr(cap.gdn_conv_inputs[gi]);
+        built = gi + 1;
+    }
+
+    cmm.freeArr(&slot.solo_gdn_lazy.prev_path_arr);
+    slot.solo_gdn_lazy.prev_path = @splat(0);
+    slot.solo_gdn_lazy.prev_path_arr = zero_path;
+    zero_path = .{ .ctx = null };
+    slot.solo_gdn_lazy.has_pending = false;
+    for (0..n_lin) |gi| {
+        const lay = &slot.solo_gdn_lazy.layers[gi];
+        cmm.freeArr(&lay.ssm_sync);
+        lay.ssm_sync = new_syncs[gi];
+        cmm.freeArr(&lay.prev_conv_in);
+        lay.prev_conv_in = new_convs[gi];
+    }
+}
+
+/// Safe flush seam when a slot leaves solo MTP verify (plain `model.forward`, batched decode
+/// transition, or ineligible/non-greedy verify round).
+/// Syncs all pending `ssm_sync` tokens in one batched `mlx_eval`, replays `prev_path[1..prev_L]`
+/// via `gdn_dec.replay` when `prev_L > 0` (or writes `ssm_state` and `prev_conv_in[:, 0..3, :]`
+/// directly when `prev_L == 0`), writes committed states back via `cache_ops.set_state`,
+/// materializes them in one batch `mlx_eval`, and deactivates/frees `slot.solo_gdn_lazy`.
+pub fn flushSoloLazyGdn(
+    m: *load_mod.LoadedModel,
+    slot: *model_mod.SlotState,
+    cache: abi.Handle,
+    cache_ops: *const abi.CacheOps,
+    s: Stream,
+) !void {
+    if (!slot.solo_gdn_lazy.active) return;
+    defer slot.solo_gdn_lazy.deinit(slot.allocator);
+
+    const c = m.config;
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = (hk * dk) * 2 + hv * dv;
+    const gdn_geom: gdn_dec.Geometry = .{ .hk = hk, .hv = hv, .dk = dk, .dv = dv };
+    const n_lin = slot.solo_gdn_lazy.n_lin;
+    if (n_lin > max_verify_lin) return error.OutOfMemory;
+
+    // 1. Sync all non-available `ssm_sync` tokens in ONE batched `mlx_eval`.
+    {
+        const sync_ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sync_ev);
+        var sync_n: usize = 0;
+        for (slot.solo_gdn_lazy.layers[0..n_lin]) |*lay| {
+            if (lay.ssm_sync.ctx != null and !arrayIsAvail(lay.ssm_sync)) {
+                _ = mlx.mlx_vector_array_append_value(sync_ev, lay.ssm_sync);
+                sync_n += 1;
+            }
+        }
+        if (sync_n > 0) try mlx.check(mlx.mlx_eval(sync_ev));
+    }
+
+    const prev_l_i = slot.solo_gdn_lazy.prev_path[0];
+    if (prev_l_i < 0 or prev_l_i > tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL) return error.InvalidAcceptedCount;
+    const prev_l: usize = @intCast(prev_l_i);
+    const path_slice: []const i32 = slot.solo_gdn_lazy.prev_path[1 .. 1 + prev_l];
+
+    var conv_rows: [3]i32 = undefined;
+    if (prev_l > 0) {
+        for (path_slice) |node_i| {
+            if (node_i < 0 or node_i >= tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL) return error.InvalidAcceptedCount;
+        }
+        for (0..3) |ri| {
+            const pos_seq = prev_l + ri;
+            conv_rows[ri] = if (pos_seq < 3) @intCast(pos_seq) else 3 + path_slice[pos_seq - 3];
+        }
+    }
+
+    var owned_outs: [max_verify_lin * 2]Array = @splat(.{ .ctx = null });
+    var owned_n: usize = 0;
+    defer for (0..owned_n) |oi| cmm.freeArr(&owned_outs[oi]);
+
+    const out_ev = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out_ev);
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    var gi: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        if (l.attn != .linear) continue;
+        if (gi >= n_lin) break;
+        const lay = &slot.solo_gdn_lazy.layers[gi];
+        const li_u32: u32 = @intCast(li);
+
+        var ssm_out: Array = .{ .ctx = null };
+        var conv_out: Array = .{ .ctx = null };
+        if (prev_l == 0) {
+            ssm_out = try detachCopy(s, lay.ssm_state);
+            errdefer cmm.freeArr(&ssm_out);
+            var c_sl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_sl);
+            try mlx.check(mlx.mlx_slice(&c_sl, lay.prev_conv_in, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 3, conv_dim }, 3, &st3, 3, s));
+            conv_out = try detachCopy(s, c_sl);
+        } else {
+            const pk_sh = mlx.getShape(lay.prev_pk);
+            const pv_sh = mlx.getShape(lay.prev_pv);
+            const pg_sh = mlx.getShape(lay.prev_pg);
+            var pk_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pk_3d);
+            try mlx.check(mlx.mlx_reshape(&pk_3d, lay.prev_pk, &[_]c_int{ pk_sh[1], pk_sh[2], pk_sh[3] }, 3, s));
+            var pv_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pv_3d);
+            try mlx.check(mlx.mlx_reshape(&pv_3d, lay.prev_pv, &[_]c_int{ pv_sh[1], pv_sh[2], pv_sh[3] }, 3, s));
+            var pg_3d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(pg_3d);
+            try mlx.check(mlx.mlx_reshape(&pg_3d, lay.prev_pg, &[_]c_int{ pg_sh[1], pg_sh[2], pg_sh[3] }, 3, s));
+
+            var pk_f32: Array = .{ .ctx = null };
+            defer cmm.freeArr(&pk_f32);
+            const pk_use: Array = if (mlx.mlx_array_dtype(pk_3d) == .float32) pk_3d else blk_pkf: {
+                pk_f32 = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_astype(&pk_f32, pk_3d, .float32, s));
+                break :blk_pkf pk_f32;
+            };
+            var pv_f32: Array = .{ .ctx = null };
+            defer cmm.freeArr(&pv_f32);
+            const pv_use: Array = if (mlx.mlx_array_dtype(pv_3d) == .float32) pv_3d else blk_pvf: {
+                pv_f32 = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_astype(&pv_f32, pv_3d, .float32, s));
+                break :blk_pvf pv_f32;
+            };
+            const pw_use: gdn_dec.Prework = .{ .k = pk_use, .v = pv_use, .gb = pg_3d };
+            const com = (try gdn_dec.replay(gdn_geom, lay.ssm_state, pw_use, path_slice, lay.prev_conv_in, conv_rows, s)) orelse return error.GdnReplayUnavailable;
+            ssm_out = com.ssm_state;
+            conv_out = com.conv_state;
+        }
+
+        owned_outs[owned_n] = ssm_out;
+        owned_n += 1;
+        owned_outs[owned_n] = conv_out;
+        owned_n += 1;
+        _ = mlx.mlx_vector_array_append_value(out_ev, ssm_out);
+        _ = mlx.mlx_vector_array_append_value(out_ev, conv_out);
+
+        const v_ssm = cache_ops.set_state(cache, li_u32, .ssm, .{ .ctx = ssm_out.ctx });
+        if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
+        const v_conv = cache_ops.set_state(cache, li_u32, .conv, .{ .ctx = conv_out.ctx });
+        if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
+        gi += 1;
+    }
+
+    if (owned_n > 0) try mlx.check(mlx.mlx_eval(out_ev));
+    clearLazyGdnCommitForModel(@intFromPtr(m));
+    if (gdnBatCacheAnyEnabled()) m.gdn_scratch.invalidateBatCache();
+}
+
 const SoloSegBuildCtx = struct {
     m: *load_mod.LoadedModel,
     sc_ver: *gdn.GdnScratch,
@@ -7361,6 +7844,7 @@ const SoloSegBuildCtx = struct {
     greedy_only: bool,
     has_suppress_mask: bool,
     df2_tap_mode: dflash2_mod.TapMode,
+    use_solo_lazy_gdn: bool = false,
     layout: precompiled_graph.SegLayout = .{},
 };
 
@@ -7448,16 +7932,44 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
     }
 
     var tree_table_arr: Array = .{ .ctx = null };
+    var solo_prev_path_arr: Array = .{ .ctx = null };
     var lin_conv_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
     var lin_ssm_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_sync_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pk_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pv_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pg_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
     if (ctx.n_seg_lin > 0) {
-        tree_table_arr = inputs[in_pos];
-        in_pos += 1;
-        for (0..ctx.n_seg_lin) |j| {
-            lin_conv_ins[j] = inputs[in_pos];
+        if (ctx.use_solo_lazy_gdn) {
+            if (!ctx.is_linear) {
+                tree_table_arr = inputs[in_pos];
+                in_pos += 1;
+            }
+            solo_prev_path_arr = inputs[in_pos];
             in_pos += 1;
-            lin_ssm_ins[j] = inputs[in_pos];
+            for (0..ctx.n_seg_lin) |j| {
+                lin_ssm_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_sync_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pk_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pg_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_conv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+            }
+        } else {
+            tree_table_arr = inputs[in_pos];
             in_pos += 1;
+            for (0..ctx.n_seg_lin) |j| {
+                lin_conv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_ssm_ins[j] = inputs[in_pos];
+                in_pos += 1;
+            }
         }
     }
 
@@ -7583,6 +8095,18 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
         errdefer cmm.freeArr(&fin_ssm);
         var fin_conv: Array = .{ .ctx = null };
         errdefer cmm.freeArr(&fin_conv);
+        var ssm_sync_out: Array = .{ .ctx = null };
+        errdefer cmm.freeArr(&ssm_sync_out);
+
+        const solo_lazy_in_opt: ?SoloLazyLayerInputs = if (ctx.use_solo_lazy_gdn) .{
+            .prev_ssm_state = lin_ssm_ins[lin_local],
+            .prev_ssm_sync = lin_sync_ins[lin_local],
+            .prev_pk = lin_pk_ins[lin_local],
+            .prev_pv = lin_pv_ins[lin_local],
+            .prev_pg = lin_pg_ins[lin_local],
+            .prev_conv_in = lin_conv_ins[lin_local],
+            .prev_path = solo_prev_path_arr,
+        } else null;
 
         const attn_out = try gdnVerifyLayerFromStates(
             c,
@@ -7605,6 +8129,8 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
             &fb_conv_unused,
             &fin_ssm,
             &fin_conv,
+            solo_lazy_in_opt,
+            if (ctx.use_solo_lazy_gdn) &ssm_sync_out else null,
         );
         defer _ = mlx.mlx_array_free(attn_out);
 
@@ -7638,6 +8164,11 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
             const arr_fs = fin_ssm;
             fin_ssm = .{ .ctx = null };
             lc.final_ssm = try appendOutOwned(&out_list, arr_fs);
+        }
+        if (ssm_sync_out.ctx != null) {
+            const arr_sy = ssm_sync_out;
+            ssm_sync_out = .{ .ctx = null };
+            lc.root_ssm_sync = try appendOutOwned(&out_list, arr_sy);
         }
         ctx.layout.lin_caps[lin_local] = lc;
         lin_local += 1;
@@ -7820,6 +8351,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     lazy_toks_ready: *bool,
     df2_tap_mode: dflash2_mod.TapMode,
     bp_on: bool,
+    round_use_solo_lazy_gdn: bool,
     cap_out: *VerifyCapture,
     logits_out: *Array,
     stream_out: *Array,
@@ -7904,6 +8436,88 @@ fn tryTrunkVerifyForwardPrecompiled(
     const lazy_mode = precompiled_graph.isLazyAvailable();
     const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
 
+    const solo_inplace_shape_key: u64 =
+        (@as(u64, @intCast(seq_len)) << 16) |
+        (@as(u64, @intFromBool(is_linear)) << 4) |
+        (@as(u64, @intFromBool(has_ple)) << 3) |
+        (@as(u64, @intFromBool(lazy_mode)) << 2) |
+        (@as(u64, @intFromBool(hybrid_kick)) << 1) |
+        (@as(u64, @intFromBool(use_kv_pool_solo)));
+
+    var zero_sync_arr: Array = .{ .ctx = null };
+    defer cmm.freeArr(&zero_sync_arr);
+    var solo_lazy_conv_dt: u8 = 0;
+    var solo_lazy_ssm_dt: u8 = 0;
+    var solo_lazy_pk_dt: u8 = 0;
+    const solo_prev_has_replay: bool = round_use_solo_lazy_gdn and trunk_slot.solo_gdn_lazy.active and (trunk_slot.solo_gdn_lazy.prev_path[0] > 0);
+    if (round_use_solo_lazy_gdn) {
+        if (model_cache.isSoloInplaceBlocked(solo_inplace_shape_key)) return false;
+        if (!trunk_slot.solo_gdn_lazy.active or trunk_slot.solo_gdn_lazy.prev_path_arr.ctx == null) return false;
+        if (!isRowContiguousIfAvailable(trunk_slot.solo_gdn_lazy.prev_path_arr)) return false;
+
+        // Upfront input-budget validation across all segments so we never overflow mid-round.
+        var total_lin_chk: usize = 0;
+        for (0..n_full + 1) |si_chk| {
+            const is_fin_chk = (si_chk == n_full);
+            const ls_chk: usize = if (si_chk == 0) 0 else full_idxs[si_chk - 1] + 1;
+            const le_chk: usize = if (!is_fin_chk) full_idxs[si_chk] else m.layers.len;
+            const nsl_chk = le_chk - ls_chk;
+            total_lin_chk += nsl_chk;
+            var need_in: usize = if (si_chk == 0) 1 else 4;
+            if (nsl_chk > 0) {
+                if (!is_linear) need_in += 1;
+                need_in += 1 + nsl_chk * 6;
+            }
+            if (has_ple) need_in += 3;
+            if (!is_fin_chk) need_in += 1;
+            if (is_fin_chk and greedy_only and suppress_mask.ctx != null) need_in += 1;
+            if (need_in > precompiled_graph.max_seg_inputs) return false;
+        }
+        if (total_lin_chk != trunk_slot.solo_gdn_lazy.n_lin) return false;
+
+        // Upfront dtype & contiguity validation for all solo lazy GDN buffers (no mid-round dtype fallback).
+        for (0..total_lin_chk) |gi_chk| {
+            const lay_chk = &trunk_slot.solo_gdn_lazy.layers[gi_chk];
+            if (lay_chk.ssm_state.ctx == null or lay_chk.prev_pk.ctx == null or
+                lay_chk.prev_pv.ctx == null or lay_chk.prev_pg.ctx == null or
+                lay_chk.prev_conv_in.ctx == null)
+            {
+                return false;
+            }
+            if (!isRowContiguousIfAvailable(lay_chk.ssm_state) or
+                !isRowContiguousIfAvailable(lay_chk.prev_pk) or
+                !isRowContiguousIfAvailable(lay_chk.prev_pv) or
+                !isRowContiguousIfAvailable(lay_chk.prev_pg) or
+                !isRowContiguousIfAvailable(lay_chk.prev_conv_in) or
+                (lay_chk.ssm_sync.ctx != null and !isRowContiguousIfAvailable(lay_chk.ssm_sync)))
+            {
+                return false;
+            }
+            const c_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lay_chk.prev_conv_in)));
+            const s_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lay_chk.ssm_state)));
+            const pk_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lay_chk.prev_pk)));
+            if (gi_chk == 0) {
+                solo_lazy_conv_dt = c_dt;
+                solo_lazy_ssm_dt = s_dt;
+                solo_lazy_pk_dt = pk_dt;
+            } else if (c_dt != solo_lazy_conv_dt or s_dt != solo_lazy_ssm_dt or pk_dt != solo_lazy_pk_dt) {
+                return false;
+            }
+        }
+
+        // Upfront suppress_mask validation so the final segment can never reject after earlier segments mutated.
+        if (greedy_only and suppress_mask.ctx != null) {
+            const sm_pre: Array = .{ .ctx = suppress_mask.ctx };
+            const sm_pre_nd = mlx.mlx_array_ndim(sm_pre);
+            if ((sm_pre_nd != 1 and sm_pre_nd != 2) or !isRowContiguousIfAvailable(sm_pre)) return false;
+            const sm_pre_sh = mlx.getShape(sm_pre);
+            if (sm_pre_sh[sm_pre_nd - 1] != @as(c_int, @intCast(c.vocab_size))) return false;
+            if (sm_pre_nd == 2 and (sm_pre_sh[0] < 0 or sm_pre_sh[0] > std.math.maxInt(u16))) return false;
+        }
+
+        zero_sync_arr = try getGdnZeroSync();
+    }
+
     // Base static-env topology flags shared across segments.
     var base_flags_a: u32 = 0;
     if (is_linear) base_flags_a |= (1 << 0);
@@ -7942,6 +8556,18 @@ fn tryTrunkVerifyForwardPrecompiled(
     }
 
     var gi_base: usize = 0;
+    var solo_gdn_mutated_any: bool = false;
+    var solo_gdn_lazy_pending: bool = false;
+    errdefer if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+        model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+        if (solo_prev_has_replay) {
+            trunk_slot.solo_gdn_lazy.deinit(trunk_slot.allocator);
+        }
+        log.err("[qwen4_hint8] Solo PG lazy GDN aborted mid-round (prev_replay={}); blocked shape{s}\n", .{
+            solo_prev_has_replay,
+            if (solo_prev_has_replay) " and discarded torn solo_gdn_lazy" else "",
+        });
+    };
     for (0..n_full + 1) |seg_idx| {
         const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
         const is_final = (seg_idx == n_full);
@@ -7950,6 +8576,7 @@ fn tryTrunkVerifyForwardPrecompiled(
         const n_seg_lin = lin_end_li - lin_start_li;
         const end_full_li: usize = if (!is_final) full_idxs[seg_idx] else 0;
         const prev_full_li: usize = if (seg_idx > 0) full_idxs[seg_idx - 1] else 0;
+        const seg_use_solo_lazy_gdn = round_use_solo_lazy_gdn and (n_seg_lin > 0);
 
         var seg_has_ple = false;
         if (has_ple) {
@@ -7993,9 +8620,12 @@ fn tryTrunkVerifyForwardPrecompiled(
         var owned_zeros: [precompiled_graph.max_seg_lin_layers * 2]Array = @splat(.{ .ctx = null });
         var n_owned_zeros: usize = 0;
         defer for (owned_zeros[0..n_owned_zeros]) |*za| cmm.freeArr(za);
+        var ssm_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
+        var sync_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
 
         var gdn_conv_dt: u8 = 0;
         var gdn_ssm_dt: u8 = 0;
+        var gdn_prev_pk_dt: u8 = 0;
 
         if (seg_idx == 0) {
             inputs[n_in] = ids_arr;
@@ -8012,48 +8642,77 @@ fn tryTrunkVerifyForwardPrecompiled(
         }
 
         if (n_seg_lin > 0) {
-            inputs[n_in] = tree_table_arr;
-            n_in += 1;
-            for (0..n_seg_lin) |j| {
-                const li_lin: u32 = @intCast(lin_start_li + j);
-                const gi_cur = gi_base + j;
-                const conv_raw = cache_ops.state(cache, li_lin, .conv);
-                const conv_arr: Array = if (conv_raw.ctx != null)
-                    .{ .ctx = conv_raw.ctx }
-                else blk_cz: {
-                    var cz = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(cz);
-                    try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, 3, conv_dim }, 3, .bfloat16, s));
-                    owned_zeros[n_owned_zeros] = cz;
-                    n_owned_zeros += 1;
-                    break :blk_cz cz;
-                };
-                const ssm_raw = cache_ops.state(cache, li_lin, .ssm);
-                const ssm_arr: Array = if (ssm_raw.ctx != null)
-                    .{ .ctx = ssm_raw.ctx }
-                else blk_sz: {
-                    var sz = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(sz);
-                    try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
-                    cmm.freeArr(&cap_out.gdn_ssm_zeros[gi_cur]);
-                    cap_out.gdn_ssm_zeros[gi_cur] = try cmm.cloneArr(sz);
-                    owned_zeros[n_owned_zeros] = sz;
-                    n_owned_zeros += 1;
-                    break :blk_sz sz;
-                };
-                const cur_conv_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(conv_arr)));
-                const cur_ssm_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ssm_arr)));
-                if (j == 0) {
-                    gdn_conv_dt = cur_conv_dt;
-                    gdn_ssm_dt = cur_ssm_dt;
-                } else if (cur_conv_dt != gdn_conv_dt or cur_ssm_dt != gdn_ssm_dt) {
-                    try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
-                    return false;
+            if (seg_use_solo_lazy_gdn) {
+                if (!is_linear) {
+                    inputs[n_in] = tree_table_arr;
+                    n_in += 1;
                 }
-                inputs[n_in] = conv_arr;
+                inputs[n_in] = trunk_slot.solo_gdn_lazy.prev_path_arr;
                 n_in += 1;
-                inputs[n_in] = ssm_arr;
+                gdn_conv_dt = solo_lazy_conv_dt;
+                gdn_ssm_dt = solo_lazy_ssm_dt;
+                gdn_prev_pk_dt = solo_lazy_pk_dt;
+                for (0..n_seg_lin) |j| {
+                    const lay_sl = &trunk_slot.solo_gdn_lazy.layers[gi_base + j];
+                    ssm_in_idxs[j] = n_in;
+                    inputs[n_in] = lay_sl.ssm_state;
+                    n_in += 1;
+                    sync_in_idxs[j] = n_in;
+                    inputs[n_in] = if (lay_sl.ssm_sync.ctx != null) lay_sl.ssm_sync else zero_sync_arr;
+                    n_in += 1;
+                    inputs[n_in] = lay_sl.prev_pk;
+                    n_in += 1;
+                    inputs[n_in] = lay_sl.prev_pv;
+                    n_in += 1;
+                    inputs[n_in] = lay_sl.prev_pg;
+                    n_in += 1;
+                    inputs[n_in] = lay_sl.prev_conv_in;
+                    n_in += 1;
+                }
+            } else {
+                inputs[n_in] = tree_table_arr;
                 n_in += 1;
+                for (0..n_seg_lin) |j| {
+                    const li_lin: u32 = @intCast(lin_start_li + j);
+                    const gi_cur = gi_base + j;
+                    const conv_raw = cache_ops.state(cache, li_lin, .conv);
+                    const conv_arr: Array = if (conv_raw.ctx != null)
+                        .{ .ctx = conv_raw.ctx }
+                    else blk_cz: {
+                        var cz = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(cz);
+                        try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, 3, conv_dim }, 3, .bfloat16, s));
+                        owned_zeros[n_owned_zeros] = cz;
+                        n_owned_zeros += 1;
+                        break :blk_cz cz;
+                    };
+                    const ssm_raw = cache_ops.state(cache, li_lin, .ssm);
+                    const ssm_arr: Array = if (ssm_raw.ctx != null)
+                        .{ .ctx = ssm_raw.ctx }
+                    else blk_sz: {
+                        var sz = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(sz);
+                        try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+                        cmm.freeArr(&cap_out.gdn_ssm_zeros[gi_cur]);
+                        cap_out.gdn_ssm_zeros[gi_cur] = try cmm.cloneArr(sz);
+                        owned_zeros[n_owned_zeros] = sz;
+                        n_owned_zeros += 1;
+                        break :blk_sz sz;
+                    };
+                    const cur_conv_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(conv_arr)));
+                    const cur_ssm_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ssm_arr)));
+                    if (j == 0) {
+                        gdn_conv_dt = cur_conv_dt;
+                        gdn_ssm_dt = cur_ssm_dt;
+                    } else if (cur_conv_dt != gdn_conv_dt or cur_ssm_dt != gdn_ssm_dt) {
+                        try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                        return false;
+                    }
+                    inputs[n_in] = conv_arr;
+                    n_in += 1;
+                    inputs[n_in] = ssm_arr;
+                    n_in += 1;
+                }
             }
         }
 
@@ -8128,6 +8787,10 @@ fn tryTrunkVerifyForwardPrecompiled(
             for (inputs[0..n_in], 0..) |in_a, in_i| {
                 if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
                 if (!isRowContiguousIfAvailable(in_a)) {
+                    if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                        if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                        model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                    }
                     try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                     return false;
                 }
@@ -8143,6 +8806,10 @@ fn tryTrunkVerifyForwardPrecompiled(
         if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
         flags_a |= (stride_tag << 21);
         if (seg_lazy_mode) flags_a |= (1 << 29);
+        if (seg_use_solo_lazy_gdn) {
+            flags_a |= (1 << 30);
+            if (tnx.qwen4.epilogue.gdnPreworkBf16Enabled()) flags_a |= (1 << 31);
+        }
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
         const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;
@@ -8177,7 +8844,8 @@ fn tryTrunkVerifyForwardPrecompiled(
             (@as(u32, ids_nd_u8) << 6) |
             (@as(u32, gdn_conv_dt) << 10) |
             (@as(u32, gdn_ssm_dt) << 16) |
-            (@as(u32, df2_tm_u8) << 22);
+            (@as(u32, df2_tm_u8 & 0x7) << 22) |
+            (@as(u32, gdn_prev_pk_dt & 0x3F) << 25);
         const extra_key: u64 = (@as(u64, attn_dt_u8)) |
             (@as(u64, ang_dt_u8) << 8) |
             (@as(u64, sm_dt_u8) << 16) |
@@ -8198,14 +8866,57 @@ fn tryTrunkVerifyForwardPrecompiled(
 
         const cached_seg: precompiled_graph.CachedSegment = switch (model_cache.lookup(seg_key)) {
             .unsupported => {
+                if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                    if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                    model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                }
                 try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                 return false;
             },
             .hit => |entry| entry,
             .miss => blk_compile: {
-                if (!inputs_scheduled) {
-                    ensureInputsScheduled(inputs[0..n_in]);
-                    inputs_scheduled = true;
+                ensureConstantEvaluated(sc_ver.q_scale);
+                ensureConstantEvaluated(sc_ver.k_scale);
+                ensureConstantEvaluated(m.ones_hidden);
+                var cap_inputs = inputs;
+                var dummy_ssms: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+                defer for (0..n_seg_lin) |j_df| cmm.freeArr(&dummy_ssms[j_df]);
+                if (seg_use_solo_lazy_gdn) {
+                    // Safety invariant #1: capture executes `gdnVerifyTreeSoloLazyInplace` once on fresh,
+                    // unaliased, row-contiguous throwaway zero buffers so live `slot.solo_gdn_lazy.layers[gi].ssm_state`
+                    // is 100% untouched during capture and mutated ONCE on replay below.
+                    const z_ev = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(z_ev);
+                    for (0..n_seg_lin) |j_ds| {
+                        const orig_ssm = inputs[ssm_in_idxs[j_ds]];
+                        const sh_ssm = mlx.getShape(orig_ssm);
+                        var z_raw = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(z_raw);
+                        try mlx.check(mlx.mlx_zeros(&z_raw, sh_ssm.ptr, sh_ssm.len, mlx.mlx_array_dtype(orig_ssm), s));
+                        dummy_ssms[j_ds] = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_contiguous(&dummy_ssms[j_ds], z_raw, false, s));
+                        _ = mlx.mlx_vector_array_append_value(z_ev, dummy_ssms[j_ds]);
+                        cap_inputs[ssm_in_idxs[j_ds]] = dummy_ssms[j_ds];
+                        cap_inputs[sync_in_idxs[j_ds]] = zero_sync_arr;
+                    }
+                    try mlx.check(mlx.mlx_eval(z_ev));
+                    for (0..n_seg_lin) |j_rc| {
+                        if (!isRowContiguous(dummy_ssms[j_rc])) {
+                            if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                                if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                                model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                            }
+                            try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                            return false;
+                        }
+                    }
+                }
+                if (solo_gdn_lazy_pending) solo_gdn_mutated_any = true;
+                if (!inputs_scheduled or seg_use_solo_lazy_gdn) {
+                    ensureInputsScheduled(cap_inputs[0..n_in]);
+                    if (!seg_use_solo_lazy_gdn) {
+                        inputs_scheduled = true;
+                    }
                 }
                 var bctx: SoloSegBuildCtx = .{
                     .m = m,
@@ -8225,21 +8936,26 @@ fn tryTrunkVerifyForwardPrecompiled(
                     .greedy_only = greedy_only,
                     .has_suppress_mask = has_sm,
                     .df2_tap_mode = df2_tap_mode,
+                    .use_solo_lazy_gdn = seg_use_solo_lazy_gdn,
                 };
                 const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
                 var compiled_g = precompiled_graph.compile(
                     SoloSegBuildCtx,
                     &bctx,
                     buildSoloSegOutputs,
-                    inputs[0..n_in],
+                    cap_inputs[0..n_in],
                     s,
                     early_kick_ops,
                 ) catch |err| {
                     model_cache.markUnsupported(seg_key);
                     if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
-                        log.info("[qwen4_hint8] PrecompiledGraph fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
-                            seg_idx, seq_len, seg_lazy_mode, @errorName(err),
+                        log.info("[qwen4_hint8] PrecompiledGraph fallback to eager at seg={d} W={d} (lazy={}, solo_lazy_gdn={}): {s}\n", .{
+                            seg_idx, seq_len, seg_lazy_mode, seg_use_solo_lazy_gdn, @errorName(err),
                         });
+                    }
+                    if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                        if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                        model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
                     }
                     try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                     return false;
@@ -8258,8 +8974,8 @@ fn tryTrunkVerifyForwardPrecompiled(
         };
 
         if (!g_solo_pg_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, hybrid_kick={}, early_kick={d})\n", .{
-                n_full + 1, seq_len, lazy_mode, hybrid_kick, early_kick_ops,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, hybrid_kick={}, early_kick={d}, solo_lazy_gdn={})\n", .{
+                n_full + 1, seq_len, lazy_mode, hybrid_kick, early_kick_ops, round_use_solo_lazy_gdn,
             });
         }
         if (!is_linear and has_ple and !g_solo_pg_branch_engaged_logged.swap(true, .monotonic)) {
@@ -8269,6 +8985,7 @@ fn tryTrunkVerifyForwardPrecompiled(
         }
 
         if (!seg_lazy_mode and !inputs_scheduled) {
+            if (solo_gdn_lazy_pending) solo_gdn_mutated_any = true;
             ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
@@ -8277,14 +8994,25 @@ fn tryTrunkVerifyForwardPrecompiled(
         else
             cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
             if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
-                    seg_idx, seq_len, seg_lazy_mode, @errorName(err),
+                log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d} (lazy={}, solo_lazy_gdn={}): {s}\n", .{
+                    seg_idx, seq_len, seg_lazy_mode, seg_use_solo_lazy_gdn, @errorName(err),
                 });
+            }
+            if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
             }
             try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
             return false;
         };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+        if (seg_use_solo_lazy_gdn) {
+            if (seg_lazy_mode) {
+                solo_gdn_lazy_pending = true;
+            } else {
+                solo_gdn_mutated_any = true;
+            }
+        }
 
         const layout = cached_seg.layout;
         if (n_out != layout.n_outputs) {
@@ -8292,6 +9020,10 @@ fn tryTrunkVerifyForwardPrecompiled(
                 log.info("[qwen4_hint8] PrecompiledGraph solo replay output mismatch at seg={d} W={d} (got={d}, want={d})\n", .{
                     seg_idx, seq_len, n_out, layout.n_outputs,
                 });
+            }
+            if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
+                if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
             }
             try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
             return false;
@@ -8330,6 +9062,16 @@ fn tryTrunkVerifyForwardPrecompiled(
             if (lc.final_ssm >= 0) {
                 cmm.freeArr(&cap_out.gdn_final_ssms[gi_cur]);
                 cap_out.gdn_final_ssms[gi_cur] = takeOutArr(out_buf[0..n_out], lc.final_ssm);
+            }
+            if (seg_use_solo_lazy_gdn) {
+                if (lc.root_ssm_sync < 0) {
+                    model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                    if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                    try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                    return false;
+                }
+                cmm.freeArr(&cap_out.gdn_root_ssm_syncs[gi_cur]);
+                cap_out.gdn_root_ssm_syncs[gi_cur] = takeOutArr(out_buf[0..n_out], lc.root_ssm_sync);
             }
         }
         gi_base += n_seg_lin;
@@ -8423,6 +9165,9 @@ fn tryTrunkVerifyForwardPrecompiled(
             cmm.freeArr(stream_out);
             stream_out.* = takeOutArr(out_buf[0..n_out], layout.stream_h_idx);
         }
+    }
+    if (round_use_solo_lazy_gdn) {
+        cap_out.used_solo_lazy_gdn = true;
     }
     return true;
 }
@@ -8725,6 +9470,26 @@ pub fn trunkVerifyForward(
         }
     }
 
+    // Wave 28C: Solo B=1 lazy-commit in-place GDN state management.
+    // Flush if slot leaves solo lazy eligibility (e.g. non-greedy, seq_len > 16, or flag off);
+    // cold-start initialize on first eligible solo greedy verify round.
+    if (trunk_slot.solo_gdn_lazy.active and
+        (trunk_slot.solo_gdn_lazy.model_ptr != @intFromPtr(m) or trunk_slot.solo_gdn_lazy.cache_handle != cache))
+    {
+        trunk_slot.solo_gdn_lazy.deinit(trunk_slot.allocator);
+    }
+    var round_use_solo_lazy_gdn = canUseSoloLazyGdn(m, &sc_ver, seq_len, is_linear, greedy_only, s);
+    if (!round_use_solo_lazy_gdn) {
+        if (trunk_slot.solo_gdn_lazy.active) {
+            try flushSoloLazyGdn(m, trunk_slot, cache, cache_ops, s);
+        }
+    } else if (!trunk_slot.solo_gdn_lazy.active) {
+        if (!try initSoloLazyGdn(m, trunk_slot, cache, cache_ops, s)) {
+            round_use_solo_lazy_gdn = false;
+        }
+    }
+    const solo_prev_has_replay: bool = round_use_solo_lazy_gdn and trunk_slot.solo_gdn_lazy.active and (trunk_slot.solo_gdn_lazy.prev_path[0] > 0);
+
     if (try tryTrunkVerifyForwardPrecompiled(
         m,
         trunk_slot,
@@ -8757,10 +9522,17 @@ pub fn trunkVerifyForward(
         &lazy_toks_ready,
         df2_tap_mode,
         bp_on,
+        round_use_solo_lazy_gdn,
         cap_out,
         logits_out,
         stream_out,
     )) {
+        if (round_use_solo_lazy_gdn) {
+            advanceSoloLazyPostVerify(trunk_slot, cap_out) catch |err| {
+                if (solo_prev_has_replay) trunk_slot.solo_gdn_lazy.deinit(trunk_slot.allocator);
+                return err;
+            };
+        }
         return;
     }
 
@@ -8808,6 +9580,12 @@ pub fn trunkVerifyForward(
         }
     }
     defer if (last_kick == null) trunk_slot.round_writes.flushNext();
+
+    var eager_solo_mutated: bool = false;
+    errdefer if (eager_solo_mutated and round_use_solo_lazy_gdn and solo_prev_has_replay) {
+        trunk_slot.solo_gdn_lazy.deinit(trunk_slot.allocator);
+        log.err("[qwen4_hint8] Eager solo lazy GDN aborted mid-round; discarded torn solo_gdn_lazy\n", .{});
+    };
 
     for (m.layers, 0..) |*l, li| {
         const layer_u32: u32 = @intCast(li);
@@ -8900,7 +9678,44 @@ pub fn trunkVerifyForward(
         const bp_att_0: u64 = if (bp_on) mtpProfNowNs() else 0;
         const attn_out = switch (l.attn) {
             .linear => |*gw| blk_lin: {
-                const ao = try gdnVerifyLayer(c, gw, &sc_ver, pre_a.mixed, a_rot_opt, pre_j_opt, cache_ops, cache, layer_u32, batch, seq_len, tree, is_linear, tree_table_arr, s, &cap_out.gdn_conv_inputs[gi], &cap_out.gdn_preworks[gi], &cap_out.gdn_ssm_zeros[gi], &cap_out.gdn_fb_ssms[gi], &cap_out.gdn_fb_convs[gi], &cap_out.gdn_final_ssms[gi], &cap_out.gdn_final_convs[gi]);
+                const ao = if (round_use_solo_lazy_gdn) blk_sl: {
+                    const lay_sl = &trunk_slot.solo_gdn_lazy.layers[gi];
+                    const sl_in: SoloLazyLayerInputs = .{
+                        .prev_ssm_state = lay_sl.ssm_state,
+                        .prev_ssm_sync = lay_sl.ssm_sync,
+                        .prev_pk = lay_sl.prev_pk,
+                        .prev_pv = lay_sl.prev_pv,
+                        .prev_pg = lay_sl.prev_pg,
+                        .prev_conv_in = lay_sl.prev_conv_in,
+                        .prev_path = trunk_slot.solo_gdn_lazy.prev_path_arr,
+                    };
+                    const ao_sl = try gdnVerifyLayerFromStates(
+                        c,
+                        gw,
+                        &sc_ver,
+                        pre_a.mixed,
+                        a_rot_opt,
+                        pre_j_opt,
+                        lay_sl.prev_conv_in,
+                        lay_sl.ssm_state,
+                        batch,
+                        seq_len,
+                        tree,
+                        is_linear,
+                        tree_table_arr,
+                        s,
+                        &cap_out.gdn_conv_inputs[gi],
+                        &cap_out.gdn_preworks[gi],
+                        &cap_out.gdn_fb_ssms[gi],
+                        &cap_out.gdn_fb_convs[gi],
+                        &cap_out.gdn_final_ssms[gi],
+                        &cap_out.gdn_final_convs[gi],
+                        sl_in,
+                        &cap_out.gdn_root_ssm_syncs[gi],
+                    );
+                    eager_solo_mutated = true;
+                    break :blk_sl ao_sl;
+                } else try gdnVerifyLayer(c, gw, &sc_ver, pre_a.mixed, a_rot_opt, pre_j_opt, cache_ops, cache, layer_u32, batch, seq_len, tree, is_linear, tree_table_arr, s, &cap_out.gdn_conv_inputs[gi], &cap_out.gdn_preworks[gi], &cap_out.gdn_ssm_zeros[gi], &cap_out.gdn_fb_ssms[gi], &cap_out.gdn_fb_convs[gi], &cap_out.gdn_final_ssms[gi], &cap_out.gdn_final_convs[gi]);
                 gi += 1;
                 if (bp_on) bp_gdn_ns += mtpProfNowNs() - bp_att_0;
                 break :blk_lin ao;
@@ -9015,6 +9830,12 @@ pub fn trunkVerifyForward(
             pre_ple_emb = try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len, s);
             if (bp_on) bp_ple_ns += mtpProfNowNs() - bp_ple_next_0;
         }
+    }
+
+    if (round_use_solo_lazy_gdn) {
+        cap_out.used_solo_lazy_gdn = true;
+        try advanceSoloLazyPostVerify(trunk_slot, cap_out);
+        eager_solo_mutated = false;
     }
 
     // Read final mixer (flushes any deferred layer-last write onto `h` before saving `stream_out = h`).
@@ -10199,7 +11020,57 @@ fn commitRoundWithEvalBatchOpts5(
 
     // Every linear layer below replaces slot GDN state via `set_state`; drop batched-state cache
     // entries keyed on the old ctx pointers first (group fill re-populates after all lanes commit).
-    if (!skip_gdn) {
+    const solo_lazy_commit = !skip_gdn and open.verify_cap.used_solo_lazy_gdn;
+    if (solo_lazy_commit) {
+        if (!trunk_slot.solo_gdn_lazy.active or
+            trunk_slot.solo_gdn_lazy.n_lin != open.verify_cap.n_lin or
+            L == 0 or L > tnx.qwen4.epilogue.SOLO_LAZY_MAX_TL)
+        {
+            return error.MissingVerifyCapture;
+        }
+        for (0..open.verify_cap.n_lin) |gi_chk| {
+            if (open.verify_cap.gdn_preworks[gi_chk].k.ctx == null or
+                open.verify_cap.gdn_preworks[gi_chk].v.ctx == null or
+                open.verify_cap.gdn_preworks[gi_chk].gb.ctx == null or
+                open.verify_cap.gdn_conv_inputs[gi_chk].ctx == null or
+                open.verify_cap.gdn_root_ssm_syncs[gi_chk].ctx == null)
+            {
+                return error.MissingVerifyCapture;
+            }
+        }
+        var next_path: [17]i32 = @splat(0);
+        next_path[0] = @intCast(L);
+        for (path, 0..) |node_i, pi| {
+            next_path[1 + pi] = node_i;
+        }
+        const next_path_arr = mlx.mlx_array_new_data(&next_path, &[_]c_int{17}, 1, .int32);
+        cmm.freeArr(&trunk_slot.solo_gdn_lazy.prev_path_arr);
+        trunk_slot.solo_gdn_lazy.prev_path = next_path;
+        trunk_slot.solo_gdn_lazy.prev_path_arr = next_path_arr;
+        trunk_slot.solo_gdn_lazy.has_pending = true;
+        for (0..open.verify_cap.n_lin) |gi_mv| {
+            const lay = &trunk_slot.solo_gdn_lazy.layers[gi_mv];
+            cmm.freeArr(&lay.prev_pk);
+            lay.prev_pk = open.verify_cap.gdn_preworks[gi_mv].k;
+            open.verify_cap.gdn_preworks[gi_mv].k = .{ .ctx = null };
+
+            cmm.freeArr(&lay.prev_pv);
+            lay.prev_pv = open.verify_cap.gdn_preworks[gi_mv].v;
+            open.verify_cap.gdn_preworks[gi_mv].v = .{ .ctx = null };
+
+            cmm.freeArr(&lay.prev_pg);
+            lay.prev_pg = open.verify_cap.gdn_preworks[gi_mv].gb;
+            open.verify_cap.gdn_preworks[gi_mv].gb = .{ .ctx = null };
+
+            cmm.freeArr(&lay.prev_conv_in);
+            lay.prev_conv_in = open.verify_cap.gdn_conv_inputs[gi_mv];
+            open.verify_cap.gdn_conv_inputs[gi_mv] = .{ .ctx = null };
+
+            cmm.freeArr(&lay.ssm_sync);
+            lay.ssm_sync = open.verify_cap.gdn_root_ssm_syncs[gi_mv];
+            open.verify_cap.gdn_root_ssm_syncs[gi_mv] = .{ .ctx = null };
+        }
+    } else if (!skip_gdn) {
         clearLazyGdnCommitForModel(@intFromPtr(m));
         if (trunk_slot.gdn_group_bound) {
             tombstoneSlotGdnBinding(trunk_slot);
@@ -10264,7 +11135,7 @@ fn commitRoundWithEvalBatchOpts5(
         const l_u32: u32 = @intCast(li);
         switch (l.attn) {
             .linear => {
-                if (skip_gdn) {
+                if (skip_gdn or solo_lazy_commit) {
                     gi += 1;
                     continue;
                 }
@@ -14332,6 +15203,11 @@ fn trunkVerifyForwardGroupWithIds(
         for (0..n_lanes) |k_w1| try m.gdn_scratch.flushW1HandleIfBound(cache_ops, caches[k_w1], s);
         const w1_ep_after = m.gdn_scratch.w1PersistEpoch();
         if (w1_ep_after != w1_ep_before) verify_repacked = true;
+    }
+    for (0..n_lanes) |k_sl| {
+        if (trunk_slots[k_sl].solo_gdn_lazy.active) {
+            try flushSoloLazyGdn(m, trunk_slots[k_sl], caches[k_sl], cache_ops, s);
+        }
     }
 
     var row_off: [max_group_lanes]c_int = @splat(0);
@@ -19631,6 +20507,11 @@ pub fn draftStepGroup(
     }
 
     for (mtp_slots) |ms| ms.clearOpenVerify();
+    for (0..n_lanes) |k_sl| {
+        if (trunk_slots[k_sl].solo_gdn_lazy.active) {
+            try flushSoloLazyGdn(m, trunk_slots[k_sl], fs[k_sl].caches.slice()[0], base_cops, m.s);
+        }
+    }
 
     const dw = &m.dflash2.?;
     const min_auto_w = minAutoWidthForGroup(m, mtp_slots, fs);
@@ -20754,6 +21635,11 @@ pub fn draftVerifyGroup(
             return error.InvalidVerifyGroup;
         }
         ms.clearOpenVerify();
+    }
+    for (0..n_lanes) |k_sl| {
+        if (trunk_slots[k_sl].solo_gdn_lazy.active) {
+            try flushSoloLazyGdn(m, trunk_slots[k_sl], fs[k_sl].caches.slice()[0], base_cops, m.s);
+        }
     }
 
     const planner_on = group_planner.isAutoPlannerEnabled();
@@ -28807,4 +29693,17 @@ test "mtp: Wave 28B-2 bpgInplaceGdnEnabled and persistGdnRepackDiv parsing, clam
         _ = setPersistGdnRepackDivOverrideForTest(8);
         try testing.expectEqual(@as(usize, 8), persistGdnRepackDiv());
     }
+}
+
+test "mtp: Wave 28C soloLazyGdnEnabled default OFF and override round-trip" {
+    const testing = std.testing;
+    const prev = setSoloLazyGdnOverrideForTest(0);
+    defer _ = setSoloLazyGdnOverrideForTest(prev);
+    if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_LAZY_GDN") == null) {
+        try testing.expect(!soloLazyGdnEnabled());
+    }
+    _ = setSoloLazyGdnOverrideForTest(2);
+    try testing.expect(soloLazyGdnEnabled());
+    _ = setSoloLazyGdnOverrideForTest(1);
+    try testing.expect(!soloLazyGdnEnabled());
 }

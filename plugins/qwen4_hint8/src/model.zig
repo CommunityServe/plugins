@@ -34,6 +34,42 @@ const Stream = cmm.Stream;
 
 var g_prefill_kv_pool_logged: std.atomic.Value(bool) = .init(false);
 
+pub const SoloLazyGdnLayer = struct {
+    ssm_state: Array = .{ .ctx = null }, // [1, hv, dv, dk] BF16, unaliased persistent row-contiguous buffer owned by slot
+    ssm_sync: Array = .{ .ctx = null }, // [1] u32 hazard fence token from prior round
+    prev_pk: Array = .{ .ctx = null }, // [1, 16, hk, dk] out_pt
+    prev_pv: Array = .{ .ctx = null }, // [1, 16, hv, dv] out_pt
+    prev_pg: Array = .{ .ctx = null }, // [1, 16, hv, 2] f32
+    prev_conv_in: Array = .{ .ctx = null }, // [1, 19, C] bf16
+
+    pub fn deinit(self: *SoloLazyGdnLayer) void {
+        cmm.freeArr(&self.ssm_state);
+        cmm.freeArr(&self.ssm_sync);
+        cmm.freeArr(&self.prev_pk);
+        cmm.freeArr(&self.prev_pv);
+        cmm.freeArr(&self.prev_pg);
+        cmm.freeArr(&self.prev_conv_in);
+    }
+};
+
+pub const SoloLazyGdnState = struct {
+    active: bool = false,
+    n_lin: usize = 0,
+    layers: []SoloLazyGdnLayer = &.{},
+    prev_path: [17]i32 = @splat(0),
+    prev_path_arr: Array = .{ .ctx = null },
+    has_pending: bool = false,
+    model_ptr: usize = 0,
+    cache_handle: abi.Handle = null,
+
+    pub fn deinit(self: *SoloLazyGdnState, allocator: std.mem.Allocator) void {
+        for (self.layers) |*lay| lay.deinit();
+        if (self.layers.len > 0) allocator.free(self.layers);
+        cmm.freeArr(&self.prev_path_arr);
+        self.* = .{};
+    }
+};
+
 pub const SlotState = struct {
     ple_state: ple.PleSlotState = .{},
     qsa_layers: []attn.QsaSlotLayer,
@@ -51,6 +87,8 @@ pub const SlotState = struct {
     /// Persistent tombstoned trunk KV+QSA pool membership (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`).
     kv_pool_bound: bool = false,
     kv_pool_epoch: u64 = 0,
+    /// Persistent solo B=1 lazy-commit in-place GDN state (`MLX_SERVE_QWEN4_SOLO_LAZY_GDN=1`).
+    solo_gdn_lazy: SoloLazyGdnState = .{},
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -70,6 +108,7 @@ pub const SlotState = struct {
         self.ple_group_gen = 0;
         self.kv_pool_bound = false;
         self.kv_pool_epoch +%= 1;
+        self.solo_gdn_lazy.deinit(self.allocator);
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();
@@ -376,6 +415,9 @@ pub fn forward(
     } else {
         if (slot.gdn_group_bound or slot.ple_group_bound) {
             try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
+        }
+        if (slot.solo_gdn_lazy.active) {
+            try mtp_mod.flushSoloLazyGdn(m, slot, cache, cache_ops, s);
         }
         if (mtp_slot) |ms| {
             if (ms.open_verify) |*prev| {
@@ -1455,6 +1497,9 @@ pub fn forwardBatched(
             if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 any_persist_bound = true;
             }
+            if (slots[bi].solo_gdn_lazy.active) {
+                try mtp_mod.flushSoloLazyGdn(m, slots[bi], caches[bi], cache_ops, s);
+            }
             if (mtp_slots[bi]) |ms| {
                 if (ms.dflash2_state) |*ds| {
                     m.df2_kv_pool.tombstoneSlot(dflash2_mod.Dflash2GroupKvPool.slotKey(ds));
@@ -1810,6 +1855,9 @@ pub fn forwardPrefillGroup(
         } else {
             if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 any_persist_bound = true;
+            }
+            if (slots[k].solo_gdn_lazy.active) {
+                try mtp_mod.flushSoloLazyGdn(m, slots[k], caches[k], cache_ops, s);
             }
             if (mtp_slots[k]) |ms| {
                 if (ms.open_verify) |*prev| {

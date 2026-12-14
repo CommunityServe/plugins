@@ -754,6 +754,7 @@ pub const ModelGraphCache = struct {
     map: std.AutoHashMapUnmanaged(SegmentKey, CachedSegment) = .{},
     batch_hits: std.AutoHashMapUnmanaged(u64, u32) = .{},
     batch_inplace_blocked: std.AutoHashMapUnmanaged(u64, void) = .{},
+    solo_inplace_blocked: std.AutoHashMapUnmanaged(u64, void) = .{},
 
     /// Returns true once `shape_key` has been observed at least `batchMinHits()` times,
     /// avoiding one-off capture storms on transient tail-drain batch sizes (`B=63..2`).
@@ -781,6 +782,18 @@ pub const ModelGraphCache = struct {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
         self.batch_inplace_blocked.put(std.heap.c_allocator, shape_key, {}) catch {};
+    }
+
+    pub fn isSoloInplaceBlocked(self: *ModelGraphCache, shape_key: u64) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.solo_inplace_blocked.contains(shape_key);
+    }
+
+    pub fn markSoloInplaceBlocked(self: *ModelGraphCache, shape_key: u64) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.solo_inplace_blocked.put(std.heap.c_allocator, shape_key, {}) catch {};
     }
 
     pub fn lookup(self: *ModelGraphCache, key: SegmentKey) LookupResult {
@@ -827,6 +840,7 @@ pub const ModelGraphCache = struct {
         self.map.deinit(std.heap.c_allocator);
         self.batch_hits.deinit(std.heap.c_allocator);
         self.batch_inplace_blocked.deinit(std.heap.c_allocator);
+        self.solo_inplace_blocked.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };
@@ -1361,6 +1375,12 @@ test "qwen4_hint8: precompiled_graph ModelGraphCache lifecycle and fingerprint e
 
     cache1.markUnsupported(key);
     try testing.expect(cache1.lookup(key) == .unsupported);
+
+    // Solo in-place GDN blocklist tracks blocked shape keys cleanly.
+    const solo_sk: u64 = 0x0008_0015;
+    try testing.expect(!cache1.isSoloInplaceBlocked(solo_sk));
+    cache1.markSoloInplaceBlocked(solo_sk);
+    try testing.expect(cache1.isSoloInplaceBlocked(solo_sk));
 
     // Same fingerprint returns same cache with existing entry.
     const cache1_again = try getOrCreateModelCache(@intFromPtr(&dummy_model), fp1);
