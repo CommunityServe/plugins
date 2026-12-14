@@ -20,6 +20,7 @@ const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
 const hc = @import("hc.zig");
 const splash_budget_mod = @import("splash_budget.zig");
+const precompiled_graph = @import("precompiled_graph.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -96,6 +97,10 @@ var g_splash_fork_logged: std.atomic.Value(bool) = .init(false);
 var g_splash_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_splash_budget: splash_budget_mod.VerifyBudget = .{};
 var g_splash_costs: splash_budget_mod.StepCosts = .{};
+var g_df2_pg_solo_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_df2_pg_solo_fallback_logged: std.atomic.Value(bool) = .init(false);
+var g_df2_pg_batch_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_df2_pg_batch_fallback_logged: std.atomic.Value(bool) = .init(false);
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -1187,6 +1192,7 @@ pub const Dflash2Weights = struct {
     }
 
     pub fn deinit(self: *Dflash2Weights) void {
+        precompiled_graph.freeForDflash2(self);
         self.fc.deinit();
         cmm.freeArr(&self.hidden_norm);
         cmm.freeArr(&self.norm);
@@ -3399,6 +3405,18 @@ pub const Dflash2State = struct {
         }
 
         const do_prof = df2ProfEnabled() and (self.ctx_len >= 1000) and (g_df2_prof_round.fetchAdd(1, .monotonic) == 49);
+        if (!do_prof and precompiled_graph.isDflash2Enabled() and precompiled_graph.isAvailable() and w.selector != null and !noSelectorEnabled()) {
+            if (try self.trySoloTreeCandidatesHostPrecompiled(w, anchor_token, embed_w, lm_head, q2_draft_head, suppress_mask, eff_drafts)) |pg_dc_val| {
+                var pg_dc = pg_dc_val;
+                defer pg_dc.deinit();
+                const eval_vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(eval_vec);
+                _ = mlx.mlx_vector_array_append_value(eval_vec, pg_dc.cands_flat);
+                _ = mlx.mlx_vector_array_append_value(eval_vec, pg_dc.probs);
+                try mlx.check(mlx.mlx_eval(eval_vec));
+                return try treeFromCandidates(anchor_token, pg_dc.cands_flat, pg_dc.probs, eff_drafts, pg_dc.k, target_w, max_children, stops);
+            }
+        }
         var l0_prof: Df2LayerProf = .{};
         var t_p: u64 = if (do_prof) df2NowNs() else 0;
         const t_tot0: u64 = t_p;
@@ -3547,6 +3565,562 @@ pub const Dflash2State = struct {
         return .{ .cands_flat = cands_flat, .probs = probs, .k = tk.k };
     }
 
+    const max_df2_pg_inputs: usize = 40;
+
+    inline fn ptrAddr(p: ?*anyopaque) usize {
+        return if (p) |non_null| @intFromPtr(non_null) else 0;
+    }
+
+    fn linearWeightCtx(lw: *const LinearWeight) usize {
+        return switch (lw.*) {
+            .bf16 => |a| ptrAddr(a.ctx),
+            .hint8 => |*hw| ptrAddr(hw.q.ctx),
+            .q4 => |*qw| ptrAddr(qw.w.ctx),
+        };
+    }
+
+    fn dflash2Fingerprint(w: *const Dflash2Weights) precompiled_graph.Dflash2Fingerprint {
+        return .{
+            .layers_ptr = @intFromPtr(w.layers.ptr),
+            .layers_len = w.layers.len,
+            .hidden_norm_ctx = w.hidden_norm.ctx,
+            .norm_ctx = w.norm.ctx,
+            .s_ctx = w.s.ctx,
+            .sel_pred_ctx = if (w.selector) |*sel| sel.predecessor_codebook.ctx else null,
+        };
+    }
+
+    const SoloDf2PgBuildCtx = struct {
+        w: *const Dflash2Weights,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        q_len: u32,
+        eff_drafts: usize,
+        splits: c_int,
+        is_causal: bool,
+        use_fused_conv_norm: bool,
+        use_fused_conv: bool,
+        use_fused_swiglu: bool,
+        use_nax_attn: bool,
+        has_sm: bool,
+        out_k: usize = 0,
+    };
+
+    fn buildSoloDf2Candidates(ctx: *SoloDf2PgBuildCtx, in_arrs: []const Array) anyerror![]Array {
+        const w = ctx.w;
+        const s = w.s;
+        const cfg = &w.config;
+        const n_layers = w.layers.len;
+        const q_len_c: c_int = @intCast(ctx.q_len);
+        const eff_drafts_c: c_int = @intCast(ctx.eff_drafts);
+        const hidden_c: c_int = @intCast(cfg.hidden_size);
+        const inter_c: c_int = @intCast(cfg.intermediate_size);
+
+        const ids_arr = in_arrs[0];
+        const anchor_id_arr = in_arrs[1];
+        const pos_arr = in_arrs[2];
+        const meta_arr = in_arrs[3];
+        const sm_opt: ?Array = if (ctx.has_sm) in_arrs[4 + n_layers] else null;
+
+        var x = blk_emb: {
+            var emb = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(emb);
+            try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, ids_arr, 0, s));
+            var emb3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(emb3);
+            try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, q_len_c, hidden_c }, 3, s));
+            break :blk_emb try toDtypeLike(emb3, w.hidden_norm, s);
+        };
+        defer cmm.freeArr(&x);
+
+        const fmeta_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
+        const hoisted_qkv_fmeta = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+        defer _ = mlx.mlx_array_free(hoisted_qkv_fmeta);
+
+        const st4_u = [_]c_int{ 1, 1, 1, 1 };
+        var pre_normed: Array = .{ .ctx = null };
+        defer cmm.freeArr(&pre_normed);
+
+        for (w.layers, 0..) |*lw, li| {
+            var normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&normed);
+            if (pre_normed.ctx != null) {
+                normed = pre_normed;
+                pre_normed = .{ .ctx = null };
+            } else {
+                normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+            }
+
+            var attn_prep: ?ConvPrep = if (lw.attention_conv) |*cv| blk_ap: {
+                if (ctx.use_fused_conv) {
+                    if (try convPrepareV2(cv, normed, cfg.conv_kernel_size, cfg.conv_group_size, s)) |cp| {
+                        break :blk_ap cp;
+                    }
+                }
+                break :blk_ap try convPrepare(cv, normed, cfg.conv_kernel_size, cfg.conv_group_size, s);
+            } else null;
+            defer if (attn_prep) |*cp| {
+                _ = mlx.mlx_array_free(cp.hidden);
+                _ = mlx.mlx_array_free(cp.finish_dyn);
+            };
+            const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
+
+            const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+            defer _ = mlx.mlx_array_free(qkv);
+
+            const qkv_heads = try dflashQkvNormRopeFusedWithMeta(
+                qkv,
+                lw.q_norm,
+                lw.k_norm,
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                pos_arr,
+                hoisted_qkv_fmeta,
+                cfg.rope_traditional,
+                s,
+            );
+            defer {
+                _ = mlx.mlx_array_free(qkv_heads.q);
+                _ = mlx.mlx_array_free(qkv_heads.k);
+                _ = mlx.mlx_array_free(qkv_heads.v);
+            }
+
+            const kv_in = in_arrs[4 + li];
+            const sh_u = mlx.getShape(kv_in);
+            var ctx_k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ctx_k);
+            try mlx.check(mlx.mlx_slice(&ctx_k, kv_in, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, sh_u[1], sh_u[2], sh_u[3] }, 4, &st4_u, 4, s));
+            var ctx_v = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ctx_v);
+            try mlx.check(mlx.mlx_slice(&ctx_v, kv_in, &[_]c_int{ 1, 0, 0, 0 }, 4, &[_]c_int{ 2, sh_u[1], sh_u[2], sh_u[3] }, 4, &st4_u, 4, s));
+
+            const use_nax_layer = ctx.use_nax_attn and mlx.mlx_array_dtype(qkv_heads.q) == .bfloat16;
+            const attn_flat = try dflashAttnWithMetaSplits(
+                qkv_heads.q,
+                qkv_heads.k,
+                qkv_heads.v,
+                ctx_k,
+                ctx_v,
+                meta_arr,
+                ctx.splits,
+                ctx.is_causal,
+                use_nax_layer,
+                s,
+            );
+            defer _ = mlx.mlx_array_free(attn_flat);
+
+            const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+            defer _ = mlx.mlx_array_free(o_out);
+
+            var ff_normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&ff_normed);
+            if (ctx.use_fused_conv_norm) {
+                const attn_fin = try applyFinishConvAddAndNorm(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    lw.post_attention_layernorm,
+                    cfg.rms_norm_eps,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = attn_fin.res;
+                ff_normed = attn_fin.normed;
+            } else {
+                const h_mid = try applyFinishConvAndAdd(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    o_out,
+                    if (attn_prep) |*cp| cp else null,
+                    x,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_mid;
+                ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+            }
+
+            var mlp_prep: ?ConvPrep = if (lw.mlp_conv) |*cv| blk_mp: {
+                if (ctx.use_fused_conv) {
+                    if (try convPrepareV2(cv, ff_normed, cfg.conv_kernel_size, cfg.conv_group_size, s)) |cp| {
+                        break :blk_mp cp;
+                    }
+                }
+                break :blk_mp try convPrepare(cv, ff_normed, cfg.conv_kernel_size, cfg.conv_group_size, s);
+            } else null;
+            defer if (mlp_prep) |*cp| {
+                _ = mlx.mlx_array_free(cp.hidden);
+                _ = mlx.mlx_array_free(cp.finish_dyn);
+            };
+            const mlp_in = if (mlp_prep) |*cp| cp.hidden else ff_normed;
+
+            const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+            defer _ = mlx.mlx_array_free(gu);
+            const act = if (ctx.use_fused_swiglu)
+                try dflashSwigluFused(gu, s)
+            else blk_sw: {
+                const gate = try sliceLastAxis(gu, 0, inter_c, s);
+                defer _ = mlx.mlx_array_free(gate);
+                const up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
+                defer _ = mlx.mlx_array_free(up);
+                break :blk_sw try swiglu(gate, up, s);
+            };
+            defer _ = mlx.mlx_array_free(act);
+            const down = try h8l.matmul(act, &lw.mlp_down, null, s);
+            defer _ = mlx.mlx_array_free(down);
+
+            if (ctx.use_fused_conv_norm) {
+                const next_norm_w = if (li + 1 < n_layers) w.layers[li + 1].input_layernorm else w.norm;
+                const mlp_fin = try applyFinishConvAddAndNorm(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    next_norm_w,
+                    cfg.rms_norm_eps,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = mlp_fin.res;
+                cmm.freeArr(&pre_normed);
+                pre_normed = mlp_fin.normed;
+            } else {
+                const h_next = try applyFinishConvAndAdd(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    down,
+                    if (mlp_prep) |*cp| cp else null,
+                    x,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                _ = mlx.mlx_array_free(x);
+                x = h_next;
+            }
+        }
+
+        var blk_hidden: Array = .{ .ctx = null };
+        defer cmm.freeArr(&blk_hidden);
+        if (pre_normed.ctx != null) {
+            blk_hidden = pre_normed;
+            pre_normed = .{ .ctx = null };
+        } else {
+            blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+        }
+
+        var draft_hidden = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(draft_hidden);
+        try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+        var dummy_topk_ns: u64 = 0;
+        var dummy_hp_ns: u64 = 0;
+        var dc = try candidatesFromHidden(
+            w,
+            draft_hidden,
+            ctx.lm_head,
+            ctx.q2_draft_head,
+            sm_opt,
+            ctx.eff_drafts,
+            .{ .lazy = anchor_id_arr },
+            null,
+            &dummy_topk_ns,
+            &dummy_hp_ns,
+            s,
+        );
+        errdefer dc.deinit();
+        ctx.out_k = dc.k;
+
+        const outs = try std.heap.c_allocator.alloc(Array, 2);
+        outs[0] = dc.cands_flat;
+        outs[1] = dc.probs;
+        return outs;
+    }
+
+    fn trySoloCandidatesPrecompiled(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        ids_arr: Array,
+        anchor_id_arr: Array,
+        pos_arr: Array,
+        meta_arr: Array,
+        splits: c_int,
+        q_len_in: u32,
+        eff_ctx_len: usize,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !?DraftCandidates {
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        const s = w.s;
+        if (!mlx.streamIsGpu(s) or w.selector == null or noSelectorEnabled()) return null;
+        const cfg = &w.config;
+        if (eff_drafts == 0 or eff_ctx_len == 0 or splits <= 0 or splits > std.math.maxInt(u16)) return null;
+        const is_causal = causalEnabled(cfg.is_causal);
+        const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+        if (q_len_in != q_len or q_len > std.math.maxInt(u16) or eff_drafts > std.math.maxInt(u16)) return null;
+
+        const use_fused_conv_norm = fusedConvNormEnabled();
+        const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
+        const use_fused_qkv_rope = fusedQkvRopeEnabled() and cfg.head_dim % 2 == 0;
+        const use_fused_swiglu = fusedSwigluEnabled();
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        const use_fused_attn = fusedAttnSupportedForQ(w, q_len, s);
+        if (!use_fused_attn or !use_fused_qkv_rope) return null;
+
+        const n_layers = w.layers.len;
+        if (n_layers == 0 or n_layers > Dflash2GroupKvPool.max_pool_layers or self.layers.len != n_layers) return null;
+        if (self.cap == 0 or self.cap > std.math.maxInt(u32)) return null;
+
+        if (ids_arr.ctx == null or anchor_id_arr.ctx == null or pos_arr.ctx == null or meta_arr.ctx == null) return null;
+        const ids_sh = mlx.getShape(ids_arr);
+        if (ids_sh.len != 1 or ids_sh[0] != @as(c_int, @intCast(q_len))) return null;
+        const aid_sh = mlx.getShape(anchor_id_arr);
+        if (aid_sh.len != 1 or aid_sh[0] != 1 or mlx.mlx_array_dtype(anchor_id_arr) != .int32) return null;
+        const pos_sh = mlx.getShape(pos_arr);
+        if (pos_sh.len != 1 or pos_sh[0] != 1 or mlx.mlx_array_dtype(pos_arr) != .int32) return null;
+        const meta_sh = mlx.getShape(meta_arr);
+        if (meta_sh.len != 1 or meta_sh[0] != 5 or mlx.mlx_array_dtype(meta_arr) != .int32) return null;
+
+        const kv_h_c: c_int = @intCast(cfg.num_key_value_heads);
+        const hd_c: c_int = @intCast(cfg.head_dim);
+        const cap_c: c_int = @intCast(self.cap);
+        var kv_dt_u8: u8 = 0;
+        for (0..n_layers) |li| {
+            if (w.layers[li].q_norm.ctx == null or w.layers[li].k_norm.ctx == null) return null;
+            const kvb = self.layers[li].kv_buf;
+            if (kvb.ctx == null) return null;
+            const ksh = mlx.getShape(kvb);
+            if (ksh.len != 4 or ksh[0] != 2 or ksh[1] != kv_h_c or ksh[2] != cap_c or ksh[3] != hd_c) return null;
+            const cur_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(kvb)));
+            if (li == 0) kv_dt_u8 = cur_dt else if (cur_dt != kv_dt_u8) return null;
+        }
+
+        const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
+        const has_sm = sm_opt != null;
+        var sm_dt_u8: u8 = 0;
+        var sm_nd_u8: u8 = 0;
+        var sm_dim0_u32: u32 = 0;
+        if (sm_opt) |sm| {
+            sm_dt_u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(sm)));
+            sm_nd_u8 = @intCast(mlx.mlx_array_ndim(sm));
+            if (sm_nd_u8 != 1) return null;
+            const d0 = mlx.getShape(sm)[0];
+            if (d0 < 0) return null;
+            sm_dim0_u32 = @intCast(d0);
+        }
+
+        var inputs: [max_df2_pg_inputs]Array = @splat(.{ .ctx = null });
+        inputs[0] = ids_arr;
+        inputs[1] = anchor_id_arr;
+        inputs[2] = pos_arr;
+        inputs[3] = meta_arr;
+        for (0..n_layers) |li| inputs[4 + li] = self.layers[li].kv_buf;
+        var n_in: usize = 4 + n_layers;
+        if (sm_opt) |sm| {
+            inputs[n_in] = sm;
+            n_in += 1;
+        }
+
+        const eff_top_k: u32 = @min(cfg.selector_top_k, cfg.vocab_size);
+        if (eff_top_k > std.math.maxInt(u16)) return null;
+        const q2_active = q2HeadEnabled() and q2_draft_head != null and cfg.output_multiplier == 1.0 and cfg.logit_softcap == 0.0 and eff_top_k > 0 and eff_top_k <= 32;
+        const early_kick_ops = precompiled_graph.earlyKickOps();
+        const tile_mode_u32: u32 = @as(u32, h8l.smallMBlockTileMode() & 0xF);
+
+        var flags_a: u32 = 0;
+        if (is_causal) flags_a |= (1 << 0);
+        if (use_fused_conv_norm) flags_a |= (1 << 1);
+        if (use_fused_conv) flags_a |= (1 << 2);
+        flags_a |= (1 << 3); // use_fused_qkv_rope
+        if (use_fused_swiglu) flags_a |= (1 << 4);
+        if (use_nax_attn) flags_a |= (1 << 5);
+        if (q2_active) flags_a |= (1 << 6);
+        if (trueMassEnabled()) flags_a |= (1 << 7);
+        if (has_sm) flags_a |= (1 << 8);
+        if (cmm.inMultiStreamGroup()) flags_a |= (1 << 9);
+        if (tnx.hint8_decode.q2WideNaxEnabled()) flags_a |= (1 << 10);
+        if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
+        if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
+        flags_a |= (tile_mode_u32 << 16);
+        flags_a |= (@as(u32, @intCast(n_layers)) << 20);
+
+        const ids_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr)));
+        const flags_b: u32 = (@as(u32, ids_dt_u8)) |
+            (@as(u32, kv_dt_u8) << 6) |
+            (@as(u32, sm_dt_u8) << 12) |
+            (@as(u32, sm_nd_u8 & 0xF) << 18);
+
+        const key: precompiled_graph.Dflash2Key = .{
+            .embed_ctx = ptrAddr(embed_w.ctx),
+            .lm_head_ctx = linearWeightCtx(lm_head),
+            .q2_ctx = if (q2_draft_head) |q2| ptrAddr(q2.q.ctx) else 0,
+            .flags_a = flags_a,
+            .flags_b = flags_b,
+            .cap = @intCast(self.cap),
+            .sm_dim0 = sm_dim0_u32,
+            .pool_cap = 0,
+            .batch = 1,
+            .q_len = @intCast(q_len),
+            .eff_drafts = @intCast(eff_drafts),
+            .splits = @intCast(splits),
+            .top_k = @intCast(eff_top_k),
+            .early_kick = @intCast(@max(early_kick_ops, 0)),
+            .kind = 0,
+        };
+
+        const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
+        const cached: precompiled_graph.Dflash2CachedEntry = switch (df2_cache.lookup(key)) {
+            .unsupported => return null,
+            .hit => |entry| entry,
+            .miss => blk_compile: {
+                precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+                var bctx: SoloDf2PgBuildCtx = .{
+                    .w = w,
+                    .embed_w = embed_w,
+                    .lm_head = lm_head,
+                    .q2_draft_head = q2_draft_head,
+                    .q_len = q_len,
+                    .eff_drafts = eff_drafts,
+                    .splits = splits,
+                    .is_causal = is_causal,
+                    .use_fused_conv_norm = use_fused_conv_norm,
+                    .use_fused_conv = use_fused_conv,
+                    .use_fused_swiglu = use_fused_swiglu,
+                    .use_nax_attn = use_nax_attn,
+                    .has_sm = has_sm,
+                };
+                const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
+                var compiled_g = precompiled_graph.compile(
+                    SoloDf2PgBuildCtx,
+                    &bctx,
+                    buildSoloDf2Candidates,
+                    inputs[0..n_in],
+                    s,
+                    early_kick_ops,
+                ) catch |err| {
+                    df2_cache.markUnsupported(key);
+                    if (!g_df2_pg_solo_fallback_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] PrecompiledGraph DFlash2 solo fallback to eager (Q={d}, splits={d}): {s}\n", .{
+                            q_len, splits, @errorName(err),
+                        });
+                    }
+                    return null;
+                };
+                if (precompiled_graph.logEnabled()) {
+                    const cap_ns = precompiled_graph.monoNs() - t_cap0;
+                    const st = compiled_g.stats() catch precompiled_graph.Stats{};
+                    precompiled_graph.logDflash2CaptureStats("solo", 1, @intCast(q_len), @intCast(splits), st, cap_ns);
+                }
+                const put_entry = df2_cache.putCompiled(key, compiled_g, @intCast(n_in), 2, @intCast(bctx.out_k)) catch |err| {
+                    compiled_g.deinit();
+                    return err;
+                };
+                break :blk_compile put_entry;
+            },
+        };
+
+        if (!g_df2_pg_solo_engaged_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 solo draft (Q={d}, eff_drafts={d}, cap={d}, splits={d})\n", .{
+                q_len, eff_drafts, self.cap, splits,
+            });
+        }
+
+        precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+        var out_buf: [2]Array = @splat(.{ .ctx = null });
+        const n_out = try cached.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
+        defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+        if (n_out != 2) return error.PrecompiledGraphOutputMismatch;
+
+        const cands_flat = out_buf[0];
+        out_buf[0] = .{ .ctx = null };
+        const probs = out_buf[1];
+        out_buf[1] = .{ .ctx = null };
+        return .{ .cands_flat = cands_flat, .probs = probs, .k = @intCast(cached.top_k) };
+    }
+
+    fn trySoloTreeCandidatesHostPrecompiled(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_token: u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !?DraftCandidates {
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        const cfg = &w.config;
+        const is_causal = causalEnabled(cfg.is_causal);
+        const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+        const bs: usize = @intCast(q_len);
+        if (bs == 0 or bs > max_block_size or self.cap == 0) return null;
+        const anchor_pos = self.absLen();
+        const skip: usize = if (self.ctx_len > 0)
+            @min(self.ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| self.base_pos)
+        else
+            0;
+        const eff_ctx_len = self.ctx_len - skip;
+        if (eff_ctx_len == 0) return null;
+
+        var blk_ids: [max_block_size]i32 = undefined;
+        blk_ids[0] = @intCast(anchor_token);
+        for (1..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+        const ids_arr = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{@intCast(q_len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(ids_arr);
+
+        const aid_i32: i32 = @intCast(anchor_token);
+        const anchor_id_arr = mlx.mlx_array_new_data(&aid_i32, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(anchor_id_arr);
+
+        const pos_i32: i32 = @intCast(anchor_pos);
+        const pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pos_arr);
+
+        const ctx_start: usize = (self.head + skip) % self.cap;
+        const hoisted_attn = computeAttnSplitsAndMeta(
+            ctx_start,
+            eff_ctx_len,
+            @intCast(self.cap),
+            @intCast(q_len),
+            @intCast(cfg.num_key_value_heads),
+            cfg.sliding_window,
+            attnSplitsCfg(),
+        );
+        defer if (hoisted_attn.meta_arr.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_attn.meta_arr);
+        };
+
+        return self.trySoloCandidatesPrecompiled(
+            w,
+            ids_arr,
+            anchor_id_arr,
+            pos_arr,
+            hoisted_attn.meta_arr,
+            hoisted_attn.splits,
+            q_len,
+            eff_ctx_len,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+        );
+    }
+
     /// The overlap's queued draft (`draft_overlap.zig`): the block forward and the selector inputs for the next round,
     /// from `lazy`'s arrays. Nothing is evaluated.
     pub fn draftCandidatesLazy(
@@ -3559,6 +4133,23 @@ pub const Dflash2State = struct {
         suppress_mask: ?Array,
         eff_drafts: usize,
     ) !DraftCandidates {
+        if (try self.trySoloCandidatesPrecompiled(
+            w,
+            lazy.ids,
+            lazy.anchor_id,
+            lazy.pos,
+            lazy.meta,
+            lazy.splits,
+            lazy.q_len,
+            lazy.eff_ctx_len,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+        )) |pg_dc| {
+            return pg_dc;
+        }
         const draft_hidden = try self.forwardDraftHiddenAt(w, .{ .lazy = lazy }, embed_w, eff_drafts, null, w.s);
         defer _ = mlx.mlx_array_free(draft_hidden);
         var topk_ns: u64 = 0;
@@ -4552,6 +5143,791 @@ pub const Dflash2State = struct {
         return !viterbiEnabled() and fusedSelEnabled();
     }
 
+    const BatchDf2PgBuildCtx = struct {
+        w: *const Dflash2Weights,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        b_cnt: usize,
+        q_len: u32,
+        eff_drafts: usize,
+        splits: c_int,
+        is_causal: bool,
+        use_fused_conv_norm: bool,
+        use_fused_conv: bool,
+        use_fused_swiglu: bool,
+        use_nax_attn: bool,
+        no_selector: bool,
+        is_fork: bool,
+        has_sm: bool,
+    };
+
+    fn buildBatchDf2Pooled(ctx: *BatchDf2PgBuildCtx, in_arrs: []const Array) anyerror![]Array {
+        const w = ctx.w;
+        const s = w.s;
+        const cfg = &w.config;
+        const n_layers = w.layers.len;
+        const b_cnt = ctx.b_cnt;
+        const b_c: c_int = @intCast(b_cnt);
+        const q_len_c: c_int = @intCast(ctx.q_len);
+        const eff_drafts_c: c_int = @intCast(ctx.eff_drafts);
+        const tot_q_c: c_int = b_c * q_len_c;
+        const hidden_c: c_int = @intCast(cfg.hidden_size);
+        const inter_c: c_int = @intCast(cfg.intermediate_size);
+        const st3 = [_]c_int{ 1, 1, 1 };
+
+        const blk_ids_arr = in_arrs[0];
+        const batch_qkv_pos_arr = in_arrs[1];
+        const pool_meta_arr = in_arrs[2];
+        var next_idx: usize = 3 + 2 * n_layers;
+        const aid_arr: Array = if (!ctx.no_selector) blk_a: {
+            const a = in_arrs[next_idx];
+            next_idx += 1;
+            break :blk_a a;
+        } else .{ .ctx = null };
+        const off_arr: Array = if (ctx.is_fork) blk_o: {
+            const a = in_arrs[next_idx];
+            next_idx += 1;
+            break :blk_o a;
+        } else .{ .ctx = null };
+        const af_arr: Array = if (ctx.is_fork) blk_af: {
+            const a = in_arrs[next_idx];
+            next_idx += 1;
+            break :blk_af a;
+        } else .{ .ctx = null };
+        const eps_arr: Array = if (ctx.is_fork) blk_e: {
+            const a = in_arrs[next_idx];
+            next_idx += 1;
+            break :blk_e a;
+        } else .{ .ctx = null };
+        const sm_opt: ?Array = if (ctx.has_sm) in_arrs[next_idx] else null;
+
+        const draft_hidden = blk_fwd: {
+            const prev_ms_grp = cmm.setMultiStreamGroup(b_cnt >= 2);
+            defer _ = cmm.setMultiStreamGroup(prev_ms_grp);
+
+            var x = blk_emb: {
+                var emb = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(emb);
+                try mlx.check(mlx.mlx_take_axis(&emb, ctx.embed_w, blk_ids_arr, 0, s));
+                var emb3 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(emb3);
+                try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
+                break :blk_emb try toDtypeLike(emb3, w.hidden_norm, s);
+            };
+            defer cmm.freeArr(&x);
+
+            const fmeta_vals = [_]f32{ cfg.rms_norm_eps, @floatCast(@log(@as(f64, cfg.rope_theta))) };
+            const hoisted_qkv_fmeta = mlx.mlx_array_new_data(&fmeta_vals, &[_]c_int{2}, 1, .float32);
+            defer _ = mlx.mlx_array_free(hoisted_qkv_fmeta);
+
+            var pre_normed: Array = .{ .ctx = null };
+            defer cmm.freeArr(&pre_normed);
+
+            for (w.layers, 0..) |*lw, li| {
+                var normed: Array = .{ .ctx = null };
+                defer cmm.freeArr(&normed);
+                if (pre_normed.ctx != null) {
+                    normed = pre_normed;
+                    pre_normed = .{ .ctx = null };
+                } else {
+                    normed = try cmm.rmsNorm(x, lw.input_layernorm, cfg.rms_norm_eps, s);
+                }
+
+                var attn_prep = try applyConvPrepBatch(
+                    if (lw.attention_conv) |*cv| cv else null,
+                    normed,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                defer if (attn_prep) |*cp| {
+                    _ = mlx.mlx_array_free(cp.hidden);
+                    _ = mlx.mlx_array_free(cp.finish_dyn);
+                };
+                const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
+
+                const qkv = try h8l.matmul(attn_in, &lw.qkv_proj, null, s);
+                defer _ = mlx.mlx_array_free(qkv);
+
+                const qkv_heads = try dflashQkvNormRopeBatchWithMeta(
+                    qkv,
+                    lw.q_norm,
+                    lw.k_norm,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    batch_qkv_pos_arr,
+                    hoisted_qkv_fmeta,
+                    b_c,
+                    q_len_c,
+                    cfg.rope_traditional,
+                    s,
+                );
+                defer {
+                    _ = mlx.mlx_array_free(qkv_heads.q);
+                    _ = mlx.mlx_array_free(qkv_heads.k);
+                    _ = mlx.mlx_array_free(qkv_heads.v);
+                }
+
+                const use_nax_layer = ctx.use_nax_attn and mlx.mlx_array_dtype(qkv_heads.q) == .bfloat16;
+                const attn_flat = try dflashAttnBatchPoolWithMetaArr(
+                    qkv_heads.q,
+                    qkv_heads.k,
+                    qkv_heads.v,
+                    in_arrs[3 + li],
+                    in_arrs[3 + n_layers + li],
+                    pool_meta_arr,
+                    ctx.splits,
+                    ctx.is_causal,
+                    use_nax_layer,
+                    s,
+                );
+                defer _ = mlx.mlx_array_free(attn_flat);
+
+                const o_out = try h8l.matmul(attn_flat, &lw.o_proj, null, s);
+                defer _ = mlx.mlx_array_free(o_out);
+
+                var ff_normed: Array = .{ .ctx = null };
+                defer cmm.freeArr(&ff_normed);
+                if (ctx.use_fused_conv_norm) {
+                    const attn_fin = try applyFinishConvAddAndNormBatch(
+                        if (lw.attention_conv) |*cv| cv else null,
+                        o_out,
+                        if (attn_prep) |*cp| cp else null,
+                        x,
+                        lw.post_attention_layernorm,
+                        cfg.rms_norm_eps,
+                        q_len_c,
+                        b_cnt,
+                        cfg.conv_kernel_size,
+                        cfg.conv_group_size,
+                        ctx.use_fused_conv,
+                        s,
+                    );
+                    _ = mlx.mlx_array_free(x);
+                    x = attn_fin.res;
+                    ff_normed = attn_fin.normed;
+                } else {
+                    const h_mid = try applyFinishConvAndAddBatch(
+                        if (lw.attention_conv) |*cv| cv else null,
+                        o_out,
+                        if (attn_prep) |*cp| cp else null,
+                        x,
+                        q_len_c,
+                        b_cnt,
+                        cfg.conv_kernel_size,
+                        cfg.conv_group_size,
+                        ctx.use_fused_conv,
+                        s,
+                    );
+                    _ = mlx.mlx_array_free(x);
+                    x = h_mid;
+                    ff_normed = try cmm.rmsNorm(x, lw.post_attention_layernorm, cfg.rms_norm_eps, s);
+                }
+
+                var mlp_prep = try applyConvPrepBatch(
+                    if (lw.mlp_conv) |*cv| cv else null,
+                    ff_normed,
+                    q_len_c,
+                    b_cnt,
+                    cfg.conv_kernel_size,
+                    cfg.conv_group_size,
+                    ctx.use_fused_conv,
+                    s,
+                );
+                defer if (mlp_prep) |*cp| {
+                    _ = mlx.mlx_array_free(cp.hidden);
+                    _ = mlx.mlx_array_free(cp.finish_dyn);
+                };
+                const mlp_in = if (mlp_prep) |*cp| cp.hidden else ff_normed;
+
+                const nax_dn_cfg = if (naxSwigluEnabled() and mlx.streamIsGpu(s) and tnx.nax() and
+                    tot_q_c > tnx.hint8_gemv.max_m and
+                    lw.gate_up_proj == .hint8 and lw.mlp_down == .hint8 and
+                    lw.gate_up_proj.hint8.fmt.scale == .block and lw.gate_up_proj.hint8.fmt.h == 256 and lw.gate_up_proj.hint8.fmt.b == 256 and
+                    lw.mlp_down.hint8.fmt.scale == .block and lw.mlp_down.hint8.fmt.h == 256 and lw.mlp_down.hint8.fmt.b == 256 and
+                    lw.gate_up_proj.hint8.cols == @as(u32, @intCast(hidden_c)) and
+                    lw.gate_up_proj.hint8.rows == @as(u32, @intCast(2 * inter_c)) and
+                    lw.mlp_down.hint8.cols == @as(u32, @intCast(inter_c)) and
+                    lw.mlp_down.hint8.rows == @as(u32, @intCast(hidden_c)) and
+                    @rem(hidden_c, 256) == 0 and @rem(inter_c, 256) == 0)
+                blk_dn_cfg: {
+                    const tile_mode_df = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+                    const dn_n: c_int = @intCast(lw.mlp_down.hint8.rows);
+                    const dn_k: c_int = @intCast(lw.mlp_down.hint8.cols);
+                    break :blk_dn_cfg (if (tile_mode_df > 0)
+                        tnx.tune.qwen4SmallMBlockConfig(tile_mode_df, lw.mlp_down.hint8.fmt, tot_q_c, dn_n, dn_k)
+                    else
+                        null) orelse tnx.blockConfigFor(lw.mlp_down.hint8.fmt, tot_q_c, dn_n, dn_k);
+                } else null;
+
+                const down = if (nax_dn_cfg) |blk_cfg| blk_nax_mlp: {
+                    const gu_hw = &lw.gate_up_proj.hint8;
+                    const dn_hw = &lw.mlp_down.hint8;
+                    if (!g_nax_swiglu_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] DFlash2 engaged NAX fused SwiGLU+H256+quant MLP epilogue (M={d}, K={d}, I={d})\n", .{ tot_q_c, hidden_c, inter_c });
+                    }
+                    var mlp_2d = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(mlp_2d);
+                    try mlx.check(mlx.mlx_reshape(&mlp_2d, mlp_in, &[_]c_int{ tot_q_c, hidden_c }, 2, s));
+                    var mlp_2d_c = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(mlp_2d_c);
+                    try mlx.check(mlx.mlx_contiguous(&mlp_2d_c, mlp_2d, false, s));
+                    var qx_mlp = try tnx.quantizeI8(mlp_2d_c, gu_hw.fmt, .x, s);
+                    defer qx_mlp.deinit();
+                    var q_act = try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx_mlp.q, gu_hw.q, qx_mlp.s, gu_hw.s, s);
+                    defer q_act.deinit();
+                    const dn_2d = try tnx.gemmI8Block(q_act.q, dn_hw.q, q_act.s, dn_hw.s, blk_cfg, mlx.mlx_array_dtype(x), s);
+                    defer _ = mlx.mlx_array_free(dn_2d);
+                    var dn_3d = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(dn_3d);
+                    try mlx.check(mlx.mlx_reshape(&dn_3d, dn_2d, &[_]c_int{ 1, tot_q_c, hidden_c }, 3, s));
+                    break :blk_nax_mlp dn_3d;
+                } else blk_std_mlp: {
+                    const gu = try h8l.matmul(mlp_in, &lw.gate_up_proj, null, s);
+                    defer _ = mlx.mlx_array_free(gu);
+                    const act = if (ctx.use_fused_swiglu)
+                        try dflashSwigluFused(gu, s)
+                    else blk_sw: {
+                        const gate = try sliceLastAxis(gu, 0, inter_c, s);
+                        defer _ = mlx.mlx_array_free(gate);
+                        const up = try sliceLastAxis(gu, inter_c, 2 * inter_c, s);
+                        defer _ = mlx.mlx_array_free(up);
+                        break :blk_sw try swiglu(gate, up, s);
+                    };
+                    defer _ = mlx.mlx_array_free(act);
+                    break :blk_std_mlp try h8l.matmul(act, &lw.mlp_down, null, s);
+                };
+                defer _ = mlx.mlx_array_free(down);
+
+                if (ctx.use_fused_conv_norm) {
+                    const next_norm_w = if (li + 1 < n_layers) w.layers[li + 1].input_layernorm else w.norm;
+                    const mlp_fin = try applyFinishConvAddAndNormBatch(
+                        if (lw.mlp_conv) |*cv| cv else null,
+                        down,
+                        if (mlp_prep) |*cp| cp else null,
+                        x,
+                        next_norm_w,
+                        cfg.rms_norm_eps,
+                        q_len_c,
+                        b_cnt,
+                        cfg.conv_kernel_size,
+                        cfg.conv_group_size,
+                        ctx.use_fused_conv,
+                        s,
+                    );
+                    _ = mlx.mlx_array_free(x);
+                    x = mlp_fin.res;
+                    cmm.freeArr(&pre_normed);
+                    pre_normed = mlp_fin.normed;
+                } else {
+                    const h_next = try applyFinishConvAndAddBatch(
+                        if (lw.mlp_conv) |*cv| cv else null,
+                        down,
+                        if (mlp_prep) |*cp| cp else null,
+                        x,
+                        q_len_c,
+                        b_cnt,
+                        cfg.conv_kernel_size,
+                        cfg.conv_group_size,
+                        ctx.use_fused_conv,
+                        s,
+                    );
+                    _ = mlx.mlx_array_free(x);
+                    x = h_next;
+                }
+            }
+
+            var blk_hidden: Array = .{ .ctx = null };
+            defer cmm.freeArr(&blk_hidden);
+            if (pre_normed.ctx != null) {
+                blk_hidden = pre_normed;
+                pre_normed = .{ .ctx = null };
+            } else {
+                blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
+            }
+            var blk_bqh = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(blk_bqh);
+            try mlx.check(mlx.mlx_reshape(&blk_bqh, blk_hidden, &[_]c_int{ b_c, q_len_c, hidden_c }, 3, s));
+            var draft_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(draft_b);
+            try mlx.check(mlx.mlx_slice(&draft_b, blk_bqh, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ b_c, 1 + eff_drafts_c, hidden_c }, 3, &st3, 3, s));
+            var dh_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(dh_out);
+            try mlx.check(mlx.mlx_reshape(&dh_out, draft_b, &[_]c_int{ 1, b_c * eff_drafts_c, hidden_c }, 3, s));
+            break :blk_fwd dh_out;
+        };
+        defer _ = mlx.mlx_array_free(draft_hidden);
+
+        if (ctx.is_fork) {
+            const sel = &w.selector.?;
+            const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+            defer _ = mlx.mlx_array_free(hp_all);
+            const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
+            defer {
+                _ = mlx.mlx_array_free(tk.ids);
+                _ = mlx.mlx_array_free(tk.logprobs);
+            }
+            if (!g_splash_fork_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged DFlash2 GPU margin fork selector (B={d}, K={d}, eps={d:.4})\n", .{ b_cnt, tk.k, splashForkEps() });
+            }
+            var fres = try greedySelectForkFusedBatchArr(
+                tk.ids,
+                tk.logprobs,
+                hp_all,
+                sel.predecessor_codebook,
+                sel.successor_codebook,
+                aid_arr,
+                off_arr,
+                af_arr,
+                eps_arr,
+                b_cnt,
+                tk.k,
+                s,
+            );
+            errdefer fres.deinit();
+            const outs = try std.heap.c_allocator.alloc(Array, 4);
+            outs[0] = fres.picks;
+            outs[1] = fres.modes;
+            outs[2] = fres.anc_all;
+            outs[3] = fres.pos_all;
+            return outs;
+        }
+
+        if (ctx.no_selector) {
+            const picks_flat = try greedyDraftNoSelectorBatch(draft_hidden, cfg.vocab_size, ctx.lm_head, ctx.q2_draft_head, sm_opt, s);
+            defer _ = mlx.mlx_array_free(picks_flat);
+            var picks_2d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(picks_2d);
+            try mlx.check(mlx.mlx_reshape(&picks_2d, picks_flat, &[_]c_int{ b_c, eff_drafts_c }, 2, s));
+            const outs = try std.heap.c_allocator.alloc(Array, 1);
+            outs[0] = picks_2d;
+            return outs;
+        }
+
+        const sel = &w.selector.?;
+        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer _ = mlx.mlx_array_free(hp_all);
+        const tk = try extractDraftTopKBatch(cfg, draft_hidden, ctx.lm_head, ctx.q2_draft_head, sm_opt, ctx.eff_drafts, s);
+        defer {
+            _ = mlx.mlx_array_free(tk.ids);
+            _ = mlx.mlx_array_free(tk.logprobs);
+        }
+        const picks_bat = try greedySelectFusedBatchArr(
+            tk.ids,
+            tk.logprobs,
+            hp_all,
+            sel.predecessor_codebook,
+            sel.successor_codebook,
+            aid_arr,
+            b_cnt,
+            ctx.eff_drafts,
+            tk.k,
+            s,
+        );
+        errdefer _ = mlx.mlx_array_free(picks_bat);
+        const outs = try std.heap.c_allocator.alloc(Array, 1);
+        outs[0] = picks_bat;
+        return outs;
+    }
+
+    fn runBatchPooledPrecompiled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        offsets_opt: ?[]const c_int,
+        allow_fork_opt: ?[]const i32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+        is_fork: bool,
+        out_buf: []Array,
+    ) !?usize {
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        const s = w.s;
+        const b_cnt = states.len;
+        if (!mlx.streamIsGpu(s) or b_cnt < 2 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt) return null;
+        if (eff_drafts == 0 or eff_drafts > std.math.maxInt(u16)) return null;
+        const expected_outs: usize = if (is_fork) 4 else 1;
+        if (out_buf.len < expected_outs) return null;
+
+        const cfg = &w.config;
+        const n_layers = w.layers.len;
+        if (n_layers == 0 or n_layers > Dflash2GroupKvPool.max_pool_layers) return null;
+
+        const no_selector = (w.selector == null or noSelectorEnabled());
+        if (is_fork) {
+            if (eff_drafts != 3 or no_selector or offsets_opt == null or allow_fork_opt == null) return null;
+            if (offsets_opt.?.len != b_cnt or allow_fork_opt.?.len != b_cnt) return null;
+        }
+
+        const is_causal = causalEnabled(cfg.is_causal);
+        const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+        if (q_len == 0 or q_len > std.math.maxInt(u16)) return null;
+        const bs: usize = @intCast(q_len);
+        const q_len_c: c_int = @intCast(q_len);
+        const b_c: c_int = @intCast(b_cnt);
+        const tot_q_c: c_int = b_c * q_len_c;
+
+        const use_fused_conv_norm = fusedConvNormEnabled();
+        const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
+        const use_fused_swiglu = fusedSwigluEnabled();
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        for (w.layers) |*lw_chk| {
+            if (lw_chk.q_norm.ctx == null or lw_chk.k_norm.ctx == null) return null;
+        }
+        const batch_attn_geom_ok =
+            cfg.head_dim % 8 == 0 and
+            cfg.head_dim % 2 == 0 and
+            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8 and
+            ((use_nax_attn and q_len <= 16) or q_len <= 8);
+        if (!batch_attn_geom_ok) return null;
+
+        const out_dt_p = mlx.mlx_array_dtype(w.hidden_norm);
+        try pool.ensureCapacity(n_layers, b_cnt, @intCast(cfg.num_key_value_heads), @intCast(cfg.sliding_window), @intCast(cfg.head_dim), out_dt_p, s);
+        var pool_rows: [max_dflash_batch]i32 = @splat(-1);
+        var pool_heads: [max_dflash_batch]usize = @splat(0);
+        for (0..b_cnt) |bi| {
+            const st = states[bi];
+            const row_idx = try pool.ensureSlotBound(st, s);
+            pool_rows[bi] = @intCast(row_idx);
+            pool_heads[bi] = pool.slots[row_idx].head;
+        }
+        if (pool.n_layers != n_layers or pool.cap == 0 or pool.cap > std.math.maxInt(u16) or pool.ring_cap == 0 or pool.ring_cap > std.math.maxInt(u32)) return null;
+        for (0..n_layers) |li| {
+            if (pool.kv[li].ctx == null or pool.sync[li].ctx == null) return null;
+        }
+
+        var pos_buf: [max_dflash_batch]i32 = @splat(0);
+        var skip_b: [max_dflash_batch]usize = @splat(0);
+        var eff_ctx_b: [max_dflash_batch]usize = @splat(0);
+        var max_ctx_len: usize = 0;
+        for (0..b_cnt) |bi| {
+            const st = states[bi];
+            const ap = st.absLen();
+            pos_buf[bi] = @intCast(ap);
+            const sk_i: usize = if (st.ctx_len > 0)
+                @as(usize, @min(st.ctx_len, (ap -| (cfg.sliding_window - 1)) -| st.base_pos))
+            else
+                0;
+            skip_b[bi] = sk_i;
+            const ectx = st.ctx_len - sk_i;
+            eff_ctx_b[bi] = ectx;
+            if (ectx > max_ctx_len) max_ctx_len = ectx;
+        }
+
+        const hkv_c: c_int = @intCast(cfg.num_key_value_heads);
+        const total_keys: c_int = @as(c_int, @intCast(max_ctx_len)) + q_len_c;
+        const splits_b: c_int = if (b_cnt > 16 or batchSplitsFixEnabled()) b_c else 1;
+        const sk = computeSplitsAndKpsForBatch(total_keys, hkv_c, splits_b, attnSplitsCfg());
+        if (sk.splits <= 0 or sk.splits > std.math.maxInt(u16)) return null;
+
+        const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
+        const has_sm = sm_opt != null;
+        var sm_dt_u8: u8 = 0;
+        var sm_nd_u8: u8 = 0;
+        var sm_dim0_u32: u32 = 0;
+        if (sm_opt) |sm| {
+            sm_dt_u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(sm)));
+            sm_nd_u8 = @intCast(mlx.mlx_array_ndim(sm));
+            if (sm_nd_u8 != 1) return null;
+            const d0 = mlx.getShape(sm)[0];
+            if (d0 < 0) return null;
+            sm_dim0_u32 = @intCast(d0);
+        }
+
+        const eff_top_k: u32 = if (no_selector) 0 else @min(cfg.selector_top_k, cfg.vocab_size);
+        if (eff_top_k > std.math.maxInt(u16)) return null;
+        const q2_active = q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8;
+        const early_kick_ops = precompiled_graph.earlyKickOps();
+        const tile_mode_u32: u32 = @as(u32, h8l.smallMBlockTileMode() & 0xF);
+
+        var flags_a: u32 = 0;
+        if (is_causal) flags_a |= (1 << 0);
+        if (use_fused_conv_norm) flags_a |= (1 << 1);
+        if (use_fused_conv) flags_a |= (1 << 2);
+        if (fusedQkvRopeEnabled()) flags_a |= (1 << 3);
+        if (use_fused_swiglu) flags_a |= (1 << 4);
+        if (use_nax_attn) flags_a |= (1 << 5);
+        if (q2_active) flags_a |= (1 << 6);
+        if (trueMassEnabled()) flags_a |= (1 << 7);
+        if (has_sm) flags_a |= (1 << 8);
+        if (cmm.inMultiStreamGroup()) flags_a |= (1 << 9);
+        if (tnx.hint8_decode.q2WideNaxEnabled()) flags_a |= (1 << 10);
+        if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
+        if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
+        if (naxSwigluEnabled()) flags_a |= (1 << 13);
+        if (no_selector) flags_a |= (1 << 14);
+        flags_a |= (tile_mode_u32 << 16);
+        flags_a |= (@as(u32, @intCast(n_layers)) << 20);
+
+        const kv_dt_u8: u8 = @intCast(@intFromEnum(pool.dt));
+        const flags_b: u32 = (@as(u32, kv_dt_u8) << 6) |
+            (@as(u32, sm_dt_u8) << 12) |
+            (@as(u32, sm_nd_u8 & 0xF) << 18);
+
+        const kind_u8: u8 = if (is_fork) 2 else 1;
+        const key: precompiled_graph.Dflash2Key = .{
+            .embed_ctx = ptrAddr(embed_w.ctx),
+            .lm_head_ctx = linearWeightCtx(lm_head),
+            .q2_ctx = if (q2_draft_head) |q2| ptrAddr(q2.q.ctx) else 0,
+            .flags_a = flags_a,
+            .flags_b = flags_b,
+            .cap = @intCast(pool.ring_cap),
+            .sm_dim0 = sm_dim0_u32,
+            .pool_cap = @intCast(pool.cap),
+            .batch = @intCast(b_cnt),
+            .q_len = @intCast(q_len),
+            .eff_drafts = @intCast(eff_drafts),
+            .splits = @intCast(sk.splits),
+            .top_k = @intCast(eff_top_k),
+            .early_kick = @intCast(@max(early_kick_ops, 0)),
+            .kind = kind_u8,
+        };
+
+        const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
+        const lookup_res = df2_cache.lookup(key);
+        if (lookup_res == .unsupported) return null;
+
+        const blk_ids = try w.allocator.alloc(i32, b_cnt * bs);
+        defer w.allocator.free(blk_ids);
+        for (0..b_cnt) |bi| {
+            const base_i = bi * bs;
+            blk_ids[base_i] = @intCast(anchor_tokens[bi]);
+            for (1..bs) |qi| blk_ids[base_i + qi] = @intCast(cfg.mask_token_id);
+        }
+        const blk_ids_arr = mlx.mlx_array_new_data(blk_ids[0 .. b_cnt * bs].ptr, &[_]c_int{tot_q_c}, 1, .int32);
+        defer _ = mlx.mlx_array_free(blk_ids_arr);
+
+        const batch_qkv_pos_arr = mlx.mlx_array_new_data(&pos_buf, &[_]c_int{b_c}, 1, .int32);
+        defer _ = mlx.mlx_array_free(batch_qkv_pos_arr);
+
+        var meta_vals: [max_dflash_batch * 6]i32 = @splat(0);
+        const ring_cap = pool.ring_cap;
+        const ring_cap_i: i32 = @intCast(ring_cap);
+        for (0..b_cnt) |bi| {
+            const has_c = eff_ctx_b[bi] > 0 and pool_rows[bi] >= 0;
+            if (has_c) {
+                const cs: usize = (pool_heads[bi] + skip_b[bi]) % ring_cap;
+                meta_vals[bi * 6 + 0] = @intCast(cs);
+                meta_vals[bi * 6 + 1] = @intCast(eff_ctx_b[bi]);
+                meta_vals[bi * 6 + 2] = ring_cap_i;
+                meta_vals[bi * 6 + 3] = @intCast(sk.kps);
+                meta_vals[bi * 6 + 4] = @intCast(cfg.sliding_window);
+                meta_vals[bi * 6 + 5] = pool_rows[bi];
+            } else {
+                meta_vals[bi * 6 + 0] = 0;
+                meta_vals[bi * 6 + 1] = 0;
+                meta_vals[bi * 6 + 2] = ring_cap_i;
+                meta_vals[bi * 6 + 3] = @intCast(sk.kps);
+                meta_vals[bi * 6 + 4] = @intCast(cfg.sliding_window);
+                meta_vals[bi * 6 + 5] = 0;
+            }
+        }
+        const meta_rows: c_int = @max(@as(c_int, 2), b_c);
+        const pool_meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{ meta_rows, 6 }, 2, .int32);
+        defer _ = mlx.mlx_array_free(pool_meta_arr);
+
+        var aid_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&aid_arr);
+        var off_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&off_arr);
+        var af_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&af_arr);
+        var eps_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&eps_arr);
+
+        if (!no_selector) {
+            var aids_i32: [max_dflash_batch]i32 = @splat(0);
+            for (0..b_cnt) |bi| aids_i32[bi] = @intCast(anchor_tokens[bi]);
+            aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{b_c}, 1, .int32);
+        }
+        if (is_fork) {
+            var offs_i32: [max_dflash_batch]i32 = @splat(0);
+            const offs_sl = offsets_opt.?;
+            for (0..b_cnt) |bi| offs_i32[bi] = @intCast(offs_sl[bi]);
+            off_arr = mlx.mlx_array_new_data(&offs_i32, &[_]c_int{b_c}, 1, .int32);
+            af_arr = mlx.mlx_array_new_data(allow_fork_opt.?.ptr, &[_]c_int{b_c}, 1, .int32);
+            const eps_buf = [_]f32{splashForkEps()};
+            eps_arr = mlx.mlx_array_new_data(&eps_buf, &[_]c_int{1}, 1, .float32);
+        }
+
+        var inputs: [max_df2_pg_inputs]Array = @splat(.{ .ctx = null });
+        inputs[0] = blk_ids_arr;
+        inputs[1] = batch_qkv_pos_arr;
+        inputs[2] = pool_meta_arr;
+        for (0..n_layers) |li| inputs[3 + li] = pool.kv[li];
+        for (0..n_layers) |li| inputs[3 + n_layers + li] = pool.sync[li];
+        var n_in: usize = 3 + 2 * n_layers;
+        if (!no_selector) {
+            inputs[n_in] = aid_arr;
+            n_in += 1;
+        }
+        if (is_fork) {
+            inputs[n_in] = off_arr;
+            n_in += 1;
+            inputs[n_in] = af_arr;
+            n_in += 1;
+            inputs[n_in] = eps_arr;
+            n_in += 1;
+        }
+        if (sm_opt) |sm| {
+            inputs[n_in] = sm;
+            n_in += 1;
+        }
+
+        const cached: precompiled_graph.Dflash2CachedEntry = switch (lookup_res) {
+            .unsupported => unreachable,
+            .hit => |entry| entry,
+            .miss => blk_compile: {
+                precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+                var bctx: BatchDf2PgBuildCtx = .{
+                    .w = w,
+                    .embed_w = embed_w,
+                    .lm_head = lm_head,
+                    .q2_draft_head = q2_draft_head,
+                    .b_cnt = b_cnt,
+                    .q_len = q_len,
+                    .eff_drafts = eff_drafts,
+                    .splits = sk.splits,
+                    .is_causal = is_causal,
+                    .use_fused_conv_norm = use_fused_conv_norm,
+                    .use_fused_conv = use_fused_conv,
+                    .use_fused_swiglu = use_fused_swiglu,
+                    .use_nax_attn = use_nax_attn,
+                    .no_selector = no_selector,
+                    .is_fork = is_fork,
+                    .has_sm = has_sm,
+                };
+                const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
+                var compiled_g = precompiled_graph.compile(
+                    BatchDf2PgBuildCtx,
+                    &bctx,
+                    buildBatchDf2Pooled,
+                    inputs[0..n_in],
+                    s,
+                    early_kick_ops,
+                ) catch |err| {
+                    df2_cache.markUnsupported(key);
+                    if (!g_df2_pg_batch_fallback_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] PrecompiledGraph DFlash2 batch fallback to eager (B={d}, Q={d}, fork={}, splits={d}): {s}\n", .{
+                            b_cnt, q_len, is_fork, sk.splits, @errorName(err),
+                        });
+                    }
+                    return null;
+                };
+                if (precompiled_graph.logEnabled()) {
+                    const cap_ns = precompiled_graph.monoNs() - t_cap0;
+                    const st = compiled_g.stats() catch precompiled_graph.Stats{};
+                    precompiled_graph.logDflash2CaptureStats(if (is_fork) "batch_fork" else "batch", @intCast(b_cnt), @intCast(q_len), @intCast(sk.splits), st, cap_ns);
+                }
+                const put_entry = df2_cache.putCompiled(key, compiled_g, @intCast(n_in), @intCast(expected_outs), @intCast(eff_top_k)) catch |err| {
+                    compiled_g.deinit();
+                    return err;
+                };
+                break :blk_compile put_entry;
+            },
+        };
+
+        if (!g_df2_pg_batch_engaged_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 batch draft (B={d}, Q={d}, eff_drafts={d}, pool_cap={d}, fork={}, splits={d})\n", .{
+                b_cnt, q_len, eff_drafts, pool.cap, is_fork, sk.splits,
+            });
+        }
+
+        precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+        const n_out = try cached.graph.runIntoBuf(inputs[0..n_in], out_buf, true);
+        if (n_out != expected_outs) {
+            for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+            return error.PrecompiledGraphOutputMismatch;
+        }
+        return n_out;
+    }
+
+    fn tryBatchPooledLazyPrecompiled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !?LazyDraftBatch {
+        var out_buf: [1]Array = @splat(.{ .ctx = null });
+        const n_out = (try runBatchPooledPrecompiled(
+            pool,
+            states,
+            w,
+            anchor_tokens,
+            null,
+            null,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+            false,
+            &out_buf,
+        )) orelse return null;
+        if (n_out != 1) {
+            for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+            return error.PrecompiledGraphOutputMismatch;
+        }
+        return .{ .picks = out_buf[0], .eff_drafts = eff_drafts };
+    }
+
+    fn tryBatchPooledLazyForkPrecompiled(
+        pool: *Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        offsets: []const c_int,
+        allow_fork: []const i32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !?LazyDraftBatchFork {
+        var out_buf: [4]Array = @splat(.{ .ctx = null });
+        const n_out = (try runBatchPooledPrecompiled(
+            pool,
+            states,
+            w,
+            anchor_tokens,
+            offsets,
+            allow_fork,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+            true,
+            &out_buf,
+        )) orelse return null;
+        if (n_out != 4) {
+            for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+            return error.PrecompiledGraphOutputMismatch;
+        }
+        return .{
+            .picks = out_buf[0],
+            .modes = out_buf[1],
+            .anc_all = out_buf[2],
+            .pos_all = out_buf[3],
+            .eff_drafts = eff_drafts,
+        };
+    }
+
     /// M3 lazy batched draft: returns unevaluated device `picks [B, eff_drafts] int32` WITHOUT calling
     /// `mlx_array_eval(picks_bat)`, letting the caller fuse draft + trunk verify behind a single sync barrier.
     pub fn draftBlockBatchPooledLazy(
@@ -4574,6 +5950,22 @@ pub const Dflash2State = struct {
         const cfg = &w.config;
         const eff_drafts = @min(maxDraftTokens(cfg.draftCount()), max_drafts);
         if (eff_drafts == 0) return null;
+
+        if (pool_opt) |pool| {
+            if (try tryBatchPooledLazyPrecompiled(
+                pool,
+                states,
+                w,
+                anchor_tokens,
+                embed_w,
+                lm_head,
+                q2_draft_head,
+                suppress_masks[0],
+                eff_drafts,
+            )) |pg_bat| {
+                return pg_bat;
+            }
+        }
 
         const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
         defer _ = mlx.mlx_array_free(draft_hidden);
@@ -4636,6 +6028,24 @@ pub const Dflash2State = struct {
         const cfg = &w.config;
         const eff_drafts: usize = 3;
 
+        if (pool_opt) |pool| {
+            if (try tryBatchPooledLazyForkPrecompiled(
+                pool,
+                states,
+                w,
+                anchor_tokens,
+                offsets,
+                allow_fork,
+                embed_w,
+                lm_head,
+                q2_draft_head,
+                suppress_masks[0],
+                eff_drafts,
+            )) |pg_fork| {
+                return pg_fork;
+            }
+        }
+
         const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
         defer _ = mlx.mlx_array_free(draft_hidden);
 
@@ -4696,6 +6106,30 @@ pub const Dflash2State = struct {
         if (eff_drafts == 0) {
             for (0..b_cnt) |bi| out_lens[bi] = 0;
             return;
+        }
+        if (pool_opt) |pool| {
+            if (precompiled_graph.isDflash2Enabled() and canDraftBlockBatchLazy(w, suppress_masks, max_drafts)) {
+                if (try tryBatchPooledLazyPrecompiled(
+                    pool,
+                    states,
+                    w,
+                    anchor_tokens,
+                    embed_w,
+                    lm_head,
+                    q2_draft_head,
+                    suppress_masks[0],
+                    eff_drafts,
+                )) |pg_bat| {
+                    defer _ = mlx.mlx_array_free(pg_bat.picks);
+                    try mlx.check(mlx.mlx_array_eval(pg_bat.picks));
+                    const ptr = mlx.mlx_array_data_int32(pg_bat.picks) orelse return error.MlxArrayDataNull;
+                    for (0..b_cnt) |bi| {
+                        for (0..eff_drafts) |di| out_tokens[bi][di] = @intCast(ptr[bi * eff_drafts + di]);
+                        out_lens[bi] = eff_drafts;
+                    }
+                    return;
+                }
+            }
         }
         const eff_c: c_int = @intCast(eff_drafts);
         const hidden_c: c_int = @intCast(cfg.hidden_size);
@@ -8826,6 +10260,87 @@ pub const Dflash2GroupKvPool = struct {
     }
 };
 
+/// 1-dispatch batched GQA attention across ALL `1..64` lanes reading directly from `pool_kv`
+/// with explicit `DEP = pool_sync` barrier/fence ordering and caller-provided `meta_arr`.
+fn dflashAttnBatchPoolWithMetaArr(
+    q: Array, // [B, HQ, Q_LEN, D]
+    kb: Array, // [B, HKV, Q_LEN, D]
+    vb: Array, // [B, HKV, Q_LEN, D]
+    pool_kv: Array, // [CAP, 2, HKV, RING_CAP, D]
+    pool_sync: Array, // [1] int32
+    meta_arr: Array, // [max(2, B), 6] int32
+    splits: c_int,
+    is_causal: bool,
+    use_nax: bool,
+    s: Stream,
+) !Array {
+    if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+    if (splits <= 0 or pool_kv.ctx == null or pool_sync.ctx == null or meta_arr.ctx == null) return error.InvalidDflash2Batch;
+    const dt = mlx.mlx_array_dtype(q);
+    const qsh = mlx.getShape(q);
+    const ksh = mlx.getShape(kb);
+    if (qsh.len != 4 or ksh.len != 4 or qsh[0] != ksh[0] or qsh[0] <= 0 or qsh[0] > @as(c_int, @intCast(max_dflash_batch))) {
+        return error.InvalidDflash2Batch;
+    }
+    const b_c = qsh[0];
+    const msh = mlx.getShape(meta_arr);
+    if (msh.len != 2 or msh[0] < b_c or msh[1] != 6 or mlx.mlx_array_dtype(meta_arr) != .int32) {
+        return error.InvalidDflash2Batch;
+    }
+    const hq = qsh[1];
+    const q_len = qsh[2];
+    const d_dim = qsh[3];
+    const hkv = ksh[1];
+    if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
+    if (!use_nax and q_len > 8) return error.FusedAttnUnsupported;
+    if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or q_len > 16)) return error.NaxAttnUnsupported;
+
+    const kcs = try getDflashAttnPoolKernelsAndCfgs(.{
+        .dt = dt,
+        .d = d_dim,
+        .hq = hq,
+        .hkv = hkv,
+        .batch = b_c,
+        .q_len = q_len,
+        .is_causal = if (is_causal) 1 else 0,
+        .splits = splits,
+        .use_nax = use_nax,
+    });
+
+    const p_ins = [_]Array{ q, kb, vb, meta_arr, pool_kv, pool_sync };
+    const p_vec = mlx.mlx_vector_array_new_data(&p_ins, p_ins.len);
+    defer _ = mlx.mlx_vector_array_free(p_vec);
+    var p_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(p_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&p_outs, kcs.pkern, p_vec, kcs.pcfg, s));
+
+    if (splits == 1) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_vector_array_get(&out, p_outs, 0));
+        return out;
+    }
+
+    var part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part);
+    var ml = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ml);
+    try mlx.check(mlx.mlx_vector_array_get(&part, p_outs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&ml, p_outs, 1));
+
+    const m_ins = [_]Array{ part, ml };
+    const m_vec = mlx.mlx_vector_array_new_data(&m_ins, m_ins.len);
+    defer _ = mlx.mlx_vector_array_free(m_vec);
+    var m_outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(m_outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_outs, kcs.mkern.?, m_vec, kcs.mcfg.?, s));
+
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, m_outs, 0));
+    return out;
+}
+
 /// 1-dispatch batched GQA attention across ALL `1..64` lanes reading directly from `pool.kv[layer_idx]`
 /// with explicit `DEP = pool.sync[layer_idx]` barrier/fence ordering (5 dispatches total for B=64!).
 fn dflashAttnBatchPoolImpl(
@@ -8852,19 +10367,13 @@ fn dflashAttnBatchPoolImpl(
     if (layer_idx >= pool.n_layers or pool.kv[layer_idx].ctx == null or pool.sync[layer_idx].ctx == null) {
         return error.InvalidDflash2Batch;
     }
-    const dt = mlx.mlx_array_dtype(q);
     const qsh = mlx.getShape(q);
     const ksh = mlx.getShape(kb);
     if (qsh.len != 4 or ksh.len != 4 or qsh[0] != @as(c_int, @intCast(b_cnt)) or ksh[0] != @as(c_int, @intCast(b_cnt))) {
         return error.InvalidDflash2Batch;
     }
-    const hq = qsh[1];
     const q_len = qsh[2];
-    const d_dim = qsh[3];
     const hkv = ksh[1];
-    if (d_dim <= 0 or @rem(d_dim, 8) != 0 or hkv <= 0 or @rem(hq, hkv) != 0 or @divExact(hq, hkv) > 8) return error.FusedAttnUnsupported;
-    if (!use_nax and q_len > 8) return error.FusedAttnUnsupported;
-    if (use_nax and (!tnx.nax() or dt != .bfloat16 or d_dim != 128 or q_len > 16)) return error.NaxAttnUnsupported;
 
     var max_ctx_len: usize = 0;
     for (0..b_cnt) |bi| {
@@ -8907,50 +10416,18 @@ fn dflashAttnBatchPoolImpl(
     const meta_arr = mlx.mlx_array_new_data(&meta_vals, &[_]c_int{ meta_rows, 6 }, 2, .int32);
     defer _ = mlx.mlx_array_free(meta_arr);
 
-    const kcs = try getDflashAttnPoolKernelsAndCfgs(.{
-        .dt = dt,
-        .d = d_dim,
-        .hq = hq,
-        .hkv = hkv,
-        .batch = b_c,
-        .q_len = q_len,
-        .is_causal = if (is_causal) 1 else 0,
-        .splits = sk.splits,
-        .use_nax = use_nax,
-    });
-
-    const p_ins = [_]Array{ q, kb, vb, meta_arr, pool.kv[layer_idx], pool.sync[layer_idx] };
-    const p_vec = mlx.mlx_vector_array_new_data(&p_ins, p_ins.len);
-    defer _ = mlx.mlx_vector_array_free(p_vec);
-    var p_outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(p_outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&p_outs, kcs.pkern, p_vec, kcs.pcfg, s));
-
-    if (sk.splits == 1) {
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_vector_array_get(&out, p_outs, 0));
-        return out;
-    }
-
-    var part = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(part);
-    var ml = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(ml);
-    try mlx.check(mlx.mlx_vector_array_get(&part, p_outs, 0));
-    try mlx.check(mlx.mlx_vector_array_get(&ml, p_outs, 1));
-
-    const m_ins = [_]Array{ part, ml };
-    const m_vec = mlx.mlx_vector_array_new_data(&m_ins, m_ins.len);
-    defer _ = mlx.mlx_vector_array_free(m_vec);
-    var m_outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(m_outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&m_outs, kcs.mkern.?, m_vec, kcs.mcfg.?, s));
-
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, m_outs, 0));
-    return out;
+    return dflashAttnBatchPoolWithMetaArr(
+        q,
+        kb,
+        vb,
+        pool.kv[layer_idx],
+        pool.sync[layer_idx],
+        meta_arr,
+        sk.splits,
+        is_causal,
+        use_nax,
+        s,
+    );
 }
 
 const AttnMetaAndSplits = struct {
@@ -9526,27 +11003,23 @@ fn getGreedySelBatchKernelAndCfg(
     return .{ .kern = kern, .cfg = cfg };
 }
 
-pub fn greedySelectFusedBatch(
+fn greedySelectFusedBatchArr(
     cands_all: Array, // [B * m, k] or [1, B * m, k] int32
     unary_all: Array, // [B * m, k] or [1, B * m, k] float32
     hp_all: Array, // [1, B * m, rank]
     pred_codebook: Array, // [vocab, rank]
     succ_codebook: Array, // [vocab, rank]
-    anchor_ids: []const u32,
+    aid_arr: Array, // [B] int32
+    b_cnt: usize,
     m: usize,
     k: usize,
     s: Stream,
 ) !Array {
-    const b_cnt = anchor_ids.len;
     if (b_cnt == 0 or b_cnt > max_dflash_batch or m == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
     const hp_cast = try toDtypeLike(hp_all, pred_codebook, s);
     defer _ = mlx.mlx_array_free(hp_cast);
     const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
     defer _ = mlx.mlx_array_free(succ_cast);
-    var aids_i32: [max_dflash_batch]i32 = @splat(0);
-    for (0..b_cnt) |bi| aids_i32[bi] = @intCast(anchor_ids[bi]);
-    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{@intCast(b_cnt)}, 1, .int32);
-    defer _ = mlx.mlx_array_free(aid_arr);
     const flat_len: c_int = @intCast(b_cnt * m * k);
     var cands_3d = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cands_3d);
@@ -9574,6 +11047,26 @@ pub fn greedySelectFusedBatch(
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
     return out;
+}
+
+pub fn greedySelectFusedBatch(
+    cands_all: Array, // [B * m, k] or [1, B * m, k] int32
+    unary_all: Array, // [B * m, k] or [1, B * m, k] float32
+    hp_all: Array, // [1, B * m, rank]
+    pred_codebook: Array, // [vocab, rank]
+    succ_codebook: Array, // [vocab, rank]
+    anchor_ids: []const u32,
+    m: usize,
+    k: usize,
+    s: Stream,
+) !Array {
+    const b_cnt = anchor_ids.len;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or m == 0 or k == 0 or k > 64) return error.InvalidDflash2SelectorTopK;
+    var aids_i32: [max_dflash_batch]i32 = @splat(0);
+    for (0..b_cnt) |bi| aids_i32[bi] = @intCast(anchor_ids[bi]);
+    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{@intCast(b_cnt)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+    return greedySelectFusedBatchArr(cands_all, unary_all, hp_all, pred_codebook, succ_codebook, aid_arr, b_cnt, m, k, s);
 }
 
 // Live GPU margin fork selector for Splash Tree Stage B (fixed-stride W=4, M=3 draft tokens).
@@ -9812,43 +11305,28 @@ pub const GreedySelectForkOut = struct {
     }
 };
 
-pub fn greedySelectForkFusedBatch(
+fn greedySelectForkFusedBatchArr(
     cands_all: Array, // [B * 3, k] or [1, B * 3, k] int32
     unary_all: Array, // [B * 3, k] or [1, B * 3, k] float32
     hp_all: Array, // [1, B * 3, rank]
     pred_codebook: Array, // [vocab, rank]
     succ_codebook: Array, // [vocab, rank]
-    anchor_ids: []const u32,
-    offsets: []const c_int,
-    allow_fork: []const i32,
-    eps: f32,
+    aid_arr: Array, // [B] int32
+    off_arr: Array, // [B] int32
+    af_arr: Array, // [B] int32
+    eps_arr: Array, // [1] float32
+    b_cnt: usize,
     k: usize,
     s: Stream,
 ) !GreedySelectForkOut {
-    const b_cnt = anchor_ids.len;
-    if (b_cnt == 0 or b_cnt > max_dflash_batch or offsets.len != b_cnt or allow_fork.len != b_cnt or k == 0 or k > 64) {
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or k == 0 or k > 64) {
         return error.InvalidDflash2SelectorTopK;
     }
     const hp_cast = try toDtypeLike(hp_all, pred_codebook, s);
     defer _ = mlx.mlx_array_free(hp_cast);
     const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
     defer _ = mlx.mlx_array_free(succ_cast);
-    var aids_i32: [max_dflash_batch]i32 = @splat(0);
-    var offs_i32: [max_dflash_batch]i32 = @splat(0);
-    for (0..b_cnt) |bi| {
-        aids_i32[bi] = @intCast(anchor_ids[bi]);
-        offs_i32[bi] = @intCast(offsets[bi]);
-    }
     const b_c: c_int = @intCast(b_cnt);
-    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{b_c}, 1, .int32);
-    defer _ = mlx.mlx_array_free(aid_arr);
-    const off_arr = mlx.mlx_array_new_data(&offs_i32, &[_]c_int{b_c}, 1, .int32);
-    defer _ = mlx.mlx_array_free(off_arr);
-    const af_arr = mlx.mlx_array_new_data(allow_fork.ptr, &[_]c_int{b_c}, 1, .int32);
-    defer _ = mlx.mlx_array_free(af_arr);
-    const eps_buf = [_]f32{eps};
-    const eps_arr = mlx.mlx_array_new_data(&eps_buf, &[_]c_int{1}, 1, .float32);
-    defer _ = mlx.mlx_array_free(eps_arr);
 
     const flat_len: c_int = @intCast(b_cnt * 3 * k);
     var cands_3d = mlx.mlx_array_new();
@@ -9884,6 +11362,56 @@ pub fn greedySelectForkFusedBatch(
     out.pos_all = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_vector_array_get(&out.pos_all, outs, 3));
     return out;
+}
+
+pub fn greedySelectForkFusedBatch(
+    cands_all: Array, // [B * 3, k] or [1, B * 3, k] int32
+    unary_all: Array, // [B * 3, k] or [1, B * 3, k] float32
+    hp_all: Array, // [1, B * 3, rank]
+    pred_codebook: Array, // [vocab, rank]
+    succ_codebook: Array, // [vocab, rank]
+    anchor_ids: []const u32,
+    offsets: []const c_int,
+    allow_fork: []const i32,
+    eps: f32,
+    k: usize,
+    s: Stream,
+) !GreedySelectForkOut {
+    const b_cnt = anchor_ids.len;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or offsets.len != b_cnt or allow_fork.len != b_cnt or k == 0 or k > 64) {
+        return error.InvalidDflash2SelectorTopK;
+    }
+    var aids_i32: [max_dflash_batch]i32 = @splat(0);
+    var offs_i32: [max_dflash_batch]i32 = @splat(0);
+    for (0..b_cnt) |bi| {
+        aids_i32[bi] = @intCast(anchor_ids[bi]);
+        offs_i32[bi] = @intCast(offsets[bi]);
+    }
+    const b_c: c_int = @intCast(b_cnt);
+    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+    const off_arr = mlx.mlx_array_new_data(&offs_i32, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(off_arr);
+    const af_arr = mlx.mlx_array_new_data(allow_fork.ptr, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(af_arr);
+    const eps_buf = [_]f32{eps};
+    const eps_arr = mlx.mlx_array_new_data(&eps_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(eps_arr);
+
+    return greedySelectForkFusedBatchArr(
+        cands_all,
+        unary_all,
+        hp_all,
+        pred_codebook,
+        succ_codebook,
+        aid_arr,
+        off_arr,
+        af_arr,
+        eps_arr,
+        b_cnt,
+        k,
+        s,
+    );
 }
 
 const GreedySelCfgKey = struct {

@@ -2786,6 +2786,9 @@ pub fn freeCompiledDecode(m: *const load_mod.LoadedModel) void {
         std.heap.c_allocator.destroy(entry);
     }
     precompiled_graph.freeForModel(m);
+    if (m.dflash2) |*dw| {
+        precompiled_graph.freeForDflash2(dw);
+    }
 }
 
 fn getOrCreateCompiledEntry(m: *const load_mod.LoadedModel) !*CompiledModelEntry {
