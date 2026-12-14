@@ -15314,9 +15314,15 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
     }
     if (!has_uni_meta) return .decline_to_segs;
 
-    const ppl0_ctx = all_lin_hits[0].prev_path_lens.ctx;
+    const ppl0 = all_lin_hits[0].prev_path_lens;
+    if (ppl0.ctx == null) return .decline_to_segs;
+    const ppl0_dt = mlx.mlx_array_dtype(ppl0);
+    const ppl0_sz = mlx.mlx_array_size(ppl0);
     for (1..n_lin_total) |gi_chk| {
-        if (all_lin_hits[gi_chk].prev_path_lens.ctx != ppl0_ctx) return .decline_to_segs;
+        const ppl_i = all_lin_hits[gi_chk].prev_path_lens;
+        if (ppl_i.ctx == null or mlx.mlx_array_dtype(ppl_i) != ppl0_dt or mlx.mlx_array_size(ppl_i) != ppl0_sz) {
+            return .decline_to_segs;
+        }
     }
 
     const ang_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(angles_all)));
