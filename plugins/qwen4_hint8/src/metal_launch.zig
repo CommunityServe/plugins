@@ -60,7 +60,19 @@ pub fn parseEnabledValue(raw_val: ?[]const u8) bool {
 
 pub fn enabled() bool {
     const raw_env = std.c.getenv("MLX_SERVE_QWEN4_MLXLCA");
-    return parseEnabledValue(if (raw_env) |p| std.mem.span(p) else null);
+    const raw_slice = if (raw_env) |p| std.mem.span(p) else null;
+    if (raw_slice) |s| {
+        const sp = std.mem.trim(u8, s, " \t\r\n");
+        if (std.mem.eql(u8, sp, "2")) return true; // explicit force override
+    }
+    if (!parseEnabledValue(raw_slice)) return false;
+    // Automatically bypass host mlxlc when any PrecompiledGraph flag is active so CustomKernel
+    // dispatches always record through libmlx's CommandEncoder hooks (even on un-rebuilt hosts).
+    const pg_solo = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    const pg_batch = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    const pg_df2 = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    if (pg_solo or pg_batch or pg_df2) return false;
+    return true;
 }
 
 pub fn isBound() bool {

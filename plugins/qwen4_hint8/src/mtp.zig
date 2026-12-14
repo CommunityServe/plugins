@@ -7930,11 +7930,27 @@ fn tryTrunkVerifyForwardPrecompiled(
 
         ensureInputsScheduled(inputs[0..n_in]);
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = try cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
+        const n_out = cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+            if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d}: {s}\n", .{
+                    seg_idx, seq_len, @errorName(err),
+                });
+            }
+            try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+            return false;
+        };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
 
         const layout = cached_seg.layout;
-        if (n_out != layout.n_outputs) return error.PrecompiledGraphOutputMismatch;
+        if (n_out != layout.n_outputs) {
+            if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph solo replay output mismatch at seg={d} W={d} (got={d}, want={d})\n", .{
+                    seg_idx, seq_len, n_out, layout.n_outputs,
+                });
+            }
+            try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+            return false;
+        }
 
         // Unpack PLE capture (if any).
         if (layout.ple_conv_cat >= 0) {
@@ -12643,6 +12659,11 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         .layer0_norm_ctx = m.layers[0].hc_attn.norm_w.ctx,
     };
     const model_cache = try precompiled_graph.getOrCreateModelCache(@intFromPtr(m), fp);
+    const batch_shape_key: u64 =
+        (@as(u64, @intCast(n_lanes)) << 32) |
+        (@as(u64, @intCast(wk_bat)) << 16) |
+        @as(u64, @intCast(pgdn_cap));
+    if (!model_cache.shouldEngageBatch(batch_shape_key)) return false;
 
     // Flush deferred writes from the previous round's commit once up front in a single batch so state
     // arrays are scheduled on stream `s` before Segment 0 and no MTLSharedEvent is pinned.

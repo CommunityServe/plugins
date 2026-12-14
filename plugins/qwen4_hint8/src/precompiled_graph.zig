@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
+const metal_launch = kit.metal_launch;
 
 pub const MlxPrecompiledGraph = extern struct {
     ctx: ?*anyopaque = null,
@@ -77,6 +78,7 @@ var g_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_batch_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_df2_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
+var g_batch_min_hits_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 1..4096 (default 6)
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_log_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 
@@ -156,6 +158,33 @@ pub fn earlyKickOps() c_int {
         0;
     g_early_kick_flag.store(@intCast(val), .monotonic);
     return val;
+}
+
+/// Minimum number of hits on a batched `(B, W, ...)` shape before capturing a PrecompiledGraph
+/// (`MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH_MIN_HITS`, default `6`). Prevents tail-drain single-use
+/// batch sizes (`B=63..2`) from wasting capture time while compiling steady-state `B=64` once.
+pub fn batchMinHits() u32 {
+    const cached = g_batch_min_hits_flag.load(.monotonic);
+    if (cached > 0) return @intCast(cached);
+    var val: i32 = 6;
+    if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH_MIN_HITS")) |raw| {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.fmt.parseInt(i64, trimmed, 10)) |parsed| {
+            if (parsed <= 1) {
+                val = 1;
+            } else if (parsed >= 4096) {
+                val = 4096;
+            } else {
+                val = @intCast(parsed);
+            }
+        } else |_| {}
+    }
+    g_batch_min_hits_flag.store(val, .monotonic);
+    return @intCast(val);
+}
+
+pub fn setBatchMinHitsOverrideForTest(val: i32) i32 {
+    return g_batch_min_hits_flag.swap(val, .monotonic);
 }
 
 pub fn allowFusion() bool {
@@ -286,7 +315,10 @@ pub const Graph = struct {
         var out_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(out_vec);
 
-        try mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run));
+        mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run)) catch |err| {
+            metal_launch.dropHostLatchedError();
+            return err;
+        };
 
         const n = mlx.mlx_vector_array_size(out_vec);
         if (n > out_buf.len) return error.PrecompiledGraphOutputOverflow;
@@ -328,7 +360,10 @@ pub const Graph = struct {
         var out_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(out_vec);
 
-        try mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run));
+        mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run)) catch |err| {
+            metal_launch.dropHostLatchedError();
+            return err;
+        };
 
         const n = mlx.mlx_vector_array_size(out_vec);
         const out_slice = try alloc.alloc(mlx.mlx_array, n);
@@ -586,6 +621,23 @@ pub const ModelGraphCache = struct {
     fp: ModelFingerprint,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(SegmentKey, CachedSegment) = .{},
+    batch_hits: std.AutoHashMapUnmanaged(u64, u32) = .{},
+
+    /// Returns true once `shape_key` has been observed at least `batchMinHits()` times,
+    /// avoiding one-off capture storms on transient tail-drain batch sizes (`B=63..2`).
+    pub fn shouldEngageBatch(self: *ModelGraphCache, shape_key: u64) bool {
+        const min_hits = batchMinHits();
+        if (min_hits <= 1) return true;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        const gop = self.batch_hits.getOrPut(std.heap.c_allocator, shape_key) catch return false;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+        } else if (gop.value_ptr.* < min_hits) {
+            gop.value_ptr.* += 1;
+        }
+        return gop.value_ptr.* >= min_hits;
+    }
 
     pub fn lookup(self: *ModelGraphCache, key: SegmentKey) LookupResult {
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -629,6 +681,7 @@ pub const ModelGraphCache = struct {
             val.deinit();
         }
         self.map.deinit(std.heap.c_allocator);
+        self.batch_hits.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };
@@ -789,6 +842,25 @@ pub const Dflash2GraphCache = struct {
     fp: Dflash2Fingerprint,
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(Dflash2Key, Dflash2CachedEntry) = .{},
+    batch_hits: std.AutoHashMapUnmanaged(Dflash2Key, u32) = .{},
+
+    /// Returns true once `key` has been observed at least `batchMinHits()` times (or is already compiled).
+    pub fn shouldEngageBatch(self: *Dflash2GraphCache, key: Dflash2Key) bool {
+        const min_hits = batchMinHits();
+        if (min_hits <= 1) return true;
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |entry| {
+            return !entry.unsupported;
+        }
+        const gop = self.batch_hits.getOrPut(std.heap.c_allocator, key) catch return false;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = 1;
+        } else if (gop.value_ptr.* < min_hits) {
+            gop.value_ptr.* += 1;
+        }
+        return gop.value_ptr.* >= min_hits;
+    }
 
     pub fn lookup(self: *Dflash2GraphCache, key: Dflash2Key) Dflash2LookupResult {
         _ = std.c.pthread_mutex_lock(&self.mu);
@@ -841,6 +913,7 @@ pub const Dflash2GraphCache = struct {
             val.deinit();
         }
         self.map.deinit(std.heap.c_allocator);
+        self.batch_hits.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };

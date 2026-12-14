@@ -33262,22 +33262,26 @@ test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
                 }
             }
 
-            // Advance chain to next round
+            // Advance chain to next round (for sparse RowMap, prev_pk/pv/pg/ci stay [state_cap=64]
+            // while r_out/i_out outputs are [B=48] dense active rows; keep the [state_cap] pool seed
+            // for preworks so RowMap indexes [0..63] validly while advancing the 3-round in-place SSM).
             cmm.freeArr(&ref_ssm);
             ref_ssm = r_out.committed_state;
             r_out.committed_state = .{ .ctx = null };
-            cmm.freeArr(&ref_pk);
-            ref_pk = r_out.k;
-            r_out.k = .{ .ctx = null };
-            cmm.freeArr(&ref_pv);
-            ref_pv = r_out.v;
-            r_out.v = .{ .ctx = null };
-            cmm.freeArr(&ref_pg);
-            ref_pg = r_out.gb;
-            r_out.gb = .{ .ctx = null };
-            cmm.freeArr(&ref_ci);
-            ref_ci = r_out.conv_input;
-            r_out.conv_input = .{ .ctx = null };
+            if (!ic.is_sparse) {
+                cmm.freeArr(&ref_pk);
+                ref_pk = r_out.k;
+                r_out.k = .{ .ctx = null };
+                cmm.freeArr(&ref_pv);
+                ref_pv = r_out.v;
+                r_out.v = .{ .ctx = null };
+                cmm.freeArr(&ref_pg);
+                ref_pg = r_out.gb;
+                r_out.gb = .{ .ctx = null };
+                cmm.freeArr(&ref_ci);
+                ref_ci = r_out.conv_input;
+                r_out.conv_input = .{ .ctx = null };
+            }
 
             cmm.freeArr(&inp_ssm);
             inp_ssm = i_out.committed_state;
@@ -33285,18 +33289,20 @@ test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
             cmm.freeArr(&inp_sync);
             inp_sync = i_out.state_sync;
             i_out.state_sync = .{ .ctx = null };
-            cmm.freeArr(&inp_pk);
-            inp_pk = i_out.k;
-            i_out.k = .{ .ctx = null };
-            cmm.freeArr(&inp_pv);
-            inp_pv = i_out.v;
-            i_out.v = .{ .ctx = null };
-            cmm.freeArr(&inp_pg);
-            inp_pg = i_out.gb;
-            i_out.gb = .{ .ctx = null };
-            cmm.freeArr(&inp_ci);
-            inp_ci = i_out.conv_input;
-            i_out.conv_input = .{ .ctx = null };
+            if (!ic.is_sparse) {
+                cmm.freeArr(&inp_pk);
+                inp_pk = i_out.k;
+                i_out.k = .{ .ctx = null };
+                cmm.freeArr(&inp_pv);
+                inp_pv = i_out.v;
+                i_out.v = .{ .ctx = null };
+                cmm.freeArr(&inp_pg);
+                inp_pg = i_out.gb;
+                i_out.gb = .{ .ctx = null };
+                cmm.freeArr(&inp_ci);
+                inp_ci = i_out.conv_input;
+                i_out.conv_input = .{ .ctx = null };
+            }
         }
         std.debug.print("  [Part B {s:<48}] -> 0-ULP BIT-EXACT PASS\n", .{ic.label});
     }
