@@ -480,7 +480,7 @@ pub fn narrowReuseB256Enabled() bool {
     return on;
 }
 
-fn blockConfigForHint8(fmt: Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
+pub fn blockConfigForHint8(fmt: Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
     const in_grp = cmm.inMultiStreamGroup();
     const tile_mode: u8 = if (in_grp)
         smallMBlockTileMode()

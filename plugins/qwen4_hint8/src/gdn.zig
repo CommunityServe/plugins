@@ -1741,11 +1741,7 @@ pub fn forwardBatchedDecodePersist(
         const hw_out = &gw.out_proj.hint8;
         const out_n: c_int = @intCast(hw_out.rows);
         const out_k: c_int = @intCast(hw_out.cols);
-        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
-        break :blk_i8cfg if (tile_mode > 0)
-            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_out.fmt, b_c, out_n, out_k) orelse tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k)
-        else
-            tnx.blockConfigFor(hw_out.fmt, b_c, out_n, out_k);
+        break :blk_i8cfg h8l.blockConfigForHint8(hw_out.fmt, b_c, out_n, out_k);
     } else null;
 
     const out_prerot_nax = b_c > h8l.w8a16PreRotatedMaxM() and h8l.preRotNaxEligible(&gw.out_proj, b_c, s);
@@ -3060,7 +3056,7 @@ pub fn forwardWithPreQuant(
     const out_blk_cfg = if (!h8l.trunkQ4AllEnabled() and batch == 1 and seq_len > tnx.hint8_gemv.max_m and dv == 128 and @rem(hv, 2) == 0 and
         gw.out_proj == .hint8 and gw.out_proj.hint8.fmt.scale == .block and
         gw.out_proj.hint8.fmt.h == 256 and gw.out_proj.hint8.fmt.b == 256 and mlx.streamIsGpu(s))
-        tnx.blockConfigFor(gw.out_proj.hint8.fmt, seq_len, @intCast(gw.out_proj.hint8.rows), @intCast(gw.out_proj.hint8.cols))
+        h8l.blockConfigForHint8(gw.out_proj.hint8.fmt, seq_len, @intCast(gw.out_proj.hint8.rows), @intCast(gw.out_proj.hint8.cols))
     else
         null;
 
@@ -3765,11 +3761,7 @@ pub fn finishGdnPrefillGroupOut(
         const hw = &gw.out_proj.hint8;
         const out_n: c_int = @intCast(hw.rows);
         const out_k: c_int = @intCast(hw.cols);
-        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
-        break :blk_oc if (tile_mode > 0)
-            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw.fmt, total_tokens, out_n, out_k) orelse tnx.blockConfigFor(hw.fmt, total_tokens, out_n, out_k)
-        else
-            tnx.blockConfigFor(hw.fmt, total_tokens, out_n, out_k);
+        break :blk_oc h8l.blockConfigForHint8(hw.fmt, total_tokens, out_n, out_k);
     } else null;
 
     if (out_blk_cfg) |blk_cfg| {

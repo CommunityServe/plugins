@@ -62,6 +62,7 @@ var g_mtp_defer_observe_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(
 var g_solo_kv_pool_verify_logged: std.atomic.Value(bool) = .init(false);
 var g_m3_lazy_draft_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_m3_lazy_draft_logged: std.atomic.Value(bool) = .init(false);
+var g_splash_fork_logged: std.atomic.Value(bool) = .init(false);
 
 /// Opt-in M3 lazy batched draft + device-ID GPU PLE gather (`MLX_SERVE_QWEN4_M3_LAZY_DRAFT=1`, default OFF).
 pub fn m3LazyDraftEnabled() bool {
@@ -444,6 +445,9 @@ var g_group_prof_veval_ns: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.
 var g_group_prof_commit_ns: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
 var g_group_prof_tot_ns: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
 var g_group_prof_mtot: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
+var g_group_prof_fork_lin: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
+var g_group_prof_fork_f2: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
+var g_group_prof_fork_f3: [max_group_lanes + 1]std.atomic.Value(u64) = @splat(.init(0));
 var g_verify_group_rl_cnt: [max_group_lanes + 1]std.atomic.Value(u32) = @splat(.init(0));
 var g_round_prof_all_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on('2')
 
@@ -1130,6 +1134,87 @@ pub fn ropeAngleRowsBatchDynamic(
     errdefer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, rotated, &[_]c_int{m_c * rd}, 1, s));
     return flat;
+}
+
+/// Device-position variant of `ropeAngleRowsBatchDynamic` for Splash Tree Stage B (`pos_arr [m_c] int32` on GPU,
+/// zero host sync). Emits concatenated RoPE angle rows `[m_c * rd]` float32.
+pub fn ropeAngleRowsBatchDynamicFromDevicePos(
+    s: Stream,
+    rd: c_int,
+    rope_theta: f32,
+    pos_arr: Array,
+    m_c: c_int,
+    allocator: std.mem.Allocator,
+) !?Array {
+    if (m_c < 1 or m_c > max_rope_bat_rows or rd <= 0 or rd > 256 or @rem(rd, 2) != 0) return null;
+    if (pos_arr.ctx == null or mlx.mlx_array_dtype(pos_arr) != .int32 or mlx.mlx_array_size(pos_arr) != @as(usize, @intCast(m_c))) {
+        return null;
+    }
+    var probe: Array = .{ .ctx = null };
+    {
+        _ = std.c.pthread_mutex_lock(&g_rope_probe_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_rope_probe_mu);
+        if (g_rope_bat_probe.arr.ctx == null) {
+            const n: usize = @intCast(rd);
+            const rows_u: usize = @intCast(max_rope_bat_rows);
+            const total = n * rows_u;
+            const buf = try allocator.alloc(f32, total);
+            defer allocator.free(buf);
+            for (buf, 0..) |*v, i| v.* = if ((i % n) < n / 2) 1.0 else 0.0;
+            g_rope_bat_probe = .{
+                .rd = rd,
+                .arr = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ max_rope_bat_rows, 1, 1, rd }, 4, .float32),
+            };
+        }
+        if (g_rope_bat_probe.rd == rd) probe = g_rope_bat_probe.arr;
+    }
+    if (probe.ctx == null) return null;
+
+    var probe_sl = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(probe_sl);
+    if (m_c == max_rope_bat_rows) {
+        try mlx.check(mlx.mlx_array_set(&probe_sl, probe));
+    } else {
+        const st4 = [_]c_int{ 1, 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&probe_sl, probe, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ m_c, 1, 1, rd }, 4, &st4, 4, s));
+    }
+    var rotated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rotated);
+    try mlx.check(mlx.mlx_fast_rope_dynamic(&rotated, probe_sl, rd, false, .{ .value = rope_theta, .has_value = true }, 1.0, pos_arr, .{ .ctx = null }, s));
+    var flat = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, rotated, &[_]c_int{m_c * rd}, 1, s));
+    return flat;
+}
+
+/// Unevaluated per-lane Splash Tree Stage B (`W=4`) fork metadata passed from `draftStepGroup` into
+/// `trunkVerifyForwardGroupWithIds` without breaking the single fused `mlx_eval`.
+const ForkVerifyInputs = struct {
+    modes: Array, // [B] int32 (0=LINEAR, 1=FORK2, 2=FORK3)
+    anc_all: Array, // [B * 4] uint32
+    pos_all: Array, // [B * 4] int32
+};
+
+/// Pack an accepted tree path (`len in 0..4`, node indices `0..3`) into TurboNAX `PATH_PACK` format:
+/// `L | (n0 << 4) | (n1 << 6) | (n2 << 8) | (n3 << 10)`.
+fn packAcceptedPath(path: []const i32) i32 {
+    const l_u: usize = @min(path.len, 4);
+    var p: u32 = @intCast(l_u);
+    for (0..l_u) |j| {
+        const node_u: u32 = @as(u32, @intCast(path[j])) & 3;
+        p |= node_u << @intCast(4 + j * 2);
+    }
+    return @bitCast(p);
+}
+
+/// Pack a linear accepted length `len_i32 in 0..4` (`path = [0, 1, ..., L-1]`) into `PATH_PACK` format.
+fn packLinearPathLen(len_i32: i32) i32 {
+    const l_u: usize = @intCast(@max(@min(len_i32, 4), 0));
+    var p: u32 = @intCast(l_u);
+    for (0..l_u) |j| {
+        p |= (@as(u32, @intCast(j)) & 3) << @intCast(4 + j * 2);
+    }
+    return @bitCast(p);
 }
 
 fn ropeAngleRowsCached(
@@ -3154,6 +3239,56 @@ fn ownedLinQsaGv(e: LinQsaGvEntry) !LinQsaGvEntry {
     errdefer cmm.freeArr(&g);
     const v = try cmm.cloneArr(e.v_arr);
     return .{ .n_extra = e.n_extra, .g_arr = g, .v_arr = v };
+}
+
+const ForkQsaGvTables = struct {
+    gids: Array = .{ .ctx = null }, // [12, 16] int32 indexed by (n_htail * 3 + mode)
+    vflags: Array = .{ .ctx = null }, // [12, 4] int32 indexed by (n_htail * 3 + mode)
+};
+var g_fork_qsa_tbls: ForkQsaGvTables = .{};
+
+/// Precomputed static lookup tables for Splash Tree Stage B (`W=4`, `ratio=4`, `n_extra=1`) QSA extra-block
+/// gather indices & visibility flags across all `4 n_htails x 3 modes = 12` configurations, enabling
+/// zero-sync GPU lookup from unevaluated `modes [B] i32`.
+fn getForkQsaGvTables() !ForkQsaGvTables {
+    _ = std.c.pthread_mutex_lock(&g_lin_qsa_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lin_qsa_mu);
+    if (g_fork_qsa_tbls.gids.ctx == null) {
+        const mode_parents = [3][4]i32{
+            .{ -1, 0, 1, 2 }, // 0=LINEAR
+            .{ -1, 0, 1, 0 }, // 1=FORK2
+            .{ -1, 0, 0, 0 }, // 2=FORK3
+        };
+        var gids_buf: [12 * 16]i32 = @splat(0);
+        var vflags_buf: [12 * 4]i32 = @splat(0);
+        for (0..4) |ht| {
+            const ht_i: i32 = @intCast(ht);
+            for (0..3) |mode| {
+                var ts: TreeSpec = .{ .len = 4 };
+                for (0..4) |ti| ts.parents[ti] = mode_parents[mode][ti];
+                ts.finalize();
+                const tbl_row = ht * 3 + mode;
+                for (0..4) |r| {
+                    var path_r: [4]i32 = @splat(0);
+                    ts.fillPathRows(r, path_r[0..4]);
+                    const completed = (ht_i + ts.depths[r] + 1) >= 4;
+                    vflags_buf[tbl_row * 4 + r] = if (completed) 1 else 0;
+                    if (!completed) continue;
+                    const dst = gids_buf[(tbl_row * 4 + r) * 4 ..][0..4];
+                    for (0..4) |j| {
+                        const ji: i32 = @intCast(j);
+                        dst[j] = if (ji < ht_i) ji else ht_i + path_r[@intCast(ji - ht_i)];
+                    }
+                }
+            }
+        }
+        g_fork_qsa_tbls.gids = mlx.mlx_array_new_data(&gids_buf, &[_]c_int{ 12, 16 }, 2, .int32);
+        g_fork_qsa_tbls.vflags = mlx.mlx_array_new_data(&vflags_buf, &[_]c_int{ 12, 4 }, 2, .int32);
+    }
+    var g = try cmm.cloneArr(g_fork_qsa_tbls.gids);
+    errdefer cmm.freeArr(&g);
+    const v = try cmm.cloneArr(g_fork_qsa_tbls.vflags);
+    return .{ .gids = g, .vflags = v };
 }
 
 /// Read-only QSA block selection across tree/level queries (`n_q` rows) without mutating `qsa`.
@@ -9284,6 +9419,7 @@ pub fn trunkVerifyForwardGroup(
         greedy_only,
         suppress_masks,
         null,
+        null,
         caps_out,
         logits_out,
         argmax_out,
@@ -9301,6 +9437,7 @@ fn trunkVerifyForwardGroupWithIds(
     greedy_only: bool,
     suppress_masks: []const abi.Array,
     ids_2d_opt: ?Array,
+    fork_opt: ?ForkVerifyInputs,
     caps_out: []VerifyCapture,
     logits_out: []Array,
     argmax_out: *Array,
@@ -9431,7 +9568,18 @@ fn trunkVerifyForwardGroupWithIds(
         }
     }
     var bat_angles_ok = false;
-    if (need_angles and all_full_joined and m_c <= max_rope_bat_rows) {
+    if (fork_opt) |fork| {
+        if (ids_2d_opt == null or !greedy_only or !all_same_w or n_lanes < 2 or row_len[0] != 4) {
+            return error.InvalidVerifyGroup;
+        }
+        if (need_angles) {
+            if (!all_full_joined or m_c > max_rope_bat_rows) return error.InvalidVerifyGroup;
+            if (try ropeAngleRowsBatchDynamicFromDevicePos(s, rd, c.rope_theta, fork.pos_all, m_c, m.allocator)) |ang_bat| {
+                angles_all = ang_bat;
+                bat_angles_ok = true;
+            } else return error.InvalidVerifyGroup;
+        }
+    } else if (need_angles and all_full_joined and m_c <= max_rope_bat_rows) {
         if (try ropeAngleRowsBatchDynamic(s, rd, c.rope_theta, offsets[0..n_lanes], row_len[0..n_lanes], m_c, m.allocator)) |ang_bat| {
             angles_all = ang_bat;
             bat_angles_ok = true;
@@ -9479,7 +9627,9 @@ fn trunkVerifyForwardGroupWithIds(
         angles_all = try concatList(ang_raw[0..n_lanes], 0, s);
     }
     if (n_lanes >= 2) {
-        if (all_same_w) {
+        if (fork_opt) |fork| {
+            anc_all = try cmm.cloneArr(fork.anc_all);
+        } else if (all_same_w) {
             anc_all = try getLinearGroupAnc(n_lanes, trees[0].len);
         } else {
             const anc_buf = try m.allocator.alloc(u32, m_tot_usize);
@@ -9517,7 +9667,11 @@ fn trunkVerifyForwardGroupWithIds(
                     @memset(dst_p, m.ple_hash.eos);
                 }
             }
-            if (try ple_gpu.gatherBatchGpuDeviceIds(&m.ple_hash, &m.ple_table, ids_2d, prev_slice, n_lanes, @intCast(row_len[0]), s)) |gpu_emb| {
+            const gpu_emb_opt = if (fork_opt) |fork|
+                try ple_gpu.gatherBatchGpuDeviceIdsFork(&m.ple_hash, &m.ple_table, ids_2d, prev_slice, fork.modes, n_lanes, @intCast(row_len[0]), s)
+            else
+                try ple_gpu.gatherBatchGpuDeviceIds(&m.ple_hash, &m.ple_table, ids_2d, prev_slice, n_lanes, @intCast(row_len[0]), s);
+            if (gpu_emb_opt) |gpu_emb| {
                 break :blk_pe gpu_emb;
             }
             return error.PleGpuGatherUnavailable;
@@ -9641,7 +9795,7 @@ fn trunkVerifyForwardGroupWithIds(
             }
         }
         if (can_persist_gdn_round) {
-            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse)) {
+            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, fork_opt != null, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse)) {
                 persist_gdn_hit = true;
                 if (pgdn_is_sparse) {
                     pgdn_row_map_arr = mlx.mlx_array_new_data(&pgdn_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
@@ -9656,6 +9810,7 @@ fn trunkVerifyForwardGroupWithIds(
             verify_repacked = true;
             try flushAllPersistentGdn(m, s);
         }
+        if (fork_opt != null and !persist_gdn_hit) return error.InvalidVerifyGroup;
     }
 
     const can_persist_ple_round: bool = groupPersistPleEnabled() and
@@ -9846,6 +10001,62 @@ fn trunkVerifyForwardGroupWithIds(
                 }
             }
         }
+        if (fork_opt != null and (!use_trunk_kv_pool or (has_ple and !can_persist_ple_round))) {
+            return error.InvalidVerifyGroup;
+        }
+    }
+    var fork_qsa_gids_lanes: [max_group_lanes]Array = @splat(.{ .ctx = null });
+    var fork_qsa_vflags_lanes: [max_group_lanes]Array = @splat(.{ .ctx = null });
+    defer for (0..n_lanes) |k_fq| {
+        cmm.freeArr(&fork_qsa_gids_lanes[k_fq]);
+        cmm.freeArr(&fork_qsa_vflags_lanes[k_fq]);
+    };
+    if (fork_opt) |fork| {
+        const qsa_budget_fq: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
+        var any_sp_fq = false;
+        var ht3_host: [max_group_lanes]i32 = @splat(0);
+        for (0..n_lanes) |k_fq| {
+            const h_k = kv_pool_hist_i32[k_fq];
+            ht3_host[k_fq] = @intCast(@rem(h_k, 4) * 3);
+            if (h_k + row_len[k_fq] > qsa_budget_fq) any_sp_fq = true;
+        }
+        if (any_sp_fq) {
+            const tbls = try getForkQsaGvTables();
+            defer {
+                _ = mlx.mlx_array_free(tbls.gids);
+                _ = mlx.mlx_array_free(tbls.vflags);
+            }
+            const n_lanes_c_fq: c_int = @intCast(n_lanes);
+            const ht3_arr = mlx.mlx_array_new_data(&ht3_host, &[_]c_int{n_lanes_c_fq}, 1, .int32);
+            defer _ = mlx.mlx_array_free(ht3_arr);
+            var idx_arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(idx_arr);
+            try mlx.check(mlx.mlx_add(&idx_arr, ht3_arr, fork.modes, s));
+            var gids_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gids_2d);
+            try mlx.check(mlx.mlx_take_axis(&gids_2d, tbls.gids, idx_arr, 0, s));
+            var vflags_2d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vflags_2d);
+            try mlx.check(mlx.mlx_take_axis(&vflags_2d, tbls.vflags, idx_arr, 0, s));
+            var gids_1d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gids_1d);
+            try mlx.check(mlx.mlx_reshape(&gids_1d, gids_2d, &[_]c_int{n_lanes_c_fq * 16}, 1, s));
+            var vflags_1d = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vflags_1d);
+            try mlx.check(mlx.mlx_reshape(&vflags_1d, vflags_2d, &[_]c_int{n_lanes_c_fq * 4}, 1, s));
+            var g_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(g_vec);
+            try mlx.check(mlx.mlx_split(&g_vec, gids_1d, n_lanes_c_fq, 0, s));
+            var v_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(v_vec);
+            try mlx.check(mlx.mlx_split(&v_vec, vflags_1d, n_lanes_c_fq, 0, s));
+            for (0..n_lanes) |k_fq| {
+                fork_qsa_gids_lanes[k_fq] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(&fork_qsa_gids_lanes[k_fq], g_vec, k_fq));
+                fork_qsa_vflags_lanes[k_fq] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_vector_array_get(&fork_qsa_vflags_lanes[k_fq], v_vec, k_fq));
+            }
+        }
     }
     for (0..n_lanes) |k_vr| {
         caps_out[k_vr].verify_repacked = verify_repacked;
@@ -9949,7 +10160,10 @@ fn trunkVerifyForwardGroupWithIds(
 
                         const prev_opt: ?Array = if (has_prev_bat) prev_bat else null;
                         const rm_ple_opt: ?Array = if (persist_ple_hit and pple_is_sparse) pple_row_map_arr else null;
-                        const ca_out = try tnx.qwen4.ple.pleDilatedConvAddOutOnly(prev_opt, gn.gvn, gn.gv, stream_b, pw.conv_w, rm_ple_opt, n_lanes_c, wk_bat, ch, k_size, dilation, s);
+                        const ca_out = if (fork_opt) |fork|
+                            try tnx.qwen4.ple.pleDilatedConvAddOutOnlyFork(prev_opt, gn.gvn, gn.gv, stream_b, pw.conv_w, rm_ple_opt, fork.modes, n_lanes_c, wk_bat, ch, k_size, dilation, s)
+                        else
+                            try tnx.qwen4.ple.pleDilatedConvAddOutOnly(prev_opt, gn.gvn, gn.gv, stream_b, pw.conv_w, rm_ple_opt, n_lanes_c, wk_bat, ch, k_size, dilation, s);
                         defer _ = mlx.mlx_array_free(ca_out);
 
                         cmm.freeArr(&caps_out[0].ple_batch_prev);
@@ -10407,10 +10621,13 @@ fn trunkVerifyForwardGroupWithIds(
                     defer if (lazy_hit) |*lh| lh.deinit();
                     var used_persist_gdn_layer = false;
                     if (persist_gdn_hit and lazy_commit_mode) {
-                        if (try tryTakePersistGdnLayer(@intFromPtr(m), pgdn_gen, gi, layer_u32)) |ph| {
+                        if (try tryTakePersistGdnLayer(@intFromPtr(m), pgdn_gen, gi, layer_u32, fork_opt != null)) |ph| {
                             lazy_hit = ph;
                             used_persist_gdn_layer = true;
                         }
+                    }
+                    if (fork_opt != null and (!used_persist_gdn_layer or lazy_hit == null)) {
+                        return error.InvalidVerifyGroup;
                     }
 
                     if (!used_persist_gdn_layer) {
@@ -10517,7 +10734,66 @@ fn trunkVerifyForwardGroupWithIds(
                                         log.info("[qwen4_hint8] engaged Wave 14B opt-in GDN Q8 SSM state in trunkVerifyForwardGroup (B={d}, W={d}, steady={any})\n", .{ n_lanes, wk_bat, lh.prev_ssm_scale.ctx != null });
                                     }
                                     const prev_sc_opt: ?Array = if (lh.prev_ssm_scale.ctx != null) lh.prev_ssm_scale else null;
-                                    var rec_q8 = if (used_persist_gdn_layer and pgdn_is_sparse)
+                                    var rec_q8 = if (fork_opt) |fork|
+                                        (if (used_persist_gdn_layer and pgdn_is_sparse)
+                                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8ForkRowMap(
+                                                j_all,
+                                                pre_a.mixed,
+                                                gw.joined_ab.?.bf16,
+                                                lh.prev_ssm_in,
+                                                prev_sc_opt,
+                                                lh.prev_pk,
+                                                lh.prev_pv,
+                                                lh.prev_pg,
+                                                lh.prev_conv_in,
+                                                lh.prev_path_lens,
+                                                gw.conv1d_w,
+                                                a_log_use,
+                                                gw.dt_bias,
+                                                sc_ver.q_scale,
+                                                sc_ver.k_scale,
+                                                gw.norm_w,
+                                                pgdn_row_map_arr,
+                                                fork.modes,
+                                                @intCast(pgdn_cap),
+                                                c.rms_norm_eps,
+                                                hk,
+                                                hv,
+                                                dk,
+                                                dv,
+                                                @intCast(n_lanes),
+                                                wk_bat,
+                                                s,
+                                            )
+                                        else
+                                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8Fork(
+                                                j_all,
+                                                pre_a.mixed,
+                                                gw.joined_ab.?.bf16,
+                                                lh.prev_ssm_in,
+                                                prev_sc_opt,
+                                                lh.prev_pk,
+                                                lh.prev_pv,
+                                                lh.prev_pg,
+                                                lh.prev_conv_in,
+                                                lh.prev_path_lens,
+                                                gw.conv1d_w,
+                                                a_log_use,
+                                                gw.dt_bias,
+                                                sc_ver.q_scale,
+                                                sc_ver.k_scale,
+                                                gw.norm_w,
+                                                fork.modes,
+                                                c.rms_norm_eps,
+                                                hk,
+                                                hv,
+                                                dk,
+                                                dv,
+                                                @intCast(n_lanes),
+                                                wk_bat,
+                                                s,
+                                            ))
+                                    else if (used_persist_gdn_layer and pgdn_is_sparse)
                                         try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8RowMap(
                                             j_all,
                                             pre_a.mixed,
@@ -10622,7 +10898,64 @@ fn trunkVerifyForwardGroupWithIds(
                                 if (!g_group_gdn_lazy_commit_logged.swap(true, .monotonic)) {
                                     log.info("[qwen4_hint8] engaged fused GDN lazy-commit verify in trunkVerifyForwardGroup (B={d}, W={d})\n", .{ n_lanes, wk_bat });
                                 }
-                                var rec = if (used_persist_gdn_layer and pgdn_is_sparse)
+                                var rec = if (fork_opt) |fork|
+                                    (if (used_persist_gdn_layer and pgdn_is_sparse)
+                                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
+                                            j_all,
+                                            pre_a.mixed,
+                                            gw.joined_ab.?.bf16,
+                                            lh.prev_ssm_in,
+                                            lh.prev_pk,
+                                            lh.prev_pv,
+                                            lh.prev_pg,
+                                            lh.prev_conv_in,
+                                            lh.prev_path_lens,
+                                            gw.conv1d_w,
+                                            a_log_use,
+                                            gw.dt_bias,
+                                            sc_ver.q_scale,
+                                            sc_ver.k_scale,
+                                            gw.norm_w,
+                                            pgdn_row_map_arr,
+                                            fork.modes,
+                                            @intCast(pgdn_cap),
+                                            c.rms_norm_eps,
+                                            hk,
+                                            hv,
+                                            dk,
+                                            dv,
+                                            @intCast(n_lanes),
+                                            wk_bat,
+                                            s,
+                                        )
+                                    else
+                                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                                            j_all,
+                                            pre_a.mixed,
+                                            gw.joined_ab.?.bf16,
+                                            lh.prev_ssm_in,
+                                            lh.prev_pk,
+                                            lh.prev_pv,
+                                            lh.prev_pg,
+                                            lh.prev_conv_in,
+                                            lh.prev_path_lens,
+                                            gw.conv1d_w,
+                                            a_log_use,
+                                            gw.dt_bias,
+                                            sc_ver.q_scale,
+                                            sc_ver.k_scale,
+                                            gw.norm_w,
+                                            fork.modes,
+                                            c.rms_norm_eps,
+                                            hk,
+                                            hv,
+                                            dk,
+                                            dv,
+                                            @intCast(n_lanes),
+                                            wk_bat,
+                                            s,
+                                        ))
+                                else if (used_persist_gdn_layer and pgdn_is_sparse)
                                     try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8RowMap(
                                         j_all,
                                         pre_a.mixed,
@@ -11024,6 +11357,7 @@ fn trunkVerifyForwardGroupWithIds(
                     try mlx.check(mlx.mlx_reshape(&g_out3, g_out_2d, &[_]c_int{ 1, m_c, hidden_i }, 3, s));
                     break :blk_gdn g_out3;
                 }
+                if (fork_opt != null) return error.InvalidVerifyGroup;
 
                 clearLazyGdnCommitForModel(@intFromPtr(m));
                 if (gdnBatCacheAnyEnabled()) m.gdn_scratch.invalidateBatLayer(layer_u32);
@@ -11224,6 +11558,7 @@ fn trunkVerifyForwardGroupWithIds(
                 const use_joined = attnJoinedFastEnabled() and aw.joined_qkvi != null and (angles_all.ctx != null or angles_k[0] != null) and
                     hd == 256 and mlx.streamIsGpu(s) and mlx.mlx_array_dtype(pre_a.mixed) == .bfloat16 and
                     (rope_dims == 32 or rope_dims == 64 or rope_dims == 128 or rope_dims == 256);
+                if (fork_opt != null and !use_joined) return error.InvalidVerifyGroup;
 
                 if (use_joined) {
                     const jq = &aw.joined_qkvi.?;
@@ -11360,7 +11695,10 @@ fn trunkVerifyForwardGroupWithIds(
                                         var g_opt: ?Array = null;
                                         var v_opt: ?Array = null;
                                         if (n_ex > 0) {
-                                            if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
+                                            if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
+                                                g_opt = fork_qsa_gids_lanes[k];
+                                                v_opt = fork_qsa_vflags_lanes[k];
+                                            } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
                                                 g_opt = qsa_caches[k].lin_gv.g_arr;
                                                 v_opt = qsa_caches[k].lin_gv.v_arr;
                                             } else {
@@ -11507,6 +11845,7 @@ fn trunkVerifyForwardGroupWithIds(
                             break :blk_attn o_3;
                         }
                     }
+                    if (fork_opt != null) return error.InvalidVerifyGroup;
 
                     const qsa_mixed_on = attn.qsaMixedBatchEnabled();
                     var qsa_is_sparse: [max_group_lanes]bool = @splat(false);
@@ -13828,6 +14167,129 @@ fn draftStepSampledSolo(
     }
 }
 
+/// Whether all 4 GPU stages of Splash Tree Stage B (`W=4` depth-1 fork tree: device-ID PLE gather,
+/// persistent PLE conv, persistent lazy-commit GDN, and pooled KV K40 + RoPE) are guaranteed eligible
+/// for this `draftStepGroup` round without falling back to a linear-only kernel.
+fn canEngageSplashForkGroup(
+    m: *load_mod.LoadedModel,
+    trunk_slots: []const *model_mod.SlotState,
+    cache_ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    offsets: []const c_int,
+    n_lanes: usize,
+    n_lin: usize,
+    n_full: usize,
+    has_ple: bool,
+    target_w: usize,
+    eff_drafts: usize,
+) bool {
+    if (!dflash2_mod.splashForkEnabled()) return false;
+    if (target_w != 4 or eff_drafts != 3 or max_tree_nodes < 4) return false;
+    if (n_lanes < 2 or n_lanes > max_group_lanes or n_lanes > gdn.max_bat_cache_batch or n_lanes > attn.TrunkGroupKvPool.max_pool_cap) {
+        return false;
+    }
+    const s = m.s;
+    const c = m.config;
+    if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(m.embed_w) != .bfloat16) return false;
+    if (m.gdn_scratch.hasActiveW1Persist()) return false;
+
+    const m_c: c_int = @intCast(n_lanes * 4);
+    if (m_c > max_rope_bat_rows or m_c > 1024) return false;
+
+    // 1. Persistent lazy-commit GDN must be active & matched (so EPI_MODE=11 FORK_TREE=1 runs directly).
+    if (!groupPersistGdnEnabled() or !groupGdnLazyCommitEnabled() or !groupGdnBatchCommitEnabled() or
+        !groupGdnNoRootEnabled() or !groupGdnFuseI8Enabled() or !gdnStateFastCommitEnabled() or
+        !gdnStridedVerifyEnabled() or !gdnVerifySuperfuseEnabled() or !gdn.gdnDecode1DispEnabled())
+    {
+        return false;
+    }
+    if (n_lin == 0 or n_lin > max_verify_lin) return false;
+    const hk_c: c_int = @intCast(c.linear_num_key_heads);
+    const hv_c: c_int = @intCast(c.linear_num_value_heads);
+    const dk_c: c_int = @intCast(c.linear_key_head_dim);
+    const dv_c: c_int = @intCast(c.linear_value_head_dim);
+    const conv_d: c_int = 2 * hk_c * dk_c + hv_c * dv_c;
+    const val_d: c_int = hv_c * dv_c;
+    if (c.linear_conv_kernel_dim != 4 or dk_c != 128 or dv_c != 128 or hv_c < 2 or @rem(hv_c, 2) != 0 or
+        @rem(conv_d, 4) != 0 or @rem(conv_d + val_d, 4) != 0)
+    {
+        return false;
+    }
+    const min_cm: c_int = @min(m_c, tnx.hint8_gemv.max_m);
+    for (m.layers) |*pl| {
+        if (pl.attn != .linear) continue;
+        const gw_chk = &pl.attn.linear;
+        if (gw_chk.joined_qkvz == null or gw_chk.joined_ab == null or gw_chk.joined_ab.? != .bf16) return false;
+        if (!h8l.preRotatedEligible(&gw_chk.out_proj, min_cm, s)) return false;
+        if (h8l.xrotF32Enabled() and h8l.preRotatedDtype(&gw_chk.out_proj, min_cm) != .bfloat16) return false;
+        if (!h8l.preRotNaxEligible(&gw_chk.out_proj, m_c, s) or gw_chk.out_proj != .hint8) return false;
+        const hw_chk = &gw_chk.out_proj.hint8;
+        if (hw_chk.fmt.scale != .block or hw_chk.fmt.b != 256 or @as(c_int, @intCast(hw_chk.cols)) != val_d) return false;
+        const out_n: c_int = @intCast(hw_chk.rows);
+        const out_k: c_int = @intCast(hw_chk.cols);
+        const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+        const cfg_chk = if (tile_mode > 0)
+            tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_chk.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k)
+        else
+            tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k);
+        if (cfg_chk == null) return false;
+    }
+    if (!canMatchPersistGdnForFork(@intFromPtr(m), trunk_slots[0..n_lanes])) return false;
+
+    // 2. Persistent fused PLE conv (when model has PLE).
+    if (has_ple) {
+        const hidden_i: c_int = @intCast(c.hidden_size);
+        const hc_cnt: c_int = @intCast(c.hc_count);
+        if (!groupPersistPleEnabled() or !groupPleFusedEnabled()) return false;
+        if (@rem(hidden_i, 256) != 0 or hidden_i < 256 or hidden_i > 4096) return false;
+        if (hc_cnt < 1 or hc_cnt > 8 or c.ple_conv_kernel < 1 or c.ple_conv_kernel > 8) return false;
+    }
+
+    // 3. Joined full attention + dynamic RoPE + GroupKvPool K40 (dense or sparse).
+    const rd_top: c_int = @intCast(c.rotaryDims());
+    if (!attnJoinedFastEnabled() or c.head_dim != 256 or rd_top != 64) return false;
+    if (c.indexer_compress_ratio != 4 or c.indexer_head_dim != 128 or c.indexer_n_heads != 4) return false;
+    if (!attn.groupKvPoolActiveFor(c) or n_full == 0 or n_full > attn.TrunkGroupKvPool.max_pool_layers) return false;
+
+    var full_idxs: [attn.TrunkGroupKvPool.max_pool_layers]usize = @splat(0);
+    var nf_i: usize = 0;
+    var all_idx_q_dt_ok = true;
+    for (m.layers, 0..) |*pl, li| {
+        if (pl.attn != .full) continue;
+        const aw = &pl.attn.full;
+        if (aw.joined_qkvi == null) return false;
+        if (!h8l.preRotatedEligible(&aw.o_proj, min_cm, s)) return false;
+        if (h8l.xrotF32Enabled() and h8l.preRotatedDtype(&aw.o_proj, min_cm) != .bfloat16) return false;
+        const iq_dt = mlx.mlx_array_dtype(aw.idx_q_norm);
+        if (iq_dt != .bfloat16 and iq_dt != .float16 and iq_dt != .float32) all_idx_q_dt_ok = false;
+        full_idxs[nf_i] = li;
+        nf_i += 1;
+    }
+    const kv_pool_cap_cfg: c_int = attn.groupKvPoolMaxCap();
+    const qsa_budget_lim: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
+    var need_new_rows: usize = 0;
+    var any_sparse = false;
+    const li0 = full_idxs[0];
+    for (0..n_lanes) |k| {
+        const h0 = trunk_slots[k].qsa_layers[li0].hist_len;
+        if (offsets[k] != h0 or h0 < 0 or h0 + 4 > kv_pool_cap_cfg) return false;
+        for (0..nf_i) |qi_chk| {
+            if (trunk_slots[k].qsa_layers[full_idxs[qi_chk]].hist_len != h0) return false;
+        }
+        if (h0 + 4 > qsa_budget_lim) {
+            any_sparse = true;
+            if (@divTrunc(h0, 4) < 1) return false;
+        }
+        if (!trunk_slots[k].kv_pool_bound) {
+            if (h0 != 0 or cache_ops.len(caches[k], attn.kvCacheLayerIdx(c, 0, li0)) != 0) return false;
+            need_new_rows += 1;
+        }
+    }
+    if (m.trunk_kv_pool.active_count + need_new_rows > attn.TrunkGroupKvPool.max_pool_cap) return false;
+    if (any_sparse and (!qsaFuseDecEnabled() or !all_idx_q_dt_ok)) return false;
+    return true;
+}
+
 pub fn draftStepGroup(
     m: *load_mod.LoadedModel,
     mw: ?*const MtpWeights,
@@ -14062,6 +14524,12 @@ pub fn draftStepGroup(
     const t_draft0: u64 = if (prof_on) mtpProfNowNs() else 0;
     var lazy_picks_bat: Array = .{ .ctx = null };
     defer cmm.freeArr(&lazy_picks_bat);
+    var lazy_modes_bat: Array = .{ .ctx = null };
+    defer cmm.freeArr(&lazy_modes_bat);
+    var lazy_anc_all: Array = .{ .ctx = null };
+    defer cmm.freeArr(&lazy_anc_all);
+    var lazy_pos_all: Array = .{ .ctx = null };
+    defer cmm.freeArr(&lazy_pos_all);
     var lazy_ids_2d: Array = .{ .ctx = null };
     defer cmm.freeArr(&lazy_ids_2d);
     var lazy_eff_drafts: usize = 0;
@@ -14076,7 +14544,7 @@ pub fn draftStepGroup(
                 break;
             }
         }
-        const want_m3_lazy = m3LazyDraftEnabled() and
+        const want_m3_lazy = (m3LazyDraftEnabled() or dflash2_mod.splashForkEnabled()) and
             n_lanes >= 2 and
             n_draft == n_lanes and
             eff_drafts_m3 > 0 and
@@ -14086,46 +14554,111 @@ pub fn draftStepGroup(
             (!has_ple_m3 or ple_gpu.canGatherDeviceIdsGpu(&m.ple_hash, &m.ple_table, m.s));
         var did_m3_lazy = false;
         if (want_m3_lazy) {
+            const want_splash_fork = canEngageSplashForkGroup(
+                m,
+                trunk_slots[0..n_lanes],
+                base_cops,
+                caches[0..n_lanes],
+                offsets[0..n_lanes],
+                n_lanes,
+                n_lin,
+                n_full,
+                has_ple_m3,
+                target_w,
+                eff_drafts_m3,
+            ) and dflash2_mod.Dflash2State.canDraftBlockBatchLazyFork(dw, ds_sms[0..n_draft], max_drafts_grp);
             const use_df2_pool = dflash2_mod.df2GroupKvPoolEnabled() and n_draft >= 2;
-            if (!use_df2_pool and m.df2_kv_pool.active_count > 0) {
+            if ((want_splash_fork or m3LazyDraftEnabled()) and !use_df2_pool and m.df2_kv_pool.active_count > 0) {
                 for (0..n_draft) |di_ex| {
                     if (mtp_slots[ds_lane_idx[di_ex]].dflash2_state) |*ds_ex| {
                         _ = try m.df2_kv_pool.exportSlotIfBound(ds_ex, m.s);
                     }
                 }
             }
-            if (try dflash2_mod.Dflash2State.draftBlockBatchPooledLazy(
-                if (use_df2_pool) &m.df2_kv_pool else null,
-                ds_ptrs[0..n_draft],
-                dw,
-                ds_anchors[0..n_draft],
-                m.embed_w,
-                &m.lm_head,
-                q2_opt,
-                ds_sms[0..n_draft],
-                max_drafts_grp,
-            )) |lres| {
-                lazy_picks_bat = lres.picks;
-                lazy_eff_drafts = lres.eff_drafts;
-                var anchors_i32: [max_group_lanes]i32 = @splat(0);
-                for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(ds_anchors[k_a]);
-                const anchors_arr = mlx.mlx_array_new_data(&anchors_i32, &[_]c_int{ @intCast(n_lanes), 1 }, 2, .int32);
-                defer _ = mlx.mlx_array_free(anchors_arr);
-                const cat_pair = [_]Array{ anchors_arr, lazy_picks_bat };
-                const cat_vec = mlx.mlx_vector_array_new_data(&cat_pair, 2);
-                defer _ = mlx.mlx_vector_array_free(cat_vec);
-                lazy_ids_2d = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_concatenate_axis(&lazy_ids_2d, cat_vec, 1, m.s));
 
-                const w_lazy = 1 + lazy_eff_drafts;
-                var ph_toks: [max_tree_nodes]u32 = @splat(0);
-                for (0..n_lanes) |k_t| {
-                    ph_toks[0] = fs[k_t].tokens.slice()[0];
-                    trees[k_t] = TreeSpec.initLinear(ph_toks[0..w_lazy]);
+            if (want_splash_fork) {
+                var allow_fork_buf: [max_group_lanes]i32 = @splat(0);
+                for (0..n_lanes) |k_af| {
+                    const ac_k = fs[k_af].accept_cap;
+                    allow_fork_buf[k_af] = if (ac_k == 0) 0 else @intCast(@min(ac_k, 3));
                 }
-                did_m3_lazy = true;
-                if (!g_m3_lazy_draft_logged.swap(true, .monotonic)) {
-                    log.info("[qwen4_hint8] engaged M3 lazy batched draft + device-ID PLE gather (B={d}, W={d})\n", .{ n_lanes, w_lazy });
+                if (try dflash2_mod.Dflash2State.draftBlockBatchPooledLazyFork(
+                    if (use_df2_pool) &m.df2_kv_pool else null,
+                    ds_ptrs[0..n_draft],
+                    dw,
+                    ds_anchors[0..n_draft],
+                    offsets[0..n_lanes],
+                    allow_fork_buf[0..n_lanes],
+                    m.embed_w,
+                    &m.lm_head,
+                    q2_opt,
+                    ds_sms[0..n_draft],
+                    max_drafts_grp,
+                )) |fres| {
+                    lazy_picks_bat = fres.picks;
+                    lazy_modes_bat = fres.modes;
+                    lazy_anc_all = fres.anc_all;
+                    lazy_pos_all = fres.pos_all;
+                    lazy_eff_drafts = fres.eff_drafts;
+                    var anchors_i32: [max_group_lanes]i32 = @splat(0);
+                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(ds_anchors[k_a]);
+                    const anchors_arr = mlx.mlx_array_new_data(&anchors_i32, &[_]c_int{ @intCast(n_lanes), 1 }, 2, .int32);
+                    defer _ = mlx.mlx_array_free(anchors_arr);
+                    const cat_pair = [_]Array{ anchors_arr, lazy_picks_bat };
+                    const cat_vec = mlx.mlx_vector_array_new_data(&cat_pair, 2);
+                    defer _ = mlx.mlx_vector_array_free(cat_vec);
+                    lazy_ids_2d = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_concatenate_axis(&lazy_ids_2d, cat_vec, 1, m.s));
+
+                    const w_lazy = 1 + lazy_eff_drafts;
+                    var ph_toks: [max_tree_nodes]u32 = @splat(0);
+                    for (0..n_lanes) |k_t| {
+                        ph_toks[0] = fs[k_t].tokens.slice()[0];
+                        trees[k_t] = TreeSpec.initLinear(ph_toks[0..w_lazy]);
+                    }
+                    did_m3_lazy = true;
+                    if (!g_splash_fork_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged Splash Tree Stage B fixed-stride W=4 depth-1 fork tree (B={d}, eps={d:.4})\n", .{
+                            n_lanes,
+                            dflash2_mod.splashForkEps(),
+                        });
+                    }
+                }
+            }
+            if (!did_m3_lazy and m3LazyDraftEnabled()) {
+                if (try dflash2_mod.Dflash2State.draftBlockBatchPooledLazy(
+                    if (use_df2_pool) &m.df2_kv_pool else null,
+                    ds_ptrs[0..n_draft],
+                    dw,
+                    ds_anchors[0..n_draft],
+                    m.embed_w,
+                    &m.lm_head,
+                    q2_opt,
+                    ds_sms[0..n_draft],
+                    max_drafts_grp,
+                )) |lres| {
+                    lazy_picks_bat = lres.picks;
+                    lazy_eff_drafts = lres.eff_drafts;
+                    var anchors_i32: [max_group_lanes]i32 = @splat(0);
+                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(ds_anchors[k_a]);
+                    const anchors_arr = mlx.mlx_array_new_data(&anchors_i32, &[_]c_int{ @intCast(n_lanes), 1 }, 2, .int32);
+                    defer _ = mlx.mlx_array_free(anchors_arr);
+                    const cat_pair = [_]Array{ anchors_arr, lazy_picks_bat };
+                    const cat_vec = mlx.mlx_vector_array_new_data(&cat_pair, 2);
+                    defer _ = mlx.mlx_vector_array_free(cat_vec);
+                    lazy_ids_2d = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_concatenate_axis(&lazy_ids_2d, cat_vec, 1, m.s));
+
+                    const w_lazy = 1 + lazy_eff_drafts;
+                    var ph_toks: [max_tree_nodes]u32 = @splat(0);
+                    for (0..n_lanes) |k_t| {
+                        ph_toks[0] = fs[k_t].tokens.slice()[0];
+                        trees[k_t] = TreeSpec.initLinear(ph_toks[0..w_lazy]);
+                    }
+                    did_m3_lazy = true;
+                    if (!g_m3_lazy_draft_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged M3 lazy batched draft + device-ID PLE gather (B={d}, W={d})\n", .{ n_lanes, w_lazy });
+                    }
                 }
             }
         }
@@ -14197,6 +14730,13 @@ pub fn draftStepGroup(
         for (0..n_lanes) |k_ow| orig_w[k_ow] = trees[k_ow].len;
     }
 
+    const fork_active = (lazy_modes_bat.ctx != null);
+    const fork_inputs_opt: ?ForkVerifyInputs = if (fork_active) .{
+        .modes = lazy_modes_bat,
+        .anc_all = lazy_anc_all,
+        .pos_all = lazy_pos_all,
+    } else null;
+
     var argmax_all: Array = .{ .ctx = null };
     defer cmm.freeArr(&argmax_all);
     try trunkVerifyForwardGroupWithIds(
@@ -14209,13 +14749,65 @@ pub fn draftStepGroup(
         true,
         sms[0..n_lanes],
         if (lazy_ids_2d.ctx != null) lazy_ids_2d else null,
+        fork_inputs_opt,
         caps[0..n_lanes],
         &.{},
         &argmax_all,
         &.{},
     );
     const t_vbuild: u64 = if (prof_on) mtpProfNowNs() else 0;
-    if (lazy_picks_bat.ctx != null) {
+    var round_fork_lin: u64 = 0;
+    var round_fork_f2: u64 = 0;
+    var round_fork_f3: u64 = 0;
+    if (fork_active) {
+        const ev_tri = [_]Array{ lazy_picks_bat, lazy_modes_bat, argmax_all };
+        const ev_vec = mlx.mlx_vector_array_new_data(&ev_tri, ev_tri.len);
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_eval(ev_vec));
+        const picks_ptr = mlx.mlx_array_data_int32(lazy_picks_bat) orelse return error.MtpDraftUnreadable;
+        const modes_ptr = mlx.mlx_array_data_int32(lazy_modes_bat) orelse return error.MtpDraftUnreadable;
+        for (0..n_lanes) |k_lz| {
+            const f_lz = &fs[k_lz];
+            const raw_m = modes_ptr[k_lz];
+            const mode_k: i32 = if (raw_m == 1 or raw_m == 2) raw_m else 0;
+            if (mode_k == 0) {
+                round_fork_lin += 1;
+            } else if (mode_k == 1) {
+                round_fork_f2 += 1;
+            } else {
+                round_fork_f3 += 1;
+            }
+            trees[k_lz].len = 1 + lazy_eff_drafts;
+            trees[k_lz].tokens[0] = f_lz.tokens.slice()[0];
+            for (0..lazy_eff_drafts) |tj| {
+                const tok_i32 = picks_ptr[k_lz * lazy_eff_drafts + tj];
+                if (tok_i32 < 0 or tok_i32 >= @as(i32, @intCast(m.config.vocab_size))) return error.MtpVerifyTokenOutOfRange;
+                trees[k_lz].tokens[1 + tj] = @intCast(tok_i32);
+            }
+            if (mode_k == 0) {
+                trees[k_lz].parents[0] = -1;
+                trees[k_lz].parents[1] = 0;
+                trees[k_lz].parents[2] = 1;
+                trees[k_lz].parents[3] = 2;
+                trees[k_lz].finalize();
+                const stops_lz = stopTokensOf(f_lz);
+                const kd_lz: usize = @min(@min(@as(usize, f_lz.accept_cap), lazy_eff_drafts), max_tree_nodes - 1);
+                var produced_n_lz: usize = 0;
+                for (0..kd_lz) |tj| {
+                    produced_n_lz += 1;
+                    if (std.mem.indexOfScalar(u32, stops_lz, trees[k_lz].tokens[1 + tj]) != null) break;
+                }
+                orig_w[k_lz] = 1 + produced_n_lz;
+            } else {
+                trees[k_lz].parents[0] = -1;
+                trees[k_lz].parents[1] = 0;
+                trees[k_lz].parents[2] = if (mode_k == 2) 0 else 1;
+                trees[k_lz].parents[3] = 0;
+                trees[k_lz].finalize();
+                orig_w[k_lz] = 1 + lazy_eff_drafts;
+            }
+        }
+    } else if (lazy_picks_bat.ctx != null) {
         const ev_pair = [_]Array{ lazy_picks_bat, argmax_all };
         const ev_vec = mlx.mlx_vector_array_new_data(&ev_pair, ev_pair.len);
         defer _ = mlx.mlx_vector_array_free(ev_vec);
@@ -14294,6 +14886,7 @@ pub fn draftStepGroup(
     @memset(lane_paths, @splat(0));
     var lane_path_lens: [max_group_lanes]usize = @splat(0);
     var lane_path_lens_i32: [max_group_lanes]i32 = @splat(1);
+    var lane_path_packs: [max_group_lanes]i32 = @splat(0);
     var lane_next_toks: [max_group_lanes]u32 = @splat(0);
     var gdn_persist_rows: [max_group_lanes]i32 = @splat(0);
     var ple_persist_rows: [max_group_lanes]i32 = @splat(0);
@@ -14332,6 +14925,7 @@ pub fn draftStepGroup(
         }
         lane_path_lens[k] = path_len;
         lane_path_lens_i32[k] = @intCast(path_len);
+        lane_path_packs[k] = packAcceptedPath(lane_paths[k][0..path_len]);
         lane_next_toks[k] = next_token;
         const is_seq = isSequentialPrefix(lane_paths[k][0..path_len]);
         if (!is_seq) {
@@ -14343,7 +14937,7 @@ pub fn draftStepGroup(
     }
 
     var gdn_bat_committed = false;
-    if (use_bat_gdn_commit and have_bat_caps and all_seq_prefix and n_lin > 0 and
+    if (use_bat_gdn_commit and have_bat_caps and (all_seq_prefix or fork_active) and n_lin > 0 and
         caps[0].gdn_root_ssms[0].ctx != null and
         (caps[0].gdn_final_ssms[0].ctx != null or (caps[0].gdn_no_root and groupGdnLazyCommitEnabled())) and
         caps[0].gdn_preworks[0].k.ctx != null and caps[0].gdn_conv_inputs[0].ctx != null)
@@ -14355,7 +14949,8 @@ pub fn draftStepGroup(
             caches[0..n_lanes],
             base_cops,
             n_lanes,
-            lane_path_lens_i32[0..n_lanes],
+            if (fork_active) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+            fork_active,
             all_full_accept,
             all_root_accept,
             caps[0].gdn_no_root,
@@ -14382,7 +14977,7 @@ pub fn draftStepGroup(
         }
     }
 
-    const ple_bat_committed = if (all_lanes_seq_prefix and
+    const ple_bat_committed = if ((all_lanes_seq_prefix or fork_active) and
         caps[0].ple_persist_cap >= @as(c_int, @intCast(n_lanes)) and
         caps[0].ple_batch_gvn.ctx != null)
         try commitGroupPleBatched(
@@ -14390,15 +14985,25 @@ pub fn draftStepGroup(
             trunk_slots[0..n_lanes],
             &caps[0],
             ple_persist_rows[0..n_lanes],
-            lane_path_lens_i32[0..n_lanes],
+            if (fork_active) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+            fork_active,
             &eval_batch,
             m.s,
         )
     else
         false;
 
-    const kv_bat_committed_mask: u16 = if (caps[0].kv_pool_used and all_lanes_seq_prefix and n_lanes >= 2)
-        try commitGroupKvAndQsaPooled(m, trunk_slots[0..n_lanes], caps[0..n_lanes], n_lanes, lane_path_lens_i32[0..n_lanes], &eval_batch, m.s)
+    const kv_bat_committed_mask: u16 = if (caps[0].kv_pool_used and (all_lanes_seq_prefix or fork_active) and n_lanes >= 2)
+        try commitGroupKvAndQsaPooled(
+            m,
+            trunk_slots[0..n_lanes],
+            caps[0..n_lanes],
+            n_lanes,
+            lane_path_lens_i32[0..n_lanes],
+            if (fork_active) lane_path_packs[0..n_lanes] else null,
+            &eval_batch,
+            m.s,
+        )
     else
         0;
     if (caps[0].kv_pool_used and kv_bat_committed_mask == 0) {
@@ -14670,6 +15275,9 @@ pub fn draftStepGroup(
         const sc = g_group_prof_commit_ns[n_lanes].fetchAdd(c_ns, .monotonic) + c_ns;
         const stot = g_group_prof_tot_ns[n_lanes].fetchAdd(tot_ns, .monotonic) + tot_ns;
         const smtot = g_group_prof_mtot[n_lanes].fetchAdd(m_tot_grp, .monotonic) + m_tot_grp;
+        const sflin = g_group_prof_fork_lin[n_lanes].fetchAdd(round_fork_lin, .monotonic) + round_fork_lin;
+        const sff2 = g_group_prof_fork_f2[n_lanes].fetchAdd(round_fork_f2, .monotonic) + round_fork_f2;
+        const sff3 = g_group_prof_fork_f3[n_lanes].fetchAdd(round_fork_f3, .monotonic) + round_fork_f3;
         if (roundProfAll() or rd == 5 or rd % 20 == 0) {
             const rf: f64 = @floatFromInt(rd);
             const avg_vb = @as(f64, @floatFromInt(svb)) / (rf * 1e6);
@@ -14689,6 +15297,12 @@ pub fn draftStepGroup(
                     @as(f64, @floatFromInt(smtot)) / rf,
                 },
             );
+            if (sflin + sff2 + sff3 > 0) {
+                log.info(
+                    "[SPLASH_FORK_PROF] lanes={d} rounds={d} linear={d} fork2={d} fork3={d} eps={d:.4}\n",
+                    .{ n_lanes, rd, sflin, sff2, sff3, dflash2_mod.splashForkEps() },
+                );
+            }
         }
     }
     return .ok;
@@ -15432,11 +16046,13 @@ const PersistentGroupGdnState = struct {
     cache_ops: ?*const abi.CacheOps = null,
     prev_path_lens_host: [max_group_lanes]i32 = @splat(0),
     prev_path_lens_arr: Array = .{ .ctx = null }, // [cap] i32
+    uses_path_packs: bool = false,
     layers: ?*PersistGdnLayerArray = null,
 };
 
 const DetachedPersistGdn = struct {
     pl: Array = .{ .ctx = null },
+    uses_path_packs: bool = false,
     layers: ?*PersistGdnLayerArray = null,
     n_lin: usize = 0,
     cap: usize = 0,
@@ -15484,6 +16100,7 @@ var g_persist_ple_active: std.atomic.Value(bool) = .init(false);
 fn detachPersistGdnLocked(clear_slot_flags: bool) DetachedPersistGdn {
     var out: DetachedPersistGdn = .{
         .pl = g_persist_gdn.prev_path_lens_arr,
+        .uses_path_packs = g_persist_gdn.uses_path_packs,
         .layers = g_persist_gdn.layers,
         .n_lin = g_persist_gdn.n_lin,
         .cap = g_persist_gdn.cap,
@@ -15534,6 +16151,7 @@ fn detachPersistGdnLocked(clear_slot_flags: bool) DetachedPersistGdn {
     g_persist_gdn.caches = @splat(null);
     g_persist_gdn.cache_ops = null;
     g_persist_gdn.prev_path_lens_host = @splat(0);
+    g_persist_gdn.uses_path_packs = false;
     g_persist_gdn_active.store(false, .release);
     return out;
 }
@@ -15750,6 +16368,7 @@ pub fn flushSlotFromPersistentGroup(
         defer freeDetachedPersistGdn(&det_whole);
         var snap_pl: Array = .{ .ctx = null };
         defer cmm.freeArr(&snap_pl);
+        var snap_uses_path_packs: bool = false;
         var snap_layers: ?*PersistGdnLayerArray = null;
         var snap_n_lin: usize = 0;
         var sr_found: i32 = -1;
@@ -15770,6 +16389,7 @@ pub fn flushSlotFromPersistentGroup(
                 p.* = @splat(.{});
                 snap_layers = p;
                 snap_pl = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
+                snap_uses_path_packs = g_persist_gdn.uses_path_packs;
                 const src_l = g_persist_gdn.layers.?;
                 for (0..g_persist_gdn.n_lin) |gi| {
                     errdefer p[gi].clearFree();
@@ -15819,16 +16439,49 @@ pub fn flushSlotFromPersistentGroup(
             for (0..snap_n_lin) |gi| {
                 if (!lp[gi].valid) continue;
                 var res = if (lp[gi].ssm_scale) |sc_arr|
-                    try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(
+                    (if (snap_uses_path_packs)
+                        try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8PathPackRowMap(
+                            lp[gi].ssm_state,
+                            sc_arr,
+                            lp[gi].pk,
+                            lp[gi].pv,
+                            lp[gi].pg,
+                            lp[gi].conv_in,
+                            snap_pl,
+                            rm_arr,
+                            out_state_dt,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            s,
+                        )
+                    else
+                        try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(
+                            lp[gi].ssm_state,
+                            sc_arr,
+                            lp[gi].pk,
+                            lp[gi].pv,
+                            lp[gi].pg,
+                            lp[gi].conv_in,
+                            snap_pl,
+                            rm_arr,
+                            out_state_dt,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            s,
+                        ))
+                else if (snap_uses_path_packs)
+                    try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyPathPackRowMap(
                         lp[gi].ssm_state,
-                        sc_arr,
                         lp[gi].pk,
                         lp[gi].pv,
                         lp[gi].pg,
                         lp[gi].conv_in,
                         snap_pl,
                         rm_arr,
-                        out_state_dt,
                         hk,
                         hv,
                         dk,
@@ -15965,16 +16618,49 @@ fn flushDetachedPersistGdn(
     for (0..det.n_lin) |gi| {
         if (!lp[gi].valid) continue;
         var res = if (lp[gi].ssm_scale) |sc_arr|
-            try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(
+            (if (det.uses_path_packs)
+                try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8PathPackRowMap(
+                    lp[gi].ssm_state,
+                    sc_arr,
+                    lp[gi].pk,
+                    lp[gi].pv,
+                    lp[gi].pg,
+                    lp[gi].conv_in,
+                    det.pl,
+                    rm_arr,
+                    det.out_state_dt,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    use_s,
+                )
+            else
+                try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(
+                    lp[gi].ssm_state,
+                    sc_arr,
+                    lp[gi].pk,
+                    lp[gi].pv,
+                    lp[gi].pg,
+                    lp[gi].conv_in,
+                    det.pl,
+                    rm_arr,
+                    det.out_state_dt,
+                    hk,
+                    hv,
+                    dk,
+                    dv,
+                    use_s,
+                ))
+        else if (det.uses_path_packs)
+            try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyPathPackRowMap(
                 lp[gi].ssm_state,
-                sc_arr,
                 lp[gi].pk,
                 lp[gi].pv,
                 lp[gi].pg,
                 lp[gi].conv_in,
                 det.pl,
                 rm_arr,
-                det.out_state_dt,
                 hk,
                 hv,
                 dk,
@@ -16111,6 +16797,7 @@ fn tryMatchPersistGdn(
     model_ptr: usize,
     trunk_slots: []const *model_mod.SlotState,
     allow_q8: bool,
+    allow_path_packs: bool,
     out_rows: *[max_group_lanes]i32,
     out_cap: *usize,
     out_gen: *u64,
@@ -16123,6 +16810,7 @@ fn tryMatchPersistGdn(
     defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
     if (!g_persist_gdn.active or g_persist_gdn.model_ptr != model_ptr) return false;
     if (g_persist_gdn.layers == null or g_persist_gdn.prev_path_lens_arr.ctx == null) return false;
+    if (g_persist_gdn.uses_path_packs and !allow_path_packs) return false;
     if (!allow_q8) {
         if (gdn.gdnStateQ8Enabled()) return false;
         if (g_persist_gdn.layers) |lp_q| {
@@ -16138,6 +16826,10 @@ fn tryMatchPersistGdn(
         if (!sl.gdn_group_bound or sl.gdn_group_gen != g_persist_gdn.gen) return false;
         const sr: usize = sl.gdn_group_row;
         if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl) return false;
+        if (allow_path_packs and !g_persist_gdn.uses_path_packs) {
+            const pl_sr = g_persist_gdn.prev_path_lens_host[sr];
+            if (pl_sr < 0 or pl_sr > 4) return false;
+        }
         out_rows[k] = @intCast(sr);
         if (sr != k) identity = false;
     }
@@ -16147,16 +16839,26 @@ fn tryMatchPersistGdn(
     return true;
 }
 
+fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.SlotState) bool {
+    var dummy_rows: [max_group_lanes]i32 = undefined;
+    var dummy_cap: usize = 0;
+    var dummy_gen: u64 = 0;
+    var dummy_sparse: bool = false;
+    return tryMatchPersistGdn(model_ptr, trunk_slots, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse);
+}
+
 fn tryTakePersistGdnLayer(
     model_ptr: usize,
     gen: u64,
     gi: usize,
     layer_u32: u32,
+    want_path_packs: bool,
 ) !?LazyGdnLayerHit {
     if (!g_persist_gdn_active.load(.acquire)) return null;
     _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
     defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
     if (!g_persist_gdn.active or g_persist_gdn.model_ptr != model_ptr or g_persist_gdn.gen != gen) return null;
+    if (!want_path_packs and g_persist_gdn.uses_path_packs) return null;
     const lp = g_persist_gdn.layers orelse return null;
     if (gi >= g_persist_gdn.n_lin or !lp[gi].valid or lp[gi].layer_u32 != layer_u32 or g_persist_gdn.prev_path_lens_arr.ctx == null) return null;
     var h_val: LazyGdnLayerHit = .{};
@@ -16169,7 +16871,17 @@ fn tryTakePersistGdnLayer(
     h_val.prev_pv = try cmm.cloneArr(lp[gi].pv);
     h_val.prev_pg = try cmm.cloneArr(lp[gi].pg);
     h_val.prev_conv_in = try cmm.cloneArr(lp[gi].conv_in);
-    h_val.prev_path_lens = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
+    if (want_path_packs and !g_persist_gdn.uses_path_packs) {
+        var packed_host: [max_group_lanes]i32 = @splat(0);
+        for (0..g_persist_gdn.cap) |sr| {
+            if (g_persist_gdn.alive[sr]) {
+                packed_host[sr] = packLinearPathLen(g_persist_gdn.prev_path_lens_host[sr]);
+            }
+        }
+        h_val.prev_path_lens = mlx.mlx_array_new_data(&packed_host, &[_]c_int{@intCast(g_persist_gdn.cap)}, 1, .int32);
+    } else {
+        h_val.prev_path_lens = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
+    }
     return h_val;
 }
 
@@ -16183,6 +16895,7 @@ fn publishPersistGdnCommit(
     persist_gen: u64,
     persist_rows: []const i32,
     path_lens: []const i32,
+    uses_path_packs: bool,
     staged_ptr: *?*PersistGdnLayerArray,
     s: Stream,
 ) !void {
@@ -16218,11 +16931,13 @@ fn publishPersistGdnCommit(
         if (in_place_ok) {
             // Steady-state in-place update: keep existing gen, cap, alive, slots, caches.
             det_old.pl = g_persist_gdn.prev_path_lens_arr;
+            det_old.uses_path_packs = g_persist_gdn.uses_path_packs;
             det_old.layers = g_persist_gdn.layers;
             det_old.n_lin = g_persist_gdn.n_lin;
             g_persist_gdn.prev_path_lens_arr = pl_arr;
             pl_arr = .{ .ctx = null };
             g_persist_gdn.prev_path_lens_host = pl_host;
+            g_persist_gdn.uses_path_packs = uses_path_packs;
             g_persist_gdn.layers = layers_ptr;
             staged_ptr.* = null;
             g_persist_gdn.n_lin = n_lin;
@@ -16258,6 +16973,7 @@ fn publishPersistGdnCommit(
             g_persist_gdn.prev_path_lens_host = pl_host;
             g_persist_gdn.prev_path_lens_arr = pl_arr;
             pl_arr = .{ .ctx = null };
+            g_persist_gdn.uses_path_packs = uses_path_packs;
             g_persist_gdn.layers = layers_ptr;
             staged_ptr.* = null;
             for (0..n_lanes) |k| {
@@ -16321,6 +17037,7 @@ fn commitGroupPleBatched(
     cap0: *const VerifyCapture,
     ple_rows: []const i32,
     path_lens: []const i32,
+    uses_path_packs: bool,
     eval_batch: *CommitEvalBatch,
     s: Stream,
 ) !bool {
@@ -16354,7 +17071,10 @@ fn commitGroupPleBatched(
     }
     const prev_opt: ?Array = if (cap0.ple_batch_prev.ctx != null) cap0.ple_batch_prev else null;
     const rm_opt: ?Array = if (rm_arr.ctx != null) rm_arr else null;
-    var next_conv = try tnx.qwen4.ple.pleCommitBatch(prev_opt, cap0.ple_batch_gvn, pl_arr, rm_opt, state_cap, state_len, ch, s);
+    var next_conv = if (uses_path_packs)
+        try tnx.qwen4.ple.pleCommitBatchPathPack(prev_opt, cap0.ple_batch_gvn, pl_arr, rm_opt, state_cap, state_len, ch, s)
+    else
+        try tnx.qwen4.ple.pleCommitBatch(prev_opt, cap0.ple_batch_gvn, pl_arr, rm_opt, state_cap, state_len, ch, s);
     defer cmm.freeArr(&next_conv);
 
     if (m.dflash2 != null and dflash2DeferCommitMode() == 2) {
@@ -16492,6 +17212,7 @@ fn commitGroupGdnBatched(
     cache_ops: *const abi.CacheOps,
     n_lanes: usize,
     path_lens: []const i32,
+    uses_path_packs: bool,
     all_full_accept: bool,
     all_root_accept: bool,
     no_root: bool,
@@ -16580,6 +17301,7 @@ fn commitGroupGdnBatched(
             persist_gen,
             persist_rows,
             path_lens,
+            uses_path_packs,
             &staged_opt,
             s,
         );
@@ -16601,6 +17323,7 @@ fn commitGroupGdnBatched(
     };
     const has_q8_root = root_ssm_scales.len > 0 and root_ssm_scales[0].ctx != null;
     const use_lazy_commit = lazy_allowed and
+        !uses_path_packs and
         !persist_needs_row_map and
         !has_q8_root and
         groupGdnLazyCommitEnabled() and
@@ -16759,9 +17482,44 @@ fn commitGroupGdnBatched(
             try mlx.check(mlx.mlx_contiguous(&next_conv_bat, sl, false, s));
             next_ssm_bat = try cmm.cloneArr(root_ssms[gi]);
         } else {
+            if (uses_path_packs and !no_root) return error.InvalidVerifyGroup;
             var res = if (no_root)
                 (if (root_ssm_scales[gi].ctx != null)
-                    (if (persist_needs_row_map)
+                    (if (uses_path_packs)
+                        (if (persist_needs_row_map)
+                            try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8PathPackRowMap(
+                                root_ssms[gi],
+                                root_ssm_scales[gi],
+                                preworks[gi].k,
+                                preworks[gi].v,
+                                preworks[gi].gb,
+                                conv_inputs[gi],
+                                pl_cap_arr,
+                                rm_arr,
+                                out_state_dt_c,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                s,
+                            )
+                        else
+                            try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8PathPack(
+                                root_ssms[gi],
+                                root_ssm_scales[gi],
+                                preworks[gi].k,
+                                preworks[gi].v,
+                                preworks[gi].gb,
+                                conv_inputs[gi],
+                                pl_arr,
+                                out_state_dt_c,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                s,
+                            ))
+                    else if (persist_needs_row_map)
                         try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyQ8RowMap(
                             root_ssms[gi],
                             root_ssm_scales[gi],
@@ -16788,6 +17546,36 @@ fn commitGroupGdnBatched(
                             conv_inputs[gi],
                             pl_arr,
                             out_state_dt_c,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            s,
+                        ))
+                else if (uses_path_packs)
+                    (if (persist_needs_row_map)
+                        try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyPathPackRowMap(
+                            root_ssms[gi],
+                            preworks[gi].k,
+                            preworks[gi].v,
+                            preworks[gi].gb,
+                            conv_inputs[gi],
+                            pl_cap_arr,
+                            rm_arr,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            s,
+                        )
+                    else
+                        try tnx.qwen4.epilogue.gdnCommitBatchFromInOnlyPathPack(
+                            root_ssms[gi],
+                            preworks[gi].k,
+                            preworks[gi].v,
+                            preworks[gi].gb,
+                            conv_inputs[gi],
+                            pl_arr,
                             hk,
                             hv,
                             dk,
@@ -17016,6 +17804,7 @@ fn commitGroupKvAndQsaPooled(
     caps: []const VerifyCapture,
     n_lanes: usize,
     lane_path_lens: []const i32,
+    lane_path_packs_opt: ?[]const i32,
     eval_batch: *CommitEvalBatch,
     s: Stream,
 ) !u16 {
@@ -17063,6 +17852,11 @@ fn commitGroupKvAndQsaPooled(
     defer _ = mlx.mlx_array_free(src_arr);
     const len_arr = mlx.mlx_array_new_data(&acc_len_h, &[_]c_int{b_c}, 1, .int32);
     defer _ = mlx.mlx_array_free(len_arr);
+    var packs_arr: Array = .{ .ctx = null };
+    defer cmm.freeArr(&packs_arr);
+    if (lane_path_packs_opt) |packs_sl| {
+        packs_arr = mlx.mlx_array_new_data(packs_sl.ptr, &[_]c_int{b_c}, 1, .int32);
+    }
     const ot_arr = mlx.mlx_array_new_data(&old_tail_h, &[_]c_int{b_c}, 1, .int32);
     defer _ = mlx.mlx_array_free(ot_arr);
     const db_arr = mlx.mlx_array_new_data(&dst_blk_h, &[_]c_int{b_c}, 1, .int32);
@@ -17080,39 +17874,73 @@ fn commitGroupKvAndQsaPooled(
         if (caps[0].kv_ks[qi].ctx == null or caps[0].kv_vs[qi].ctx == null or caps[0].qsa_raw_ks[qi].ctx == null) continue;
         const aw = &ly.attn.full;
 
-        const next_kv_dep = try tnx.qsa.qsaKvPoolAppendBatch(
-            pool.kv_pool[qi],
-            caps[0].kv_ks[qi],
-            caps[0].kv_vs[qi],
-            sr_arr,
-            dst_arr,
-            src_arr,
-            len_arr,
-            pool.kv_dep[qi],
-            b_c,
-            max_acc_len,
-            s,
-        );
+        const next_kv_dep = if (packs_arr.ctx != null)
+            try tnx.qsa.qsaKvPoolAppendBatchPathPack(
+                pool.kv_pool[qi],
+                caps[0].kv_ks[qi],
+                caps[0].kv_vs[qi],
+                sr_arr,
+                dst_arr,
+                src_arr,
+                packs_arr,
+                pool.kv_dep[qi],
+                b_c,
+                max_acc_len,
+                s,
+            )
+        else
+            try tnx.qsa.qsaKvPoolAppendBatch(
+                pool.kv_pool[qi],
+                caps[0].kv_ks[qi],
+                caps[0].kv_vs[qi],
+                sr_arr,
+                dst_arr,
+                src_arr,
+                len_arr,
+                pool.kv_dep[qi],
+                b_c,
+                max_acc_len,
+                s,
+            );
         cmm.freeArr(&pool.kv_dep[qi]);
         pool.kv_dep[qi] = next_kv_dep;
 
-        const next_qsa_dep = try tnx.qsa.qsaPoolCommitTailsAndBlocks(
-            pool.raw_tail_pool[qi],
-            pool.pooled_k_pool[qi],
-            caps[0].qsa_raw_ks[qi],
-            aw.idx_k_norm,
-            sr_arr,
-            src_arr,
-            len_arr,
-            ot_arr,
-            db_arr,
-            pool.qsa_dep[qi],
-            b_c,
-            rope_dims,
-            c.rope_theta,
-            c.rms_norm_eps,
-            s,
-        );
+        const next_qsa_dep = if (packs_arr.ctx != null)
+            try tnx.qsa.qsaPoolCommitTailsAndBlocksPathPack(
+                pool.raw_tail_pool[qi],
+                pool.pooled_k_pool[qi],
+                caps[0].qsa_raw_ks[qi],
+                aw.idx_k_norm,
+                sr_arr,
+                src_arr,
+                packs_arr,
+                ot_arr,
+                db_arr,
+                pool.qsa_dep[qi],
+                b_c,
+                rope_dims,
+                c.rope_theta,
+                c.rms_norm_eps,
+                s,
+            )
+        else
+            try tnx.qsa.qsaPoolCommitTailsAndBlocks(
+                pool.raw_tail_pool[qi],
+                pool.pooled_k_pool[qi],
+                caps[0].qsa_raw_ks[qi],
+                aw.idx_k_norm,
+                sr_arr,
+                src_arr,
+                len_arr,
+                ot_arr,
+                db_arr,
+                pool.qsa_dep[qi],
+                b_c,
+                rope_dims,
+                c.rope_theta,
+                c.rms_norm_eps,
+                s,
+            );
         cmm.freeArr(&pool.qsa_dep[qi]);
         pool.qsa_dep[qi] = next_qsa_dep;
         pool.qsa_dirty = true;
@@ -17760,6 +18588,7 @@ pub fn draftFinishGroup(
                     bat_cops.?,
                     n_lanes,
                     path_lens_i32[0..n_lanes],
+                    false,
                     all_full_accept,
                     all_root_accept,
                     cap0.gdn_no_root,
@@ -17794,6 +18623,7 @@ pub fn draftFinishGroup(
             &mtp_slots[0].open_verify.?.verify_cap,
             ple_persist_rows[0..n_lanes],
             path_lens_i32[0..n_lanes],
+            false,
             &eval_batch,
             m.s,
         )

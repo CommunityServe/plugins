@@ -1504,11 +1504,7 @@ pub const AttnProjOut = struct {
 };
 
 fn blockConfigForAttn(fmt: h8l.Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
-    const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
-    if (tile_mode > 0) {
-        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
-    }
-    return tnx.blockConfigFor(fmt, m, n, k);
+    return h8l.blockConfigForHint8(fmt, m, n, k);
 }
 
 pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, aw: *const FullAttnWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
