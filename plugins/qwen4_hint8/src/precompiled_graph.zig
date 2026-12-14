@@ -11,6 +11,7 @@
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY=0|1`: enable coalesced-CB lazy replay (`mlx_precompiled_graph_run_lazy`, default ON whenever exported).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_HYBRID_KICK=1`: run Segment 0 eagerly via `runIntoBuf(..., true)` to wake GPU early while keeping Segments 1..N coalesced via `runLazyIntoBuf` (default OFF).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BRANCH_TREE=1`: allow solo `B=1` branching-tree verify (`!is_linear` with PLE) to execute inside `PrecompiledGraph` via `pleDilatedConvAddTree` (default OFF).
+//! - `MLX_SERVE_QWEN4_PG_DENSE_1GRAPH=1`: enable 1-graph 40-layer dense verify precompiled graph (both solo `B=1` and batched `B>=2`, default OFF).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
@@ -90,6 +91,7 @@ var g_df2_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_lazy_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_hybrid_kick_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_branch_tree_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_dense_1graph_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
 var g_batch_min_hits_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 1..4096 (default 6)
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -218,6 +220,23 @@ pub fn isBranchTreeEnabled() bool {
 /// Returns the previous cached state for `defer _ = setBranchTreeOverrideForTest(prev);`.
 pub fn setBranchTreeOverrideForTest(val: u8) u8 {
     return g_branch_tree_flag.swap(val, .monotonic);
+}
+
+pub fn isDense1GraphEnabled() bool {
+    const cached = g_dense_1graph_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PG_DENSE_1GRAPH")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_dense_1graph_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isDense1GraphEnabled()` for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setDense1GraphOverrideForTest(prev);`.
+pub fn setDense1GraphOverrideForTest(val: u8) u8 {
+    return g_dense_1graph_flag.swap(val, .monotonic);
 }
 
 pub fn earlyKickOps() c_int {
@@ -641,10 +660,11 @@ pub fn compileWithOpts(
 
 // ── Per-Model Thread-Safe Segment Graph Cache ──
 
-pub const max_seg_lin_layers: usize = 8;
+pub const max_seg_lin_layers: usize = 32;
+pub const max_seg_full_layers: usize = 16;
 pub const max_seg_df2_taps: usize = 8;
-pub const max_seg_inputs: usize = 64;
-pub const max_seg_outputs: usize = 96;
+pub const max_seg_inputs: usize = 256;
+pub const max_seg_outputs: usize = 256;
 
 pub const ModelFingerprint = struct {
     layers_ptr: usize = 0,
@@ -669,7 +689,7 @@ pub const SegmentKey = struct {
     seg_idx: u16 = 0,
     batch_rows: u16 = 1,
     w_rows: u16 = 1,
-    kind: u8 = 0, // 0 = solo B=1 verify, 1 = group batched verify
+    kind: u8 = 0, // 0 = solo B=1 verify, 1 = group batched verify, 2 = solo 1-graph dense, 3 = group 1-graph dense
     qsa_mode: u8 = 0, // 0 = no QSA, 1 = QSA fused idx_q, 2 = QSA sliced idx_qk
 
     pub fn hash(self: SegmentKey) u64 {
@@ -702,6 +722,12 @@ pub const LinCaptureIdx = struct {
     root_ssm_sync: i16 = -1,
 };
 
+pub const FullCaptureIdx = struct {
+    k_rope: i16 = -1,
+    v_t: i16 = -1,
+    k_raw: i16 = -1,
+};
+
 pub const Df2TapIdx = struct {
     cap_idx: u8 = 0,
     out_idx: u16 = 0,
@@ -711,10 +737,12 @@ pub const SegLayout = struct {
     n_inputs: u16 = 0,
     n_outputs: u16 = 0,
     n_lin: u8 = 0,
+    n_full: u8 = 0,
     n_df2_taps: u8 = 0,
     ple_conv_cat: i16 = -1,
     ple_batch_gvn: i16 = -1,
     lin_caps: [max_seg_lin_layers]LinCaptureIdx = @splat(.{}),
+    full_caps: [max_seg_full_layers]FullCaptureIdx = @splat(.{}),
     df2_taps: [max_seg_df2_taps]Df2TapIdx = @splat(.{}),
     // Non-final segment outputs (Full-Attn Pre-QSA boundary):
     h_idx: i16 = -1,
@@ -1554,6 +1582,30 @@ test "qwen4_hint8: precompiled_graph isBranchTreeEnabled defaults OFF and honors
     try testing.expect(isBranchTreeEnabled());
     _ = setBranchTreeOverrideForTest(1);
     try testing.expect(!isBranchTreeEnabled());
+}
+
+test "qwen4_hint8: precompiled_graph isDense1GraphEnabled defaults OFF and honors test override" {
+    const testing = std.testing;
+    const prev = setDense1GraphOverrideForTest(0);
+    defer _ = setDense1GraphOverrideForTest(prev);
+    if (std.c.getenv("MLX_SERVE_QWEN4_PG_DENSE_1GRAPH") == null) {
+        try testing.expect(!isDense1GraphEnabled());
+    }
+    _ = setDense1GraphOverrideForTest(2);
+    try testing.expect(isDense1GraphEnabled());
+    _ = setDense1GraphOverrideForTest(1);
+    try testing.expect(!isDense1GraphEnabled());
+
+    var lay: SegLayout = .{ .n_full = 10 };
+    lay.full_caps[0] = .{ .k_rope = 1, .v_t = 2, .k_raw = 3 };
+    try testing.expectEqual(@as(u8, 10), lay.n_full);
+    try testing.expectEqual(@as(i16, 1), lay.full_caps[0].k_rope);
+    try testing.expectEqual(@as(i16, -1), lay.full_caps[9].k_rope);
+
+    const k_solo: SegmentKey = .{ .seg_idx = 4, .batch_rows = 1, .w_rows = 8, .kind = 2 };
+    const k_grp: SegmentKey = .{ .seg_idx = 4, .batch_rows = 64, .w_rows = 4, .kind = 3 };
+    try testing.expect(!k_solo.eql(k_grp));
+    try testing.expect(k_solo.hash() != k_grp.hash());
 }
 
 test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape caps" {

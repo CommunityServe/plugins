@@ -130,7 +130,7 @@ pub fn groupBlockWidth(n_lanes: usize) usize {
 pub fn groupBlockWidthWithMin(n_lanes: usize, min_auto_w: u8) usize {
     if (n_lanes <= 1) return 8;
     if (group_planner.isAutoPlannerEnabled()) {
-        return @as(usize, group_planner.chooseGlobalWidth(n_lanes, min_auto_w, group_planner.max_width));
+        return @as(usize, group_planner.chooseGlobalWidth(n_lanes, min_auto_w, group_planner.effectiveMaxWidth()));
     }
     if (n_lanes <= 2) return cachedGroupBlockEnv(&g_group_w2_cache, "MLX_SERVE_QWEN4_GROUP_W2", 4);
     if (n_lanes <= 4) return cachedGroupBlockEnv(&g_group_w4_cache, "MLX_SERVE_QWEN4_GROUP_W4", 3);
@@ -7391,6 +7391,8 @@ fn soloAttnPostQsaOproj(
 var g_solo_pg_engaged_logged: std.atomic.Value(bool) = .init(false);
 var g_solo_pg_branch_engaged_logged: std.atomic.Value(bool) = .init(false);
 var g_solo_pg_fallback_logged: std.atomic.Value(bool) = .init(false);
+var g_solo_pg_dense_1graph_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_solo_pg_dense_1graph_fallback_logged: std.atomic.Value(bool) = .init(false);
 var g_solo_pg_ustats_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 
 fn moeUstatsEnvActive() bool {
@@ -8331,6 +8333,948 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
     return try out_list.toOwnedSlice(std.heap.c_allocator);
 }
 
+const Dense1GraphOutcome = enum {
+    engaged,
+    decline_to_segs,
+    return_false,
+};
+
+const SoloDense1GraphBuildCtx = struct {
+    m: *load_mod.LoadedModel,
+    sc_ver: *gdn.GdnScratch,
+    n_lin: usize,
+    n_full: usize,
+    has_ple: bool,
+    has_prev_ple: bool,
+    seq_len: c_int,
+    offset: c_int,
+    min_ns: c_int,
+    is_linear: bool,
+    greedy_only: bool,
+    has_suppress_mask: bool,
+    df2_tap_mode: dflash2_mod.TapMode,
+    use_solo_lazy_gdn: bool,
+    layout: precompiled_graph.SegLayout = .{},
+};
+
+fn buildSoloDense1GraphOutputs(ctx: *SoloDense1GraphBuildCtx, inputs: []const Array) anyerror![]Array {
+    const m = ctx.m;
+    const c = m.config;
+    const s = m.s;
+    const batch: c_int = 1;
+    const seq_len = ctx.seq_len;
+    const hc_cnt: c_int = @intCast(c.hc_count);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
+
+    ctx.layout = .{};
+    ctx.layout.n_inputs = @intCast(inputs.len);
+    ctx.layout.n_lin = @intCast(ctx.n_lin);
+    ctx.layout.n_full = @intCast(ctx.n_full);
+
+    var out_list: std.ArrayList(Array) = .empty;
+    errdefer {
+        for (out_list.items) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        out_list.deinit(std.heap.c_allocator);
+    }
+
+    var in_pos: usize = 0;
+    const ids_arr = inputs[in_pos];
+    in_pos += 1;
+
+    var tree_table_arr: Array = .{ .ctx = null };
+    var solo_prev_path_arr: Array = .{ .ctx = null };
+    var lin_conv_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_ssm_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_sync_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pk_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pv_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_pg_ins: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    if (ctx.n_lin > 0) {
+        if (ctx.use_solo_lazy_gdn) {
+            if (!ctx.is_linear) {
+                tree_table_arr = inputs[in_pos];
+                in_pos += 1;
+            }
+            solo_prev_path_arr = inputs[in_pos];
+            in_pos += 1;
+            for (0..ctx.n_lin) |j| {
+                lin_ssm_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_sync_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pk_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_pg_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_conv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+            }
+        } else {
+            tree_table_arr = inputs[in_pos];
+            in_pos += 1;
+            for (0..ctx.n_lin) |j| {
+                lin_conv_ins[j] = inputs[in_pos];
+                in_pos += 1;
+                lin_ssm_ins[j] = inputs[in_pos];
+                in_pos += 1;
+            }
+        }
+    }
+
+    var pre_ple_emb: Array = .{ .ctx = null };
+    var prev_ple_conv_opt: ?Array = null;
+    var ple_tap_idx_opt: ?Array = null;
+    if (ctx.has_ple) {
+        pre_ple_emb = inputs[in_pos];
+        in_pos += 1;
+        if (ctx.has_prev_ple) {
+            prev_ple_conv_opt = inputs[in_pos];
+            in_pos += 1;
+        }
+        if (!ctx.is_linear) {
+            ple_tap_idx_opt = inputs[in_pos];
+            in_pos += 1;
+        }
+    }
+
+    const angles_in = inputs[in_pos];
+    in_pos += 1;
+    const anc_in = inputs[in_pos];
+    in_pos += 1;
+    const slot_row_in = inputs[in_pos];
+    in_pos += 1;
+    const hist_len_in = inputs[in_pos];
+    in_pos += 1;
+
+    var kv_pool_ins: [precompiled_graph.max_seg_full_layers]Array = @splat(.{ .ctx = null });
+    var kv_dep_ins: [precompiled_graph.max_seg_full_layers]Array = @splat(.{ .ctx = null });
+    for (0..ctx.n_full) |qi_in| {
+        kv_pool_ins[qi_in] = inputs[in_pos];
+        in_pos += 1;
+        kv_dep_ins[qi_in] = inputs[in_pos];
+        in_pos += 1;
+    }
+
+    var suppress_mask_in: abi.Array = .{ .ctx = null };
+    if (ctx.has_suppress_mask) {
+        suppress_mask_in = .{ .ctx = inputs[in_pos].ctx };
+        in_pos += 1;
+    }
+    if (in_pos != inputs.len) return error.PrecompiledGraphInputMismatch;
+
+    var h: Array = .{ .ctx = null };
+    defer cmm.freeArr(&h);
+    var pending: ?hc.HcPending = null;
+    defer if (pending) |*pd| pd.deinit();
+
+    {
+        var emb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(emb);
+        try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, ids_arr, 0, s));
+        var emb3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(emb3);
+        try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ batch, seq_len, @intCast(c.hidden_size) }, 3, s));
+        h = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_tile(&h, emb3, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
+    }
+
+    var lin_local: usize = 0;
+    var qi: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        const layer_u32: u32 = @intCast(li);
+        if (l.ple) |*pw| {
+            try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+            var ple_cat: Array = .{ .ctx = null };
+            errdefer cmm.freeArr(&ple_cat);
+            const next_h_ple = if (ctx.is_linear)
+                try pleVerifyLinearFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, h, batch, seq_len, s, &ple_cat)
+            else
+                try pleVerifyTreeFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, ple_tap_idx_opt.?, h, batch, seq_len, s, &ple_cat);
+            cmm.freeArr(&h);
+            h = next_h_ple;
+            if (ple_cat.ctx != null) {
+                const cat_arr = ple_cat;
+                ple_cat = .{ .ctx = null };
+                ctx.layout.ple_conv_cat = try appendOutOwned(&out_list, cat_arr);
+            }
+        }
+
+        var pre_a = try hc.hcReadPending(c, &h, &l.hc_attn, m.ones_hidden, batch, seq_len, &pending, s);
+        defer pre_a.deinit();
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode == .attn_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, try cmm.cloneArr(pre_a.mixed));
+                }
+            }
+        }
+        const a_rot_opt: ?Array = if (pre_a.mixed_rot.ctx != null) pre_a.mixed_rot else null;
+
+        switch (l.attn) {
+            .linear => |*gw| {
+                if (lin_local >= precompiled_graph.max_seg_lin_layers) return error.PrecompiledGraphOutputOverflow;
+                var ci_out: Array = .{ .ctx = null };
+                errdefer cmm.freeArr(&ci_out);
+                var pw_out: gdn_dec.Prework = .{};
+                errdefer {
+                    cmm.freeArr(&pw_out.k);
+                    cmm.freeArr(&pw_out.v);
+                    cmm.freeArr(&pw_out.gb);
+                }
+                var fb_ssm_unused: Array = .{ .ctx = null };
+                defer cmm.freeArr(&fb_ssm_unused);
+                var fb_conv_unused: Array = .{ .ctx = null };
+                defer cmm.freeArr(&fb_conv_unused);
+                var fin_ssm: Array = .{ .ctx = null };
+                errdefer cmm.freeArr(&fin_ssm);
+                var fin_conv: Array = .{ .ctx = null };
+                errdefer cmm.freeArr(&fin_conv);
+                var ssm_sync_out: Array = .{ .ctx = null };
+                errdefer cmm.freeArr(&ssm_sync_out);
+
+                const solo_lazy_in_opt: ?SoloLazyLayerInputs = if (ctx.use_solo_lazy_gdn) .{
+                    .prev_ssm_state = lin_ssm_ins[lin_local],
+                    .prev_ssm_sync = lin_sync_ins[lin_local],
+                    .prev_pk = lin_pk_ins[lin_local],
+                    .prev_pv = lin_pv_ins[lin_local],
+                    .prev_pg = lin_pg_ins[lin_local],
+                    .prev_conv_in = lin_conv_ins[lin_local],
+                    .prev_path = solo_prev_path_arr,
+                } else null;
+
+                const attn_out = try gdnVerifyLayerFromStates(
+                    c,
+                    gw,
+                    ctx.sc_ver,
+                    pre_a.mixed,
+                    a_rot_opt,
+                    null,
+                    lin_conv_ins[lin_local],
+                    lin_ssm_ins[lin_local],
+                    batch,
+                    seq_len,
+                    null,
+                    ctx.is_linear,
+                    tree_table_arr,
+                    s,
+                    &ci_out,
+                    &pw_out,
+                    &fb_ssm_unused,
+                    &fb_conv_unused,
+                    &fin_ssm,
+                    &fin_conv,
+                    solo_lazy_in_opt,
+                    if (ctx.use_solo_lazy_gdn) &ssm_sync_out else null,
+                );
+                defer _ = mlx.mlx_array_free(attn_out);
+
+                var lc: precompiled_graph.LinCaptureIdx = .{};
+                if (ci_out.ctx != null) {
+                    const arr_ci = ci_out;
+                    ci_out = .{ .ctx = null };
+                    lc.conv_input = try appendOutOwned(&out_list, arr_ci);
+                }
+                if (pw_out.k.ctx != null) {
+                    const arr_k = pw_out.k;
+                    pw_out.k = .{ .ctx = null };
+                    lc.k = try appendOutOwned(&out_list, arr_k);
+                }
+                if (pw_out.v.ctx != null) {
+                    const arr_v = pw_out.v;
+                    pw_out.v = .{ .ctx = null };
+                    lc.v = try appendOutOwned(&out_list, arr_v);
+                }
+                if (pw_out.gb.ctx != null) {
+                    const arr_gb = pw_out.gb;
+                    pw_out.gb = .{ .ctx = null };
+                    lc.gb = try appendOutOwned(&out_list, arr_gb);
+                }
+                if (fin_conv.ctx != null) {
+                    const arr_fc = fin_conv;
+                    fin_conv = .{ .ctx = null };
+                    lc.final_conv = try appendOutOwned(&out_list, arr_fc);
+                }
+                if (fin_ssm.ctx != null) {
+                    const arr_fs = fin_ssm;
+                    fin_ssm = .{ .ctx = null };
+                    lc.final_ssm = try appendOutOwned(&out_list, arr_fs);
+                }
+                if (ssm_sync_out.ctx != null) {
+                    const arr_sy = ssm_sync_out;
+                    ssm_sync_out = .{ .ctx = null };
+                    lc.root_ssm_sync = try appendOutOwned(&out_list, arr_sy);
+                }
+                ctx.layout.lin_caps[lin_local] = lc;
+                lin_local += 1;
+
+                try hc.hcWriteOrDefer(c, &h, attn_out, pre_a.inj, batch, seq_len, &l.hc_mlp, &pending, s);
+            },
+            .full => |*aw| {
+                if (qi >= precompiled_graph.max_seg_full_layers) return error.PrecompiledGraphOutputOverflow;
+                var pq = try soloAttnPreQsaJoinedFast(c, aw, pre_a.mixed, a_rot_opt, angles_in, seq_len, 0, s);
+                defer pq.deinit();
+
+                const solo_lane = [_]tnx.qsa.QsaPooledTreeLane{.{
+                    .row_off = 0,
+                    .q_len = seq_len,
+                    .p0 = ctx.offset,
+                    .kb = 0,
+                    .nb_blk_limit = 0,
+                    .tree_mode = true,
+                }};
+                const attn_out = try tnx.qsa.qsaGatherSdpaTreePooledWithNs(
+                    pq.q_rope,
+                    pq.k_rope,
+                    pq.v_t,
+                    kv_pool_ins[qi],
+                    slot_row_in,
+                    hist_len_in,
+                    null,
+                    anc_in,
+                    kv_dep_ins[qi],
+                    &solo_lane,
+                    ratio,
+                    attn_scale,
+                    ctx.min_ns,
+                    s,
+                );
+                defer _ = mlx.mlx_array_free(attn_out);
+
+                var fc: precompiled_graph.FullCaptureIdx = .{};
+                const kr_out = pq.k_rope;
+                pq.k_rope = .{ .ctx = null };
+                fc.k_rope = try appendOutOwned(&out_list, kr_out);
+                const vt_out = pq.v_t;
+                pq.v_t = .{ .ctx = null };
+                fc.v_t = try appendOutOwned(&out_list, vt_out);
+                const kraw_out = pq.k_raw;
+                pq.k_raw = .{ .ctx = null };
+                fc.k_raw = try appendOutOwned(&out_list, kraw_out);
+                ctx.layout.full_caps[qi] = fc;
+                qi += 1;
+
+                const o_proj_out = try soloAttnPostQsaOproj(c, aw, attn_out, pq.j_all_fast, batch, seq_len, s);
+                defer _ = mlx.mlx_array_free(o_proj_out);
+                try hc.hcWriteOrDefer(c, &h, o_proj_out, pre_a.inj, batch, seq_len, &l.hc_mlp, &pending, s);
+            },
+        }
+
+        var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, batch, seq_len, &pending, s);
+        defer pre_m.deinit();
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode == .mlp_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, try cmm.cloneArr(pre_m.mixed));
+                }
+            }
+        }
+        const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+        const mlp_out = try h8m.forwardWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, s);
+        defer _ = mlx.mlx_array_free(mlp_out);
+
+        if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+            try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.layers[li + 1].hc_attn, &pending, s);
+        } else if (li + 1 == m.layers.len) {
+            try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, batch, seq_len, &m.mixer, &pending, s);
+        } else {
+            const next_h_l = try hc.hcWrite(c, h, mlp_out, pre_m.inj, batch, seq_len, s);
+            cmm.freeArr(&h);
+            h = next_h_l;
+        }
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode != .attn_mix and ctx.df2_tap_mode != .mlp_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    if (pending != null) try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+                    const tap_a = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, ctx.df2_tap_mode, c, s);
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, tap_a);
+                }
+            }
+        }
+    }
+
+    if (lin_local != ctx.n_lin or qi != ctx.n_full) return error.PrecompiledGraphCompileFailed;
+
+    var mix = try hc.hcReadPending(c, &h, &m.mixer, m.ones_hidden, batch, seq_len, &pending, s);
+    defer mix.deinit();
+    var lm_out: Array = .{ .ctx = null };
+    errdefer cmm.freeArr(&lm_out);
+    if (ctx.greedy_only) {
+        const sm_opt: ?Array = if (suppress_mask_in.ctx != null) .{ .ctx = suppress_mask_in.ctx } else null;
+        if (verifyLmQ2Enabled()) {
+            if (m.draft_lm_head_q2) |*q2w| {
+                if (try h8l.greedyArgmaxQ2G64RerankHint8(mix.mixed, q2w, &m.lm_head, @intCast(c.vocab_size), sm_opt, s)) |picks| {
+                    lm_out = picks;
+                }
+            }
+        }
+        if (lm_out.ctx == null) {
+            if (try h8l.greedyArgmaxHint8(mix.mixed, &m.lm_head, sm_opt, s)) |picks| {
+                lm_out = picks;
+            }
+        }
+    }
+    if (lm_out.ctx == null) {
+        const logits2 = try h8l.matmulTo2dWithOutDt(mix.mixed, &m.lm_head, null, if (ctx.greedy_only) null else .float32, s);
+        if (ctx.greedy_only) {
+            defer _ = mlx.mlx_array_free(logits2);
+            lm_out = try greedyArgmaxBatch(logits2, suppress_mask_in, s);
+        } else {
+            lm_out = logits2;
+        }
+    }
+    const lm_owned = lm_out;
+    lm_out = .{ .ctx = null };
+    ctx.layout.logits_idx = try appendOutOwned(&out_list, lm_owned);
+    const sh_owned = h;
+    h = .{ .ctx = null };
+    ctx.layout.stream_h_idx = try appendOutOwned(&out_list, sh_owned);
+
+    ctx.layout.n_outputs = @intCast(out_list.items.len);
+    return try out_list.toOwnedSlice(std.heap.c_allocator);
+}
+
+fn tryTrunkVerifyForwardSoloDense1Graph(
+    m: *load_mod.LoadedModel,
+    trunk_slot: *model_mod.SlotState,
+    cache_ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    tree: *const TreeSpec,
+    offset: c_int,
+    greedy_only: bool,
+    suppress_mask: abi.Array,
+    ids_override_opt: ?Array,
+    ids_arr: Array,
+    sc_ver: *gdn.GdnScratch,
+    is_linear: bool,
+    tree_table_arr: Array,
+    anc_arr: Array,
+    angles: Array,
+    ple_tap_idx_arr: Array,
+    kv_pool_row_solo: usize,
+    n_full_pool_solo: usize,
+    full_idxs: []const usize,
+    n_lin_total: usize,
+    has_ple: bool,
+    pre_ple_emb: *Array,
+    lazy_toks_buf: *[max_tree_nodes]u32,
+    lazy_toks_ready: *bool,
+    df2_tap_mode: dflash2_mod.TapMode,
+    round_use_solo_lazy_gdn: bool,
+    solo_prev_has_replay: bool,
+    solo_inplace_shape_key: u64,
+    solo_lazy_conv_dt: u8,
+    solo_lazy_ssm_dt: u8,
+    solo_lazy_pk_dt: u8,
+    zero_sync_arr: Array,
+    base_flags_a: u32,
+    early_kick_ops: c_int,
+    model_cache: *precompiled_graph.ModelGraphCache,
+    solo_gdn_mutated_any: *bool,
+    cap_out: *VerifyCapture,
+    logits_out: *Array,
+    stream_out: *Array,
+) !Dense1GraphOutcome {
+    const s = m.s;
+    const c = m.config;
+    const seq_len: c_int = @intCast(tree.len);
+    const n_full = full_idxs.len;
+    if (seq_len < 1 or seq_len > 8) return .decline_to_segs;
+    if (n_full == 0 or n_full > precompiled_graph.max_seg_full_layers) return .decline_to_segs;
+    if (n_lin_total > precompiled_graph.max_seg_lin_layers) return .decline_to_segs;
+
+    const pool = &m.trunk_kv_pool;
+    if (pool.n_layers != n_full or pool.cap < 1 or pool.cap > 256 or pool.kv_cap < 1 or pool.kv_cap > 0x3FFFF) {
+        return .decline_to_segs;
+    }
+    if (kv_pool_row_solo >= pool.cap or offset < 0 or offset > pool.kv_cap) return .decline_to_segs;
+    if (anc_arr.ctx == null or !isRowContiguousIfAvailable(anc_arr)) return .decline_to_segs;
+    if (!isRowContiguousIfAvailable(ids_arr) or !isRowContiguousIfAvailable(angles)) return .decline_to_segs;
+    if ((!round_use_solo_lazy_gdn or !is_linear) and n_lin_total > 0) {
+        if (tree_table_arr.ctx == null or !isRowContiguousIfAvailable(tree_table_arr)) return .decline_to_segs;
+    }
+
+    const qsa_budget_lim: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    for (0..n_full) |qi_chk| {
+        const li_f = full_idxs[qi_chk];
+        const qsa_l = &trunk_slot.qsa_layers[li_f];
+        if (qsa_l.hist_len + tree.max_depth + 1 > qsa_budget_lim) return .decline_to_segs;
+        if (qsa_l.pending_k_len > 0) return .decline_to_segs;
+        const kp = pool.kv_pool[qi_chk];
+        const kd = pool.kv_dep[qi_chk];
+        if (kp.ctx == null or mlx.mlx_array_dtype(kp) != .bfloat16 or !isRowContiguousIfAvailable(kp)) {
+            return .decline_to_segs;
+        }
+        if (kd.ctx == null or mlx.mlx_array_dtype(kd) != .int32 or mlx.mlx_array_size(kd) < 1 or !isRowContiguousIfAvailable(kd)) {
+            return .decline_to_segs;
+        }
+    }
+
+    const ang_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(angles)));
+    if (ang_dt_u8 >= 16) return .decline_to_segs;
+
+    const has_sm = greedy_only and suppress_mask.ctx != null;
+    const sm_arr_k: Array = .{ .ctx = suppress_mask.ctx };
+    const sm_dt_u8: u8 = if (has_sm) @intCast(@intFromEnum(mlx.mlx_array_dtype(sm_arr_k))) else 0;
+    const sm_nd_u8: u8 = if (has_sm) @intCast(mlx.mlx_array_ndim(sm_arr_k)) else 0;
+    var sm_dim0_tag: u2 = 0;
+    if (has_sm) {
+        if (sm_dt_u8 >= 16 or (sm_nd_u8 != 1 and sm_nd_u8 != 2) or !isRowContiguousIfAvailable(sm_arr_k)) {
+            return .decline_to_segs;
+        }
+        const sm_sh = mlx.getShape(sm_arr_k);
+        if (sm_sh[sm_nd_u8 - 1] != @as(c_int, @intCast(c.vocab_size))) return .decline_to_segs;
+        if (sm_nd_u8 == 2) {
+            if (sm_sh[0] == 1) {
+                sm_dim0_tag = 1;
+            } else if (sm_sh[0] == seq_len) {
+                sm_dim0_tag = 2;
+            } else {
+                return .decline_to_segs;
+            }
+        }
+    }
+
+    if (has_ple and pre_ple_emb.ctx == null) {
+        const ple_toks: []const u32 = if (ids_override_opt != null) blk_pt_d1: {
+            if (!lazy_toks_ready.*) {
+                try mlx.check(mlx.mlx_array_eval(ids_arr));
+                const tok_ptr = mlx.mlx_array_data_int32(ids_arr) orelse return error.MtpDraftUnreadable;
+                for (0..tree.len) |ti| lazy_toks_buf[ti] = @intCast(tok_ptr[ti]);
+                lazy_toks_ready.* = true;
+            }
+            break :blk_pt_d1 lazy_toks_buf[0..tree.len];
+        } else tree.tokens[0..tree.len];
+        pre_ple_emb.* = try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len, s);
+    }
+    const has_prev_ple = has_ple and trunk_slot.ple_state.conv_state.ctx != null;
+    if (has_ple) {
+        if (!isRowContiguousIfAvailable(pre_ple_emb.*)) return .decline_to_segs;
+        if (has_prev_ple and !isRowContiguousIfAvailable(trunk_slot.ple_state.conv_state)) return .decline_to_segs;
+        if (!is_linear and (ple_tap_idx_arr.ctx == null or !isRowContiguousIfAvailable(ple_tap_idx_arr))) return .decline_to_segs;
+    }
+
+    const ch: c_int = if (seq_len == 1) 32 else 64;
+    const req_ns: c_int = @max(@as(c_int, 1), @divTrunc(offset + seq_len + ch - 1, ch));
+    const ns_bucket: c_int = if (req_ns <= 4)
+        4
+    else if (req_ns <= 8)
+        8
+    else if (req_ns <= 16)
+        16
+    else if (req_ns <= 32)
+        32
+    else if (req_ns <= 64)
+        64
+    else
+        req_ns;
+    if (ns_bucket < 1 or ns_bucket > 4096) return .decline_to_segs;
+
+    const multiq_mode_i: i32 = tnx.qsa.qsaTreeMultiQMode();
+    const k40_fast_i: i32 = tnx.qsa.qsaK37FastMode();
+    const k37_w8_on: bool = tnx.qsa.qsaK37W8Enabled();
+    const dense_k40_ok: bool = (@divTrunc(offset, ratio) <= 512);
+    const k40_mode: u8 =
+        (@as(u8, @intCast(@min(@max(multiq_mode_i, 0), 3))) << 0) |
+        (@as(u8, @intCast(@min(@max(k40_fast_i, 0), 3))) << 2) |
+        (@as(u8, @intFromBool(k37_w8_on)) << 4) |
+        (@as(u8, @intFromBool(dense_k40_ok)) << 5);
+
+    const solo_row_i32 = [_]i32{@intCast(kv_pool_row_solo)};
+    const solo_slot_row_arr = mlx.mlx_array_new_data(&solo_row_i32, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(solo_slot_row_arr);
+    const solo_hist_i32 = [_]i32{@intCast(offset)};
+    const solo_hist_len_arr = mlx.mlx_array_new_data(&solo_hist_i32, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(solo_hist_len_arr);
+
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = (hk * dk) * 2 + hv * dv;
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+
+    var inputs: [precompiled_graph.max_seg_inputs]Array = @splat(.{ .ctx = null });
+    var n_in: usize = 0;
+    var owned_zeros: [precompiled_graph.max_seg_lin_layers * 2]Array = @splat(.{ .ctx = null });
+    var n_owned_zeros: usize = 0;
+    defer for (owned_zeros[0..n_owned_zeros]) |*za| cmm.freeArr(za);
+    var cold_ssm_zeros: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var ssm_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
+    var sync_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
+
+    var gdn_conv_dt: u8 = 0;
+    var gdn_ssm_dt: u8 = 0;
+    var gdn_prev_pk_dt: u8 = 0;
+
+    inputs[n_in] = ids_arr;
+    n_in += 1;
+
+    if (n_lin_total > 0) {
+        if (round_use_solo_lazy_gdn) {
+            if (!is_linear) {
+                inputs[n_in] = tree_table_arr;
+                n_in += 1;
+            }
+            inputs[n_in] = trunk_slot.solo_gdn_lazy.prev_path_arr;
+            n_in += 1;
+            gdn_conv_dt = solo_lazy_conv_dt;
+            gdn_ssm_dt = solo_lazy_ssm_dt;
+            gdn_prev_pk_dt = solo_lazy_pk_dt;
+            if (n_in + n_lin_total * 6 + 3 + 4 + n_full * 2 + 1 > inputs.len) return .decline_to_segs;
+            for (0..n_lin_total) |gi_sl| {
+                const lay_sl = &trunk_slot.solo_gdn_lazy.layers[gi_sl];
+                ssm_in_idxs[gi_sl] = n_in;
+                inputs[n_in] = lay_sl.ssm_state;
+                n_in += 1;
+                sync_in_idxs[gi_sl] = n_in;
+                inputs[n_in] = if (lay_sl.ssm_sync.ctx != null) lay_sl.ssm_sync else zero_sync_arr;
+                n_in += 1;
+                inputs[n_in] = lay_sl.prev_pk;
+                n_in += 1;
+                inputs[n_in] = lay_sl.prev_pv;
+                n_in += 1;
+                inputs[n_in] = lay_sl.prev_pg;
+                n_in += 1;
+                inputs[n_in] = lay_sl.prev_conv_in;
+                n_in += 1;
+            }
+        } else {
+            inputs[n_in] = tree_table_arr;
+            n_in += 1;
+            if (n_in + n_lin_total * 2 + 3 + 4 + n_full * 2 + 1 > inputs.len) return .decline_to_segs;
+            var gi_std: usize = 0;
+            for (m.layers, 0..) |*l_s, li_s| {
+                if (l_s.attn != .linear) continue;
+                const li_u32: u32 = @intCast(li_s);
+                const conv_raw = cache_ops.state(cache, li_u32, .conv);
+                const conv_arr: Array = if (conv_raw.ctx != null)
+                    .{ .ctx = conv_raw.ctx }
+                else blk_cz_d1: {
+                    var cz = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(cz);
+                    try mlx.check(mlx.mlx_zeros(&cz, &[_]c_int{ 1, 3, conv_dim }, 3, .bfloat16, s));
+                    owned_zeros[n_owned_zeros] = cz;
+                    n_owned_zeros += 1;
+                    break :blk_cz_d1 cz;
+                };
+                const ssm_raw = cache_ops.state(cache, li_u32, .ssm);
+                const ssm_arr: Array = if (ssm_raw.ctx != null)
+                    .{ .ctx = ssm_raw.ctx }
+                else blk_sz_d1: {
+                    var sz = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(sz);
+                    try mlx.check(mlx.mlx_zeros(&sz, &[_]c_int{ 1, hv, dv, dk }, 4, state_dt, s));
+                    owned_zeros[n_owned_zeros] = sz;
+                    n_owned_zeros += 1;
+                    cold_ssm_zeros[gi_std] = sz;
+                    break :blk_sz_d1 sz;
+                };
+                if (!isRowContiguousIfAvailable(conv_arr) or !isRowContiguousIfAvailable(ssm_arr)) {
+                    return .decline_to_segs;
+                }
+                const cur_conv_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(conv_arr)));
+                const cur_ssm_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ssm_arr)));
+                if (gi_std == 0) {
+                    gdn_conv_dt = cur_conv_dt;
+                    gdn_ssm_dt = cur_ssm_dt;
+                } else if (cur_conv_dt != gdn_conv_dt or cur_ssm_dt != gdn_ssm_dt) {
+                    return .decline_to_segs;
+                }
+                inputs[n_in] = conv_arr;
+                n_in += 1;
+                inputs[n_in] = ssm_arr;
+                n_in += 1;
+                gi_std += 1;
+            }
+            if (gi_std != n_lin_total) return .decline_to_segs;
+        }
+    }
+
+    if (has_ple) {
+        inputs[n_in] = pre_ple_emb.*;
+        n_in += 1;
+        if (has_prev_ple) {
+            inputs[n_in] = trunk_slot.ple_state.conv_state;
+            n_in += 1;
+        }
+        if (!is_linear) {
+            inputs[n_in] = ple_tap_idx_arr;
+            n_in += 1;
+        }
+    }
+
+    inputs[n_in] = angles;
+    n_in += 1;
+    inputs[n_in] = anc_arr;
+    n_in += 1;
+    inputs[n_in] = solo_slot_row_arr;
+    n_in += 1;
+    inputs[n_in] = solo_hist_len_arr;
+    n_in += 1;
+
+    for (0..n_full) |qi_in| {
+        inputs[n_in] = pool.kv_pool[qi_in];
+        n_in += 1;
+        inputs[n_in] = pool.kv_dep[qi_in];
+        n_in += 1;
+    }
+
+    if (has_sm) {
+        inputs[n_in] = .{ .ctx = suppress_mask.ctx };
+        n_in += 1;
+    }
+    if (n_in > precompiled_graph.max_seg_inputs) return .decline_to_segs;
+
+    var flags_a = base_flags_a;
+    if (has_ple) flags_a |= (1 << 16);
+    if (has_prev_ple) flags_a |= (1 << 17);
+    if (greedy_only) flags_a |= (1 << 18);
+    if (has_sm) flags_a |= (1 << 19);
+    if (greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
+    if (round_use_solo_lazy_gdn) {
+        flags_a |= (1 << 30);
+        if (tnx.qwen4.epilogue.gdnPreworkBf16Enabled()) flags_a |= (1 << 31);
+    }
+
+    const ids_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr)));
+    const ids_nd_u8: u8 = @intCast(mlx.mlx_array_ndim(ids_arr));
+    const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(df2_tap_mode) else 0;
+    const flags_b: u32 = (@as(u32, ids_dt_u8 & 0x3F)) |
+        (@as(u32, ids_nd_u8 & 0xF) << 6) |
+        (@as(u32, gdn_conv_dt & 0x3F) << 10) |
+        (@as(u32, gdn_ssm_dt & 0x3F) << 16) |
+        (@as(u32, df2_tm_u8 & 0x7) << 22) |
+        (@as(u32, gdn_prev_pk_dt & 0x3F) << 25);
+
+    const pool_cap_m1: u64 = @intCast(pool.cap - 1);
+    const kv_cap_u64: u64 = @intCast(pool.kv_cap);
+    const ek_u64: u64 = @intCast(@min(@max(early_kick_ops, 0), precompiled_graph.max_early_kick_ops));
+    const extra_key: u64 = (pool_cap_m1 & 0xFF) |
+        ((kv_cap_u64 & 0x3FFFF) << 8) |
+        ((ek_u64 & 0x1FFF) << 26) |
+        (@as(u64, ang_dt_u8 & 0xF) << 39) |
+        (@as(u64, sm_dt_u8 & 0xF) << 43) |
+        (@as(u64, sm_nd_u8 & 0x3) << 47) |
+        (@as(u64, sm_dim0_tag) << 49);
+
+    const dense_key: precompiled_graph.SegmentKey = .{
+        .extra = extra_key,
+        .flags_a = flags_a,
+        .flags_b = flags_b,
+        .seg_idx = @intCast(ns_bucket),
+        .batch_rows = 1,
+        .w_rows = @intCast(seq_len),
+        .kind = 2,
+        .qsa_mode = k40_mode,
+    };
+
+    try pool.asyncFlushDepsIfDirty();
+
+    const lookup_res = model_cache.lookup(dense_key);
+    const cached_dense: precompiled_graph.CachedSegment = switch (lookup_res) {
+        .unsupported => return .decline_to_segs,
+        .cache_full => return .return_false,
+        .hit => |entry| entry,
+        .miss => blk_cap: {
+            ensureConstantEvaluated(sc_ver.q_scale);
+            ensureConstantEvaluated(sc_ver.k_scale);
+            ensureConstantEvaluated(m.ones_hidden);
+
+            var cap_inputs = inputs;
+            var dummy_ssms: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+            defer for (0..n_lin_total) |j_df| cmm.freeArr(&dummy_ssms[j_df]);
+            if (round_use_solo_lazy_gdn and n_lin_total > 0) {
+                const z_ev = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(z_ev);
+                for (0..n_lin_total) |j_ds| {
+                    const orig_ssm = inputs[ssm_in_idxs[j_ds]];
+                    const sh_ssm = mlx.getShape(orig_ssm);
+                    var z_raw = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(z_raw);
+                    try mlx.check(mlx.mlx_zeros(&z_raw, sh_ssm.ptr, sh_ssm.len, mlx.mlx_array_dtype(orig_ssm), s));
+                    dummy_ssms[j_ds] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_contiguous(&dummy_ssms[j_ds], z_raw, false, s));
+                    _ = mlx.mlx_vector_array_append_value(z_ev, dummy_ssms[j_ds]);
+                    cap_inputs[ssm_in_idxs[j_ds]] = dummy_ssms[j_ds];
+                    cap_inputs[sync_in_idxs[j_ds]] = zero_sync_arr;
+                }
+                try mlx.check(mlx.mlx_eval(z_ev));
+                for (0..n_lin_total) |j_rc| {
+                    if (!isRowContiguous(dummy_ssms[j_rc])) return .decline_to_segs;
+                }
+            }
+            ensureInputsScheduled(cap_inputs[0..n_in]);
+            var bctx: SoloDense1GraphBuildCtx = .{
+                .m = m,
+                .sc_ver = sc_ver,
+                .n_lin = n_lin_total,
+                .n_full = n_full,
+                .has_ple = has_ple,
+                .has_prev_ple = has_prev_ple,
+                .seq_len = seq_len,
+                .offset = offset,
+                .min_ns = ns_bucket,
+                .is_linear = is_linear,
+                .greedy_only = greedy_only,
+                .has_suppress_mask = has_sm,
+                .df2_tap_mode = df2_tap_mode,
+                .use_solo_lazy_gdn = round_use_solo_lazy_gdn,
+            };
+            const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
+            var compiled_g = precompiled_graph.compile(
+                SoloDense1GraphBuildCtx,
+                &bctx,
+                buildSoloDense1GraphOutputs,
+                cap_inputs[0..n_in],
+                s,
+                early_kick_ops,
+            ) catch |err| {
+                model_cache.markUnsupported(dense_key);
+                if (!g_solo_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense solo fallback at W={d} ns={d} (solo_lazy_gdn={}): {s}\n", .{
+                        seq_len, ns_bucket, round_use_solo_lazy_gdn, @errorName(err),
+                    });
+                }
+                return .decline_to_segs;
+            };
+            if (precompiled_graph.logEnabled()) {
+                const cap_ns = precompiled_graph.monoNs() - t_cap0;
+                const st = compiled_g.stats() catch precompiled_graph.Stats{};
+                precompiled_graph.logCaptureStats(@intCast(ns_bucket), @intCast(seq_len), st, cap_ns);
+            }
+            const put_entry = model_cache.putCompiled(dense_key, compiled_g, bctx.layout) catch |err| {
+                compiled_g.deinit();
+                if (err == error.PrecompiledGraphCacheFull) return .return_false;
+                return err;
+            };
+            break :blk_cap put_entry;
+        },
+    };
+
+    for (0..n_full) |qi_cl| {
+        trunk_slot.qsa_layers[full_idxs[qi_cl]].kv_preq.deinit();
+    }
+
+    ensureInputsScheduled(inputs[0..n_in]);
+    var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
+    const n_out = cached_dense.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+        if (round_use_solo_lazy_gdn) solo_gdn_mutated_any.* = true;
+        if (!g_solo_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense solo replay fallback at W={d} ns={d} (solo_lazy_gdn={}): {s}\n", .{
+                seq_len, ns_bucket, round_use_solo_lazy_gdn, @errorName(err),
+            });
+        }
+        if (solo_gdn_mutated_any.*) {
+            if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+            model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+        }
+        try resetVerifyCaptureForFallback(cap_out, true, n_full_pool_solo, kv_pool_row_solo, offset);
+        return .return_false;
+    };
+    defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+    if (round_use_solo_lazy_gdn) solo_gdn_mutated_any.* = true;
+
+    const layout = cached_dense.layout;
+    if (n_out != layout.n_outputs or layout.n_lin != n_lin_total or layout.n_full != n_full) {
+        if (solo_gdn_mutated_any.*) {
+            if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+            model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+        }
+        try resetVerifyCaptureForFallback(cap_out, true, n_full_pool_solo, kv_pool_row_solo, offset);
+        return .return_false;
+    }
+
+    if (layout.ple_conv_cat >= 0) {
+        cmm.freeArr(&cap_out.ple_conv_cat);
+        cap_out.ple_conv_cat = takeOutArr(out_buf[0..n_out], layout.ple_conv_cat);
+    }
+
+    for (0..n_lin_total) |gi_out| {
+        const lc = layout.lin_caps[gi_out];
+        if (lc.conv_input >= 0) {
+            cmm.freeArr(&cap_out.gdn_conv_inputs[gi_out]);
+            cap_out.gdn_conv_inputs[gi_out] = takeOutArr(out_buf[0..n_out], lc.conv_input);
+        }
+        if (lc.k >= 0) {
+            cmm.freeArr(&cap_out.gdn_preworks[gi_out].k);
+            cap_out.gdn_preworks[gi_out].k = takeOutArr(out_buf[0..n_out], lc.k);
+        }
+        if (lc.v >= 0) {
+            cmm.freeArr(&cap_out.gdn_preworks[gi_out].v);
+            cap_out.gdn_preworks[gi_out].v = takeOutArr(out_buf[0..n_out], lc.v);
+        }
+        if (lc.gb >= 0) {
+            cmm.freeArr(&cap_out.gdn_preworks[gi_out].gb);
+            cap_out.gdn_preworks[gi_out].gb = takeOutArr(out_buf[0..n_out], lc.gb);
+        }
+        if (lc.final_conv >= 0) {
+            cmm.freeArr(&cap_out.gdn_final_convs[gi_out]);
+            cap_out.gdn_final_convs[gi_out] = takeOutArr(out_buf[0..n_out], lc.final_conv);
+        }
+        if (lc.final_ssm >= 0) {
+            cmm.freeArr(&cap_out.gdn_final_ssms[gi_out]);
+            cap_out.gdn_final_ssms[gi_out] = takeOutArr(out_buf[0..n_out], lc.final_ssm);
+        }
+        if (round_use_solo_lazy_gdn) {
+            if (lc.root_ssm_sync < 0) {
+                model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
+                try resetVerifyCaptureForFallback(cap_out, true, n_full_pool_solo, kv_pool_row_solo, offset);
+                return .return_false;
+            }
+            cmm.freeArr(&cap_out.gdn_root_ssm_syncs[gi_out]);
+            cap_out.gdn_root_ssm_syncs[gi_out] = takeOutArr(out_buf[0..n_out], lc.root_ssm_sync);
+        } else if (cold_ssm_zeros[gi_out].ctx != null) {
+            cmm.freeArr(&cap_out.gdn_ssm_zeros[gi_out]);
+            cap_out.gdn_ssm_zeros[gi_out] = try cmm.cloneArr(cold_ssm_zeros[gi_out]);
+        }
+    }
+
+    cap_out.kv_pool_used = true;
+    cap_out.kv_pool_mask = if (n_full_pool_solo == 16) 0xFFFF else (@as(u16, 1) << @intCast(n_full_pool_solo)) - 1;
+    cap_out.kv_pool_row = @intCast(kv_pool_row_solo);
+    cap_out.kv_pool_hist = offset;
+    for (0..n_full) |qi_out| {
+        const fc = layout.full_caps[qi_out];
+        cmm.freeArr(&cap_out.qsa_raw_ks[qi_out]);
+        cap_out.qsa_raw_ks[qi_out] = takeOutArr(out_buf[0..n_out], fc.k_raw);
+        cmm.freeArr(&cap_out.kv_ks[qi_out]);
+        cap_out.kv_ks[qi_out] = takeOutArr(out_buf[0..n_out], fc.k_rope);
+        cmm.freeArr(&cap_out.kv_vs[qi_out]);
+        cap_out.kv_vs[qi_out] = takeOutArr(out_buf[0..n_out], fc.v_t);
+    }
+
+    if (m.dflash2) |*dw| {
+        const cap_n = dw.targetLayers().len;
+        for (layout.df2_taps[0..layout.n_df2_taps]) |tap| {
+            cmm.freeArr(&cap_out.dflash2_caps[tap.cap_idx]);
+            cap_out.dflash2_caps[tap.cap_idx] = takeOutArr(out_buf[0..n_out], @intCast(tap.out_idx));
+            cap_out.dflash2_cap_n = cap_n;
+        }
+    }
+
+    cmm.freeArr(logits_out);
+    logits_out.* = takeOutArr(out_buf[0..n_out], layout.logits_idx);
+    cmm.freeArr(stream_out);
+    stream_out.* = takeOutArr(out_buf[0..n_out], layout.stream_h_idx);
+    if (round_use_solo_lazy_gdn) {
+        cap_out.used_solo_lazy_gdn = true;
+    }
+
+    if (!g_solo_pg_dense_1graph_engaged_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged PrecompiledGraph 1-Graph 40L dense solo verify (W={d}, layers={d}, full={d}, lin={d}, ns_bucket={d}, early_kick={d}, solo_lazy_gdn={})\n", .{
+            seq_len, m.layers.len, n_full, n_lin_total, ns_bucket, early_kick_ops, round_use_solo_lazy_gdn,
+        });
+    }
+    return .engaged;
+}
+
 fn tryTrunkVerifyForwardPrecompiled(
     m: *load_mod.LoadedModel,
     trunk_slot: *model_mod.SlotState,
@@ -8357,6 +9301,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     use_kv_pool_solo: bool,
     kv_pool_row_solo: usize,
     n_full_pool_solo: usize,
+    solo_pool_deps_synced: *bool,
     has_ple: bool,
     pre_ple_emb: *Array,
     lazy_toks_buf: *[max_tree_nodes]u32,
@@ -8397,6 +9342,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     var n_full: usize = 0;
     var n_ple_layers: usize = 0;
     var seg_lin_cnt: usize = 0;
+    var n_lin_total: usize = 0;
     for (m.layers, 0..) |*l, li| {
         if (l.ple != null) n_ple_layers += 1;
         if (h8m.canAsyncUnpackHint4l(c, &l.moe, 1, seq_len, s)) return false;
@@ -8409,6 +9355,7 @@ fn tryTrunkVerifyForwardPrecompiled(
         switch (l.attn) {
             .linear => {
                 seg_lin_cnt += 1;
+                n_lin_total += 1;
                 if (seg_lin_cnt > precompiled_graph.max_seg_lin_layers) return false;
             },
             .full => |*aw| {
@@ -8580,6 +9527,65 @@ fn tryTrunkVerifyForwardPrecompiled(
             if (solo_prev_has_replay) " and discarded torn solo_gdn_lazy" else "",
         });
     };
+
+    if (precompiled_graph.isDense1GraphEnabled() and use_kv_pool_solo) {
+        switch (try tryTrunkVerifyForwardSoloDense1Graph(
+            m,
+            trunk_slot,
+            cache_ops,
+            cache,
+            tree,
+            offset,
+            greedy_only,
+            suppress_mask,
+            ids_override_opt,
+            ids_arr,
+            sc_ver,
+            is_linear,
+            tree_table_arr,
+            anc_arr,
+            angles,
+            ple_tap_idx_arr,
+            kv_pool_row_solo,
+            n_full_pool_solo,
+            full_idxs[0..n_full],
+            n_lin_total,
+            has_ple,
+            pre_ple_emb,
+            lazy_toks_buf,
+            lazy_toks_ready,
+            df2_tap_mode,
+            round_use_solo_lazy_gdn,
+            solo_prev_has_replay,
+            solo_inplace_shape_key,
+            solo_lazy_conv_dt,
+            solo_lazy_ssm_dt,
+            solo_lazy_pk_dt,
+            zero_sync_arr,
+            base_flags_a,
+            early_kick_ops,
+            model_cache,
+            &solo_gdn_mutated_any,
+            cap_out,
+            logits_out,
+            stream_out,
+        )) {
+            .engaged => return true,
+            .return_false => {
+                if (!solo_pool_deps_synced.*) {
+                    try m.trunk_kv_pool.syncDeps();
+                    solo_pool_deps_synced.* = true;
+                }
+                return false;
+            },
+            .decline_to_segs => {},
+        }
+    }
+    if (use_kv_pool_solo and !solo_pool_deps_synced.*) {
+        try m.trunk_kv_pool.syncDeps();
+        solo_pool_deps_synced.* = true;
+    }
+
     for (0..n_full + 1) |seg_idx| {
         const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
         const is_final = (seg_idx == n_full);
@@ -9268,6 +10274,7 @@ pub fn trunkVerifyForward(
     var use_kv_pool_solo = false;
     var kv_pool_row_solo: usize = 0;
     var n_full_pool_solo: usize = 0;
+    var solo_pool_deps_synced = false;
     if (trunk_slot.kv_pool_bound) {
         var kv_pool_full_idxs: [attn.TrunkGroupKvPool.max_pool_layers]usize = @splat(0);
         for (m.layers, 0..) |*ly_p, li_p| {
@@ -9312,8 +10319,16 @@ pub fn trunkVerifyForward(
                 if (ok) {
                     // Solo pooled readers (`qsaSelectTreeBlocksImpl`, `soloAttnExternalQsaSdpa`,
                     // `trunkFullAttnVerifyLayer`) do not bind `kv_dep`/`qsa_dep` as Metal kernel inputs,
-                    // so keep solo verify synchronous to guarantee cross-CB visibility on untracked Metal buffers.
-                    try pool.syncDeps();
+                    // so keep solo verify synchronous unless 1-Graph Dense (`K40` with explicit `dep_in`)
+                    // is enabled and may engage (in which case `syncDeps()` is deferred to fallback).
+                    const defer_solo_pool_sync = precompiled_graph.isEnabled() and
+                        precompiled_graph.isDense1GraphEnabled() and
+                        precompiled_graph.isAvailable() and
+                        seq_len <= 8;
+                    if (!defer_solo_pool_sync) {
+                        try pool.syncDeps();
+                        solo_pool_deps_synced = true;
+                    }
                     kv_pool_row_solo = existing_row;
                     use_kv_pool_solo = true;
                     cap_out.kv_pool_used = true;
@@ -9573,6 +10588,7 @@ pub fn trunkVerifyForward(
         use_kv_pool_solo,
         kv_pool_row_solo,
         n_full_pool_solo,
+        &solo_pool_deps_synced,
         has_ple,
         &pre_ple_emb,
         &lazy_toks_buf,
@@ -9591,6 +10607,10 @@ pub fn trunkVerifyForward(
             };
         }
         return;
+    }
+    if (use_kv_pool_solo and !solo_pool_deps_synced) {
+        try m.trunk_kv_pool.syncDeps();
+        solo_pool_deps_synced = true;
     }
 
     var h = blk: {
@@ -12380,6 +13400,28 @@ const GroupGdnScales = struct {
 
 var g_group_pg_engaged_logged: std.atomic.Value(bool) = .init(false);
 var g_group_pg_fallback_logged: std.atomic.Value(bool) = .init(false);
+var g_group_pg_dense_1graph_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_group_pg_dense_1graph_fallback_logged: std.atomic.Value(bool) = .init(false);
+
+const GroupSegLinMeta = struct {
+    gdn_uses_path_packs: bool = false,
+    use_gdn_q8: bool = false,
+    has_prev_ssm_scale: bool = false,
+    gdn_ssm_dt: u8 = 0,
+    gdn_conv_dt: u8 = 0,
+    prev_w_u7: u8 = 0,
+    gdn_pg_dt_u2: u2 = 0,
+
+    fn eql(a: GroupSegLinMeta, b: GroupSegLinMeta) bool {
+        return a.gdn_uses_path_packs == b.gdn_uses_path_packs and
+            a.use_gdn_q8 == b.use_gdn_q8 and
+            a.has_prev_ssm_scale == b.has_prev_ssm_scale and
+            a.gdn_ssm_dt == b.gdn_ssm_dt and
+            a.gdn_conv_dt == b.gdn_conv_dt and
+            a.prev_w_u7 == b.prev_w_u7 and
+            a.gdn_pg_dt_u2 == b.gdn_pg_dt_u2;
+    }
+};
 
 fn ensureConstantEvaluated(arr: Array) void {
     if (arr.ctx == null) return;
@@ -13359,6 +14401,1431 @@ fn buildGroupSegOutputs(ctx: *GroupSegBuildCtx, inputs: []const Array) anyerror!
 
     ctx.layout.n_outputs = @intCast(out_list.items.len);
     return try out_list.toOwnedSlice(std.heap.c_allocator);
+}
+
+const GroupDense1GraphBuildCtx = struct {
+    m: *load_mod.LoadedModel,
+    sc_ver: *const GroupGdnScales,
+    n_lin: usize,
+    n_full: usize,
+    n_lanes: usize,
+    wk_bat: c_int,
+    m_c: c_int,
+    pgdn_cap: usize,
+    pgdn_is_sparse: bool,
+    gdn_uses_path_packs: bool,
+    use_gdn_q8: bool,
+    use_gdn_inplace: bool,
+    has_prev_ssm_scale: bool,
+    has_ple: bool,
+    pple_is_sparse: bool,
+    fork_active: bool,
+    greedy_only: bool,
+    has_suppress_mask: bool,
+    want_streams: bool,
+    df2_tap_mode: dflash2_mod.TapMode,
+    pooled_lanes: []const tnx.qsa.QsaPooledTreeLane,
+    layout: precompiled_graph.SegLayout = .{},
+};
+
+fn buildGroupDense1GraphOutputs(ctx: *GroupDense1GraphBuildCtx, inputs: []const Array) anyerror![]Array {
+    const m = ctx.m;
+    const c = m.config;
+    const s = m.s;
+    const hc_cnt: c_int = @intCast(c.hc_count);
+    const hidden_i: c_int = @intCast(c.hidden_size);
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const kv_h: c_int = @intCast(c.num_key_value_heads);
+    const rope_dims: c_int = @intCast(c.rotaryDims());
+    const n_idx: c_int = @intCast(c.indexer_n_heads);
+    const idx_hd: c_int = @intCast(c.indexer_head_dim);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const n_lanes_c: c_int = @intCast(ctx.n_lanes);
+    const wk_bat = ctx.wk_bat;
+    const m_c = ctx.m_c;
+
+    ctx.layout = .{};
+    ctx.layout.n_inputs = @intCast(inputs.len);
+    ctx.layout.n_lin = @intCast(ctx.n_lin);
+    ctx.layout.n_full = @intCast(ctx.n_full);
+
+    var out_list: std.ArrayList(Array) = .empty;
+    errdefer {
+        for (out_list.items) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+        out_list.deinit(std.heap.c_allocator);
+    }
+
+    var in_pos: usize = 0;
+    const ids_arr = inputs[in_pos];
+    in_pos += 1;
+
+    var prev_path_lens: Array = .{ .ctx = null };
+    var pgdn_row_map: Array = .{ .ctx = null };
+    var gdn_modes_in: Array = .{ .ctx = null };
+    var lin_prev_ssm: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_ssm_sc: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_sync: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_pk: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_pv: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_pg: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    var lin_prev_conv: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+    if (ctx.n_lin > 0) {
+        prev_path_lens = inputs[in_pos];
+        in_pos += 1;
+        if (ctx.pgdn_is_sparse) {
+            pgdn_row_map = inputs[in_pos];
+            in_pos += 1;
+        }
+        if (ctx.gdn_uses_path_packs) {
+            gdn_modes_in = inputs[in_pos];
+            in_pos += 1;
+        }
+        for (0..ctx.n_lin) |j_in| {
+            lin_prev_ssm[j_in] = inputs[in_pos];
+            in_pos += 1;
+            if (ctx.has_prev_ssm_scale) {
+                lin_prev_ssm_sc[j_in] = inputs[in_pos];
+                in_pos += 1;
+            }
+            if (ctx.use_gdn_inplace) {
+                lin_prev_sync[j_in] = inputs[in_pos];
+                in_pos += 1;
+            }
+            lin_prev_pk[j_in] = inputs[in_pos];
+            in_pos += 1;
+            lin_prev_pv[j_in] = inputs[in_pos];
+            in_pos += 1;
+            lin_prev_pg[j_in] = inputs[in_pos];
+            in_pos += 1;
+            lin_prev_conv[j_in] = inputs[in_pos];
+            in_pos += 1;
+        }
+    }
+
+    var pre_ple_emb: Array = .{ .ctx = null };
+    var prev_ple_conv: Array = .{ .ctx = null };
+    var pple_row_map_opt: ?Array = null;
+    var ple_fork_modes_opt: ?Array = null;
+    if (ctx.has_ple) {
+        pre_ple_emb = inputs[in_pos];
+        in_pos += 1;
+        prev_ple_conv = inputs[in_pos];
+        in_pos += 1;
+        if (ctx.pple_is_sparse) {
+            pple_row_map_opt = inputs[in_pos];
+            in_pos += 1;
+        }
+        if (ctx.fork_active) {
+            if (ctx.n_lin > 0 and ctx.gdn_uses_path_packs) {
+                ple_fork_modes_opt = gdn_modes_in;
+            } else {
+                ple_fork_modes_opt = inputs[in_pos];
+                in_pos += 1;
+            }
+        }
+    }
+
+    const angles_in = inputs[in_pos];
+    in_pos += 1;
+    const anc_in = inputs[in_pos];
+    in_pos += 1;
+    const kv_rows_in = inputs[in_pos];
+    in_pos += 1;
+    const kv_hist_in = inputs[in_pos];
+    in_pos += 1;
+
+    var kv_pool_ins: [precompiled_graph.max_seg_full_layers]Array = @splat(.{ .ctx = null });
+    var kv_dep_ins: [precompiled_graph.max_seg_full_layers]Array = @splat(.{ .ctx = null });
+    for (0..ctx.n_full) |qi_in| {
+        kv_pool_ins[qi_in] = inputs[in_pos];
+        in_pos += 1;
+        kv_dep_ins[qi_in] = inputs[in_pos];
+        in_pos += 1;
+    }
+
+    var sm_opt: ?Array = null;
+    if (ctx.has_suppress_mask) {
+        sm_opt = inputs[in_pos];
+        in_pos += 1;
+    }
+    if (in_pos != inputs.len) return error.PrecompiledGraphInputMismatch;
+
+    var h: Array = .{ .ctx = null };
+    defer cmm.freeArr(&h);
+    var pending: ?hc.HcPending = null;
+    defer if (pending) |*pd| pd.deinit();
+
+    {
+        var emb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(emb);
+        try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, ids_arr, 0, s));
+        var emb3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(emb3);
+        try mlx.check(mlx.mlx_reshape(&emb3, emb, &[_]c_int{ 1, m_c, hidden_i }, 3, s));
+        h = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_tile(&h, emb3, &[_]c_int{ 1, 1, hc_cnt }, 3, s));
+    }
+
+    var lin_local: usize = 0;
+    var qi: usize = 0;
+    for (m.layers, 0..) |*l, li| {
+        const layer_u32: u32 = @intCast(li);
+        if (l.ple) |*pw| {
+            try hc.hcFlush(c, &h, 1, m_c, &pending, s);
+            var ple_gvn: Array = .{ .ctx = null };
+            errdefer cmm.freeArr(&ple_gvn);
+            const next_h_ple = try groupPlePersistFusedFromInputs(
+                c,
+                pw,
+                pre_ple_emb,
+                prev_ple_conv,
+                pple_row_map_opt,
+                ple_fork_modes_opt,
+                h,
+                n_lanes_c,
+                wk_bat,
+                m_c,
+                s,
+                &ple_gvn,
+            );
+            cmm.freeArr(&h);
+            h = next_h_ple;
+            const gvn_owned = ple_gvn;
+            ple_gvn = .{ .ctx = null };
+            ctx.layout.ple_batch_gvn = try appendOutOwned(&out_list, gvn_owned);
+        }
+
+        var pre_a = try hc.hcReadPending(c, &h, &l.hc_attn, m.ones_hidden, 1, m_c, &pending, s);
+        defer pre_a.deinit();
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode == .attn_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, try cmm.cloneArr(pre_a.mixed));
+                }
+            }
+        }
+
+        switch (l.attn) {
+            .linear => |*gw| {
+                if (lin_local >= precompiled_graph.max_seg_lin_layers) return error.PrecompiledGraphOutputOverflow;
+                const a_log_use = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
+                var ac: h8l.ActCache = .{};
+                defer ac.deinit();
+                if (pre_a.mixed_rot.ctx != null) try ac.seedRot(pre_a.mixed.ctx, m_c, hidden_i, pre_a.mixed_rot);
+
+                const j_all = try h8l.matmul(pre_a.mixed, &gw.joined_qkvz.?, &ac, s);
+                defer _ = mlx.mlx_array_free(j_all);
+
+                var out_q_all: Array = .{ .ctx = null };
+                defer cmm.freeArr(&out_q_all);
+                var out_s_all: Array = .{ .ctx = null };
+                defer cmm.freeArr(&out_s_all);
+                var lc: precompiled_graph.LinCaptureIdx = .{};
+
+                if (ctx.use_gdn_q8) {
+                    const prev_sc_opt: ?Array = if (ctx.has_prev_ssm_scale) lin_prev_ssm_sc[lin_local] else null;
+                    var rec_q8 = if (ctx.gdn_uses_path_packs)
+                        (if (ctx.pgdn_is_sparse)
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8ForkRowMap(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                prev_sc_opt,
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                pgdn_row_map,
+                                gdn_modes_in,
+                                @intCast(ctx.pgdn_cap),
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            )
+                        else
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8Fork(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                prev_sc_opt,
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                gdn_modes_in,
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            ))
+                    else if (ctx.pgdn_is_sparse)
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8RowMap(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            prev_sc_opt,
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            pgdn_row_map,
+                            @intCast(ctx.pgdn_cap),
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        )
+                    else
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            prev_sc_opt,
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        );
+                    defer rec_q8.deinit();
+                    out_q_all = rec_q8.out_q;
+                    rec_q8.out_q = .{ .ctx = null };
+                    out_s_all = rec_q8.out_s;
+                    rec_q8.out_s = .{ .ctx = null };
+
+                    const ci_arr = rec_q8.conv_input;
+                    rec_q8.conv_input = .{ .ctx = null };
+                    lc.conv_input = try appendOutOwned(&out_list, ci_arr);
+
+                    const pk_arr = rec_q8.k;
+                    rec_q8.k = .{ .ctx = null };
+                    lc.k = try appendOutOwned(&out_list, pk_arr);
+
+                    const pv_arr = rec_q8.v;
+                    rec_q8.v = .{ .ctx = null };
+                    lc.v = try appendOutOwned(&out_list, pv_arr);
+
+                    const pg_arr = rec_q8.gb;
+                    rec_q8.gb = .{ .ctx = null };
+                    lc.gb = try appendOutOwned(&out_list, pg_arr);
+
+                    const cq_arr = rec_q8.committed_q;
+                    rec_q8.committed_q = .{ .ctx = null };
+                    lc.root_ssm = try appendOutOwned(&out_list, cq_arr);
+
+                    const cs_arr = rec_q8.committed_s;
+                    rec_q8.committed_s = .{ .ctx = null };
+                    lc.root_ssm_scale = try appendOutOwned(&out_list, cs_arr);
+                } else {
+                    const prev_sync_opt: ?Array = if (ctx.use_gdn_inplace) lin_prev_sync[lin_local] else null;
+                    var rec = if (ctx.use_gdn_inplace) (if (ctx.gdn_uses_path_packs)
+                        (if (ctx.pgdn_is_sparse)
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMapInPlace(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                pgdn_row_map,
+                                gdn_modes_in,
+                                prev_sync_opt,
+                                @intCast(ctx.pgdn_cap),
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            )
+                        else
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkInPlace(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                gdn_modes_in,
+                                prev_sync_opt,
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            ))
+                    else if (ctx.pgdn_is_sparse)
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8RowMapInPlace(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            pgdn_row_map,
+                            prev_sync_opt,
+                            @intCast(ctx.pgdn_cap),
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        )
+                    else
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8InPlace(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            prev_sync_opt,
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        )) else if (ctx.gdn_uses_path_packs)
+                        (if (ctx.pgdn_is_sparse)
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                pgdn_row_map,
+                                gdn_modes_in,
+                                @intCast(ctx.pgdn_cap),
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            )
+                        else
+                            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                                j_all,
+                                pre_a.mixed,
+                                gw.joined_ab.?.bf16,
+                                lin_prev_ssm[lin_local],
+                                lin_prev_pk[lin_local],
+                                lin_prev_pv[lin_local],
+                                lin_prev_pg[lin_local],
+                                lin_prev_conv[lin_local],
+                                prev_path_lens,
+                                gw.conv1d_w,
+                                a_log_use,
+                                gw.dt_bias,
+                                ctx.sc_ver.q_scale,
+                                ctx.sc_ver.k_scale,
+                                gw.norm_w,
+                                gdn_modes_in,
+                                c.rms_norm_eps,
+                                hk,
+                                hv,
+                                dk,
+                                dv,
+                                n_lanes_c,
+                                wk_bat,
+                                s,
+                            ))
+                    else if (ctx.pgdn_is_sparse)
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8RowMap(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            pgdn_row_map,
+                            @intCast(ctx.pgdn_cap),
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        )
+                    else
+                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                            j_all,
+                            pre_a.mixed,
+                            gw.joined_ab.?.bf16,
+                            lin_prev_ssm[lin_local],
+                            lin_prev_pk[lin_local],
+                            lin_prev_pv[lin_local],
+                            lin_prev_pg[lin_local],
+                            lin_prev_conv[lin_local],
+                            prev_path_lens,
+                            gw.conv1d_w,
+                            a_log_use,
+                            gw.dt_bias,
+                            ctx.sc_ver.q_scale,
+                            ctx.sc_ver.k_scale,
+                            gw.norm_w,
+                            c.rms_norm_eps,
+                            hk,
+                            hv,
+                            dk,
+                            dv,
+                            n_lanes_c,
+                            wk_bat,
+                            s,
+                        );
+                    defer rec.deinit();
+                    out_q_all = rec.out_q;
+                    rec.out_q = .{ .ctx = null };
+                    out_s_all = rec.out_s;
+                    rec.out_s = .{ .ctx = null };
+
+                    const ci_arr = rec.conv_input;
+                    rec.conv_input = .{ .ctx = null };
+                    lc.conv_input = try appendOutOwned(&out_list, ci_arr);
+
+                    const pk_arr = rec.k;
+                    rec.k = .{ .ctx = null };
+                    lc.k = try appendOutOwned(&out_list, pk_arr);
+
+                    const pv_arr = rec.v;
+                    rec.v = .{ .ctx = null };
+                    lc.v = try appendOutOwned(&out_list, pv_arr);
+
+                    const pg_arr = rec.gb;
+                    rec.gb = .{ .ctx = null };
+                    lc.gb = try appendOutOwned(&out_list, pg_arr);
+
+                    if (ctx.use_gdn_inplace) {
+                        if (rec.state_sync.ctx == null) return error.PrecompiledGraphCompileFailed;
+                        const sy_arr = rec.state_sync;
+                        rec.state_sync = .{ .ctx = null };
+                        lc.root_ssm_sync = try appendOutOwned(&out_list, sy_arr);
+                    } else {
+                        const cs_arr = rec.committed_state;
+                        rec.committed_state = .{ .ctx = null };
+                        lc.root_ssm = try appendOutOwned(&out_list, cs_arr);
+                    }
+                }
+                ctx.layout.lin_caps[lin_local] = lc;
+                lin_local += 1;
+
+                const hw_out = &gw.out_proj.hint8;
+                const out_n: c_int = @intCast(hw_out.rows);
+                const out_k: c_int = @intCast(hw_out.cols);
+                const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
+                const out_blk_cfg = (if (tile_mode > 0)
+                    tnx.tune.qwen4SmallMBlockConfig(tile_mode, hw_out.fmt, m_c, out_n, out_k) orelse tnx.blockConfigFor(hw_out.fmt, m_c, out_n, out_k)
+                else
+                    tnx.blockConfigFor(hw_out.fmt, m_c, out_n, out_k)) orelse return error.PrecompiledGraphCompileFailed;
+
+                const g_out_2d = try tnx.gemmI8Block(out_q_all, hw_out.q, out_s_all, hw_out.s, out_blk_cfg, .bfloat16, s);
+                defer _ = mlx.mlx_array_free(g_out_2d);
+                var g_out3 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(g_out3);
+                try mlx.check(mlx.mlx_reshape(&g_out3, g_out_2d, &[_]c_int{ 1, m_c, hidden_i }, 3, s));
+                try hc.hcWriteOrDefer(c, &h, g_out3, pre_a.inj, 1, m_c, &l.hc_mlp, &pending, s);
+            },
+            .full => |*aw| {
+                if (qi >= precompiled_graph.max_seg_full_layers) return error.PrecompiledGraphOutputOverflow;
+                var ac_f: h8l.ActCache = .{};
+                defer ac_f.deinit();
+                var x2d = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x2d);
+                try mlx.check(mlx.mlx_reshape(&x2d, pre_a.mixed, &[_]c_int{ m_c, hidden_i }, 2, s));
+                if (pre_a.mixed_rot.ctx != null) try ac_f.seedRot(x2d.ctx, m_c, hidden_i, pre_a.mixed_rot);
+                const j_all_2d = try h8l.matmulTo2d(x2d, &aw.joined_qkvi.?, &ac_f, s);
+                defer _ = mlx.mlx_array_free(j_all_2d);
+
+                var prep_bat = try tnx.qwen4.epilogue.attnPrepFromJoined(
+                    j_all_2d,
+                    aw.q_norm,
+                    aw.k_norm,
+                    angles_in,
+                    h_count,
+                    kv_h,
+                    m_c,
+                    rope_dims,
+                    n_idx,
+                    idx_hd,
+                    true,
+                    c.rms_norm_eps,
+                    s,
+                );
+                defer prep_bat.deinit();
+
+                const attn_all = try tnx.qsa.qsaGatherSdpaTreePooled(
+                    prep_bat.q_rope,
+                    prep_bat.k_rope,
+                    prep_bat.v_t,
+                    kv_pool_ins[qi],
+                    kv_rows_in,
+                    kv_hist_in,
+                    null,
+                    anc_in,
+                    kv_dep_ins[qi],
+                    ctx.pooled_lanes[0..ctx.n_lanes],
+                    ratio,
+                    attn_scale,
+                    s,
+                );
+                defer _ = mlx.mlx_array_free(attn_all);
+
+                var fc: precompiled_graph.FullCaptureIdx = .{};
+                const kr_out = prep_bat.k_rope;
+                prep_bat.k_rope = .{ .ctx = null };
+                fc.k_rope = try appendOutOwned(&out_list, kr_out);
+                const vt_out = prep_bat.v_t;
+                prep_bat.v_t = .{ .ctx = null };
+                fc.v_t = try appendOutOwned(&out_list, vt_out);
+                const kraw_out = prep_bat.k_raw;
+                prep_bat.k_raw = .{ .ctx = null };
+                fc.k_raw = try appendOutOwned(&out_list, kraw_out);
+                ctx.layout.full_caps[qi] = fc;
+                qi += 1;
+
+                const j_stride: c_int = mlx.getShape(j_all_2d)[1];
+                const o_2d = if (groupAttnOProjBlockConfig(aw, h_count, m_c, s)) |blk_cfg| blk_ai8: {
+                    const hw_o = &aw.o_proj.hint8;
+                    var qa_o = try tnx.qwen4.epilogue.attnGateMulQuantPrefill(attn_all, j_all_2d, h_count, m_c, j_stride, s);
+                    defer qa_o.deinit();
+                    break :blk_ai8 try tnx.gemmI8Block(qa_o.q, hw_o.q, qa_o.s, hw_o.s, blk_cfg, .bfloat16, s);
+                } else blk_arot: {
+                    const min_chunk_m: c_int = @min(m_c, tnx.hint8_gemv.max_m);
+                    const xrot_dt = h8l.preRotatedDtype(&aw.o_proj, min_chunk_m);
+                    const x_rot_all = try tnx.qwen4.epilogue.attnGateMulRot(attn_all, j_all_2d, h_count, m_c, j_stride, xrot_dt, s);
+                    defer _ = mlx.mlx_array_free(x_rot_all);
+                    break :blk_arot try matmulPreRotatedChunked2d(x_rot_all, &aw.o_proj, m_c, .bfloat16, s);
+                };
+                defer _ = mlx.mlx_array_free(o_2d);
+                var o_3 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(o_3);
+                try mlx.check(mlx.mlx_reshape(&o_3, o_2d, &[_]c_int{ 1, m_c, hidden_i }, 3, s));
+                try hc.hcWriteOrDefer(c, &h, o_3, pre_a.inj, 1, m_c, &l.hc_mlp, &pending, s);
+            },
+        }
+
+        var pre_m = try hc.hcReadPending(c, &h, &l.hc_mlp, m.ones_hidden, 1, m_c, &pending, s);
+        defer pre_m.deinit();
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode == .mlp_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, try cmm.cloneArr(pre_m.mixed));
+                }
+            }
+        }
+        const m_rot_opt: ?Array = if (pre_m.mixed_rot.ctx != null) pre_m.mixed_rot else null;
+        const mlp_out = try h8m.forwardLayerWithRot(c, &l.moe, pre_m.mixed, m_rot_opt, layer_u32, s);
+        defer _ = mlx.mlx_array_free(mlp_out);
+
+        if (li + 1 < m.layers.len and m.layers[li + 1].ple == null) {
+            try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, m_c, &m.layers[li + 1].hc_attn, &pending, s);
+        } else if (li + 1 == m.layers.len) {
+            try hc.hcWriteOrDefer(c, &h, mlp_out, pre_m.inj, 1, m_c, &m.mixer, &pending, s);
+        } else {
+            const next_h_l = try hc.hcWrite(c, h, mlp_out, pre_m.inj, 1, m_c, s);
+            cmm.freeArr(&h);
+            h = next_h_l;
+        }
+        if (m.dflash2) |*dw| {
+            if (ctx.df2_tap_mode != .attn_mix and ctx.df2_tap_mode != .mlp_mix) {
+                if (dw.capturesLayer(layer_u32)) |cap_idx| {
+                    try hc.hcFlush(c, &h, 1, m_c, &pending, s);
+                    const tap_a = try dflash2_mod.tapHidden(h, &m.mixer, m.ones_hidden, ctx.df2_tap_mode, c, s);
+                    try recordDf2Tap(&ctx.layout, &out_list, cap_idx, tap_a);
+                }
+            }
+        }
+    }
+
+    if (lin_local != ctx.n_lin or qi != ctx.n_full) return error.PrecompiledGraphCompileFailed;
+
+    var mix = try hc.hcReadPending(c, &h, &m.mixer, m.ones_hidden, 1, m_c, &pending, s);
+    defer mix.deinit();
+    if (ctx.greedy_only) {
+        const picks = try greedyArgmaxFlat(m, mix.mixed, m_c, sm_opt, s);
+        ctx.layout.logits_idx = try appendOutOwned(&out_list, picks);
+    } else {
+        const logits_all = try h8l.matmulTo2dWithOutDt(mix.mixed, &m.lm_head, null, .float32, s);
+        ctx.layout.logits_idx = try appendOutOwned(&out_list, logits_all);
+    }
+    if (ctx.want_streams) {
+        const sh_owned = h;
+        h = .{ .ctx = null };
+        ctx.layout.stream_h_idx = try appendOutOwned(&out_list, sh_owned);
+    }
+
+    ctx.layout.n_outputs = @intCast(out_list.items.len);
+    return try out_list.toOwnedSlice(std.heap.c_allocator);
+}
+
+fn tryTrunkVerifyForwardGroupDense1Graph(
+    m: *load_mod.LoadedModel,
+    trunk_slots: []const *model_mod.SlotState,
+    greedy_only: bool,
+    sm0: ?*anyopaque,
+    has_sm_final: bool,
+    sm_dt_final: u8,
+    sm_nd_final: u8,
+    sm_dim0_final: u16,
+    ids_arr: Array,
+    sc_ver: *const GroupGdnScales,
+    row_off: []const c_int,
+    row_len: []const c_int,
+    wk_bat: c_int,
+    m_c: c_int,
+    angles_all: Array,
+    anc_all: Array,
+    full_idxs: []const usize,
+    n_lin_total: usize,
+    has_ple: bool,
+    pre_ple_emb: Array,
+    ple_prev_conv_once: *Array,
+    pgdn_rows: []const i32,
+    pgdn_cap: usize,
+    pgdn_gen: u64,
+    pgdn_is_sparse: bool,
+    pgdn_row_map_arr: *const Array,
+    pgdn_zero_modes_arr: *const Array,
+    pple_rows: []const i32,
+    pple_cap: usize,
+    pple_gen: u64,
+    pple_is_sparse: bool,
+    pple_row_map_arr: *const Array,
+    kv_pool_rows_i32: []const i32,
+    kv_pool_hist_i32: []const c_int,
+    kv_pool_rows_arr: Array,
+    kv_pool_hist_arr: Array,
+    fork_opt: ?ForkVerifyInputs,
+    df2_tap_mode: dflash2_mod.TapMode,
+    verify_repacked: bool,
+    seg_lin_metas: []const GroupSegLinMeta,
+    all_lin_hits: []const LazyGdnLayerHit,
+    round_use_gdn_inplace: bool,
+    zero_sync_arr: Array,
+    want_streams: bool,
+    skip_gdn_lane_clones: bool,
+    base_flags_a: u32,
+    early_kick_ops: c_int,
+    model_cache: *precompiled_graph.ModelGraphCache,
+    pgdn_mutated_any: *bool,
+    caps_out: []VerifyCapture,
+    logits_out: []Array,
+    argmax_out: *Array,
+    streams_out: []Array,
+) !Dense1GraphOutcome {
+    const s = m.s;
+    const c = m.config;
+    const n_lanes = trunk_slots.len;
+    const n_full = full_idxs.len;
+    if (wk_bat < 2 or wk_bat > 8) return .decline_to_segs;
+    if (n_lanes < 2 or n_lanes > 256 or n_lanes > max_group_lanes) return .decline_to_segs;
+    if (n_full == 0 or n_full > precompiled_graph.max_seg_full_layers) return .decline_to_segs;
+    if (n_lin_total == 0 or n_lin_total > precompiled_graph.max_seg_lin_layers) return .decline_to_segs;
+
+    const pool = &m.trunk_kv_pool;
+    if (pool.n_layers != n_full or pool.cap < 1 or pool.cap > 256 or pool.kv_cap < 1 or pool.kv_cap > 0x3FFFF) {
+        return .decline_to_segs;
+    }
+    if (kv_pool_rows_arr.ctx == null or kv_pool_hist_arr.ctx == null) return .decline_to_segs;
+    if (!isRowContiguousIfAvailable(kv_pool_rows_arr) or
+        !isRowContiguousIfAvailable(kv_pool_hist_arr) or
+        !isRowContiguousIfAvailable(anc_all))
+    {
+        return .decline_to_segs;
+    }
+
+    const qsa_budget_lim: c_int = @intCast(c.indexer_budget + c.indexer_compress_ratio - 1);
+    const ratio: c_int = @intCast(c.indexer_compress_ratio);
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const kv_h: c_int = @intCast(c.num_key_value_heads);
+    const hc_cnt: c_int = @intCast(c.hc_count);
+    const hidden_i: c_int = @intCast(c.hidden_size);
+
+    var pooled_lanes: [max_group_lanes]tnx.qsa.QsaPooledTreeLane = undefined;
+    var dense_k40_ok = true;
+    for (0..n_lanes) |k_chk| {
+        if (row_off[k_chk] != @as(c_int, @intCast(k_chk)) * wk_bat or row_len[k_chk] != wk_bat) return .decline_to_segs;
+        const h_k = kv_pool_hist_i32[k_chk];
+        if (h_k < 0 or h_k > pool.kv_cap or h_k + wk_bat > qsa_budget_lim) return .decline_to_segs;
+        if (@divTrunc(h_k, ratio) > 512) dense_k40_ok = false;
+        pooled_lanes[k_chk] = .{
+            .row_off = row_off[k_chk],
+            .q_len = wk_bat,
+            .p0 = h_k,
+            .kb = 0,
+            .nb_blk_limit = 0,
+            .tree_mode = true,
+        };
+    }
+
+    for (0..n_full) |qi_chk| {
+        const kp = pool.kv_pool[qi_chk];
+        const kd = pool.kv_dep[qi_chk];
+        if (kp.ctx == null or mlx.mlx_array_dtype(kp) != .bfloat16 or !isRowContiguousIfAvailable(kp)) {
+            return .decline_to_segs;
+        }
+        if (kd.ctx == null or mlx.mlx_array_dtype(kd) != .int32 or mlx.mlx_array_size(kd) < 1 or !isRowContiguousIfAvailable(kd)) {
+            return .decline_to_segs;
+        }
+        const li_f = full_idxs[qi_chk];
+        for (0..n_lanes) |k_pk| {
+            if (trunk_slots[k_pk].qsa_layers[li_f].pending_k_len > 0) return .decline_to_segs;
+        }
+    }
+
+    // Verify SegLinMeta uniformity across ALL 30 GDN layers and shared prev_path_lens handle.
+    var has_uni_meta = false;
+    var uni_meta: GroupSegLinMeta = .{};
+    for (0..n_full + 1) |seg_u| {
+        const is_fin_u = (seg_u == n_full);
+        const ls_u: usize = if (seg_u == 0) 0 else full_idxs[seg_u - 1] + 1;
+        const le_u: usize = if (!is_fin_u) full_idxs[seg_u] else m.layers.len;
+        if (le_u <= ls_u) continue;
+        if (!has_uni_meta) {
+            uni_meta = seg_lin_metas[seg_u];
+            has_uni_meta = true;
+        } else if (!uni_meta.eql(seg_lin_metas[seg_u])) {
+            return .decline_to_segs;
+        }
+    }
+    if (!has_uni_meta) return .decline_to_segs;
+
+    const ppl0_ctx = all_lin_hits[0].prev_path_lens.ctx;
+    for (1..n_lin_total) |gi_chk| {
+        if (all_lin_hits[gi_chk].prev_path_lens.ctx != ppl0_ctx) return .decline_to_segs;
+    }
+
+    const ang_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(angles_all)));
+    if (ang_dt_u8 >= 16) return .decline_to_segs;
+    if (has_sm_final and sm_dt_final >= 16) return .decline_to_segs;
+    var sm_dim0_tag: u2 = 0;
+    if (has_sm_final and sm_nd_final == 2) {
+        if (sm_dim0_final == 1) {
+            sm_dim0_tag = 1;
+        } else if (sm_dim0_final == @as(u16, @intCast(m_c))) {
+            sm_dim0_tag = 2;
+        } else {
+            return .decline_to_segs;
+        }
+    }
+
+    var ple_joined_kv = false;
+    if (has_ple) {
+        if (ple_prev_conv_once.*.ctx == null) return .decline_to_segs;
+        for (m.layers) |*l_p| {
+            if (l_p.ple) |*pw_p| {
+                ple_joined_kv = (pw_p.joined_kv != null);
+                break;
+            }
+        }
+    }
+
+    // Compute k40_max_ns and k40_mode matching turbonax/src/attention/qsa.zig exactly.
+    const multiq_mode_i: i32 = tnx.qsa.qsaTreeMultiQMode();
+    const k40_fast_i: i32 = tnx.qsa.qsaK37FastMode();
+    const k37_w8_on: bool = tnx.qsa.qsaK37W8Enabled();
+    const gqa: c_int = @divExact(h_count, kv_h);
+    const max_w_limit: c_int = if (k37_w8_on) 8 else 5;
+    const use_multiq = (multiq_mode_i == 2) and
+        dense_k40_ok and
+        (gqa == 8) and
+        (ratio >= 4 and ratio <= 8) and
+        (wk_bat >= 2 and wk_bat <= max_w_limit);
+    const ch: c_int = if ((multiq_mode_i == 1 or use_multiq) and n_lanes >= 4) 256 else 64;
+    var k40_max_ns: c_int = 1;
+    for (0..n_lanes) |k_ns| {
+        const max_l: c_int = kv_pool_hist_i32[k_ns] + wk_bat;
+        k40_max_ns = @max(k40_max_ns, @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch)));
+    }
+    if (k40_max_ns < 1 or k40_max_ns > 4096) return .decline_to_segs;
+
+    const k40_mode: u8 =
+        (@as(u8, @intCast(@min(@max(multiq_mode_i, 0), 3))) << 0) |
+        (@as(u8, @intCast(@min(@max(k40_fast_i, 0), 3))) << 2) |
+        (@as(u8, @intFromBool(k37_w8_on)) << 4) |
+        (@as(u8, @intFromBool(dense_k40_ok)) << 5);
+
+    const per_lin_in: usize = if (uni_meta.has_prev_ssm_scale or round_use_gdn_inplace) 6 else 5;
+    const est_in: usize = 1 + 1 +
+        (if (pgdn_is_sparse) @as(usize, 1) else 0) +
+        (if (uni_meta.gdn_uses_path_packs) @as(usize, 1) else 0) +
+        n_lin_total * per_lin_in +
+        (if (has_ple) @as(usize, 4) else 0) +
+        4 + n_full * 2 +
+        (if (has_sm_final) @as(usize, 1) else 0);
+    if (est_in > precompiled_graph.max_seg_inputs) return .decline_to_segs;
+
+    // Assemble external inputs (exact order matching buildGroupDense1GraphOutputs).
+    var inputs: [precompiled_graph.max_seg_inputs]Array = @splat(.{ .ctx = null });
+    var n_in: usize = 0;
+    var ssm_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
+    var sync_in_idxs: [precompiled_graph.max_seg_lin_layers]usize = @splat(0);
+
+    inputs[n_in] = ids_arr;
+    n_in += 1;
+
+    inputs[n_in] = all_lin_hits[0].prev_path_lens;
+    n_in += 1;
+    if (pgdn_is_sparse) {
+        inputs[n_in] = pgdn_row_map_arr.*;
+        n_in += 1;
+    }
+    if (uni_meta.gdn_uses_path_packs) {
+        inputs[n_in] = if (fork_opt) |fk| fk.modes else pgdn_zero_modes_arr.*;
+        n_in += 1;
+    }
+    for (0..n_lin_total) |gi_in| {
+        const lh = &all_lin_hits[gi_in];
+        ssm_in_idxs[gi_in] = n_in;
+        inputs[n_in] = lh.prev_ssm_in;
+        n_in += 1;
+        if (uni_meta.has_prev_ssm_scale) {
+            inputs[n_in] = lh.prev_ssm_scale;
+            n_in += 1;
+        }
+        if (round_use_gdn_inplace) {
+            sync_in_idxs[gi_in] = n_in;
+            inputs[n_in] = if (lh.prev_ssm_sync.ctx != null) lh.prev_ssm_sync else zero_sync_arr;
+            n_in += 1;
+        }
+        inputs[n_in] = lh.prev_pk;
+        n_in += 1;
+        inputs[n_in] = lh.prev_pv;
+        n_in += 1;
+        inputs[n_in] = lh.prev_pg;
+        n_in += 1;
+        inputs[n_in] = lh.prev_conv_in;
+        n_in += 1;
+    }
+
+    if (has_ple) {
+        inputs[n_in] = pre_ple_emb;
+        n_in += 1;
+        inputs[n_in] = ple_prev_conv_once.*;
+        n_in += 1;
+        if (pple_is_sparse) {
+            inputs[n_in] = pple_row_map_arr.*;
+            n_in += 1;
+        }
+        if (fork_opt) |fk| {
+            if (!uni_meta.gdn_uses_path_packs) {
+                inputs[n_in] = fk.modes;
+                n_in += 1;
+            }
+        }
+    }
+
+    inputs[n_in] = angles_all;
+    n_in += 1;
+    inputs[n_in] = anc_all;
+    n_in += 1;
+    inputs[n_in] = kv_pool_rows_arr;
+    n_in += 1;
+    inputs[n_in] = kv_pool_hist_arr;
+    n_in += 1;
+
+    for (0..n_full) |qi_in| {
+        inputs[n_in] = pool.kv_pool[qi_in];
+        n_in += 1;
+        inputs[n_in] = pool.kv_dep[qi_in];
+        n_in += 1;
+    }
+
+    if (has_sm_final) {
+        inputs[n_in] = .{ .ctx = sm0 };
+        n_in += 1;
+    }
+    if (n_in > precompiled_graph.max_seg_inputs) return .decline_to_segs;
+
+    for (inputs[0..n_in]) |in_arr| {
+        if (!isRowContiguousIfAvailable(in_arr)) return .decline_to_segs;
+    }
+
+    var flags_a = base_flags_a;
+    if (has_ple) flags_a |= (1 << 6);
+    if (has_ple and pple_is_sparse) flags_a |= (1 << 7);
+    if (pgdn_is_sparse) flags_a |= (1 << 9);
+    if (uni_meta.gdn_uses_path_packs) flags_a |= (1 << 10);
+    if (uni_meta.use_gdn_q8) flags_a |= (1 << 11);
+    if (uni_meta.has_prev_ssm_scale) flags_a |= (1 << 12);
+    if (greedy_only) flags_a |= (1 << 13);
+    if (has_sm_final) flags_a |= (1 << 14);
+    if (greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 15);
+    if (want_streams) flags_a |= (1 << 16);
+    if (has_ple and ple_joined_kv) flags_a |= (1 << 17);
+    flags_a |= (@as(u32, @intCast(pgdn_cap)) << 22);
+    flags_a |= (@as(u32, uni_meta.gdn_pg_dt_u2) << 30);
+
+    const ids_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr)));
+    const ids_nd_u8: u8 = @intCast(mlx.mlx_array_ndim(ids_arr));
+    const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(df2_tap_mode) else 0;
+    const pple_cap_u8: u8 = if (has_ple) @intCast(pple_cap) else 0;
+
+    const flags_b: u32 = (@as(u32, ids_dt_u8 & 0x3F)) |
+        (@as(u32, ids_nd_u8 & 0xF) << 6) |
+        (@as(u32, uni_meta.gdn_ssm_dt & 0x3F) << 10) |
+        (@as(u32, uni_meta.gdn_conv_dt & 0x3F) << 16) |
+        (@as(u32, df2_tm_u8 & 0x7) << 22) |
+        (@as(u32, uni_meta.prev_w_u7 & 0x7F) << 25);
+
+    const pool_cap_m1: u64 = @intCast(pool.cap - 1);
+    const kv_cap_u64: u64 = @intCast(pool.kv_cap);
+    const ek_u64: u64 = @intCast(@min(@max(early_kick_ops, 0), precompiled_graph.max_early_kick_ops));
+    var extra_key: u64 = (pool_cap_m1 & 0xFF) |
+        ((kv_cap_u64 & 0x3FFFF) << 8) |
+        (@as(u64, pple_cap_u8) << 26) |
+        ((ek_u64 & 0x1FFF) << 34) |
+        (@as(u64, ang_dt_u8 & 0xF) << 47) |
+        (@as(u64, sm_dt_final & 0xF) << 51) |
+        (@as(u64, sm_nd_final & 0x3) << 55) |
+        (@as(u64, sm_dim0_tag) << 57);
+    if (round_use_gdn_inplace) extra_key |= (@as(u64, 1) << 63);
+
+    const dense_key: precompiled_graph.SegmentKey = .{
+        .extra = extra_key,
+        .flags_a = flags_a,
+        .flags_b = flags_b,
+        .seg_idx = @intCast(k40_max_ns),
+        .batch_rows = @intCast(n_lanes),
+        .w_rows = @intCast(wk_bat),
+        .kind = 3,
+        .qsa_mode = k40_mode,
+    };
+
+    try pool.asyncFlushDepsIfDirty();
+
+    const lookup_res = model_cache.lookup(dense_key);
+    const cached_dense: precompiled_graph.CachedSegment = switch (lookup_res) {
+        .unsupported => return .decline_to_segs,
+        .cache_full => return .return_false,
+        .hit => |entry| entry,
+        .miss => blk_cap: {
+            ensureConstantEvaluated(sc_ver.q_scale);
+            ensureConstantEvaluated(sc_ver.k_scale);
+            ensureConstantEvaluated(sc_ver.eps_arr);
+            ensureConstantEvaluated(m.ones_hidden);
+
+            var cap_inputs = inputs;
+            var dummy_ssms: [precompiled_graph.max_seg_lin_layers]Array = @splat(.{ .ctx = null });
+            defer for (0..n_lin_total) |j_df| cmm.freeArr(&dummy_ssms[j_df]);
+            if (round_use_gdn_inplace) {
+                // Safety invariant #1: capture executes InPlace GDN once on fresh throwaway zero SSM
+                // buffers so live `g_persist_gdn.layers[gi].ssm_state` is NEVER mutated during capture.
+                const z_ev = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(z_ev);
+                for (0..n_lin_total) |j_ds| {
+                    const orig_ssm = inputs[ssm_in_idxs[j_ds]];
+                    const sh_ssm = mlx.getShape(orig_ssm);
+                    var z_raw = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(z_raw);
+                    try mlx.check(mlx.mlx_zeros(&z_raw, sh_ssm.ptr, sh_ssm.len, mlx.mlx_array_dtype(orig_ssm), s));
+                    dummy_ssms[j_ds] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_contiguous(&dummy_ssms[j_ds], z_raw, false, s));
+                    _ = mlx.mlx_vector_array_append_value(z_ev, dummy_ssms[j_ds]);
+                    cap_inputs[ssm_in_idxs[j_ds]] = dummy_ssms[j_ds];
+                    cap_inputs[sync_in_idxs[j_ds]] = zero_sync_arr;
+                }
+                try mlx.check(mlx.mlx_eval(z_ev));
+                for (0..n_lin_total) |j_rc| {
+                    if (!isRowContiguous(dummy_ssms[j_rc])) return .decline_to_segs;
+                }
+            }
+            ensureInputsScheduled(cap_inputs[0..n_in]);
+            var bctx: GroupDense1GraphBuildCtx = .{
+                .m = m,
+                .sc_ver = sc_ver,
+                .n_lin = n_lin_total,
+                .n_full = n_full,
+                .n_lanes = n_lanes,
+                .wk_bat = wk_bat,
+                .m_c = m_c,
+                .pgdn_cap = pgdn_cap,
+                .pgdn_is_sparse = pgdn_is_sparse,
+                .gdn_uses_path_packs = uni_meta.gdn_uses_path_packs,
+                .use_gdn_q8 = uni_meta.use_gdn_q8,
+                .use_gdn_inplace = round_use_gdn_inplace,
+                .has_prev_ssm_scale = uni_meta.has_prev_ssm_scale,
+                .has_ple = has_ple,
+                .pple_is_sparse = pple_is_sparse,
+                .fork_active = (fork_opt != null),
+                .greedy_only = greedy_only,
+                .has_suppress_mask = has_sm_final,
+                .want_streams = want_streams,
+                .df2_tap_mode = df2_tap_mode,
+                .pooled_lanes = pooled_lanes[0..n_lanes],
+            };
+            const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
+            var compiled_g = precompiled_graph.compile(
+                GroupDense1GraphBuildCtx,
+                &bctx,
+                buildGroupDense1GraphOutputs,
+                cap_inputs[0..n_in],
+                s,
+                early_kick_ops,
+            ) catch |err| {
+                model_cache.markUnsupported(dense_key);
+                if (!g_group_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense batch fallback at B={d} W={d} ns={d} (gdn_inplace={}): {s}\n", .{
+                        n_lanes, wk_bat, k40_max_ns, round_use_gdn_inplace, @errorName(err),
+                    });
+                }
+                return .decline_to_segs;
+            };
+            if (precompiled_graph.logEnabled()) {
+                const cap_ns = precompiled_graph.monoNs() - t_cap0;
+                const st = compiled_g.stats() catch precompiled_graph.Stats{};
+                precompiled_graph.logCaptureStatsBatch(@intCast(k40_max_ns), @intCast(n_lanes), @intCast(wk_bat), st, cap_ns);
+            }
+            const put_entry = model_cache.putCompiled(dense_key, compiled_g, bctx.layout) catch |err| {
+                compiled_g.deinit();
+                if (err == error.PrecompiledGraphCacheFull) return .return_false;
+                return err;
+            };
+            break :blk_cap put_entry;
+        },
+    };
+
+    // Pre-flight host cleanup: clear stale kv_preq before replay.
+    for (0..n_full) |qi_cl| {
+        const li_cl = full_idxs[qi_cl];
+        for (0..n_lanes) |k_cl| {
+            trunk_slots[k_cl].qsa_layers[li_cl].kv_preq.deinit();
+        }
+    }
+
+    ensureInputsScheduled(inputs[0..n_in]);
+    var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
+    const n_out = cached_dense.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+        if (round_use_gdn_inplace) pgdn_mutated_any.* = true;
+        if (!g_group_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense batch replay fallback at B={d} W={d} ns={d} (gdn_inplace={}): {s}\n", .{
+                n_lanes, wk_bat, k40_max_ns, round_use_gdn_inplace, @errorName(err),
+            });
+        }
+        if (pgdn_mutated_any.*) return error.BpgInplaceMidRoundFallback;
+        try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+        return .return_false;
+    };
+    defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+    if (round_use_gdn_inplace) pgdn_mutated_any.* = true;
+
+    const layout = cached_dense.layout;
+    if (n_out != layout.n_outputs or layout.n_lin != n_lin_total or layout.n_full != n_full) {
+        if (pgdn_mutated_any.*) return error.BpgInplaceMidRoundFallback;
+        try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+        return .return_false;
+    }
+
+    // Unpack persistent PLE capture.
+    if (layout.ple_batch_gvn >= 0) {
+        cmm.freeArr(&caps_out[0].ple_batch_prev);
+        cmm.freeArr(&caps_out[0].ple_batch_gvn);
+        caps_out[0].ple_batch_prev = ple_prev_conv_once.*;
+        ple_prev_conv_once.* = .{ .ctx = null };
+        caps_out[0].ple_batch_gvn = takeOutArr(out_buf[0..n_out], layout.ple_batch_gvn);
+        const out_ple_cap: c_int = @intCast(pple_cap);
+        caps_out[0].ple_persist_cap = out_ple_cap;
+        caps_out[0].ple_persist_gen = pple_gen;
+        for (0..n_lanes) |k_ple| {
+            caps_out[k_ple].ple_persist_cap = out_ple_cap;
+            caps_out[k_ple].ple_persist_gen = pple_gen;
+            caps_out[k_ple].ple_persist_row = pple_rows[k_ple];
+            caps_out[k_ple].ple_batch_lane = @intCast(k_ple);
+            if (!greedy_only and k_ple > 0) {
+                cmm.freeArr(&caps_out[k_ple].ple_batch_prev);
+                cmm.freeArr(&caps_out[k_ple].ple_batch_gvn);
+                if (caps_out[0].ple_batch_prev.ctx != null) {
+                    caps_out[k_ple].ple_batch_prev = try cmm.cloneArr(caps_out[0].ple_batch_prev);
+                }
+                caps_out[k_ple].ple_batch_gvn = try cmm.cloneArr(caps_out[0].ple_batch_gvn);
+            }
+        }
+    }
+
+    // Unpack all 30 GDN captures.
+    const pgdn_cap_c: c_int = @intCast(pgdn_cap);
+    caps_out[0].gdn_batch_lane = pgdn_rows[0];
+    caps_out[0].gdn_no_root = true;
+    for (0..n_lanes) |k_pr| {
+        caps_out[k_pr].gdn_persist_cap = pgdn_cap_c;
+        caps_out[k_pr].gdn_persist_gen = pgdn_gen;
+        caps_out[k_pr].gdn_persist_row = pgdn_rows[k_pr];
+    }
+    for (0..n_lin_total) |gi_out| {
+        const lc = layout.lin_caps[gi_out];
+        cmm.freeArr(&caps_out[0].gdn_conv_inputs[gi_out]);
+        caps_out[0].gdn_conv_inputs[gi_out] = takeOutArr(out_buf[0..n_out], lc.conv_input);
+        cmm.freeArr(&caps_out[0].gdn_preworks[gi_out].k);
+        caps_out[0].gdn_preworks[gi_out].k = takeOutArr(out_buf[0..n_out], lc.k);
+        cmm.freeArr(&caps_out[0].gdn_preworks[gi_out].v);
+        caps_out[0].gdn_preworks[gi_out].v = takeOutArr(out_buf[0..n_out], lc.v);
+        cmm.freeArr(&caps_out[0].gdn_preworks[gi_out].gb);
+        caps_out[0].gdn_preworks[gi_out].gb = takeOutArr(out_buf[0..n_out], lc.gb);
+        cmm.freeArr(&caps_out[0].gdn_final_convs[gi_out]);
+        cmm.freeArr(&caps_out[0].gdn_final_ssms[gi_out]);
+        cmm.freeArr(&caps_out[0].gdn_root_ssms[gi_out]);
+        cmm.freeArr(&caps_out[0].gdn_root_ssm_syncs[gi_out]);
+        if (round_use_gdn_inplace) {
+            if (lc.root_ssm_sync < 0) return error.BpgInplaceMidRoundFallback;
+            caps_out[0].gdn_root_ssms[gi_out] = try cmm.cloneArr(all_lin_hits[gi_out].prev_ssm_in);
+            caps_out[0].gdn_root_ssm_syncs[gi_out] = takeOutArr(out_buf[0..n_out], lc.root_ssm_sync);
+        } else {
+            caps_out[0].gdn_root_ssms[gi_out] = takeOutArr(out_buf[0..n_out], lc.root_ssm);
+        }
+        if (lc.root_ssm_scale >= 0) {
+            cmm.freeArr(&caps_out[0].gdn_root_ssm_scales[gi_out]);
+            caps_out[0].gdn_root_ssm_scales[gi_out] = takeOutArr(out_buf[0..n_out], lc.root_ssm_scale);
+        }
+        if (!skip_gdn_lane_clones) {
+            for (1..n_lanes) |k_cl| {
+                caps_out[k_cl].gdn_batch_lane = pgdn_rows[k_cl];
+                caps_out[k_cl].gdn_no_root = true;
+                cmm.freeArr(&caps_out[k_cl].gdn_conv_inputs[gi_out]);
+                caps_out[k_cl].gdn_conv_inputs[gi_out] = try cmm.cloneArr(caps_out[0].gdn_conv_inputs[gi_out]);
+                cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_out].k);
+                cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_out].v);
+                cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_out].gb);
+                caps_out[k_cl].gdn_preworks[gi_out].k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_out].k);
+                caps_out[k_cl].gdn_preworks[gi_out].v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_out].v);
+                caps_out[k_cl].gdn_preworks[gi_out].gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_out].gb);
+                cmm.freeArr(&caps_out[k_cl].gdn_root_ssms[gi_out]);
+                caps_out[k_cl].gdn_root_ssms[gi_out] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi_out]);
+                cmm.freeArr(&caps_out[k_cl].gdn_root_ssm_syncs[gi_out]);
+                if (caps_out[0].gdn_root_ssm_syncs[gi_out].ctx != null) {
+                    caps_out[k_cl].gdn_root_ssm_syncs[gi_out] = try cmm.cloneArr(caps_out[0].gdn_root_ssm_syncs[gi_out]);
+                }
+                if (caps_out[0].gdn_root_ssm_scales[gi_out].ctx != null) {
+                    cmm.freeArr(&caps_out[k_cl].gdn_root_ssm_scales[gi_out]);
+                    caps_out[k_cl].gdn_root_ssm_scales[gi_out] = try cmm.cloneArr(caps_out[0].gdn_root_ssm_scales[gi_out]);
+                }
+            }
+        }
+    }
+
+    // Unpack all 10 full-attn captures (exact match to groupAttnExternalQsaSdpa).
+    caps_out[0].kv_pool_used = true;
+    caps_out[0].kv_pool_row = kv_pool_rows_i32[0];
+    caps_out[0].kv_pool_hist = kv_pool_hist_i32[0];
+    caps_out[0].qsa_batch_beg = row_off[0];
+    caps_out[0].qsa_batch_end = row_off[0] + row_len[0];
+    for (0..n_full) |qi_out| {
+        const fc = layout.full_caps[qi_out];
+        const layer_bit = @as(u16, 1) << @intCast(qi_out);
+        caps_out[0].kv_pool_mask |= layer_bit;
+        caps_out[0].qsa_batch_mask |= layer_bit;
+        cmm.freeArr(&caps_out[0].qsa_raw_ks[qi_out]);
+        caps_out[0].qsa_raw_ks[qi_out] = takeOutArr(out_buf[0..n_out], fc.k_raw);
+        cmm.freeArr(&caps_out[0].kv_ks[qi_out]);
+        caps_out[0].kv_ks[qi_out] = takeOutArr(out_buf[0..n_out], fc.k_rope);
+        cmm.freeArr(&caps_out[0].kv_vs[qi_out]);
+        caps_out[0].kv_vs[qi_out] = takeOutArr(out_buf[0..n_out], fc.v_t);
+        for (1..n_lanes) |k_f| {
+            caps_out[k_f].kv_pool_row = kv_pool_rows_i32[k_f];
+            caps_out[k_f].kv_pool_hist = kv_pool_hist_i32[k_f];
+            caps_out[k_f].qsa_batch_beg = row_off[k_f];
+            caps_out[k_f].qsa_batch_end = row_off[k_f] + row_len[k_f];
+            caps_out[k_f].qsa_batch_mask |= layer_bit;
+        }
+    }
+
+    // Unpack DFlash2 taps.
+    if (m.dflash2) |*dw| {
+        const cap_n = dw.targetLayers().len;
+        for (layout.df2_taps[0..layout.n_df2_taps]) |tap| {
+            cmm.freeArr(&caps_out[0].dflash2_caps[tap.cap_idx]);
+            caps_out[0].dflash2_batch_beg = row_off[0];
+            caps_out[0].dflash2_batch_end = row_off[0] + row_len[0];
+            caps_out[0].dflash2_caps[tap.cap_idx] = takeOutArr(out_buf[0..n_out], @intCast(tap.out_idx));
+            caps_out[0].dflash2_cap_n = cap_n;
+            for (1..n_lanes) |k_df| {
+                caps_out[k_df].dflash2_batch_beg = row_off[k_df];
+                caps_out[k_df].dflash2_batch_end = row_off[k_df] + row_len[k_df];
+                if (!greedy_only) {
+                    cmm.freeArr(&caps_out[k_df].dflash2_caps[tap.cap_idx]);
+                    caps_out[k_df].dflash2_caps[tap.cap_idx] = try cmm.cloneArr(caps_out[0].dflash2_caps[tap.cap_idx]);
+                }
+                caps_out[k_df].dflash2_cap_n = cap_n;
+            }
+        }
+    }
+
+    // Unpack final streams and argmax / logits.
+    if (want_streams) {
+        var stream_h = takeOutArr(out_buf[0..n_out], layout.stream_h_idx);
+        defer cmm.freeArr(&stream_h);
+        const ch_tot = hc_cnt * hidden_i;
+        const st3_s = [_]c_int{ 1, 1, 1 };
+        for (0..n_lanes) |k_st| {
+            const beg = row_off[k_st];
+            const end = beg + row_len[k_st];
+            var st_k = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(st_k);
+            try mlx.check(mlx.mlx_slice(&st_k, stream_h, &[_]c_int{ 0, beg, 0 }, 3, &[_]c_int{ 1, end, ch_tot }, 3, &st3_s, 3, s));
+            cmm.freeArr(&streams_out[k_st]);
+            streams_out[k_st] = st_k;
+        }
+    }
+    if (greedy_only) {
+        cmm.freeArr(argmax_out);
+        argmax_out.* = takeOutArr(out_buf[0..n_out], layout.logits_idx);
+    } else {
+        var logits_all = takeOutArr(out_buf[0..n_out], layout.logits_idx);
+        defer cmm.freeArr(&logits_all);
+        const vocab_i = mlx.getShape(logits_all)[1];
+        const st2_l = [_]c_int{ 1, 1 };
+        for (0..n_lanes) |k_lg| {
+            const beg = row_off[k_lg];
+            const end = beg + row_len[k_lg];
+            var l2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(l2);
+            try mlx.check(mlx.mlx_slice(&l2, logits_all, &[_]c_int{ beg, 0 }, 2, &[_]c_int{ end, vocab_i }, 2, &st2_l, 2, s));
+            var lf32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(lf32);
+            if (mlx.mlx_array_dtype(l2) == .float32) {
+                try mlx.check(mlx.mlx_array_set(&lf32, l2));
+            } else {
+                try mlx.check(mlx.mlx_astype(&lf32, l2, .float32, s));
+            }
+            cmm.freeArr(&logits_out[k_lg]);
+            logits_out[k_lg] = lf32;
+        }
+    }
+
+    if (!g_group_pg_dense_1graph_engaged_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged PrecompiledGraph 1-Graph 40L dense batched verify (B={d}, W={d}, layers={d}, full={d}, lin={d}, k40_ns={d}, early_kick={d}, gdn_inplace={})\n", .{
+            n_lanes, wk_bat, m.layers.len, n_full, n_lin_total, k40_max_ns, early_kick_ops, round_use_gdn_inplace,
+        });
+    }
+    return .engaged;
 }
 
 const GroupAttnQsaOut = struct {
@@ -14363,16 +16830,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         }
     }
 
-    const SegLinMeta = struct {
-        gdn_uses_path_packs: bool = false,
-        use_gdn_q8: bool = false,
-        has_prev_ssm_scale: bool = false,
-        gdn_ssm_dt: u8 = 0,
-        gdn_conv_dt: u8 = 0,
-        prev_w_u7: u8 = 0,
-        gdn_pg_dt_u2: u2 = 0,
-    };
-    var seg_lin_metas: [max_verify_full + 1]SegLinMeta = @splat(.{});
+    var seg_lin_metas: [max_verify_full + 1]GroupSegLinMeta = @splat(.{});
     var all_lin_hits: [max_verify_lin]LazyGdnLayerHit = @splat(.{});
     var all_lin_taken: usize = 0;
     defer for (0..all_lin_taken) |gi_d| all_lin_hits[gi_d].deinit();
@@ -14406,7 +16864,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             const n_seg_lin_p = lin_end_p - lin_start_p;
             if (n_seg_lin_p == 0) continue;
 
-            var meta: SegLinMeta = .{};
+            var meta: GroupSegLinMeta = .{};
             for (0..n_seg_lin_p) |j_pre| {
                 const li_lin: u32 = @intCast(lin_start_p + j_pre);
                 const gi_cur = gi_pre + j_pre;
@@ -14593,6 +17051,71 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
         log.err("[qwen4_hint8] B_PG in-place GDN aborted mid-round after mutating persistent SSM; blocked shape and discarded torn pool\n", .{});
     };
+
+    if (precompiled_graph.isDense1GraphEnabled() and use_trunk_kv_pool) {
+        switch (try tryTrunkVerifyForwardGroupDense1Graph(
+            m,
+            trunk_slots,
+            greedy_only,
+            sm0,
+            has_sm_final,
+            sm_dt_final,
+            sm_nd_final,
+            sm_dim0_final,
+            ids_arr,
+            sc_ver,
+            row_off,
+            row_len,
+            wk_bat,
+            m_c,
+            angles_all,
+            anc_all,
+            full_idxs[0..n_full],
+            n_lin_total,
+            has_ple,
+            pre_ple_emb,
+            &ple_prev_conv_once,
+            pgdn_rows,
+            pgdn_cap,
+            pgdn_gen,
+            pgdn_is_sparse,
+            pgdn_row_map_arr,
+            pgdn_zero_modes_arr,
+            pple_rows,
+            pple_cap,
+            pple_gen,
+            pple_is_sparse,
+            pple_row_map_arr,
+            kv_pool_rows_i32,
+            kv_pool_hist_i32,
+            kv_pool_rows_arr,
+            kv_pool_hist_arr,
+            fork_opt,
+            df2_tap_mode,
+            verify_repacked,
+            seg_lin_metas[0 .. n_full + 1],
+            all_lin_hits[0..n_lin_total],
+            round_use_gdn_inplace,
+            zero_sync_arr,
+            want_streams,
+            skip_gdn_lane_clones,
+            base_flags_a,
+            early_kick_ops,
+            model_cache,
+            &pgdn_mutated_any,
+            caps_out,
+            logits_out,
+            argmax_out,
+            streams_out,
+        )) {
+            .engaged => {
+                out_pgdn_used_inplace.* = pgdn_mutated_any;
+                return true;
+            },
+            .return_false => return false,
+            .decline_to_segs => {},
+        }
+    }
 
     for (0..n_full + 1) |seg_idx| {
         const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
@@ -21674,7 +24197,7 @@ pub fn draftStepGroup(
         );
     }
     eval_batch.flush();
-    if (planner_on and target_w <= group_planner.max_width) {
+    if (planner_on and target_w <= group_planner.effectiveMaxWidth()) {
         const elapsed_ns = mtpProfNowNs() -| t0;
         const round_ms: f32 = @as(f32, @floatFromInt(elapsed_ns)) / 1e6;
         var acc_sum: u32 = 0;
@@ -22170,7 +24693,7 @@ pub fn draftVerifyGroup(
                 streams[k] = s_trim;
             }
         }
-        const grp_w_u8: u8 = if (target_w <= group_planner.max_width) @intCast(target_w) else 0;
+        const grp_w_u8: u8 = if (target_w <= group_planner.effectiveMaxWidth()) @intCast(target_w) else 0;
         const grp_repacked = caps[k].verify_repacked or (m.df2_kv_pool.active_count != df2_pool_cnt_before);
         const open_k = OpenRound{
             .p0 = p0s[k],
@@ -25075,7 +27598,7 @@ pub fn draftFinishGroup(
     var planner_repacked = false;
     if (group_planner.isAutoPlannerEnabled()) {
         if (mtp_slots[0].open_verify) |*open0_pl| {
-            if (open0_pl.group_t0_ns > 0 and open0_pl.group_target_w >= group_planner.min_width and open0_pl.group_target_w <= group_planner.max_width) {
+            if (open0_pl.group_t0_ns > 0 and open0_pl.group_target_w >= group_planner.min_width and open0_pl.group_target_w <= group_planner.effectiveMaxWidth()) {
                 var pl_ok = true;
                 var pl_rep = open0_pl.group_repacked;
                 for (1..n_lanes) |k_pl| {
@@ -25294,7 +27817,7 @@ pub fn draftFinishGroup(
     }
     eval_batch.flush();
     if (group_planner.isAutoPlannerEnabled() and planner_t0_ns > 0 and
-        planner_w >= group_planner.min_width and planner_w <= group_planner.max_width)
+        planner_w >= group_planner.min_width and planner_w <= group_planner.effectiveMaxWidth())
     {
         const elapsed_ns = mtpProfNowNs() -| planner_t0_ns;
         const round_ms: f32 = @as(f32, @floatFromInt(elapsed_ns)) / 1e6;
