@@ -35,6 +35,7 @@ var g_moe_det5_hc_fuse_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enab
 var g_hc_dec_max_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 8..64
 var g_hc_mega_min_m: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 16..256
 var g_hc_smallm_nax_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_hc_smallm_prefill_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 var g_hc_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
 
 pub fn hcSmallMNaxEnabled() bool {
@@ -48,6 +49,19 @@ pub fn hcSmallMNaxEnabled() bool {
     return enabled;
 }
 
+/// Opt-in small-M NAX HC (`hcSmallMNax`) on non-group solo/packed prefill `M=17..256`
+/// (`MLX_SERVE_QWEN4_HC_SMALLM_PREFILL=1`, default OFF; requires `MLX_SERVE_QWEN4_HC_SMALLM_NAX=1`).
+pub fn hcSmallMPrefillEnabled() bool {
+    const cached = g_hc_smallm_prefill_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_PREFILL")) |raw|
+        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), "1")
+    else
+        false;
+    g_hc_smallm_prefill_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
 /// Opt-in max `M` for `hcSmallMNax` (`MLX_SERVE_QWEN4_HC_SMALLM_MAX_M`: default `128`, clamped `128..512`).
 /// Delegates directly to `tnx.qwen4.hc.hcSmallMMaxM()` to avoid dual-cache drift.
 pub fn hcSmallMMaxM() c_int {
@@ -57,6 +71,7 @@ pub fn hcSmallMMaxM() c_int {
 /// Resets cached HC dispatch env flags so GPU tests calling `setenv` take effect immediately.
 pub fn reloadHcEnvForTest() void {
     g_hc_smallm_nax_flag.store(0, .monotonic);
+    g_hc_smallm_prefill_flag.store(0, .monotonic);
     tnx.qwen4.hc.reloadHcEnv();
     g_hc_dec_max_m.store(0, .monotonic);
     g_hc_mega_down_flag.store(0, .monotonic);
@@ -461,9 +476,16 @@ pub fn hcFlush(
 }
 
 fn hint8HcSmallMNaxEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
-    if (!cmm.inMultiStreamGroup() or !hcSmallMNaxEnabled() or !tnx.nax()) return false;
+    if (!tnx.nax()) return false;
     const m = batch * seq_len;
-    if (m <= 16 or m > hcSmallMMaxM()) return false;
+    const solo_fuse = (m >= 1 and m <= 16 and tnx.qwen4.hc.hcSoloFuseEnabled());
+    if (!solo_fuse) {
+        const in_grp = cmm.inMultiStreamGroup();
+        if (!hcSmallMNaxEnabled()) return false;
+        if (!in_grp and !hcSmallMPrefillEnabled()) return false;
+        const max_m: c_int = if (in_grp) hcSmallMMaxM() else @min(@as(c_int, 256), hcSmallMMaxM());
+        if (m <= 16 or m > max_m) return false;
+    }
     if (hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
     if (c.hc_count != 4 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
@@ -615,7 +637,8 @@ pub fn hcReadPendingWithQuantOpts(
     const hidden: c_int = @intCast(c.hidden_size);
     const m = batch * seq_len;
 
-    if (mlx.streamIsGpu(s) and hint8HcSmallMNaxEligible(c, h.*, w, batch, seq_len)) {
+    const has_deferred_moe_prefill = !cmm.inMultiStreamGroup() and (if (pending.*) |pd| pd.hasDeferredMoe() else false);
+    if (mlx.streamIsGpu(s) and !has_deferred_moe_prefill and hint8HcSmallMNaxEligible(c, h.*, w, batch, seq_len)) {
         if (pending.*) |*pd| {
             if (pd.hasDeferredMoe() or mlx.mlx_array_dtype(pd.out) != .bfloat16 or mlx.mlx_array_dtype(pd.inj) != .bfloat16) {
                 try hcFlush(c, h, batch, seq_len, pending, s);
@@ -1926,6 +1949,10 @@ test "qwen4_hint8: HcRead defaults mixed_q/mixed_s to null and deinit handles nu
     if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_NAX") == null) {
         try std.testing.expect(!hcSmallMNaxEnabled());
         g_hc_smallm_nax_flag.store(0, .monotonic);
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_PREFILL") == null) {
+        try std.testing.expect(!hcSmallMPrefillEnabled());
+        g_hc_smallm_prefill_flag.store(0, .monotonic);
     }
     if (std.c.getenv("MLX_SERVE_QWEN4_HC_SMALLM_MAX_M") == null) {
         try std.testing.expectEqual(@as(c_int, 128), hcSmallMMaxM());

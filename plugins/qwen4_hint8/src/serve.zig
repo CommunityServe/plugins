@@ -455,9 +455,18 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
     return n;
 }
 
+fn rawHostOfLoadCtx(ctx: *const abi.LoadCtx) ?*const anyopaque {
+    if (!@hasField(abi.LoadCtx, "host")) return null;
+    if (ctx.size < @offsetOf(abi.LoadCtx, "host") + @sizeOf(@FieldType(abi.LoadCtx, "host"))) return null;
+    return ctx.host;
+}
+
 pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     const c = cfg_mod.of(ctx.parsed);
     env_file.loadDefaultsForPack(c.hint8.is_hint4l_experts);
+    // Bind `Host.kernel` + `HostGpu.launch` (`mlxlc`) BEFORE `load_mod.load` and any prewarm so
+    // 100% of custom Metal kernels from both `qwen4_hint8` and `turbonax` register with `mlxlc`.
+    _ = kit.metal_launch.bindHost(rawHostOfLoadCtx(ctx));
     const src = ctx.weights orelse {
         out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: LoadCtx.weights is null");
         return null;
@@ -654,7 +663,7 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-    if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
+    if (slot.gdn_group_bound or slot.ple_group_bound) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
@@ -674,7 +683,7 @@ pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) 
     const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-    if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
+    if (slot.gdn_group_bound or slot.ple_group_bound) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
@@ -740,7 +749,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
-    if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound or trunk_slots[0].kv_pool_bound)) {
+    if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound)) {
         if (fs[0].cache_ops) |cops| {
             if (fs[0].caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
@@ -777,7 +786,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
     if (nu == 1) {
-        if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound or trunk_slots[0].kv_pool_bound) {
+        if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound) {
             if (fs[0].cache_ops) |cops| {
                 if (fs[0].caches.len > 0) {
                     mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
@@ -844,4 +853,71 @@ test "serve: Wave 12B warmPoolCaps and batchCbLimits default OFF and ssmGroupPoo
     // Zero inputs return 0
     try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(0, 512 * gb));
     try std.testing.expectEqual(@as(u64, 0), ssmGroupPoolTargetBytes(1 * gb, 0));
+}
+
+test "qwen4_hint8: metal_launch host validation, kill-switch parsing, and kernel digest" {
+    const ml = kit.metal_launch;
+    try std.testing.expect(!ml.parseEnabledValue(null));
+    try std.testing.expect(!ml.parseEnabledValue(""));
+    try std.testing.expect(!ml.parseEnabledValue("0"));
+    try std.testing.expect(!ml.parseEnabledValue(" 0\n"));
+    try std.testing.expect(!ml.parseEnabledValue("false"));
+    try std.testing.expect(!ml.parseEnabledValue("FALSE"));
+    try std.testing.expect(ml.parseEnabledValue("1"));
+    try std.testing.expect(ml.parseEnabledValue(" 1\n"));
+    try std.testing.expect(ml.parseEnabledValue(" true "));
+    try std.testing.expect(ml.parseEnabledValue("TRUE"));
+
+    try std.testing.expect(ml.validateHost(null) == null);
+    try std.testing.expect(!ml.bindHost(null));
+
+    if (ml.has_host_launch) {
+        const abi_host = kit.abi.host;
+        var fake_gpu: abi_host.HostGpu = undefined;
+        fake_gpu.size = @offsetOf(abi_host.HostGpu, "launch");
+        if (@hasDecl(abi_host, "gpu_version") and @hasField(abi_host.HostGpu, "version")) {
+            fake_gpu.version = abi_host.gpu_version;
+        }
+        var fake_host: abi_host.Host = undefined;
+        fake_host.size = @sizeOf(abi_host.Host);
+        if (@hasDecl(abi_host, "version") and @hasField(abi_host.Host, "version")) {
+            fake_host.version = abi_host.version;
+        }
+        fake_host.gpu = &fake_gpu;
+        // HostGpu too small to cover `launch` must be rejected.
+        try std.testing.expect(ml.validateHost(&fake_host) == null);
+
+        fake_gpu.size = @sizeOf(abi_host.HostGpu);
+        fake_host.size = @offsetOf(abi_host.Host, "gpu");
+        // Host too small to cover `gpu` must be rejected.
+        try std.testing.expect(ml.validateHost(&fake_host) == null);
+
+        fake_host.size = @sizeOf(abi_host.Host);
+        try std.testing.expect(ml.validateHost(&fake_host) != null);
+
+        // Version mismatches on Host or HostGpu must be rejected.
+        if (@hasDecl(abi_host, "version") and @hasField(abi_host.Host, "version")) {
+            fake_host.version = abi_host.version + 1;
+            try std.testing.expect(ml.validateHost(&fake_host) == null);
+            fake_host.version = abi_host.version;
+        }
+        if (@hasDecl(abi_host, "gpu_version") and @hasField(abi_host.HostGpu, "version")) {
+            fake_gpu.version = abi_host.gpu_version + 1;
+            try std.testing.expect(ml.validateHost(&fake_host) == null);
+            fake_gpu.version = abi_host.gpu_version;
+        }
+        try std.testing.expect(ml.validateHost(&fake_host) != null);
+
+        const ins1 = [_]kit.abi.common.Str{ .of("x"), .of("w") };
+        const outs1 = [_]kit.abi.common.Str{.of("y")};
+        const d1 = ml.kernelDigest("out[i] = x[i];", "", true, false, &ins1, &outs1);
+        const d2 = ml.kernelDigest("out[i] = x[i];", "", true, false, &ins1, &outs1);
+        const d3 = ml.kernelDigest("out[i] = x[i];", "", false, false, &ins1, &outs1);
+        const d4 = ml.kernelDigest("out[i] = x[i];", "", true, true, &ins1, &outs1);
+        const d5 = ml.kernelDigest("out[i] = x[i] + 1;", "", true, false, &ins1, &outs1);
+        try std.testing.expectEqual(d1, d2);
+        try std.testing.expect(d1 != d3);
+        try std.testing.expect(d1 != d4);
+        try std.testing.expect(d1 != d5);
+    }
 }

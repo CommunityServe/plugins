@@ -19,6 +19,7 @@ const cfg_mod = @import("../config.zig");
 const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
 const hc = @import("hc.zig");
+const splash_budget_mod = @import("splash_budget.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -59,6 +60,7 @@ var g_tree_max_ch_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..8 (defa
 var g_calib_slope_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_calib_decay_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_nax_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_nax_attn_wide_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1') for q_len in 9..16 only
 var g_nax_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_nax_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_ev_step_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32)
@@ -85,6 +87,15 @@ var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=def
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
+var g_overlap_1chain_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_splash_budget_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
+var g_splash_budget_logged: std.atomic.Value(bool) = .init(false);
+var g_splash_fork_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
+var g_splash_fork_eps_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32)
+var g_splash_fork_logged: std.atomic.Value(bool) = .init(false);
+var g_splash_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_splash_budget: splash_budget_mod.VerifyBudget = .{};
+var g_splash_costs: splash_budget_mod.StepCosts = .{};
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -449,6 +460,43 @@ pub fn naxAttnEnabled() bool {
     return envFlagEnabled(&g_nax_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN");
 }
 
+/// Opt-in wide-block NAX fused attention (`MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN_WIDE=1`, default OFF):
+/// engages `use_nax_attn` ONLY when `q_len in 9..16`, leaving `q_len <= 8` (and all `B=64 W=4` rounds)
+/// 100% untouched on the fast non-NAX fused attention path.
+pub fn naxAttnWideEnabled() bool {
+    return envFlagEnabled(&g_nax_attn_wide_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN_WIDE");
+}
+
+pub fn setNaxAttnWideOverrideForTest(mode: u8) u8 {
+    return g_nax_attn_wide_flag.swap(mode, .monotonic);
+}
+
+pub fn naxAttnActiveForQ(q_len: u32) bool {
+    return naxAttnEnabled() or (naxAttnWideEnabled() and q_len > 8 and q_len <= 16);
+}
+
+pub fn naxAttnSupportedForQ(w: *const Dflash2Weights, q_len: u32, s: Stream) bool {
+    const cfg = &w.config;
+    return naxAttnActiveForQ(q_len) and
+        mlx.streamIsGpu(s) and
+        tnx.nax() and
+        cfg.head_dim == 128 and
+        q_len <= 16 and
+        mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
+}
+
+pub fn fusedAttnSupportedForQ(w: *const Dflash2Weights, q_len: u32, s: Stream) bool {
+    const cfg = &w.config;
+    return naxAttnSupportedForQ(w, q_len, s) or (fusedAttnEnabled() and
+        mlx.streamIsGpu(s) and
+        q_len <= 8 and
+        cfg.head_dim % 8 == 0 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+}
+
 /// Whether persistent tombstoned batched DFlash2 KV ring pool (`Dflash2GroupKvPool`, 5-dispatch
 /// `dflashRingWriteBatch` + 1-dispatch `B=64` `dflashAttnBatchPool`) is enabled
 /// (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`, default false, strictly `n_lanes >= 2`).
@@ -514,6 +562,109 @@ pub fn df2SkipNospecCtxEnabled() bool {
     return envFlagEnabled(&g_df2_skip_nospec_ctx_flag, "MLX_SERVE_QWEN4_DF2_SKIP_NOSPEC_CTX");
 }
 
+/// Opt-in online Splash `VerifyBudget` + `StepCosts` scoring for solo DFlash2 trees
+/// (`MLX_SERVE_QWEN4_SPLASH_BUDGET=1`, default OFF — zero behavior change when OFF).
+pub fn splashBudgetEnabled() bool {
+    var cached = g_splash_budget_flag.load(.monotonic);
+    if (cached == 0) {
+        const parsed_on = if (std.c.getenv("MLX_SERVE_QWEN4_SPLASH_BUDGET")) |raw| blk: {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+        } else false;
+        cached = if (parsed_on) 2 else 1;
+        g_splash_budget_flag.store(cached, .monotonic);
+    }
+    const enabled = (cached == 2);
+    if (enabled and !g_splash_budget_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged Splash VerifyBudget + StepCosts for solo DFlash2 trees (MLX_SERVE_QWEN4_SPLASH_BUDGET=1)\n", .{});
+    }
+    return enabled;
+}
+
+/// Test-only override for `splashBudgetEnabled()` (`0`=unset, `1`=off, `2`=on); returns previous mode.
+pub fn setSplashBudgetOverrideForTest(mode: u8) u8 {
+    return g_splash_budget_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in Splash Tree Stage B fixed-stride `W=4` depth-1 fork tree for batched decode
+/// (`MLX_SERVE_QWEN4_SPLASH_FORK=1`, default OFF — 0-ULP unchanged when OFF).
+pub fn splashForkEnabled() bool {
+    var cached = g_splash_fork_flag.load(.monotonic);
+    if (cached == 0) {
+        const parsed_on = if (std.c.getenv("MLX_SERVE_QWEN4_SPLASH_FORK")) |raw| blk: {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+        } else false;
+        cached = if (parsed_on) 2 else 1;
+        g_splash_fork_flag.store(cached, .monotonic);
+    }
+    return cached == 2;
+}
+
+/// Hysteresis margin (`f32`, default `0.0`) for Splash Tree Stage B fork EV selection
+/// (`MLX_SERVE_QWEN4_SPLASH_FORK_EPS`).
+pub fn splashForkEps() f32 {
+    var bits = g_splash_fork_eps_bits.load(.monotonic);
+    if (bits == std.math.maxInt(u32)) {
+        const val: f32 = if (std.c.getenv("MLX_SERVE_QWEN4_SPLASH_FORK_EPS")) |raw| blk: {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            const parsed = std.fmt.parseFloat(f32, trimmed) catch 0.0;
+            break :blk if (std.math.isFinite(parsed)) parsed else 0.0;
+        } else 0.0;
+        bits = @bitCast(val);
+        if (bits == std.math.maxInt(u32)) bits = @bitCast(@as(f32, 0.0));
+        g_splash_fork_eps_bits.store(bits, .monotonic);
+    }
+    return @bitCast(bits);
+}
+
+/// Test-only override for `splashForkEnabled()` (`0`=unset, `1`=off, `2`=on); returns previous mode.
+pub fn setSplashForkOverrideForTest(mode: u8) u8 {
+    return g_splash_fork_flag.swap(mode, .monotonic);
+}
+
+pub const SplashSoloSnapshot = struct {
+    calib: splash_budget_mod.CalibParams = .{},
+    pred_ms: [max_block_size + 1]f32 = @splat(0.0),
+};
+
+/// Thread-safe snapshot of solo Splash calibration + predicted per-width latency (`lanes=1`).
+pub fn snapshotSplashSolo(fallback_base_ms: f32, fallback_step_ms: f32) SplashSoloSnapshot {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    var snap: SplashSoloSnapshot = .{
+        .calib = g_splash_budget.paramsFor(false),
+    };
+    var w_cand: usize = 1;
+    while (w_cand <= max_block_size) : (w_cand += 1) {
+        snap.pred_ms[w_cand] = g_splash_costs.predictMs(1, @intCast(w_cand), fallback_base_ms, fallback_step_ms);
+    }
+    return snap;
+}
+
+/// Thread-safe global solo outcome recorder for `mtp.zig` (zero extra GPU syncs).
+pub fn observeSoloSplashOutcomeGlobal(
+    raw_probs: []const f32,
+    accepted_drafts: usize,
+    round_ms: f32,
+    physical_w: u8,
+    is_sampled: bool,
+    compiled_or_repacked: bool,
+) void {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    _ = g_splash_budget.recordOutcome(raw_probs, accepted_drafts, is_sampled);
+    _ = g_splash_costs.observe(1, physical_w, round_ms, compiled_or_repacked);
+}
+
+/// Resets process-wide solo Splash budget & step-cost state (intended for unit tests).
+pub fn resetSplashStateForTest() void {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    g_splash_budget.resetAll();
+    g_splash_costs.reset();
+}
+
 /// The served DFlash2 overlap when `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` is unset: on, accepted by the standard cell on
 /// M5 Ultra (greedy decode +3.16%, the same text on p01/p14/p21; card unchanged).
 pub const default_dflash2_overlap: bool = true;
@@ -534,6 +685,25 @@ pub fn overlapEnabled() bool {
 
 pub fn setOverlapOverrideForTest(mode: u8) u8 {
     return g_overlap_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in 1-chain overlap context KV (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
+/// runs `contextKvRows` once at `M = p_rows` instead of `n_chains` (`1..p_rows`) separate chains in
+/// `draft_overlap.paddedContextRows`. Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows`
+/// per round); may differ by <=1 ULP vs serial `M = L` due to MLX Q4 kernel selection.
+pub fn overlap1ChainEnabled() bool {
+    const cached = g_overlap_1chain_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
+    } else false;
+    g_overlap_1chain_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setOverlap1ChainOverrideForTest(mode: u8) u8 {
+    return g_overlap_1chain_flag.swap(mode, .monotonic);
 }
 
 /// Test seam: the cached `layerShift()` (127 = read the environment again).
@@ -975,7 +1145,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -995,6 +1165,7 @@ pub const Dflash2Weights = struct {
                 @intFromBool(fusedQkvRopeEnabled()),
                 @intFromBool(fusedSwigluEnabled()),
                 @intFromBool(naxAttnEnabled()),
+                @intFromBool(naxAttnWideEnabled()),
                 treeWidth(),
                 calibSlope(),
                 calibDecay(),
@@ -1356,6 +1527,7 @@ pub const Dflash2State = struct {
     /// Bumped by every change to the ring's contents or geometry; a queued next-round draft is valid only for the
     /// epoch it was built against (`draft_overlap.zig`).
     epoch: u64 = 0,
+    splash_slot_rounds: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, w: *const Dflash2Weights) !Dflash2State {
         const kv_layers = try allocator.alloc(LayerKv, w.layers.len);
@@ -1375,6 +1547,21 @@ pub const Dflash2State = struct {
         self.base_pos = 0;
         self.pool_gen +%= 1;
         self.epoch +%= 1;
+        self.splash_slot_rounds = 0;
+    }
+
+    /// Feeds one solo verification outcome into the process-safe Splash `VerifyBudget`
+    /// and `StepCosts` tables with zero extra GPU synchronization.
+    pub fn observeSoloSplashOutcome(
+        self: *Dflash2State,
+        raw_probs: []const f32,
+        accepted_drafts: usize,
+        round_ms: f32,
+        physical_w: u8,
+        is_sampled: bool,
+    ) void {
+        self.splash_slot_rounds +|= 1;
+        observeSoloSplashOutcomeGlobal(raw_probs, accepted_drafts, round_ms, physical_w, is_sampled, false);
     }
 
     /// Row capacity the ring grows to: the window, plus the padded-write gap while the overlap is on.
@@ -2509,6 +2696,7 @@ pub const Dflash2State = struct {
         tokens: [max_block_size]u32 = @splat(0),
         parents: [max_block_size]i32 = @splat(-1),
         is_stop: [max_block_size]bool = @splat(false),
+        raw_probs: [max_block_size]f32 = @splat(0.0),
     };
 
     pub const SampledDraftResult = struct {
@@ -2621,20 +2809,8 @@ pub const Dflash2State = struct {
         const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
-        const use_nax_attn = naxAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            tnx.nax() and
-            cfg.head_dim == 128 and
-            q_len <= 16 and
-            mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
-        const use_fused_attn = use_nax_attn or (fusedAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            q_len <= 8 and
-            cfg.head_dim % 8 == 0 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        const use_fused_attn = fusedAttnSupportedForQ(w, q_len, s);
         if (lazy) |lz| {
             if (!use_fused_attn or lz.q_len != q_len) return error.Dflash2LazyDraftUnsupported;
         }
@@ -3664,20 +3840,8 @@ pub const Dflash2State = struct {
         const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
-        const use_nax_attn = naxAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            tnx.nax() and
-            cfg.head_dim == 128 and
-            q_len <= 16 and
-            mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
-        const use_fused_attn = use_nax_attn or (fusedAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            q_len <= 8 and
-            cfg.head_dim % 8 == 0 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        const use_fused_attn = fusedAttnSupportedForQ(w, q_len, s);
         var all_qk_norm = true;
         for (w.layers) |*lw_chk| {
             if (lw_chk.q_norm.ctx == null or lw_chk.k_norm.ctx == null) {
@@ -4333,6 +4497,180 @@ pub const Dflash2State = struct {
         out_lens: []usize,
     ) !void {
         return draftBlockBatchImpl(pool, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, max_drafts, out_tokens, out_lens);
+    }
+
+    pub const LazyDraftBatch = struct {
+        picks: Array, // [B, eff_drafts] int32 (unevaluated device tensor)
+        eff_drafts: usize,
+    };
+
+    pub const LazyDraftBatchFork = struct {
+        picks: Array = .{ .ctx = null }, // [B, 3] int32 (unevaluated device tensor)
+        modes: Array = .{ .ctx = null }, // [B] int32 (unevaluated device tensor: 0=LINEAR, 1=FORK2, 2=FORK3)
+        anc_all: Array = .{ .ctx = null }, // [B * 4] uint32 (unevaluated device tensor)
+        pos_all: Array = .{ .ctx = null }, // [B * 4] int32 (unevaluated device tensor)
+        eff_drafts: usize = 3,
+
+        pub fn deinit(self: *LazyDraftBatchFork) void {
+            cmm.freeArr(&self.picks);
+            cmm.freeArr(&self.modes);
+            cmm.freeArr(&self.anc_all);
+            cmm.freeArr(&self.pos_all);
+        }
+    };
+
+    /// Whether `draftBlockBatchPooledLazyFork` can produce unevaluated fixed-stride `W=4` fork
+    /// `(picks, modes, anc_all, pos_all)` on GPU with zero host sync.
+    pub fn canDraftBlockBatchLazyFork(
+        w: *const Dflash2Weights,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) bool {
+        if (!canDraftBlockBatchLazy(w, suppress_masks, max_drafts)) return false;
+        const eff_drafts = @min(maxDraftTokens(w.config.draftCount()), max_drafts);
+        if (eff_drafts != 3) return false;
+        return w.selector != null and !noSelectorEnabled();
+    }
+
+    /// Whether `draftBlockBatchPooledLazy` can produce unevaluated device `picks [B, eff_drafts] int32`
+    /// with zero host sync (bit-for-bit identical to `draftBlockBatchPooled`).
+    pub fn canDraftBlockBatchLazy(
+        w: *const Dflash2Weights,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) bool {
+        const b_cnt = suppress_masks.len;
+        if (b_cnt < 2 or b_cnt > max_dflash_batch or !mlx.streamIsGpu(w.s)) return false;
+        const eff_drafts = @min(maxDraftTokens(w.config.draftCount()), max_drafts);
+        if (eff_drafts == 0) return false;
+        const sm0: ?*anyopaque = if (suppress_masks[0]) |sm| sm.ctx else null;
+        for (suppress_masks[1..b_cnt]) |sm_opt| {
+            const ctx_i: ?*anyopaque = if (sm_opt) |sm| sm.ctx else null;
+            if (ctx_i != sm0) return false;
+        }
+        if (w.selector == null or noSelectorEnabled()) return true;
+        return !viterbiEnabled() and fusedSelEnabled();
+    }
+
+    /// M3 lazy batched draft: returns unevaluated device `picks [B, eff_drafts] int32` WITHOUT calling
+    /// `mlx_array_eval(picks_bat)`, letting the caller fuse draft + trunk verify behind a single sync barrier.
+    pub fn draftBlockBatchPooledLazy(
+        pool_opt: ?*Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) !?LazyDraftBatch {
+        const b_cnt = states.len;
+        if (b_cnt < 2 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt) {
+            return null;
+        }
+        if (!canDraftBlockBatchLazy(w, suppress_masks, max_drafts)) return null;
+        const s = w.s;
+        const cfg = &w.config;
+        const eff_drafts = @min(maxDraftTokens(cfg.draftCount()), max_drafts);
+        if (eff_drafts == 0) return null;
+
+        const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
+        defer _ = mlx.mlx_array_free(draft_hidden);
+
+        if (w.selector == null or noSelectorEnabled()) {
+            const picks_flat = try greedyDraftNoSelectorBatch(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_masks[0], s);
+            defer _ = mlx.mlx_array_free(picks_flat);
+            var picks_2d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(picks_2d);
+            try mlx.check(mlx.mlx_reshape(&picks_2d, picks_flat, &[_]c_int{ @intCast(b_cnt), @intCast(eff_drafts) }, 2, s));
+            return .{ .picks = picks_2d, .eff_drafts = eff_drafts };
+        }
+
+        const sel = &w.selector.?;
+        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer _ = mlx.mlx_array_free(hp_all);
+        const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
+        defer {
+            _ = mlx.mlx_array_free(tk.ids);
+            _ = mlx.mlx_array_free(tk.logprobs);
+        }
+        const picks_bat = try greedySelectFusedBatch(
+            tk.ids,
+            tk.logprobs,
+            hp_all,
+            sel.predecessor_codebook,
+            sel.successor_codebook,
+            anchor_tokens,
+            eff_drafts,
+            tk.k,
+            s,
+        );
+        return .{ .picks = picks_bat, .eff_drafts = eff_drafts };
+    }
+
+    /// Splash Tree Stage B lazy batched fork draft (`W=4`, `eff_drafts == 3`): returns unevaluated
+    /// `(picks [B, 3] i32, modes [B] i32, anc_all [B * 4] u32, pos_all [B * 4] i32)` in ONE fused
+    /// selector dispatch with zero extra CPU-GPU syncs.
+    pub fn draftBlockBatchPooledLazyFork(
+        pool_opt: ?*Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        offsets: []const c_int,
+        allow_fork: []const i32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) !?LazyDraftBatchFork {
+        const b_cnt = states.len;
+        if (b_cnt < 2 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or offsets.len != b_cnt or
+            allow_fork.len != b_cnt or suppress_masks.len != b_cnt)
+        {
+            return null;
+        }
+        if (!canDraftBlockBatchLazyFork(w, suppress_masks, max_drafts)) return null;
+        const s = w.s;
+        const cfg = &w.config;
+        const eff_drafts: usize = 3;
+
+        const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
+        defer _ = mlx.mlx_array_free(draft_hidden);
+
+        const sel = &w.selector.?;
+        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer _ = mlx.mlx_array_free(hp_all);
+        const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
+        defer {
+            _ = mlx.mlx_array_free(tk.ids);
+            _ = mlx.mlx_array_free(tk.logprobs);
+        }
+        const eps = splashForkEps();
+        if (!g_splash_fork_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged DFlash2 GPU margin fork selector (B={d}, K={d}, eps={d:.4})\n", .{ b_cnt, tk.k, eps });
+        }
+        const fres = try greedySelectForkFusedBatch(
+            tk.ids,
+            tk.logprobs,
+            hp_all,
+            sel.predecessor_codebook,
+            sel.successor_codebook,
+            anchor_tokens,
+            offsets,
+            allow_fork,
+            eps,
+            tk.k,
+            s,
+        );
+        return .{
+            .picks = fres.picks,
+            .modes = fres.modes,
+            .anc_all = fres.anc_all,
+            .pos_all = fres.pos_all,
+            .eff_drafts = eff_drafts,
+        };
     }
 
     fn draftBlockBatchImpl(
@@ -9238,6 +9576,316 @@ pub fn greedySelectFusedBatch(
     return out;
 }
 
+// Live GPU margin fork selector for Splash Tree Stage B (fixed-stride W=4, M=3 draft tokens).
+// At t=0 finds distinct top-3 candidates (c1, c2, c3) + softmax probs (p1_0, p2_0, p3_0);
+// at t=1 (from c1) finds (c1_2, p_12); at t=2 (from c1_2) finds (c1_3, p_123);
+// selects mode in {0=LINEAR, 1=FORK2, 2=FORK3} via closed-form EV and emits
+// (picks [B, 3] i32, modes [B] i32, anc_all [B * 4] u32, pos_all [B * 4] i32) in 1 dispatch.
+const DFLASH_GREEDY_SELECT_FORK_BATCH_SOURCE: [*:0]const u8 =
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\const uint sg = tid / 32;
+    \\const uint lane = tid % 32;
+    \\const int bi = int(threadgroup_position_in_grid.y);
+    \\constexpr int M = 3;
+    \\threadgroup float scores[64];
+    \\threadgroup int prev_tok_tg;
+    \\threadgroup int c1_tok;
+    \\threadgroup int c2_tok;
+    \\threadgroup int c3_tok;
+    \\threadgroup int c12_tok;
+    \\threadgroup int c13_tok;
+    \\threadgroup int has_c2;
+    \\threadgroup int has_c3;
+    \\threadgroup float p1_0;
+    \\threadgroup float p2_0;
+    \\threadgroup float p3_0;
+    \\threadgroup float p_12;
+    \\threadgroup float p_123;
+    \\if (tid == 0) prev_tok_tg = anchors[bi];
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const size_t cand_base = size_t(bi) * size_t(M) * size_t(K);
+    \\const size_t hp_base = size_t(bi) * size_t(M) * size_t(R);
+    \\const size_t pick_base = size_t(bi) * size_t(M);
+    \\for (int t = 0; t < M; ++t) {
+    \\  const int prev_tok = prev_tok_tg;
+    \\  const device T* p_row = pred + size_t(prev_tok) * R;
+    \\  const device T* h_row = hp + hp_base + size_t(t) * R;
+    \\  for (int j = int(sg); j < K; j += 8) {
+    \\    const int cand_tok = cands[cand_base + size_t(t) * K + j];
+    \\    const device T* s_row = succ + size_t(cand_tok) * R;
+    \\    float acc = 0.0f;
+    \\    for (int r = int(lane); r < R; r += 32) {
+    \\      const float ph = float(T(float(p_row[r]) * float(h_row[r])));
+    \\      acc += ph * float(s_row[r]);
+    \\    }
+    \\    const float edge = simd_sum(acc);
+    \\    if (lane == 0) {
+    \\      scores[j] = unary[cand_base + size_t(t) * K + j] + edge;
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (tid == 0) {
+    \\    if (t == 0) {
+    \\      int best1_j = 0;
+    \\      float best1_sc = -INFINITY;
+    \\      for (int j = 0; j < K; ++j) {
+    \\        const float sc = scores[j];
+    \\        if (metal::isfinite(sc) && sc > best1_sc) {
+    \\          best1_sc = sc;
+    \\          best1_j = j;
+    \\        }
+    \\      }
+    \\      const int c1 = cands[cand_base + size_t(best1_j)];
+    \\      int best2_j = -1;
+    \\      float best2_sc = -INFINITY;
+    \\      for (int j = 0; j < K; ++j) {
+    \\        const int tok = cands[cand_base + size_t(j)];
+    \\        if (tok == c1) continue;
+    \\        const float sc = scores[j];
+    \\        if (metal::isfinite(sc) && sc > best2_sc) {
+    \\          best2_sc = sc;
+    \\          best2_j = j;
+    \\        }
+    \\      }
+    \\      const int c2 = (best2_j >= 0) ? cands[cand_base + size_t(best2_j)] : c1;
+    \\      int best3_j = -1;
+    \\      float best3_sc = -INFINITY;
+    \\      if (best2_j >= 0) {
+    \\        for (int j = 0; j < K; ++j) {
+    \\          const int tok = cands[cand_base + size_t(j)];
+    \\          if (tok == c1 || tok == c2) continue;
+    \\          const float sc = scores[j];
+    \\          if (metal::isfinite(sc) && sc > best3_sc) {
+    \\            best3_sc = sc;
+    \\            best3_j = j;
+    \\          }
+    \\        }
+    \\      }
+    \\      const int c3 = (best3_j >= 0) ? cands[cand_base + size_t(best3_j)] : c1;
+    \\      float sum_exp = 0.0f;
+    \\      if (metal::isfinite(best1_sc)) {
+    \\        for (int j = 0; j < K; ++j) {
+    \\          const float sc = scores[j];
+    \\          if (metal::isfinite(sc)) sum_exp += metal::exp(sc - best1_sc);
+    \\        }
+    \\      }
+    \\      const float inv_z = (sum_exp > 0.0f && metal::isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;
+    \\      p1_0 = metal::isfinite(best1_sc) ? inv_z : 0.0f;
+    \\      p2_0 = (best2_j >= 0 && metal::isfinite(best1_sc) && metal::isfinite(best2_sc)) ? (metal::exp(best2_sc - best1_sc) * inv_z) : 0.0f;
+    \\      p3_0 = (best3_j >= 0 && metal::isfinite(best1_sc) && metal::isfinite(best3_sc)) ? (metal::exp(best3_sc - best1_sc) * inv_z) : 0.0f;
+    \\      c1_tok = c1;
+    \\      c2_tok = c2;
+    \\      c3_tok = c3;
+    \\      has_c2 = (best2_j >= 0) ? 1 : 0;
+    \\      has_c3 = (best3_j >= 0) ? 1 : 0;
+    \\      prev_tok_tg = c1;
+    \\    } else {
+    \\      int best_j = 0;
+    \\      float best_sc = -INFINITY;
+    \\      for (int j = 0; j < K; ++j) {
+    \\        const float sc = scores[j];
+    \\        if (metal::isfinite(sc) && sc > best_sc) {
+    \\          best_sc = sc;
+    \\          best_j = j;
+    \\        }
+    \\      }
+    \\      float sum_exp = 0.0f;
+    \\      if (metal::isfinite(best_sc)) {
+    \\        for (int j = 0; j < K; ++j) {
+    \\          const float sc = scores[j];
+    \\          if (metal::isfinite(sc)) sum_exp += metal::exp(sc - best_sc);
+    \\        }
+    \\      }
+    \\      const float prob = (sum_exp > 0.0f && metal::isfinite(sum_exp) && metal::isfinite(best_sc)) ? (1.0f / sum_exp) : 0.0f;
+    \\      const int tok = cands[cand_base + size_t(t) * K + size_t(best_j)];
+    \\      if (t == 1) {
+    \\        c12_tok = tok;
+    \\        p_12 = prob;
+    \\        prev_tok_tg = tok;
+    \\      } else {
+    \\        c13_tok = tok;
+    \\        p_123 = prob;
+    \\      }
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+    \\if (tid == 0) {
+    \\  const int af = allow_fork[bi];
+    \\  const float eps = eps_in[0];
+    \\  int mode = 0;
+    \\  if (af == 1) {
+    \\    if (has_c3 != 0) {
+    \\      mode = 2;
+    \\    } else if (has_c2 != 0) {
+    \\      mode = 1;
+    \\    }
+    \\  } else if (af >= 2) {
+    \\    const float e_lin = p1_0 + p1_0 * p_12 + p1_0 * p_12 * p_123;
+    \\    const float e_f2 = p1_0 + p1_0 * p_12 + p2_0;
+    \\    const float e_f3 = p1_0 + p2_0 + p3_0;
+    \\    float best_ev = e_lin;
+    \\    if (has_c2 != 0 && (af <= 2 || e_f2 > e_lin + eps)) {
+    \\      mode = 1;
+    \\      best_ev = e_f2;
+    \\    }
+    \\    if (has_c3 != 0 && e_f3 > best_ev + eps) {
+    \\      mode = 2;
+    \\    }
+    \\  }
+    \\  modes[bi] = mode;
+    \\  picks[pick_base + 0] = c1_tok;
+    \\  picks[pick_base + 1] = (mode == 2) ? c2_tok : c12_tok;
+    \\  picks[pick_base + 2] = (mode == 0) ? c13_tok : ((mode == 1) ? c2_tok : c3_tok);
+    \\  const size_t row4 = size_t(bi) * 4u;
+    \\  anc_all[row4 + 0] = 1u;
+    \\  anc_all[row4 + 1] = 3u;
+    \\  anc_all[row4 + 2] = (mode == 2) ? 5u : 7u;
+    \\  anc_all[row4 + 3] = (mode == 0) ? 15u : 9u;
+    \\  const int off = offsets[bi];
+    \\  pos_all[row4 + 0] = off;
+    \\  pos_all[row4 + 1] = off + 1;
+    \\  pos_all[row4 + 2] = off + ((mode == 2) ? 1 : 2);
+    \\  pos_all[row4 + 3] = off + ((mode == 0) ? 3 : 1);
+    \\}
+;
+
+const GreedySelForkBatchCfgKey = struct {
+    dt: mlx.mlx_dtype,
+    batch: c_int,
+    k: c_int,
+    r: c_int,
+};
+
+var g_greedy_sel_fork_batch_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_greedy_sel_fork_batch_cfgs: std.AutoHashMapUnmanaged(GreedySelForkBatchCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn getGreedySelForkBatchKernelAndCfg(
+    key: GreedySelForkBatchCfgKey,
+) !struct { kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config } {
+    _ = std.c.pthread_mutex_lock(&g_greedy_sel_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_greedy_sel_mu);
+
+    const kern = g_greedy_sel_fork_batch_kern orelse blk_k: {
+        const ins = [_][*:0]const u8{ "cands", "unary", "hp", "pred", "succ", "anchors", "offsets", "allow_fork", "eps_in" };
+        const outs = [_][*:0]const u8{ "picks", "modes", "anc_all", "pos_all" };
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_q4dflash2_greedy_select_fork_batch", iv, ov, DFLASH_GREEDY_SELECT_FORK_BATCH_SOURCE, DFLASH_GREEDY_SELECT_HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        g_greedy_sel_fork_batch_kern = k;
+        break :blk_k k;
+    };
+
+    const cfg = g_greedy_sel_fork_batch_cfgs.get(key) orelse blk_c: {
+        const c_new = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{ key.batch, 3 }, 2, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{key.batch}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{key.batch * 4}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{key.batch * 4}, 1, .int32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, 256, key.batch, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "K", key.k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "R", key.r));
+        try g_greedy_sel_fork_batch_cfgs.put(std.heap.c_allocator, key, c_new);
+        break :blk_c c_new;
+    };
+
+    return .{ .kern = kern, .cfg = cfg };
+}
+
+pub const GreedySelectForkOut = struct {
+    picks: Array = .{ .ctx = null },
+    modes: Array = .{ .ctx = null },
+    anc_all: Array = .{ .ctx = null },
+    pos_all: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *GreedySelectForkOut) void {
+        cmm.freeArr(&self.picks);
+        cmm.freeArr(&self.modes);
+        cmm.freeArr(&self.anc_all);
+        cmm.freeArr(&self.pos_all);
+    }
+};
+
+pub fn greedySelectForkFusedBatch(
+    cands_all: Array, // [B * 3, k] or [1, B * 3, k] int32
+    unary_all: Array, // [B * 3, k] or [1, B * 3, k] float32
+    hp_all: Array, // [1, B * 3, rank]
+    pred_codebook: Array, // [vocab, rank]
+    succ_codebook: Array, // [vocab, rank]
+    anchor_ids: []const u32,
+    offsets: []const c_int,
+    allow_fork: []const i32,
+    eps: f32,
+    k: usize,
+    s: Stream,
+) !GreedySelectForkOut {
+    const b_cnt = anchor_ids.len;
+    if (b_cnt == 0 or b_cnt > max_dflash_batch or offsets.len != b_cnt or allow_fork.len != b_cnt or k == 0 or k > 64) {
+        return error.InvalidDflash2SelectorTopK;
+    }
+    const hp_cast = try toDtypeLike(hp_all, pred_codebook, s);
+    defer _ = mlx.mlx_array_free(hp_cast);
+    const succ_cast = try toDtypeLike(succ_codebook, pred_codebook, s);
+    defer _ = mlx.mlx_array_free(succ_cast);
+    var aids_i32: [max_dflash_batch]i32 = @splat(0);
+    var offs_i32: [max_dflash_batch]i32 = @splat(0);
+    for (0..b_cnt) |bi| {
+        aids_i32[bi] = @intCast(anchor_ids[bi]);
+        offs_i32[bi] = @intCast(offsets[bi]);
+    }
+    const b_c: c_int = @intCast(b_cnt);
+    const aid_arr = mlx.mlx_array_new_data(&aids_i32, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+    const off_arr = mlx.mlx_array_new_data(&offs_i32, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(off_arr);
+    const af_arr = mlx.mlx_array_new_data(allow_fork.ptr, &[_]c_int{b_c}, 1, .int32);
+    defer _ = mlx.mlx_array_free(af_arr);
+    const eps_buf = [_]f32{eps};
+    const eps_arr = mlx.mlx_array_new_data(&eps_buf, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(eps_arr);
+
+    const flat_len: c_int = @intCast(b_cnt * 3 * k);
+    var cands_3d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cands_3d);
+    try mlx.check(mlx.mlx_reshape(&cands_3d, cands_all, &[_]c_int{ b_c, 3, @intCast(k) }, 3, s));
+    var unary_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unary_flat);
+    try mlx.check(mlx.mlx_reshape(&unary_flat, unary_all, &[_]c_int{flat_len}, 1, s));
+
+    const rank = mlx.getShape(hp_cast)[2];
+    const dt = mlx.mlx_array_dtype(pred_codebook);
+    const kc = try getGreedySelForkBatchKernelAndCfg(.{
+        .dt = dt,
+        .batch = b_c,
+        .k = @intCast(k),
+        .r = rank,
+    });
+    const ins = [_]Array{ cands_3d, unary_flat, hp_cast, pred_codebook, succ_cast, aid_arr, off_arr, af_arr, eps_arr };
+    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kc.kern, vec, kc.cfg, s));
+
+    var out: GreedySelectForkOut = .{};
+    errdefer out.deinit();
+    out.picks = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out.picks, outs, 0));
+    out.modes = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out.modes, outs, 1));
+    out.anc_all = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out.anc_all, outs, 2));
+    out.pos_all = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out.pos_all, outs, 3));
+    return out;
+}
+
 const GreedySelCfgKey = struct {
     dt: mlx.mlx_dtype,
     m: c_int,
@@ -11106,6 +11754,7 @@ pub fn buildBestFirstTreeEv(
     res.tokens[0] = anchor_token;
     res.parents[0] = -1;
     res.is_stop[0] = false;
+    res.raw_probs[0] = 1.0;
 
     var depth: [max_block_size]usize = @splat(0);
     var cand_slot: [max_block_size]usize = @splat(0);
@@ -11114,6 +11763,8 @@ pub fn buildBestFirstTreeEv(
     scores[0] = 1.0;
     var ev_sum: f64 = 1.0;
 
+    const use_splash = splashBudgetEnabled();
+    const splash_snap: SplashSoloSnapshot = if (use_splash) snapshotSplashSolo(ev_base_ms, ev_step_ms) else .{};
     const no_calib = (slope == 1.0 and decay == 1.0);
     const slope_f64: f64 = @floatCast(slope);
     const decay_f64: f64 = @floatCast(decay);
@@ -11124,6 +11775,7 @@ pub fn buildBestFirstTreeEv(
         var best_j: usize = 0;
         var best_tok: u32 = 0;
         var best_sc: f64 = -1.0;
+        var best_raw_p: f32 = 0.0;
 
         for (0..res.len) |u| {
             const d = depth[u];
@@ -11140,9 +11792,12 @@ pub fn buildBestFirstTreeEv(
                     }
                 }
                 if (dup) continue;
-                const p_raw: f64 = @floatCast(probs[row_off + j]);
+                const p_raw_f32 = probs[row_off + j];
+                const p_raw: f64 = @floatCast(p_raw_f32);
                 if (!std.math.isFinite(p_raw) or p_raw <= 0.0) continue;
-                const edge_w: f64 = if (no_calib)
+                const edge_w: f64 = if (use_splash)
+                    @floatCast(splash_snap.calib.calibratedProb(d, p_raw_f32))
+                else if (no_calib)
                     p_raw
                 else
                     std.math.pow(f64, @max(p_raw, 1e-12), slope_f64) * (if (d > 0) decay_f64 else 1.0);
@@ -11153,11 +11808,22 @@ pub fn buildBestFirstTreeEv(
                     best_j = j;
                     best_tok = tok;
                     best_sc = sc;
+                    best_raw_p = p_raw_f32;
                 }
             }
         }
         if (!found) break;
-        if (ev_step_ms > 0.0 and res.len >= ev_min_w) {
+        if (use_splash) {
+            if (res.len >= ev_min_w) {
+                const cur_cost: f64 = @floatCast(splash_snap.pred_ms[res.len]);
+                const cand_cost: f64 = @floatCast(splash_snap.pred_ms[res.len + 1]);
+                const step_cost = cand_cost - cur_cost;
+                if (cur_cost > 0.0 and step_cost > 0.0) {
+                    const min_gain = (ev_sum * step_cost) / cur_cost;
+                    if (best_sc < min_gain) break;
+                }
+            }
+        } else if (ev_step_ms > 0.0 and res.len >= ev_min_w) {
             const cur_cost = @as(f64, ev_base_ms) + @as(f64, @floatFromInt(res.len)) * @as(f64, ev_step_ms);
             const min_gain = (ev_sum * @as(f64, ev_step_ms)) / cur_cost;
             if (best_sc < min_gain) break;
@@ -11167,6 +11833,7 @@ pub fn buildBestFirstTreeEv(
         res.tokens[idx] = best_tok;
         res.parents[idx] = @intCast(best_u);
         res.is_stop[idx] = (std.mem.indexOfScalar(u32, stops, best_tok) != null);
+        res.raw_probs[idx] = best_raw_p;
         depth[idx] = depth[best_u] + 1;
         cand_slot[idx] = best_j;
         scores[idx] = best_sc;
@@ -11292,7 +11959,8 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         }
     }
 
-    if ((naxAttnEnabled() or fusedAttnEnabled()) and
+    const q_len_u32: u32 = @intCast(q_len);
+    if ((naxAttnActiveForQ(q_len_u32) or fusedAttnEnabled()) and
         cfg.head_dim % 8 == 0 and
         @rem(hq, hkv) == 0 and
         @divExact(hq, hkv) <= 8)
@@ -11306,7 +11974,7 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         const kc_pw = try makePrewarmZeros(&[_]c_int{ 1, hkv, 64, hd }, dt, s);
         free_list[free_n] = kc_pw;
         free_n += 1;
-        const use_nax_pw = naxAttnEnabled() and tnx.nax() and hd == 128 and q_len <= 16;
+        const use_nax_pw = naxAttnActiveForQ(q_len_u32) and tnx.nax() and hd == 128 and q_len <= 16;
         const a_out = if (use_nax_pw)
             try dflashAttnNax(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, s)
         else if (fusedAttnEnabled() and q_len <= 8)
@@ -12550,6 +13218,35 @@ test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_
     }
 }
 
+test "qwen4_hint8: dflash2 NAX wide attention activates strictly for q_len in 9..16" {
+    const prev_nax = g_nax_attn_flag.swap(1, .monotonic);
+    defer _ = g_nax_attn_flag.swap(prev_nax, .monotonic);
+    const prev_wide = g_nax_attn_wide_flag.swap(1, .monotonic);
+    defer _ = g_nax_attn_wide_flag.swap(prev_wide, .monotonic);
+
+    // Both OFF: false for all q_len.
+    for ([_]u32{ 1, 4, 8, 9, 12, 16, 17 }) |q| {
+        try testing.expect(!naxAttnActiveForQ(q));
+    }
+
+    // WIDE=1, NAX_ATTN=0: false for q_len <= 8 and q_len > 16; true strictly for 9..16.
+    g_nax_attn_wide_flag.store(2, .monotonic);
+    for ([_]u32{ 1, 2, 4, 7, 8 }) |q| {
+        try testing.expect(!naxAttnActiveForQ(q));
+    }
+    for ([_]u32{ 9, 10, 12, 15, 16 }) |q| {
+        try testing.expect(naxAttnActiveForQ(q));
+    }
+    try testing.expect(!naxAttnActiveForQ(17));
+
+    // NAX_ATTN=1: true for all q_len regardless of WIDE.
+    g_nax_attn_flag.store(2, .monotonic);
+    g_nax_attn_wide_flag.store(1, .monotonic);
+    for ([_]u32{ 1, 4, 8, 9, 12, 16 }) |q| {
+        try testing.expect(naxAttnActiveForQ(q));
+    }
+}
+
 test "qwen4_hint8: dflash2 card sampled defaults and adaptive width" {
     try testing.expect(!df2CardNoSelEnabled());
     try testing.expect(!df2CardTrueMassEnabled());
@@ -12566,6 +13263,53 @@ test "qwen4_hint8: dflash2 card sampled defaults and adaptive width" {
     const w_high = df2CardAdaptiveWidth(0.88, 7);
     try testing.expect(w_low >= 1 and w_low < w_high);
     try testing.expect(w_high <= 7);
+}
+
+test "qwen4_hint8: dflash2 splash budget defaults off with exact parity and calibrates tree when on" {
+    const prev_mode = setSplashBudgetOverrideForTest(1);
+    defer _ = setSplashBudgetOverrideForTest(prev_mode);
+    resetSplashStateForTest();
+    defer resetSplashStateForTest();
+
+    try testing.expect(!splashBudgetEnabled());
+
+    // Build a 4-level linear chain with overconfident raw probs [0.85, 0.85, 0.85, 0.85].
+    const r_val: usize = 4;
+    const k_val: usize = 2;
+    const cands = [_]i32{ 10, 11, 20, 21, 30, 31, 40, 41 };
+    var probs: [r_val * k_val * k_val]f32 = @splat(0.0);
+    for (0..r_val) |di| {
+        probs[(di * k_val + 0) * k_val + 0] = 0.85;
+        probs[(di * k_val + 0) * k_val + 1] = 0.05;
+    }
+
+    // With SPLASH_BUDGET OFF, high raw probs expand all the way to target_w=5 even with ev_step_ms=1.4.
+    const off_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expectEqual(@as(usize, 5), off_tree.len);
+
+    // Train global Splash solo tracker with strongly overconfident outcomes (pos 0 accepted 40%, pos 1 rejected 95%)
+    // and measured per-width latencies for lanes=1.
+    const raw_obs = [_]f32{ 0.85, 0.85, 0.85, 0.85 };
+    for (0..128) |cyc| {
+        const acc: usize = if ((cyc % 5) < 2) 1 else 0;
+        const w_u8: u8 = @intCast(2 + (cyc % 4)); // warms w=2,3,4,5
+        const ms: f32 = 8.0 + 3.0 * @as(f32, @floatFromInt(w_u8 - 1));
+        observeSoloSplashOutcomeGlobal(&raw_obs, acc, ms, w_u8, false, false);
+    }
+
+    // While OFF, trained Splash state must still have ZERO effect on buildBestFirstTreeEv.
+    const off_tree_after = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expectEqual(off_tree.len, off_tree_after.len);
+    for (0..off_tree.len) |ti| {
+        try testing.expectEqual(off_tree.tokens[ti], off_tree_after.tokens[ti]);
+        try testing.expectEqual(off_tree.parents[ti], off_tree_after.parents[ti]);
+    }
+
+    // Turn SPLASH_BUDGET ON: calibrated low pos-1 reach + measured 3ms/row stop rule prunes the deep chain early.
+    _ = setSplashBudgetOverrideForTest(2);
+    try testing.expect(splashBudgetEnabled());
+    const on_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expect(on_tree.len >= 2 and on_tree.len < off_tree.len);
 }
 
 test "gpu-q4h8: dflash2 card fused selector & true-mass sampled draft validity" {

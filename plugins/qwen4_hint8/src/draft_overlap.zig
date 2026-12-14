@@ -35,6 +35,7 @@ const max_rows = dflash2.max_block_size;
 
 var g_disabled: std.atomic.Value(bool) = .init(false);
 var g_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_overlap_1chain_logged: std.atomic.Value(bool) = .init(false);
 pub var g_kept: std.atomic.Value(u64) = .init(0);
 pub var g_dropped: std.atomic.Value(u64) = .init(0);
 
@@ -478,7 +479,38 @@ pub fn paddedContextRows(
     s: Stream,
 ) !void {
     const n_layers = w.layers.len;
-    if (out.len != n_layers or n_chains == 0 or n_chains > p_rows or caps_full.len > dflash2.max_target_layers) return error.Dflash2OverlapShape;
+    if (out.len != n_layers or n_chains == 0 or n_chains > p_rows or p_rows > max_rows or caps_full.len == 0 or caps_full.len > dflash2.max_target_layers) return error.Dflash2OverlapShape;
+    const path_sh = mlx.getShape(path);
+    const p_rows_c: c_int = @intCast(p_rows);
+    if (path_sh.len != 1 or path_sh[0] < p_rows_c) return error.Dflash2OverlapShape;
+    const path_len_c = path_sh[0];
+
+    // Opt-in 1-chain fast context (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
+    // runs `contextKvRows` once at `M = p_rows` (saving `(n_chains - 1)` redundant `fc` + `kv_proj` + RoPE chains).
+    // Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows` per step).
+    if (dflash2.overlap1ChainEnabled()) {
+        var idx_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&idx_owned);
+        const idx_use = if (path_len_c == p_rows_c)
+            path
+        else blk_idx: {
+            idx_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&idx_owned, path, &[_]c_int{0}, 1, &[_]c_int{p_rows_c}, 1, &[_]c_int{1}, 1, s));
+            break :blk_idx idx_owned;
+        };
+        var sub_1c: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
+        defer for (&sub_1c) |*a| cmm.freeArr(a);
+        for (caps_full, 0..) |cf, ti| {
+            sub_1c[ti] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&sub_1c[ti], cf, idx_use, 1, s));
+        }
+        if (!g_overlap_1chain_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] DFlash2 overlap 1-chain contextKvRows engaged (p_rows={d}, n_chains={d} -> 1)\n", .{ p_rows, n_chains });
+        }
+        _ = try dflash2.contextKvRows(w, sub_1c[0..caps_full.len], first_pos, out, s);
+        return;
+    }
+
     const alloc = std.heap.c_allocator;
     const per = try alloc.alloc(Array, n_chains * n_layers);
     @memset(per, .{ .ctx = null });
@@ -488,24 +520,74 @@ pub fn paddedContextRows(
     }
     const kv_h: c_int = @intCast(w.config.num_key_value_heads);
     const hd: c_int = @intCast(w.config.head_dim);
+    // With >= 2 taps, gather `[1, p_rows, hidden]` once per tap and slice `[0..m)` per chain:
+    // `contextKvRows` concatenates the >= 2 taps into a fresh contiguous `[1, m, n_caps * hidden]` tensor,
+    // guaranteeing 0-ULP byte- and layout-identity with per-chain `take_axis` while eliminating
+    // `(n_chains - 1) * n_caps` redundant gather launches (55 launches saved at W=12).
+    const hoist_gather = caps_full.len >= 2;
+    var gathered: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
+    defer for (&gathered) |*a| cmm.freeArr(a);
+    if (hoist_gather) {
+        var idx_full_owned: Array = .{ .ctx = null };
+        defer cmm.freeArr(&idx_full_owned);
+        const idx_full = if (path_len_c == p_rows_c)
+            path
+        else blk_if: {
+            idx_full_owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&idx_full_owned, path, &[_]c_int{0}, 1, &[_]c_int{p_rows_c}, 1, &[_]c_int{1}, 1, s));
+            break :blk_if idx_full_owned;
+        };
+        for (caps_full, 0..) |cf, ti| {
+            gathered[ti] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&gathered[ti], cf, idx_full, 1, s));
+        }
+    }
+    var z_max: Array = .{ .ctx = null };
+    defer cmm.freeArr(&z_max);
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
     for (0..n_chains) |ci| {
         const m = ci + 1;
-        var idx = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(idx);
-        try mlx.check(mlx.mlx_slice(&idx, path, &[_]c_int{0}, 1, &[_]c_int{@intCast(m)}, 1, &[_]c_int{1}, 1, s));
         var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
         defer for (&sub) |*a| cmm.freeArr(a);
-        for (caps_full, 0..) |cf, ti| {
-            sub[ti] = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_take_axis(&sub[ti], cf, idx, 1, s));
+        if (hoist_gather) {
+            const m_c: c_int = @intCast(m);
+            for (0..caps_full.len) |ti| {
+                if (m == p_rows) {
+                    sub[ti] = try cmm.cloneArr(gathered[ti]);
+                } else {
+                    const gsh = mlx.getShape(gathered[ti]);
+                    sub[ti] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&sub[ti], gathered[ti], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ gsh[0], m_c, gsh[2] }, 3, &st3, 3, s));
+                }
+            }
+        } else {
+            var idx = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(idx);
+            try mlx.check(mlx.mlx_slice(&idx, path, &[_]c_int{0}, 1, &[_]c_int{@intCast(m)}, 1, &[_]c_int{1}, 1, s));
+            for (caps_full, 0..) |cf, ti| {
+                sub[ti] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_take_axis(&sub[ti], cf, idx, 1, s));
+            }
         }
         const dt = try dflash2.contextKvRows(w, sub[0..caps_full.len], first_pos, per[ci * n_layers .. (ci + 1) * n_layers], s);
         if (m < p_rows) {
-            var z = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(z);
-            try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 2, kv_h, @intCast(p_rows - m), hd }, 4, dt, s));
+            if (z_max.ctx == null) {
+                z_max = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_zeros(&z_max, &[_]c_int{ 2, kv_h, @intCast(p_rows - 1), hd }, 4, dt, s));
+            }
+            const pad_rows: c_int = @intCast(p_rows - m);
+            var z_sl_owned: Array = .{ .ctx = null };
+            defer cmm.freeArr(&z_sl_owned);
+            const z_use = if (pad_rows == @as(c_int, @intCast(p_rows - 1)))
+                z_max
+            else blk_z: {
+                z_sl_owned = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&z_sl_owned, z_max, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, pad_rows, hd }, 4, &st4, 4, s));
+                break :blk_z z_sl_owned;
+            };
             for (0..n_layers) |li| {
-                const pair = [_]Array{ per[ci * n_layers + li], z };
+                const pair = [_]Array{ per[ci * n_layers + li], z_use };
                 const pv = mlx.mlx_vector_array_new_data(&pair, 2);
                 defer _ = mlx.mlx_vector_array_free(pv);
                 var padded = mlx.mlx_array_new();
@@ -624,15 +706,17 @@ pub fn arm(
     // follows the round, and the two paths could reach different kernels. The served drafter has five taps.
     if (n_caps < 2 and !allow_single_tap_for_test) return null;
     if (w.selector == null or dflash2.noSelectorEnabled()) return null;
-    if (!dflash2.fusedAttnEnabled() and !dflash2.naxAttnEnabled()) return null;
-    if (!dflash2.fusedQkvRopeEnabled() or !mlx.streamIsGpu(w.s)) return null;
+    if (!dflash2.fusedQkvRopeEnabled() or !mlx.streamIsGpu(w.s) or w.config.head_dim % 2 != 0) return null;
+    for (w.layers) |*lw| {
+        if (lw.q_norm.ctx == null or lw.k_norm.ctx == null) return null;
+    }
     const p_rows = round_tree_depth + 1;
     if (!ds.paddedWriteFits(p_rows)) return null;
     const target_w: usize = @min(@max(tree_w, 1), max_rows);
     const eff_drafts: usize = @min(@min(dflash2.maxDraftTokens(w.config.draftCount()), max_d), target_w -| 1);
     if (eff_drafts == 0 or target_w <= 1) return null;
     const q_len: u32 = if (dflash2.causalEnabled(w.config.is_causal)) @intCast(1 + eff_drafts) else w.config.block_size;
-    if (q_len > 8 and !dflash2.naxAttnEnabled()) return null;
+    if (!dflash2.fusedAttnSupportedForQ(w, q_len, w.s)) return null;
     if (p_rows > @min(target_w, max_rows)) return null;
     if (!g_engaged_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off)\n", .{});
@@ -1094,6 +1178,8 @@ test "gpu-q4h8: overlap padded context rows equal the serial append for every L 
     const alloc = std.heap.c_allocator;
     const prev_ov = dflash2.setOverlapOverrideForTest(2);
     defer _ = dflash2.setOverlapOverrideForTest(prev_ov);
+    const prev_1c = dflash2.setOverlap1ChainOverrideForTest(1);
+    defer _ = dflash2.setOverlap1ChainOverrideForTest(prev_1c);
 
     // The served drafter's context shapes: fc [2048, 5 x 2048], kv_proj [512, 2048] x 5 layers, Q4-G64.
     // A 256-row window: its ring is 288 rows (256 + the 32-row gap), so 64 rounds wrap it.

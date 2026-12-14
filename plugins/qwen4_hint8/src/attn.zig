@@ -1504,11 +1504,7 @@ pub const AttnProjOut = struct {
 };
 
 fn blockConfigForAttn(fmt: h8l.Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
-    const tile_mode = if (cmm.inMultiStreamGroup()) h8l.smallMBlockTileMode() else 0;
-    if (tile_mode > 0) {
-        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
-    }
-    return tnx.blockConfigFor(fmt, m, n, k);
+    return h8l.blockConfigForHint8(fmt, m, n, k);
 }
 
 pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, aw: *const FullAttnWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
@@ -3849,6 +3845,84 @@ pub const TrunkGroupKvPool = struct {
 
     pub fn finishPrefillSlot(self: *TrunkGroupKvPool, row: usize, new_kv_len: c_int) void {
         if (row < self.cap and self.slots[row].active) {
+            self.slots[row].kv_len = new_kv_len;
+        }
+    }
+
+    /// Commits one solo (`B=1`) decode round's accepted KV `[1, hkv, path_len, 256]` and raw QSA keys
+    /// `[1, path_len, 128]` directly into `TrunkGroupKvPool` at `[row, ..., offset .. offset + path_len, :]`.
+    /// Keeps the slot bound in `TrunkGroupKvPool` across solo->solo and solo->group transitions so `K40`
+    /// engages 100% when additional concurrent slots arrive.
+    pub fn commitSoloDecodeLayer(
+        self: *TrunkGroupKvPool,
+        c: *const cfg_mod.Config,
+        aw: *const FullAttnWeights,
+        qi: usize,
+        row: usize,
+        offset: c_int,
+        path_len: c_int,
+        k_acc: Array,
+        v_acc: Array,
+        rk_acc: Array,
+        s: Stream,
+    ) !struct { kv_dep: Array, qsa_dep: Array } {
+        if (qi >= self.n_layers or row >= self.cap or !self.slots[row].active) return error.InvalidShape;
+        if (offset < 0 or path_len <= 0 or path_len > 64 or offset + path_len > self.kv_cap) return error.InvalidShape;
+        const rope_dims: c_int = @intCast(c.rotaryDims());
+        if (rope_dims != 64 and rope_dims != 0) return error.InvalidShape;
+
+        const next_kdep = try trunkKvPoolWriteRow(k_acc, v_acc, self.kv_pool[qi], self.kv_dep[qi], row, offset, path_len, self.kv_cap, self.hkv, s);
+        cmm.freeArr(&self.kv_dep[qi]);
+        self.kv_dep[qi] = next_kdep;
+
+        var rk_c = mlx.mlx_array_new();
+        defer cmm.freeArr(&rk_c);
+        try mlx.check(mlx.mlx_contiguous(&rk_c, rk_acc, false, s));
+
+        const sr_val: i32 = @intCast(row);
+        const src_val: i32 = 0;
+        const len_val: i32 = path_len;
+        const ot_val: i32 = @rem(offset, 4);
+        const db_val: i32 = @divTrunc(offset, 4);
+        const sr_arr = mlx.mlx_array_new_data(&sr_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(sr_arr);
+        const src_arr = mlx.mlx_array_new_data(&src_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(src_arr);
+        const len_arr = mlx.mlx_array_new_data(&len_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(len_arr);
+        const ot_arr = mlx.mlx_array_new_data(&ot_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(ot_arr);
+        const db_arr = mlx.mlx_array_new_data(&db_val, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(db_arr);
+
+        const next_qdep = try tnx.qsa.qsaPoolCommitTailsAndBlocks(
+            self.raw_tail_pool[qi],
+            self.pooled_k_pool[qi],
+            rk_c,
+            aw.idx_k_norm,
+            sr_arr,
+            src_arr,
+            len_arr,
+            ot_arr,
+            db_arr,
+            self.qsa_dep[qi],
+            1,
+            rope_dims,
+            c.rope_theta,
+            c.rms_norm_eps,
+            s,
+        );
+        cmm.freeArr(&self.qsa_dep[qi]);
+        self.qsa_dep[qi] = next_qdep;
+        self.qsa_dirty = true;
+        return .{ .kv_dep = self.kv_dep[qi], .qsa_dep = self.qsa_dep[qi] };
+    }
+
+    pub fn finishSoloDecodeSlot(self: *TrunkGroupKvPool, row: usize, new_kv_len: c_int) void {
+        if (row < self.cap and self.slots[row].active) {
+            if (new_kv_len != self.slots[row].kv_len) {
+                self.slots[row].qsa_host_synced = false;
+            }
             self.slots[row].kv_len = new_kv_len;
         }
     }
