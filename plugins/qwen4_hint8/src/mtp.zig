@@ -8860,18 +8860,9 @@ fn tryTrunkVerifyForwardSoloDense1Graph(
 
     const ch: c_int = if (seq_len == 1) 32 else 64;
     const req_ns: c_int = @max(@as(c_int, 1), @divTrunc(offset + seq_len + ch - 1, ch));
-    const ns_bucket: c_int = if (req_ns <= 4)
-        4
-    else if (req_ns <= 8)
-        8
-    else if (req_ns <= 16)
-        16
-    else if (req_ns <= 32)
-        32
-    else if (req_ns <= 64)
-        64
-    else
-        req_ns;
+    // Keep exact `req_ns` (matches Group 1-Graph: NS=1 skips QSA_KERNEL==10 merge_kern and
+    // preserves exact 0-ULP reduction order vs eager/11-segment K40).
+    const ns_bucket: c_int = req_ns;
     if (ns_bucket < 1 or ns_bucket > 4096) return .decline_to_segs;
 
     const multiq_mode_i: i32 = tnx.qsa.qsaTreeMultiQMode();
@@ -15384,7 +15375,9 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         (@as(u8, @intFromBool(k37_w8_on)) << 4) |
         (@as(u8, @intFromBool(dense_k40_ok)) << 5);
 
-    const per_lin_in: usize = if (uni_meta.has_prev_ssm_scale or round_use_gdn_inplace) 6 else 5;
+    const per_lin_in: usize = 5 +
+        @as(usize, @intFromBool(uni_meta.has_prev_ssm_scale)) +
+        @as(usize, @intFromBool(round_use_gdn_inplace));
     const est_in: usize = 1 + 1 +
         (if (pgdn_is_sparse) @as(usize, 1) else 0) +
         (if (uni_meta.gdn_uses_path_packs) @as(usize, 1) else 0) +

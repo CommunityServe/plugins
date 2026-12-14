@@ -436,6 +436,7 @@ fn gdnBatchPreworkAndRecur(
     if (b_cnt < 2 or b_cnt > 128 or slot_starts.len != b_cnt or seq_len < 1 or !mlx.streamIsGpu(s)) return null;
     if (gdn_fused.gdn_prework_override == false) return null;
     if (seq_len < 3 and !gdn_fused.gdnDecodeFusedEnabled()) return null;
+    if (seq_len >= 10 and seq_len <= 16) return null;
     if (seq_len >= 10 and !gdn_fused.gdnPrefillFusedFor(seq_len, 1)) return null;
     for (0..b_cnt) |bi_d| {
         for (bi_d + 1..b_cnt) |bj_d| {
