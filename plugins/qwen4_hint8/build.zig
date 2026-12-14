@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const mlx_serve = b.createModule(.{
+    const mlx_serve_raw = b.createModule(.{
         .root_source_file = kit_root.path(b, "src/kit.zig"),
         .target = target,
         .optimize = optimize,
@@ -39,6 +39,20 @@ pub fn build(b: *std.Build) void {
     });
     tc.addIncludePath(kit_root.path(b, "include"));
     const mlx_c = tc.createModule();
+
+    // Single-seam wrapper over `mlx_serve_raw` routing all custom Metal kernel
+    // creation/apply/free from both `qwen4_hint8` and `turbonax` through the
+    // server's `Host.kernel` + `HostGpu.launch` (`mlxlc`) cache when bound.
+    const mlx_serve = b.createModule(.{
+        .root_source_file = b.path("src/sdk_mlx_wrap.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
+            .{ .name = "mlx_c", .module = mlx_c },
+        },
+    });
 
     const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
     const turbonax_mod = resolveTurbonax(b, tnx_opt, mlx_serve, target, optimize) orelse return;
@@ -72,7 +86,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "mlx_serve", .module = mlx_serve },
+                .{ .name = "mlx_serve", .module = mlx_serve_raw },
                 .{ .name = "plugin", .module = root },
             },
         }),
@@ -108,7 +122,7 @@ pub fn build(b: *std.Build) void {
     addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod);
 }
 
-/// TurboNAX: `-Dturbonax=<path>` first, then a kit that exports it, then the URL + hash pin in `build.zig.zon`.
+/// TurboNAX: `-Dturbonax=<path>` first, then the URL + hash pin in `build.zig.zon`.
 fn resolveTurbonax(
     b: *std.Build,
     tnx_opt: ?[]const u8,
@@ -118,8 +132,6 @@ fn resolveTurbonax(
 ) ?*std.Build.Module {
     const tnx_root: std.Build.LazyPath = if (tnx_opt) |tp|
         .{ .cwd_relative = tp }
-    else if (mlx_serve.import_table.get("turbonax")) |kit_tnx|
-        return kit_tnx
     else
         (b.lazyDependency("turbonax", .{ .target = target, .optimize = optimize }) orelse return null).path("");
 

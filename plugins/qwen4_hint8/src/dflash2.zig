@@ -4335,6 +4335,88 @@ pub const Dflash2State = struct {
         return draftBlockBatchImpl(pool, states, w, anchor_tokens, embed_w, lm_head, q2_draft_head, suppress_masks, max_drafts, out_tokens, out_lens);
     }
 
+    pub const LazyDraftBatch = struct {
+        picks: Array, // [B, eff_drafts] int32 (unevaluated device tensor)
+        eff_drafts: usize,
+    };
+
+    /// Whether `draftBlockBatchPooledLazy` can produce unevaluated device `picks [B, eff_drafts] int32`
+    /// with zero host sync (bit-for-bit identical to `draftBlockBatchPooled`).
+    pub fn canDraftBlockBatchLazy(
+        w: *const Dflash2Weights,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) bool {
+        const b_cnt = suppress_masks.len;
+        if (b_cnt < 2 or b_cnt > max_dflash_batch or !mlx.streamIsGpu(w.s)) return false;
+        const eff_drafts = @min(maxDraftTokens(w.config.draftCount()), max_drafts);
+        if (eff_drafts == 0) return false;
+        const sm0: ?*anyopaque = if (suppress_masks[0]) |sm| sm.ctx else null;
+        for (suppress_masks[1..b_cnt]) |sm_opt| {
+            const ctx_i: ?*anyopaque = if (sm_opt) |sm| sm.ctx else null;
+            if (ctx_i != sm0) return false;
+        }
+        if (w.selector == null or noSelectorEnabled()) return true;
+        return !viterbiEnabled() and fusedSelEnabled();
+    }
+
+    /// M3 lazy batched draft: returns unevaluated device `picks [B, eff_drafts] int32` WITHOUT calling
+    /// `mlx_array_eval(picks_bat)`, letting the caller fuse draft + trunk verify behind a single sync barrier.
+    pub fn draftBlockBatchPooledLazy(
+        pool_opt: ?*Dflash2GroupKvPool,
+        states: []const *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor_tokens: []const u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_masks: []const ?Array,
+        max_drafts: usize,
+    ) !?LazyDraftBatch {
+        const b_cnt = states.len;
+        if (b_cnt < 2 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt or suppress_masks.len != b_cnt) {
+            return null;
+        }
+        if (!canDraftBlockBatchLazy(w, suppress_masks, max_drafts)) return null;
+        const s = w.s;
+        const cfg = &w.config;
+        const eff_drafts = @min(maxDraftTokens(cfg.draftCount()), max_drafts);
+        if (eff_drafts == 0) return null;
+
+        const draft_hidden = try forwardDraftHiddenBatchImpl(states, w, anchor_tokens, embed_w, eff_drafts, pool_opt, null, s);
+        defer _ = mlx.mlx_array_free(draft_hidden);
+
+        if (w.selector == null or noSelectorEnabled()) {
+            const picks_flat = try greedyDraftNoSelectorBatch(draft_hidden, cfg.vocab_size, lm_head, q2_draft_head, suppress_masks[0], s);
+            defer _ = mlx.mlx_array_free(picks_flat);
+            var picks_2d = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(picks_2d);
+            try mlx.check(mlx.mlx_reshape(&picks_2d, picks_flat, &[_]c_int{ @intCast(b_cnt), @intCast(eff_drafts) }, 2, s));
+            return .{ .picks = picks_2d, .eff_drafts = eff_drafts };
+        }
+
+        const sel = &w.selector.?;
+        const hp_all = try h8l.matmul(draft_hidden, &sel.hidden_projection, null, s);
+        defer _ = mlx.mlx_array_free(hp_all);
+        const tk = try extractDraftTopKBatch(cfg, draft_hidden, lm_head, q2_draft_head, suppress_masks[0], eff_drafts, s);
+        defer {
+            _ = mlx.mlx_array_free(tk.ids);
+            _ = mlx.mlx_array_free(tk.logprobs);
+        }
+        const picks_bat = try greedySelectFusedBatch(
+            tk.ids,
+            tk.logprobs,
+            hp_all,
+            sel.predecessor_codebook,
+            sel.successor_codebook,
+            anchor_tokens,
+            eff_drafts,
+            tk.k,
+            s,
+        );
+        return .{ .picks = picks_bat, .eff_drafts = eff_drafts };
+    }
+
     fn draftBlockBatchImpl(
         pool_opt: ?*Dflash2GroupKvPool,
         states: []const *const Dflash2State,
