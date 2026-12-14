@@ -45,14 +45,19 @@ var g_w1_gdn_persist_logged: std.atomic.Value(bool) = .init(false);
 var g_w1_gdn_persist_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_gdn_state_q8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 
-/// Opt-in Wave 14B INT8 quantized persistent GDN SSM state (`MLX_SERVE_GDN_STATE_Q8=1`, default OFF).
+/// Opt-in Wave 14B INT8 quantized persistent GDN SSM state (`MLX_SERVE_GDN_STATE_Q8=1` or `MLX_SERVE_QWEN4_GDN_STATE_Q8=1`, default OFF).
 pub fn gdnStateQ8Enabled() bool {
     const cached = g_gdn_state_q8_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_GDN_STATE_Q8")) |raw| blk: {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
-    } else false;
+    const enabled = blk: {
+        for ([_][*:0]const u8{ "MLX_SERVE_GDN_STATE_Q8", "MLX_SERVE_QWEN4_GDN_STATE_Q8" }) |env_name| {
+            if (std.c.getenv(env_name)) |raw| {
+                const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+                if (sp.len > 0) break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+            }
+        }
+        break :blk false;
+    };
     g_gdn_state_q8_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }

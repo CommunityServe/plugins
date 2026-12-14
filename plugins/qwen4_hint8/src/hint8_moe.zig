@@ -1460,7 +1460,7 @@ pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, bat
         if (h4.group_size == 16 and mlx.mlx_array_dtype(h4.gate_up_m) == .uint64 and mlx.mlx_array_dtype(h4.down_m) == .uint64) return false;
     }
     const m = batch * seq_len;
-    if (cmm.inMultiStreamGroup() and (moeH4lRegDirectEnabled() or moeH4l2PassEnabled()) and m >= 64 and m <= 512 and
+    if (cmm.inMultiStreamGroup() and ((moeH4lRegDirectEnabled() and m >= 16) or (moeH4l2PassEnabled() and m >= 64)) and m <= 512 and
         m * @as(c_int, @intCast(c.num_experts_per_tok)) <= 8192 and
         mw.routed.hint4l.group_size == 16 and hint4lNLut(&mw.routed.hint4l) == 16)
     {
@@ -1520,7 +1520,8 @@ pub fn kickHint4lUnpackSplit2WithDep(c: *const cfg_mod.Config, h4: *const Hint4l
     const e_half = @divExact(e, 2);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const k: c_int = @intCast(c.hidden_size);
-    const unpack_v4: u8 = 6;
+    const env_v4: u8 = if (comptime @hasDecl(tnx.hint4l.moe, "h4lUnpackV4")) tnx.hint4l.moe.h4lUnpackV4() else 0;
+    const unpack_v4: u8 = if (env_v4 >= 6) env_v4 else 6;
     var out: PreUnpackSplit2 = .{};
     errdefer out.deinit();
     out.w_lo = try tnx.hint4l.moe.unpackHint4lMoeSliceToI8V4(h4.gate_up_q, h4.gate_up_m, dep, 0, e_half, inter * 2, k, h4.group_size, unpack_v4, s2);
@@ -3514,7 +3515,7 @@ fn forwardAtLayer(
         m >= 1 and m <= tnx.hint8_gemv.max_m and (!groupedMoeEnabled() or m < groupedMinM()) and
         !w8a8MoeDecodeEnabled() and !moeM2FusEnabled() and
         x_rot_opt == null and x_dt == .bfloat16 and
-        mw.routed == .hint4l and !(h4lI8CacheDecodeEnabled() and mw.routed.hint4l.cache != null) and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+        mw.routed == .hint4l and !(cmm.inMultiStreamGroup() and moeH4lRegDirectEnabled() and m >= 16 and mw.routed.hint4l.group_size == 16 and hint4lNLut(&mw.routed.hint4l) == 16) and !(h4lI8CacheDecodeEnabled() and mw.routed.hint4l.cache != null) and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
         mw.shared_gate_up != null and mw.shared_gate_up.? == .hint8 and mw.shared_down == .hint8 and
         mw.shared_gate_up.?.hint8.fmt.scale == .block and mw.shared_down.hint8.fmt.scale == .block and
         c.shared_expert_intermediate_size == c.moe_intermediate_size and
@@ -3837,7 +3838,7 @@ fn forwardAtLayer(
     const dec_max_m: c_int = if (mw.routed == .hint4l) effH4lDecodeMaxM() else moeDecodeMaxM();
     const use_h4l_regdirect = in_ms_grp and moeH4lRegDirectEnabled() and
         mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
-        m >= 64 and m <= 512 and total_pairs >= 1 and total_pairs <= 8192 and
+        m >= 16 and m <= 512 and total_pairs >= 1 and total_pairs <= 8192 and
         e >= 1 and e <= 256 and topk >= 1 and
         @rem(k, 256) == 0 and inter >= 256 and @rem(inter, 256) == 0 and
         defer_mode == .none and out_dt == .bfloat16 and
@@ -4069,7 +4070,7 @@ fn forwardAtLayer(
     }
 
     // Wave 16: Zero-SMEM, Zero-Barrier, Zero-Atomic Register-Direct bT INT8-NAX MoE (MODE 31/36/37 + rotQuant256 + moeSumTopKWithSharedInv).
-    // Opt-in via MLX_SERVE_QWEN4_MOE_H4L_REGDIRECT=1 (default OFF, B>=2 only, M in [64, 512], total_pairs <= 8192).
+    // Opt-in via MLX_SERVE_QWEN4_MOE_H4L_REGDIRECT=1 (default OFF, B>=2 only, M in [16, 512], total_pairs <= 8192).
     if (use_h4l_regdirect) blk_h4l_regdirect: {
         const sd_sh = mlx.getShape(s_down);
         const sd_dt = mlx.mlx_array_dtype(s_down);

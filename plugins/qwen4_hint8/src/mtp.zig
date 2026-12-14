@@ -1043,6 +1043,23 @@ fn getLinearGroupAnc(n_lanes: usize, len: usize) !Array {
     return try cmm.cloneArr(slot.*);
 }
 
+var g_lin_grp_zero_modes_cache: [max_group_lanes + 1]Array = @splat(.{ .ctx = null });
+
+/// Cached host-built `[n_lanes]` int32 all-zero lane-mode array (`0 = LINEAR`) so linear rounds
+/// with `W <= 4` can consume a persistent `uses_path_packs = true` GDN group via `EPI_MODE 11`
+/// `FORK_TREE=1` with zero `flushAllPersistentGdn` and zero per-layer allocations.
+fn getLinearGroupZeroModes(n_lanes: usize) !Array {
+    std.debug.assert(n_lanes >= 1 and n_lanes <= max_group_lanes);
+    _ = std.c.pthread_mutex_lock(&g_lin_tree_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_lin_tree_mu);
+    const slot = &g_lin_grp_zero_modes_cache[n_lanes];
+    if (slot.ctx == null) {
+        const zeros: [max_group_lanes]i32 = @splat(0);
+        slot.* = mlx.mlx_array_new_data(&zeros, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+    }
+    return try cmm.cloneArr(slot.*);
+}
+
 const RopeProbeEntry = struct {
     rd: c_int = 0,
     arr: Array = .{ .ctx = null },
@@ -9745,7 +9762,7 @@ fn trunkVerifyForwardGroupWithIds(
             !gdnStridedVerifyEnabled() or !gdnVerifySuperfuseEnabled() or !gdn.gdnDecode1DispEnabled())
             break :blk_pg_ok false;
         if (!greedy_only and gdn.gdnStateQ8Enabled()) break :blk_pg_ok false;
-        if (!all_same_w or row_len[0] < 2 or n_lanes < 2 or n_lanes > max_group_lanes or
+        if (!all_same_w or row_len[0] < 2 or n_lanes < 2 or n_lanes > max_group_lanes or n_lanes > gdn.max_bat_cache_batch or
             n_lin_cfg == 0 or n_lin_cfg > max_verify_lin or !mlx.streamIsGpu(s) or mlx.mlx_array_dtype(h) != .bfloat16)
             break :blk_pg_ok false;
         const hk_c: c_int = @intCast(c.linear_num_key_heads);
@@ -9783,9 +9800,14 @@ fn trunkVerifyForwardGroupWithIds(
     var pgdn_cap: usize = 0;
     var pgdn_gen: u64 = 0;
     var pgdn_is_sparse: bool = false;
+    var pgdn_uses_path_packs: bool = false;
     var persist_gdn_hit: bool = false;
     var pgdn_row_map_arr: Array = .{ .ctx = null };
     defer cmm.freeArr(&pgdn_row_map_arr);
+    var pgdn_zero_modes_arr: Array = .{ .ctx = null };
+    defer cmm.freeArr(&pgdn_zero_modes_arr);
+    const require_path_packs_gdn: bool = (fork_opt != null);
+    const allow_path_packs_gdn: bool = can_persist_gdn_round and all_same_w and row_len[0] >= 2 and row_len[0] <= 4 and n_lanes <= max_group_lanes and n_lanes <= gdn.max_bat_cache_batch;
     {
         var any_gdn_bound = false;
         for (trunk_slots) |ts| {
@@ -9795,10 +9817,13 @@ fn trunkVerifyForwardGroupWithIds(
             }
         }
         if (can_persist_gdn_round) {
-            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, fork_opt != null, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse)) {
+            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, require_path_packs_gdn, allow_path_packs_gdn, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse, &pgdn_uses_path_packs)) {
                 persist_gdn_hit = true;
                 if (pgdn_is_sparse) {
                     pgdn_row_map_arr = mlx.mlx_array_new_data(&pgdn_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+                }
+                if (fork_opt == null and pgdn_uses_path_packs) {
+                    pgdn_zero_modes_arr = try getLinearGroupZeroModes(n_lanes);
                 }
             } else {
                 verify_repacked = true;
@@ -10621,12 +10646,12 @@ fn trunkVerifyForwardGroupWithIds(
                     defer if (lazy_hit) |*lh| lh.deinit();
                     var used_persist_gdn_layer = false;
                     if (persist_gdn_hit and lazy_commit_mode) {
-                        if (try tryTakePersistGdnLayer(@intFromPtr(m), pgdn_gen, gi, layer_u32, fork_opt != null)) |ph| {
+                        if (try tryTakePersistGdnLayer(@intFromPtr(m), pgdn_gen, gi, layer_u32, require_path_packs_gdn, allow_path_packs_gdn)) |ph| {
                             lazy_hit = ph;
                             used_persist_gdn_layer = true;
                         }
                     }
-                    if (fork_opt != null and (!used_persist_gdn_layer or lazy_hit == null)) {
+                    if ((fork_opt != null or pgdn_uses_path_packs) and (!used_persist_gdn_layer or lazy_hit == null)) {
                         return error.InvalidVerifyGroup;
                     }
 
@@ -10728,13 +10753,28 @@ fn trunkVerifyForwardGroupWithIds(
                                 n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and
                                 m.config.linearLayerCount() <= max_verify_lin and mlx.streamIsGpu(s);
                             if (lazy_hit) |lh| {
+                                if (fork_opt == null and lh.uses_path_packs and pgdn_zero_modes_arr.ctx == null) {
+                                    pgdn_zero_modes_arr = try getLinearGroupZeroModes(n_lanes);
+                                }
+                                const gdn_fork_modes_opt: ?Array = if (fork_opt) |fork|
+                                    fork.modes
+                                else if (lh.uses_path_packs)
+                                    pgdn_zero_modes_arr
+                                else
+                                    null;
+                                if ((gdn_fork_modes_opt != null) != lh.uses_path_packs) {
+                                    return error.InvalidVerifyGroup;
+                                }
+                                if (gdn_fork_modes_opt != null and wk_bat > 4) {
+                                    return error.InvalidVerifyGroup;
+                                }
                                 const use_gdn_q8 = greedy_only and ((gdn.gdnStateQ8Enabled() and used_persist_gdn_layer) or lh.prev_ssm_scale.ctx != null);
                                 if (use_gdn_q8) {
                                     if (!g_group_gdn_q8_logged.swap(true, .monotonic)) {
                                         log.info("[qwen4_hint8] engaged Wave 14B opt-in GDN Q8 SSM state in trunkVerifyForwardGroup (B={d}, W={d}, steady={any})\n", .{ n_lanes, wk_bat, lh.prev_ssm_scale.ctx != null });
                                     }
                                     const prev_sc_opt: ?Array = if (lh.prev_ssm_scale.ctx != null) lh.prev_ssm_scale else null;
-                                    var rec_q8 = if (fork_opt) |fork|
+                                    var rec_q8 = if (gdn_fork_modes_opt) |gdn_modes|
                                         (if (used_persist_gdn_layer and pgdn_is_sparse)
                                             try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Q8ForkRowMap(
                                                 j_all,
@@ -10754,7 +10794,7 @@ fn trunkVerifyForwardGroupWithIds(
                                                 sc_ver.k_scale,
                                                 gw.norm_w,
                                                 pgdn_row_map_arr,
-                                                fork.modes,
+                                                gdn_modes,
                                                 @intCast(pgdn_cap),
                                                 c.rms_norm_eps,
                                                 hk,
@@ -10783,7 +10823,7 @@ fn trunkVerifyForwardGroupWithIds(
                                                 sc_ver.q_scale,
                                                 sc_ver.k_scale,
                                                 gw.norm_w,
-                                                fork.modes,
+                                                gdn_modes,
                                                 c.rms_norm_eps,
                                                 hk,
                                                 hv,
@@ -10898,7 +10938,7 @@ fn trunkVerifyForwardGroupWithIds(
                                 if (!g_group_gdn_lazy_commit_logged.swap(true, .monotonic)) {
                                     log.info("[qwen4_hint8] engaged fused GDN lazy-commit verify in trunkVerifyForwardGroup (B={d}, W={d})\n", .{ n_lanes, wk_bat });
                                 }
-                                var rec = if (fork_opt) |fork|
+                                var rec = if (gdn_fork_modes_opt) |gdn_modes|
                                     (if (used_persist_gdn_layer and pgdn_is_sparse)
                                         try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
                                             j_all,
@@ -10917,7 +10957,7 @@ fn trunkVerifyForwardGroupWithIds(
                                             sc_ver.k_scale,
                                             gw.norm_w,
                                             pgdn_row_map_arr,
-                                            fork.modes,
+                                            gdn_modes,
                                             @intCast(pgdn_cap),
                                             c.rms_norm_eps,
                                             hk,
@@ -10945,7 +10985,7 @@ fn trunkVerifyForwardGroupWithIds(
                                             sc_ver.q_scale,
                                             sc_ver.k_scale,
                                             gw.norm_w,
-                                            fork.modes,
+                                            gdn_modes,
                                             c.rms_norm_eps,
                                             hk,
                                             hv,
@@ -14290,6 +14330,21 @@ fn canEngageSplashForkGroup(
     return true;
 }
 
+/// Concatenate `[draft_arr, non_draft_arr]` along axis 0 and gather rows by `src_idx_arr` (`[n_lanes]` i32)
+/// so mixed rounds (DFlash2 lanes + copy-draft/static lanes) stay 100% lazy on GPU with zero host sync.
+fn spliceDraftAndNonDraftAxis0(draft_arr: Array, non_draft_arr: Array, src_idx_arr: Array, s: Stream) !Array {
+    const pair = [_]Array{ draft_arr, non_draft_arr };
+    const vec = mlx.mlx_vector_array_new_data(&pair, 2);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_take_axis(&out, cat, src_idx_arr, 0, s));
+    return out;
+}
+
 pub fn draftStepGroup(
     m: *load_mod.LoadedModel,
     mw: ?*const MtpWeights,
@@ -14468,6 +14523,8 @@ pub fn draftStepGroup(
     const trees = try m.allocator.alloc(TreeSpec, n_lanes);
     defer m.allocator.free(trees);
     var used_copy: [max_group_lanes]bool = @splat(false);
+    var lane_is_draft: [max_group_lanes]bool = @splat(false);
+    var non_draft_orig_w: [max_group_lanes]usize = @splat(1);
     const caps = try m.allocator.alloc(VerifyCapture, n_lanes);
     var cap_inited: [max_group_lanes]bool = @splat(false);
     defer {
@@ -14506,6 +14563,7 @@ pub fn draftStepGroup(
             }
             trees[k] = TreeSpec.initLinear(round_toks[0 .. 1 + produced_n]);
             used_copy[k] = true;
+            non_draft_orig_w[k] = trees[k].len;
         } else {
             const cap_k: usize = @min(@as(usize, f.accept_cap), max_drafts_grp);
             if (cap_k > 0 and ds.absLen() == p0s[k]) {
@@ -14513,9 +14571,11 @@ pub fn draftStepGroup(
                 ds_anchors[n_draft] = t1_tok;
                 ds_sms[n_draft] = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
                 ds_lane_idx[n_draft] = k;
+                lane_is_draft[k] = true;
                 n_draft += 1;
             }
             trees[k] = TreeSpec.initLinear(&[_]u32{t1_tok});
+            non_draft_orig_w[k] = 1;
         }
     }
 
@@ -14544,9 +14604,29 @@ pub fn draftStepGroup(
                 break;
             }
         }
+        var all_non_draft_fit_w = true;
+        for (0..n_lanes) |k_chk| {
+            if (fs[k_chk].tokens.slice()[0] >= m.config.vocab_size) {
+                all_non_draft_fit_w = false;
+                break;
+            }
+            if (lane_is_draft[k_chk]) continue;
+            if (trees[k_chk].len > 1 + eff_drafts_m3) {
+                all_non_draft_fit_w = false;
+                break;
+            }
+            for (0..trees[k_chk].len) |ti_chk| {
+                if (trees[k_chk].tokens[ti_chk] >= m.config.vocab_size) {
+                    all_non_draft_fit_w = false;
+                    break;
+                }
+            }
+            if (!all_non_draft_fit_w) break;
+        }
         const want_m3_lazy = (m3LazyDraftEnabled() or dflash2_mod.splashForkEnabled()) and
             n_lanes >= 2 and
-            n_draft == n_lanes and
+            n_draft >= 2 and
+            all_non_draft_fit_w and
             eff_drafts_m3 > 0 and
             eff_drafts_m3 == (target_w -| 1) and
             (1 + eff_drafts_m3) <= max_tree_nodes and
@@ -14577,31 +14657,102 @@ pub fn draftStepGroup(
             }
 
             if (want_splash_fork) {
-                var allow_fork_buf: [max_group_lanes]i32 = @splat(0);
-                for (0..n_lanes) |k_af| {
+                var ds_offsets_buf: [max_group_lanes]c_int = @splat(0);
+                var ds_allow_fork_buf: [max_group_lanes]i32 = @splat(0);
+                for (0..n_draft) |di_af| {
+                    const k_af = ds_lane_idx[di_af];
+                    ds_offsets_buf[di_af] = offsets[k_af];
                     const ac_k = fs[k_af].accept_cap;
-                    allow_fork_buf[k_af] = if (ac_k == 0) 0 else @intCast(@min(ac_k, 3));
+                    ds_allow_fork_buf[di_af] = if (ac_k == 0) 0 else @intCast(@min(ac_k, 3));
                 }
                 if (try dflash2_mod.Dflash2State.draftBlockBatchPooledLazyFork(
                     if (use_df2_pool) &m.df2_kv_pool else null,
                     ds_ptrs[0..n_draft],
                     dw,
                     ds_anchors[0..n_draft],
-                    offsets[0..n_lanes],
-                    allow_fork_buf[0..n_lanes],
+                    ds_offsets_buf[0..n_draft],
+                    ds_allow_fork_buf[0..n_draft],
                     m.embed_w,
                     &m.lm_head,
                     q2_opt,
                     ds_sms[0..n_draft],
                     max_drafts_grp,
                 )) |fres| {
-                    lazy_picks_bat = fres.picks;
-                    lazy_modes_bat = fres.modes;
-                    lazy_anc_all = fres.anc_all;
-                    lazy_pos_all = fres.pos_all;
-                    lazy_eff_drafts = fres.eff_drafts;
+                    var fres_own = fres;
+                    defer {
+                        cmm.freeArr(&fres_own.picks);
+                        cmm.freeArr(&fres_own.modes);
+                        cmm.freeArr(&fres_own.anc_all);
+                        cmm.freeArr(&fres_own.pos_all);
+                    }
+                    lazy_eff_drafts = fres_own.eff_drafts;
+                    if (n_draft == n_lanes) {
+                        lazy_picks_bat = fres_own.picks;
+                        fres_own.picks = .{ .ctx = null };
+                        lazy_modes_bat = fres_own.modes;
+                        fres_own.modes = .{ .ctx = null };
+                        lazy_anc_all = fres_own.anc_all;
+                        fres_own.anc_all = .{ .ctx = null };
+                        lazy_pos_all = fres_own.pos_all;
+                        fres_own.pos_all = .{ .ctx = null };
+                    } else {
+                        const n_non_draft = n_lanes - n_draft;
+                        var src_idx_host: [max_group_lanes]i32 = @splat(0);
+                        var nd_picks_host: [max_group_lanes * max_tree_nodes]i32 = @splat(0);
+                        const nd_modes_host: [max_group_lanes]i32 = @splat(0);
+                        var nd_anc_host: [max_group_lanes * 4]u32 = @splat(0);
+                        var nd_pos_host: [max_group_lanes * 4]i32 = @splat(0);
+                        for (0..n_draft) |di_m| {
+                            src_idx_host[ds_lane_idx[di_m]] = @intCast(di_m);
+                        }
+                        var ni_m: usize = 0;
+                        for (0..n_lanes) |k_m| {
+                            if (lane_is_draft[k_m]) continue;
+                            src_idx_host[k_m] = @intCast(n_draft + ni_m);
+                            for (0..lazy_eff_drafts) |tj_m| {
+                                nd_picks_host[ni_m * lazy_eff_drafts + tj_m] = if (1 + tj_m < trees[k_m].len) @intCast(trees[k_m].tokens[1 + tj_m]) else 0;
+                            }
+                            nd_anc_host[ni_m * 4 + 0] = 0x1;
+                            nd_anc_host[ni_m * 4 + 1] = 0x3;
+                            nd_anc_host[ni_m * 4 + 2] = 0x7;
+                            nd_anc_host[ni_m * 4 + 3] = 0xF;
+                            for (0..4) |pj_m| {
+                                nd_pos_host[ni_m * 4 + pj_m] = offsets[k_m] + @as(i32, @intCast(pj_m));
+                            }
+                            ni_m += 1;
+                        }
+                        const src_idx_arr = mlx.mlx_array_new_data(&src_idx_host, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+                        defer _ = mlx.mlx_array_free(src_idx_arr);
+                        const nd_picks_arr = mlx.mlx_array_new_data(&nd_picks_host, &[_]c_int{ @intCast(n_non_draft), @intCast(lazy_eff_drafts) }, 2, .int32);
+                        defer _ = mlx.mlx_array_free(nd_picks_arr);
+                        const nd_modes_arr = mlx.mlx_array_new_data(&nd_modes_host, &[_]c_int{@intCast(n_non_draft)}, 1, .int32);
+                        defer _ = mlx.mlx_array_free(nd_modes_arr);
+                        const nd_anc_arr = mlx.mlx_array_new_data(&nd_anc_host, &[_]c_int{ @intCast(n_non_draft), 4 }, 2, .uint32);
+                        defer _ = mlx.mlx_array_free(nd_anc_arr);
+                        const nd_pos_arr = mlx.mlx_array_new_data(&nd_pos_host, &[_]c_int{ @intCast(n_non_draft), 4 }, 2, .int32);
+                        defer _ = mlx.mlx_array_free(nd_pos_arr);
+
+                        lazy_picks_bat = try spliceDraftAndNonDraftAxis0(fres_own.picks, nd_picks_arr, src_idx_arr, m.s);
+                        lazy_modes_bat = try spliceDraftAndNonDraftAxis0(fres_own.modes, nd_modes_arr, src_idx_arr, m.s);
+
+                        var fres_anc_2d = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(fres_anc_2d);
+                        try mlx.check(mlx.mlx_reshape(&fres_anc_2d, fres_own.anc_all, &[_]c_int{ @intCast(n_draft), 4 }, 2, m.s));
+                        const spliced_anc_2d = try spliceDraftAndNonDraftAxis0(fres_anc_2d, nd_anc_arr, src_idx_arr, m.s);
+                        defer _ = mlx.mlx_array_free(spliced_anc_2d);
+                        lazy_anc_all = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_reshape(&lazy_anc_all, spliced_anc_2d, &[_]c_int{@intCast(n_lanes * 4)}, 1, m.s));
+
+                        var fres_pos_2d = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(fres_pos_2d);
+                        try mlx.check(mlx.mlx_reshape(&fres_pos_2d, fres_own.pos_all, &[_]c_int{ @intCast(n_draft), 4 }, 2, m.s));
+                        const spliced_pos_2d = try spliceDraftAndNonDraftAxis0(fres_pos_2d, nd_pos_arr, src_idx_arr, m.s);
+                        defer _ = mlx.mlx_array_free(spliced_pos_2d);
+                        lazy_pos_all = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_reshape(&lazy_pos_all, spliced_pos_2d, &[_]c_int{@intCast(n_lanes * 4)}, 1, m.s));
+                    }
                     var anchors_i32: [max_group_lanes]i32 = @splat(0);
-                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(ds_anchors[k_a]);
+                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(fs[k_a].tokens.slice()[0]);
                     const anchors_arr = mlx.mlx_array_new_data(&anchors_i32, &[_]c_int{ @intCast(n_lanes), 1 }, 2, .int32);
                     defer _ = mlx.mlx_array_free(anchors_arr);
                     const cat_pair = [_]Array{ anchors_arr, lazy_picks_bat };
@@ -14637,10 +14788,36 @@ pub fn draftStepGroup(
                     ds_sms[0..n_draft],
                     max_drafts_grp,
                 )) |lres| {
-                    lazy_picks_bat = lres.picks;
-                    lazy_eff_drafts = lres.eff_drafts;
+                    var lres_own = lres;
+                    defer cmm.freeArr(&lres_own.picks);
+                    lazy_eff_drafts = lres_own.eff_drafts;
+                    if (n_draft == n_lanes) {
+                        lazy_picks_bat = lres_own.picks;
+                        lres_own.picks = .{ .ctx = null };
+                    } else {
+                        const n_non_draft = n_lanes - n_draft;
+                        var src_idx_host: [max_group_lanes]i32 = @splat(0);
+                        var nd_picks_host: [max_group_lanes * max_tree_nodes]i32 = @splat(0);
+                        for (0..n_draft) |di_m| {
+                            src_idx_host[ds_lane_idx[di_m]] = @intCast(di_m);
+                        }
+                        var ni_m: usize = 0;
+                        for (0..n_lanes) |k_m| {
+                            if (lane_is_draft[k_m]) continue;
+                            src_idx_host[k_m] = @intCast(n_draft + ni_m);
+                            for (0..lazy_eff_drafts) |tj_m| {
+                                nd_picks_host[ni_m * lazy_eff_drafts + tj_m] = if (1 + tj_m < trees[k_m].len) @intCast(trees[k_m].tokens[1 + tj_m]) else 0;
+                            }
+                            ni_m += 1;
+                        }
+                        const src_idx_arr = mlx.mlx_array_new_data(&src_idx_host, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+                        defer _ = mlx.mlx_array_free(src_idx_arr);
+                        const nd_picks_arr = mlx.mlx_array_new_data(&nd_picks_host, &[_]c_int{ @intCast(n_non_draft), @intCast(lazy_eff_drafts) }, 2, .int32);
+                        defer _ = mlx.mlx_array_free(nd_picks_arr);
+                        lazy_picks_bat = try spliceDraftAndNonDraftAxis0(lres_own.picks, nd_picks_arr, src_idx_arr, m.s);
+                    }
                     var anchors_i32: [max_group_lanes]i32 = @splat(0);
-                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(ds_anchors[k_a]);
+                    for (0..n_lanes) |k_a| anchors_i32[k_a] = @intCast(fs[k_a].tokens.slice()[0]);
                     const anchors_arr = mlx.mlx_array_new_data(&anchors_i32, &[_]c_int{ @intCast(n_lanes), 1 }, 2, .int32);
                     defer _ = mlx.mlx_array_free(anchors_arr);
                     const cat_pair = [_]Array{ anchors_arr, lazy_picks_bat };
@@ -14769,7 +14946,7 @@ pub fn draftStepGroup(
         for (0..n_lanes) |k_lz| {
             const f_lz = &fs[k_lz];
             const raw_m = modes_ptr[k_lz];
-            const mode_k: i32 = if (raw_m == 1 or raw_m == 2) raw_m else 0;
+            const mode_k: i32 = if (lane_is_draft[k_lz] and (raw_m == 1 or raw_m == 2)) raw_m else 0;
             if (mode_k == 0) {
                 round_fork_lin += 1;
             } else if (mode_k == 1) {
@@ -14784,7 +14961,14 @@ pub fn draftStepGroup(
                 if (tok_i32 < 0 or tok_i32 >= @as(i32, @intCast(m.config.vocab_size))) return error.MtpVerifyTokenOutOfRange;
                 trees[k_lz].tokens[1 + tj] = @intCast(tok_i32);
             }
-            if (mode_k == 0) {
+            if (!lane_is_draft[k_lz]) {
+                trees[k_lz].parents[0] = -1;
+                trees[k_lz].parents[1] = 0;
+                trees[k_lz].parents[2] = 1;
+                trees[k_lz].parents[3] = 2;
+                trees[k_lz].finalize();
+                orig_w[k_lz] = non_draft_orig_w[k_lz];
+            } else if (mode_k == 0) {
                 trees[k_lz].parents[0] = -1;
                 trees[k_lz].parents[1] = 0;
                 trees[k_lz].parents[2] = 1;
@@ -14815,20 +14999,24 @@ pub fn draftStepGroup(
         const picks_ptr = mlx.mlx_array_data_int32(lazy_picks_bat) orelse return error.MtpDraftUnreadable;
         for (0..n_lanes) |k_lz| {
             const f_lz = &fs[k_lz];
-            const stops_lz = stopTokensOf(f_lz);
-            const kd_lz: usize = @min(@min(@as(usize, f_lz.accept_cap), lazy_eff_drafts), max_tree_nodes - 1);
             trees[k_lz].tokens[0] = f_lz.tokens.slice()[0];
             for (0..lazy_eff_drafts) |tj| {
                 const tok_i32 = picks_ptr[k_lz * lazy_eff_drafts + tj];
                 if (tok_i32 < 0 or tok_i32 >= @as(i32, @intCast(m.config.vocab_size))) return error.MtpVerifyTokenOutOfRange;
                 trees[k_lz].tokens[1 + tj] = @intCast(tok_i32);
             }
-            var produced_n_lz: usize = 0;
-            for (0..kd_lz) |tj| {
-                produced_n_lz += 1;
-                if (std.mem.indexOfScalar(u32, stops_lz, trees[k_lz].tokens[1 + tj]) != null) break;
+            if (!lane_is_draft[k_lz]) {
+                orig_w[k_lz] = non_draft_orig_w[k_lz];
+            } else {
+                const stops_lz = stopTokensOf(f_lz);
+                const kd_lz: usize = @min(@min(@as(usize, f_lz.accept_cap), lazy_eff_drafts), max_tree_nodes - 1);
+                var produced_n_lz: usize = 0;
+                for (0..kd_lz) |tj| {
+                    produced_n_lz += 1;
+                    if (std.mem.indexOfScalar(u32, stops_lz, trees[k_lz].tokens[1 + tj]) != null) break;
+                }
+                orig_w[k_lz] = 1 + produced_n_lz;
             }
-            orig_w[k_lz] = 1 + produced_n_lz;
         }
     } else {
         try mlx.check(mlx.mlx_array_eval(argmax_all));
@@ -14936,6 +15124,7 @@ pub fn draftStepGroup(
         if (path_len != 1) all_root_accept = false;
     }
 
+    const uses_path_packs = fork_active and !all_lanes_seq_prefix;
     var gdn_bat_committed = false;
     if (use_bat_gdn_commit and have_bat_caps and (all_seq_prefix or fork_active) and n_lin > 0 and
         caps[0].gdn_root_ssms[0].ctx != null and
@@ -14949,8 +15138,8 @@ pub fn draftStepGroup(
             caches[0..n_lanes],
             base_cops,
             n_lanes,
-            if (fork_active) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
-            fork_active,
+            if (uses_path_packs) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+            uses_path_packs,
             all_full_accept,
             all_root_accept,
             caps[0].gdn_no_root,
@@ -14985,8 +15174,8 @@ pub fn draftStepGroup(
             trunk_slots[0..n_lanes],
             &caps[0],
             ple_persist_rows[0..n_lanes],
-            if (fork_active) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
-            fork_active,
+            if (uses_path_packs) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+            uses_path_packs,
             &eval_batch,
             m.s,
         )
@@ -15000,7 +15189,7 @@ pub fn draftStepGroup(
             caps[0..n_lanes],
             n_lanes,
             lane_path_lens_i32[0..n_lanes],
-            if (fork_active) lane_path_packs[0..n_lanes] else null,
+            if (uses_path_packs) lane_path_packs[0..n_lanes] else null,
             &eval_batch,
             m.s,
         )
@@ -15805,6 +15994,7 @@ const LazyGdnLayerHit = struct {
     prev_pg: Array = .{ .ctx = null },
     prev_conv_in: Array = .{ .ctx = null },
     prev_path_lens: Array = .{ .ctx = null },
+    uses_path_packs: bool = false,
 
     fn deinit(self: *LazyGdnLayerHit) void {
         cmm.freeArr(&self.prev_ssm_in);
@@ -16797,13 +16987,16 @@ fn tryMatchPersistGdn(
     model_ptr: usize,
     trunk_slots: []const *model_mod.SlotState,
     allow_q8: bool,
+    require_path_packs: bool,
     allow_path_packs: bool,
     out_rows: *[max_group_lanes]i32,
     out_cap: *usize,
     out_gen: *u64,
     out_is_sparse: *bool,
+    out_uses_path_packs: *bool,
 ) bool {
     if (!g_persist_gdn_active.load(.acquire)) return false;
+    if (require_path_packs and !allow_path_packs) return false;
     const n_lanes = trunk_slots.len;
     if (n_lanes < 2 or n_lanes > max_group_lanes) return false;
     _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
@@ -16826,7 +17019,7 @@ fn tryMatchPersistGdn(
         if (!sl.gdn_group_bound or sl.gdn_group_gen != g_persist_gdn.gen) return false;
         const sr: usize = sl.gdn_group_row;
         if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl) return false;
-        if (allow_path_packs and !g_persist_gdn.uses_path_packs) {
+        if (require_path_packs and !g_persist_gdn.uses_path_packs) {
             const pl_sr = g_persist_gdn.prev_path_lens_host[sr];
             if (pl_sr < 0 or pl_sr > 4) return false;
         }
@@ -16836,6 +17029,7 @@ fn tryMatchPersistGdn(
     out_cap.* = g_persist_gdn.cap;
     out_gen.* = g_persist_gdn.gen;
     out_is_sparse.* = !identity;
+    out_uses_path_packs.* = g_persist_gdn.uses_path_packs;
     return true;
 }
 
@@ -16844,7 +17038,8 @@ fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.S
     var dummy_cap: usize = 0;
     var dummy_gen: u64 = 0;
     var dummy_sparse: bool = false;
-    return tryMatchPersistGdn(model_ptr, trunk_slots, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse);
+    var dummy_uses_packs: bool = false;
+    return tryMatchPersistGdn(model_ptr, trunk_slots, true, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse, &dummy_uses_packs);
 }
 
 fn tryTakePersistGdnLayer(
@@ -16852,17 +17047,34 @@ fn tryTakePersistGdnLayer(
     gen: u64,
     gi: usize,
     layer_u32: u32,
-    want_path_packs: bool,
+    require_path_packs: bool,
+    allow_path_packs: bool,
 ) !?LazyGdnLayerHit {
     if (!g_persist_gdn_active.load(.acquire)) return null;
+    if (require_path_packs and !allow_path_packs) return null;
     _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
     defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
     if (!g_persist_gdn.active or g_persist_gdn.model_ptr != model_ptr or g_persist_gdn.gen != gen) return null;
-    if (!want_path_packs and g_persist_gdn.uses_path_packs) return null;
+    if (g_persist_gdn.uses_path_packs and !allow_path_packs) return null;
     const lp = g_persist_gdn.layers orelse return null;
     if (gi >= g_persist_gdn.n_lin or !lp[gi].valid or lp[gi].layer_u32 != layer_u32 or g_persist_gdn.prev_path_lens_arr.ctx == null) return null;
     var h_val: LazyGdnLayerHit = .{};
     errdefer h_val.deinit();
+    if (require_path_packs and !g_persist_gdn.uses_path_packs) {
+        var packed_host: [max_group_lanes]i32 = @splat(0);
+        for (0..g_persist_gdn.cap) |sr| {
+            if (g_persist_gdn.alive[sr]) {
+                const pl_sr = g_persist_gdn.prev_path_lens_host[sr];
+                if (pl_sr < 0 or pl_sr > 4) return null;
+                packed_host[sr] = packLinearPathLen(pl_sr);
+            }
+        }
+        h_val.prev_path_lens = mlx.mlx_array_new_data(&packed_host, &[_]c_int{@intCast(g_persist_gdn.cap)}, 1, .int32);
+        h_val.uses_path_packs = true;
+    } else {
+        h_val.prev_path_lens = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
+        h_val.uses_path_packs = g_persist_gdn.uses_path_packs;
+    }
     h_val.prev_ssm_in = try cmm.cloneArr(lp[gi].ssm_state);
     if (lp[gi].ssm_scale) |sc_arr| {
         h_val.prev_ssm_scale = try cmm.cloneArr(sc_arr);
@@ -16871,17 +17083,6 @@ fn tryTakePersistGdnLayer(
     h_val.prev_pv = try cmm.cloneArr(lp[gi].pv);
     h_val.prev_pg = try cmm.cloneArr(lp[gi].pg);
     h_val.prev_conv_in = try cmm.cloneArr(lp[gi].conv_in);
-    if (want_path_packs and !g_persist_gdn.uses_path_packs) {
-        var packed_host: [max_group_lanes]i32 = @splat(0);
-        for (0..g_persist_gdn.cap) |sr| {
-            if (g_persist_gdn.alive[sr]) {
-                packed_host[sr] = packLinearPathLen(g_persist_gdn.prev_path_lens_host[sr]);
-            }
-        }
-        h_val.prev_path_lens = mlx.mlx_array_new_data(&packed_host, &[_]c_int{@intCast(g_persist_gdn.cap)}, 1, .int32);
-    } else {
-        h_val.prev_path_lens = try cmm.cloneArr(g_persist_gdn.prev_path_lens_arr);
-    }
     return h_val;
 }
 
