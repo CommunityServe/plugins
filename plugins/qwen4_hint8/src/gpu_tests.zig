@@ -34081,3 +34081,295 @@ test "gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact" {
 
     std.debug.print("gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 26 pleDilatedConvAddTree and solo GPU PLE gather 0-ULP parity" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+
+    const readU16Bits = struct {
+        fn run(a: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var cont = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cont);
+            try mlx.check(mlx.mlx_contiguous(&cont, arr, false, s_gpu));
+            try mlx.check(mlx.mlx_array_eval(cont));
+            const n = mlx.mlx_array_size(cont);
+            const ptr = mlx.mlx_array_data_bfloat16(cont) orelse return error.MlxArrayDataNull;
+            const out_u = try a.alloc(u16, n);
+            @memcpy(out_u, ptr[0..n]);
+            return out_u;
+        }
+    }.run;
+
+    // Reference eager branching-tree PLE conv matching `mtp.pleVerifyLayer` (lines 6006-6076) verbatim.
+    const eagerBranchPleConv = struct {
+        fn run(
+            prev_opt: ?mlx.mlx_array,
+            gvn: mlx.mlx_array,
+            gv: mlx.mlx_array,
+            stream_in: mlx.mlx_array,
+            conv_w: mlx.mlx_array,
+            tap_slice: []const i32,
+            seq_len: c_int,
+            ch: c_int,
+            k_size: c_int,
+            state_len: c_int,
+            s_gpu: mlx.mlx_stream,
+        ) !mlx.mlx_array {
+            var prev_st = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(prev_st);
+            if (prev_opt) |po| {
+                try mlx.check(mlx.mlx_array_set(&prev_st, po));
+            } else {
+                try mlx.check(mlx.mlx_zeros(&prev_st, &[_]c_int{ 1, state_len, ch }, 3, .bfloat16, s_gpu));
+            }
+            const cat_parts = [_]mlx.mlx_array{ prev_st, gvn };
+            const cat_vec = mlx.mlx_vector_array_new_data(&cat_parts, 2);
+            defer _ = mlx.mlx_vector_array_free(cat_vec);
+            var conv_cat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(conv_cat);
+            try mlx.check(mlx.mlx_concatenate_axis(&conv_cat, cat_vec, 1, s_gpu));
+
+            var cc2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cc2);
+            try mlx.check(mlx.mlx_reshape(&cc2, conv_cat, &[_]c_int{ state_len + seq_len, ch }, 2, s_gpu));
+            const tap_a = mlx.mlx_array_new_data(tap_slice.ptr, &[_]c_int{@intCast(tap_slice.len)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(tap_a);
+            var gath = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(gath);
+            try mlx.check(mlx.mlx_take_axis(&gath, cc2, tap_a, 0, s_gpu));
+            var g3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g3);
+            try mlx.check(mlx.mlx_reshape(&g3, gath, &[_]c_int{ seq_len, k_size, ch }, 3, s_gpu));
+            var g3_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g3_f);
+            try mlx.check(mlx.mlx_astype(&g3_f, g3, .float32, s_gpu));
+
+            var w2 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w2);
+            try mlx.check(mlx.mlx_reshape(&w2, conv_w, &[_]c_int{ ch, k_size }, 2, s_gpu));
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose_axes(&wt, w2, &[_]c_int{ 1, 0 }, 2, s_gpu));
+            var wt3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt3);
+            try mlx.check(mlx.mlx_reshape(&wt3, wt, &[_]c_int{ 1, k_size, ch }, 3, s_gpu));
+            var wt3_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt3_f);
+            try mlx.check(mlx.mlx_astype(&wt3_f, wt3, .float32, s_gpu));
+
+            var prod = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(prod);
+            try mlx.check(mlx.mlx_multiply(&prod, g3_f, wt3_f, s_gpu));
+            var sum_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sum_f);
+            try mlx.check(mlx.mlx_sum_axis(&sum_f, prod, 1, false, s_gpu));
+            var sum3_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sum3_f);
+            try mlx.check(mlx.mlx_reshape(&sum3_f, sum_f, &[_]c_int{ 1, seq_len, ch }, 3, s_gpu));
+            var conv_bf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(conv_bf);
+            try mlx.check(mlx.mlx_astype(&conv_bf, sum3_f, .bfloat16, s_gpu));
+
+            const conv_act = try cmm.silu(conv_bf, s_gpu);
+            defer _ = mlx.mlx_array_free(conv_act);
+            var addend = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(addend);
+            try mlx.check(mlx.mlx_add(&addend, gv, conv_act, s_gpu));
+            var out_a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out_a);
+            try mlx.check(mlx.mlx_add(&out_a, stream_in, addend, s_gpu));
+            return out_a;
+        }
+    }.run;
+
+    const TopoCase = struct {
+        label: []const u8,
+        depths: []const c_int,
+        parents: []const i32,
+        c_tot: c_int,
+    };
+    const cases = [_]TopoCase{
+        .{
+            .label = "W=1 root",
+            .depths = &[_]c_int{0},
+            .parents = &[_]i32{-1},
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=4 3way-fork",
+            .depths = &[_]c_int{ 0, 1, 1, 1 },
+            .parents = &[_]i32{ -1, 0, 0, 0 },
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=4 depth2-fork",
+            .depths = &[_]c_int{ 0, 1, 2, 1 },
+            .parents = &[_]i32{ -1, 0, 1, 0 },
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=8 depth5-branch",
+            .depths = &[_]c_int{ 0, 1, 1, 2, 2, 3, 4, 5 },
+            .parents = &[_]i32{ -1, 0, 0, 1, 2, 3, 5, 6 },
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=12 depth7-branch",
+            .depths = &[_]c_int{ 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4 },
+            .parents = &[_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10 },
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=12 wide-fork",
+            .depths = &[_]c_int{ 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 5 },
+            .parents = &[_]i32{ -1, 0, 0, 0, 1, 1, 2, 3, 4, 6, 8, 10 },
+            .c_tot = 1024,
+        },
+        .{
+            .label = "W=12 depth7-branch C=8192",
+            .depths = &[_]c_int{ 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4 },
+            .parents = &[_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10 },
+            .c_tot = 8192,
+        },
+    };
+
+    const k_size: c_int = 4;
+    const dilation: c_int = 3;
+    const state_len: c_int = (k_size - 1) * dilation; // 9
+
+    for (cases, 0..) |tc, ci| {
+        const w_c: c_int = @intCast(tc.depths.len);
+        const ch = tc.c_tot;
+        const seed_base: u64 = 0x2600_0000 + @as(u64, ci) * 64;
+        const cw = try makeRandBf16(seed_base + 1, &[_]c_int{ ch, k_size, 1 }, 0.35, st);
+        defer _ = mlx.mlx_array_free(cw);
+        const prev_st = try makeRandBf16(seed_base + 2, &[_]c_int{ 1, state_len, ch }, 0.4, st);
+        defer _ = mlx.mlx_array_free(prev_st);
+        const gvn = try makeRandBf16(seed_base + 3, &[_]c_int{ 1, w_c, ch }, 0.4, st);
+        defer _ = mlx.mlx_array_free(gvn);
+        const gv = try makeRandBf16(seed_base + 4, &[_]c_int{ 1, w_c, ch }, 0.4, st);
+        defer _ = mlx.mlx_array_free(gv);
+        const stream_a = try makeRandBf16(seed_base + 5, &[_]c_int{ 1, w_c, ch }, 0.5, st);
+        defer _ = mlx.mlx_array_free(stream_a);
+
+        var tap_buf: [16 * 8]i32 = undefined;
+        const tap_n: usize = tc.depths.len * @as(usize, @intCast(k_size));
+        ple.fillPleTreeTapIdx(tc.depths, tc.parents, k_size, dilation, tap_buf[0..tap_n]);
+        const tap_arr = mlx.mlx_array_new_data(&tap_buf, &[_]c_int{ w_c, k_size }, 2, .int32);
+        defer _ = mlx.mlx_array_free(tap_arr);
+
+        for ([_]bool{ false, true }) |has_prev| {
+            const p_opt: ?mlx.mlx_array = if (has_prev) prev_st else null;
+            const ref_out = try eagerBranchPleConv(p_opt, gvn, gv, stream_a, cw, tap_buf[0..tap_n], w_c, ch, k_size, state_len, st);
+            defer _ = mlx.mlx_array_free(ref_out);
+            const got_out = try ple.pleDilatedConvAddTree(p_opt, gvn, gv, stream_a, cw, tap_arr, w_c, ch, k_size, dilation, st);
+            defer _ = mlx.mlx_array_free(got_out);
+
+            const ref_bits = try readU16Bits(alloc, ref_out, st);
+            defer alloc.free(ref_bits);
+            const got_bits = try readU16Bits(alloc, got_out, st);
+            defer alloc.free(got_bits);
+            try testing.expectEqualSlices(u16, ref_bits, got_bits);
+
+            // Verify 3x repeat determinism bit-for-bit.
+            for (0..3) |_| {
+                const rep_out = try ple.pleDilatedConvAddTree(p_opt, gvn, gv, stream_a, cw, tap_arr, w_c, ch, k_size, dilation, st);
+                defer _ = mlx.mlx_array_free(rep_out);
+                const rep_bits = try readU16Bits(alloc, rep_out, st);
+                defer alloc.free(rep_bits);
+                try testing.expectEqualSlices(u16, got_bits, rep_bits);
+            }
+            std.debug.print(
+                "  [wave26 pleDilatedConvAddTree {s} has_prev={}] elems={d} 0-ULP + 3x-det=OK\n",
+                .{ tc.label, has_prev, ref_bits.len },
+            );
+        }
+    }
+
+    // Verify ONE PrecompiledGraph containing `pleDilatedConvAddTree` replays TWO different W=12 branching
+    // tree topologies via runtime `tap_idx` with 0-ULP bit-for-bit parity against eager!
+    if (precompiled_graph.isAvailable()) {
+        const w_pg: c_int = 12;
+        const ch_pg: c_int = 1024;
+        const cw_pg = try makeRandBf16(0x26A0_0001, &[_]c_int{ ch_pg, k_size, 1 }, 0.35, st);
+        defer _ = mlx.mlx_array_free(cw_pg);
+        const prev_pg = try makeRandBf16(0x26A0_0002, &[_]c_int{ 1, state_len, ch_pg }, 0.4, st);
+        defer _ = mlx.mlx_array_free(prev_pg);
+        const gvn_pg = try makeRandBf16(0x26A0_0003, &[_]c_int{ 1, w_pg, ch_pg }, 0.4, st);
+        defer _ = mlx.mlx_array_free(gvn_pg);
+        const gv_pg = try makeRandBf16(0x26A0_0004, &[_]c_int{ 1, w_pg, ch_pg }, 0.4, st);
+        defer _ = mlx.mlx_array_free(gv_pg);
+        const str_pg = try makeRandBf16(0x26A0_0005, &[_]c_int{ 1, w_pg, ch_pg }, 0.5, st);
+        defer _ = mlx.mlx_array_free(str_pg);
+
+        var tap_a: [12 * 4]i32 = undefined;
+        ple.fillPleTreeTapIdx(cases[4].depths, cases[4].parents, k_size, dilation, &tap_a);
+        const tap_a_arr = mlx.mlx_array_new_data(&tap_a, &[_]c_int{ w_pg, k_size }, 2, .int32);
+        defer _ = mlx.mlx_array_free(tap_a_arr);
+
+        var tap_b: [12 * 4]i32 = undefined;
+        ple.fillPleTreeTapIdx(cases[5].depths, cases[5].parents, k_size, dilation, &tap_b);
+        const tap_b_arr = mlx.mlx_array_new_data(&tap_b, &[_]c_int{ w_pg, k_size }, 2, .int32);
+        defer _ = mlx.mlx_array_free(tap_b_arr);
+
+        const PgCtx = struct {
+            conv_w: mlx.mlx_array,
+            s_gpu: mlx.mlx_stream,
+        };
+        var pg_ctx: PgCtx = .{ .conv_w = cw_pg, .s_gpu = st };
+        const buildPg = struct {
+            fn build(ctx: *PgCtx, ins: []const mlx.mlx_array) anyerror![]mlx.mlx_array {
+                const res = try ple.pleDilatedConvAddTree(
+                    ins[0],
+                    ins[1],
+                    ins[2],
+                    ins[3],
+                    ctx.conv_w,
+                    ins[4],
+                    12,
+                    1024,
+                    4,
+                    3,
+                    ctx.s_gpu,
+                );
+                const slice = try std.heap.c_allocator.alloc(mlx.mlx_array, 1);
+                slice[0] = res;
+                return slice;
+            }
+        }.build;
+
+        const sample_ins_a = [_]mlx.mlx_array{ prev_pg, gvn_pg, gv_pg, str_pg, tap_a_arr };
+        var pg = try precompiled_graph.compile(PgCtx, &pg_ctx, buildPg, &sample_ins_a, st, 0);
+        defer pg.deinit();
+
+        const sample_ins_b = [_]mlx.mlx_array{ prev_pg, gvn_pg, gv_pg, str_pg, tap_b_arr };
+        const topo_runs = [_]struct {
+            name: []const u8,
+            ins: [5]mlx.mlx_array,
+            taps: []const i32,
+        }{
+            .{ .name = "TopoA(depth7)", .ins = sample_ins_a, .taps = &tap_a },
+            .{ .name = "TopoB(wide-fork)", .ins = sample_ins_b, .taps = &tap_b },
+        };
+        for (topo_runs) |tr| {
+            var out_buf: [precompiled_graph.max_seg_outputs]mlx.mlx_array = @splat(.{ .ctx = null });
+            const n_out = try pg.runIntoBuf(&tr.ins, &out_buf, true);
+            defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+            try testing.expectEqual(@as(usize, 1), n_out);
+
+            const ref_pg = try eagerBranchPleConv(prev_pg, gvn_pg, gv_pg, str_pg, cw_pg, tr.taps, w_pg, ch_pg, k_size, dilation * (k_size - 1), st);
+            defer _ = mlx.mlx_array_free(ref_pg);
+            const ref_pg_bits = try readU16Bits(alloc, ref_pg, st);
+            defer alloc.free(ref_pg_bits);
+            const got_pg_bits = try readU16Bits(alloc, out_buf[0], st);
+            defer alloc.free(got_pg_bits);
+            try testing.expectEqualSlices(u16, ref_pg_bits, got_pg_bits);
+            std.debug.print("  [wave26 PG shared-graph replay {s} W=12] 0-ULP=OK\n", .{tr.name});
+        }
+    }
+
+    // Verify `gatherBatchGpu(lanes.len=1)` 0-ULP parity across all 3 formats & branching trees.
+    try ple.runWave26SoloPleGpuGatherParity(st);
+    std.debug.print("gpu-q4h8: Wave 26 pleDilatedConvAddTree & solo GPU PLE gather 0-ULP parity -> PASS\n", .{});
+}

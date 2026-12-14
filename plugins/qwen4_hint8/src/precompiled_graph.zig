@@ -10,6 +10,7 @@
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=1`: enable DFlash2 draft model precompiled graphs (`B=1` & `B=64`, default OFF).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY=0|1`: enable coalesced-CB lazy replay (`mlx_precompiled_graph_run_lazy`, default ON whenever exported).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_HYBRID_KICK=1`: run Segment 0 eagerly via `runIntoBuf(..., true)` to wake GPU early while keeping Segments 1..N coalesced via `runLazyIntoBuf` (default OFF).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BRANCH_TREE=1`: allow solo `B=1` branching-tree verify (`!is_linear` with PLE) to execute inside `PrecompiledGraph` via `pleDilatedConvAddTree` (default OFF).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
@@ -88,6 +89,7 @@ var g_batch_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=
 var g_df2_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_lazy_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_hybrid_kick_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_branch_tree_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
 var g_batch_min_hits_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 1..4096 (default 6)
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -199,6 +201,23 @@ pub fn isHybridKickEnabled() bool {
 /// Returns the previous cached state for `defer _ = setHybridKickOverrideForTest(prev);`.
 pub fn setHybridKickOverrideForTest(val: u8) u8 {
     return g_hybrid_kick_flag.swap(val, .monotonic);
+}
+
+pub fn isBranchTreeEnabled() bool {
+    const cached = g_branch_tree_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BRANCH_TREE")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_branch_tree_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isBranchTreeEnabled()` for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setBranchTreeOverrideForTest(prev);`.
+pub fn setBranchTreeOverrideForTest(val: u8) u8 {
+    return g_branch_tree_flag.swap(val, .monotonic);
 }
 
 pub fn earlyKickOps() c_int {
@@ -1376,4 +1395,17 @@ test "qwen4_hint8: precompiled_graph isHybridKickEnabled defaults OFF and honors
     try testing.expect(isHybridKickEnabled());
     _ = setHybridKickOverrideForTest(1);
     try testing.expect(!isHybridKickEnabled());
+}
+
+test "qwen4_hint8: precompiled_graph isBranchTreeEnabled defaults OFF and honors test override" {
+    const testing = std.testing;
+    const prev = setBranchTreeOverrideForTest(0);
+    defer _ = setBranchTreeOverrideForTest(prev);
+    if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BRANCH_TREE") == null) {
+        try testing.expect(!isBranchTreeEnabled());
+    }
+    _ = setBranchTreeOverrideForTest(2);
+    try testing.expect(isBranchTreeEnabled());
+    _ = setBranchTreeOverrideForTest(1);
+    try testing.expect(!isBranchTreeEnabled());
 }

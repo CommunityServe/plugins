@@ -253,6 +253,8 @@ var g_tree_verify_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(de
 var g_gdn_state_fast_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_gdn_skip_slice_eval_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_defer_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, else mode + 1 (1=off, 2=dflash-only, 3=skip-all)
+var g_solo_eager_trunk_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_solo_splash_adapt_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_async_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_df2_fused_solo_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_df2_fused_solo_logged: std.atomic.Value(bool) = .init(false);
@@ -631,6 +633,43 @@ fn dflash2DeferCommitMode() u8 {
     } else 0;
     g_df2_defer_commit_flag.store(mode + 1, .monotonic);
     return mode;
+}
+
+/// Opt-in solo `B=1` eager trunk commit under `DEFER_COMMIT=1/2` (`MLX_SERVE_QWEN4_SOLO_EAGER_TRUNK_COMMIT=1`,
+/// default OFF). When solo DFlash2 overlap (`!inMultiStreamGroup() and open.df2_padded`) is active,
+/// submits Round N trunk commits `.now` behind DFlash2 on `m.s` instead of deferring to `.next_verify`.
+pub fn soloEagerTrunkCommitEnabled() bool {
+    const cached = g_solo_eager_trunk_commit_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_EAGER_TRUNK_COMMIT")) |v|
+        precompiled_graph.parseBoolEnv(std.mem.span(v))
+    else
+        false;
+    g_solo_eager_trunk_commit_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `soloEagerTrunkCommitEnabled()` (`0`=unset, `1`=off, `2`=on); returns previous mode.
+pub fn setSoloEagerTrunkCommitOverrideForTest(val: u8) u8 {
+    return g_solo_eager_trunk_commit_flag.swap(val, .monotonic);
+}
+
+/// Opt-in solo `B=1` Splash budget observation (`MLX_SERVE_QWEN4_SOLO_SPLASH_ADAPT=1`, default OFF).
+/// Records verified DFlash2 tree outcomes into `dflash2.observeSoloSplashOutcomeGlobal` with zero extra GPU syncs.
+pub fn soloSplashAdaptEnabled() bool {
+    const cached = g_solo_splash_adapt_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_SPLASH_ADAPT")) |v|
+        precompiled_graph.parseBoolEnv(std.mem.span(v))
+    else
+        false;
+    g_solo_splash_adapt_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `soloSplashAdaptEnabled()` (`0`=unset, `1`=off, `2`=on); returns previous mode.
+pub fn setSoloSplashAdaptOverrideForTest(val: u8) u8 {
+    return g_solo_splash_adapt_flag.swap(val, .monotonic);
 }
 
 fn df2AsyncCtxEnabled() bool {
@@ -2756,6 +2795,9 @@ pub const OpenRound = struct {
     /// The ring holds this round's padded context rows (`draft_overlap.dispatch`): the commit advances it by the
     /// accepted count instead of appending.
     df2_padded: bool = false,
+    /// Per-node raw drafter edge probabilities from `Dflash2State.TreeResult` (used by `MLX_SERVE_QWEN4_SOLO_SPLASH_ADAPT=1`).
+    df2_raw_probs: [max_tree_nodes]f32 = @splat(0.0),
+    df2_has_raw_probs: bool = false,
 
     pub fn effectiveTreeLen(self: *const OpenRound) usize {
         return if (self.orig_tree_len > 0 and self.orig_tree_len <= self.tree.len) self.orig_tree_len else self.tree.len;
@@ -5929,6 +5971,81 @@ fn pleVerifyLinearFusedFromInputs(
     return out;
 }
 
+/// Solo `B=1` PLE embedding gather: uses 1-lane zero-copy GPU `ple.gatherBatchGpu` when
+/// `MLX_SERVE_QWEN4_PLE_GPU_SOLO=1` is enabled and available (0-ULP identical), else CPU `ple.gatherEmbeddingTree`.
+fn gatherSoloPleEmb(
+    allocator: std.mem.Allocator,
+    hash: *const ple_table.NgramHash,
+    table: *const ple_table.EmbeddedBf16Table,
+    state: *const ple.PleSlotState,
+    ids: []const u32,
+    parents: []const i32,
+    seq_len: c_int,
+    s: Stream,
+) !Array {
+    if (ple.pleGpuSoloEnabled()) {
+        const lane = [_]ple.TreeGatherLane{ple.treeGatherLaneOf(state, ids, parents)};
+        if (try ple.gatherBatchGpu(allocator, hash, table, &lane, s)) |gpu_emb| {
+            return gpu_emb;
+        }
+    }
+    return try ple.gatherEmbeddingTree(allocator, hash, table, state, ids, parents, seq_len);
+}
+
+/// Pure-GPU branching-tree fused PLE verify step taking explicit `(pre_emb, prev_conv_opt, tap_idx)` graph inputs.
+/// 0-ULP bit-for-bit identical to eager branching-tree `pleVerifyLayer`.
+fn pleVerifyTreeFusedFromInputs(
+    c: *const cfg_mod.Config,
+    pw: *const ple.PleWeights,
+    prev_conv_opt: ?Array,
+    pre_emb: Array,
+    tap_idx: Array,
+    stream: Array,
+    batch: c_int,
+    seq_len: c_int,
+    s: Stream,
+    conv_cat_out: *Array,
+) !Array {
+    const hc_cnt: c_int = @intCast(c.hc_count);
+    const hidden: c_int = @intCast(c.hidden_size);
+    var emb_cache: h8l.ActCache = .{};
+    defer emb_cache.deinit();
+
+    var stream_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stream_c);
+    try mlx.check(mlx.mlx_contiguous(&stream_c, stream, true, s));
+
+    var gn = if (pw.joined_kv) |*jkv| blk_j: {
+        const j_out = try h8l.matmul(pre_emb, jkv, &emb_cache, s);
+        defer _ = mlx.mlx_array_free(j_out);
+        break :blk_j try tnx.qwen4.ple.pleGateNormJoined(j_out, stream_c, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
+    } else blk_sep: {
+        const kr = try h8l.matmul(pre_emb, &pw.key_proj, &emb_cache, s);
+        defer _ = mlx.mlx_array_free(kr);
+        const val = try h8l.matmul(pre_emb, &pw.value_proj, &emb_cache, s);
+        defer _ = mlx.mlx_array_free(val);
+        break :blk_sep try tnx.qwen4.ple.pleGateNorm(kr, val, stream_c, pw.norm_key, pw.norm_query, pw.norm_conv, hc_cnt, hidden, batch, seq_len, c.rms_norm_eps, s);
+    };
+    defer gn.deinit();
+
+    const k_size: c_int = @intCast(c.ple_conv_kernel);
+    const dilation: c_int = @intCast(c.ngram_size);
+    const state_len: c_int = (k_size - 1) * dilation;
+    var prev_state = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prev_state);
+    if (prev_conv_opt) |pc| {
+        try mlx.check(mlx.mlx_array_set(&prev_state, pc));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&prev_state, &[_]c_int{ batch, state_len, hc_cnt * hidden }, 3, .bfloat16, s));
+    }
+    const conv_cat = try concatSeq(prev_state, gn.gvn, 1, s);
+    errdefer _ = mlx.mlx_array_free(conv_cat);
+
+    const out = try ple.pleDilatedConvAddTree(prev_conv_opt, gn.gvn, gn.gv, stream_c, pw.conv_w, tap_idx, seq_len, hc_cnt * hidden, k_size, dilation, s);
+    conv_cat_out.* = conv_cat;
+    return out;
+}
+
 fn pleVerifyLayer(
     allocator: std.mem.Allocator,
     c: *const cfg_mod.Config,
@@ -5949,7 +6066,7 @@ fn pleVerifyLayer(
     const hidden: c_int = @intCast(c.hidden_size);
 
     var owned_emb: Array = if (pre_emb_opt == null)
-        try ple.gatherEmbeddingTree(allocator, hash, table, state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len)
+        try gatherSoloPleEmb(allocator, hash, table, state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len, s)
     else
         .{ .ctx = null };
     defer cmm.freeArr(&owned_emb);
@@ -7099,6 +7216,7 @@ fn soloAttnPostQsaOproj(
 }
 
 var g_solo_pg_engaged_logged: std.atomic.Value(bool) = .init(false);
+var g_solo_pg_branch_engaged_logged: std.atomic.Value(bool) = .init(false);
 var g_solo_pg_fallback_logged: std.atomic.Value(bool) = .init(false);
 var g_solo_pg_ustats_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 
@@ -7273,11 +7391,16 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
 
     var pre_ple_emb: Array = .{ .ctx = null };
     var prev_ple_conv_opt: ?Array = null;
+    var ple_tap_idx_opt: ?Array = null;
     if (ctx.seg_has_ple) {
         pre_ple_emb = inputs[in_pos];
         in_pos += 1;
         if (ctx.has_prev_ple) {
             prev_ple_conv_opt = inputs[in_pos];
+            in_pos += 1;
+        }
+        if (!ctx.is_linear) {
+            ple_tap_idx_opt = inputs[in_pos];
             in_pos += 1;
         }
     }
@@ -7348,7 +7471,10 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
             try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
             var ple_cat: Array = .{ .ctx = null };
             errdefer cmm.freeArr(&ple_cat);
-            const next_h_ple = try pleVerifyLinearFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, h, batch, seq_len, s, &ple_cat);
+            const next_h_ple = if (ctx.is_linear)
+                try pleVerifyLinearFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, h, batch, seq_len, s, &ple_cat)
+            else
+                try pleVerifyTreeFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, ple_tap_idx_opt.?, h, batch, seq_len, s, &ple_cat);
             cmm.freeArr(&h);
             h = next_h_ple;
             if (ple_cat.ctx != null) {
@@ -7486,7 +7612,10 @@ fn buildSoloSegOutputs(ctx: *SoloSegBuildCtx, inputs: []const Array) anyerror![]
             try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
             var ple_cat_e: Array = .{ .ctx = null };
             errdefer cmm.freeArr(&ple_cat_e);
-            const next_h_pe = try pleVerifyLinearFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, h, batch, seq_len, s, &ple_cat_e);
+            const next_h_pe = if (ctx.is_linear)
+                try pleVerifyLinearFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, h, batch, seq_len, s, &ple_cat_e)
+            else
+                try pleVerifyTreeFusedFromInputs(c, pw, prev_ple_conv_opt, pre_ple_emb, ple_tap_idx_opt.?, h, batch, seq_len, s, &ple_cat_e);
             cmm.freeArr(&h);
             h = next_h_pe;
             if (ple_cat_e.ctx != null) {
@@ -7642,7 +7771,8 @@ fn tryTrunkVerifyForwardPrecompiled(
     const hc_cnt: c_int = @intCast(c.hc_count);
     const hidden: c_int = @intCast(c.hidden_size);
     if (has_ple) {
-        if (!is_linear or !ple.pleFusedEnabled()) return false;
+        if (!ple.pleFusedEnabled()) return false;
+        if (!is_linear and !precompiled_graph.isBranchTreeEnabled()) return false;
         if (@rem(hidden, 256) != 0 or hidden < 256 or hidden > 4096 or hc_cnt < 1 or hc_cnt > 8) return false;
         if (c.ple_conv_kernel < 1 or c.ple_conv_kernel > 8) return false;
     }
@@ -7727,6 +7857,18 @@ fn tryTrunkVerifyForwardPrecompiled(
     defer cmm.freeArr(&cur_attn_out);
     var prev_attn_layout: u8 = 0;
 
+    var ple_tap_idx_arr: Array = .{ .ctx = null };
+    defer cmm.freeArr(&ple_tap_idx_arr);
+    if (has_ple and !is_linear) {
+        const k_size_p: c_int = @intCast(c.ple_conv_kernel);
+        const dilation_p: c_int = @intCast(c.ngram_size);
+        const ku_p: usize = @intCast(k_size_p);
+        var tap_buf: [max_tree_nodes * 8]i32 = undefined;
+        std.debug.assert(ku_p <= 8 and tree.len <= max_tree_nodes);
+        ple.fillPleTreeTapIdx(tree.depths[0..tree.len], tree.parents[0..tree.len], k_size_p, dilation_p, tap_buf[0 .. tree.len * ku_p]);
+        ple_tap_idx_arr = mlx.mlx_array_new_data(&tap_buf, &[_]c_int{ seq_len, k_size_p }, 2, .int32);
+    }
+
     var gi_base: usize = 0;
     for (0..n_full + 1) |seg_idx| {
         const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
@@ -7755,7 +7897,7 @@ fn tryTrunkVerifyForwardPrecompiled(
                 }
                 break :blk_pt lazy_toks_buf[0..tree.len];
             } else tree.tokens[0..tree.len];
-            pre_ple_emb.* = try ple.gatherEmbeddingTree(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len);
+            pre_ple_emb.* = try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len, s);
         }
         const has_prev_ple = seg_has_ple and trunk_slot.ple_state.conv_state.ctx != null;
 
@@ -7848,6 +7990,10 @@ fn tryTrunkVerifyForwardPrecompiled(
             n_in += 1;
             if (has_prev_ple) {
                 inputs[n_in] = trunk_slot.ple_state.conv_state;
+                n_in += 1;
+            }
+            if (!is_linear) {
+                inputs[n_in] = ple_tap_idx_arr;
                 n_in += 1;
             }
         }
@@ -8023,6 +8169,11 @@ fn tryTrunkVerifyForwardPrecompiled(
         if (!g_solo_pg_engaged_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, hybrid_kick={}, early_kick={d})\n", .{
                 n_full + 1, seq_len, lazy_mode, hybrid_kick, early_kick_ops,
+            });
+        }
+        if (!is_linear and has_ple and !g_solo_pg_branch_engaged_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged PrecompiledGraph branching-tree solo verify with pleDilatedConvAddTree (segments={d}, W={d}, lazy={})\n", .{
+                n_full + 1, seq_len, lazy_mode,
             });
         }
 
@@ -8463,7 +8614,7 @@ pub fn trunkVerifyForward(
         }
     }
     var pre_ple_emb: Array = if (has_ple and m.layers.len > 0 and m.layers[0].ple != null and ids_override_opt == null)
-        try ple.gatherEmbeddingTree(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len)
+        try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, tree.tokens[0..tree.len], tree.parents[0..tree.len], seq_len, s)
     else
         .{ .ctx = null };
     defer cmm.freeArr(&pre_ple_emb);
@@ -8581,7 +8732,7 @@ pub fn trunkVerifyForward(
                     }
                     break :blk_pt lazy_toks_buf[0..tree.len];
                 } else tree.tokens[0..tree.len];
-                pre_ple_emb = try ple.gatherEmbeddingTree(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len);
+                pre_ple_emb = try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len, s);
             }
             const pre_ple_opt: ?Array = if (pre_ple_emb.ctx != null) pre_ple_emb else null;
             try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
@@ -8770,7 +8921,7 @@ pub fn trunkVerifyForward(
                 }
                 break :blk_pt0 lazy_toks_buf[0..tree.len];
             } else tree.tokens[0..tree.len];
-            pre_ple_emb = try ple.gatherEmbeddingTree(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len);
+            pre_ple_emb = try gatherSoloPleEmb(m.allocator, &m.ple_hash, &m.ple_table, &trunk_slot.ple_state, ple_toks, tree.parents[0..tree.len], seq_len, s);
             if (bp_on) bp_ple_ns += mtpProfNowNs() - bp_ple_next_0;
         }
     }
@@ -9300,6 +9451,8 @@ fn openRound(
     var df2_tree_round = false;
     var df2_max_d: usize = 0;
     var df2_tree_w: usize = 0;
+    var df2_raw_probs: [max_tree_nodes]f32 = @splat(0.0);
+    var df2_has_raw_probs = false;
     if (mw) |mwp| {
         if (m.dflash2 == null) try flushPendingObserve(m, mwp, mtp_slot);
     }
@@ -9399,6 +9552,10 @@ fn openRound(
             @memcpy(tree.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
             @memcpy(tree.parents[0..t_res.len], t_res.parents[0..t_res.len]);
             @memcpy(tree.is_stop[0..t_res.len], t_res.is_stop[0..t_res.len]);
+            if (t_res.raw_probs[0] > 0.0) {
+                @memcpy(df2_raw_probs[0..t_res.len], t_res.raw_probs[0..t_res.len]);
+                df2_has_raw_probs = true;
+            }
             tree.finalize();
             if (test_tree_sink) |sink| sink.* = tree;
             if (is_detail_round) detail_stats.draft_steps = @intCast(tree.len -| 1);
@@ -9715,6 +9872,8 @@ fn openRound(
         .df2_tree_round = df2_tree_round,
         .df2_max_d = df2_max_d,
         .df2_tree_w = df2_tree_w,
+        .df2_raw_probs = df2_raw_probs,
+        .df2_has_raw_probs = df2_has_raw_probs,
     };
 }
 
@@ -9867,7 +10026,8 @@ fn commitRoundWithEvalBatchOpts5(
     const alloc_w = m.allocator;
     const batch_items: ?*std.ArrayList(Array) = if (eval_batch_opt) |eb| &eb.items else null;
     const df2_defer: u8 = if (m.dflash2 != null) dflash2DeferCommitMode() else 0;
-    const trunk_when: round_writes.When = if (df2_defer == 0) .now else .next_verify;
+    const solo_eager_trunk = soloEagerTrunkCommitEnabled() and !cmm.inMultiStreamGroup() and open.df2_padded;
+    const trunk_when: round_writes.When = if (df2_defer == 0 or solo_eager_trunk) .now else .next_verify;
 
     const pushOwned = struct {
         fn add(alloc: std.mem.Allocator, stk: *[128]Array, cnt: *usize, hp: *std.ArrayList(Array), a: Array) !void {
@@ -10618,7 +10778,8 @@ pub fn draftStep(
     }
     const prof_on = profEnabled();
     const adapt_on = adaptiveEnabled();
-    const t0: u64 = if (prof_on or adapt_on) mtpProfNowNs() else 0;
+    const splash_adapt_on = soloSplashAdaptEnabled();
+    const t0: u64 = if (prof_on or adapt_on or splash_adapt_on) mtpProfNowNs() else 0;
     if (mtp_slot.open_verify) |*prev| {
         prev.deinit();
         mtp_slot.open_verify = null;
@@ -10709,7 +10870,32 @@ pub fn draftStep(
             queued = null;
         }
     }
-    const t3: u64 = if (prof_on or adapt_on) mtpProfNowNs() else 0;
+    const t3: u64 = if (prof_on or adapt_on or splash_adapt_on) mtpProfNowNs() else 0;
+
+    if (splash_adapt_on and open.df2_tree_round and open.df2_has_raw_probs and open.tree.len > 1) {
+        var obs_probs: [max_tree_nodes]f32 = @splat(0.0);
+        var obs_len: usize = 0;
+        for (1..path_len) |p_step| {
+            const node_u: usize = @intCast(path[p_step]);
+            obs_probs[obs_len] = open.df2_raw_probs[node_u];
+            obs_len += 1;
+        }
+        const last_node: i32 = path[path_len - 1];
+        for (1..open.tree.len) |n_idx| {
+            if (open.tree.parents[n_idx] == last_node) {
+                obs_probs[obs_len] = open.df2_raw_probs[n_idx];
+                obs_len += 1;
+                break;
+            }
+        }
+        const splash_ms: f32 = @floatCast(@as(f64, @floatFromInt(t3 - t0)) / 1e6);
+        const phys_w: u8 = @intCast(@min(open.tree.len, 255));
+        if (mtp_slot.dflash2_state) |*ds_sp| {
+            ds_sp.observeSoloSplashOutcome(obs_probs[0..obs_len], accepted, splash_ms, phys_w, false);
+        } else {
+            dflash2_mod.observeSoloSplashOutcomeGlobal(obs_probs[0..obs_len], accepted, splash_ms, phys_w, false, false);
+        }
+    }
 
     if (adapt_on and open.tree.len > 1) {
         const drafted: u32 = @intCast(open.tree.len - 1);
@@ -27785,4 +27971,30 @@ test "gpu-q4h8: a prefill after decode-width appends selects the same blocks as 
     try expectSameValues(qe[0], ql_[0], s);
     try expectSameValues(qe[1], ql_[1], s);
     try std.testing.expectEqual(@as(c_int, @intCast(n_blocks + 6)), lazy.pooledCount());
+}
+
+test "mtp: Wave 26 opt-in env flags default OFF and honor test overrides" {
+    const testing = std.testing;
+    {
+        const prev = setSoloEagerTrunkCommitOverrideForTest(0);
+        defer _ = setSoloEagerTrunkCommitOverrideForTest(prev);
+        if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_EAGER_TRUNK_COMMIT") == null) {
+            try testing.expect(!soloEagerTrunkCommitEnabled());
+        }
+        _ = setSoloEagerTrunkCommitOverrideForTest(2);
+        try testing.expect(soloEagerTrunkCommitEnabled());
+        _ = setSoloEagerTrunkCommitOverrideForTest(1);
+        try testing.expect(!soloEagerTrunkCommitEnabled());
+    }
+    {
+        const prev = setSoloSplashAdaptOverrideForTest(0);
+        defer _ = setSoloSplashAdaptOverrideForTest(prev);
+        if (std.c.getenv("MLX_SERVE_QWEN4_SOLO_SPLASH_ADAPT") == null) {
+            try testing.expect(!soloSplashAdaptEnabled());
+        }
+        _ = setSoloSplashAdaptOverrideForTest(2);
+        try testing.expect(soloSplashAdaptEnabled());
+        _ = setSoloSplashAdaptOverrideForTest(1);
+        try testing.expect(!soloSplashAdaptEnabled());
+    }
 }
