@@ -2,7 +2,7 @@
     .name = .inkling2_fast,
     .version = "0.1.0",
     .fingerprint = 0x733c43d9c4f0b937,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         // TurboNAX (davidtai/turbonax), branch inkling2-accel: the fast paths' kernels (src/inkling2/), the pin

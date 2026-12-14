@@ -2,7 +2,7 @@
     .name = .turboexl3_ling,
     .version = "0.0.0",
     .fingerprint = 0x6622aae1486afd87,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         // turboexl3 (davidtai/turboexl3): the EXL3 kernels and its plugin-kit launcher, with Ling-3.1-flash's kernels

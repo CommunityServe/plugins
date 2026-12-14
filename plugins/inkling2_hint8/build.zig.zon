@@ -2,7 +2,7 @@
     .name = .inkling2_hint8,
     .version = "0.2.0",
     .fingerprint = 0x6b06a78d4a7b2c19,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{

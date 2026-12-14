@@ -2,12 +2,12 @@
     .name = .qwen4_hint8,
     .version = "0.1.0",
     .fingerprint = 0xfcab897c0aa673e7,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/6e7891b791d483bface668a72b38bd5ee375629c.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxPPPgwDACAyvmrNaJvHRVPejzL_n79x0gS2zaF04",
+            .url = "https://github.com/davidtai/turbonax/archive/aa0091957f28c48d1923234ad29e6eeda053dca2.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxPPPgwBkJTMsYrYz9FuzG9CXeSDuQiNFuXydpyeL",
             .lazy = true,
         },
     },
