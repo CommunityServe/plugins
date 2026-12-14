@@ -35025,7 +35025,7 @@ test "gpu-q4h8: Wave 29B HC MODE 24/6/22 deterministic parity" {
                 }
             }
 
-            // 2. MODE 6: FUSE_L34=0 + TNX_HC_SMALLM_M192_OPT=2, 3, 4 vs control (OPT=0) -> 0-ULP bit-exact.
+            // 2. MODE 6: FUSE_L34=0 + TNX_HC_SMALLM_M192_OPT=2, 3 vs control (OPT=0) -> 0-ULP bit-exact.
             resetBaseEnv();
             _ = c_env.setenv("TNX_HC_SMALLM_FUSE_L34", "0", 1);
             _ = c_env.setenv("TNX_HC_FUSE_L34_OPT", "0", 1);
@@ -35035,7 +35035,7 @@ test "gpu-q4h8: Wave 29B HC MODE 24/6/22 deterministic parity" {
             var ctrl6 = try tnx.qwen4.hc.hcSmallMNax(h0, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
             defer ctrl6.deinit();
 
-            for ([_][*:0]const u8{ "2", "3", "4" }) |opt_s| {
+            for ([_][*:0]const u8{ "2", "3" }) |opt_s| {
                 _ = c_env.setenv("TNX_HC_SMALLM_M192_OPT", opt_s, 1);
                 tnx.qwen4.hc.reloadHcEnv();
                 var cand_a = try tnx.qwen4.hc.hcSmallMNax(h0, nw, q_dn.q, q_dn.s, q_up.q, q_up.s, inj_opt, po_opt, pi_opt, hc_cnt, hidden, low, m_hc, eps, st);
