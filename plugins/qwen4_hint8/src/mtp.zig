@@ -379,10 +379,7 @@ pub fn setGroupPersistGdnOverrideForTest(val: u8) u8 {
 /// Kept distinct from solo `precompiled_graph.isEnabled()` so in-place GDN SSM mutation never collides
 /// with batched PrecompiledGraph capture even when solo `PRECOMPILED_GRAPH` is OFF.
 fn batchPrecompiledGraphEnabled() bool {
-    if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |raw| {
-        return precompiled_graph.parseBoolEnv(std.mem.span(raw));
-    }
-    return false;
+    return precompiled_graph.isBatchEnabled();
 }
 
 pub fn groupPersistPleEnabled() bool {
@@ -12768,6 +12765,9 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 };
                 seg_lin_hits[j] = ph;
                 const lh = &seg_lin_hits[j];
+                if (lh.prev_ssm_sync.ctx != null and !arrayIsAvail(lh.prev_ssm_sync)) {
+                    try mlx.check(mlx.mlx_array_eval(lh.prev_ssm_sync));
+                }
                 if (lh.prev_ssm_in.ctx == null or lh.prev_pk.ctx == null or lh.prev_pv.ctx == null or
                     lh.prev_pg.ctx == null or lh.prev_conv_in.ctx == null or lh.prev_path_lens.ctx == null)
                 {
