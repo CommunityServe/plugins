@@ -1,12 +1,14 @@
 //! Dynamic MLX Metal Precompiled Graph (`mlx_precompiled_graph*`) integration for qwen4_hint8.
 //!
-//! Resolves the 6 `mlx_precompiled_graph*` C ABI symbols at runtime via `dlsym` so the plugin
-//! keeps zero ABI breakage on older `mlx-serve` hosts that do not yet export them.
+//! Resolves the 6 base `mlx_precompiled_graph*` C ABI symbols (plus optional 7th
+//! `mlx_precompiled_graph_run_lazy`) at runtime via `dlsym` so the plugin keeps zero ABI
+//! breakage on older `mlx-serve` hosts that do not yet export them.
 //!
-//! Environment controls (all default OFF):
-//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs (solo B=1).
-//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH=1`: enable inter-QSA segment precompiled graphs (batched B>=2).
-//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=1`: enable DFlash2 draft model precompiled graphs (`B=1` & `B=64`).
+//! Environment controls:
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs (solo B=1, default OFF).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH=1`: enable inter-QSA segment precompiled graphs (batched B>=2, default OFF).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=1`: enable DFlash2 draft model precompiled graphs (`B=1` & `B=64`, default OFF).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY=0|1`: enable coalesced-CB lazy replay (`mlx_precompiled_graph_run_lazy`, default ON whenever exported).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
@@ -51,6 +53,11 @@ const RunIntoFn = *const fn (
     mlx.mlx_vector_array,
     bool,
 ) callconv(.c) c_int;
+const RunLazyFn = *const fn (
+    *mlx.mlx_vector_array,
+    MlxPrecompiledGraph,
+    mlx.mlx_vector_array,
+) callconv(.c) c_int;
 const StatsFn = *const fn (
     MlxPrecompiledGraph,
     *usize,
@@ -66,6 +73,7 @@ const Symbols = struct {
     run_fn: RunFn,
     run_into_fn: RunIntoFn,
     stats_fn: StatsFn,
+    run_lazy_fn: ?RunLazyFn = null,
 };
 
 pub const max_early_kick_ops: c_int = 4096;
@@ -77,6 +85,7 @@ var g_syms: Symbols = undefined;
 var g_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_batch_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_df2_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_lazy_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
 var g_batch_min_hits_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 1..4096 (default 6)
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -86,6 +95,13 @@ pub fn parseBoolEnv(raw_opt: ?[]const u8) bool {
     const raw = raw_opt orelse return false;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     return std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+}
+
+pub fn parseBoolEnvDefaultOn(raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return true;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    return !(std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false"));
 }
 
 pub fn parseEarlyKick(raw_opt: ?[]const u8) c_int {
@@ -147,6 +163,23 @@ pub fn isDflash2Enabled() bool {
 /// Returns the previous cached state for `defer _ = setDflash2OverrideForTest(prev);`.
 pub fn setDflash2OverrideForTest(val: u8) u8 {
     return g_df2_enabled_flag.swap(val, .monotonic);
+}
+
+pub fn isLazyEnabled() bool {
+    const cached = g_lazy_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY")) |raw|
+        parseBoolEnvDefaultOn(std.mem.span(raw))
+    else
+        true;
+    g_lazy_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isLazyEnabled()` / `isLazyAvailable()` env gate for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setLazyOverrideForTest(prev);`.
+pub fn setLazyOverrideForTest(val: u8) u8 {
+    return g_lazy_flag.swap(val, .monotonic);
 }
 
 pub fn earlyKickOps() c_int {
@@ -240,6 +273,7 @@ fn getSymbols() ?*const Symbols {
     const p_run = lookupMacSym("mlx_precompiled_graph_run");
     const p_run_into = lookupMacSym("mlx_precompiled_graph_run_into");
     const p_stats = lookupMacSym("mlx_precompiled_graph_stats");
+    const p_run_lazy = lookupMacSym("mlx_precompiled_graph_run_lazy");
 
     if (p_new != null and p_free != null and p_compile != null and
         p_run != null and p_run_into != null and p_stats != null)
@@ -251,6 +285,7 @@ fn getSymbols() ?*const Symbols {
             .run_fn = @ptrCast(@alignCast(p_run.?)),
             .run_into_fn = @ptrCast(@alignCast(p_run_into.?)),
             .stats_fn = @ptrCast(@alignCast(p_stats.?)),
+            .run_lazy_fn = if (p_run_lazy) |pl| @ptrCast(@alignCast(pl)) else null,
         };
         g_sym_state.store(2, .release);
         return &g_syms;
@@ -260,9 +295,17 @@ fn getSymbols() ?*const Symbols {
     return null;
 }
 
-/// Returns true iff all 6 `mlx_precompiled_graph*` symbols are resolved in the loaded `libmlxc`.
+/// Returns true iff all 6 base `mlx_precompiled_graph*` symbols are resolved in the loaded `libmlxc`.
 pub fn isAvailable() bool {
     return getSymbols() != null;
+}
+
+/// Returns true iff `mlx_precompiled_graph_run_lazy` is resolved in `libmlxc` AND
+/// `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY` is not `"0"` / `"false"` (default ON).
+pub fn isLazyAvailable() bool {
+    const syms = getSymbols() orelse return false;
+    if (syms.run_lazy_fn == null) return false;
+    return isLazyEnabled();
 }
 
 pub const Graph = struct {
@@ -316,6 +359,53 @@ pub const Graph = struct {
         defer _ = mlx.mlx_vector_array_free(out_vec);
 
         mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run)) catch |err| {
+            metal_launch.dropHostLatchedError();
+            return err;
+        };
+
+        const n = mlx.mlx_vector_array_size(out_vec);
+        if (n > out_buf.len) return error.PrecompiledGraphOutputOverflow;
+
+        var got: usize = 0;
+        errdefer {
+            for (out_buf[0..got]) |*a| {
+                if (a.ctx != null) {
+                    _ = mlx.mlx_array_free(a.*);
+                    a.* = .{ .ctx = null };
+                }
+            }
+        }
+        for (0..n) |i| {
+            out_buf[i] = mlx.mlx_array_new();
+            got = i + 1;
+            try mlx.check(mlx.mlx_vector_array_get(&out_buf[i], out_vec, i));
+        }
+        return n;
+    }
+
+    /// Replays the precompiled graph as a lazy MLX graph node into caller-provided `out_buf`
+    /// (coalesced-CB lazy replay + zero-alloc output reuse) when `isLazyAvailable()` is true.
+    /// Falls back cleanly to `runIntoBuf(inputs, out_buf, true)` when `run_lazy` is absent or disabled.
+    pub fn runLazyIntoBuf(
+        self: Graph,
+        inputs: []const mlx.mlx_array,
+        out_buf: []mlx.mlx_array,
+    ) !usize {
+        const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+        if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
+        const lazy_fn = syms.run_lazy_fn orelse return self.runIntoBuf(inputs, out_buf, true);
+        if (!isLazyEnabled()) return self.runIntoBuf(inputs, out_buf, true);
+
+        const in_vec = if (inputs.len > 0)
+            mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len)
+        else
+            mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+
+        mlx.check(lazy_fn(&out_vec, self.raw, in_vec)) catch |err| {
             metal_launch.dropHostLatchedError();
             return err;
         };
@@ -1064,6 +1154,22 @@ test "qwen4_hint8: precompiled_graph env parsing and test override" {
     try testing.expect(isDflash2Enabled());
     _ = setDflash2OverrideForTest(1);
     try testing.expect(!isDflash2Enabled());
+
+    try testing.expect(parseBoolEnvDefaultOn(null));
+    try testing.expect(parseBoolEnvDefaultOn(""));
+    try testing.expect(parseBoolEnvDefaultOn("1"));
+    try testing.expect(parseBoolEnvDefaultOn("true"));
+    try testing.expect(!parseBoolEnvDefaultOn("0"));
+    try testing.expect(!parseBoolEnvDefaultOn(" 0 \n"));
+    try testing.expect(!parseBoolEnvDefaultOn("false"));
+    try testing.expect(!parseBoolEnvDefaultOn("FALSE"));
+
+    const prev_lazy = setLazyOverrideForTest(2);
+    defer _ = setLazyOverrideForTest(prev_lazy);
+    try testing.expect(isLazyEnabled());
+    _ = setLazyOverrideForTest(1);
+    try testing.expect(!isLazyEnabled());
+    try testing.expect(!isLazyAvailable());
 }
 
 test "qwen4_hint8: precompiled_graph Dflash2Key hashing and Dflash2GraphCache lifecycle" {
@@ -1232,6 +1338,8 @@ test "qwen4_hint8: precompiled_graph safe fallback when symbols are absent" {
         try testing.expectError(error.PrecompiledGraphUnavailable, g.stats());
         var out_buf: [2]mlx.mlx_array = @splat(.{ .ctx = null });
         try testing.expectError(error.PrecompiledGraphUnavailable, g.runIntoBuf(&.{}, &out_buf, true));
+        try testing.expectError(error.PrecompiledGraphUnavailable, g.runLazyIntoBuf(&.{}, &out_buf));
+        try testing.expect(!isLazyAvailable());
         g.deinit();
     }
 }

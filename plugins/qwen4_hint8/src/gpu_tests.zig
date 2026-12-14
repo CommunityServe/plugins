@@ -32856,6 +32856,272 @@ test "gpu-q4h8: PrecompiledGraph 0-ULP parity & replay speedup" {
     );
 }
 
+test "gpu-q4h8: PrecompiledGraph run_lazy coalesced chain exact" {
+    if (!precompiled_graph.isAvailable()) {
+        std.debug.print("gpu-q4h8: PrecompiledGraph symbols unavailable in libmlxc -> SKIP\n", .{});
+        return;
+    }
+    const prev_lazy_ov = precompiled_graph.setLazyOverrideForTest(2);
+    defer _ = precompiled_graph.setLazyOverrideForTest(prev_lazy_ov);
+    if (!precompiled_graph.isLazyAvailable()) {
+        std.debug.print("gpu-q4h8: PrecompiledGraph run_lazy symbol unavailable in libmlxc -> SKIP\n", .{});
+        return;
+    }
+    if (mlx.noGpuBackend()) {
+        std.debug.print("gpu-q4h8: no Metal GPU backend -> SKIP\n", .{});
+        return;
+    }
+    const st = mlx.gpuStream();
+    if (!mlx.streamIsGpu(st)) {
+        std.debug.print("gpu-q4h8: no Metal GPU stream -> SKIP\n", .{});
+        return;
+    }
+
+    const alloc = std.heap.c_allocator;
+    const m_rows: c_int = 8;
+    const d_dim: c_int = 2048;
+    const n_seg_blocks: usize = 4;
+
+    var w1a = try makeHint8Linear(0x9101_0001, d_dim, d_dim, st);
+    defer w1a.deinit();
+    var w1b = try makeHint8Linear(0x9101_0002, d_dim, d_dim, st);
+    defer w1b.deinit();
+    var w2a = try makeHint8Linear(0x9101_0003, d_dim, d_dim, st);
+    defer w2a.deinit();
+    var w2b = try makeHint8Linear(0x9101_0004, d_dim, d_dim, st);
+    defer w2b.deinit();
+
+    const w_mid = try makeRandBf16(0x9101_0005, &[_]c_int{ d_dim, d_dim }, 0.02, st);
+    defer _ = mlx.mlx_array_free(w_mid);
+    const bias_mid = try makeRandBf16(0x9101_0006, &[_]c_int{ 1, d_dim }, 0.05, st);
+    defer _ = mlx.mlx_array_free(bias_mid);
+
+    try evalAllVec(&[_]mlx.mlx_array{
+        w1a.hint8.q,
+        w1a.hint8.s,
+        w1b.hint8.q,
+        w1b.hint8.s,
+        w2a.hint8.q,
+        w2a.hint8.s,
+        w2b.hint8.q,
+        w2b.hint8.s,
+        w_mid,
+        bias_mid,
+    });
+
+    const ChainSegCtx = struct {
+        wa: *const h8l.LinearWeight,
+        wb: *const h8l.LinearWeight,
+        s: mlx.mlx_stream,
+
+        fn build(self: *@This(), ins: []const mlx.mlx_array) anyerror![]mlx.mlx_array {
+            var h_cur = try cmm.cloneArr(ins[0]);
+            errdefer cmm.freeArr(&h_cur);
+            for (0..n_seg_blocks) |_| {
+                const mid = try h8l.matmul(h_cur, self.wa, null, self.s);
+                defer _ = mlx.mlx_array_free(mid);
+                const act = try cmm.silu(mid, self.s);
+                defer _ = mlx.mlx_array_free(act);
+                const delta = try h8l.matmul(act, self.wb, null, self.s);
+                defer _ = mlx.mlx_array_free(delta);
+                var nxt = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(nxt);
+                try mlx.check(mlx.mlx_add(&nxt, h_cur, delta, self.s));
+                cmm.freeArr(&h_cur);
+                h_cur = nxt;
+            }
+            const out_slice = try std.heap.c_allocator.alloc(mlx.mlx_array, 1);
+            out_slice[0] = h_cur;
+            h_cur = .{ .ctx = null };
+            return out_slice;
+        }
+    };
+
+    const runMidOp = struct {
+        fn apply(x: mlx.mlx_array, wm: mlx.mlx_array, bm: mlx.mlx_array, s_gpu: mlx.mlx_stream) !mlx.mlx_array {
+            var mm = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mm);
+            try mlx.check(mlx.mlx_matmul(&mm, x, wm, s_gpu));
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_add(&out, mm, bm, s_gpu));
+            return out;
+        }
+    }.apply;
+
+    const readBf16Bytes = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u8 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n = mlx.mlx_array_size(ca);
+            const p = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u8, std.mem.sliceAsBytes(p[0..n]));
+        }
+    }.run;
+
+    var ctx1: ChainSegCtx = .{ .wa = &w1a, .wb = &w1b, .s = st };
+    var ctx2: ChainSegCtx = .{ .wa = &w2a, .wb = &w2b, .s = st };
+
+    const x_sample = try makeRandBf16(0x9102_0000, &[_]c_int{ m_rows, d_dim }, 0.05, st);
+    defer _ = mlx.mlx_array_free(x_sample);
+    try evalSync(x_sample);
+
+    var g1 = try precompiled_graph.compileWithOpts(ChainSegCtx, &ctx1, ChainSegCtx.build, &.{x_sample}, st, false, 0);
+    defer g1.deinit();
+
+    var g1_sample_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+    const n_g1s = try g1.runIntoBuf(&.{x_sample}, &g1_sample_buf, false);
+    defer for (g1_sample_buf[0..n_g1s]) |*oa| cmm.freeArr(oa);
+    try testing.expectEqual(@as(usize, 1), n_g1s);
+
+    const mid_sample = try runMidOp(g1_sample_buf[0], w_mid, bias_mid, st);
+    defer _ = mlx.mlx_array_free(mid_sample);
+    try evalSync(mid_sample);
+
+    var g2 = try precompiled_graph.compileWithOpts(ChainSegCtx, &ctx2, ChainSegCtx.build, &.{mid_sample}, st, false, 0);
+    defer g2.deinit();
+
+    // 5 consecutive rounds with distinct inputs: g1.runLazyIntoBuf -> eager midOp -> g2.runLazyIntoBuf -> single mlx_eval.
+    for (0..5) |round_idx| {
+        const x_in = try makeRandBf16(0x9103_0000 + @as(u64, @intCast(round_idx)), &[_]c_int{ m_rows, d_dim }, 0.05, st);
+        defer _ = mlx.mlx_array_free(x_in);
+        try evalSync(x_in);
+
+        // Full eager reference chain.
+        const e1 = try ChainSegCtx.build(&ctx1, &.{x_in});
+        defer {
+            for (e1) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e1);
+        }
+        const e_mid = try runMidOp(e1[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(e_mid);
+        const e2 = try ChainSegCtx.build(&ctx2, &.{e_mid});
+        defer {
+            for (e2) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e2);
+        }
+        try evalAllVec(e2);
+
+        // Coalesced lazy chain: ONE outer mlx_eval across g1 -> midOp -> g2.
+        var l1_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l1 = try g1.runLazyIntoBuf(&.{x_in}, &l1_buf);
+        defer for (l1_buf[0..n_l1]) |*oa| cmm.freeArr(oa);
+        try testing.expectEqual(@as(usize, 1), n_l1);
+
+        const l_mid = try runMidOp(l1_buf[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(l_mid);
+
+        var l2_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l2 = try g2.runLazyIntoBuf(&.{l_mid}, &l2_buf);
+        defer for (l2_buf[0..n_l2]) |*oa| cmm.freeArr(oa);
+        try testing.expectEqual(@as(usize, 1), n_l2);
+
+        try evalAllVec(l2_buf[0..n_l2]);
+
+        const eb = try readBf16Bytes(alloc, e2[0], st);
+        defer alloc.free(eb);
+        const lb = try readBf16Bytes(alloc, l2_buf[0], st);
+        defer alloc.free(lb);
+        try testing.expect(std.mem.eql(u8, eb, lb));
+    }
+
+    // Latency microbenchmark: eager vs run_sync vs run_lazy.
+    const n_warm: usize = 5;
+    const n_bench: usize = 20;
+
+    for (0..n_warm) |_| {
+        const e1 = try ChainSegCtx.build(&ctx1, &.{x_sample});
+        defer {
+            for (e1) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e1);
+        }
+        const e_mid = try runMidOp(e1[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(e_mid);
+        const e2 = try ChainSegCtx.build(&ctx2, &.{e_mid});
+        defer {
+            for (e2) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e2);
+        }
+        try evalAllVec(e2);
+    }
+    const t_eager0 = nowNs();
+    for (0..n_bench) |_| {
+        const e1 = try ChainSegCtx.build(&ctx1, &.{x_sample});
+        defer {
+            for (e1) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e1);
+        }
+        const e_mid = try runMidOp(e1[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(e_mid);
+        const e2 = try ChainSegCtx.build(&ctx2, &.{e_mid});
+        defer {
+            for (e2) |ea| _ = mlx.mlx_array_free(ea);
+            alloc.free(e2);
+        }
+        try evalAllVec(e2);
+    }
+    const eager_ms = @as(f64, @floatFromInt(nowNs() - t_eager0)) / 1e6 / @as(f64, @floatFromInt(n_bench));
+
+    for (0..n_warm) |_| {
+        var s1_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_s1 = try g1.runIntoBuf(&.{x_sample}, &s1_buf, false);
+        defer for (s1_buf[0..n_s1]) |*oa| cmm.freeArr(oa);
+        const s_mid = try runMidOp(s1_buf[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(s_mid);
+        try evalSync(s_mid);
+        var s2_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_s2 = try g2.runIntoBuf(&.{s_mid}, &s2_buf, false);
+        defer for (s2_buf[0..n_s2]) |*oa| cmm.freeArr(oa);
+    }
+    const t_sync0 = nowNs();
+    for (0..n_bench) |_| {
+        var s1_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_s1 = try g1.runIntoBuf(&.{x_sample}, &s1_buf, false);
+        defer for (s1_buf[0..n_s1]) |*oa| cmm.freeArr(oa);
+        const s_mid = try runMidOp(s1_buf[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(s_mid);
+        try evalSync(s_mid);
+        var s2_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_s2 = try g2.runIntoBuf(&.{s_mid}, &s2_buf, false);
+        defer for (s2_buf[0..n_s2]) |*oa| cmm.freeArr(oa);
+    }
+    const run_sync_ms = @as(f64, @floatFromInt(nowNs() - t_sync0)) / 1e6 / @as(f64, @floatFromInt(n_bench));
+
+    for (0..n_warm) |_| {
+        var l1_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l1 = try g1.runLazyIntoBuf(&.{x_sample}, &l1_buf);
+        defer for (l1_buf[0..n_l1]) |*oa| cmm.freeArr(oa);
+        const l_mid = try runMidOp(l1_buf[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(l_mid);
+        var l2_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l2 = try g2.runLazyIntoBuf(&.{l_mid}, &l2_buf);
+        defer for (l2_buf[0..n_l2]) |*oa| cmm.freeArr(oa);
+        try evalAllVec(l2_buf[0..n_l2]);
+    }
+    const t_lazy0 = nowNs();
+    for (0..n_bench) |_| {
+        var l1_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l1 = try g1.runLazyIntoBuf(&.{x_sample}, &l1_buf);
+        defer for (l1_buf[0..n_l1]) |*oa| cmm.freeArr(oa);
+        const l_mid = try runMidOp(l1_buf[0], w_mid, bias_mid, st);
+        defer _ = mlx.mlx_array_free(l_mid);
+        var l2_buf: [1]mlx.mlx_array = @splat(.{ .ctx = null });
+        const n_l2 = try g2.runLazyIntoBuf(&.{l_mid}, &l2_buf);
+        defer for (l2_buf[0..n_l2]) |*oa| cmm.freeArr(oa);
+        try evalAllVec(l2_buf[0..n_l2]);
+    }
+    const run_lazy_ms = @as(f64, @floatFromInt(nowNs() - t_lazy0)) / 1e6 / @as(f64, @floatFromInt(n_bench));
+
+    const vs_eager = if (run_lazy_ms > 0.0) eager_ms / run_lazy_ms else 0.0;
+    const vs_sync = if (run_lazy_ms > 0.0) run_sync_ms / run_lazy_ms else 0.0;
+    std.debug.print(
+        "gpu-q4h8: PrecompiledGraph run_lazy coalesced chain exact (5 rounds, 0-ULP) -> PASS | eager={d:.3}ms run_sync={d:.3}ms run_lazy={d:.3}ms ({d:.2}x vs eager, {d:.2}x vs sync)\n",
+        .{ eager_ms, run_sync_ms, run_lazy_ms, vs_eager, vs_sync },
+    );
+}
+
 test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const st = mlx.gpuStream();

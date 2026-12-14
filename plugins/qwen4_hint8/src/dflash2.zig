@@ -4033,15 +4033,21 @@ pub const Dflash2State = struct {
             },
         };
 
+        const lazy_mode = precompiled_graph.isLazyAvailable();
         if (!g_df2_pg_solo_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 solo draft (Q={d}, eff_drafts={d}, cap={d}, splits={d})\n", .{
-                q_len, eff_drafts, self.cap, splits,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 solo draft (Q={d}, eff_drafts={d}, cap={d}, splits={d}, lazy={})\n", .{
+                q_len, eff_drafts, self.cap, splits, lazy_mode,
             });
         }
 
-        precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+        if (!lazy_mode) {
+            precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+        }
         var out_buf: [2]Array = @splat(.{ .ctx = null });
-        const n_out = try cached.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
+        const n_out = if (lazy_mode)
+            try cached.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
+        else
+            try cached.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
         if (n_out != 2) return error.PrecompiledGraphOutputMismatch;
 
@@ -5838,14 +5844,20 @@ pub const Dflash2State = struct {
             },
         };
 
+        const lazy_mode = precompiled_graph.isLazyAvailable();
         if (!g_df2_pg_batch_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 batch draft (B={d}, Q={d}, eff_drafts={d}, pool_cap={d}, fork={}, splits={d})\n", .{
-                b_cnt, q_len, eff_drafts, pool.cap, is_fork, sk.splits,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 batch draft (B={d}, Q={d}, eff_drafts={d}, pool_cap={d}, fork={}, splits={d}, lazy={})\n", .{
+                b_cnt, q_len, eff_drafts, pool.cap, is_fork, sk.splits, lazy_mode,
             });
         }
 
-        precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
-        const n_out = try cached.graph.runIntoBuf(inputs[0..n_in], out_buf, true);
+        if (!lazy_mode) {
+            precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
+        }
+        const n_out = if (lazy_mode)
+            try cached.graph.runLazyIntoBuf(inputs[0..n_in], out_buf)
+        else
+            try cached.graph.runIntoBuf(inputs[0..n_in], out_buf, true);
         if (n_out != expected_outs) {
             for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
             return error.PrecompiledGraphOutputMismatch;

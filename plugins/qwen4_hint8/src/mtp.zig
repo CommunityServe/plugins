@@ -6898,6 +6898,21 @@ fn soloAttnPreQsaJoinedFast(
     return out;
 }
 
+const SoloAttnQsaOut = struct {
+    attn_out: Array,
+    /// Deterministic stride-layout tag for `attn_out` so coalesced lazy replay never calls
+    /// `mlx_array_strides` on unevaluated arrays and never mismatches Input 3 strides:
+    ///   0 = none (`seg_idx == 0`)
+    ///   1 = `qsaGatherSdpaTreeExact` (row-contiguous custom Metal kernel)
+    ///   2 = `row_attn.sdpa` (row-contiguous custom Metal kernel)
+    ///   3 = `is_linear` stock SDPA `use_split` (`seq_len <= 8`, `32 < seq_len*gqa <= 128`, `kv_tot >= 128`; transposed)
+    ///   4 = `is_linear` stock SDPA vector mode (`seq_len <= 8`, non-split; row-contiguous)
+    ///   5 = `is_linear` stock SDPA full/fallback (`seq_len > 8`)
+    ///   6 = tree `denseTreeSdpaWithMask` vector mode (`seq_len <= 8`, `has_arr_mask=true`; row-contiguous)
+    ///   7 = tree `denseTreeSdpaWithMask` full/fallback (`seq_len > 8`)
+    attn_layout: u8,
+};
+
 fn soloAttnExternalQsaSdpa(
     c: *const cfg_mod.Config,
     aw: *const attn.FullAttnWeights,
@@ -6925,7 +6940,7 @@ fn soloAttnExternalQsaSdpa(
     none_mask: Array,
     pool_target_opt: ?attn.PrefillKvPoolTarget,
     s: Stream,
-) !Array {
+) !SoloAttnQsaOut {
     const h_count: c_int = @intCast(c.num_attention_heads);
     const kv_h: c_int = @intCast(c.num_key_value_heads);
     const hd: c_int = @intCast(c.head_dim);
@@ -6996,7 +7011,10 @@ fn soloAttnExternalQsaSdpa(
         const nb_hist = @divTrunc(hist_len, ratio);
         const nb_tot = @divTrunc(hist_len + tree.max_depth + 1, ratio);
         const nb_blk_limit: c_int = if (nb_tot > nb_hist) nb_tot else 0;
-        return try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, k_rope, v_t, qsa_blocks, anc_arr, hist_len, ratio, attn_scale, nb_blk_limit, s);
+        return .{
+            .attn_out = try tnx.qsa.qsaGatherSdpaTreeExact(q_rope, hist_k_opt, hist_v_opt, k_rope, v_t, qsa_blocks, anc_arr, hist_len, ratio, attn_scale, nb_blk_limit, s),
+            .attn_layout = 1,
+        };
     }
 
     const full_k = try concatSeq(hist_k_opt orelse .{ .ctx = null }, k_rope, 2, s);
@@ -7008,9 +7026,10 @@ fn soloAttnExternalQsaSdpa(
     if (rowAttnFitsTg(h_count, kv_h, hd) and try row_attn.sdpa(&ra_out, q_rope, full_k, full_v, attn_scale, .{ .depth = depth_arr, .path = path_arr, .max_depth = tree.max_depth }, s)) {
         const out = ra_out;
         ra_out = .{ .ctx = null };
-        return out;
+        return .{ .attn_out = out, .attn_layout = 2 };
     }
     cmm.freeArr(&ra_out);
+    const kv_tot_i: c_int = mlx.getShape(full_k)[2];
     if (is_linear) {
         var sdpa_out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(sdpa_out);
@@ -7026,15 +7045,23 @@ fn soloAttnExternalQsaSdpa(
             false,
             s,
         ));
-        return sdpa_out;
+        const gqa_rows: c_int = seq_len * @divExact(h_count, kv_h);
+        const layout_u8: u8 = if (seq_len > 8)
+            5
+        else if (gqa_rows > 32 and gqa_rows <= 128 and kv_tot_i >= 128)
+            3
+        else
+            4;
+        return .{ .attn_out = sdpa_out, .attn_layout = layout_u8 };
     }
     if (cached_tree_mask.ctx == null or cached_tree_mask_hist.* != hist_len) {
         cmm.freeArr(cached_tree_mask);
-        const kv_tot: usize = @intCast(mlx.getShape(full_k)[2]);
+        const kv_tot: usize = @intCast(kv_tot_i);
         cached_tree_mask.* = try buildDenseTreeSdpaMask(hist_len, seq_len, tree.anc_masks[0..tree.len], kv_tot, mlx.mlx_array_dtype(q_rope), s);
         cached_tree_mask_hist.* = hist_len;
     }
-    return try denseTreeSdpaWithMask(q_rope, full_k, full_v, hist_len, seq_len, tree.anc_masks[0..tree.len], attn_scale, cached_tree_mask.*, s);
+    const tree_sdpa_out = try denseTreeSdpaWithMask(q_rope, full_k, full_v, hist_len, seq_len, tree.anc_masks[0..tree.len], attn_scale, cached_tree_mask.*, s);
+    return .{ .attn_out = tree_sdpa_out, .attn_layout = if (seq_len <= 8) 6 else 7 };
 }
 
 fn soloAttnPostQsaOproj(
@@ -7656,6 +7683,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     const n_idx: c_int = @intCast(c.indexer_n_heads);
     const idx_hd: c_int = @intCast(c.indexer_head_dim);
     const early_kick_ops = precompiled_graph.earlyKickOps();
+    const lazy_mode = precompiled_graph.isLazyAvailable();
 
     // Base static-env topology flags shared across segments.
     var base_flags_a: u32 = 0;
@@ -7680,6 +7708,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     defer cmm.freeArr(&cur_j_all_fast);
     var cur_attn_out: Array = .{ .ctx = null };
     defer cmm.freeArr(&cur_attn_out);
+    var prev_attn_layout: u8 = 0;
 
     var gi_base: usize = 0;
     for (0..n_full + 1) |seg_idx| {
@@ -7816,34 +7845,39 @@ fn tryTrunkVerifyForwardPrecompiled(
             n_in += 1;
         }
 
-        ensureInputsScheduled(inputs[0..n_in]);
+        var stride_tag: u32 = 0;
+        if (!lazy_mode) {
+            ensureInputsScheduled(inputs[0..n_in]);
 
-        // Fold non-unit-dim input strides (e.g. transposed SDPA vs contiguous QSA `cur_attn_out`)
-        // into `flags_a` bits 21..28 using avalanche mixing (never low-byte blind to 256B-aligned strides).
-        var stride_h64: u64 = 0xcbf29ce484222325;
-        for (inputs[0..n_in]) |in_a| {
-            if (in_a.ctx == null) continue;
-            const nd_in = mlx.mlx_array_ndim(in_a);
-            const sh_in = mlx.getShape(in_a);
-            const st_in = mlx.mlx_array_strides(in_a);
-            for (0..nd_in) |di| {
-                if (sh_in[di] > 1) {
-                    const s_u64: u64 = @bitCast(@as(i64, @intCast(st_in[di])));
-                    stride_h64 ^= s_u64 +% 0x9e3779b97f4a7c15;
-                    stride_h64 = (stride_h64 ^ (stride_h64 >> 30)) *% 0xbf58476d1ce4e5b9;
-                    stride_h64 = (stride_h64 ^ (stride_h64 >> 27)) *% 0x94d049bb133111eb;
+            // Fold non-unit-dim input strides (e.g. transposed SDPA vs contiguous QSA `cur_attn_out`)
+            // into `flags_a` bits 21..28 using avalanche mixing (never low-byte blind to 256B-aligned strides).
+            var stride_h64: u64 = 0xcbf29ce484222325;
+            for (inputs[0..n_in]) |in_a| {
+                if (in_a.ctx == null) continue;
+                const nd_in = mlx.mlx_array_ndim(in_a);
+                const sh_in = mlx.getShape(in_a);
+                const st_in = mlx.mlx_array_strides(in_a);
+                for (0..nd_in) |di| {
+                    if (sh_in[di] > 1) {
+                        const s_u64: u64 = @bitCast(@as(i64, @intCast(st_in[di])));
+                        stride_h64 ^= s_u64 +% 0x9e3779b97f4a7c15;
+                        stride_h64 = (stride_h64 ^ (stride_h64 >> 30)) *% 0xbf58476d1ce4e5b9;
+                        stride_h64 = (stride_h64 ^ (stride_h64 >> 27)) *% 0x94d049bb133111eb;
+                    }
                 }
             }
+            stride_tag = @truncate((stride_h64 ^ (stride_h64 >> 31)) & 0xFF);
         }
-        const stride_tag: u32 = @truncate((stride_h64 ^ (stride_h64 >> 31)) & 0xFF);
 
         var flags_a = base_flags_a;
+        flags_a |= (@as(u32, prev_attn_layout & 0xF) << 12);
         if (seg_has_ple) flags_a |= (1 << 16);
         if (has_prev_ple) flags_a |= (1 << 17);
         if (is_final and greedy_only) flags_a |= (1 << 18);
         if (has_sm) flags_a |= (1 << 19);
         if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
         flags_a |= (stride_tag << 21);
+        if (lazy_mode) flags_a |= (1 << 29);
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
         const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;
@@ -7945,17 +7979,22 @@ fn tryTrunkVerifyForwardPrecompiled(
         };
 
         if (!g_solo_pg_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, early_kick={d})\n", .{
-                n_full + 1, seq_len, early_kick_ops,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA solo verify (segments={d}, W={d}, lazy={}, early_kick={d})\n", .{
+                n_full + 1, seq_len, lazy_mode, early_kick_ops,
             });
         }
 
-        ensureInputsScheduled(inputs[0..n_in]);
+        if (!lazy_mode) {
+            ensureInputsScheduled(inputs[0..n_in]);
+        }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+        const n_out = (if (lazy_mode)
+            cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
+        else
+            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
             if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d}: {s}\n", .{
-                    seg_idx, seq_len, @errorName(err),
+                log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
+                    seg_idx, seq_len, lazy_mode, @errorName(err),
                 });
             }
             try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
@@ -8049,7 +8088,7 @@ fn tryTrunkVerifyForwardPrecompiled(
             else
                 null;
 
-            const next_attn_out = try soloAttnExternalQsaSdpa(
+            const qsa_res = try soloAttnExternalQsaSdpa(
                 c,
                 &m.layers[end_full_li].attn.full,
                 &trunk_slot.qsa_layers[end_full_li],
@@ -8078,9 +8117,12 @@ fn tryTrunkVerifyForwardPrecompiled(
                 s,
             );
             cmm.freeArr(&cur_attn_out);
-            cur_attn_out = next_attn_out;
-            // Submit external QSA/SDPA ops asynchronously onto stream `s` before the next segment replays.
-            evalAsyncSlice(&[_]Array{cur_attn_out});
+            cur_attn_out = qsa_res.attn_out;
+            prev_attn_layout = qsa_res.attn_layout;
+            if (!lazy_mode) {
+                // Submit external QSA/SDPA ops asynchronously onto stream `s` before the next segment replays.
+                evalAsyncSlice(&[_]Array{cur_attn_out});
+            }
 
             cmm.freeArr(&cap_out.qsa_raw_ks[seg_idx]);
             cap_out.qsa_raw_ks[seg_idx] = k_raw;
@@ -11879,6 +11921,11 @@ fn buildGroupSegOutputs(ctx: *GroupSegBuildCtx, inputs: []const Array) anyerror!
 const GroupAttnQsaOut = struct {
     attn_all: Array,
     used_batched_qsa: bool,
+    /// Deterministic stride-layout tag for `attn_all`:
+    ///   0 = none (`seg_idx == 0`)
+    ///   1 = batched QSA/SDPA kernel (K40 GroupKvPool / batched QSA / batched dense SDPA; row-contiguous `[1, H, m_c, 256]`)
+    ///   2 = per-lane `concatList` fallback (`n_lanes >= 2`; row-contiguous `[1, H, m_c, 256]`)
+    attn_layout: u8,
 };
 
 fn groupAttnExternalQsaSdpa(
@@ -12121,7 +12168,7 @@ fn groupAttnExternalQsaSdpa(
                 caps_out[k].qsa_batch_end = row_off[k] + row_len[k];
                 caps_out[k].qsa_batch_mask |= layer_bit;
             }
-            return .{ .attn_all = attn_all, .used_batched_qsa = true };
+            return .{ .attn_all = attn_all, .used_batched_qsa = true, .attn_layout = 1 };
         }
     }
     if (fork_opt != null) return error.InvalidVerifyGroup;
@@ -12316,7 +12363,7 @@ fn groupAttnExternalQsaSdpa(
                     caps_out[k].kv_vs[qi] = try cmm.cloneArr(caps_out[0].kv_vs[qi]);
                 }
             }
-            return .{ .attn_all = attn_all, .used_batched_qsa = true };
+            return .{ .attn_all = attn_all, .used_batched_qsa = true, .attn_layout = 1 };
         }
     }
 
@@ -12427,7 +12474,7 @@ fn groupAttnExternalQsaSdpa(
                     caps_out[k].kv_vs[qi] = try cmm.cloneArr(caps_out[0].kv_vs[qi]);
                 }
             }
-            return .{ .attn_all = attn_all, .used_batched_qsa = true };
+            return .{ .attn_all = attn_all, .used_batched_qsa = true, .attn_layout = 1 };
         }
     }
 
@@ -12537,6 +12584,7 @@ fn groupAttnExternalQsaSdpa(
     return .{
         .attn_all = try concatList(attn_parts[0..n_lanes], 2, s),
         .used_batched_qsa = false,
+        .attn_layout = 2,
     };
 }
 
@@ -12696,6 +12744,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     }
 
     const early_kick_ops = precompiled_graph.earlyKickOps();
+    const lazy_mode = precompiled_graph.isLazyAvailable();
     const want_streams = (streams_out.len == n_lanes);
     const skip_gdn_lane_clones = greedy_only and groupGdnBatchCommitEnabled() and
         n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and
@@ -12720,6 +12769,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     var cur_attn_out: Array = .{ .ctx = null };
     defer cmm.freeArr(&cur_attn_out);
     var prev_used_batched_qsa: bool = false;
+    var prev_attn_layout: u8 = 0;
 
     const pgdn_cap_c: c_int = @intCast(pgdn_cap);
     const pple_cap_c: c_int = @intCast(pple_cap);
@@ -13037,7 +13087,8 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             (@as(u32, gdn_conv_dt & 0x3F) << 16) |
             (@as(u32, df2_tm_u8 & 0x7) << 22) |
             (@as(u32, prev_w_u7 & 0x7F) << 25);
-        const extra_key: u64 = (@as(u64, attn_dt_u8)) |
+        const extra_key: u64 = (@as(u64, attn_dt_u8 & 0x1F)) |
+            (@as(u64, prev_attn_layout & 0x7) << 5) |
             (@as(u64, ang_dt_u8) << 8) |
             (@as(u64, sm_dt_u8 & 0x3F) << 16) |
             (@as(u64, sm_nd_u8 & 0xF) << 22) |
@@ -13129,17 +13180,22 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         };
 
         if (!g_group_pg_engaged_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA batched verify (segments={d}, B={d}, W={d}, cap={d}, early_kick={d})\n", .{
-                n_full + 1, n_lanes, wk_bat, pgdn_cap, early_kick_ops,
+            log.info("[qwen4_hint8] engaged PrecompiledGraph inter-QSA batched verify (segments={d}, B={d}, W={d}, cap={d}, lazy={}, early_kick={d})\n", .{
+                n_full + 1, n_lanes, wk_bat, pgdn_cap, lazy_mode, early_kick_ops,
             });
         }
 
-        ensureInputsScheduled(inputs[0..n_in]);
+        if (!lazy_mode) {
+            ensureInputsScheduled(inputs[0..n_in]);
+        }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+        const n_out = (if (lazy_mode)
+            cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
+        else
+            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
             if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] PrecompiledGraph batch replay fallback to eager at seg={d} B={d} W={d}: {s}\n", .{
-                    seg_idx, n_lanes, wk_bat, @errorName(err),
+                log.info("[qwen4_hint8] PrecompiledGraph batch replay fallback to eager at seg={d} B={d} W={d} (lazy={}): {s}\n", .{
+                    seg_idx, n_lanes, wk_bat, lazy_mode, @errorName(err),
                 });
             }
             try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
@@ -13309,8 +13365,11 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             cmm.freeArr(&cur_attn_out);
             cur_attn_out = qsa_res.attn_all;
             prev_used_batched_qsa = qsa_res.used_batched_qsa;
-            // Schedule external QSA/SDPA output asynchronously onto stream `s` before the next segment replays.
-            evalAsyncSlice(&[_]Array{cur_attn_out});
+            prev_attn_layout = qsa_res.attn_layout;
+            if (!lazy_mode) {
+                // Schedule external QSA/SDPA output asynchronously onto stream `s` before the next segment replays.
+                evalAsyncSlice(&[_]Array{cur_attn_out});
+            }
         } else {
             if (want_streams) {
                 var stream_h = takeOutArr(out_buf[0..n_out], layout.stream_h_idx);
