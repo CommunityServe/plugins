@@ -33415,11 +33415,12 @@ test "gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact" {
         "TNX_H4L_M17_CNT1_FAST",
     };
     var saved_envs: [env_names.len]?[:0]const u8 = @splat(null);
+    var saved_n: usize = 0;
     const prev_grp = h8m.setMoeGroupedOverrideForTest(2); // MOE_GROUPED=1
     const prev_s2f = h8m.setMoeGroupS2FuseOverrideForTest(1); // S2_FUSE=0
     const prev_solo = h8m.setMoeS2CoalesceSoloOverrideForTest(1); // OFF
     defer {
-        for (env_names, 0..) |en, idx| {
+        for (env_names[0..saved_n], 0..) |en, idx| {
             if (saved_envs[idx]) |sv| {
                 _ = c_env.setenv(en, sv.ptr, 1);
                 alloc.free(sv);
@@ -33438,6 +33439,7 @@ test "gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact" {
         if (std.c.getenv(en)) |v| {
             saved_envs[idx] = try alloc.dupeSentinel(u8, std.mem.span(v), 0);
         }
+        saved_n = idx + 1;
     }
 
     _ = c_env.setenv("TNX_H4L_GRP_FAST", "1", 1);
@@ -33701,6 +33703,88 @@ test "gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact" {
                 .{ arm.label, ms_40l, sign_ch, @abs(delta_ms), speedup, cos_v, diff_v },
             );
         }
+    }
+
+    // Direct Stage-1 tail coverage: K=1536 (NB=6, (NB & 3) != 0) and odd N=515 ((N & 1) != 0)
+    // exercises both has_n1==true and has_n1==false Stage-1 cnt==1 (NB & 3) != 0 tail paths.
+    {
+        const e_tail: usize = 32;
+        const m_tail: usize = 4;
+        const tk_tail: usize = 4;
+        const p_tail: usize = m_tail * tk_tail;
+        const k_tail: usize = 1536;
+        const n_tail: usize = 515;
+        const nb_tail: usize = k_tail / 256;
+
+        const w_t_buf = try alloc.alloc(u8, e_tail * n_tail * (k_tail / 2));
+        defer alloc.free(w_t_buf);
+        prng.fill(w_t_buf);
+        const ms_t_buf = try alloc.alloc(u64, e_tail * n_tail * nb_tail);
+        defer alloc.free(ms_t_buf);
+        prng.fill(std.mem.sliceAsBytes(ms_t_buf));
+        const ws_t_buf = try alloc.alloc(f32, e_tail * n_tail * nb_tail);
+        defer alloc.free(ws_t_buf);
+        for (ws_t_buf) |*sp| sp.* = (0.4 + rng.float(f32)) / 1024.0;
+
+        const w_t = mlx.mlx_array_new_data(w_t_buf.ptr, &[_]c_int{ @intCast(e_tail), @intCast(n_tail), @intCast(k_tail / 2) }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(w_t);
+        const ms_t = mlx.mlx_array_new_data(ms_t_buf.ptr, &[_]c_int{ @intCast(e_tail), @intCast(n_tail), @intCast(nb_tail) }, 3, .uint64);
+        defer _ = mlx.mlx_array_free(ms_t);
+        const ws_t = mlx.mlx_array_new_data(ws_t_buf.ptr, &[_]c_int{ @intCast(e_tail), @intCast(n_tail), @intCast(nb_tail) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(ws_t);
+        const x_t = try makeRandBf16(0x23B5_1536, &[_]c_int{ @intCast(m_tail), @intCast(k_tail) }, 0.25, st);
+        defer _ = mlx.mlx_array_free(x_t);
+
+        var inds_t_buf: [p_tail]u32 = undefined;
+        for (0..m_tail) |tok| {
+            inds_t_buf[tok * tk_tail + 0] = 0; // shared expert (cnt == 4)
+            inds_t_buf[tok * tk_tail + 1] = @intCast(1 + tok * 3); // cnt == 1
+            inds_t_buf[tok * tk_tail + 2] = @intCast(2 + tok * 3); // cnt == 1
+            inds_t_buf[tok * tk_tail + 3] = @intCast(3 + tok * 3); // cnt == 1
+        }
+        const inds_t = mlx.mlx_array_new_data(&inds_t_buf, &[_]c_int{@intCast(p_tail)}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(inds_t);
+        try evalAllVec(&[_]mlx.mlx_array{ w_t, ms_t, ws_t, x_t, inds_t });
+
+        var grp_t = try tnx.hint8_moe_fused.moeGroupSmallM(inds_t, @intCast(p_tail), @intCast(e_tail), st);
+        defer grp_t.deinit();
+
+        tnx.hint4l.moe.setH4lM17Cnt1FastOverride(0);
+        const y_t_ref = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(
+            x_t, w_t, ms_t, ws_t, &grp_t, null, @intCast(p_tail), @intCast(n_tail), @intCast(k_tail), @intCast(tk_tail), true, 16, .bfloat16, st,
+        );
+        defer _ = mlx.mlx_array_free(y_t_ref);
+        const ref_t_f = try readF32(y_t_ref, st);
+        defer alloc.free(ref_t_f);
+
+        tnx.hint4l.moe.setH4lM17Cnt1FastOverride(1);
+        const y_t_fast = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(
+            x_t, w_t, ms_t, ws_t, &grp_t, null, @intCast(p_tail), @intCast(n_tail), @intCast(k_tail), @intCast(tk_tail), true, 16, .bfloat16, st,
+        );
+        defer _ = mlx.mlx_array_free(y_t_fast);
+        const fast_t_bits = try readBf16Bits(alloc, y_t_fast, st);
+        defer alloc.free(fast_t_bits);
+        const fast_t_f = try readF32(y_t_fast, st);
+        defer alloc.free(fast_t_f);
+
+        const cos_t = cosine(ref_t_f, fast_t_f);
+        const diff_t = maxAbsDiff(ref_t_f, fast_t_f);
+        try testing.expect(cos_t >= 0.999999);
+        try testing.expect(diff_t < 1e-2);
+
+        for (0..3) |_| {
+            const y_t_rep = try tnx.hint4l.moe.moeGroupedGemvHint4lB256(
+                x_t, w_t, ms_t, ws_t, &grp_t, null, @intCast(p_tail), @intCast(n_tail), @intCast(k_tail), @intCast(tk_tail), true, 16, .bfloat16, st,
+            );
+            defer _ = mlx.mlx_array_free(y_t_rep);
+            const rep_t_bits = try readBf16Bits(alloc, y_t_rep, st);
+            defer alloc.free(rep_t_bits);
+            try testing.expectEqualSlices(u16, fast_t_bits, rep_t_bits);
+        }
+        std.debug.print(
+            "  --- S1 Tail Coverage (K=1536 NB=6, odd N=515, CNT1_FAST=1 vs 0): cos={d:.7} max={e:.2} | 4x-0ULP=OK ---\n",
+            .{ cos_t, diff_t },
+        );
     }
 
     std.debug.print("gpu-q4h8: Wave 23B B=1 MoE MODE 17 cnt==1 & S2CoalesceSolo exact -> PASS\n", .{});
