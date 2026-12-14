@@ -14424,6 +14424,7 @@ const GroupDense1GraphBuildCtx = struct {
     want_streams: bool,
     df2_tap_mode: dflash2_mod.TapMode,
     pooled_lanes: []const tnx.qsa.QsaPooledTreeLane,
+    min_ns: c_int,
     layout: precompiled_graph.SegLayout = .{},
 };
 
@@ -15081,7 +15082,7 @@ fn buildGroupDense1GraphOutputs(ctx: *GroupDense1GraphBuildCtx, inputs: []const 
                 );
                 defer prep_bat.deinit();
 
-                const attn_all = try tnx.qsa.qsaGatherSdpaTreePooled(
+                const attn_all = try tnx.qsa.qsaGatherSdpaTreePooledWithNs(
                     prep_bat.q_rope,
                     prep_bat.k_rope,
                     prep_bat.v_t,
@@ -15094,6 +15095,7 @@ fn buildGroupDense1GraphOutputs(ctx: *GroupDense1GraphBuildCtx, inputs: []const 
                     ctx.pooled_lanes[0..ctx.n_lanes],
                     ratio,
                     attn_scale,
+                    ctx.min_ns,
                     s,
                 );
                 defer _ = mlx.mlx_array_free(attn_all);
@@ -15313,6 +15315,10 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         }
     }
     if (!has_uni_meta) return .decline_to_segs;
+    // Skip 1-Graph (and 11-seg PG) on the single cold post-prefill round where `prev_w`
+    // (e.g. 1) differs from steady-state `wk_bat` so we never waste ~330 ms compiling a
+    // one-shot 40-layer graph just to execute a single round.
+    if (uni_meta.prev_w_u7 != @as(u7, @intCast(wk_bat))) return .return_false;
 
     const ppl0 = all_lin_hits[0].prev_path_lens;
     if (ppl0.ctx == null) return .decline_to_segs;
@@ -15368,6 +15374,15 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         k40_max_ns = @max(k40_max_ns, @max(@as(c_int, 1), @divTrunc(max_l + ch - 1, ch)));
     }
     if (k40_max_ns < 1 or k40_max_ns > 4096) return .decline_to_segs;
+    // Coarsen `k40_ns` into 2 buckets across the entire dense window (`<= 3` covers 0..768t
+    // with ch=256 in ONE compiled 40L graph; `<= 8` covers 769..2051t) so dense runs never
+    // stall mid-generation recompiling the 40-layer graph at hist_len=252 / 508.
+    const k40_ns_bucket: c_int = if (k40_max_ns <= 3)
+        3
+    else if (k40_max_ns <= 8)
+        8
+    else
+        k40_max_ns;
 
     const k40_mode: u8 =
         (@as(u8, @intCast(@min(@max(multiq_mode_i, 0), 3))) << 0) |
@@ -15515,7 +15530,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         .extra = extra_key,
         .flags_a = flags_a,
         .flags_b = flags_b,
-        .seg_idx = @intCast(k40_max_ns),
+        .seg_idx = @intCast(k40_ns_bucket),
         .batch_rows = @intCast(n_lanes),
         .w_rows = @intCast(wk_bat),
         .kind = 3,
@@ -15583,6 +15598,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
                 .want_streams = want_streams,
                 .df2_tap_mode = df2_tap_mode,
                 .pooled_lanes = pooled_lanes[0..n_lanes],
+                .min_ns = k40_ns_bucket,
             };
             const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
             var compiled_g = precompiled_graph.compile(
@@ -15596,7 +15612,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
                 model_cache.markUnsupported(dense_key);
                 if (!g_group_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
                     log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense batch fallback at B={d} W={d} ns={d} (gdn_inplace={}): {s}\n", .{
-                        n_lanes, wk_bat, k40_max_ns, round_use_gdn_inplace, @errorName(err),
+                        n_lanes, wk_bat, k40_ns_bucket, round_use_gdn_inplace, @errorName(err),
                     });
                 }
                 return .decline_to_segs;
@@ -15604,7 +15620,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
             if (precompiled_graph.logEnabled()) {
                 const cap_ns = precompiled_graph.monoNs() - t_cap0;
                 const st = compiled_g.stats() catch precompiled_graph.Stats{};
-                precompiled_graph.logCaptureStatsBatch(@intCast(k40_max_ns), @intCast(n_lanes), @intCast(wk_bat), st, cap_ns);
+                precompiled_graph.logCaptureStatsBatch(@intCast(k40_ns_bucket), @intCast(n_lanes), @intCast(wk_bat), st, cap_ns);
             }
             const put_entry = model_cache.putCompiled(dense_key, compiled_g, bctx.layout) catch |err| {
                 compiled_g.deinit();
@@ -15629,7 +15645,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
         if (round_use_gdn_inplace) pgdn_mutated_any.* = true;
         if (!g_group_pg_dense_1graph_fallback_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] PrecompiledGraph 1-Graph 40L dense batch replay fallback at B={d} W={d} ns={d} (gdn_inplace={}): {s}\n", .{
-                n_lanes, wk_bat, k40_max_ns, round_use_gdn_inplace, @errorName(err),
+                n_lanes, wk_bat, k40_ns_bucket, round_use_gdn_inplace, @errorName(err),
             });
         }
         if (pgdn_mutated_any.*) return error.BpgInplaceMidRoundFallback;
@@ -15823,7 +15839,7 @@ fn tryTrunkVerifyForwardGroupDense1Graph(
 
     if (!g_group_pg_dense_1graph_engaged_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] engaged PrecompiledGraph 1-Graph 40L dense batched verify (B={d}, W={d}, layers={d}, full={d}, lin={d}, k40_ns={d}, early_kick={d}, gdn_inplace={})\n", .{
-            n_lanes, wk_bat, m.layers.len, n_full, n_lin_total, k40_max_ns, early_kick_ops, round_use_gdn_inplace,
+            n_lanes, wk_bat, m.layers.len, n_full, n_lin_total, k40_ns_bucket, early_kick_ops, round_use_gdn_inplace,
         });
     }
     return .engaged;
