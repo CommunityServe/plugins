@@ -32867,11 +32867,11 @@ test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
 
-    const prev_v2_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_EPI11_V2")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
-    const prev_tg_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_LAZY_TG256")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
-    const prev_pw_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_PREWORK_BF16")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
-    const prev_ip_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_EPI11_INPLACE")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
-    const prev_f4_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_EPI11_FORK_DV4")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    var prev_v2_z: ?[:0]u8 = null;
+    var prev_tg_z: ?[:0]u8 = null;
+    var prev_pw_z: ?[:0]u8 = null;
+    var prev_ip_z: ?[:0]u8 = null;
+    var prev_f4_z: ?[:0]u8 = null;
     defer {
         inline for (.{
             .{ "TNX_GDN_EPI11_V2", prev_v2_z },
@@ -32889,6 +32889,11 @@ test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
         }
         tnx.qwen4.epilogue.reloadGdnEpi11Env();
     }
+    prev_v2_z = if (std.c.getenv("TNX_GDN_EPI11_V2")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_tg_z = if (std.c.getenv("TNX_GDN_LAZY_TG256")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_pw_z = if (std.c.getenv("TNX_GDN_PREWORK_BF16")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_ip_z = if (std.c.getenv("TNX_GDN_EPI11_INPLACE")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_f4_z = if (std.c.getenv("TNX_GDN_EPI11_FORK_DV4")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
 
     const readBf16Bits = struct {
         fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
