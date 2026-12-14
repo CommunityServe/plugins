@@ -5,6 +5,7 @@
 //!
 //! Environment controls (all default OFF):
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs.
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2=1`: enable DFlash2 draft model precompiled graphs (`B=1` & `B=64`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
@@ -72,6 +73,7 @@ var g_sym_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=unavailable,
 var g_syms: Symbols = undefined;
 
 var g_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_df2_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_log_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -107,6 +109,23 @@ pub fn isEnabled() bool {
 /// Returns the previous cached state for `defer _ = setOverrideForTest(prev);`.
 pub fn setOverrideForTest(val: u8) u8 {
     return g_enabled_flag.swap(val, .monotonic);
+}
+
+pub fn isDflash2Enabled() bool {
+    const cached = g_df2_enabled_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_df2_enabled_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isDflash2Enabled()` for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setDflash2OverrideForTest(prev);`.
+pub fn setDflash2OverrideForTest(val: u8) u8 {
+    return g_df2_enabled_flag.swap(val, .monotonic);
 }
 
 pub fn earlyKickOps() c_int {
@@ -634,6 +653,245 @@ pub fn freeForModel(m: *const anyopaque) void {
     }
 }
 
+/// Asynchronously schedules any unevaluated input arrays on their MLX stream before
+/// `compile` or `runIntoBuf` so external input buffers are ready without blocking the CPU.
+pub fn ensureInputsScheduled(inputs: []const mlx.mlx_array) void {
+    var pend_buf: [max_seg_inputs]mlx.mlx_array = undefined;
+    var n_pend: usize = 0;
+    for (inputs) |a| {
+        if (a.ctx == null) continue;
+        var avail = false;
+        if (mlx._mlx_array_is_available(&avail, a) != 0 or !avail) {
+            pend_buf[n_pend] = a;
+            n_pend += 1;
+            if (n_pend == pend_buf.len) {
+                const vec = mlx.mlx_vector_array_new_data(&pend_buf, n_pend);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                const rc = mlx.mlx_async_eval(vec);
+                if (rc != 0) log.warn("[qwen4_hint8] precompiled_graph mlx_async_eval returned rc={d}\n", .{rc});
+                n_pend = 0;
+            }
+        }
+    }
+    if (n_pend > 0) {
+        const vec = mlx.mlx_vector_array_new_data(&pend_buf, n_pend);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        const rc = mlx.mlx_async_eval(vec);
+        if (rc != 0) log.warn("[qwen4_hint8] precompiled_graph mlx_async_eval returned rc={d}\n", .{rc});
+    }
+}
+
+// ── Per-DFlash2Weights Thread-Safe Draft Graph Cache ──
+
+pub const Dflash2Fingerprint = struct {
+    layers_ptr: usize = 0,
+    layers_len: usize = 0,
+    hidden_norm_ctx: ?*anyopaque = null,
+    norm_ctx: ?*anyopaque = null,
+    s_ctx: ?*anyopaque = null,
+    sel_pred_ctx: ?*anyopaque = null,
+
+    pub fn eql(a: Dflash2Fingerprint, b: Dflash2Fingerprint) bool {
+        return a.layers_ptr == b.layers_ptr and
+            a.layers_len == b.layers_len and
+            a.hidden_norm_ctx == b.hidden_norm_ctx and
+            a.norm_ctx == b.norm_ctx and
+            a.s_ctx == b.s_ctx and
+            a.sel_pred_ctx == b.sel_pred_ctx;
+    }
+};
+
+pub const Dflash2Key = struct {
+    embed_ctx: usize = 0,
+    lm_head_ctx: usize = 0,
+    q2_ctx: usize = 0,
+    flags_a: u32 = 0,
+    flags_b: u32 = 0,
+    cap: u32 = 0, // solo: state.cap; batch pool: pool.ring_cap
+    sm_dim0: u32 = 0,
+    pool_cap: u16 = 0, // solo: 0; batch pool: pool.cap
+    batch: u16 = 1, // solo: 1; batch pool: b_cnt
+    q_len: u16 = 0,
+    eff_drafts: u16 = 0,
+    splits: u16 = 1,
+    top_k: u16 = 0,
+    early_kick: u16 = 0,
+    kind: u8 = 0, // 0 = solo candidates, 1 = batch pooled lazy, 2 = batch pooled lazy fork
+    _pad: u8 = 0,
+
+    pub fn hash(self: Dflash2Key) u64 {
+        var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+        std.hash.autoHash(&h, self);
+        return h.final();
+    }
+
+    pub fn eql(a: Dflash2Key, b: Dflash2Key) bool {
+        return a.embed_ctx == b.embed_ctx and
+            a.lm_head_ctx == b.lm_head_ctx and
+            a.q2_ctx == b.q2_ctx and
+            a.flags_a == b.flags_a and
+            a.flags_b == b.flags_b and
+            a.cap == b.cap and
+            a.sm_dim0 == b.sm_dim0 and
+            a.pool_cap == b.pool_cap and
+            a.batch == b.batch and
+            a.q_len == b.q_len and
+            a.eff_drafts == b.eff_drafts and
+            a.splits == b.splits and
+            a.top_k == b.top_k and
+            a.early_kick == b.early_kick and
+            a.kind == b.kind;
+    }
+};
+
+pub const Dflash2CachedEntry = struct {
+    unsupported: bool = false,
+    graph: Graph = .{},
+    n_inputs: u16 = 0,
+    n_outputs: u16 = 0,
+    top_k: u16 = 0,
+
+    pub fn deinit(self: *Dflash2CachedEntry) void {
+        self.graph.deinit();
+        self.unsupported = false;
+    }
+};
+
+pub const Dflash2LookupResult = union(enum) {
+    hit: Dflash2CachedEntry,
+    unsupported: void,
+    miss: void,
+};
+
+pub const Dflash2GraphCache = struct {
+    fp: Dflash2Fingerprint,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    map: std.AutoHashMapUnmanaged(Dflash2Key, Dflash2CachedEntry) = .{},
+
+    pub fn lookup(self: *Dflash2GraphCache, key: Dflash2Key) Dflash2LookupResult {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |entry| {
+            if (entry.unsupported) return .unsupported;
+            return .{ .hit = entry };
+        }
+        return .miss;
+    }
+
+    pub fn putCompiled(
+        self: *Dflash2GraphCache,
+        key: Dflash2Key,
+        graph: Graph,
+        n_inputs: u16,
+        n_outputs: u16,
+        top_k: u16,
+    ) !Dflash2CachedEntry {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |existing| {
+            if (!existing.unsupported) {
+                var dup_g = graph;
+                dup_g.deinit();
+                return existing;
+            }
+        }
+        const entry: Dflash2CachedEntry = .{
+            .unsupported = false,
+            .graph = graph,
+            .n_inputs = n_inputs,
+            .n_outputs = n_outputs,
+            .top_k = top_k,
+        };
+        try self.map.put(std.heap.c_allocator, key, entry);
+        return entry;
+    }
+
+    pub fn markUnsupported(self: *Dflash2GraphCache, key: Dflash2Key) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.contains(key)) return;
+        self.map.put(std.heap.c_allocator, key, .{ .unsupported = true }) catch {};
+    }
+
+    pub fn deinit(self: *Dflash2GraphCache) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |val| {
+            val.deinit();
+        }
+        self.map.deinit(std.heap.c_allocator);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+};
+
+var g_df2_cache_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_df2_cache_reg: std.AutoHashMapUnmanaged(usize, *Dflash2GraphCache) = .{};
+
+pub fn getOrCreateDflash2Cache(w_ptr: usize, fp: Dflash2Fingerprint) !*Dflash2GraphCache {
+    var stale: ?*Dflash2GraphCache = null;
+    defer if (stale) |st| {
+        st.deinit();
+        std.heap.c_allocator.destroy(st);
+    };
+
+    _ = std.c.pthread_mutex_lock(&g_df2_cache_reg_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_df2_cache_reg_mu);
+
+    if (g_df2_cache_reg.get(w_ptr)) |existing| {
+        if (existing.fp.eql(fp)) return existing;
+        _ = g_df2_cache_reg.remove(w_ptr);
+        stale = existing;
+    }
+
+    const entry = try std.heap.c_allocator.create(Dflash2GraphCache);
+    errdefer std.heap.c_allocator.destroy(entry);
+    entry.* = .{ .fp = fp };
+    try g_df2_cache_reg.put(std.heap.c_allocator, w_ptr, entry);
+    return entry;
+}
+
+/// Frees all cached DFlash2 precompiled graphs associated with `w` (called from `Dflash2Weights.deinit`
+/// and `model.freeCompiledDecode`). Safe to call multiple times.
+pub fn freeForDflash2(w: *const anyopaque) void {
+    const key = @intFromPtr(w);
+    var old_entry: ?*Dflash2GraphCache = null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_df2_cache_reg_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_df2_cache_reg_mu);
+        if (g_df2_cache_reg.fetchRemove(key)) |kv| {
+            old_entry = kv.value;
+        }
+    }
+    if (old_entry) |entry| {
+        entry.deinit();
+        std.heap.c_allocator.destroy(entry);
+    }
+}
+
+pub fn logDflash2CaptureStats(
+    kind_label: []const u8,
+    batch: u16,
+    q_len: u16,
+    splits: u16,
+    st: Stats,
+    capture_ns: u64,
+) void {
+    if (!logEnabled()) return;
+    log.info(
+        "[qwen4_hint8] PrecompiledGraph DFlash2 captured kind={s} B={d} Q={d} splits={d} ops={d} arena={d:.2}MiB in={d} out={d} capture={d:.2}ms\n",
+        .{
+            kind_label,
+            batch,
+            q_len,
+            splits,
+            st.num_ops,
+            @as(f64, @floatFromInt(st.arena_bytes)) / (1024.0 * 1024.0),
+            st.num_inputs,
+            st.num_outputs,
+            @as(f64, @floatFromInt(capture_ns)) / 1e6,
+        },
+    );
+}
+
 pub fn monoNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
@@ -682,6 +940,96 @@ test "qwen4_hint8: precompiled_graph env parsing and test override" {
     try testing.expect(isEnabled());
     _ = setOverrideForTest(1);
     try testing.expect(!isEnabled());
+
+    const prev_df2 = setDflash2OverrideForTest(2);
+    defer _ = setDflash2OverrideForTest(prev_df2);
+    try testing.expect(isDflash2Enabled());
+    _ = setDflash2OverrideForTest(1);
+    try testing.expect(!isDflash2Enabled());
+}
+
+test "qwen4_hint8: precompiled_graph Dflash2Key hashing and Dflash2GraphCache lifecycle" {
+    const testing = std.testing;
+    const k1: Dflash2Key = .{
+        .embed_ctx = 0x1111,
+        .lm_head_ctx = 0x2222,
+        .q2_ctx = 0x3333,
+        .flags_a = 0x00ff,
+        .flags_b = 0x0012,
+        .cap = 2080,
+        .sm_dim0 = 248320,
+        .pool_cap = 64,
+        .batch = 64,
+        .q_len = 4,
+        .eff_drafts = 3,
+        .splits = 1,
+        .top_k = 16,
+        .early_kick = 0,
+        .kind = 2,
+    };
+    const k2 = k1;
+    var k3 = k1;
+    k3.splits = 2;
+    var k4 = k1;
+    k4.kind = 1;
+    var k5 = k1;
+    k5.q2_ctx = 0;
+
+    try testing.expect(k1.eql(k2));
+    try testing.expectEqual(k1.hash(), k2.hash());
+    try testing.expect(!k1.eql(k3));
+    try testing.expect(!k1.eql(k4));
+    try testing.expect(!k1.eql(k5));
+    try testing.expect(k1.hash() != k3.hash());
+    try testing.expect(k1.hash() != k4.hash());
+    try testing.expect(k1.hash() != k5.hash());
+
+    const dummy_w: u64 = 0xcafebabe;
+    const fp1: Dflash2Fingerprint = .{
+        .layers_ptr = 0x4000,
+        .layers_len = 5,
+    };
+    const fp2: Dflash2Fingerprint = .{
+        .layers_ptr = 0x5000,
+        .layers_len = 5,
+    };
+    defer freeForDflash2(&dummy_w);
+
+    const cache1 = try getOrCreateDflash2Cache(@intFromPtr(&dummy_w), fp1);
+    try testing.expect(cache1.lookup(k1) == .miss);
+
+    cache1.markUnsupported(k1);
+    try testing.expect(cache1.lookup(k1) == .unsupported);
+
+    // Same fingerprint returns same cache with existing tombstone.
+    const cache1_again = try getOrCreateDflash2Cache(@intFromPtr(&dummy_w), fp1);
+    try testing.expectEqual(cache1, cache1_again);
+    try testing.expect(cache1_again.lookup(k1) == .unsupported);
+
+    // putCompiled overwrites `.unsupported` tombstone with valid entry.
+    const put_res = try cache1_again.putCompiled(k1, .{}, 18, 4, 16);
+    try testing.expect(!put_res.unsupported);
+    try testing.expectEqual(@as(u16, 18), put_res.n_inputs);
+    try testing.expectEqual(@as(u16, 4), put_res.n_outputs);
+    try testing.expectEqual(@as(u16, 16), put_res.top_k);
+    switch (cache1_again.lookup(k1)) {
+        .hit => |h_ent| {
+            try testing.expectEqual(@as(u16, 4), h_ent.n_outputs);
+            try testing.expectEqual(@as(u16, 16), h_ent.top_k);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // markUnsupported never overwrites an existing valid entry.
+    cache1_again.markUnsupported(k1);
+    try testing.expect(cache1_again.lookup(k1) == .hit);
+
+    // Changed fingerprint evicts stale cache cleanly.
+    const cache2 = try getOrCreateDflash2Cache(@intFromPtr(&dummy_w), fp2);
+    try testing.expect(cache2.lookup(k1) == .miss);
+
+    freeForDflash2(&dummy_w);
+    freeForDflash2(&dummy_w);
 }
 
 test "qwen4_hint8: precompiled_graph SegmentKey hashing and equality" {
