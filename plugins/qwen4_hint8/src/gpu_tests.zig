@@ -31007,3 +31007,413 @@ test "gpu-q4h8: Wave 16 RegDirect MoE & Splash Fork exact" {
 
     std.debug.print("gpu-q4h8: Wave 16 RegDirect MoE & Splash Fork exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 17 RegDirect v2 BM32/NSG/GridSweep exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 17: RegDirect v2 (BM32 / NSG=4|8 / GRID_SWAP=0|1) Parity, 0-ULP & 40L Zipf Sweep ===\n", .{});
+
+    const EnvApi = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const env_keys = [_][*:0]const u8{
+        "TNX_H4L_REGDIR_BM32",
+        "TNX_H4L_REGDIR_S1_NSG",
+        "TNX_H4L_REGDIR_S2_NSG",
+        "TNX_H4L_REGDIR_GRID_SWAP",
+    };
+    var saved_env: [env_keys.len]?[:0]u8 = @splat(null);
+    var saved_n: usize = 0;
+    defer {
+        for (env_keys[0..saved_n], saved_env[0..saved_n]) |ekey, eval_opt| {
+            if (eval_opt) |vz| {
+                _ = EnvApi.setenv(ekey, vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = EnvApi.unsetenv(ekey);
+            }
+        }
+        tnx.hint4l.moe.reloadHint4lMoeEnv();
+    }
+    for (env_keys, 0..) |ekey, ei| {
+        if (std.c.getenv(ekey)) |raw_v| {
+            saved_env[ei] = try alloc.dupeSentinel(u8, std.mem.span(raw_v), 0);
+        }
+        saved_n += 1;
+    }
+
+    const applyRegDirCfg = struct {
+        fn set(bm32: bool, s1_nsg: u8, s2_nsg: u8, grid_swap: bool) void {
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_BM32", if (bm32) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_S1_NSG", if (s1_nsg == 4) "4" else "8", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_S2_NSG", if (s2_nsg == 4) "4" else "8", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_GRID_SWAP", if (grid_swap) "1" else "0", 1);
+            tnx.hint4l.moe.reloadHint4lMoeEnv();
+        }
+    }.set;
+
+    const readBf16BitsW17 = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, ptr[0..n_el]);
+        }
+    }.run;
+
+    const n_exp: usize = 256;
+    const topk: usize = 8;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const n_s1: usize = 2 * inter;
+    const nb_s1: usize = k_dim / 256;
+    const nb_s2: usize = inter / 256;
+    const fmt_k = tnx.hint8Format(@intCast(k_dim)).?;
+
+    var prng = std.Random.DefaultPrng.init(0x1700_0001_5120);
+    const rng = prng.random();
+
+    const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ws_gu_buf);
+    for (ws_gu_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+    defer alloc.free(ws_dn_buf);
+    for (ws_dn_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_gu);
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_gu);
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_gu);
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_dn);
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_dn);
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_dn);
+
+    try evalAllVec(&[_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn });
+
+    var cdf: [n_exp]f64 = undefined;
+    var zsum: f64 = 0.0;
+    for (0..n_exp) |ei| {
+        zsum += 1.0 / std.math.pow(f64, @as(f64, @floatFromInt(ei + 1)), 0.9);
+        cdf[ei] = zsum;
+    }
+    for (&cdf) |*cv| cv.* /= zsum;
+
+    const genZipfW17 = struct {
+        fn run(
+            a_alloc: std.mem.Allocator,
+            r_rng: std.Random,
+            z_cdf: *const [n_exp]f64,
+            m_n: usize,
+            s_gpu: mlx.mlx_stream,
+        ) !struct { inds: mlx.mlx_array, scores: mlx.mlx_array } {
+            const m_c: c_int = @intCast(m_n);
+            const tp: c_int = @intCast(m_n * topk);
+            const inds_buf = try a_alloc.alloc(u32, m_n * topk);
+            defer a_alloc.free(inds_buf);
+            const sc_buf = try a_alloc.alloc(f32, m_n * topk);
+            defer a_alloc.free(sc_buf);
+            for (0..m_n) |ri| {
+                var used: [topk]u32 = @splat(0xFFFF);
+                var s_sum: f32 = 0.0;
+                for (0..topk) |ki| {
+                    var pick: u32 = 0;
+                    var tries: usize = 0;
+                    while (tries < 64) : (tries += 1) {
+                        const u_r = r_rng.float(f64);
+                        var lo: usize = 0;
+                        var hi: usize = n_exp - 1;
+                        while (lo < hi) {
+                            const mid = (lo + hi) / 2;
+                            if (z_cdf[mid] < u_r) lo = mid + 1 else hi = mid;
+                        }
+                        pick = @intCast(lo);
+                        var dup = false;
+                        for (0..ki) |pj| {
+                            if (used[pj] == pick) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) break;
+                    }
+                    used[ki] = pick;
+                    inds_buf[ri * topk + ki] = pick;
+                    const wv: f32 = 0.2 + r_rng.float(f32);
+                    sc_buf[ri * topk + ki] = wv;
+                    s_sum += wv;
+                }
+                for (0..topk) |ki| sc_buf[ri * topk + ki] /= s_sum;
+            }
+            const inds_u32 = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{tp}, 1, .uint32);
+            errdefer _ = mlx.mlx_array_free(inds_u32);
+            const scores_f = mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{ m_c, @intCast(topk) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(scores_f);
+            var scores = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(scores);
+            try mlx.check(mlx.mlx_astype(&scores, scores_f, .bfloat16, s_gpu));
+            try evalSync(inds_u32);
+            try evalSync(scores);
+            return .{ .inds = inds_u32, .scores = scores };
+        }
+    }.run;
+
+    const runHybridW17 = struct {
+        fn call(
+            xr: mlx.mlx_array,
+            wg: mlx.mlx_array,
+            mg: mlx.mlx_array,
+            wsg: mlx.mlx_array,
+            wd: mlx.mlx_array,
+            md: mlx.mlx_array,
+            wsd: mlx.mlx_array,
+            iu: mlx.mlx_array,
+            sc: mlx.mlx_array,
+            sh_opt: ?mlx.mlx_array,
+            gt_opt: ?mlx.mlx_array,
+            m_i: c_int,
+            tp: c_int,
+            s_gpu: mlx.mlx_stream,
+        ) !mlx.mlx_array {
+            var hgrp = try tnx.hint4l.moe.moeGroupSmallMHybrid(iu, tp, 256, 8, s_gpu);
+            defer hgrp.deinit();
+            const s1 = try tnx.hint4l.moe.moeHybridHotColdStage1(xr, wg, mg, wsg, &hgrp, tp, 1024, 2048, 8, .bfloat16, s_gpu);
+            defer _ = mlx.mlx_array_free(s1.y);
+            defer if (s1.dep) |d_arr| {
+                _ = mlx.mlx_array_free(d_arr);
+            };
+            const act = try tnx.hint8_moe_fused.swigluRotHint8WithDep(s1.y, s1.dep, .bfloat16, s_gpu);
+            defer _ = mlx.mlx_array_free(act);
+            const s2 = try tnx.hint4l.moe.moeHybridHotColdStage2(act, wd, md, wsd, &hgrp, sc, tp, 2048, 512, 8, .bfloat16, s_gpu);
+            defer _ = mlx.mlx_array_free(s2.y);
+            defer if (s2.dep) |d_arr| {
+                _ = mlx.mlx_array_free(d_arr);
+            };
+            if (sh_opt) |sh_arr| {
+                return try tnx.hint8_moe_fused.moeSumTopKWithSharedInvWithDep(s2.y, hgrp.grp.inv_pair, s2.dep, sh_arr, gt_opt.?, m_i, 2048, 8, .bfloat16, s_gpu);
+            }
+            return try tnx.hint8_moe_fused.moeSumTopKInvWithDep(s2.y, hgrp.grp.inv_pair, s2.dep, m_i, 2048, 8, .bfloat16, s_gpu);
+        }
+    }.call;
+
+    const SweepArm = struct {
+        label: []const u8,
+        bm32: bool,
+        s1_nsg: u8,
+        s2_nsg: u8,
+        grid_swap: bool,
+    };
+    const arms = [_]SweepArm{
+        .{ .label = "BM16 S1=8 S2=8 SW=0 (W16 base)", .bm32 = false, .s1_nsg = 8, .s2_nsg = 8, .grid_swap = false },
+        .{ .label = "BM16 S1=4 S2=4 SW=0", .bm32 = false, .s1_nsg = 4, .s2_nsg = 4, .grid_swap = false },
+        .{ .label = "BM16 S1=8 S2=8 SW=1", .bm32 = false, .s1_nsg = 8, .s2_nsg = 8, .grid_swap = true },
+        .{ .label = "BM16 S1=4 S2=4 SW=1", .bm32 = false, .s1_nsg = 4, .s2_nsg = 4, .grid_swap = true },
+        .{ .label = "BM32 S1=8 S2=8 SW=0", .bm32 = true, .s1_nsg = 8, .s2_nsg = 8, .grid_swap = false },
+        .{ .label = "BM32 S1=4 S2=4 SW=0", .bm32 = true, .s1_nsg = 4, .s2_nsg = 4, .grid_swap = false },
+        .{ .label = "BM32 S1=8 S2=4 SW=0", .bm32 = true, .s1_nsg = 8, .s2_nsg = 4, .grid_swap = false },
+        .{ .label = "BM32 S1=4 S2=8 SW=0", .bm32 = true, .s1_nsg = 4, .s2_nsg = 8, .grid_swap = false },
+        .{ .label = "BM32 S1=8 S2=8 SW=1", .bm32 = true, .s1_nsg = 8, .s2_nsg = 8, .grid_swap = true },
+        .{ .label = "BM32 S1=4 S2=4 SW=1", .bm32 = true, .s1_nsg = 4, .s2_nsg = 4, .grid_swap = true },
+    };
+
+    // Part 1: Parity & 0-ULP invariance across M in {17, 64, 192, 256} (with_shared = false & true)
+    for ([_]usize{ 17, 64, 192, 256 }) |m_cur| {
+        const m_c: c_int = @intCast(m_cur);
+        const total_pairs: c_int = @intCast(m_cur * topk);
+        const x_bf = try makeRandBf16(0x1710 + @as(u64, m_cur), &[_]c_int{ m_c, @intCast(k_dim) }, 0.04, st);
+        defer _ = mlx.mlx_array_free(x_bf);
+        const x_rot = try tnx.hint8_gemv.rotateHint8(x_bf, 256, .bfloat16, st);
+        defer _ = mlx.mlx_array_free(x_rot);
+        var qx = try tnx.quantizeI8(x_bf, fmt_k, .x, st);
+        defer qx.deinit();
+        const sh_dn = try makeRandBf16(0x1720 + @as(u64, m_cur), &[_]c_int{ m_c, @intCast(k_dim) }, 0.05, st);
+        defer _ = mlx.mlx_array_free(sh_dn);
+        const sh_gt = try makeRandBf16(0x1730 + @as(u64, m_cur), &[_]c_int{ m_c, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(sh_gt);
+        try evalAllVec(&[_]mlx.mlx_array{ x_rot, qx.q, qx.s, sh_dn, sh_gt });
+
+        const rt_z = try genZipfW17(alloc, rng, &cdf, m_cur, st);
+        defer _ = mlx.mlx_array_free(rt_z.inds);
+        defer _ = mlx.mlx_array_free(rt_z.scores);
+
+        var cos_null: f64 = 0.0;
+        var cos_shared: f64 = 0.0;
+        for ([_]bool{ false, true }) |with_shared| {
+            const sh_opt: ?mlx.mlx_array = if (with_shared) sh_dn else null;
+            const gt_opt: ?mlx.mlx_array = if (with_shared) sh_gt else null;
+
+            const y_hyb = try runHybridW17(x_rot, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, rt_z.inds, rt_z.scores, sh_opt, gt_opt, m_c, total_pairs, st);
+            defer _ = mlx.mlx_array_free(y_hyb);
+            const hyb_f = try readF32(y_hyb, st);
+            defer alloc.free(hyb_f);
+
+            // Baseline: BM16, NSG=8, GRID_SWAP=0
+            applyRegDirCfg(false, 8, 8, false);
+            const y_base = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_base);
+            const base_f = try readF32(y_base, st);
+            defer alloc.free(base_f);
+            const base_u = try readBf16BitsW17(alloc, y_base, st);
+            defer alloc.free(base_u);
+            const cos_base = cosine(hyb_f, base_f);
+            try testing.expect(cos_base >= 0.999);
+
+            // 0-ULP check: GRID_SWAP=1 vs GRID_SWAP=0
+            applyRegDirCfg(false, 8, 8, true);
+            const y_sw = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_sw);
+            const sw_u = try readBf16BitsW17(alloc, y_sw, st);
+            defer alloc.free(sw_u);
+            try testing.expectEqualSlices(u16, base_u, sw_u);
+
+            // 0-ULP check: NSG=4 vs NSG=8
+            applyRegDirCfg(false, 4, 4, false);
+            const y_nsg4 = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_nsg4);
+            const nsg4_u = try readBf16BitsW17(alloc, y_nsg4, st);
+            defer alloc.free(nsg4_u);
+            try testing.expectEqualSlices(u16, base_u, nsg4_u);
+
+            // BM32 parity + 0-ULP vs BM16 + 4x repeat determinism
+            applyRegDirCfg(true, 8, 8, false);
+            const y_bm32 = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_bm32);
+            const bm32_f = try readF32(y_bm32, st);
+            defer alloc.free(bm32_f);
+            const bm32_u = try readBf16BitsW17(alloc, y_bm32, st);
+            defer alloc.free(bm32_u);
+            const cos_bm32 = cosine(hyb_f, bm32_f);
+            try testing.expect(cos_bm32 >= 0.999);
+            try testing.expectEqualSlices(u16, base_u, bm32_u);
+            if (with_shared) cos_shared = cos_bm32 else cos_null = cos_bm32;
+
+            for (0..3) |_| {
+                const y_rep = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y_rep);
+                const rep_u = try readBf16BitsW17(alloc, y_rep, st);
+                defer alloc.free(rep_u);
+                try testing.expectEqualSlices(u16, bm32_u, rep_u);
+            }
+
+            // BM32 + NSG=4 + GRID_SWAP=1 0-ULP check
+            applyRegDirCfg(true, 4, 4, true);
+            const y_all = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_all);
+            const all_u = try readBf16BitsW17(alloc, y_all, st);
+            defer alloc.free(all_u);
+            try testing.expectEqualSlices(u16, bm32_u, all_u);
+        }
+
+        std.debug.print(
+            "  [W17 RegDir v2 Parity M={d:3}] cos(null/sh)={d:.6}/{d:.6} | SWAP=0-ULP NSG4=0-ULP BM32=0-ULP 4x-0ULP=OK\n",
+            .{ m_cur, cos_null, cos_shared },
+        );
+
+        // Part 2: 40L Zipf config sweep at M=192 and M=256
+        if (m_cur == 192 or m_cur == 256) {
+            const n_bench: usize = 4;
+            const scale_40l: f64 = 40.0 / @as(f64, @floatFromInt(n_bench));
+
+            applyRegDirCfg(false, 8, 8, false);
+            const y_ref_b = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_ref_b);
+            const ref_b_u = try readBf16BitsW17(alloc, y_ref_b, st);
+            defer alloc.free(ref_b_u);
+
+            var best_ms: f64 = 1e9;
+            var best_label: []const u8 = "";
+            std.debug.print("  --- Wave 17 RegDirect v2 40L Zipf Sweep (M={d}) ---\n", .{m_cur});
+            for (arms) |arm| {
+                applyRegDirCfg(arm.bm32, arm.s1_nsg, arm.s2_nsg, arm.grid_swap);
+                // Warmup + 0-ULP check vs baseline
+                const y_w = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y_w);
+                const w_u = try readBf16BitsW17(alloc, y_w, st);
+                defer alloc.free(w_u);
+                try testing.expectEqualSlices(u16, ref_b_u, w_u);
+
+                const t0_arm = nowNs();
+                for (0..n_bench) |_| {
+                    const y_b = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(y_b);
+                    try evalSync(y_b);
+                }
+                const arm_ms = @as(f64, @floatFromInt(nowNs() - t0_arm)) / 1e6 * scale_40l;
+                if (arm_ms < best_ms) {
+                    best_ms = arm_ms;
+                    best_label = arm.label;
+                }
+
+                if (m_cur == 256) {
+                    const tbm: c_int = if (arm.bm32) 32 else 16;
+                    var rt_s = try tnx.hint4l.moe.moeRouteBm16WithInvPair(rt_z.inds, total_pairs, 256, 8, tbm, st);
+                    defer rt_s.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ rt_s.sorted_pair, rt_s.rmap, rt_s.tiles, rt_s.tile_meta, rt_s.inv_pair });
+
+                    const act_s1 = try tnx.hint4l.moe.moeRegDirectH4lStage1Swiglu(qx.q, w_gu, ms_gu, qx.s, ws_gu, &rt_s, total_pairs, 512, 2048, st);
+                    defer _ = mlx.mlx_array_free(act_s1);
+                    try evalSync(act_s1);
+                    var qa_s = try tnx.hint8_moe_fused.rotQuant256(act_s1, total_pairs, 512, .bfloat16, st);
+                    defer qa_s.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ qa_s.q, qa_s.s });
+                    const y2_w = try tnx.hint4l.moe.moeRegDirectH4lStage2Sorted(qa_s.q, w_dn, ms_dn, qa_s.s, ws_dn, &rt_s, rt_z.scores, total_pairs, 2048, 512, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(y2_w);
+                    try evalSync(y2_w);
+
+                    const ts1_0 = nowNs();
+                    for (0..n_bench) |_| {
+                        const s1_i = try tnx.hint4l.moe.moeRegDirectH4lStage1Swiglu(qx.q, w_gu, ms_gu, qx.s, ws_gu, &rt_s, total_pairs, 512, 2048, st);
+                        defer _ = mlx.mlx_array_free(s1_i);
+                        try evalSync(s1_i);
+                    }
+                    const s1_40l = @as(f64, @floatFromInt(nowNs() - ts1_0)) / 1e6 * scale_40l;
+
+                    const ts2_0 = nowNs();
+                    for (0..n_bench) |_| {
+                        const s2_i = try tnx.hint4l.moe.moeRegDirectH4lStage2Sorted(qa_s.q, w_dn, ms_dn, qa_s.s, ws_dn, &rt_s, rt_z.scores, total_pairs, 2048, 512, .bfloat16, st);
+                        defer _ = mlx.mlx_array_free(s2_i);
+                        try evalSync(s2_i);
+                    }
+                    const s2_40l = @as(f64, @floatFromInt(nowNs() - ts2_0)) / 1e6 * scale_40l;
+
+                    std.debug.print(
+                        "    {s:<32} | 40L={d:6.2}ms (S1={d:5.2}ms S2={d:5.2}ms) | 0-ULP=OK\n",
+                        .{ arm.label, arm_ms, s1_40l, s2_40l },
+                    );
+                } else {
+                    std.debug.print(
+                        "    {s:<32} | 40L={d:6.2}ms | 0-ULP=OK\n",
+                        .{ arm.label, arm_ms },
+                    );
+                }
+            }
+            std.debug.print("  >>> BEST M={d}: {s} @ {d:.2}ms (40L)\n", .{ m_cur, best_label, best_ms });
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 17 RegDirect v2 BM32/NSG/GridSweep exact -> PASS\n", .{});
+}
