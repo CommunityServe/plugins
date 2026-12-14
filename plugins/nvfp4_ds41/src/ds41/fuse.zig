@@ -17,6 +17,7 @@ const log = @import("mlx_serve").log;
 const dsv41 = @import("deepseek_v41.zig");
 const dkern = @import("decode/decode.zig");
 const engram = @import("engram.zig");
+const pp = @import("../phase_prof.zig");
 const QuantMode = @import("mlx_serve").quant.params.QuantMode;
 
 const A = mlx.mlx_array;
@@ -160,7 +161,9 @@ pub fn ffnDownScaled(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const ds
     const ds = ly.experts.scale[2] orelse return null;
     const kf = dsv41.fp4Decode(m) orelse return null;
     const act = try dkern.moe_fp4.moeUpScaled(sc, m, kf, ly, h, idx, wts, .{ .gate = ly.experts.scale[0], .up = ly.experts.scale[1], .down = ds }) orelse return null;
+    if (pp.on()) pp.mark(.dec_moe_up, &.{act});
     const y = try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp) orelse return null;
+    if (pp.on()) pp.mark(.dec_moe_down, &.{y});
     engage("down_scale", lev.line(.FUSE_DOWN_SCALE), " (an NVFP4 bank's per-expert down scale inside the fp4 gate/up launch)");
     return y;
 }

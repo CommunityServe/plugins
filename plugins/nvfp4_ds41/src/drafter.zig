@@ -26,6 +26,9 @@ const mlx = kit.mlx;
 const dsv41 = @import("ds41/deepseek_v41.zig");
 const runner = @import("ds41/plugin.zig");
 const policy2 = @import("policy2.zig");
+/// `MLX_SERVE_DIAG=dsv41-phase`: a round's unit closes here, where the engine's seam finishes it (the in-tree engine's
+/// `dsparkObserve` is not called by a plugin).
+const pp = @import("phase_prof.zig");
 const config = @import("../config.zig");
 
 const Verdict = abi.Verdict;
@@ -289,6 +292,7 @@ fn step(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
     defer p.deinit();
     var r = dsv41.dsparkRoundWith(e.mdl, gpa, e.st, e.t1, &p.d, f.accept_cap) catch |err| return failed(err);
     defer r.deinit(gpa);
+    if (pp.on()) pp.endRound(p.d.len, r.accepted, e.mdl.s);
     write(out, &r, p.d.len + 1, e.st.n);
     const conf = p.d.confidence[0..@min(p.drafted, p.d.confidence.len)];
     learned(e.lane, p.kind, conf, p.d.len, r.accepted, r.tokens.len, nextDecides(&p.d, p.drafted, r.accepted, r.next_token, false));
@@ -351,6 +355,7 @@ fn finish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verd
     const st = if (mdl.dec_state) |*s| s else return refuse("the open verify's state is gone");
     var r = dsv41.dsparkFinish(mdl, gpa, st, &o.p, accepted, 0) catch |err| return failed(err);
     defer r.deinit(gpa);
+    if (pp.on()) pp.endRound(o.p.b, accepted, mdl.s);
     write(out, &r, o.p.b + 1, st.n);
     if (lanes.getPtr(o.key)) |l| learned(l, o.kind, o.conf[0..o.drafted], o.p.b, accepted, r.tokens.len, null);
     return .ok;

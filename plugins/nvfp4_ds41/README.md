@@ -47,6 +47,10 @@ them; a shell variable works the same.
 - `NVFP4_DS41_STACK_<PREFILL|ATTENTION|DECODE|SPEC|MEMORY>=0`: one stack's default-on switches take their `=0` path.
 - Every switch, its class (EXACT, REORDER, TF32, DRAFT-ONLY, REQUANT, LOSSY), default and evidence:
   [src/ds41/LEVERS.md](src/ds41/LEVERS.md), rendered from `src/ds41/levers.zig` (a test holds the two together).
+- `MLX_SERVE_DIAG=dsv41-phase=<dir>` (diag, off by default): GPU time per forward phase, a synchronize at each, per
+  prompt chunk, plain step, DSpark round and batch, as rows and per-request summaries in `<dir>`; the bare token logs
+  each request's summary. `src/phase_prof.zig` (ported from mlx-serve's `diag-dsv41-phase` branch) says what each
+  phase holds. It slows the server; with it off no call site runs.
 
 ## What differs from the in-tree runner of PR 1256
 
