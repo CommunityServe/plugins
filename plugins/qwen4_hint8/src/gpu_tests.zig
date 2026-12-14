@@ -32303,3 +32303,298 @@ test "gpu-q4h8: Wave 21 EPI11 v2 exact" {
 
     std.debug.print("gpu-q4h8: Wave 21 EPI11 v2 exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 22B Grouped+Shared Solo MoE exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 22B: Parallel Grouped+Shared Solo MoE (Step 2A FUSED_RT, Step 2B FUSED_SH, S2_REUSE_MIN_P=32) ===\n", .{});
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const env_names = [_][*:0]const u8{
+        "TNX_H4L_GRP_FAST",
+        "TNX_H4L_GRP_S2_ITERS",
+        "TNX_H4L_S2_REUSE",
+        "TNX_H4L_S2_REUSE_MIN_P",
+    };
+    var saved_envs: [env_names.len]?[:0]const u8 = @splat(null);
+    const prev_grp = h8m.setMoeGroupedOverrideForTest(2); // MOE_GROUPED=1
+    const prev_rt = h8m.setMoeGrpFusedRtOverrideForTest(1); // OFF
+    const prev_sh = h8m.setMoeGrpFusedShOverrideForTest(1); // OFF
+    defer {
+        for (env_names, 0..) |en, idx| {
+            if (saved_envs[idx]) |sv| {
+                _ = c_env.setenv(en, sv.ptr, 1);
+                alloc.free(sv);
+            } else {
+                _ = c_env.unsetenv(en);
+            }
+        }
+        _ = h8m.setMoeGroupedOverrideForTest(prev_grp);
+        _ = h8m.setMoeGrpFusedRtOverrideForTest(prev_rt);
+        _ = h8m.setMoeGrpFusedShOverrideForTest(prev_sh);
+        tnx.hint4l.moe.reloadH4lS2ReuseEnv();
+    }
+    for (env_names, 0..) |en, idx| {
+        if (std.c.getenv(en)) |v| {
+            saved_envs[idx] = try alloc.dupeSentinel(u8, std.mem.span(v), 0);
+        }
+    }
+
+    _ = c_env.setenv("TNX_H4L_GRP_FAST", "1", 1);
+    _ = c_env.setenv("TNX_H4L_GRP_S2_ITERS", "2", 1);
+    _ = c_env.setenv("TNX_H4L_S2_REUSE", "2", 1);
+    _ = c_env.unsetenv("TNX_H4L_S2_REUSE_MIN_P");
+    tnx.hint4l.moe.reloadH4lS2ReuseEnv();
+
+    const n_exp: usize = 256;
+    const topk: usize = 8;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const n_s1: usize = 2 * inter;
+    const nb_s1: usize = k_dim / 256;
+    const nb_s2: usize = inter / 256;
+    const fmt_k = tnx.hint8Format(@intCast(k_dim)).?;
+    const fmt_i = tnx.hint8Format(@intCast(inter)).?;
+
+    const cfg_moe: cfg_mod.Config = .{
+        .hidden_size = @intCast(k_dim),
+        .moe_intermediate_size = @intCast(inter),
+        .shared_expert_intermediate_size = @intCast(inter),
+        .num_experts = @intCast(n_exp),
+        .num_experts_per_tok = @intCast(topk),
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x22B0_2026_5120);
+    const rng = prng.random();
+
+    const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ws_gu_buf);
+    for (ws_gu_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+    defer alloc.free(ws_dn_buf);
+    for (ws_dn_buf) |*sp| sp.* = (0.5 + rng.float(f32)) / 256.0;
+
+    var mw_owned = false;
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(w_gu);
+    };
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(ms_gu);
+    };
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(ws_gu);
+    };
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(w_dn);
+    };
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(ms_dn);
+    };
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+    errdefer if (!mw_owned) {
+        _ = mlx.mlx_array_free(ws_dn);
+    };
+
+    const trContig = struct {
+        fn run(a: mlx.mlx_array, s_gpu: mlx.mlx_stream) !mlx.mlx_array {
+            var t = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(t);
+            try mlx.check(mlx.mlx_transpose(&t, a, s_gpu));
+            var c = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, t, false, s_gpu));
+            return c;
+        }
+    }.run;
+
+    const rtr_nk = try makeRandBf16(0x22B1_0001, &[_]c_int{ @intCast(n_exp), @intCast(k_dim) }, 0.15, st);
+    defer _ = mlx.mlx_array_free(rtr_nk);
+    const seg_nk = try makeRandBf16(0x22B1_0002, &[_]c_int{ 1, @intCast(k_dim) }, 0.15, st);
+    defer _ = mlx.mlx_array_free(seg_nk);
+    var rtr_bf: h8l.LinearWeight = .{ .bf16 = try trContig(rtr_nk, st) };
+    errdefer if (!mw_owned) {
+        rtr_bf.deinit();
+    };
+    var seg_bf: h8l.LinearWeight = .{ .bf16 = try trContig(seg_nk, st) };
+    errdefer if (!mw_owned) {
+        seg_bf.deinit();
+    };
+
+    const sgu_bf = try makeRandBf16(0x22B1_0003, &[_]c_int{ @intCast(n_s1), @intCast(k_dim) }, 0.04, st);
+    defer _ = mlx.mlx_array_free(sgu_bf);
+    var q_sgu = try tnx.quantizeI8(sgu_bf, fmt_k, .w, st);
+    defer q_sgu.deinit();
+    var sgu_lw: h8l.LinearWeight = .{ .hint8 = .{ .q = q_sgu.q, .s = q_sgu.s, .fmt = fmt_k, .rows = @intCast(n_s1), .cols = @intCast(k_dim) } };
+    q_sgu.q = .{ .ctx = null };
+    q_sgu.s = .{ .ctx = null };
+    errdefer if (!mw_owned) {
+        sgu_lw.deinit();
+    };
+
+    const sdn_bf = try makeRandBf16(0x22B1_0004, &[_]c_int{ @intCast(k_dim), @intCast(inter) }, 0.04, st);
+    defer _ = mlx.mlx_array_free(sdn_bf);
+    var q_sdn = try tnx.quantizeI8(sdn_bf, fmt_i, .w, st);
+    defer q_sdn.deinit();
+    var sdn_lw: h8l.LinearWeight = .{ .hint8 = .{ .q = q_sdn.q, .s = q_sdn.s, .fmt = fmt_i, .rows = @intCast(k_dim), .cols = @intCast(inter) } };
+    q_sdn.q = .{ .ctx = null };
+    q_sdn.s = .{ .ctx = null };
+    errdefer if (!mw_owned) {
+        sdn_lw.deinit();
+    };
+
+    var mw: h8m.MoeWeights = .{
+        .router = rtr_bf,
+        .routed = .{ .hint4l = .{
+            .gate_up_q = w_gu,
+            .gate_up_m = ms_gu,
+            .gate_up_s = ws_gu,
+            .down_q = w_dn,
+            .down_m = ms_dn,
+            .down_s = ws_dn,
+            .group_size = 16,
+            .cache = null,
+        } },
+        .shared_gate = .{ .bf16 = .{ .ctx = null } },
+        .shared_up = .{ .bf16 = .{ .ctx = null } },
+        .shared_gate_up = sgu_lw,
+        .shared_down = sdn_lw,
+        .shared_expert_gate = seg_bf,
+    };
+    mw_owned = true;
+    defer mw.deinit();
+    try h8m.initHint4lOneExpView(&mw.routed.hint4l, st);
+    try evalAllVec(&[_]mlx.mlx_array{
+        mw.router.bf16,
+        mw.shared_expert_gate.bf16,
+        mw.shared_gate_up.?.hint8.q,
+        mw.shared_gate_up.?.hint8.s,
+        mw.shared_down.hint8.q,
+        mw.shared_down.hint8.s,
+        mw.routed.hint4l.gate_up_q,
+        mw.routed.hint4l.gate_up_m,
+        mw.routed.hint4l.gate_up_s,
+        mw.routed.hint4l.down_q,
+        mw.routed.hint4l.down_m,
+        mw.routed.hint4l.down_s,
+    });
+
+    const readBf16Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n = mlx.mlx_array_size(ca);
+            const p = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, p[0..n]);
+        }
+    }.run;
+
+    const Arm = struct {
+        label: []const u8,
+        fused_rt: u8, // 1=off, 2=on
+        fused_sh: u8, // 1=off, 2=on
+        min_p: c_int, // 0=default(128/192), 32=unlock
+    };
+    const arms = [_]Arm{
+        .{ .label = "Base (MOE_GROUPED=1, 11L)", .fused_rt = 1, .fused_sh = 1, .min_p = 0 },
+        .{ .label = "Base + S2_REUSE_MIN_P=32", .fused_rt = 1, .fused_sh = 1, .min_p = 32 },
+        .{ .label = "Step2A (FUSED_RT=1)", .fused_rt = 2, .fused_sh = 1, .min_p = 0 },
+        .{ .label = "Step2B (FUSED_SH=1, stdRT)", .fused_rt = 1, .fused_sh = 2, .min_p = 0 },
+        .{ .label = "Step2B + MIN_P=32 (stdRT)", .fused_rt = 1, .fused_sh = 2, .min_p = 32 },
+        .{ .label = "Step2A+2B + MIN_P=32 (6L)", .fused_rt = 2, .fused_sh = 2, .min_p = 32 },
+    };
+
+    const n_warm: usize = 3;
+    const n_bench: usize = 10;
+    const scale_40l: f64 = 40.0 / @as(f64, @floatFromInt(n_bench));
+
+    for ([_]c_int{ 4, 7, 12, 16 }) |m_c| {
+        const x_in = try makeRandBf16(0x22B2_0000 + @as(u64, @intCast(m_c)), &[_]c_int{ 1, m_c, @intCast(k_dim) }, 0.04, st);
+        defer _ = mlx.mlx_array_free(x_in);
+        try evalSync(x_in);
+
+        // Reference: Baseline MOE_GROUPED=1 (FUSED_RT=0, FUSED_SH=0, MIN_P=default)
+        _ = h8m.setMoeGrpFusedRtOverrideForTest(1);
+        _ = h8m.setMoeGrpFusedShOverrideForTest(1);
+        tnx.hint4l.moe.setH4lS2ReuseMinPOverride(0);
+        const y_ref = try h8m.forwardLayerWithPreQuant(&cfg_moe, &mw, x_in, null, null, null, 0, st);
+        defer _ = mlx.mlx_array_free(y_ref);
+        const ref_f = try readF32(y_ref, st);
+        defer alloc.free(ref_f);
+
+        std.debug.print("  --- M={d} (P={d}) Parity + 4x-Repeat 0-ULP + 40L Microbench ---\n", .{ m_c, m_c * @as(c_int, @intCast(topk)) });
+        var base_ms: f64 = 0.0;
+        for (arms, 0..) |arm, ai| {
+            _ = h8m.setMoeGrpFusedRtOverrideForTest(arm.fused_rt);
+            _ = h8m.setMoeGrpFusedShOverrideForTest(arm.fused_sh);
+            tnx.hint4l.moe.setH4lS2ReuseMinPOverride(arm.min_p);
+
+            const y_cur = try h8m.forwardLayerWithPreQuant(&cfg_moe, &mw, x_in, null, null, null, 0, st);
+            defer _ = mlx.mlx_array_free(y_cur);
+            const cur_bits = try readBf16Bits(alloc, y_cur, st);
+            defer alloc.free(cur_bits);
+            const cur_f = try readF32(y_cur, st);
+            defer alloc.free(cur_f);
+
+            const cos_v = cosine(ref_f, cur_f);
+            const diff_v = maxAbsDiff(ref_f, cur_f);
+            try testing.expect(cos_v > 0.9999);
+            try testing.expect(diff_v < 1e-2);
+
+            // 4x repeat 0-ULP determinism check (1 baseline + 3 repeats)
+            for (0..3) |_| {
+                const y_rep = try h8m.forwardLayerWithPreQuant(&cfg_moe, &mw, x_in, null, null, null, 0, st);
+                defer _ = mlx.mlx_array_free(y_rep);
+                const rep_bits = try readBf16Bits(alloc, y_rep, st);
+                defer alloc.free(rep_bits);
+                try testing.expectEqualSlices(u16, cur_bits, rep_bits);
+            }
+
+            // 40L timed microbench
+            for (0..n_warm) |_| {
+                const yw = try h8m.forwardLayerWithPreQuant(&cfg_moe, &mw, x_in, null, null, null, 0, st);
+                defer _ = mlx.mlx_array_free(yw);
+                try evalSync(yw);
+            }
+            const t0 = nowNs();
+            for (0..n_bench) |_| {
+                const yb = try h8m.forwardLayerWithPreQuant(&cfg_moe, &mw, x_in, null, null, null, 0, st);
+                defer _ = mlx.mlx_array_free(yb);
+                try evalSync(yb);
+            }
+            const ms_40l = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6 * scale_40l;
+            if (ai == 0) base_ms = ms_40l;
+            const speedup = if (ms_40l > 0.0) base_ms / ms_40l else 0.0;
+            std.debug.print(
+                "    {s:<28} | 40L={d:6.2}ms ({d:.2}x) | cos={d:.7} max={e:.2} | 4x-0ULP=OK\n",
+                .{ arm.label, ms_40l, speedup, cos_v, diff_v },
+            );
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 22B Grouped+Shared Solo MoE exact -> PASS\n", .{});
+}

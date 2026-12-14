@@ -212,6 +212,7 @@ pub fn adaptiveMaxDepth() u32 {
 var g_ev_logged: std.atomic.Value(bool) = .init(false);
 var g_verify_eval_every: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=disabled(end-only), >0=cadence
 var g_verify_eval_kick: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=disabled, >0=kick at li==0 then every kick layers
+var g_verify_eval_early_kick: std.atomic.Value(i32) = .init(-1); // -1=unset, 0=off, 1..39=single kick at li==v-1, 102..139=N=(v-100) kicks, >=10000=pair a,b
 var g_group_eval_kick: std.atomic.Value(i32) = .init(-2); // -2=unset, -1=inherit verifyEvalKick, 0=disabled, 1..40=every N layers
 var g_verify_lm_q2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_draft_lm_norerank_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -721,6 +722,34 @@ fn verifyEvalKick() usize {
         break :blk @max(0, parsed);
     } else 4;
     g_verify_eval_kick.store(val, .monotonic);
+    return @intCast(val);
+}
+
+/// Opt-in solo `B=1` early-wakeup kick schedule (`MLX_SERVE_QWEN4_VERIFY_EVAL_EARLY_KICK`, default `0` = OFF):
+/// - `0`: OFF (zero impact; falls back to `VERIFY_EVAL_KICK` / `VERIFY_KICK_SCHED` / `VERIFY_EVAL_EVERY`).
+/// - `1..39`: kick ONCE after layer `li == v - 1` (e.g., `1` -> `li == 0` only, `2` -> `li == 1` only) and suppress all subsequent mid-pass kicks.
+/// - `102..139`: `N = v - 100` evenly-spaced kicks starting at `li == 0` (e.g., `102` -> `li == 0` and `li == n_layers / 2` = `20` on 40L).
+/// - `"a,b"` (`a, b in 1..39`, e.g., `"1,21"`): kick after `li == a - 1` and `li == b - 1`.
+/// Strictly solo `trunkVerifyForward` only; `B>=2` `trunkVerifyForwardGroup` never reads this flag.
+fn verifyEvalEarlyKick() usize {
+    const cached = g_verify_eval_early_kick.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    const val: i32 = if (std.c.getenv("MLX_SERVE_QWEN4_VERIFY_EVAL_EARLY_KICK")) |raw| blk: {
+        const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (trimmed.len == 0) break :blk 0;
+        if (std.mem.indexOfScalar(u8, trimmed, ',')) |comma| {
+            const a = std.fmt.parseInt(i32, std.mem.trim(u8, trimmed[0..comma], " \t"), 10) catch 0;
+            const b = std.fmt.parseInt(i32, std.mem.trim(u8, trimmed[comma + 1 ..], " \t"), 10) catch 0;
+            if (a >= 1 and a <= 39 and b >= 1 and b <= 39) break :blk 10000 + a * 100 + b;
+            if (a >= 1 and a <= 39) break :blk a;
+            break :blk 0;
+        }
+        const parsed = std.fmt.parseInt(i32, trimmed, 10) catch 0;
+        if (parsed >= 1 and parsed <= 39) break :blk parsed;
+        if (parsed >= 102 and parsed <= 139) break :blk parsed;
+        break :blk 0;
+    } else 0;
+    g_verify_eval_early_kick.store(val, .monotonic);
     return @intCast(val);
 }
 
@@ -6517,6 +6546,31 @@ fn verifyKicksAfter(li: usize, n_layers: usize, kick_sched: bool, kick: usize, e
     return (ev_every > 0 and li + 1 < n_layers and (li + 1) % ev_every == 0) or next_ple_ids;
 }
 
+fn verifyEarlyKickMatches(li: usize, n_layers: usize, early_kick: usize) bool {
+    if (early_kick == 0 or li + 1 >= n_layers) return false;
+    if (early_kick <= 39) return li == early_kick - 1;
+    if (early_kick >= 102 and early_kick <= 139) {
+        const n_kicks = early_kick - 100;
+        var ki: usize = 0;
+        while (ki < n_kicks) : (ki += 1) {
+            if (li == (ki * n_layers) / n_kicks) return true;
+        }
+        return false;
+    }
+    if (early_kick >= 10000) {
+        const rem = early_kick - 10000;
+        const a = rem / 100;
+        const b = rem % 100;
+        return (a >= 1 and li == a - 1) or (b >= 1 and li == b - 1);
+    }
+    return false;
+}
+
+fn verifyKicksAfterSolo(li: usize, n_layers: usize, kick_sched: bool, kick: usize, ev_every: usize, early_kick: usize, next_ple_ids: bool) bool {
+    if (early_kick > 0) return verifyEarlyKickMatches(li, n_layers, early_kick) or next_ple_ids;
+    return verifyKicksAfter(li, n_layers, kick_sched, kick, ev_every, next_ple_ids);
+}
+
 const GroupCadence = struct {
     kick: usize,
     schedule: bool,
@@ -6548,6 +6602,58 @@ test "gpu-q4h8: group cadence preserves solo and last write step" {
         }
         try std.testing.expectEqual(expected, count);
         try std.testing.expectEqual(final_layer, last);
+    }
+}
+
+test "gpu-q4h8: solo early-wakeup kick schedule" {
+    // early_kick=0 matches verifyKicksAfter identically (including KICK=1,2,3).
+    for ([_]usize{ 0, 1, 2, 3 }) |k| {
+        for (0..40) |li| {
+            try std.testing.expectEqual(
+                verifyKicksAfter(li, 40, false, k, 1, false),
+                verifyKicksAfterSolo(li, 40, false, k, 1, 0, false),
+            );
+        }
+    }
+    // KICK=1 -> 39 kicks (last 38); KICK=2 -> 20 kicks (last 37).
+    for ([_]usize{ 1, 2 }, [_]usize{ 39, 20 }, [_]usize{ 38, 37 }) |k, exp_cnt, exp_last| {
+        var cnt: usize = 0;
+        var last: usize = 0;
+        for (0..40) |li| {
+            if (verifyKicksAfterSolo(li, 40, false, k, 0, 0, false)) {
+                cnt += 1;
+                last = li;
+            }
+        }
+        try std.testing.expectEqual(exp_cnt, cnt);
+        try std.testing.expectEqual(exp_last, last);
+    }
+    // Single-kick: =1 -> li==0 only; =2 -> li==1 only; overrides kick=3.
+    for ([_]usize{ 1, 2, 4 }, [_]usize{ 0, 1, 3 }) |ek, exp_li| {
+        var cnt: usize = 0;
+        var hit: usize = 999;
+        for (0..40) |li| {
+            if (verifyKicksAfterSolo(li, 40, false, 3, 1, ek, false)) {
+                cnt += 1;
+                hit = li;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), cnt);
+        try std.testing.expectEqual(exp_li, hit);
+    }
+    // Multi-kick: =102 -> li==0 and li==20; pair "1,21" (10121) -> li==0 and li==20.
+    for ([_]usize{ 102, 10121 }) |ek| {
+        var cnt: usize = 0;
+        var hits: [4]usize = @splat(999);
+        for (0..40) |li| {
+            if (verifyKicksAfterSolo(li, 40, false, 3, 1, ek, false)) {
+                hits[cnt] = li;
+                cnt += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), cnt);
+        try std.testing.expectEqual(@as(usize, 0), hits[0]);
+        try std.testing.expectEqual(@as(usize, 20), hits[1]);
     }
 }
 
@@ -6860,6 +6966,7 @@ pub fn trunkVerifyForward(
     const kick: usize = verifyEvalKick();
     const kick_sched = verifyKickSchedEnabled();
     const ev_every = verifyEvalEvery();
+    const early_kick = verifyEvalEarlyKick();
 
     // The last commit's deferred writes (`round_writes.zig`) ride this verify's LAST async step: by then the layers
     // before it have scheduled the ones they read, so the step encodes only the rest (the last layers' state and
@@ -6870,7 +6977,7 @@ pub fn trunkVerifyForward(
         while (lk > 0) {
             lk -= 1;
             const nxt_ple = has_ple and lk + 1 < m.layers.len and m.layers[lk + 1].ple != null;
-            if (verifyKicksAfter(lk, m.layers.len, kick_sched, kick, ev_every, nxt_ple and ids_override_opt != null)) {
+            if (verifyKicksAfterSolo(lk, m.layers.len, kick_sched, kick, ev_every, early_kick, nxt_ple and ids_override_opt != null)) {
                 last_kick = lk;
                 break;
             }
@@ -7056,7 +7163,7 @@ pub fn trunkVerifyForward(
             }
         }
         const next_is_ple = has_ple and li + 1 < m.layers.len and m.layers[li + 1].ple != null;
-        const do_async_eval = verifyKicksAfter(li, m.layers.len, kick_sched, kick, ev_every, next_is_ple and ids_override_opt != null);
+        const do_async_eval = verifyKicksAfterSolo(li, m.layers.len, kick_sched, kick, ev_every, early_kick, next_is_ple and ids_override_opt != null);
         if (tl_mtp_detail == null and do_async_eval) {
             var step_buf: [3]Array = .{ h, .{ .ctx = null }, .{ .ctx = null } };
             var step_n: usize = 1;
@@ -22798,6 +22905,8 @@ fn runOverlapParity(st: Stream, n_taps: usize, b_overlap: bool) !void {
     defer g_df2_defer_commit_flag.store(prev_defer, .monotonic);
     const prev_ov = dflash2_mod.setOverlapOverrideForTest(1);
     defer _ = dflash2_mod.setOverlapOverrideForTest(prev_ov);
+    const prev_1c = dflash2_mod.setOverlap1ChainOverrideForTest(1);
+    defer _ = dflash2_mod.setOverlap1ChainOverrideForTest(prev_1c);
     draft_overlap.reenableForTest();
 
     // The drafter taps trunk layer 1 (target 0 plus the default layer shift of 1).

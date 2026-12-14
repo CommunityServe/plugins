@@ -922,6 +922,10 @@ var g_moe_h4l_regdirect_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 var g_moe_h4l_regdirect_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_selfgrp_m8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'|'true')
 var g_moe_selfgrp_m8_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_grp_fused_rt_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'|'true')
+var g_moe_grp_fused_rt_logged: std.atomic.Value(bool) = .init(false);
+var g_moe_grp_fused_sh_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'|'true')
+var g_moe_grp_fused_sh_logged: std.atomic.Value(bool) = .init(false);
 
 /// Opt-in Big Swing #1A 2-Pass Direct HINT4L->INT8 NAX MoE (`MODE 31/32/33`, `MLX_SERVE_QWEN4_MOE_H4L_2PASS=1`, default OFF, B>=2 only).
 pub fn moeH4l2PassEnabled() bool {
@@ -957,6 +961,43 @@ pub fn moeSelfGrpM8Enabled() bool {
     } else false;
     g_moe_selfgrp_m8_flag.store(if (on) 2 else 1, .monotonic);
     return on;
+}
+
+/// Opt-in Wave 22B Step 2A: fuse `rotateHint8 + router + topk + shared_gate` via 1-launch `moeRotRouterTopKGate`
+/// on `B=1` `MOE_GROUPED=1` small-M (`M<=16`) (`MLX_SERVE_QWEN4_MOE_GRP_FUSED_RT=1`, default OFF, strictly orthogonal to `GRP_FUSED_SH`).
+pub fn moeGrpFusedRtEnabled() bool {
+    const cached = g_moe_grp_fused_rt_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_GRP_FUSED_RT")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_grp_fused_rt_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `g_moe_grp_fused_rt_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setMoeGrpFusedRtOverrideForTest(val: u8) u8 {
+    return g_moe_grp_fused_rt_flag.swap(val, .monotonic);
+}
+
+/// Opt-in Wave 22B Step 2B: Parallel Grouped+Shared HINT4L S1 & S2 (`moeGroupedGemvHint4lS1WithShared` + `swigluRotHint8`
+/// + `moeGroupedGemvHint4lS2WithShared` + `moeSumTopKWithShared`) on `B=1` `MOE_GROUPED=1` small-M (`M=2..16`, `P<=128`)
+/// (`MLX_SERVE_QWEN4_MOE_GRP_FUSED_SH=1`, default OFF, strictly orthogonal to `GRP_FUSED_RT`).
+pub fn moeGrpFusedShEnabled() bool {
+    const cached = g_moe_grp_fused_sh_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_GRP_FUSED_SH")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_grp_fused_sh_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `g_moe_grp_fused_sh_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setMoeGrpFusedShOverrideForTest(val: u8) u8 {
+    return g_moe_grp_fused_sh_flag.swap(val, .monotonic);
 }
 
 /// Opt-in Wave 14A Direct Weight-Stationary Inline INT8 NAX MoE (`MLX_SERVE_QWEN4_MOE_WS_I8`, default `0` OFF, B>=2 only):
@@ -3836,6 +3877,102 @@ fn forwardAtLayer(
     };
     const in_ms_grp = cmm.inMultiStreamGroup();
     const dec_max_m: c_int = if (mw.routed == .hint4l) effH4lDecodeMaxM() else moeDecodeMaxM();
+    var inds_use: Array = .{ .ctx = null };
+    defer cmm.freeArr(&inds_use);
+    var scores_use: Array = .{ .ctx = null };
+    defer cmm.freeArr(&scores_use);
+    var sg_raw: Array = .{ .ctx = null };
+    defer cmm.freeArr(&sg_raw);
+
+    // Wave 22B Step 2A (MLX_SERVE_QWEN4_MOE_GRP_FUSED_RT=1, default OFF):
+    // On B=1 MOE_GROUPED=1 small-M (M <= 16), fuse rotateHint8 + router + topk + shared_gate into 1 launch
+    // and seed x_cache so both shared_gate_up and routed Stage-1 reuse rrg.x_rot.
+    const use_grp_fused_rt = moeGrpFusedRtEnabled() and
+        !in_ms_grp and b == 1 and
+        mlx.streamIsGpu(s) and !hessian.isActive() and
+        x_2d.ctx != null and
+        m >= 1 and m <= tnx.hint8_gemv.max_m and
+        groupedMoeEnabled() and m >= groupedMinM() and
+        x_dt == .bfloat16 and
+        mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+        k >= 256 and k <= 4096 and @rem(k, 256) == 0 and
+        e >= 16 and e <= 256 and @rem(e, 16) == 0 and
+        topk >= 1 and topk <= 32 and topk <= e and
+        (mw.routed == .hint4l or mw.routed == .hint8);
+    if (use_grp_fused_rt) {
+        if (!g_moe_grp_fused_rt_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged Wave 22B Step 2A fused moeRotRouterTopKGate on B=1 grouped MoE (M={d}, E={d}, topk={d}, pre_rot={any})\n", .{ m, e, topk, x_rot_opt != null });
+        }
+        if (x_rot_opt == null) {
+            var rrg_grp = try tnx.hint8_moe_fused.moeRotRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, xrot_dt_moe, out_dt, s);
+            defer rrg_grp.deinit();
+            try x_cache.seedRot(x_key, m, k, rrg_grp.x_rot);
+            inds_use = rrg_grp.inds;
+            rrg_grp.inds = .{ .ctx = null };
+            scores_use = rrg_grp.scores;
+            rrg_grp.scores = .{ .ctx = null };
+            sg_raw = rrg_grp.s_gate;
+            rrg_grp.s_gate = .{ .ctx = null };
+        } else {
+            const rt_grp = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+            inds_use = rt_grp.inds_u32;
+            scores_use = rt_grp.scores;
+            sg_raw = rt_grp.sg_logit;
+        }
+    }
+
+    // Wave 22B Step 2B (MLX_SERVE_QWEN4_MOE_GRP_FUSED_SH=1, default OFF):
+    // Parallel Grouped+Shared HINT4L S1 & S2 (grid.z = max_u + ceil(M/8)), strictly orthogonal to GRP_FUSED_RT.
+    const grp_fused_sh_ok = blk_sh_ok: {
+        if (!moeGrpFusedShEnabled() or in_ms_grp or b != 1 or
+            !mlx.streamIsGpu(s) or hessian.isActive() or
+            x.ctx == null or x_2d.ctx == null or
+            x_dt != .bfloat16 or out_dt != .bfloat16 or
+            defer_mode != .none or
+            m < 2 or m > tnx.hint8_gemv.max_m or
+            total_pairs < 1 or total_pairs > 128 or
+            !groupedMoeEnabled() or m < groupedMinM() or
+            moeGroupS2FuseMode() != 0 or
+            mw.routed != .hint4l or
+            mw.routed.hint4l.group_size != 16 or hint4lNLut(&mw.routed.hint4l) != 16 or
+            (h4lI8CacheDecodeEnabled() and mw.routed.hint4l.cache != null) or
+            mw.shared_gate_up == null or mw.shared_gate_up.? != .hint8 or mw.shared_down != .hint8 or
+            c.shared_expert_intermediate_size != c.moe_intermediate_size or
+            k < 256 or k > 4096 or @rem(k, 256) != 0 or
+            inter < 256 or @rem(inter, 256) != 0 or
+            e < 1 or e > 256 or topk < 1 or topk > 32 or topk > e)
+        {
+            break :blk_sh_ok false;
+        }
+        const sgu_chk = &mw.shared_gate_up.?.hint8;
+        const sdn_chk = &mw.shared_down.hint8;
+        if (sgu_chk.fmt.scale != .block or sgu_chk.fmt.h != 256 or sgu_chk.fmt.b != 256 or sgu_chk.fmt.wrow or
+            sdn_chk.fmt.scale != .block or sdn_chk.fmt.h != 256 or sdn_chk.fmt.b != 256 or sdn_chk.fmt.wrow or
+            (sgu_chk.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(sgu_chk.rows), @intCast(sgu_chk.cols))) or
+            (sdn_chk.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(sdn_chk.rows), @intCast(sdn_chk.cols))))
+        {
+            break :blk_sh_ok false;
+        }
+        if (sgu_chk.q.ctx == null or sgu_chk.s.ctx == null or sdn_chk.q.ctx == null or sdn_chk.s.ctx == null) {
+            break :blk_sh_ok false;
+        }
+        if (mlx.mlx_array_dtype(sgu_chk.q) != .int8 or mlx.mlx_array_dtype(sgu_chk.s) != .float32 or
+            mlx.mlx_array_dtype(sdn_chk.q) != .int8 or mlx.mlx_array_dtype(sdn_chk.s) != .float32)
+        {
+            break :blk_sh_ok false;
+        }
+        const nb_k_sh = @divExact(k, 256);
+        const nb_i_sh = @divExact(inter, 256);
+        const sgu_q_sh = mlx.getShape(sgu_chk.q);
+        const sgu_s_sh = mlx.getShape(sgu_chk.s);
+        const sdn_q_sh = mlx.getShape(sdn_chk.q);
+        const sdn_s_sh = mlx.getShape(sdn_chk.s);
+        break :blk_sh_ok sgu_q_sh.len == 2 and sgu_q_sh[0] == inter * 2 and sgu_q_sh[1] == k and
+            sgu_s_sh.len == 2 and sgu_s_sh[0] == nb_k_sh and sgu_s_sh[1] == inter * 2 and
+            sdn_q_sh.len == 2 and sdn_q_sh[0] == k and sdn_q_sh[1] == inter and
+            sdn_s_sh.len == 2 and sdn_s_sh[0] == nb_i_sh and sdn_s_sh[1] == k;
+    };
+
     const use_h4l_regdirect = in_ms_grp and moeH4lRegDirectEnabled() and
         mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
         m >= 16 and m <= 512 and total_pairs >= 1 and total_pairs <= 8192 and
@@ -3864,7 +4001,9 @@ fn forwardAtLayer(
     var final_s: Array = .{ .ctx = null };
     defer cmm.freeArr(&final_s);
     var final_cfg: ?tnx.Config = null;
-    var s_down = if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
+    var s_down = if (grp_fused_sh_ok)
+        Array{ .ctx = null }
+    else if (!h8l.trunkQ4AllEnabled() and m > tnx.hint8_gemv.max_m and mw.shared_gate_up != null and mw.shared_down == .hint8 and
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
     blk_sf: {
@@ -3988,13 +4127,7 @@ fn forwardAtLayer(
     defer cmm.freeArr(&s_down);
 
     // Router (1-dispatch moeRouterTopKGate when BF16 router+gate & small M, else matmul + routeTopK)
-    var inds_use: Array = .{ .ctx = null };
-    defer cmm.freeArr(&inds_use);
-    var scores_use: Array = .{ .ctx = null };
-    defer cmm.freeArr(&scores_use);
-    var sg_raw: Array = .{ .ctx = null };
-    defer cmm.freeArr(&sg_raw);
-
+    // Skipped if Wave 22B Step 2A (use_grp_fused_rt) already populated inds_use/scores_use/sg_raw.
     const can_fused_router = moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
         x_2d.ctx != null and
         m >= 1 and m <= tnx.hint8_gemv.max_m and x_dt == .bfloat16 and
@@ -4013,60 +4146,127 @@ fn forwardAtLayer(
         topk >= 1 and topk <= 16 and e >= topk and e <= 256 and @rem(k, 64) == 0 and
         (mw.routed == .hint8 or mw.routed == .hint4l);
 
-    if (can_fused_router) {
-        if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
-        }
-        const rt_fus = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
-        inds_use = rt_fus.inds_u32;
-        scores_use = rt_fus.scores;
-        sg_raw = rt_fus.sg_logit;
-    } else if (can_i8_router) {
-        const fmt_r: h8l.Format = if (mw.shared_gate_up != null and mw.shared_gate_up.? == .hint8 and
-            mw.shared_gate_up.?.hint8.fmt.scale == .block and
-            mw.shared_gate_up.?.hint8.fmt.h == 256 and
-            mw.shared_gate_up.?.hint8.fmt.b == 256)
-            mw.shared_gate_up.?.hint8.fmt
-        else
-            .{ .h = 256, .scale = .block, .b = 256 };
-        const qx = if (want_quant_with_rot) blk_qwr_r: {
-            if (!g_moe_quant_with_rot_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged fused quantizeI8WithRot for MoE small-M (M={d}, K={d})\n", .{ m, k });
+    if (inds_use.ctx == null) {
+        if (can_fused_router) {
+            if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
             }
-            break :blk_qwr_r try x_cache.getQuantWithRot(x_key, x_2d, fmt_r, xrot_dt_moe, s);
-        } else try x_cache.getQuant(x_key, x_2d, fmt_r, s);
-        if (!g_moe_router_i8_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged HINT8 NAX fused moeRouterTopKGatePrefillI8 (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
-        }
-        const allow_router_splitn = in_ms_grp or ((h8l.packedPrefillTileMode() > 0 or routerSplitNPrefillEnabled()) and m >= 17 and m <= 1024);
-        const rt_i8 = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(qx.q, qx.s, mw.router_q, mw.router_s, mw.sg_rot_f32, topk, out_dt, allow_router_splitn, s);
-        inds_use = rt_i8.inds_u32;
-        scores_use = rt_i8.scores;
-        sg_raw = rt_i8.sg_logit;
-    } else if (can_prefill_fused_router) {
-        if (!g_moe_router_prefill_fused_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] engaged fused moeRouterTopKGatePrefill (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
-        }
-        const rt_pf = try tnx.hint8_moe_fused.moeRouterTopKGatePrefill(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
-        inds_use = rt_pf.inds_u32;
-        scores_use = rt_pf.scores;
-        sg_raw = rt_pf.sg_logit;
-    } else {
-        if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
-        const r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
-        defer _ = mlx.mlx_array_free(r_logits);
-        const rgate: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
-            .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
-            .hint8, .q4 => null,
-        };
-        const routed = try routeTopK(r_logits, topk, out_dt, rgate, s);
-        inds_use = routed.inds;
-        scores_use = routed.scores;
-        if (routed.gate_logit.ctx != null) {
-            sg_raw = routed.gate_logit;
+            const rt_fus = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+            inds_use = rt_fus.inds_u32;
+            scores_use = rt_fus.scores;
+            sg_raw = rt_fus.sg_logit;
+        } else if (can_i8_router) {
+            const fmt_r: h8l.Format = if (mw.shared_gate_up != null and mw.shared_gate_up.? == .hint8 and
+                mw.shared_gate_up.?.hint8.fmt.scale == .block and
+                mw.shared_gate_up.?.hint8.fmt.h == 256 and
+                mw.shared_gate_up.?.hint8.fmt.b == 256)
+                mw.shared_gate_up.?.hint8.fmt
+            else
+                .{ .h = 256, .scale = .block, .b = 256 };
+            const qx = if (want_quant_with_rot) blk_qwr_r: {
+                if (!g_moe_quant_with_rot_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged fused quantizeI8WithRot for MoE small-M (M={d}, K={d})\n", .{ m, k });
+                }
+                break :blk_qwr_r try x_cache.getQuantWithRot(x_key, x_2d, fmt_r, xrot_dt_moe, s);
+            } else try x_cache.getQuant(x_key, x_2d, fmt_r, s);
+            if (!g_moe_router_i8_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged HINT8 NAX fused moeRouterTopKGatePrefillI8 (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+            }
+            const allow_router_splitn = in_ms_grp or ((h8l.packedPrefillTileMode() > 0 or routerSplitNPrefillEnabled()) and m >= 17 and m <= 1024);
+            const rt_i8 = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(qx.q, qx.s, mw.router_q, mw.router_s, mw.sg_rot_f32, topk, out_dt, allow_router_splitn, s);
+            inds_use = rt_i8.inds_u32;
+            scores_use = rt_i8.scores;
+            sg_raw = rt_i8.sg_logit;
+        } else if (can_prefill_fused_router) {
+            if (!g_moe_router_prefill_fused_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged fused moeRouterTopKGatePrefill (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+            }
+            const rt_pf = try tnx.hint8_moe_fused.moeRouterTopKGatePrefill(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+            inds_use = rt_pf.inds_u32;
+            scores_use = rt_pf.scores;
+            sg_raw = rt_pf.sg_logit;
         } else {
-            sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
+            const r_logits = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+            defer _ = mlx.mlx_array_free(r_logits);
+            const rgate: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                .hint8, .q4 => null,
+            };
+            const routed = try routeTopK(r_logits, topk, out_dt, rgate, s);
+            inds_use = routed.inds;
+            scores_use = routed.scores;
+            if (routed.gate_logit.ctx != null) {
+                sg_raw = routed.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
         }
+    }
+
+    if (grp_fused_sh_ok) {
+        const h4_sh = &mw.routed.hint4l;
+        const sgu_sh = &mw.shared_gate_up.?.hint8;
+        const sdn_sh = &mw.shared_down.hint8;
+        _ = g_moe_gemv_calls.fetchAdd(1, .monotonic);
+        if (!g_moe_grp_fused_sh_logged.swap(true, .monotonic)) {
+            log.info("[qwen4_hint8] engaged Wave 22B Step 2B parallel grouped+shared HINT4L MoE (M={d}, P={d}, fused_rt={any})\n", .{ m, total_pairs, use_grp_fused_rt });
+        }
+        const x_rot_sh = if (h8l.xrotF32Enabled()) try x_cache.getRotF32(x_2d.ctx, x_2d, s) else try x_cache.getRotBf16(x_2d.ctx, x_2d, s);
+        const inds_u32_sh = try flattenIndsU32(inds_use, total_pairs, s);
+        defer _ = mlx.mlx_array_free(inds_u32_sh);
+        var grp_sh = try tnx.hint8_moe_fused.moeGroupSmallM(inds_u32_sh, total_pairs, e, s);
+        defer grp_sh.deinit();
+        const y1_sh_all = try tnx.hint4l.moe.moeGroupedGemvHint4lS1WithShared(
+            x_rot_sh,
+            h4_sh.decodeGuQ(),
+            h4_sh.decodeGuM(),
+            h4_sh.decodeGuS(),
+            &grp_sh,
+            sgu_sh.q,
+            sgu_sh.s,
+            m,
+            inter * 2,
+            k,
+            topk,
+            out_dt,
+            s,
+        );
+        defer _ = mlx.mlx_array_free(y1_sh_all);
+        const act_rot_sh_all = try tnx.hint8_moe_fused.swigluRotHint8(y1_sh_all, xrot_dt_moe, s);
+        defer _ = mlx.mlx_array_free(act_rot_sh_all);
+        var s2_sh = try tnx.hint4l.moe.moeGroupedGemvHint4lS2WithShared(
+            act_rot_sh_all,
+            h4_sh.decodeDnQ(),
+            h4_sh.decodeDnM(),
+            h4_sh.decodeDnS(),
+            &grp_sh,
+            scores_use,
+            sdn_sh.q,
+            sdn_sh.s,
+            m,
+            k,
+            inter,
+            topk,
+            out_dt,
+            s,
+        );
+        defer s2_sh.deinit();
+        const tot_2d_sh = try tnx.hint8_moe_fused.moeSumTopKWithShared(
+            s2_sh.y_routed,
+            s2_sh.y_shared,
+            sg_raw,
+            m,
+            k,
+            topk,
+            out_dt,
+            s,
+        );
+        defer _ = mlx.mlx_array_free(tot_2d_sh);
+        var out_sh = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out_sh);
+        try mlx.check(mlx.mlx_reshape(&out_sh, tot_2d_sh, &[_]c_int{ b, seq, k }, 3, s));
+        return .{ .merged = out_sh };
     }
 
     // Wave 16: Zero-SMEM, Zero-Barrier, Zero-Atomic Register-Direct bT INT8-NAX MoE (MODE 31/36/37 + rotQuant256 + moeSumTopKWithSharedInv).
@@ -4842,6 +5042,8 @@ test "qwen4_hint8: Big Swing #1 moeH4l2PassEnabled and moeSelfGrpM8Enabled defau
     try checkBool("MLX_SERVE_QWEN4_MOE_H4L_2PASS", &g_moe_h4l_2pass_flag, &moeH4l2PassEnabled);
     try checkBool("MLX_SERVE_QWEN4_MOE_H4L_REGDIRECT", &g_moe_h4l_regdirect_flag, &moeH4lRegDirectEnabled);
     try checkBool("MLX_SERVE_QWEN4_MOE_SELFGRP_M8", &g_moe_selfgrp_m8_flag, &moeSelfGrpM8Enabled);
+    try checkBool("MLX_SERVE_QWEN4_MOE_GRP_FUSED_RT", &g_moe_grp_fused_rt_flag, &moeGrpFusedRtEnabled);
+    try checkBool("MLX_SERVE_QWEN4_MOE_GRP_FUSED_SH", &g_moe_grp_fused_sh_flag, &moeGrpFusedShEnabled);
 }
 
 test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {

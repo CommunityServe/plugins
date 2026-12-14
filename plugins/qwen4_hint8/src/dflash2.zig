@@ -60,6 +60,7 @@ var g_tree_max_ch_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 1..8 (defa
 var g_calib_slope_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_calib_decay_bits: std.atomic.Value(u32) = .init(0); // 0=unset, else @bitCast(f32)
 var g_nax_attn_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_nax_attn_wide_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1') for q_len in 9..16 only
 var g_nax_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_nax_swiglu_logged: std.atomic.Value(bool) = .init(false);
 var g_ev_step_ms_bits: std.atomic.Value(u32) = .init(std.math.maxInt(u32)); // maxInt=unset, else @bitCast(f32)
@@ -86,6 +87,7 @@ var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=def
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
+var g_overlap_1chain_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_splash_budget_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
 var g_splash_budget_logged: std.atomic.Value(bool) = .init(false);
 var g_splash_fork_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
@@ -458,6 +460,43 @@ pub fn naxAttnEnabled() bool {
     return envFlagEnabled(&g_nax_attn_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN");
 }
 
+/// Opt-in wide-block NAX fused attention (`MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN_WIDE=1`, default OFF):
+/// engages `use_nax_attn` ONLY when `q_len in 9..16`, leaving `q_len <= 8` (and all `B=64 W=4` rounds)
+/// 100% untouched on the fast non-NAX fused attention path.
+pub fn naxAttnWideEnabled() bool {
+    return envFlagEnabled(&g_nax_attn_wide_flag, "MLX_SERVE_QWEN4_DFLASH2_NAX_ATTN_WIDE");
+}
+
+pub fn setNaxAttnWideOverrideForTest(mode: u8) u8 {
+    return g_nax_attn_wide_flag.swap(mode, .monotonic);
+}
+
+pub fn naxAttnActiveForQ(q_len: u32) bool {
+    return naxAttnEnabled() or (naxAttnWideEnabled() and q_len > 8 and q_len <= 16);
+}
+
+pub fn naxAttnSupportedForQ(w: *const Dflash2Weights, q_len: u32, s: Stream) bool {
+    const cfg = &w.config;
+    return naxAttnActiveForQ(q_len) and
+        mlx.streamIsGpu(s) and
+        tnx.nax() and
+        cfg.head_dim == 128 and
+        q_len <= 16 and
+        mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
+}
+
+pub fn fusedAttnSupportedForQ(w: *const Dflash2Weights, q_len: u32, s: Stream) bool {
+    const cfg = &w.config;
+    return naxAttnSupportedForQ(w, q_len, s) or (fusedAttnEnabled() and
+        mlx.streamIsGpu(s) and
+        q_len <= 8 and
+        cfg.head_dim % 8 == 0 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+}
+
 /// Whether persistent tombstoned batched DFlash2 KV ring pool (`Dflash2GroupKvPool`, 5-dispatch
 /// `dflashRingWriteBatch` + 1-dispatch `B=64` `dflashAttnBatchPool`) is enabled
 /// (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`, default false, strictly `n_lanes >= 2`).
@@ -646,6 +685,25 @@ pub fn overlapEnabled() bool {
 
 pub fn setOverlapOverrideForTest(mode: u8) u8 {
     return g_overlap_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in 1-chain overlap context KV (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN=1`, default OFF):
+/// runs `contextKvRows` once at `M = p_rows` instead of `n_chains` (`1..p_rows`) separate chains in
+/// `draft_overlap.paddedContextRows`. Bit-for-bit repeat deterministic across repeated runs (fixed `p_rows`
+/// per round); may differ by <=1 ULP vs serial `M = L` due to MLX Q4 kernel selection.
+pub fn overlap1ChainEnabled() bool {
+    const cached = g_overlap_1chain_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_OVERLAP_1CHAIN")) |raw| blk: {
+        const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true");
+    } else false;
+    g_overlap_1chain_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn setOverlap1ChainOverrideForTest(mode: u8) u8 {
+    return g_overlap_1chain_flag.swap(mode, .monotonic);
 }
 
 /// Test seam: the cached `layerShift()` (127 = read the environment again).
@@ -1087,7 +1145,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -1107,6 +1165,7 @@ pub const Dflash2Weights = struct {
                 @intFromBool(fusedQkvRopeEnabled()),
                 @intFromBool(fusedSwigluEnabled()),
                 @intFromBool(naxAttnEnabled()),
+                @intFromBool(naxAttnWideEnabled()),
                 treeWidth(),
                 calibSlope(),
                 calibDecay(),
@@ -2750,20 +2809,8 @@ pub const Dflash2State = struct {
         const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
-        const use_nax_attn = naxAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            tnx.nax() and
-            cfg.head_dim == 128 and
-            q_len <= 16 and
-            mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
-        const use_fused_attn = use_nax_attn or (fusedAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            q_len <= 8 and
-            cfg.head_dim % 8 == 0 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        const use_fused_attn = fusedAttnSupportedForQ(w, q_len, s);
         if (lazy) |lz| {
             if (!use_fused_attn or lz.q_len != q_len) return error.Dflash2LazyDraftUnsupported;
         }
@@ -3793,20 +3840,8 @@ pub const Dflash2State = struct {
         const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
         const use_fused_qkv_rope = fusedQkvRopeEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
         const use_fused_swiglu = fusedSwigluEnabled() and mlx.streamIsGpu(s);
-        const use_nax_attn = naxAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            tnx.nax() and
-            cfg.head_dim == 128 and
-            q_len <= 16 and
-            mlx.mlx_array_dtype(w.hidden_norm) == .bfloat16 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8;
-        const use_fused_attn = use_nax_attn or (fusedAttnEnabled() and
-            mlx.streamIsGpu(s) and
-            q_len <= 8 and
-            cfg.head_dim % 8 == 0 and
-            cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
-            (cfg.num_attention_heads / cfg.num_key_value_heads) <= 8);
+        const use_nax_attn = naxAttnSupportedForQ(w, q_len, s);
+        const use_fused_attn = fusedAttnSupportedForQ(w, q_len, s);
         var all_qk_norm = true;
         for (w.layers) |*lw_chk| {
             if (lw_chk.q_norm.ctx == null or lw_chk.k_norm.ctx == null) {
@@ -11924,7 +11959,8 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         }
     }
 
-    if ((naxAttnEnabled() or fusedAttnEnabled()) and
+    const q_len_u32: u32 = @intCast(q_len);
+    if ((naxAttnActiveForQ(q_len_u32) or fusedAttnEnabled()) and
         cfg.head_dim % 8 == 0 and
         @rem(hq, hkv) == 0 and
         @divExact(hq, hkv) <= 8)
@@ -11938,7 +11974,7 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         const kc_pw = try makePrewarmZeros(&[_]c_int{ 1, hkv, 64, hd }, dt, s);
         free_list[free_n] = kc_pw;
         free_n += 1;
-        const use_nax_pw = naxAttnEnabled() and tnx.nax() and hd == 128 and q_len <= 16;
+        const use_nax_pw = naxAttnActiveForQ(q_len_u32) and tnx.nax() and hd == 128 and q_len <= 16;
         const a_out = if (use_nax_pw)
             try dflashAttnNax(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, s)
         else if (fusedAttnEnabled() and q_len <= 8)
@@ -13179,6 +13215,35 @@ test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_
         var st: Dflash2State = undefined;
         st.sliding_window = 2048;
         try testing.expectEqual(@as(usize, 2048) + (if (c.on) overlap_pad_rows else 0), st.capLimit());
+    }
+}
+
+test "qwen4_hint8: dflash2 NAX wide attention activates strictly for q_len in 9..16" {
+    const prev_nax = g_nax_attn_flag.swap(1, .monotonic);
+    defer _ = g_nax_attn_flag.swap(prev_nax, .monotonic);
+    const prev_wide = g_nax_attn_wide_flag.swap(1, .monotonic);
+    defer _ = g_nax_attn_wide_flag.swap(prev_wide, .monotonic);
+
+    // Both OFF: false for all q_len.
+    for ([_]u32{ 1, 4, 8, 9, 12, 16, 17 }) |q| {
+        try testing.expect(!naxAttnActiveForQ(q));
+    }
+
+    // WIDE=1, NAX_ATTN=0: false for q_len <= 8 and q_len > 16; true strictly for 9..16.
+    g_nax_attn_wide_flag.store(2, .monotonic);
+    for ([_]u32{ 1, 2, 4, 7, 8 }) |q| {
+        try testing.expect(!naxAttnActiveForQ(q));
+    }
+    for ([_]u32{ 9, 10, 12, 15, 16 }) |q| {
+        try testing.expect(naxAttnActiveForQ(q));
+    }
+    try testing.expect(!naxAttnActiveForQ(17));
+
+    // NAX_ATTN=1: true for all q_len regardless of WIDE.
+    g_nax_attn_flag.store(2, .monotonic);
+    g_nax_attn_wide_flag.store(1, .monotonic);
+    for ([_]u32{ 1, 4, 8, 9, 12, 16 }) |q| {
+        try testing.expect(naxAttnActiveForQ(q));
     }
 }
 
