@@ -3416,6 +3416,9 @@ pub const TrunkGroupKvPool = struct {
         active: bool = false,
         kv_len: c_int = 0,
         base_cache_len: c_int = 0,
+        /// True while host `QsaSlotLayer.{pooled, pooled_buf, raw_tail}` mirrors the pool (prefill);
+        /// cleared on pooled decode commits (`K41`/`K42`) so any subsequent prefill/continuation flushes first.
+        qsa_host_synced: bool = true,
     };
 
     kv_pool: [max_pool_layers]Array = @splat(.{ .ctx = null }), // [cap, 2, hkv, kv_cap, 256] bf16

@@ -565,7 +565,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     else
         null;
     const pos0: u32 = if (f.positions.len > 0) f.positions.slice()[0] else 0;
-    if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound)) {
+    // Let `model.forward` retain `slot.kv_pool_bound` across a short solo prompt's chunk -> final-token tail
+    // call (or flush it when exceeding `kv_pool_cap`), while always flushing GDN/PLE persistent group bindings.
+    if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound)) {
         if (f.cache_ops) |cops| {
             if (f.caches.len > 0) {
                 mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|

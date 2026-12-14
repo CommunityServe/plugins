@@ -373,7 +373,7 @@ pub fn forward(
             ms.reset();
         }
     } else {
-        if (slot.gdn_group_bound or slot.ple_group_bound or slot.kv_pool_bound) {
+        if (slot.gdn_group_bound or slot.ple_group_bound) {
             try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
         }
         if (mtp_slot) |ms| {
@@ -448,12 +448,16 @@ pub fn forward(
         const hd_p: c_int = @intCast(c.head_dim);
         const rd_p: c_int = @intCast(c.rotaryDims());
         const kv_h_p: c_int = @intCast(c.num_key_value_heads);
+        const is_prefill_fwd = if (@hasField(abi.Forward, "prefill"))
+            (f.size < @offsetOf(abi.Forward, "prefill") + @sizeOf(bool) or f.prefill)
+        else
+            true;
         var want_pool_solo = attn.groupKvPoolActiveFor(c) and
             !compileDecodeEnabled() and
-            offset == 0 and
-            seq_len >= 2 and
-            seq_len <= kv_pool_cap_cfg and
-            !(f.logits == .none and (seq_len >= kv_pool_cap_cfg or f.want_hidden)) and
+            offset >= 0 and
+            ((offset == 0 and seq_len >= 2) or (offset > 0 and slot.kv_pool_bound and (seq_len >= 2 or (seq_len == 1 and is_prefill_fwd)))) and
+            offset + seq_len <= kv_pool_cap_cfg and
+            !(offset == 0 and f.logits == .none and (seq_len >= kv_pool_cap_cfg or f.want_hidden)) and
             n_full_pool > 0 and
             n_full_pool <= attn.TrunkGroupKvPool.max_pool_layers and
             mlx.streamIsGpu(s) and
@@ -462,7 +466,7 @@ pub fn forward(
             idx_hd_p == 128 and
             hd_p == 256 and
             (rd_p == 64 or rd_p == 0) and
-            m.trunk_kv_pool.active_count + 1 <= attn.TrunkGroupKvPool.max_pool_cap;
+            (offset > 0 or m.trunk_kv_pool.active_count + 1 <= attn.TrunkGroupKvPool.max_pool_cap);
         if (want_pool_solo) {
             for (0..n_full_pool) |qi_chk| {
                 if (cache_ops.len(cache, attn.kvCacheLayerIdx(c, @intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
@@ -471,7 +475,34 @@ pub fn forward(
                 }
             }
         }
-        if (want_pool_solo) {
+        if (want_pool_solo and offset > 0) {
+            if (m.trunk_kv_pool.findSlot(attn.TrunkGroupKvPool.slotKey(slot))) |existing_row| {
+                const ent = &m.trunk_kv_pool.slots[existing_row];
+                var hist_match = (ent.slot_epoch == slot.kv_pool_epoch and
+                    ent.base_cache_len == 0 and
+                    ent.qsa_host_synced and
+                    ent.kv_len == offset and
+                    m.trunk_kv_pool.n_layers == n_full_pool and
+                    offset + seq_len <= m.trunk_kv_pool.kv_cap);
+                if (hist_match) {
+                    const exp_nb = @divTrunc(offset, 4);
+                    const exp_rem = @rem(offset, 4);
+                    for (0..n_full_pool) |qi_chk| {
+                        const ql = &slot.qsa_layers[kv_pool_full_idxs[qi_chk]];
+                        const tail_len: c_int = if (ql.raw_tail.ctx != null) mlx.getShape(ql.raw_tail)[1] else 0;
+                        if (ql.hist_len != offset or ql.pending_k_len != 0 or ql.pooledCount() != exp_nb or tail_len != exp_rem) {
+                            hist_match = false;
+                            break;
+                        }
+                    }
+                }
+                if (hist_match) {
+                    try m.trunk_kv_pool.syncDeps();
+                    kv_pool_row = existing_row;
+                    use_kv_pool_solo = true;
+                }
+            }
+        } else if (want_pool_solo) {
             const need_cap = @max(@as(usize, 2), m.trunk_kv_pool.active_count + 1);
             if (m.trunk_kv_pool.ensureCapacity(
                 n_full_pool,
@@ -495,6 +526,9 @@ pub fn forward(
                 } else |_| {}
             } else |_| {}
         }
+    }
+    if (!use_kv_pool_solo and slot.kv_pool_bound) {
+        try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
     }
     errdefer if (use_kv_pool_solo) {
         m.trunk_kv_pool.syncDeps() catch {};
@@ -1225,7 +1259,7 @@ pub fn forward(
 
     try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
     if (use_kv_pool_solo) {
-        m.trunk_kv_pool.finishPrefillSlot(kv_pool_row, seq_len);
+        m.trunk_kv_pool.finishPrefillSlot(kv_pool_row, offset + seq_len);
         try m.trunk_kv_pool.syncDeps();
     }
     const df2_async = df2_active and df2AsyncPrefillEnabled();
@@ -1853,12 +1887,24 @@ pub fn forwardPrefillGroup(
                     const ent = &m.trunk_kv_pool.slots[row_opt.?];
                     if (ent.slot_epoch != slots[k].kv_pool_epoch or
                         ent.base_cache_len != 0 or
+                        !ent.qsa_host_synced or
                         ent.kv_len != offsets[k] or
                         slots[k].qsa_layers[li0].hist_len != offsets[k])
                     {
                         want_pool_pf = false;
                         break;
                     }
+                    const exp_nb_g = @divTrunc(offsets[k], 4);
+                    const exp_rem_g = @rem(offsets[k], 4);
+                    for (0..n_full_pool) |qi_g| {
+                        const ql_g = &slots[k].qsa_layers[kv_pool_full_idxs[qi_g]];
+                        const tail_len_g: c_int = if (ql_g.raw_tail.ctx != null) mlx.getShape(ql_g.raw_tail)[1] else 0;
+                        if (ql_g.hist_len != offsets[k] or ql_g.pending_k_len != 0 or ql_g.pooledCount() != exp_nb_g or tail_len_g != exp_rem_g) {
+                            want_pool_pf = false;
+                            break;
+                        }
+                    }
+                    if (!want_pool_pf) break;
                 }
             }
         }

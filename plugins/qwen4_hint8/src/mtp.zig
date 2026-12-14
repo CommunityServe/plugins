@@ -9556,6 +9556,25 @@ pub fn trunkVerifyForwardGroup(
                 }
             } else |_| {}
         }
+        if (!use_trunk_kv_pool and attn.groupKvPoolActiveFor(c) and n_full_pool > 0 and n_lanes >= 16) {
+            var n_bound_dbg: usize = 0;
+            var first_unbound_h0: c_int = -1;
+            var first_unbound_clen: u64 = 0;
+            for (0..n_lanes) |k_dbg| {
+                if (trunk_slots[k_dbg].kv_pool_bound) {
+                    n_bound_dbg += 1;
+                } else if (first_unbound_h0 < 0) {
+                    const li0_d = kv_pool_full_idxs[0];
+                    first_unbound_h0 = trunk_slots[k_dbg].qsa_layers[li0_d].hist_len;
+                    first_unbound_clen = cache_ops.len(caches[k_dbg], attn.kvCacheLayerIdx(c, 0, li0_d));
+                }
+            }
+            if (n_bound_dbg > 0) {
+                log.info("[qwen4_hint8] GroupKvPool fallback (lanes={d}, bound={d}, first_unbound_h0={d}, host_kv_len={d}, m_c={d})\n", .{
+                    n_lanes, n_bound_dbg, first_unbound_h0, first_unbound_clen, m_c,
+                });
+            }
+        }
         if (!use_trunk_kv_pool and m.trunk_kv_pool.active_count > 0) {
             for (0..n_lanes) |k| {
                 if (trunk_slots[k].kv_pool_bound) {
@@ -16753,6 +16772,9 @@ fn commitGroupKvAndQsaPooled(
         for (0..n_lanes) |k| {
             const sr: usize = @intCast(slot_rows_h[k]);
             pool.slots[sr].kv_len = dst_off_h[k] + acc_len_h[k];
+            if (acc_len_h[k] > 0) {
+                pool.slots[sr].qsa_host_synced = false;
+            }
         }
     }
     return committed_mask;
