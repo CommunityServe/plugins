@@ -4326,6 +4326,23 @@ pub const TrunkGroupKvPool = struct {
             self.kv_unscheduled = true;
         }
 
+        try self.writePrefillQsaOnlyWithBatchDeps(c, aw, qi, row, offset, qsa, batch_deps, s);
+    }
+
+    pub fn writePrefillQsaOnlyWithBatchDeps(
+        self: *TrunkGroupKvPool,
+        c: *const cfg_mod.Config,
+        aw: *const FullAttnWeights,
+        qi: usize,
+        row: usize,
+        offset: c_int,
+        qsa: *QsaSlotLayer,
+        batch_deps: ?*PrefillPoolBatchDeps,
+        s: Stream,
+    ) !void {
+        if (qi >= self.n_layers or row >= self.cap or !self.slots[row].active) return error.InvalidShape;
+        if (offset < 0) return error.InvalidShape;
+
         if (qsa.pending_k_len > 0) {
             try flushQsaPending(c, aw, qsa, s);
         }

@@ -35395,3 +35395,7 @@ test "gpu-q4h8: Wave 29C-3 DFlash2 Q4_ROW_INV=1 1-chain overlap 0-ULP ring parit
     }
     std.debug.print("gpu-q4h8: Wave 29C-3 DFlash2 Q4_ROW_INV=1 1-chain overlap ({d} cases, 0-ULP) + Q4_ROW_INV=2 draft -> PASS\n", .{cases});
 }
+
+test "gpu-q4h8: Wave 30C RegDirect Stage-1 fused rotQuant256 (MODE 40) 0-ULP parity" {
+    try tnx.hint4l.moe.suiteRegDirectS1FuseRqParity();
+}
