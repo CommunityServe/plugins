@@ -717,7 +717,7 @@ pub fn arm(
     if (eff_drafts == 0 or target_w <= 1) return null;
     const q_len: u32 = if (dflash2.causalEnabled(w.config.is_causal)) @intCast(1 + eff_drafts) else w.config.block_size;
     if (!dflash2.fusedAttnSupportedForQ(w, q_len, w.s)) return null;
-    if (p_rows > @min(target_w, max_rows)) return null;
+    if (p_rows > max_rows or p_rows > round_tree_len) return null;
     if (!g_engaged_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off)\n", .{});
     }

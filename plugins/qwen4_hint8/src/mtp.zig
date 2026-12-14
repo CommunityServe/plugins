@@ -2845,6 +2845,8 @@ pub const MtpSlotState = struct {
     dflash2_state: ?dflash2_mod.Dflash2State = null,
     /// The next round's draft, queued behind this round's verify (`draft_overlap.zig`).
     pre_draft: ?draft_overlap.PreDraft = null,
+    /// Slot-local 4096-token history ring for zero-GPU-cost 4-gram suffix continuation (`MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT=1`).
+    suffix_ring: dflash2_mod.SuffixRing = .{},
 
     pub fn ensureDflash2(self: *MtpSlotState, allocator: std.mem.Allocator, dw: *const dflash2_mod.Dflash2Weights) !*dflash2_mod.Dflash2State {
         if (self.dflash2_state == null) {
@@ -2890,6 +2892,7 @@ pub const MtpSlotState = struct {
         self.round_draft_ns = 0;
         self.round_verify_end_ns = 0;
         draft_overlap.drop(&self.pre_draft);
+        self.suffix_ring.clear();
         if (self.dflash2_state) |*ds| ds.reset();
     }
 
@@ -9570,11 +9573,48 @@ fn openRound(
             df2_tree_round = true;
             df2_max_d = max_d;
             df2_tree_w = tw;
-            const t_res = if (draft_overlap.take(&queued_draft, key)) |pd_taken| blk_q: {
+            var t_res = if (draft_overlap.take(&queued_draft, key)) |pd_taken| blk_q: {
                 var pd = pd_taken;
                 defer pd.deinit();
                 break :blk_q try draft_overlap.treeOfWithEv(&pd, t1_tok, tw, max_ch, stops, ev_cost.step_ms, ev_cost.base_ms);
             } else try ds.draftTreeBlockWithEv(dw, t1_tok, m.embed_w, &m.lm_head, q2_opt, sm_opt, stops, max_d, tw, max_ch, ev_cost.step_ms, ev_cost.base_ms);
+            if (dflash2_mod.chain2Enabled()) {
+                const c2_max_w: usize = @min(dflash2_mod.chain2MaxW(), max_tree_nodes);
+                const pass1_depth = dflash2_mod.maxDraftTokens(dw.draftCount());
+                const c2_horizon: u64 = @intCast(@max(c2_max_w, 2 * pass1_depth + 1));
+                if (pass1_depth > 0 and
+                    @as(usize, cap) >= pass1_depth + 1 and
+                    t_res.len < c2_max_w and
+                    p0 + c2_horizon <= c.max_position_embeddings)
+                {
+                    const hist_for_qsa_p2: usize = @as(usize, @intCast(p0)) + @min(@as(usize, cap), c2_max_w -| 1);
+                    const ev_cost_p2 = dflash2_mod.evCostForCtx(hist_for_qsa_p2, qsa_min_ctx);
+                    _ = try ds.extendTreeChain2WithEv(
+                        dw,
+                        &t_res,
+                        m.embed_w,
+                        &m.lm_head,
+                        q2_opt,
+                        sm_opt,
+                        stops,
+                        pass1_depth,
+                        @as(usize, cap),
+                        c2_max_w,
+                        max_ch,
+                        ev_cost_p2.step_ms,
+                        ev_cost_p2.base_ms,
+                    );
+                }
+            }
+            if (dflash2_mod.suffixExtEnabled()) {
+                const ext_max_w: usize = if (dflash2_mod.chain2Enabled())
+                    @min(@max(tw, dflash2_mod.chain2MaxW()), max_tree_nodes)
+                else
+                    tw;
+                if (t_res.len < ext_max_w and p0 + @as(u64, @intCast(ext_max_w)) <= c.max_position_embeddings) {
+                    _ = dflash2_mod.extendTreeWithSuffix(&t_res, &mtp_slot.suffix_ring, @as(usize, cap), ext_max_w, stops);
+                }
+            }
             tree = .{ .len = t_res.len };
             @memcpy(tree.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
             @memcpy(tree.parents[0..t_res.len], t_res.parents[0..t_res.len]);
@@ -10558,6 +10598,11 @@ fn commitRoundWithEvalBatchOpts5(
         }
         ple.advancePrevPath(&trunk_slot.ple_state, c.ngram_eos, open.tree.tokens[0..open.tree.len], path, c.ngram_size - 1);
         trunk_slot.ple_state.prev_valid = true;
+    }
+
+    // 3b. Record committed tokens into slot history ring for zero-cost 4-gram suffix continuation.
+    for (path) |w_idx| {
+        mtp_slot.suffix_ring.push(open.tree.tokens[@intCast(w_idx)]);
     }
 
     // 4. Sync drafter history (DFlash2 context captures OR MTP head streams).
@@ -27017,6 +27062,39 @@ test "mtp: LazyGdnCommitState clears on MtpSlotState.reset and clearLazyGdnCommi
     try std.testing.expect(g_lazy_gdn_active.load(.acquire));
     clearLazyGdnCommitForModel(0xCAFE); // matching model_ptr -> cleared
     try std.testing.expect(!g_lazy_gdn_active.load(.acquire));
+}
+
+test "mtp: MtpSlotState suffix_ring clears on reset and deep Chain2+Suffix trees satisfy TreeSpec invariants" {
+    var ms: MtpSlotState = .{};
+    defer ms.deinit();
+    ms.suffix_ring.pushSlice(&[_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90 });
+    try std.testing.expectEqual(@as(usize, 9), ms.suffix_ring.len);
+
+    // Build a 12-node tree reaching depth 7, then extend via suffix_ring up to max_tree_nodes=16 (depth 11).
+    var t_res: dflash2_mod.Dflash2State.TreeResult = .{ .len = 8 };
+    const base_toks = [_]u32{ 1, 2, 3, 4, 10, 20, 30, 40 };
+    for (0..8) |i| {
+        t_res.tokens[i] = base_toks[i];
+        t_res.parents[i] = if (i == 0) -1 else @intCast(i - 1);
+        t_res.raw_probs[i] = 0.90;
+        t_res.cum_scores[i] = if (i == 0) 1.0 else t_res.cum_scores[i - 1] * 0.90;
+    }
+    const added = dflash2_mod.extendTreeWithSuffix(&t_res, &ms.suffix_ring, 14, max_tree_nodes, &.{});
+    try std.testing.expectEqual(@as(usize, 5), added);
+    try std.testing.expectEqual(@as(usize, 13), t_res.len);
+
+    var spec: TreeSpec = .{ .len = t_res.len };
+    @memcpy(spec.tokens[0..t_res.len], t_res.tokens[0..t_res.len]);
+    @memcpy(spec.parents[0..t_res.len], t_res.parents[0..t_res.len]);
+    @memcpy(spec.is_stop[0..t_res.len], t_res.is_stop[0..t_res.len]);
+    spec.finalize();
+    try std.testing.expectEqual(@as(i32, 12), spec.max_depth);
+    try std.testing.expect(spec.isLinearChain());
+    try std.testing.expectEqual(@as(u32, 90), spec.tokens[12]);
+
+    ms.reset();
+    try std.testing.expectEqual(@as(usize, 0), ms.suffix_ring.len);
+    try std.testing.expectEqual(@as(usize, 0), ms.suffix_ring.head);
 }
 
 test "gpu-q4h8: wave5c sampled fast verify, group gdn batcache, and group ple fused parity" {

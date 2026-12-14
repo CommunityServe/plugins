@@ -192,7 +192,12 @@ fn configuredDflash2TreeW() u32 {
     if (base_w == 0) return 0;
     const dense_raw = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", 0, abi.max_round_tokens) orelse 0;
     const dense_w: u32 = if (dense_raw < 2) 0 else dense_raw;
-    return @max(base_w, dense_w);
+    var w: u32 = @max(base_w, dense_w);
+    if (parseEnvBoolOpt("MLX_SERVE_QWEN4_DFLASH2_CHAIN2") orelse false) {
+        const c2_w: u32 = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", 9, @min(@as(u32, 16), abi.max_round_tokens)) orelse 15;
+        w = @max(w, c2_w);
+    }
+    return w;
 }
 
 pub fn dflash2SampleDraftEnabled() bool {
@@ -828,6 +833,10 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
     // The width is clamped to max_round_tokens (32); the block is the root plus at most 31 drafts.
     const Case = struct { tree_w: [*:0]const u8, block: u32 };
     for ([_]Case{ .{ .tree_w = "31", .block = 31 }, .{ .tree_w = "32", .block = 32 }, .{ .tree_w = "33", .block = 32 } }) |case| {
@@ -840,6 +849,17 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "12", 1));
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", "16", 1));
     try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    // CHAIN2 widens native_block to CHAIN2_MAX_W (default 15, clamped 9..16) when TREE_W is enabled.
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE");
+    try std.testing.expectEqual(@as(u32, 12), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2", "1", 1));
+    try std.testing.expectEqual(@as(u32, 15), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "16", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "24", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "0", 1));
     try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
     _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");

@@ -1263,6 +1263,9 @@ pub fn forward(
         m.trunk_kv_pool.finishPrefillSlot(kv_pool_row, offset + seq_len);
         try m.trunk_kv_pool.syncDeps();
     }
+    if (mtp_slot) |ms| {
+        ms.suffix_ring.pushSlice(resolved.host);
+    }
     const df2_async = df2_active and df2AsyncPrefillEnabled();
     if (df2_active and !df2_async) {
         const dw = &m.dflash2.?;
@@ -2462,6 +2465,7 @@ pub fn forwardPrefillGroup(
                 ms.last_pos = @intCast(offsets[k] + seqs[k] - 1);
                 ms.has_last_stream = true;
             }
+            ms.suffix_ring.pushSlice(host_ids[k]);
         }
         if (mlx.mlx_vector_array_size(ev_df) > 0) {
             if (df2AsyncPrefillEnabled()) {

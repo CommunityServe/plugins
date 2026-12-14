@@ -43,6 +43,13 @@ pub const TapMode = enum(u8) {
 var g_tap_mode_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1..6 = TapMode
 var g_q4_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(bf16 default), 2=on('1')
 var g_bits_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 4|8|16|80
+var g_conv_bits_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 4|8|16 (default 16)
+var g_chain2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_chain2_min_p7_bits: std.atomic.Value(u64) = .init(std.math.maxInt(u64)); // maxInt=unset, else @bitCast(f64)
+var g_chain2_min_step7_bits: std.atomic.Value(u64) = .init(std.math.maxInt(u64)); // maxInt=unset, else @bitCast(f64)
+var g_chain2_max_w_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 9..16 (default 15)
+var g_chain2_block_causal_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
+var g_suffix_ext_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_q2_head_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_max_draft_flag: std.atomic.Value(u32) = .init(0); // 0=unset, else 1..max_block_size or 255=default
 var g_q2_head_logged: std.atomic.Value(bool) = .init(false);
@@ -191,6 +198,117 @@ pub fn draftQuantBits() u32 {
     } else (if (q4Enabled()) 4 else 16);
     g_bits_flag.store(bits, .monotonic);
     return bits;
+}
+
+/// Pure parser for `MLX_SERVE_QWEN4_DFLASH2_CONV_BITS` (`4`, `8`, `16`; invalid clamped to `16`).
+pub fn parseConvBits(raw: []const u8) u32 {
+    const val = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.eql(u8, val, "4")) return 4;
+    if (std.mem.eql(u8, val, "8")) return 8;
+    if (std.mem.eql(u8, val, "16")) return 16;
+    return 16;
+}
+
+/// Opt-in quantization bit-width for DFlash2 `attention_conv`, `mlp_conv`, and
+/// `candidate_selector.hidden_projection` (`MLX_SERVE_QWEN4_DFLASH2_CONV_BITS`, default `16`).
+pub fn convQuantBits() u32 {
+    const cached = g_conv_bits_flag.load(.monotonic);
+    if (cached != 0) return cached;
+    const bits: u32 = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_CONV_BITS")) |raw|
+        parseConvBits(std.mem.span(raw))
+    else
+        16;
+    g_conv_bits_flag.store(bits, .monotonic);
+    return bits;
+}
+
+pub fn setConvQuantBitsOverrideForTest(val: u32) u32 {
+    return g_conv_bits_flag.swap(val, .monotonic);
+}
+
+/// Guard `conv_bits` against `group_size=64` divisibility on `K`; safely falls back to `16` (BF16).
+pub fn effectiveConvQuantBits(req_bits: u32, k_dim: usize) u32 {
+    if ((req_bits == 4 or req_bits == 8) and k_dim > 0 and (k_dim % 64) == 0) return req_bits;
+    return 16;
+}
+
+/// Opt-in confidence-gated Chained 2-Pass DFlash2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2=1`, default OFF).
+pub fn chain2Enabled() bool {
+    return envFlagEnabled(&g_chain2_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+}
+
+pub fn setChain2OverrideForTest(mode: u8) u8 {
+    return g_chain2_flag.swap(mode, .monotonic);
+}
+
+fn envF64Clamped(cache: *std.atomic.Value(u64), env_name: [*:0]const u8, default_val: f64, min_val: f64, max_val: f64) f64 {
+    const cached = cache.load(.monotonic);
+    if (cached != std.math.maxInt(u64)) return @bitCast(cached);
+    const val: f64 = if (std.c.getenv(env_name)) |raw| blk: {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        const parsed = std.fmt.parseFloat(f64, s) catch default_val;
+        if (!std.math.isFinite(parsed)) break :blk default_val;
+        break :blk std.math.clamp(parsed, min_val, max_val);
+    } else default_val;
+    var bits: u64 = @bitCast(val);
+    if (bits == std.math.maxInt(u64)) bits = @bitCast(default_val);
+    cache.store(bits, .monotonic);
+    return @bitCast(bits);
+}
+
+/// Minimum cumulative score `P_7` at depth-7 leaf to trigger Chained Pass 2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_P7`, default `0.30`).
+pub fn chain2MinP7() f64 {
+    return envF64Clamped(&g_chain2_min_p7_bits, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_P7", 0.30, 0.0, 1.0);
+}
+
+pub fn setChain2MinP7OverrideForTest(bits: u64) u64 {
+    return g_chain2_min_p7_bits.swap(bits, .monotonic);
+}
+
+/// Minimum step-7 token probability `p_7` to trigger Chained Pass 2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_STEP7`, default `0.70`).
+pub fn chain2MinStep7() f64 {
+    return envF64Clamped(&g_chain2_min_step7_bits, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_STEP7", 0.70, 0.0, 1.0);
+}
+
+pub fn setChain2MinStep7OverrideForTest(bits: u64) u64 {
+    return g_chain2_min_step7_bits.swap(bits, .monotonic);
+}
+
+/// Max total tree nodes after Pass-2 extension (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W`, default `15`, clamped `9..16`).
+pub fn chain2MaxW() usize {
+    var cached = g_chain2_max_w_flag.load(.monotonic);
+    if (cached == 0) {
+        cached = if (std.c.getenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W")) |raw| blk: {
+            const val = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            const parsed = std.fmt.parseInt(u32, val, 10) catch 15;
+            break :blk std.math.clamp(parsed, 9, 16);
+        } else 15;
+        g_chain2_max_w_flag.store(cached, .monotonic);
+    }
+    return @intCast(cached);
+}
+
+pub fn setChain2MaxWOverrideForTest(val: u32) u32 {
+    return g_chain2_max_w_flag.swap(val, .monotonic);
+}
+
+/// Block-causal attention mask for Pass 2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL`, default `1` = ON):
+/// prefix rows `0..prefix_len-1` attend only to `ctx + 0..prefix_len-1`, while masks `prefix_len..q_len-1` attend to `ctx + 0..q_len-1`.
+pub fn chain2BlockCausalEnabled() bool {
+    return envFlagDefaultTrue(&g_chain2_block_causal_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL");
+}
+
+pub fn setChain2BlockCausalOverrideForTest(mode: u8) u8 {
+    return g_chain2_block_causal_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in zero-GPU-cost 4-gram suffix continuation from slot history (`MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT=1`, default OFF).
+pub fn suffixExtEnabled() bool {
+    return envFlagEnabled(&g_suffix_ext_flag, "MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT");
+}
+
+pub fn setSuffixExtOverrideForTest(mode: u8) u8 {
+    return g_suffix_ext_flag.swap(mode, .monotonic);
 }
 
 pub fn q2HeadEnabled() bool {
@@ -509,7 +627,7 @@ pub fn setNaxAttnWideOverrideForTest(mode: u8) u8 {
 }
 
 pub fn naxAttnActiveForQ(q_len: u32) bool {
-    return naxAttnEnabled() or (naxAttnWideEnabled() and q_len > 8 and q_len <= 16);
+    return naxAttnEnabled() or ((naxAttnWideEnabled() or chain2Enabled()) and q_len > 8 and q_len <= 16);
 }
 
 pub fn naxAttnSupportedForQ(w: *const Dflash2Weights, q_len: u32, s: Stream) bool {
@@ -1148,6 +1266,7 @@ pub const Dflash2Weights = struct {
     layers: []Dflash2Layer,
     selector: ?CandidateSelector = null,
     quant_bits: u32 = 16,
+    conv_bits: u32 = 16,
 
     pub fn loadFromEnv(allocator: std.mem.Allocator, s: Stream) !?Dflash2Weights {
         const path = configuredPath() orelse return null;
@@ -1187,6 +1306,8 @@ pub const Dflash2Weights = struct {
             for (layers[0..built]) |*lw| lw.deinit();
         }
 
+        const conv_bits = effectiveConvQuantBits(convQuantBits(), cfg.hidden_size);
+
         var kb: [256]u8 = undefined;
         var kb2: [256]u8 = undefined;
         var kb3: [256]u8 = undefined;
@@ -1223,8 +1344,8 @@ pub const Dflash2Weights = struct {
             var m_conv: ?DynConv = null;
             errdefer if (m_conv) |*mc| mc.deinit();
             if (cfg.conv_kernel_size > 0) {
-                a_conv = try loadDynConv(&arr_map, &eval_list, allocator, li, "attention_conv", 16, s);
-                m_conv = try loadDynConv(&arr_map, &eval_list, allocator, li, "mlp_conv", 16, s);
+                a_conv = try loadDynConv(&arr_map, &eval_list, allocator, li, "attention_conv", conv_bits, s);
+                m_conv = try loadDynConv(&arr_map, &eval_list, allocator, li, "mlp_conv", conv_bits, s);
             }
 
             layers[li] = .{
@@ -1246,7 +1367,7 @@ pub const Dflash2Weights = struct {
         var selector: ?CandidateSelector = null;
         errdefer if (selector) |*sel| sel.deinit();
         if (cfg.selector_rank > 0) {
-            var hp = try loadLinearWeight(&arr_map, &eval_list, allocator, "candidate_selector.hidden_projection", 16, s);
+            var hp = try loadLinearWeightConv(&arr_map, &eval_list, allocator, "candidate_selector.hidden_projection", conv_bits, s);
             errdefer hp.deinit();
             const pred = try loadBf16TensorEither(&arr_map, &eval_list, allocator, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight", s);
             errdefer _ = mlx.mlx_array_free(pred);
@@ -1283,6 +1404,7 @@ pub const Dflash2Weights = struct {
             .layers = layers,
             .selector = selector,
             .quant_bits = quant_bits,
+            .conv_bits = conv_bits,
         };
         const q_label: []const u8 = switch (quant_bits) {
             80 => "HINT8",
@@ -1292,7 +1414,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, conv_bits={d}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -1300,6 +1422,7 @@ pub const Dflash2Weights = struct {
                 maxDraftTokens(cfg.draftCount()),
                 cfg.targetLayers(),
                 q_label,
+                conv_bits,
                 q2HeadEnabled(),
                 @tagName(tapMode()),
                 if (viterbiEnabled()) "viterbi" else "greedy",
@@ -1333,6 +1456,20 @@ pub const Dflash2Weights = struct {
                     evStepDenseMs(),
                     evBaseDenseMs() orelse 0.0,
                     @intFromBool(df2InplaceRingWriteEnabled()),
+                },
+            );
+        }
+        if (conv_bits != 16 or chain2Enabled() or suffixExtEnabled()) {
+            log.info(
+                "[qwen4_hint8] DFlash2 Wave 28 opts: conv_bits={d}, chain2={d} (min_p7={d:.2}, min_step7={d:.2}, max_w={d}, blk_causal={d}), suffix_ext={d}\n",
+                .{
+                    conv_bits,
+                    @intFromBool(chain2Enabled()),
+                    chain2MinP7(),
+                    chain2MinStep7(),
+                    chain2MaxW(),
+                    @intFromBool(chain2BlockCausalEnabled()),
+                    @intFromBool(suffixExtEnabled()),
                 },
             );
         }
@@ -1514,6 +1651,32 @@ fn loadLinearWeight(
     return try quantizeOrTranspose(bf, eval_list, allocator, quant_bits, s);
 }
 
+/// Same as `loadLinearWeight`, but verifies tensor `K` divisibility by `group_size=64`
+/// before applying 4/8-bit quantization (safely falling back to BF16 `16` otherwise).
+fn loadLinearWeightConv(
+    map: *const kit.weights.load.Weights,
+    eval_list: *std.ArrayList(Array),
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    quant_bits: u32,
+    s: Stream,
+) !LinearWeight {
+    var kb: [320]u8 = undefined;
+    const wkey = try std.fmt.bufPrint(&kb, "{s}.weight", .{prefix});
+    const raw = mapGet(map, wkey) orelse {
+        log.err("[qwen4_hint8/dflash2] missing linear weight: {s}\n", .{wkey});
+        return error.MissingDflash2Weight;
+    };
+    defer _ = mlx.mlx_array_free(raw);
+
+    const bf = try ensureBf16Contiguous(raw, s);
+    defer _ = mlx.mlx_array_free(bf);
+    const sh = mlx.getShape(bf);
+    if (sh.len != 2) return error.InvalidDflash2WeightShape;
+    const eff_bits = effectiveConvQuantBits(quant_bits, @intCast(@max(sh[1], 0)));
+    return try quantizeOrTranspose(bf, eval_list, allocator, eff_bits, s);
+}
+
 fn loadFusedLinearWeight(
     map: *const kit.weights.load.Weights,
     eval_list: *std.ArrayList(Array),
@@ -1572,7 +1735,7 @@ fn loadDynConv(
         break :blk proj_k;
     } else try std.fmt.bufPrint(&ab, "layers.{d}." ++ conv_name ++ ".gate_proj", .{layer_idx});
 
-    const proj = try loadLinearWeight(map, eval_list, allocator, proj_prefix, quant_bits, s);
+    const proj = try loadLinearWeightConv(map, eval_list, allocator, proj_prefix, quant_bits, s);
     return .{ .base_kernel = base, .kernel_projection = proj };
 }
 
@@ -2975,6 +3138,7 @@ pub const Dflash2State = struct {
         parents: [max_block_size]i32 = @splat(-1),
         is_stop: [max_block_size]bool = @splat(false),
         raw_probs: [max_block_size]f32 = @splat(0.0),
+        cum_scores: [max_block_size]f64 = @splat(0.0),
     };
 
     pub const SampledDraftResult = struct {
@@ -3036,6 +3200,36 @@ pub const Dflash2State = struct {
         prof_l0: ?*Df2LayerProf,
         s: Stream,
     ) !Array {
+        return self.forwardDraftHiddenImpl(w, anchor, null, 0, embed_w, eff_drafts, prof_l0, s);
+    }
+
+    /// Chained Pass-2 block forward for `blk_ids = [prefix_tokens[0..prefix_len], mask x eff_drafts]`
+    /// at RoPE `self.absLen() .. self.absLen() + q_len - 1` against the unchanged context KV ring.
+    /// Slices and returns `blk_hidden[:, prefix_len .. prefix_len + eff_drafts, :]` (`[1, eff_drafts, hidden]`).
+    fn forwardDraftHiddenAtPrefix(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        prefix_tokens: []const u32,
+        eff_drafts: usize,
+        block_causal_prefix: u32,
+        embed_w: Array,
+        s: Stream,
+    ) !Array {
+        if (prefix_tokens.len == 0 or prefix_tokens.len + eff_drafts > max_block_size) return error.InvalidDflash2WeightShape;
+        return self.forwardDraftHiddenImpl(w, .{ .host = prefix_tokens[0] }, prefix_tokens, block_causal_prefix, embed_w, eff_drafts, null, s);
+    }
+
+    fn forwardDraftHiddenImpl(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        anchor: Anchor,
+        prefix_tokens_opt: ?[]const u32,
+        block_causal_prefix: u32,
+        embed_w: Array,
+        eff_drafts: usize,
+        prof_l0: ?*Df2LayerProf,
+        s: Stream,
+    ) !Array {
         const lazy: ?*const LazyAnchor = switch (anchor) {
             .lazy => |lz| lz,
             .host => null,
@@ -3046,7 +3240,14 @@ pub const Dflash2State = struct {
         };
         const cfg = &w.config;
         const is_causal = causalEnabled(cfg.is_causal);
-        const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+        const prefix_len: usize = if (prefix_tokens_opt) |pt| pt.len else 1;
+        const prefix_len_c: c_int = @intCast(prefix_len);
+        const q_len: u32 = if (prefix_tokens_opt != null)
+            @intCast(prefix_len + eff_drafts)
+        else if (is_causal)
+            @intCast(1 + eff_drafts)
+        else
+            cfg.block_size;
         const bs: usize = @intCast(q_len);
         const q_len_c: c_int = @intCast(q_len);
         const eff_drafts_c: c_int = @intCast(eff_drafts);
@@ -3060,10 +3261,15 @@ pub const Dflash2State = struct {
         const none_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(none_mask);
 
-        // 1. Raw trunk embedding lookup for `[anchor_token, mask_token x (q_len - 1)]`.
+        // 1. Raw trunk embedding lookup for `[prefix_tokens, mask_token x (q_len - prefix_len)]`.
         var blk_ids: [max_block_size]i32 = undefined;
-        blk_ids[0] = @intCast(anchor_token);
-        for (1..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+        if (prefix_tokens_opt) |pt| {
+            for (pt, 0..) |tok, pi| blk_ids[pi] = @intCast(tok);
+            for (pt.len..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+        } else {
+            blk_ids[0] = @intCast(anchor_token);
+            for (1..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+        }
 
         var x = blk_emb: {
             var host_ids: Array = .{ .ctx = null };
@@ -3112,10 +3318,12 @@ pub const Dflash2State = struct {
         defer if (hoisted_attn.meta_arr.ctx != null) {
             _ = mlx.mlx_array_free(hoisted_attn.meta_arr);
         };
+        const eff_bc_prefix: u32 = if (!is_causal and block_causal_prefix >= 2 and block_causal_prefix < q_len) block_causal_prefix else 0;
+        const attn_mask_mode: c_int = if (is_causal) 1 else @intCast(eff_bc_prefix);
         const mask_opt: ?Array = if (use_fused_attn)
             null
         else
-            try buildBlockMask(self.base_pos + skip, eff_ctx_len, anchor_pos, q_len, cfg.sliding_window, is_causal, s);
+            try buildBlockMaskWithPrefix(self.base_pos + skip, eff_ctx_len, anchor_pos, q_len, cfg.sliding_window, is_causal, eff_bc_prefix, s);
         defer if (mask_opt) |m_arr| {
             _ = mlx.mlx_array_free(m_arr);
         };
@@ -3276,7 +3484,7 @@ pub const Dflash2State = struct {
                 };
                 const use_nax_layer = use_nax_attn and mlx.mlx_array_dtype(q) == .bfloat16;
                 const fused_flat = if (has_ctx == hoisted_has_ctx and hoisted_attn.meta_arr.ctx != null)
-                    try dflashAttnWithMetaSplitsDep(
+                    try dflashAttnWithMetaSplitsDepMode(
                         q,
                         bk,
                         bv,
@@ -3284,13 +3492,13 @@ pub const Dflash2State = struct {
                         ctx_v,
                         hoisted_attn.meta_arr,
                         hoisted_attn.splits,
-                        is_causal,
+                        attn_mask_mode,
                         use_nax_layer,
                         ring_dep_opt,
                         s,
                     )
                 else
-                    try dflashAttnImplDep(
+                    try dflashAttnImplDepMode(
                         q,
                         bk,
                         bv,
@@ -3299,7 +3507,7 @@ pub const Dflash2State = struct {
                         if (has_ctx) (self.head + skip) % self.cap else 0,
                         if (has_ctx) eff_ctx_len else 0,
                         cfg.sliding_window,
-                        is_causal,
+                        attn_mask_mode,
                         use_nax_layer,
                         null,
                         ring_dep_opt,
@@ -3477,10 +3685,10 @@ pub const Dflash2State = struct {
             blk_hidden = try cmm.rmsNorm(x, w.norm, cfg.rms_norm_eps, s);
         }
 
-        // 3. Slice draft positions [1 .. 1 + eff_drafts) -> [1, eff_drafts, hidden].
+        // 3. Slice draft positions [prefix_len .. prefix_len + eff_drafts) -> [1, eff_drafts, hidden].
         var draft_hidden = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(draft_hidden);
-        try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, prefix_len_c, 0 }, 3, &[_]c_int{ 1, prefix_len_c + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
         return draft_hidden;
     }
 
@@ -3879,9 +4087,10 @@ pub const Dflash2State = struct {
         lm_head: *const LinearWeight,
         q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         q_len: u32,
+        prefix_len: u32 = 1,
         eff_drafts: usize,
         splits: c_int,
-        is_causal: bool,
+        attn_mask_mode: c_int,
         use_fused_conv_norm: bool,
         use_fused_conv: bool,
         use_fused_swiglu: bool,
@@ -3983,7 +4192,7 @@ pub const Dflash2State = struct {
 
             const use_nax_layer = ctx.use_nax_attn and mlx.mlx_array_dtype(qkv_heads.q) == .bfloat16;
             const ring_dep_opt: ?Array = if (ctx.has_ring_dep) in_arrs[4 + n_layers + li] else null;
-            const attn_flat = try dflashAttnWithMetaSplitsDep(
+            const attn_flat = try dflashAttnWithMetaSplitsDepMode(
                 qkv_heads.q,
                 qkv_heads.k,
                 qkv_heads.v,
@@ -3991,7 +4200,7 @@ pub const Dflash2State = struct {
                 ctx_v,
                 meta_arr,
                 ctx.splits,
-                ctx.is_causal,
+                ctx.attn_mask_mode,
                 use_nax_layer,
                 ring_dep_opt,
                 s,
@@ -4109,7 +4318,8 @@ pub const Dflash2State = struct {
 
         var draft_hidden = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(draft_hidden);
-        try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        const p_start_c: c_int = @intCast(ctx.prefix_len);
+        try mlx.check(mlx.mlx_slice(&draft_hidden, blk_hidden, &[_]c_int{ 0, p_start_c, 0 }, 3, &[_]c_int{ 1, p_start_c + eff_drafts_c, hidden_c }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
         var dummy_topk_ns: u64 = 0;
         var dummy_hp_ns: u64 = 0;
@@ -4151,14 +4361,61 @@ pub const Dflash2State = struct {
         suppress_mask: ?Array,
         eff_drafts: usize,
     ) !?DraftCandidates {
+        return self.trySoloCandidatesPrecompiledWithPrefix(
+            w,
+            ids_arr,
+            anchor_id_arr,
+            pos_arr,
+            meta_arr,
+            splits,
+            q_len_in,
+            1,
+            0,
+            0,
+            eff_ctx_len,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+        );
+    }
+
+    fn trySoloCandidatesPrecompiledWithPrefix(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        ids_arr: Array,
+        anchor_id_arr: Array,
+        pos_arr: Array,
+        meta_arr: Array,
+        splits: c_int,
+        q_len_in: u32,
+        prefix_len_in: u32,
+        block_causal_prefix: u32,
+        pg_kind: u8,
+        eff_ctx_len: usize,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        eff_drafts: usize,
+    ) !?DraftCandidates {
         if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
         const s = w.s;
         if (!mlx.streamIsGpu(s) or w.selector == null or noSelectorEnabled()) return null;
         const cfg = &w.config;
         if (eff_drafts == 0 or eff_ctx_len == 0 or splits <= 0 or splits > std.math.maxInt(u16)) return null;
+        if (prefix_len_in == 0 or prefix_len_in > 31) return null;
         const is_causal = causalEnabled(cfg.is_causal);
-        const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+        const q_len: u32 = if (prefix_len_in > 1)
+            @intCast(@as(usize, prefix_len_in) + eff_drafts)
+        else if (is_causal)
+            @intCast(1 + eff_drafts)
+        else
+            cfg.block_size;
         if (q_len_in != q_len or q_len > std.math.maxInt(u16) or eff_drafts > std.math.maxInt(u16)) return null;
+        const eff_bc_prefix: u32 = if (!is_causal and block_causal_prefix >= 2 and block_causal_prefix < q_len and block_causal_prefix <= 31) block_causal_prefix else 0;
+        const attn_mask_mode: c_int = if (is_causal) 1 else @intCast(eff_bc_prefix);
 
         const use_fused_conv_norm = fusedConvNormEnabled();
         const use_fused_conv = fusedConvEnabled() or use_fused_conv_norm;
@@ -4263,10 +4520,14 @@ pub const Dflash2State = struct {
         flags_a |= (@as(u32, @intCast(n_layers)) << 20);
 
         const ids_dt_u8: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr)));
+        const prefix_key_bits: u32 = if (prefix_len_in > 1) (@as(u32, prefix_len_in & 0x1F) << 22) else 0;
+        const bc_key_bits: u32 = if (eff_bc_prefix >= 2) (@as(u32, eff_bc_prefix & 0x1F) << 27) else 0;
         const flags_b: u32 = (@as(u32, ids_dt_u8)) |
             (@as(u32, kv_dt_u8) << 6) |
             (@as(u32, sm_dt_u8) << 12) |
-            (@as(u32, sm_nd_u8 & 0xF) << 18);
+            (@as(u32, sm_nd_u8 & 0xF) << 18) |
+            prefix_key_bits |
+            bc_key_bits;
 
         const key: precompiled_graph.Dflash2Key = .{
             .embed_ctx = ptrAddr(embed_w.ctx),
@@ -4283,7 +4544,7 @@ pub const Dflash2State = struct {
             .splits = @intCast(splits),
             .top_k = @intCast(eff_top_k),
             .early_kick = @intCast(@max(early_kick_ops, 0)),
-            .kind = 0,
+            .kind = pg_kind,
         };
 
         const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
@@ -4298,9 +4559,10 @@ pub const Dflash2State = struct {
                     .lm_head = lm_head,
                     .q2_draft_head = q2_draft_head,
                     .q_len = q_len,
+                    .prefix_len = prefix_len_in,
                     .eff_drafts = eff_drafts,
                     .splits = splits,
-                    .is_causal = is_causal,
+                    .attn_mask_mode = attn_mask_mode,
                     .use_fused_conv_norm = use_fused_conv_norm,
                     .use_fused_conv = use_fused_conv,
                     .use_fused_swiglu = use_fused_swiglu,
@@ -4328,7 +4590,7 @@ pub const Dflash2State = struct {
                 if (precompiled_graph.logEnabled()) {
                     const cap_ns = precompiled_graph.monoNs() - t_cap0;
                     const st = compiled_g.stats() catch precompiled_graph.Stats{};
-                    precompiled_graph.logDflash2CaptureStats("solo", 1, @intCast(q_len), @intCast(splits), st, cap_ns);
+                    precompiled_graph.logDflash2CaptureStats(if (pg_kind == 3) "solo_chain2" else "solo", 1, @intCast(q_len), @intCast(splits), st, cap_ns);
                 }
                 const put_entry = df2_cache.putCompiled(key, compiled_g, @intCast(n_in), 2, @intCast(bctx.out_k)) catch |err| {
                     compiled_g.deinit();
@@ -4430,6 +4692,180 @@ pub const Dflash2State = struct {
             suppress_mask,
             eff_drafts,
         );
+    }
+
+    fn trySoloPrefixCandidatesHostPrecompiled(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        prefix_tokens: []const u32,
+        eff_drafts: usize,
+        block_causal_prefix: u32,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+    ) !?DraftCandidates {
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        const cfg = &w.config;
+        const prefix_len = prefix_tokens.len;
+        if (prefix_len < 2 or prefix_len > 31 or eff_drafts == 0) return null;
+        const bs: usize = prefix_len + eff_drafts;
+        if (bs > max_block_size or bs > cfg.sliding_window or self.cap == 0) return null;
+        const q_len: u32 = @intCast(bs);
+        const anchor_pos = self.absLen();
+        const skip: usize = if (self.ctx_len > 0)
+            @min(self.ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| self.base_pos)
+        else
+            0;
+        const eff_ctx_len = self.ctx_len - skip;
+        if (eff_ctx_len == 0) return null;
+
+        var blk_ids: [max_block_size]i32 = undefined;
+        for (prefix_tokens, 0..) |tok, pi| blk_ids[pi] = @intCast(tok);
+        for (prefix_len..bs) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+        const ids_arr = mlx.mlx_array_new_data(blk_ids[0..bs].ptr, &[_]c_int{@intCast(q_len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(ids_arr);
+
+        const aid_i32: i32 = @intCast(prefix_tokens[prefix_len - 1]);
+        const anchor_id_arr = mlx.mlx_array_new_data(&aid_i32, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(anchor_id_arr);
+
+        const pos_i32: i32 = @intCast(anchor_pos);
+        const pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(pos_arr);
+
+        const ctx_start: usize = (self.head + skip) % self.cap;
+        const hoisted_attn = computeAttnSplitsAndMeta(
+            ctx_start,
+            eff_ctx_len,
+            @intCast(self.cap),
+            @intCast(q_len),
+            @intCast(cfg.num_key_value_heads),
+            cfg.sliding_window,
+            attnSplitsCfg(),
+        );
+        defer if (hoisted_attn.meta_arr.ctx != null) {
+            _ = mlx.mlx_array_free(hoisted_attn.meta_arr);
+        };
+
+        return self.trySoloCandidatesPrecompiledWithPrefix(
+            w,
+            ids_arr,
+            anchor_id_arr,
+            pos_arr,
+            hoisted_attn.meta_arr,
+            hoisted_attn.splits,
+            q_len,
+            @intCast(prefix_len),
+            block_causal_prefix,
+            3,
+            eff_ctx_len,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+            eff_drafts,
+        );
+    }
+
+    /// Confidence-gated Chained Pass-2 DFlash2 extension (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2=1`).
+    /// Runs `[anchor, d1..d7, mask x 7]` (`q_len=15`) at RoPE `p0..p0+14` against the unchanged
+    /// `ctx_kv[0..p0-1]` ring (ZERO ring mutation, ZERO target-trunk calls, full PG `kind=3` reuse).
+    /// Returns `true` if at least one Pass-2 node was appended to `res`.
+    pub fn extendTreeChain2WithEv(
+        self: *const Dflash2State,
+        w: *const Dflash2Weights,
+        res: *TreeResult,
+        embed_w: Array,
+        lm_head: *const LinearWeight,
+        q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+        suppress_mask: ?Array,
+        stops: []const u32,
+        pass1_depth: usize,
+        cap: usize,
+        max_w: usize,
+        max_children: usize,
+        ev_step_ms: f32,
+        ev_base_ms: f32,
+    ) !bool {
+        if (w.selector == null or noSelectorEnabled()) return false;
+        const target_w: usize = @min(max_w, max_block_size);
+        const trig = selectChain2Leaf(res, pass1_depth, cap, target_w, chain2MinP7(), chain2MinStep7(), stops) orelse return false;
+
+        const cfg = &w.config;
+        const prefix_len = trig.prefix_len;
+        const pass2_drafts = maxDraftTokens(cfg.draftCount());
+        if (pass2_drafts == 0) return false;
+        const q_len_u = prefix_len + pass2_drafts;
+        if (q_len_u > max_block_size or q_len_u > cfg.sliding_window) return false;
+
+        const max_add_depth: usize = @min(pass2_drafts, cap - trig.leaf_depth);
+        if (max_add_depth == 0) return false;
+
+        const is_causal = causalEnabled(cfg.is_causal);
+        const block_causal_prefix: u32 = if (!is_causal and chain2BlockCausalEnabled() and prefix_len >= 2) @intCast(prefix_len) else 0;
+        const prefix_slice = trig.prefix_tokens[0..prefix_len];
+        const d7_anchor = prefix_slice[prefix_len - 1];
+
+        var dc: DraftCandidates = if (try self.trySoloPrefixCandidatesHostPrecompiled(
+            w,
+            prefix_slice,
+            pass2_drafts,
+            block_causal_prefix,
+            embed_w,
+            lm_head,
+            q2_draft_head,
+            suppress_mask,
+        )) |pg_dc| pg_dc else blk_eager: {
+            const draft_hidden = try self.forwardDraftHiddenAtPrefix(w, prefix_slice, pass2_drafts, block_causal_prefix, embed_w, w.s);
+            defer _ = mlx.mlx_array_free(draft_hidden);
+            var topk_ns: u64 = 0;
+            var hp_ns: u64 = 0;
+            break :blk_eager try candidatesFromHidden(
+                w,
+                draft_hidden,
+                lm_head,
+                q2_draft_head,
+                suppress_mask,
+                pass2_drafts,
+                .{ .host = d7_anchor },
+                null,
+                &topk_ns,
+                &hp_ns,
+                w.s,
+            );
+        };
+        defer dc.deinit();
+
+        const eval_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        _ = mlx.mlx_vector_array_append_value(eval_vec, dc.cands_flat);
+        _ = mlx.mlx_vector_array_append_value(eval_vec, dc.probs);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+
+        const cptr = mlx.mlx_array_data_int32(dc.cands_flat) orelse return error.MlxArrayDataNull;
+        const pptr = mlx.mlx_array_data_float32(dc.probs) orelse return error.MlxArrayDataNull;
+        const prev_len = res.len;
+        extendTreeFromLeafEv(
+            res,
+            trig.leaf_idx,
+            trig.leaf_depth,
+            trig.leaf_score,
+            cptr[0 .. pass2_drafts * dc.k],
+            pptr[0 .. pass2_drafts * dc.k * dc.k],
+            pass2_drafts,
+            max_add_depth,
+            dc.k,
+            target_w,
+            max_children,
+            stops,
+            calibSlope(),
+            calibDecay(),
+            ev_step_ms,
+            ev_base_ms,
+            evMinWidth(),
+        );
+        return res.len > prev_len;
     }
 
     /// The overlap's queued draft (`draft_overlap.zig`): the block forward and the selector inputs for the next round,
@@ -8104,9 +8540,25 @@ pub fn buildBlockMask(
     is_causal: bool,
     s: Stream,
 ) !?Array {
+    return buildBlockMaskWithPrefix(base_pos, ctx_len, anchor_pos, q_len, window, is_causal, 0, s);
+}
+
+/// Same as `buildBlockMask`, with optional block-causal prefix (`block_causal_prefix >= 2` when `!is_causal`):
+/// positions `0..prefix-1` attend only to `ctx + 0..prefix-1`, while `prefix..q_len-1` attend to `ctx + 0..q_len-1`.
+pub fn buildBlockMaskWithPrefix(
+    base_pos: usize,
+    ctx_len: usize,
+    anchor_pos: usize,
+    q_len: u32,
+    window: u32,
+    is_causal: bool,
+    block_causal_prefix: u32,
+    s: Stream,
+) !?Array {
     std.debug.assert(q_len <= window);
+    const use_bc = (!is_causal and block_causal_prefix >= 2 and block_causal_prefix < q_len);
     const max_dist = anchor_pos + q_len - 1 - base_pos;
-    if (max_dist < window) return null;
+    if (max_dist < window and !use_bc) return null;
 
     const kv_len = ctx_len + q_len;
     var k_abs = mlx.mlx_array_new();
@@ -8151,6 +8603,39 @@ pub fn buildBlockMask(
         defer _ = mlx.mlx_array_free(lt_win);
         try mlx.check(mlx.mlx_less(&lt_win, diff, win_arr, s));
         try mlx.check(mlx.mlx_logical_and(&allowed, ge_zero, lt_win, s));
+    } else if (use_bc) {
+        var abs_diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_diff);
+        try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
+        var lt_win = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lt_win);
+        try mlx.check(mlx.mlx_less(&lt_win, abs_diff, win_arr, s));
+
+        var q_loc = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_loc);
+        try mlx.check(mlx.mlx_arange(&q_loc, 0.0, @floatFromInt(q_len), 1, .float32, s));
+        var q_loc_col = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_loc_col);
+        try mlx.check(mlx.mlx_reshape(&q_loc_col, q_loc, &[_]c_int{ @intCast(q_len), 1 }, 2, s));
+        const pref_f = mlx.mlx_array_new_float(@floatFromInt(block_causal_prefix));
+        defer _ = mlx.mlx_array_free(pref_f);
+        var q_ge_p = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_ge_p);
+        try mlx.check(mlx.mlx_greater_equal(&q_ge_p, q_loc_col, pref_f, s));
+
+        var k_idx = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_idx);
+        try mlx.check(mlx.mlx_arange(&k_idx, 0.0, @floatFromInt(kv_len), 1, .float32, s));
+        const k_lim = mlx.mlx_array_new_float(@floatFromInt(ctx_len + block_causal_prefix));
+        defer _ = mlx.mlx_array_free(k_lim);
+        var k_lt_p = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_lt_p);
+        try mlx.check(mlx.mlx_less(&k_lt_p, k_idx, k_lim, s));
+
+        var bc_ok = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bc_ok);
+        try mlx.check(mlx.mlx_logical_or(&bc_ok, q_ge_p, k_lt_p, s));
+        try mlx.check(mlx.mlx_logical_and(&allowed, lt_win, bc_ok, s));
     } else {
         var abs_diff = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(abs_diff);
@@ -9176,7 +9661,13 @@ fn dflashAttnPartSource(comptime single_pass: bool, comptime mode: AttnSourceMod
         \\      bool visible = false;
         \\      if (row_ok && key < kend) {
         \\        const int diff = (n + int(fm)) - key;
-        \\        visible = IS_CAUSAL ? (diff >= 0 && diff < window) : (abs(diff) < window);
+        \\        if (IS_CAUSAL == 1) {
+        \\          visible = (diff >= 0 && diff < window);
+        \\        } else if (IS_CAUSAL >= 2) {
+        \\          visible = (abs(diff) < window) && (int(fm) >= IS_CAUSAL || key < n + IS_CAUSAL);
+        \\        } else {
+        \\          visible = (abs(diff) < window);
+        \\        }
         \\      }
         \\      const float s = visible ? scores[kb8].thread_elements()[e] * qscale : -INFINITY;
         \\      scores[kb8].thread_elements()[e] = s;
@@ -9498,7 +9989,13 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\    bool visible = false;
         \\    if (lane < BK && key < kend) {
         \\      const int diff = (n + r) - key;
-        \\      visible = IS_CAUSAL ? (diff >= 0 && diff < window) : (abs(diff) < window);
+        \\      if (IS_CAUSAL == 1) {
+        \\        visible = (diff >= 0 && diff < window);
+        \\      } else if (IS_CAUSAL >= 2) {
+        \\        visible = (abs(diff) < window) && (r >= IS_CAUSAL || key < n + IS_CAUSAL);
+        \\      } else {
+        \\        visible = (abs(diff) < window);
+        \\      }
         \\    }
         \\    const float s_val = visible ? (Ss_sg[r * BK + lane] * qscale) : -INFINITY;
         \\    float tmax = max(s_val, simd_shuffle_xor(s_val, 1));
@@ -10976,6 +11473,22 @@ fn dflashAttnWithMetaSplitsDep(
     dep_opt: ?Array,
     s: Stream,
 ) !Array {
+    return dflashAttnWithMetaSplitsDepMode(q, kb, vb, k_ctx, v_ctx, meta_arr, splits, if (is_causal) 1 else 0, use_nax, dep_opt, s);
+}
+
+fn dflashAttnWithMetaSplitsDepMode(
+    q: Array, // [1, HQ, B, D]
+    kb: Array, // [1, HKV, B, D]
+    vb: Array, // [1, HKV, B, D]
+    k_ctx: Array, // [1, HKV, CAP, D]
+    v_ctx: Array, // [1, HKV, CAP, D]
+    meta_arr: Array,
+    splits: c_int,
+    mask_mode: c_int, // 0=bidir, 1=causal, >=2=block-causal prefix_len
+    use_nax: bool,
+    dep_opt: ?Array,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     if (splits <= 0) return error.FusedAttnUnsupported;
     const dt = mlx.mlx_array_dtype(q);
@@ -10996,7 +11509,7 @@ fn dflashAttnWithMetaSplitsDep(
         .hq = hq,
         .hkv = hkv,
         .b = b_len,
-        .is_causal = if (is_causal) 1 else 0,
+        .is_causal = mask_mode,
         .splits = splits,
         .use_nax = use_nax,
     }, dep_arr_opt != null);
@@ -11300,6 +11813,24 @@ fn dflashAttnImplDep(
     dep_opt: ?Array,
     s: Stream,
 ) !Array {
+    return dflashAttnImplDepMode(q, kb, vb, k_ctx, v_ctx, ctx_start, ctx_len, window, if (is_causal) 1 else 0, use_nax, splits_override, dep_opt, s);
+}
+
+fn dflashAttnImplDepMode(
+    q: Array, // [1, HQ, B, D]
+    kb: Array, // [1, HKV, B, D]
+    vb: Array, // [1, HKV, B, D]
+    k_ctx: Array, // [1, HKV, CAP, D]
+    v_ctx: Array, // [1, HKV, CAP, D]
+    ctx_start: usize,
+    ctx_len: usize,
+    window: u32,
+    mask_mode: c_int,
+    use_nax: bool,
+    splits_override: ?c_int,
+    dep_opt: ?Array,
+    s: Stream,
+) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
     const dt = mlx.mlx_array_dtype(q);
     if (use_nax and (!tnx.nax() or dt != .bfloat16)) return error.NaxAttnUnsupported;
@@ -11317,7 +11848,7 @@ fn dflashAttnImplDep(
 
     const ms = computeAttnSplitsAndMeta(ctx_start, ctx_len, cap, b_len, hkv, window, splits_override orelse attnSplitsCfg());
     defer _ = mlx.mlx_array_free(ms.meta_arr);
-    return dflashAttnWithMetaSplitsDep(q, kb, vb, k_ctx, v_ctx, ms.meta_arr, ms.splits, is_causal, use_nax, dep_opt, s);
+    return dflashAttnWithMetaSplitsDepMode(q, kb, vb, k_ctx, v_ctx, ms.meta_arr, ms.splits, mask_mode, use_nax, dep_opt, s);
 }
 
 pub fn dflashAttnWithSplitsOverride(
@@ -13790,6 +14321,7 @@ pub fn buildBestFirstTreeEv(
     res.parents[0] = -1;
     res.is_stop[0] = false;
     res.raw_probs[0] = 1.0;
+    res.cum_scores[0] = 1.0;
 
     var depth: [max_block_size]usize = @splat(0);
     var cand_slot: [max_block_size]usize = @splat(0);
@@ -13869,6 +14401,7 @@ pub fn buildBestFirstTreeEv(
         res.parents[idx] = @intCast(best_u);
         res.is_stop[idx] = (std.mem.indexOfScalar(u32, stops, best_tok) != null);
         res.raw_probs[idx] = best_raw_p;
+        res.cum_scores[idx] = best_sc;
         depth[idx] = depth[best_u] + 1;
         cand_slot[idx] = best_j;
         scores[idx] = best_sc;
@@ -13878,6 +14411,397 @@ pub fn buildBestFirstTreeEv(
         res.len += 1;
     }
     return res;
+}
+
+pub const Chain2Trigger = struct {
+    leaf_idx: usize,
+    leaf_depth: usize,
+    prefix_len: usize,
+    prefix_tokens: [max_block_size]u32 = @splat(0),
+    leaf_score: f64,
+    leaf_step_prob: f64,
+};
+
+/// Pure confidence-gated Pass-2 trigger selection from Pass 1's `TreeResult`.
+/// Finds the highest-cumulative-score node at `target_depth` (typically `7`) whose path `root -> u`
+/// contains zero stop tokens and satisfies `cum_score >= min_p7` and `step_prob >= min_step7`.
+pub fn selectChain2Leaf(
+    res: *const Dflash2State.TreeResult,
+    target_depth: usize,
+    cap: usize,
+    max_w: usize,
+    min_p7: f64,
+    min_step7: f64,
+    stops: []const u32,
+) ?Chain2Trigger {
+    const target_w = @min(max_w, max_block_size);
+    if (res.len == 0 or res.len > max_block_size or res.len >= target_w) return null;
+    if (target_depth == 0 or target_depth + 1 > max_block_size or cap <= target_depth) return null;
+    if (res.parents[0] != -1) return null;
+
+    var depths: [max_block_size]usize = @splat(0);
+    for (1..res.len) |i| {
+        const p = res.parents[i];
+        if (p < 0 or @as(usize, @intCast(p)) >= i) return null;
+        depths[i] = depths[@intCast(p)] + 1;
+    }
+
+    var found = false;
+    var best_u: usize = 0;
+    var best_score: f64 = -1.0;
+    var best_step: f64 = 0.0;
+
+    for (1..res.len) |u| {
+        if (depths[u] != target_depth) continue;
+        const sc = res.cum_scores[u];
+        const sp: f64 = @floatCast(res.raw_probs[u]);
+        if (!std.math.isFinite(sc) or !std.math.isFinite(sp)) continue;
+
+        // Verify no token on path `root -> u` is a stop token.
+        var has_stop = false;
+        var cur: i32 = @intCast(u);
+        while (cur >= 0) {
+            const cu: usize = @intCast(cur);
+            if (res.is_stop[cu] or std.mem.indexOfScalar(u32, stops, res.tokens[cu]) != null) {
+                has_stop = true;
+                break;
+            }
+            cur = res.parents[cu];
+        }
+        if (has_stop) continue;
+
+        if (!found or sc > best_score) {
+            found = true;
+            best_u = u;
+            best_score = sc;
+            best_step = sp;
+        }
+    }
+
+    if (!found or best_score < min_p7 or best_step < min_step7) return null;
+
+    var trig: Chain2Trigger = .{
+        .leaf_idx = best_u,
+        .leaf_depth = target_depth,
+        .prefix_len = target_depth + 1,
+        .leaf_score = best_score,
+        .leaf_step_prob = best_step,
+    };
+    var cur_p: i32 = @intCast(best_u);
+    var pos: usize = target_depth + 1;
+    while (pos > 0) {
+        pos -= 1;
+        if (cur_p < 0) return null;
+        const cu: usize = @intCast(cur_p);
+        trig.prefix_tokens[pos] = res.tokens[cu];
+        cur_p = res.parents[cu];
+    }
+    return trig;
+}
+
+/// Extend an existing `TreeResult` from `leaf_idx` (at `leaf_depth` with cumulative score `leaf_score`)
+/// using the exact same EV / Splash / calibration best-first scoring loop as `buildBestFirstTreeEv`.
+/// Preserves topological order (`parent[i] < i`), `depth[i] <= leaf_depth + min(r, max_add_depth)`,
+/// `res.len <= min(max_w, max_block_size)`, unique siblings, and stop-token leaf cutoff.
+pub fn extendTreeFromLeafEv(
+    res: *Dflash2State.TreeResult,
+    leaf_idx: usize,
+    leaf_depth: usize,
+    leaf_score: f64,
+    cands: []const i32,
+    probs: []const f32,
+    r: usize,
+    max_add_depth: usize,
+    k: usize,
+    max_w: usize,
+    max_children: usize,
+    stops: []const u32,
+    slope: f32,
+    decay: f32,
+    ev_step_ms: f32,
+    ev_base_ms: f32,
+    ev_min_w: usize,
+) void {
+    const target_w = @min(max_w, max_block_size);
+    const eff_r = @min(r, max_add_depth);
+    if (res.len == 0 or res.len > max_block_size or res.len >= target_w) return;
+    if (leaf_idx >= res.len or eff_r == 0 or k == 0 or max_children == 0) return;
+    if (res.is_stop[leaf_idx] or !std.math.isFinite(leaf_score) or leaf_score <= 0.0) return;
+    if (cands.len < eff_r * k or probs.len < eff_r * k * k) return;
+
+    var in_sub: [max_block_size]bool = @splat(false);
+    var sub_depth: [max_block_size]usize = @splat(0);
+    var cand_slot: [max_block_size]usize = @splat(0);
+    var scores: [max_block_size]f64 = @splat(0.0);
+    var child_cnt: [max_block_size]usize = @splat(0);
+
+    in_sub[leaf_idx] = true;
+    sub_depth[leaf_idx] = 0;
+    cand_slot[leaf_idx] = 0;
+    scores[leaf_idx] = leaf_score;
+
+    const leaf_i32: i32 = @intCast(leaf_idx);
+    var ev_sum: f64 = 0.0;
+    for (0..res.len) |ci| {
+        const sc_i = res.cum_scores[ci];
+        if (std.math.isFinite(sc_i) and sc_i > 0.0) ev_sum += sc_i;
+        if (ci > 0 and res.parents[ci] == leaf_i32) child_cnt[leaf_idx] += 1;
+    }
+    if (ev_sum < 1.0) ev_sum = 1.0;
+
+    const use_splash = splashBudgetEnabled();
+    const splash_snap: SplashSoloSnapshot = if (use_splash) snapshotSplashSolo(ev_base_ms, ev_step_ms) else .{};
+    const no_calib = (slope == 1.0 and decay == 1.0);
+    const slope_f64: f64 = @floatCast(slope);
+    const decay_f64: f64 = @floatCast(decay);
+
+    while (res.len < target_w) {
+        var found = false;
+        var best_u: usize = 0;
+        var best_j: usize = 0;
+        var best_tok: u32 = 0;
+        var best_sc: f64 = -1.0;
+        var best_raw_p: f32 = 0.0;
+
+        for (0..res.len) |u| {
+            if (!in_sub[u]) continue;
+            const d = sub_depth[u];
+            if (d >= eff_r or res.is_stop[u] or child_cnt[u] >= max_children) continue;
+            const row_off = (d * k + cand_slot[u]) * k;
+            const u_i32: i32 = @intCast(u);
+            const abs_d = leaf_depth + d;
+            for (0..k) |j| {
+                const tok: u32 = @intCast(cands[d * k + j]);
+                var dup = false;
+                for (1..res.len) |ci| {
+                    if (res.parents[ci] == u_i32 and res.tokens[ci] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                const p_raw_f32 = probs[row_off + j];
+                const p_raw: f64 = @floatCast(p_raw_f32);
+                if (!std.math.isFinite(p_raw) or p_raw <= 0.0) continue;
+                const edge_w: f64 = if (use_splash)
+                    @floatCast(splash_snap.calib.calibratedProb(abs_d, p_raw_f32))
+                else if (no_calib)
+                    p_raw
+                else
+                    std.math.pow(f64, @max(p_raw, 1e-12), slope_f64) * (if (abs_d > 0) decay_f64 else 1.0);
+                const sc = scores[u] * edge_w;
+                if (!found or sc > best_sc) {
+                    found = true;
+                    best_u = u;
+                    best_j = j;
+                    best_tok = tok;
+                    best_sc = sc;
+                    best_raw_p = p_raw_f32;
+                }
+            }
+        }
+        if (!found) break;
+        if (use_splash) {
+            if (res.len >= ev_min_w) {
+                const cur_cost: f64 = @floatCast(splash_snap.pred_ms[res.len]);
+                const cand_cost: f64 = @floatCast(splash_snap.pred_ms[res.len + 1]);
+                const step_cost = cand_cost - cur_cost;
+                if (cur_cost > 0.0 and step_cost > 0.0) {
+                    const min_gain = (ev_sum * step_cost) / cur_cost;
+                    if (best_sc < min_gain) break;
+                }
+            }
+        } else if (ev_step_ms > 0.0 and res.len >= ev_min_w) {
+            const cur_cost = @as(f64, ev_base_ms) + @as(f64, @floatFromInt(res.len)) * @as(f64, ev_step_ms);
+            const min_gain = (ev_sum * @as(f64, ev_step_ms)) / cur_cost;
+            if (best_sc < min_gain) break;
+        }
+
+        const idx = res.len;
+        res.tokens[idx] = best_tok;
+        res.parents[idx] = @intCast(best_u);
+        res.is_stop[idx] = (std.mem.indexOfScalar(u32, stops, best_tok) != null);
+        res.raw_probs[idx] = best_raw_p;
+        res.cum_scores[idx] = best_sc;
+        in_sub[idx] = true;
+        sub_depth[idx] = sub_depth[best_u] + 1;
+        cand_slot[idx] = best_j;
+        scores[idx] = best_sc;
+        child_cnt[idx] = 0;
+        child_cnt[best_u] += 1;
+        ev_sum += best_sc;
+        res.len += 1;
+    }
+}
+
+/// Fixed-size `[4096]u32` slot history ring buffer for zero-GPU-cost 4-gram suffix continuation
+/// (`MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT=1`). Updated on prefill + commit, cleared on slot reset.
+pub const SuffixRing = struct {
+    pub const capacity: usize = 4096;
+    buf: [capacity]u32 = @splat(0),
+    head: usize = 0,
+    len: usize = 0,
+
+    pub fn clear(self: *SuffixRing) void {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    pub fn push(self: *SuffixRing, tok: u32) void {
+        self.buf[self.head] = tok;
+        self.head = (self.head + 1) % capacity;
+        if (self.len < capacity) self.len += 1;
+    }
+
+    pub fn pushSlice(self: *SuffixRing, toks: []const u32) void {
+        if (toks.len == 0) return;
+        const start = if (toks.len > capacity) toks.len - capacity else 0;
+        for (toks[start..]) |tok| self.push(tok);
+    }
+
+    /// Chronological token at index `i` (`0` = oldest valid token, `self.len - 1` = newest).
+    pub inline fn at(self: *const SuffixRing, i: usize) u32 {
+        std.debug.assert(i < self.len);
+        const start = if (self.len < capacity) 0 else self.head;
+        return self.buf[(start + i) % capacity];
+    }
+
+    /// Find the most recent occurrence of the 4-gram `needle` in `self` with at least 1
+    /// continuation token (`pos + 4 < self.len`, guaranteeing zero self-overlap with the ring end
+    /// and zero wrap-around past `self.len`), copying up to `out.len` tokens and stopping before
+    /// any stop token.
+    pub fn findContinuation4Gram(self: *const SuffixRing, needle: [4]u32, stops: []const u32, out: []u32) usize {
+        if (self.len < 5 or out.len == 0) return 0;
+        var pos: usize = self.len - 5;
+        while (true) {
+            if (self.at(pos) == needle[0] and
+                self.at(pos + 1) == needle[1] and
+                self.at(pos + 2) == needle[2] and
+                self.at(pos + 3) == needle[3])
+            {
+                const avail = self.len - (pos + 4);
+                const max_n = @min(out.len, avail);
+                var n_out: usize = 0;
+                while (n_out < max_n) : (n_out += 1) {
+                    const tok = self.at(pos + 4 + n_out);
+                    if (std.mem.indexOfScalar(u32, stops, tok) != null) break;
+                    out[n_out] = tok;
+                }
+                return n_out;
+            }
+            if (pos == 0) break;
+            pos -= 1;
+        }
+        return 0;
+    }
+};
+
+/// Zero-GPU-cost 4-gram suffix continuation off the deepest high-probability leaf (`p >= 0.50`,
+/// no stop token on path `root -> leaf`). Appends up to `min(max_w - tree.len, cap - leaf_depth)`
+/// linear chain tokens from the most recent matching 4-gram in `ring` (stopping before any stop token).
+pub fn extendTreeWithSuffix(
+    res: *Dflash2State.TreeResult,
+    ring: *const SuffixRing,
+    cap: usize,
+    max_w: usize,
+    stops: []const u32,
+) usize {
+    const target_w = @min(max_w, max_block_size);
+    if (res.len == 0 or res.len > max_block_size or res.len >= target_w or ring.len < 5) return 0;
+    if (res.parents[0] != -1) return 0;
+
+    var depths: [max_block_size]usize = @splat(0);
+    var has_child: [max_block_size]bool = @splat(false);
+    for (1..res.len) |i| {
+        const p = res.parents[i];
+        if (p < 0 or @as(usize, @intCast(p)) >= i) return 0;
+        const pu: usize = @intCast(p);
+        depths[i] = depths[pu] + 1;
+        has_child[pu] = true;
+    }
+
+    var found = false;
+    var best_u: usize = 0;
+    var best_depth: usize = 0;
+    var best_cum: f64 = -1.0;
+    var best_raw: f32 = -1.0;
+
+    for (0..res.len) |u| {
+        if (has_child[u]) continue;
+        if (depths[u] >= cap) continue;
+        const rp = res.raw_probs[u];
+        if (!std.math.isFinite(rp) or rp < 0.50) continue;
+
+        var has_stop = false;
+        var cur: i32 = @intCast(u);
+        while (cur >= 0) {
+            const cu: usize = @intCast(cur);
+            if (res.is_stop[cu] or std.mem.indexOfScalar(u32, stops, res.tokens[cu]) != null) {
+                has_stop = true;
+                break;
+            }
+            cur = res.parents[cu];
+        }
+        if (has_stop) continue;
+
+        const cs = if (std.math.isFinite(res.cum_scores[u])) res.cum_scores[u] else 0.0;
+        if (!found or
+            depths[u] > best_depth or
+            (depths[u] == best_depth and cs > best_cum) or
+            (depths[u] == best_depth and cs == best_cum and rp > best_raw))
+        {
+            found = true;
+            best_u = u;
+            best_depth = depths[u];
+            best_cum = cs;
+            best_raw = rp;
+        }
+    }
+    if (!found) return 0;
+
+    const max_ext = @min(target_w - res.len, cap - best_depth);
+    if (max_ext == 0) return 0;
+
+    // Trace root -> best_u tokens.
+    var path_toks: [max_block_size]u32 = undefined;
+    var cur_p: i32 = @intCast(best_u);
+    var pos: usize = best_depth + 1;
+    while (pos > 0) {
+        pos -= 1;
+        if (cur_p < 0) return 0;
+        const cu: usize = @intCast(cur_p);
+        path_toks[pos] = res.tokens[cu];
+        cur_p = res.parents[cu];
+    }
+
+    var needle: [4]u32 = undefined;
+    const path_len = best_depth + 1;
+    if (path_len >= 4) {
+        @memcpy(&needle, path_toks[path_len - 4 .. path_len]);
+    } else {
+        const need_hist = 4 - path_len;
+        if (ring.len < need_hist) return 0;
+        for (0..need_hist) |hi| needle[hi] = ring.at(ring.len - need_hist + hi);
+        for (0..path_len) |pi| needle[need_hist + pi] = path_toks[pi];
+    }
+
+    var cont_buf: [max_block_size]u32 = undefined;
+    const n_ext = ring.findContinuation4Gram(needle, stops, cont_buf[0..max_ext]);
+    if (n_ext == 0) return 0;
+
+    var cur_parent: usize = best_u;
+    for (0..n_ext) |ei| {
+        const idx = res.len;
+        res.tokens[idx] = cont_buf[ei];
+        res.parents[idx] = @intCast(cur_parent);
+        res.is_stop[idx] = false;
+        // Mark as NaN so Splash calibration cleanly ignores heuristic suffix tokens.
+        res.raw_probs[idx] = std.math.nan(f32);
+        res.cum_scores[idx] = 0.0;
+        cur_parent = idx;
+        res.len += 1;
+    }
+    return n_ext;
 }
 
 fn makePrewarmZeros(shape: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
@@ -13896,7 +14820,8 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
     if (eff_base == 0) return;
     const q_base: c_int = if (is_causal) @intCast(1 + eff_base) else @intCast(cfg.block_size);
 
-    try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_base, eff_base, q_base, is_causal, s);
+    const mask_mode_base: c_int = if (is_causal) 1 else 0;
+    try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_base, eff_base, q_base, mask_mode_base, s);
 
     const tw_dense = treeWidthDense();
     if (tw_base > 1 and tw_dense >= 2 and tw_dense != tw_base) {
@@ -13904,8 +14829,18 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         if (eff_dense > 0) {
             const q_dense: c_int = if (is_causal) @intCast(1 + eff_dense) else @intCast(cfg.block_size);
             if (eff_dense != eff_base or q_dense != q_base) {
-                try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_dense, eff_dense, q_dense, is_causal, s);
+                try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_dense, eff_dense, q_dense, mask_mode_base, s);
             }
+        }
+    }
+
+    if (chain2Enabled() and tw_base > 1) {
+        const c2_prefix: usize = base_drafts + 1;
+        const c2_q_u: usize = c2_prefix + base_drafts;
+        if (c2_q_u <= 16 and c2_q_u <= cfg.sliding_window) {
+            const c2_q: c_int = @intCast(c2_q_u);
+            const c2_mask_mode: c_int = if (is_causal) 1 else if (chain2BlockCausalEnabled() and c2_prefix >= 2) @intCast(c2_prefix) else 0;
+            try prewarmDflash2PsosForWidth(cfg, sel_opt, chain2MaxW(), base_drafts, c2_q, c2_mask_mode, s);
         }
     }
 
@@ -13938,7 +14873,7 @@ fn prewarmDflash2PsosForWidth(
     tw: usize,
     eff_drafts: usize,
     q_len: c_int,
-    is_causal: bool,
+    attn_mask_mode: c_int,
     s: Stream,
 ) !void {
     const h_dim: c_int = @intCast(cfg.hidden_size);
@@ -14056,9 +14991,9 @@ fn prewarmDflash2PsosForWidth(
         free_n += 1;
         const use_nax_pw = naxAttnActiveForQ(q_len_u32) and tnx.nax() and hd == 128 and q_len <= 16;
         const a_out = if (use_nax_pw)
-            try dflashAttnNax(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, s)
+            try dflashAttnImplDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, attn_mask_mode, true, null, null, s)
         else if (fusedAttnEnabled() and q_len <= 8)
-            try dflashAttnFused(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, s)
+            try dflashAttnImplDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, attn_mask_mode, false, null, null, s)
         else
             null;
         if (a_out) |ao| {
@@ -14068,7 +15003,7 @@ fn prewarmDflash2PsosForWidth(
             eval_n += 1;
         }
         if (attnSplitsCfg() != 1 and (use_nax_pw or (fusedAttnEnabled() and q_len <= 8))) {
-            const a_sp = try dflashAttnWithSplitsOverride(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, use_nax_pw, 1, s);
+            const a_sp = try dflashAttnImplDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, attn_mask_mode, use_nax_pw, 1, null, s);
             free_list[free_n] = a_sp;
             free_n += 1;
             eval_list[eval_n] = a_sp;
@@ -14079,13 +15014,13 @@ fn prewarmDflash2PsosForWidth(
             const dep_pw = mlx.mlx_array_new_data(&dep_zero, &[_]c_int{1}, 1, .int32);
             free_list[free_n] = dep_pw;
             free_n += 1;
-            const a_dep = try dflashAttnImplDep(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, use_nax_pw, null, dep_pw, s);
+            const a_dep = try dflashAttnImplDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, attn_mask_mode, use_nax_pw, null, dep_pw, s);
             free_list[free_n] = a_dep;
             free_n += 1;
             eval_list[eval_n] = a_dep;
             eval_n += 1;
             if (attnSplitsCfg() != 1) {
-                const a_dep_sp = try dflashAttnImplDep(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, use_nax_pw, 1, dep_pw, s);
+                const a_dep_sp = try dflashAttnImplDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, attn_mask_mode, use_nax_pw, 1, dep_pw, s);
                 free_list[free_n] = a_dep_sp;
                 free_n += 1;
                 eval_list[eval_n] = a_dep_sp;
@@ -15320,13 +16255,15 @@ test "qwen4_hint8: dflash2 NAX wide attention activates strictly for q_len in 9.
     defer _ = g_nax_attn_flag.swap(prev_nax, .monotonic);
     const prev_wide = g_nax_attn_wide_flag.swap(1, .monotonic);
     defer _ = g_nax_attn_wide_flag.swap(prev_wide, .monotonic);
+    const prev_c2 = g_chain2_flag.swap(1, .monotonic);
+    defer _ = g_chain2_flag.swap(prev_c2, .monotonic);
 
-    // Both OFF: false for all q_len.
+    // All OFF: false for all q_len.
     for ([_]u32{ 1, 4, 8, 9, 12, 16, 17 }) |q| {
         try testing.expect(!naxAttnActiveForQ(q));
     }
 
-    // WIDE=1, NAX_ATTN=0: false for q_len <= 8 and q_len > 16; true strictly for 9..16.
+    // WIDE=1, NAX_ATTN=0, CHAIN2=0: false for q_len <= 8 and q_len > 16; true strictly for 9..16.
     g_nax_attn_wide_flag.store(2, .monotonic);
     for ([_]u32{ 1, 2, 4, 7, 8 }) |q| {
         try testing.expect(!naxAttnActiveForQ(q));
@@ -15336,12 +16273,275 @@ test "qwen4_hint8: dflash2 NAX wide attention activates strictly for q_len in 9.
     }
     try testing.expect(!naxAttnActiveForQ(17));
 
-    // NAX_ATTN=1: true for all q_len regardless of WIDE.
+    // CHAIN2=1, WIDE=0, NAX_ATTN=0: auto-enables NAX wide strictly for q_len in 9..16 (Pass 2 q_len=15).
+    g_nax_attn_wide_flag.store(1, .monotonic);
+    g_chain2_flag.store(2, .monotonic);
+    for ([_]u32{ 1, 4, 8, 17 }) |q| {
+        try testing.expect(!naxAttnActiveForQ(q));
+    }
+    for ([_]u32{ 9, 12, 15, 16 }) |q| {
+        try testing.expect(naxAttnActiveForQ(q));
+    }
+    g_chain2_flag.store(1, .monotonic);
+
+    // NAX_ATTN=1: true for all q_len regardless of WIDE/CHAIN2.
     g_nax_attn_flag.store(2, .monotonic);
     g_nax_attn_wide_flag.store(1, .monotonic);
     for ([_]u32{ 1, 4, 8, 9, 12, 16 }) |q| {
         try testing.expect(naxAttnActiveForQ(q));
     }
+}
+
+test "qwen4_hint8: dflash2 conv_bits, chain2, and suffix_ext env defaults and clamps" {
+    const EnvApi = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const env_keys = [_][*:0]const u8{
+        "MLX_SERVE_QWEN4_DFLASH2_CONV_BITS",
+        "MLX_SERVE_QWEN4_DFLASH2_CHAIN2",
+        "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_P7",
+        "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MIN_STEP7",
+        "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W",
+        "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL",
+        "MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT",
+    };
+    var saved_env: [env_keys.len]?[:0]u8 = @splat(null);
+    var saved_n: usize = 0;
+    const alloc = std.testing.allocator;
+    defer {
+        for (env_keys[0..saved_n], saved_env[0..saved_n]) |ek, ev_opt| {
+            if (ev_opt) |vz| {
+                _ = EnvApi.setenv(ek, vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = EnvApi.unsetenv(ek);
+            }
+        }
+    }
+    for (env_keys, 0..) |ek, ei| {
+        if (std.c.getenv(ek)) |raw_v| {
+            saved_env[ei] = try alloc.dupeSentinel(u8, std.mem.span(raw_v), 0);
+        }
+        saved_n += 1;
+        _ = EnvApi.unsetenv(ek);
+    }
+
+    const prev_cb = setConvQuantBitsOverrideForTest(0);
+    const prev_c2 = setChain2OverrideForTest(0);
+    const prev_p7 = setChain2MinP7OverrideForTest(std.math.maxInt(u64));
+    const prev_s7 = setChain2MinStep7OverrideForTest(std.math.maxInt(u64));
+    const prev_mw = setChain2MaxWOverrideForTest(0);
+    const prev_bc = setChain2BlockCausalOverrideForTest(0);
+    const prev_se = setSuffixExtOverrideForTest(0);
+    defer {
+        _ = setConvQuantBitsOverrideForTest(prev_cb);
+        _ = setChain2OverrideForTest(prev_c2);
+        _ = setChain2MinP7OverrideForTest(prev_p7);
+        _ = setChain2MinStep7OverrideForTest(prev_s7);
+        _ = setChain2MaxWOverrideForTest(prev_mw);
+        _ = setChain2BlockCausalOverrideForTest(prev_bc);
+        _ = setSuffixExtOverrideForTest(prev_se);
+    }
+
+    // Defaults when unset.
+    try testing.expectEqual(@as(u32, 16), convQuantBits());
+    try testing.expect(!chain2Enabled());
+    try testing.expectApproxEqAbs(@as(f64, 0.30), chain2MinP7(), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.70), chain2MinStep7(), 1e-9);
+    try testing.expectEqual(@as(usize, 15), chain2MaxW());
+    try testing.expect(chain2BlockCausalEnabled());
+    try testing.expect(!suffixExtEnabled());
+
+    // parseConvBits + effectiveConvQuantBits K%64 guard.
+    try testing.expectEqual(@as(u32, 4), parseConvBits("4"));
+    try testing.expectEqual(@as(u32, 8), parseConvBits(" 8 "));
+    try testing.expectEqual(@as(u32, 16), parseConvBits("16"));
+    try testing.expectEqual(@as(u32, 16), parseConvBits("2"));
+    try testing.expectEqual(@as(u32, 16), parseConvBits("invalid"));
+    try testing.expectEqual(@as(u32, 4), effectiveConvQuantBits(4, 2048));
+    try testing.expectEqual(@as(u32, 8), effectiveConvQuantBits(8, 128));
+    try testing.expectEqual(@as(u32, 16), effectiveConvQuantBits(4, 96));
+    try testing.expectEqual(@as(u32, 16), effectiveConvQuantBits(8, 32));
+    try testing.expectEqual(@as(u32, 16), effectiveConvQuantBits(4, 0));
+
+    // Env clamps.
+    _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CONV_BITS", "4", 1);
+    _ = setConvQuantBitsOverrideForTest(0);
+    try testing.expectEqual(@as(u32, 4), convQuantBits());
+
+    _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "4", 1);
+    _ = setChain2MaxWOverrideForTest(0);
+    try testing.expectEqual(@as(usize, 9), chain2MaxW());
+
+    _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "25", 1);
+    _ = setChain2MaxWOverrideForTest(0);
+    try testing.expectEqual(@as(usize, 16), chain2MaxW());
+
+    _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL", "0", 1);
+    _ = setChain2BlockCausalOverrideForTest(0);
+    try testing.expect(!chain2BlockCausalEnabled());
+}
+
+test "qwen4_hint8: dflash2 selectChain2Leaf and extendTreeFromLeafEv invariants" {
+    const prev_sp = setSplashBudgetOverrideForTest(1);
+    defer _ = setSplashBudgetOverrideForTest(prev_sp);
+
+    // Construct a Pass-1 9-node tree reaching depth 7 on a high-confidence chain plus 1 depth-1 branch.
+    // Nodes: 0(anchor=100) -> 1(101) -> 2(102) -> 3(103) -> 4(104) -> 5(105) -> 6(106) -> 7(107)
+    // and 0 -> 8(199) at depth 1.
+    var res: Dflash2State.TreeResult = .{ .len = 9 };
+    const p1_toks = [_]u32{ 100, 101, 102, 103, 104, 105, 106, 107, 199 };
+    const p1_pars = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 0 };
+    var p_acc: f64 = 1.0;
+    for (0..9) |i| {
+        res.tokens[i] = p1_toks[i];
+        res.parents[i] = p1_pars[i];
+        res.is_stop[i] = false;
+        if (i == 0) {
+            res.raw_probs[i] = 1.0;
+            res.cum_scores[i] = 1.0;
+        } else if (i <= 7) {
+            res.raw_probs[i] = 0.90;
+            p_acc *= 0.90; // at depth 7: 0.9^7 ~= 0.4783 >= 0.30
+            res.cum_scores[i] = p_acc;
+        } else {
+            res.raw_probs[i] = 0.08;
+            res.cum_scores[i] = 0.08;
+        }
+    }
+
+    // Gate rejections: min_p7 too high, min_step7 too high, cap < 8, max_w <= len, stop token on path.
+    try testing.expect(selectChain2Leaf(&res, 7, 14, 15, 0.50, 0.70, &.{}) == null);
+    try testing.expect(selectChain2Leaf(&res, 7, 14, 15, 0.30, 0.95, &.{}) == null);
+    try testing.expect(selectChain2Leaf(&res, 7, 7, 15, 0.30, 0.70, &.{}) == null);
+    try testing.expect(selectChain2Leaf(&res, 7, 14, 9, 0.30, 0.70, &.{}) == null);
+    try testing.expect(selectChain2Leaf(&res, 7, 14, 15, 0.30, 0.70, &[_]u32{104}) == null);
+
+    // Gate passes and traces exact 8-token prefix [100..107].
+    const trig = selectChain2Leaf(&res, 7, 14, 15, 0.30, 0.70, &.{}).?;
+    try testing.expectEqual(@as(usize, 7), trig.leaf_idx);
+    try testing.expectEqual(@as(usize, 7), trig.leaf_depth);
+    try testing.expectEqual(@as(usize, 8), trig.prefix_len);
+    try testing.expectEqualSlices(u32, &[_]u32{ 100, 101, 102, 103, 104, 105, 106, 107 }, trig.prefix_tokens[0..8]);
+
+    // Pass-2 candidates (r=7, k=2): strong linear chain 200->201->202->203(stop)->204...
+    // plus weaker branch 210 at step 0.
+    const r2: usize = 7;
+    const k2: usize = 2;
+    var cands2: [r2 * k2]i32 = undefined;
+    var probs2: [r2 * k2 * k2]f32 = @splat(0.0);
+    for (0..r2) |d| {
+        cands2[d * k2 + 0] = @intCast(200 + d);
+        cands2[d * k2 + 1] = @intCast(210 + d);
+        probs2[(d * k2 + 0) * k2 + 0] = 0.92;
+        probs2[(d * k2 + 0) * k2 + 1] = 0.04;
+        probs2[(d * k2 + 1) * k2 + 0] = 0.10;
+        probs2[(d * k2 + 1) * k2 + 1] = 0.05;
+    }
+
+    // Stop token at 203 (4th Pass-2 token, depth 11) must halt expansion below 203.
+    var res_stop = res;
+    extendTreeFromLeafEv(&res_stop, trig.leaf_idx, trig.leaf_depth, trig.leaf_score, &cands2, &probs2, r2, 7, k2, 15, 3, &[_]u32{203}, 1.0, 1.0, 0.0, 9.0, 2);
+    try testing.expect(res_stop.len <= 15);
+    var stop_node_idx: ?usize = null;
+    var depths_chk: [max_block_size]usize = @splat(0);
+    for (1..res_stop.len) |i| {
+        const p = res_stop.parents[i];
+        try testing.expect(p >= 0 and @as(usize, @intCast(p)) < i);
+        depths_chk[i] = depths_chk[@intCast(p)] + 1;
+        try testing.expect(depths_chk[i] <= 14);
+        if (res_stop.tokens[i] == 203) {
+            try testing.expect(res_stop.is_stop[i]);
+            stop_node_idx = i;
+        }
+        // No node may have the stop token as parent.
+        if (stop_node_idx) |si| {
+            try testing.expect(p != @as(i32, @intCast(si)));
+        }
+    }
+    try testing.expect(stop_node_idx != null);
+
+    // Cap enforcement: cap = 10 -> max_add_depth = 3 -> all depths <= 10 and len <= 15.
+    var res_cap = res;
+    extendTreeFromLeafEv(&res_cap, trig.leaf_idx, trig.leaf_depth, trig.leaf_score, &cands2, &probs2, r2, 3, k2, 15, 2, &.{}, 1.0, 1.0, 0.0, 9.0, 2);
+    try testing.expect(res_cap.len <= 15);
+    var max_d_cap: usize = 0;
+    for (1..res_cap.len) |i| {
+        const p = res_cap.parents[i];
+        try testing.expect(p >= 0 and @as(usize, @intCast(p)) < i);
+        depths_chk[i] = depths_chk[@intCast(p)] + 1;
+        if (depths_chk[i] > max_d_cap) max_d_cap = depths_chk[i];
+        // No duplicate sibling tokens.
+        for (1..i) |j| {
+            if (res_cap.parents[j] == p) try testing.expect(res_cap.tokens[j] != res_cap.tokens[i]);
+        }
+    }
+    try testing.expectEqual(@as(usize, 10), max_d_cap);
+}
+
+test "qwen4_hint8: dflash2 SuffixRing 4-gram lookup and extendTreeWithSuffix invariants" {
+    var ring: SuffixRing = .{};
+    // Push 5000 tokens to force ring wrap-around past capacity (4096).
+    for (0..5000) |i| {
+        ring.push(@intCast(1000 + i));
+    }
+    try testing.expectEqual(SuffixRing.capacity, ring.len);
+    try testing.expectEqual(@as(u32, 1000 + (5000 - SuffixRing.capacity)), ring.at(0));
+    try testing.expectEqual(@as(u32, 5999), ring.at(SuffixRing.capacity - 1));
+
+    // Append two occurrences of 4-gram [42, 43, 44, 45]:
+    // older -> [701, 702], newer -> [801, 802, 999, 804], plus trailing [42, 43, 44, 45] at very end (no continuation -> must skip!).
+    ring.pushSlice(&[_]u32{ 42, 43, 44, 45, 701, 702, 10, 11, 42, 43, 44, 45, 801, 802, 999, 804, 42, 43, 44, 45 });
+    var out_buf: [8]u32 = undefined;
+    // Stops at 999 (before appending stop token), picks MORE recent [801, 802] instead of [701, 702], skips trailing self-end.
+    const got_n = ring.findContinuation4Gram(.{ 42, 43, 44, 45 }, &[_]u32{999}, &out_buf);
+    try testing.expectEqual(@as(usize, 2), got_n);
+    try testing.expectEqualSlices(u32, &[_]u32{ 801, 802 }, out_buf[0..2]);
+
+    // If a 4-gram appears ONLY at the very end of the ring (zero tokens after it), returns 0 (no self-overlap).
+    ring.pushSlice(&[_]u32{ 888, 889, 890, 891 });
+    try testing.expectEqual(@as(usize, 0), ring.findContinuation4Gram(.{ 888, 889, 890, 891 }, &.{}, &out_buf));
+
+    // extendTreeWithSuffix: appends off deepest high-prob leaf (p >= 0.50), respects max_w and cap, marks raw_probs NaN.
+    var ring2: SuffixRing = .{};
+    ring2.pushSlice(&[_]u32{ 1, 2, 3, 4, 50, 51, 52, 53, 54, 55 });
+
+    // Low-prob leaf (< 0.50) must NOT be extended.
+    var low_res: Dflash2State.TreeResult = .{ .len = 4 };
+    for (0..4) |i| {
+        low_res.tokens[i] = @intCast(i + 1);
+        low_res.parents[i] = if (i == 0) -1 else @intCast(i - 1);
+        low_res.raw_probs[i] = if (i == 0) 1.0 else 0.40;
+        low_res.cum_scores[i] = 0.40;
+    }
+    try testing.expectEqual(@as(usize, 0), extendTreeWithSuffix(&low_res, &ring2, 12, 16, &.{}));
+
+    // High-prob leaf at depth 3 (tokens [1,2,3,4]) with cap=6 -> max_ext = min(16-4, 6-3) = 3 tokens [50, 51, 52].
+    var hi_res = low_res;
+    hi_res.raw_probs[3] = 0.75;
+    const ext_n = extendTreeWithSuffix(&hi_res, &ring2, 6, 16, &.{});
+    try testing.expectEqual(@as(usize, 3), ext_n);
+    try testing.expectEqual(@as(usize, 7), hi_res.len);
+    try testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4, 50, 51, 52 }, hi_res.tokens[0..7]);
+    for (4..7) |i| {
+        try testing.expectEqual(@as(i32, @intCast(i - 1)), hi_res.parents[i]);
+        try testing.expect(std.math.isNan(hi_res.raw_probs[i]));
+    }
+
+    // Short tree (depth 1: tokens [3, 4]) pulls leading 2 tokens [1, 2] from ring tail to form 4-gram [1, 2, 3, 4].
+    var ring3: SuffixRing = .{};
+    ring3.pushSlice(&[_]u32{ 1, 2, 3, 4, 60, 61, 999, 62, 1, 2 });
+    var short_res: Dflash2State.TreeResult = .{ .len = 2 };
+    short_res.tokens[0] = 3;
+    short_res.parents[0] = -1;
+    short_res.raw_probs[0] = 1.0;
+    short_res.tokens[1] = 4;
+    short_res.parents[1] = 0;
+    short_res.raw_probs[1] = 0.80;
+    const ext_short = extendTreeWithSuffix(&short_res, &ring3, 10, 12, &[_]u32{999});
+    try testing.expectEqual(@as(usize, 2), ext_short);
+    try testing.expectEqualSlices(u32, &[_]u32{ 3, 4, 60, 61 }, short_res.tokens[0..4]);
 }
 
 test "qwen4_hint8: dflash2 card sampled defaults and adaptive width" {
