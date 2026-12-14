@@ -8001,7 +8001,7 @@ fn tryTrunkVerifyForwardPrecompiled(
                     model_cache.markUnsupported(seg_key);
                     if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] PrecompiledGraph fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
-                            seg_idx, seq_len, lazy_mode, @errorName(err),
+                            seg_idx, seq_len, seg_lazy_mode, @errorName(err),
                         });
                     }
                     try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
@@ -8266,11 +8266,10 @@ pub fn trunkVerifyForward(
                     }
                 }
                 if (ok) {
-                    if (attn.kvPoolAsyncDepsEnabled()) {
-                        try pool.asyncFlushDepsIfDirty();
-                    } else {
-                        try pool.syncDeps();
-                    }
+                    // Solo pooled readers (`qsaSelectTreeBlocksImpl`, `soloAttnExternalQsaSdpa`,
+                    // `trunkFullAttnVerifyLayer`) do not bind `kv_dep`/`qsa_dep` as Metal kernel inputs,
+                    // so keep solo verify synchronous to guarantee cross-CB visibility on untracked Metal buffers.
+                    try pool.syncDeps();
                     kv_pool_row_solo = existing_row;
                     use_kv_pool_solo = true;
                     cap_out.kv_pool_used = true;
@@ -12073,9 +12072,26 @@ fn groupAttnExternalQsaSdpa(
             var pooled_lanes: [max_group_lanes]tnx.qsa.QsaPooledTreeLane = undefined;
 
             if (n_pool_sp > 0) {
+                var any_pool_htail = false;
+                for (0..n_lanes) |k_ht| {
+                    if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
+                        any_pool_htail = true;
+                        break;
+                    }
+                }
+                var qsa_bar: attn.QsaPoolBarrierOut = .{};
+                defer qsa_bar.deinit();
+                var idx_k_norm_use: Array = aw.idx_k_norm;
+                var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
                 if (m.trunk_kv_pool.qsa_dirty) {
                     if (attn.kvPoolAsyncDepsEnabled()) {
-                        try m.trunk_kv_pool.asyncFlushQsaDepsIfDirty();
+                        if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
+                            qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
+                            idx_k_norm_use = qsa_bar.knorm_out;
+                            if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                        } else {
+                            try m.trunk_kv_pool.syncQsaDeps();
+                        }
                     } else {
                         try m.trunk_kv_pool.syncQsaDeps();
                     }
@@ -12100,7 +12116,7 @@ fn groupAttnExternalQsaSdpa(
                         try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3, 3, s));
                         if (n_ht > 0) {
                             tl_sl[k] = mlx.mlx_array_new();
-                            try mlx.check(mlx.mlx_slice(&tl_sl[k], m.trunk_kv_pool.raw_tail_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3, 3, s));
+                            try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3, 3, s));
                         }
                         var g_opt: ?Array = null;
                         var v_opt: ?Array = null;
@@ -12164,9 +12180,9 @@ fn groupAttnExternalQsaSdpa(
                     }
                 }
                 blocks_all_pool = if (n_pool_sp == n_lanes)
-                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
+                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
                 else
-                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
+                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
             } else {
                 for (0..n_lanes) |k| {
                     pooled_lanes[k] = .{
@@ -13223,7 +13239,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     model_cache.markUnsupported(seg_key);
                     if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
                         log.info("[qwen4_hint8] PrecompiledGraph batch fallback to eager at seg={d} B={d} W={d} (lazy={}): {s}\n", .{
-                            seg_idx, n_lanes, wk_bat, lazy_mode, @errorName(err),
+                            seg_idx, n_lanes, wk_bat, seg_lazy_mode, @errorName(err),
                         });
                     }
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
@@ -16004,9 +16020,26 @@ fn trunkVerifyForwardGroupWithIds(
                             var pooled_lanes: [max_group_lanes]tnx.qsa.QsaPooledTreeLane = undefined;
 
                             if (n_pool_sp > 0) {
+                                var any_pool_htail = false;
+                                for (0..n_lanes) |k_ht| {
+                                    if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
+                                        any_pool_htail = true;
+                                        break;
+                                    }
+                                }
+                                var qsa_bar: attn.QsaPoolBarrierOut = .{};
+                                defer qsa_bar.deinit();
+                                var idx_k_norm_use: Array = aw.idx_k_norm;
+                                var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
                                 if (m.trunk_kv_pool.qsa_dirty) {
                                     if (attn.kvPoolAsyncDepsEnabled()) {
-                                        try m.trunk_kv_pool.asyncFlushQsaDepsIfDirty();
+                                        if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
+                                            qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
+                                            idx_k_norm_use = qsa_bar.knorm_out;
+                                            if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                                        } else {
+                                            try m.trunk_kv_pool.syncQsaDeps();
+                                        }
                                     } else {
                                         try m.trunk_kv_pool.syncQsaDeps();
                                     }
@@ -16032,7 +16065,7 @@ fn trunkVerifyForwardGroupWithIds(
                                         try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3_p, 3, s));
                                         if (n_ht > 0) {
                                             tl_sl[k] = mlx.mlx_array_new();
-                                            try mlx.check(mlx.mlx_slice(&tl_sl[k], m.trunk_kv_pool.raw_tail_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3_p, 3, s));
+                                            try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3_p, 3, s));
                                         }
                                         var g_opt: ?Array = null;
                                         var v_opt: ?Array = null;
@@ -16097,9 +16130,9 @@ fn trunkVerifyForwardGroupWithIds(
                                 }
                                 const t_qs0 = if (do_rl) model_mod.monoNs() else 0;
                                 blocks_all_pool = if (n_pool_sp == n_lanes)
-                                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
+                                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
                                 else
-                                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, aw.idx_k_norm, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
+                                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
                                 if (do_rl) {
                                     model_mod.syncArr(blocks_all_pool);
                                     qsa_sel_layer_ns += model_mod.monoNs() - t_qs0;
@@ -22589,7 +22622,7 @@ fn commitGroupKvAndQsaPooled(
             );
         cmm.freeArr(&pool.kv_dep[qi]);
         pool.kv_dep[qi] = next_kv_dep;
-        pool.kv_dirty = true;
+        pool.kv_unscheduled = true;
 
         const next_qsa_dep = if (packs_arr.ctx != null)
             try tnx.qsa.qsaPoolCommitTailsAndBlocksPathPack(
@@ -22629,6 +22662,7 @@ fn commitGroupKvAndQsaPooled(
             );
         cmm.freeArr(&pool.qsa_dep[qi]);
         pool.qsa_dep[qi] = next_qsa_dep;
+        pool.qsa_unscheduled = true;
         pool.qsa_dirty = true;
 
         if (df2_defer == 0) {

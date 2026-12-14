@@ -3282,9 +3282,44 @@ const TRUNK_QSA_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
     \\}
 ;
 
+const TRUNK_QSA_BARRIER_KNORM_SOURCE: [*:0]const u8 =
+    \\const uint d = thread_position_in_grid.x;
+    \\const int dep_tok = dep_in[0];
+    \\(void)dep_tok;
+    \\if (d < 128u) {
+    \\  knorm_out[d] = knorm_in[d];
+    \\}
+;
+
+const TRUNK_QSA_BARRIER_TAIL_SOURCE: [*:0]const u8 =
+    \\const uint d = thread_position_in_grid.x;
+    \\const uint t = thread_position_in_grid.y;
+    \\const uint r = thread_position_in_grid.z;
+    \\const int dep_tok = dep_in[0];
+    \\(void)dep_tok;
+    \\if (d >= 128u || t >= 3u || r >= uint(CAP)) return;
+    \\const size_t idx = (size_t(r) * 3ul + size_t(t)) * 128ul + size_t(d);
+    \\raw_tail_out[idx] = raw_tail_in[idx];
+    \\if (r == 0u && t == 0u) {
+    \\  knorm_out[d] = knorm_in[d];
+    \\}
+;
+
 var g_trunk_kv_pool_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_trunk_kv_import_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_trunk_qsa_import_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_trunk_qsa_barrier_knorm_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_trunk_qsa_barrier_tail_kern: ?mlx.mlx_fast_metal_kernel = null;
+
+pub const QsaPoolBarrierOut = struct {
+    knorm_out: Array = .{ .ctx = null },
+    raw_tail_out: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *QsaPoolBarrierOut) void {
+        cmm.freeArr(&self.knorm_out);
+        cmm.freeArr(&self.raw_tail_out);
+    }
+};
 
 fn trunkKvPoolWriteRow(
     src_k: Array, // [1, HKV, src_len, 256] bf16
@@ -3453,7 +3488,8 @@ pub const TrunkGroupKvPool = struct {
     kv_cap: c_int = 0,
     max_nb: c_int = 0,
     active_count: usize = 0,
-    kv_dirty: bool = false,
+    kv_unscheduled: bool = false,
+    qsa_unscheduled: bool = false,
     qsa_dirty: bool = false,
 
     pub fn slotKey(slot_ptr: anytype) usize {
@@ -3520,7 +3556,8 @@ pub const TrunkGroupKvPool = struct {
         self.kv_cap = 0;
         self.max_nb = 0;
         self.active_count = 0;
-        self.kv_dirty = false;
+        self.kv_unscheduled = false;
+        self.qsa_unscheduled = false;
         self.qsa_dirty = false;
     }
 
@@ -3612,7 +3649,8 @@ pub const TrunkGroupKvPool = struct {
             self.kv_cap = kv_cap;
             self.max_nb = max_nb;
             self.active_count = 0;
-            self.kv_dirty = false;
+            self.kv_unscheduled = false;
+            self.qsa_unscheduled = false;
             self.qsa_dirty = false;
             self.free_top = 0;
             var r: usize = want_cap;
@@ -3719,24 +3757,25 @@ pub const TrunkGroupKvPool = struct {
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_eval(ev));
         }
-        self.kv_dirty = false;
+        self.kv_unscheduled = false;
+        self.qsa_unscheduled = false;
         self.qsa_dirty = false;
     }
 
-    /// Non-blocking equivalent of `syncDeps()` for GPU-only consumers on the same Metal stream `m.s`.
-    /// Schedules dirty `kv_dep` + `qsa_dep` tokens via `mlx_async_eval` without stalling the CPU;
-    /// MLX's stream FIFO + Metal command-encoder ordering guarantee visibility for subsequent GPU reads,
-    /// while MLX retains the underlying buffers until GPU completion even if `kv_dep`/`qsa_dep` are later freed.
+    /// Non-blocking scheduler kick for unscheduled `kv_dep` + `qsa_dep` tokens on Metal stream `m.s`.
+    /// Clears ONLY `kv_unscheduled`/`qsa_unscheduled` and intentionally preserves `qsa_dirty = true`
+    /// while GPU writes remain in flight; GPU readers MUST bind `kv_dep`/`qsa_dep` via Metal kernel
+    /// `set_input_array` (e.g. `K40` `dep_in` / `qsaPoolDepBarrier`) to emit an explicit `MTL::Fence`.
     pub fn asyncFlushDepsIfDirty(self: *TrunkGroupKvPool) !void {
-        if ((!self.kv_dirty and !self.qsa_dirty) or self.n_layers == 0) return;
+        if ((!self.kv_unscheduled and !self.qsa_unscheduled) or self.n_layers == 0) return;
         var buf: [max_pool_layers * 2]Array = @splat(.{ .ctx = null });
         var n: usize = 0;
         for (0..self.n_layers) |qi| {
-            if (self.kv_dirty and self.kv_dep[qi].ctx != null) {
+            if (self.kv_unscheduled and self.kv_dep[qi].ctx != null) {
                 buf[n] = self.kv_dep[qi];
                 n += 1;
             }
-            if (self.qsa_dirty and self.qsa_dep[qi].ctx != null) {
+            if (self.qsa_unscheduled and self.qsa_dep[qi].ctx != null) {
                 buf[n] = self.qsa_dep[qi];
                 n += 1;
             }
@@ -3746,12 +3785,12 @@ pub const TrunkGroupKvPool = struct {
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_async_eval(ev));
         }
-        self.kv_dirty = false;
-        self.qsa_dirty = false;
+        self.kv_unscheduled = false;
+        self.qsa_unscheduled = false;
     }
 
     pub fn syncQsaDeps(self: *TrunkGroupKvPool) !void {
-        if (!self.qsa_dirty or self.n_layers == 0) return;
+        if (self.n_layers == 0) return;
         var buf: [max_pool_layers]Array = @splat(.{ .ctx = null });
         var n: usize = 0;
         for (0..self.n_layers) |qi| {
@@ -3765,11 +3804,12 @@ pub const TrunkGroupKvPool = struct {
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_eval(ev));
         }
+        self.qsa_unscheduled = false;
         self.qsa_dirty = false;
     }
 
     pub fn asyncFlushQsaDepsIfDirty(self: *TrunkGroupKvPool) !void {
-        if (!self.qsa_dirty or self.n_layers == 0) return;
+        if (!self.qsa_unscheduled or self.n_layers == 0) return;
         var buf: [max_pool_layers]Array = @splat(.{ .ctx = null });
         var n: usize = 0;
         for (0..self.n_layers) |qi| {
@@ -3783,7 +3823,125 @@ pub const TrunkGroupKvPool = struct {
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_async_eval(ev));
         }
-        self.qsa_dirty = false;
+        self.qsa_unscheduled = false;
+    }
+
+    /// Hardware Metal fence barrier linking in-place QSA pool writers (`K42` / `trunkQsaPoolWriteRow`,
+    /// which output `qsa_dep[qi]` via `set_output_array`) to batched QSA readers without a CPU wait.
+    /// Binds `qsa_dep[qi]` as a Metal kernel `set_input_array` so MLX's `CommandEncoder` emits an
+    /// `MTL::Fence` / `MTL::BarrierScopeBuffers` before producing:
+    /// - `knorm_out` (`[128]`, 0-ULP copy of `idx_k_norm`), consumed as `set_input_array` by every
+    ///   `tnx_qsa_score_dec_batch` chunk (transitively fencing zero-copy `pooled_k_pool[qi]` views), and
+    /// - `raw_tail_out` (when `need_tail`: `[cap, 3, 128]` bf16 copy of `raw_tail_pool[qi]`), consumed
+    ///   by `mlx_slice` + `mlx_concatenate_axis` + `tnx_qsa_score_dec_batch` (fencing all tail reads).
+    pub fn qsaPoolDepBarrier(
+        self: *const TrunkGroupKvPool,
+        qi: usize,
+        idx_k_norm: Array,
+        need_tail: bool,
+        s: Stream,
+    ) !QsaPoolBarrierOut {
+        if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
+        if (qi >= self.n_layers or self.cap == 0) return error.InvalidShape;
+        const dep = self.qsa_dep[qi];
+        if (dep.ctx == null or mlx.mlx_array_dtype(dep) != .int32 or mlx.mlx_array_size(dep) < 1) {
+            return error.InvalidShape;
+        }
+        if (idx_k_norm.ctx == null or mlx.mlx_array_ndim(idx_k_norm) != 1 or mlx.getShape(idx_k_norm)[0] != 128) {
+            return error.InvalidShape;
+        }
+        const knorm_dt = mlx.mlx_array_dtype(idx_k_norm);
+        if (knorm_dt != .bfloat16 and knorm_dt != .float16 and knorm_dt != .float32) {
+            return error.InvalidShape;
+        }
+
+        if (!need_tail) {
+            _ = std.c.pthread_mutex_lock(&g_trunk_kv_pool_mu);
+            const kern = g_trunk_qsa_barrier_knorm_kern orelse blk_k: {
+                const ins = [_][*:0]const u8{ "knorm_in", "dep_in" };
+                const outs = [_][*:0]const u8{"knorm_out"};
+                const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+                defer _ = mlx.mlx_vector_string_free(iv);
+                const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+                defer _ = mlx.mlx_vector_string_free(ov);
+                const k = mlx.mlx_fast_metal_kernel_new("msv_q4_qsa_pool_barrier_knorm", iv, ov, TRUNK_QSA_BARRIER_KNORM_SOURCE, "", true, false);
+                if (k.ctx == null) {
+                    _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+                    return error.MetalKernelCompileFailed;
+                }
+                g_trunk_qsa_barrier_knorm_kern = k;
+                break :blk_k k;
+            };
+            _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{128}, 1, knorm_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+
+            const ins = [_]Array{ idx_k_norm, dep };
+            const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_array_free(in_vec);
+            var out_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(out_vec);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+
+            var out: QsaPoolBarrierOut = .{};
+            errdefer out.deinit();
+            out.knorm_out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&out.knorm_out, out_vec, 0));
+            return out;
+        }
+
+        const raw_tail = self.raw_tail_pool[qi];
+        const cap_i: c_int = @intCast(self.cap);
+        if (raw_tail.ctx == null or mlx.mlx_array_ndim(raw_tail) != 3 or mlx.mlx_array_dtype(raw_tail) != .bfloat16) {
+            return error.InvalidShape;
+        }
+        const rsh = mlx.getShape(raw_tail);
+        if (rsh[0] != cap_i or rsh[1] != 3 or rsh[2] != 128) return error.InvalidShape;
+
+        _ = std.c.pthread_mutex_lock(&g_trunk_kv_pool_mu);
+        const kern = g_trunk_qsa_barrier_tail_kern orelse blk_k: {
+            const ins = [_][*:0]const u8{ "knorm_in", "raw_tail_in", "dep_in" };
+            const outs = [_][*:0]const u8{ "knorm_out", "raw_tail_out" };
+            const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_string_free(iv);
+            const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+            defer _ = mlx.mlx_vector_string_free(ov);
+            const k = mlx.mlx_fast_metal_kernel_new("msv_q4_qsa_pool_barrier_tail", iv, ov, TRUNK_QSA_BARRIER_TAIL_SOURCE, "", true, false);
+            if (k.ctx == null) {
+                _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+                return error.MetalKernelCompileFailed;
+            }
+            g_trunk_qsa_barrier_tail_kern = k;
+            break :blk_k k;
+        };
+        _ = std.c.pthread_mutex_unlock(&g_trunk_kv_pool_mu);
+
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{128}, 1, knorm_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ cap_i, 3, 128 }, 3, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 128, 3, cap_i));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CAP", cap_i));
+
+        const ins = [_]Array{ idx_k_norm, raw_tail, dep };
+        const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+
+        var out: QsaPoolBarrierOut = .{};
+        errdefer out.deinit();
+        out.knorm_out = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.knorm_out, out_vec, 0));
+        out.raw_tail_out = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(&out.raw_tail_out, out_vec, 1));
+        return out;
     }
 
     /// Directly binds or reuses a pool row for batched prefill (`forwardPrefillGroup`) without
@@ -3856,7 +4014,7 @@ pub const TrunkGroupKvPool = struct {
         const next_kdep = try trunkKvPoolWriteRow(k_rope, v_t, self.kv_pool[qi], self.kv_dep[qi], row, offset, seq_len, self.kv_cap, self.hkv, s);
         cmm.freeArr(&self.kv_dep[qi]);
         self.kv_dep[qi] = next_kdep;
-        self.kv_dirty = true;
+        self.kv_unscheduled = true;
 
         if (qsa.pending_k_len > 0) {
             try flushQsaPending(c, aw, qsa, s);
@@ -3880,6 +4038,7 @@ pub const TrunkGroupKvPool = struct {
             const next_qdep = try trunkQsaPoolWriteRow(pv_in, self.pooled_k_pool[qi], self.qsa_dep[qi], row, old_nb, write_nb, self.max_nb, s);
             cmm.freeArr(&self.qsa_dep[qi]);
             self.qsa_dep[qi] = next_qdep;
+            self.qsa_unscheduled = true;
             self.qsa_dirty = true;
         }
         if (qsa.raw_tail.ctx != null) {
@@ -3889,6 +4048,7 @@ pub const TrunkGroupKvPool = struct {
                 const next_qdep = try trunkQsaPoolWriteRow(qsa.raw_tail, self.raw_tail_pool[qi], self.qsa_dep[qi], row, 0, tl, 3, s);
                 cmm.freeArr(&self.qsa_dep[qi]);
                 self.qsa_dep[qi] = next_qdep;
+                self.qsa_unscheduled = true;
                 self.qsa_dirty = true;
             }
         }
@@ -3925,7 +4085,7 @@ pub const TrunkGroupKvPool = struct {
         const next_kdep = try trunkKvPoolWriteRow(k_acc, v_acc, self.kv_pool[qi], self.kv_dep[qi], row, offset, path_len, self.kv_cap, self.hkv, s);
         cmm.freeArr(&self.kv_dep[qi]);
         self.kv_dep[qi] = next_kdep;
-        self.kv_dirty = true;
+        self.kv_unscheduled = true;
 
         var rk_c = mlx.mlx_array_new();
         defer cmm.freeArr(&rk_c);
@@ -3966,6 +4126,7 @@ pub const TrunkGroupKvPool = struct {
         );
         cmm.freeArr(&self.qsa_dep[qi]);
         self.qsa_dep[qi] = next_qdep;
+        self.qsa_unscheduled = true;
         self.qsa_dirty = true;
         return .{ .kv_dep = self.kv_dep[qi], .qsa_dep = self.qsa_dep[qi] };
     }
