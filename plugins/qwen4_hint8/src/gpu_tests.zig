@@ -34677,6 +34677,7 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
     // 1. All-sparse (B = 24) exact block-ID parity vs chunked path.
     const all_sp: [n_lanes]bool = @splat(true);
     const blk_pool_all = (try attn.qsaScoreAndSelectPooledBatch(
+        testing.allocator,
         q_idx,
         k_raw,
         pooled_k_pool,
@@ -34723,6 +34724,7 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
     var mix_sp: [n_lanes]bool = undefined;
     for (0..n_lanes) |k| mix_sp[k] = (k % 4) != 1;
     const blk_pool_mix = (try attn.qsaScoreAndSelectPooledBatch(
+        testing.allocator,
         q_idx,
         k_raw,
         pooled_k_pool,
@@ -34773,9 +34775,10 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
         try testing.expectEqualSlices(i32, rm_ptr[r0 * kb_mix .. (r0 + rl) * kb_mix], pm_ptr[r0 * kb_mix .. (r0 + rl) * kb_mix]);
     }
 
-    // 3. Fallback boundary checks return null cleanly (zero sparse lanes / out-of-bounds nb_hist).
+    // 3. Fallback boundary checks return null cleanly (zero sparse lanes / out-of-bounds nb_hist / overflow).
     const no_sp: [n_lanes]bool = @splat(false);
-    try testing.expectEqual(@as(?mlx.mlx_array, null), try attn.qsaScoreAndSelectPooledBatch(
+    if (try attn.qsaScoreAndSelectPooledBatch(
+        testing.allocator,
         q_idx,
         k_raw,
         pooled_k_pool,
@@ -34794,10 +34797,14 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
         eps,
         m_tot,
         s,
-    ));
+    )) |unexpected| {
+        _ = mlx.mlx_array_free(unexpected);
+        return error.TestUnexpectedResult;
+    }
     var bad_lanes = p_lanes;
     bad_lanes[0].nb_hist = nb_cap + 1;
-    try testing.expectEqual(@as(?mlx.mlx_array, null), try attn.qsaScoreAndSelectPooledBatch(
+    if (try attn.qsaScoreAndSelectPooledBatch(
+        testing.allocator,
         q_idx,
         k_raw,
         pooled_k_pool,
@@ -34816,6 +34823,35 @@ test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
         eps,
         m_tot,
         s,
-    ));
+    )) |unexpected| {
+        _ = mlx.mlx_array_free(unexpected);
+        return error.TestUnexpectedResult;
+    }
+    bad_lanes[0].nb_hist = nb_hs[0];
+    bad_lanes[0].n_extra = std.math.maxInt(c_int);
+    if (try attn.qsaScoreAndSelectPooledBatch(
+        testing.allocator,
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_arr,
+        slot_rows[0..n_lanes],
+        dep_arr,
+        bad_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        all_sp[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    )) |unexpected| {
+        _ = mlx.mlx_array_free(unexpected);
+        return error.TestUnexpectedResult;
+    }
     std.debug.print("gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity (all-sparse + mixed + fallback) -> PASS\n", .{});
 }

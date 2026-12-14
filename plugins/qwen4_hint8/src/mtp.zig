@@ -12545,8 +12545,10 @@ fn groupAttnExternalQsaSdpa(
                     if (m.trunk_kv_pool.qsa_dirty and (!attn.kvPoolAsyncDepsEnabled() or dep_tok_opt == null)) {
                         try m.trunk_kv_pool.syncQsaDeps();
                     }
-                    var p_sc_lanes: [max_group_lanes]tnx.qsa.QsaScorePooledLane = undefined;
-                    var p_sel_lanes: [max_group_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+                    const p_sc_lanes = try m.allocator.alloc(tnx.qsa.QsaScorePooledLane, n_lanes);
+                    defer m.allocator.free(p_sc_lanes);
+                    const p_sel_lanes = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
+                    defer m.allocator.free(p_sel_lanes);
                     for (0..n_lanes) |k| {
                         const h_k = kv_pool_hist_i32[k];
                         if (pool_is_sp[k]) {
@@ -12613,6 +12615,7 @@ fn groupAttnExternalQsaSdpa(
                         }
                     }
                     if (try attn.qsaScoreAndSelectPooledBatch(
+                        m.allocator,
                         prep_bat.q_idx,
                         prep_bat.k_raw,
                         m.trunk_kv_pool.pooled_k_pool[qi],
@@ -16799,8 +16802,10 @@ fn trunkVerifyForwardGroupWithIds(
                                     if (m.trunk_kv_pool.qsa_dirty and (!attn.kvPoolAsyncDepsEnabled() or dep_tok_opt == null)) {
                                         try m.trunk_kv_pool.syncQsaDeps();
                                     }
-                                    var p_sc_lanes: [max_group_lanes]tnx.qsa.QsaScorePooledLane = undefined;
-                                    var p_sel_lanes: [max_group_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+                                    const p_sc_lanes = try m.allocator.alloc(tnx.qsa.QsaScorePooledLane, n_lanes);
+                                    defer m.allocator.free(p_sc_lanes);
+                                    const p_sel_lanes = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
+                                    defer m.allocator.free(p_sel_lanes);
                                     for (0..n_lanes) |k| {
                                         const h_k = kv_pool_hist_i32[k];
                                         if (pool_is_sp[k]) {
@@ -16868,6 +16873,7 @@ fn trunkVerifyForwardGroupWithIds(
                                     }
                                     const t_qs0_p = if (do_rl) model_mod.monoNs() else 0;
                                     if (try attn.qsaScoreAndSelectPooledBatch(
+                                        m.allocator,
                                         prep_bat.q_idx,
                                         prep_bat.k_raw,
                                         m.trunk_kv_pool.pooled_k_pool[qi],

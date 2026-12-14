@@ -1859,6 +1859,7 @@ fn isPoolRowContiguousIfAvailable(arr: Array) bool {
 /// dispatches total (0 pool `mlx_slice`, 0 `qsaPoolDepBarrier` copies, 0 chunking).
 /// Returns `null` if any precondition fails so the caller falls back seamlessly to the chunked path.
 pub fn qsaScoreAndSelectPooledBatch(
+    alloc: std.mem.Allocator,
     q_idx: Array, // [1, 4, m_c, 128] or [m_c, 4, 128] bf16
     k_raw: Array, // [1, m_c, 128] or [m_c, 128] bf16
     pooled_k_pool: Array, // [pool_cap, nb_cap, 128] bf16
@@ -1934,9 +1935,6 @@ pub fn qsaScoreAndSelectPooledBatch(
         if (di.ctx == null or mlx.mlx_array_dtype(di) != .int32 or mlx.mlx_array_size(di) < 1) return null;
     }
 
-    var sp_lanes: [max_batched_decode_lanes]tnx.qsa.QsaScorePooledLane = undefined;
-    var sp_sel: [max_batched_decode_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
-    var sp_slots: [max_batched_decode_lanes]i32 = undefined;
     var n_sp: usize = 0;
     for (0..n_lanes) |k| {
         if (!is_sparse[k]) continue;
@@ -1944,13 +1942,14 @@ pub fn qsaScoreAndSelectPooledBatch(
         const sl = sel_lanes_all[k];
         const sr = slot_rows_i32[k];
         if (sr < 0 or sr >= pool_cap) return null;
+        const nb_tot_i64: i64 = @as(i64, pl.nb_hist) + @as(i64, pl.n_extra);
         if (pl.n_q < 1 or pl.n_q > 16 or pl.nb_hist < 0 or pl.nb_hist > nb_cap or pl.n_extra < 0 or
-            pl.nb_hist + pl.n_extra < 1 or pl.n_htail < 0 or pl.n_htail > tail_cap)
+            nb_tot_i64 < 1 or nb_tot_i64 > std.math.maxInt(c_int) or pl.n_htail < 0 or pl.n_htail > tail_cap)
         {
             return null;
         }
-        if (pl.row_off < 0 or pl.row_off + pl.n_q > m_c) return null;
-        if (sl.row_off != pl.row_off or sl.n_q != pl.n_q or sl.nb < 1 or sl.nb > pl.nb_hist + pl.n_extra) {
+        if (pl.row_off < 0 or @as(i64, pl.row_off) + @as(i64, pl.n_q) > @as(i64, m_c)) return null;
+        if (sl.row_off != pl.row_off or sl.n_q != pl.n_q or sl.nb < 1 or @as(i64, sl.nb) > nb_tot_i64) {
             return null;
         }
         if (pl.n_extra > 0) {
@@ -1959,26 +1958,54 @@ pub fn qsaScoreAndSelectPooledBatch(
             if (ga.ctx == null or va.ctx == null) return null;
             if (mlx.mlx_array_dtype(ga) != .int32 or mlx.mlx_array_dtype(va) != .int32) return null;
             if (mlx.mlx_array_ndim(ga) != 1 or mlx.mlx_array_ndim(va) != 1) return null;
-            const need_v: usize = @as(usize, @intCast(pl.n_extra)) * @as(usize, @intCast(pl.n_q));
-            const need_g: usize = need_v * @as(usize, @intCast(ratio));
+            const need_v: usize = std.math.mul(usize, @intCast(pl.n_extra), @intCast(pl.n_q)) catch return null;
+            const need_g: usize = std.math.mul(usize, need_v, @intCast(ratio)) catch return null;
             if (mlx.mlx_array_size(va) < need_v or mlx.mlx_array_size(ga) < need_g) return null;
         }
-        sp_lanes[n_sp] = pl;
-        sp_sel[n_sp] = sl;
-        sp_slots[n_sp] = sr;
         n_sp += 1;
     }
     if (n_sp == 0) return null;
 
+    var sp_lanes_own: ?[]tnx.qsa.QsaScorePooledLane = null;
+    defer if (sp_lanes_own) |buf| alloc.free(buf);
+    var sp_sel_own: ?[]tnx.qsa.QsaSelectBatchLane = null;
+    defer if (sp_sel_own) |buf| alloc.free(buf);
     var sp_slot_own: Array = .{ .ctx = null };
     defer cmm.freeArr(&sp_slot_own);
-    const slot_rows_use: Array = if (n_sp == n_lanes and slot_rows_all.ctx != null and
-        mlx.mlx_array_dtype(slot_rows_all) == .int32 and mlx.mlx_array_size(slot_rows_all) >= n_lanes)
-        slot_rows_all
-    else blk_sr: {
-        sp_slot_own = mlx.mlx_array_new_data(&sp_slots, &[_]c_int{@intCast(n_sp)}, 1, .int32);
-        break :blk_sr sp_slot_own;
-    };
+
+    var lanes_use: []const tnx.qsa.QsaScorePooledLane = lanes_all;
+    var sel_use: []const tnx.qsa.QsaSelectBatchLane = sel_lanes_all;
+    var slot_rows_use: Array = undefined;
+
+    if (n_sp == n_lanes) {
+        slot_rows_use = if (slot_rows_all.ctx != null and
+            mlx.mlx_array_dtype(slot_rows_all) == .int32 and
+            mlx.mlx_array_size(slot_rows_all) >= n_lanes)
+            slot_rows_all
+        else blk_sr_all: {
+            sp_slot_own = mlx.mlx_array_new_data(slot_rows_i32.ptr, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+            break :blk_sr_all sp_slot_own;
+        };
+    } else {
+        const sp_lanes = try alloc.alloc(tnx.qsa.QsaScorePooledLane, n_sp);
+        sp_lanes_own = sp_lanes;
+        const sp_sel = try alloc.alloc(tnx.qsa.QsaSelectBatchLane, n_sp);
+        sp_sel_own = sp_sel;
+        const sp_slots = try alloc.alloc(i32, n_sp);
+        defer alloc.free(sp_slots);
+        var si: usize = 0;
+        for (0..n_lanes) |k| {
+            if (!is_sparse[k]) continue;
+            sp_lanes[si] = lanes_all[k];
+            sp_sel[si] = sel_lanes_all[k];
+            sp_slots[si] = slot_rows_i32[k];
+            si += 1;
+        }
+        sp_slot_own = mlx.mlx_array_new_data(sp_slots.ptr, &[_]c_int{@intCast(n_sp)}, 1, .int32);
+        lanes_use = sp_lanes;
+        sel_use = sp_sel;
+        slot_rows_use = sp_slot_own;
+    }
 
     const scores = try tnx.qsa.qsaScoreDecodePooled(
         q_idx,
@@ -1988,7 +2015,7 @@ pub fn qsaScoreAndSelectPooledBatch(
         idx_k_norm,
         slot_rows_use,
         dep_in,
-        sp_lanes[0..n_sp],
+        lanes_use,
         ratio,
         rope_dims,
         rope_theta,
@@ -1996,7 +2023,7 @@ pub fn qsaScoreAndSelectPooledBatch(
         s,
     );
     defer _ = mlx.mlx_array_free(scores);
-    return try tnx.qsa.qsaSelectTopBlocksBatch(scores, sp_sel[0..n_sp], ratio, block_topk, m_c, s);
+    return try tnx.qsa.qsaSelectTopBlocksBatch(scores, sel_use, ratio, block_topk, m_c, s);
 }
 
 /// Batched QSA gather-SDPA over `1..max_batched_decode_lanes` (`1..64`) lanes.
