@@ -1,0 +1,766 @@
+//! Dynamic MLX Metal Precompiled Graph (`mlx_precompiled_graph*`) integration for qwen4_hint8.
+//!
+//! Resolves the 6 `mlx_precompiled_graph*` C ABI symbols at runtime via `dlsym` so the plugin
+//! keeps zero ABI breakage on older `mlx-serve` hosts that do not yet export them.
+//!
+//! Environment controls (all default OFF):
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs.
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+const log = kit.log;
+
+pub const MlxPrecompiledGraph = extern struct {
+    ctx: ?*anyopaque = null,
+};
+
+pub const Stats = struct {
+    num_ops: usize = 0,
+    arena_bytes: usize = 0,
+    num_inputs: usize = 0,
+    num_outputs: usize = 0,
+};
+
+const NewFn = *const fn () callconv(.c) MlxPrecompiledGraph;
+const FreeFn = *const fn (MlxPrecompiledGraph) callconv(.c) c_int;
+const CompileFn = *const fn (
+    *MlxPrecompiledGraph,
+    mlx.mlx_closure,
+    mlx.mlx_vector_array,
+    mlx.mlx_stream,
+    bool,
+    c_int,
+) callconv(.c) c_int;
+const RunFn = *const fn (
+    *mlx.mlx_vector_array,
+    MlxPrecompiledGraph,
+    mlx.mlx_vector_array,
+    bool,
+) callconv(.c) c_int;
+const RunIntoFn = *const fn (
+    MlxPrecompiledGraph,
+    mlx.mlx_vector_array,
+    mlx.mlx_vector_array,
+    bool,
+) callconv(.c) c_int;
+const StatsFn = *const fn (
+    MlxPrecompiledGraph,
+    *usize,
+    *usize,
+    *usize,
+    *usize,
+) callconv(.c) c_int;
+
+const Symbols = struct {
+    new_fn: NewFn,
+    free_fn: FreeFn,
+    compile_fn: CompileFn,
+    run_fn: RunFn,
+    run_into_fn: RunIntoFn,
+    stats_fn: StatsFn,
+};
+
+pub const max_early_kick_ops: c_int = 4096;
+
+var g_sym_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_sym_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=unavailable, 2=available
+var g_syms: Symbols = undefined;
+
+var g_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
+var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_log_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+
+pub fn parseBoolEnv(raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+}
+
+pub fn parseEarlyKick(raw_opt: ?[]const u8) c_int {
+    const raw = raw_opt orelse return 0;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return 0;
+    if (parsed <= 0) return 0;
+    if (parsed >= max_early_kick_ops) return max_early_kick_ops;
+    return @intCast(parsed);
+}
+
+pub fn isEnabled() bool {
+    const cached = g_enabled_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_enabled_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isEnabled()` for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setOverrideForTest(prev);`.
+pub fn setOverrideForTest(val: u8) u8 {
+    return g_enabled_flag.swap(val, .monotonic);
+}
+
+pub fn earlyKickOps() c_int {
+    const cached = g_early_kick_flag.load(.monotonic);
+    if (cached >= 0) return @intCast(cached);
+    const val: c_int = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK")) |raw|
+        parseEarlyKick(std.mem.span(raw))
+    else
+        0;
+    g_early_kick_flag.store(@intCast(val), .monotonic);
+    return val;
+}
+
+pub fn allowFusion() bool {
+    const cached = g_fusion_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_fusion_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn logEnabled() bool {
+    const cached = g_log_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_log_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+fn lookupMacSym(name: [*:0]const u8) ?*anyopaque {
+    if (comptime builtin.os.tag != .macos) return null;
+    if (std.c.dlopen(null, .{ .LAZY = true })) |h| {
+        defer _ = std.c.dlclose(h);
+        if (std.c.dlsym(h, name)) |sym| return sym;
+    }
+    if (std.c.dlopen("libmlxc.dylib", .{ .LAZY = true, .NOLOAD = true })) |h| {
+        defer _ = std.c.dlclose(h);
+        if (std.c.dlsym(h, name)) |sym| return sym;
+    }
+    return null;
+}
+
+fn getSymbols() ?*const Symbols {
+    const st = g_sym_state.load(.acquire);
+    if (st == 2) return &g_syms;
+    if (st == 1) return null;
+
+    _ = std.c.pthread_mutex_lock(&g_sym_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_sym_mu);
+
+    const st2 = g_sym_state.load(.acquire);
+    if (st2 == 2) return &g_syms;
+    if (st2 == 1) return null;
+
+    const p_new = lookupMacSym("mlx_precompiled_graph_new");
+    const p_free = lookupMacSym("mlx_precompiled_graph_free");
+    const p_compile = lookupMacSym("mlx_precompile_graph");
+    const p_run = lookupMacSym("mlx_precompiled_graph_run");
+    const p_run_into = lookupMacSym("mlx_precompiled_graph_run_into");
+    const p_stats = lookupMacSym("mlx_precompiled_graph_stats");
+
+    if (p_new != null and p_free != null and p_compile != null and
+        p_run != null and p_run_into != null and p_stats != null)
+    {
+        g_syms = .{
+            .new_fn = @ptrCast(@alignCast(p_new.?)),
+            .free_fn = @ptrCast(@alignCast(p_free.?)),
+            .compile_fn = @ptrCast(@alignCast(p_compile.?)),
+            .run_fn = @ptrCast(@alignCast(p_run.?)),
+            .run_into_fn = @ptrCast(@alignCast(p_run_into.?)),
+            .stats_fn = @ptrCast(@alignCast(p_stats.?)),
+        };
+        g_sym_state.store(2, .release);
+        return &g_syms;
+    }
+
+    g_sym_state.store(1, .release);
+    return null;
+}
+
+/// Returns true iff all 6 `mlx_precompiled_graph*` symbols are resolved in the loaded `libmlxc`.
+pub fn isAvailable() bool {
+    return getSymbols() != null;
+}
+
+pub const Graph = struct {
+    raw: MlxPrecompiledGraph = .{ .ctx = null },
+
+    pub fn isValid(self: Graph) bool {
+        return self.raw.ctx != null;
+    }
+
+    pub fn deinit(self: *Graph) void {
+        if (self.raw.ctx != null) {
+            if (getSymbols()) |syms| {
+                _ = syms.free_fn(self.raw);
+            }
+            self.raw = .{ .ctx = null };
+        }
+    }
+
+    pub fn stats(self: Graph) !Stats {
+        const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+        if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
+        var out: Stats = .{};
+        try mlx.check(syms.stats_fn(
+            self.raw,
+            &out.num_ops,
+            &out.arena_bytes,
+            &out.num_inputs,
+            &out.num_outputs,
+        ));
+        return out;
+    }
+
+    /// Replays the precompiled graph into caller-provided `out_buf` (zero heap allocation).
+    /// Returns the number of populated output arrays in `out_buf[0..n]`; caller owns each array.
+    pub fn runIntoBuf(
+        self: Graph,
+        inputs: []const mlx.mlx_array,
+        out_buf: []mlx.mlx_array,
+        async_run: bool,
+    ) !usize {
+        const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+        if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
+
+        const in_vec = if (inputs.len > 0)
+            mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len)
+        else
+            mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+
+        try mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run));
+
+        const n = mlx.mlx_vector_array_size(out_vec);
+        if (n > out_buf.len) return error.PrecompiledGraphOutputOverflow;
+
+        var got: usize = 0;
+        errdefer {
+            for (out_buf[0..got]) |*a| {
+                if (a.ctx != null) {
+                    _ = mlx.mlx_array_free(a.*);
+                    a.* = .{ .ctx = null };
+                }
+            }
+        }
+        for (0..n) |i| {
+            out_buf[i] = mlx.mlx_array_new();
+            got = i + 1;
+            try mlx.check(mlx.mlx_vector_array_get(&out_buf[i], out_vec, i));
+        }
+        return n;
+    }
+
+    /// Replays the precompiled graph, returning a newly allocated slice of output arrays.
+    /// Caller owns both every `mlx_array` element and the returned slice (`alloc.free`).
+    pub fn run(
+        self: Graph,
+        alloc: std.mem.Allocator,
+        inputs: []const mlx.mlx_array,
+        async_run: bool,
+    ) ![]mlx.mlx_array {
+        const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+        if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
+
+        const in_vec = if (inputs.len > 0)
+            mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len)
+        else
+            mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+
+        try mlx.check(syms.run_fn(&out_vec, self.raw, in_vec, async_run));
+
+        const n = mlx.mlx_vector_array_size(out_vec);
+        const out_slice = try alloc.alloc(mlx.mlx_array, n);
+        @memset(out_slice, .{ .ctx = null });
+        errdefer {
+            for (out_slice) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            }
+            alloc.free(out_slice);
+        }
+        for (0..n) |i| {
+            out_slice[i] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_vector_array_get(&out_slice[i], out_vec, i));
+        }
+        return out_slice;
+    }
+
+    /// Replays the precompiled graph directly into pre-allocated output arrays.
+    pub fn runInto(
+        self: Graph,
+        inputs: []const mlx.mlx_array,
+        outputs: []const mlx.mlx_array,
+        async_run: bool,
+    ) !void {
+        const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+        if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
+
+        const in_vec = if (inputs.len > 0)
+            mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len)
+        else
+            mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+
+        const out_vec = if (outputs.len > 0)
+            mlx.mlx_vector_array_new_data(outputs.ptr, outputs.len)
+        else
+            mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+
+        try mlx.check(syms.run_into_fn(self.raw, in_vec, out_vec, async_run));
+    }
+};
+
+/// Traces and precompiles `build_fn` for `sample_inputs` on stream `s` using the configured
+/// `allowFusion()` policy. `build_fn` must return a slice allocated with `std.heap.c_allocator`
+/// whose array handles are owned by the returned slice (freed after MLX copies them into the
+/// closure's output vector).
+pub fn compile(
+    comptime CtxType: type,
+    ctx_ptr: *CtxType,
+    comptime build_fn: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+    sample_inputs: []const mlx.mlx_array,
+    s: mlx.mlx_stream,
+    early_kick_ops: c_int,
+) !Graph {
+    return compileWithOpts(CtxType, ctx_ptr, build_fn, sample_inputs, s, allowFusion(), early_kick_ops);
+}
+
+pub fn compileWithOpts(
+    comptime CtxType: type,
+    ctx_ptr: *CtxType,
+    comptime build_fn: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+    sample_inputs: []const mlx.mlx_array,
+    s: mlx.mlx_stream,
+    allow_fusion: bool,
+    early_kick_ops: c_int,
+) !Graph {
+    const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
+
+    const Wrapper = struct {
+        ctx: *CtxType,
+        last_err: ?anyerror = null,
+
+        fn callback(
+            res: *mlx.mlx_vector_array,
+            in_vec: mlx.mlx_vector_array,
+            payload: ?*anyopaque,
+        ) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            const n_in = mlx.mlx_vector_array_size(in_vec);
+            const in_slice = std.heap.c_allocator.alloc(mlx.mlx_array, n_in) catch |err| {
+                self.last_err = err;
+                return -1;
+            };
+            defer std.heap.c_allocator.free(in_slice);
+            @memset(in_slice, .{ .ctx = null });
+            defer for (in_slice) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            };
+            for (0..n_in) |i| {
+                in_slice[i] = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_vector_array_get(&in_slice[i], in_vec, i)) catch |err| {
+                    self.last_err = err;
+                    return -1;
+                };
+            }
+            const outs = build_fn(self.ctx, in_slice) catch |err| {
+                self.last_err = err;
+                return -1;
+            };
+            defer {
+                for (outs) |a| {
+                    if (a.ctx != null) _ = mlx.mlx_array_free(a);
+                }
+                std.heap.c_allocator.free(outs);
+            }
+            res.* = if (outs.len > 0)
+                mlx.mlx_vector_array_new_data(outs.ptr, outs.len)
+            else
+                mlx.mlx_vector_array_new();
+            return 0;
+        }
+    };
+
+    var wrap: Wrapper = .{ .ctx = ctx_ptr };
+    const cls = mlx.mlx_closure_new_func_payload(&Wrapper.callback, @ptrCast(&wrap), null);
+    defer _ = mlx.mlx_closure_free(cls);
+
+    const sample_vec = if (sample_inputs.len > 0)
+        mlx.mlx_vector_array_new_data(sample_inputs.ptr, sample_inputs.len)
+    else
+        mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(sample_vec);
+
+    var raw_g = syms.new_fn();
+    const rc = syms.compile_fn(&raw_g, cls, sample_vec, s, allow_fusion, early_kick_ops);
+    if (rc != 0) {
+        if (raw_g.ctx != null) _ = syms.free_fn(raw_g);
+        var err_buf: [256]u8 = undefined;
+        const mlx_msg = mlx.takeError(&err_buf);
+        if (logEnabled()) {
+            log.info("[qwen4_hint8] precompiled_graph compile failed (rc={d}, err={s}, mlx={s})\n", .{
+                rc,
+                if (wrap.last_err) |e| @errorName(e) else "none",
+                mlx_msg orelse "none",
+            });
+        }
+        if (wrap.last_err) |err| return err;
+        return error.PrecompiledGraphCompileFailed;
+    }
+    if (raw_g.ctx == null) return error.PrecompiledGraphCompileFailed;
+    return .{ .raw = raw_g };
+}
+
+// ── Per-Model Thread-Safe Segment Graph Cache ──
+
+pub const max_seg_lin_layers: usize = 8;
+pub const max_seg_df2_taps: usize = 8;
+pub const max_seg_inputs: usize = 64;
+pub const max_seg_outputs: usize = 96;
+
+pub const ModelFingerprint = struct {
+    layers_ptr: usize = 0,
+    layers_len: usize = 0,
+    embed_ctx: ?*anyopaque = null,
+    s_ctx: ?*anyopaque = null,
+    layer0_norm_ctx: ?*anyopaque = null,
+
+    pub fn eql(a: ModelFingerprint, b: ModelFingerprint) bool {
+        return a.layers_ptr == b.layers_ptr and
+            a.layers_len == b.layers_len and
+            a.embed_ctx == b.embed_ctx and
+            a.s_ctx == b.s_ctx and
+            a.layer0_norm_ctx == b.layer0_norm_ctx;
+    }
+};
+
+pub const SegmentKey = struct {
+    extra: u64 = 0,
+    flags_a: u32 = 0,
+    flags_b: u32 = 0,
+    seg_idx: u16 = 0,
+    batch_rows: u16 = 1,
+    w_rows: u16 = 1,
+    kind: u8 = 0, // 0 = solo B=1 verify, 1 = group batched verify
+    qsa_mode: u8 = 0, // 0 = no QSA, 1 = QSA fused idx_q, 2 = QSA sliced idx_qk
+
+    pub fn hash(self: SegmentKey) u64 {
+        var h = std.hash.Wyhash.init(0x517cc1b727220a95);
+        std.hash.autoHash(&h, self);
+        return h.final();
+    }
+
+    pub fn eql(a: SegmentKey, b: SegmentKey) bool {
+        return a.extra == b.extra and
+            a.flags_a == b.flags_a and
+            a.flags_b == b.flags_b and
+            a.seg_idx == b.seg_idx and
+            a.batch_rows == b.batch_rows and
+            a.w_rows == b.w_rows and
+            a.kind == b.kind and
+            a.qsa_mode == b.qsa_mode;
+    }
+};
+
+pub const LinCaptureIdx = struct {
+    conv_input: i16 = -1,
+    k: i16 = -1,
+    v: i16 = -1,
+    gb: i16 = -1,
+    final_conv: i16 = -1,
+    final_ssm: i16 = -1,
+};
+
+pub const Df2TapIdx = struct {
+    cap_idx: u8 = 0,
+    out_idx: u16 = 0,
+};
+
+pub const SegLayout = struct {
+    n_inputs: u16 = 0,
+    n_outputs: u16 = 0,
+    n_lin: u8 = 0,
+    n_df2_taps: u8 = 0,
+    ple_conv_cat: i16 = -1,
+    lin_caps: [max_seg_lin_layers]LinCaptureIdx = @splat(.{}),
+    df2_taps: [max_seg_df2_taps]Df2TapIdx = @splat(.{}),
+    // Non-final segment outputs (Full-Attn Pre-QSA boundary):
+    h_idx: i16 = -1,
+    pre_a_inj_idx: i16 = -1,
+    j_all_fast_idx: i16 = -1,
+    q_rope_idx: i16 = -1,
+    k_rope_idx: i16 = -1,
+    v_t_idx: i16 = -1,
+    k_raw_idx: i16 = -1,
+    pre_q_idx_idx: i16 = -1,
+    idx_qk_arr_idx: i16 = -1,
+    // Final segment outputs (Mixer + LM Head):
+    logits_idx: i16 = -1,
+    stream_h_idx: i16 = -1,
+};
+
+pub const CachedSegment = struct {
+    unsupported: bool = false,
+    graph: Graph = .{},
+    layout: SegLayout = .{},
+
+    pub fn deinit(self: *CachedSegment) void {
+        self.graph.deinit();
+        self.unsupported = false;
+    }
+};
+
+pub const LookupResult = union(enum) {
+    hit: CachedSegment,
+    unsupported: void,
+    miss: void,
+};
+
+pub const ModelGraphCache = struct {
+    fp: ModelFingerprint,
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    map: std.AutoHashMapUnmanaged(SegmentKey, CachedSegment) = .{},
+
+    pub fn lookup(self: *ModelGraphCache, key: SegmentKey) LookupResult {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |entry| {
+            if (entry.unsupported) return .unsupported;
+            return .{ .hit = entry };
+        }
+        return .miss;
+    }
+
+    pub fn putCompiled(self: *ModelGraphCache, key: SegmentKey, graph: Graph, layout: SegLayout) !CachedSegment {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.get(key)) |existing| {
+            if (!existing.unsupported) {
+                var dup_g = graph;
+                dup_g.deinit();
+                return existing;
+            }
+        }
+        const entry: CachedSegment = .{
+            .unsupported = false,
+            .graph = graph,
+            .layout = layout,
+        };
+        try self.map.put(std.heap.c_allocator, key, entry);
+        return entry;
+    }
+
+    pub fn markUnsupported(self: *ModelGraphCache, key: SegmentKey) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        if (self.map.contains(key)) return;
+        self.map.put(std.heap.c_allocator, key, .{ .unsupported = true }) catch {};
+    }
+
+    pub fn deinit(self: *ModelGraphCache) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |val| {
+            val.deinit();
+        }
+        self.map.deinit(std.heap.c_allocator);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+    }
+};
+
+var g_cache_reg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_cache_reg: std.AutoHashMapUnmanaged(usize, *ModelGraphCache) = .{};
+
+pub fn getOrCreateModelCache(model_ptr: usize, fp: ModelFingerprint) !*ModelGraphCache {
+    var stale: ?*ModelGraphCache = null;
+    defer if (stale) |st| {
+        st.deinit();
+        std.heap.c_allocator.destroy(st);
+    };
+
+    _ = std.c.pthread_mutex_lock(&g_cache_reg_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_cache_reg_mu);
+
+    if (g_cache_reg.get(model_ptr)) |existing| {
+        if (existing.fp.eql(fp)) return existing;
+        _ = g_cache_reg.remove(model_ptr);
+        stale = existing;
+    }
+
+    const entry = try std.heap.c_allocator.create(ModelGraphCache);
+    errdefer std.heap.c_allocator.destroy(entry);
+    entry.* = .{ .fp = fp };
+    try g_cache_reg.put(std.heap.c_allocator, model_ptr, entry);
+    return entry;
+}
+
+/// Frees all cached precompiled graphs associated with `model_ptr` (called from `model.freeCompiledDecode`).
+pub fn freeForModel(m: *const anyopaque) void {
+    const key = @intFromPtr(m);
+    var old_entry: ?*ModelGraphCache = null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_cache_reg_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_cache_reg_mu);
+        if (g_cache_reg.fetchRemove(key)) |kv| {
+            old_entry = kv.value;
+        }
+    }
+    if (old_entry) |entry| {
+        entry.deinit();
+        std.heap.c_allocator.destroy(entry);
+    }
+}
+
+pub fn monoNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+pub fn logCaptureStats(seg_idx: u16, w_rows: u16, st: Stats, capture_ns: u64) void {
+    if (!logEnabled()) return;
+    log.info(
+        "[qwen4_hint8] PrecompiledGraph captured seg={d} W={d} ops={d} arena={d:.2}MiB in={d} out={d} capture={d:.2}ms\n",
+        .{
+            seg_idx,
+            w_rows,
+            st.num_ops,
+            @as(f64, @floatFromInt(st.arena_bytes)) / (1024.0 * 1024.0),
+            st.num_inputs,
+            st.num_outputs,
+            @as(f64, @floatFromInt(capture_ns)) / 1e6,
+        },
+    );
+}
+
+// ── MLX-free Unit Tests ──
+
+test "qwen4_hint8: precompiled_graph env parsing and test override" {
+    const testing = std.testing;
+    try testing.expect(!parseBoolEnv(null));
+    try testing.expect(!parseBoolEnv(""));
+    try testing.expect(!parseBoolEnv("0"));
+    try testing.expect(!parseBoolEnv("false"));
+    try testing.expect(parseBoolEnv("1"));
+    try testing.expect(parseBoolEnv(" 1 \n"));
+    try testing.expect(parseBoolEnv("true"));
+    try testing.expect(parseBoolEnv("TRUE"));
+
+    try testing.expectEqual(@as(c_int, 0), parseEarlyKick(null));
+    try testing.expectEqual(@as(c_int, 0), parseEarlyKick(""));
+    try testing.expectEqual(@as(c_int, 0), parseEarlyKick("-5"));
+    try testing.expectEqual(@as(c_int, 0), parseEarlyKick("not_a_number"));
+    try testing.expectEqual(@as(c_int, 16), parseEarlyKick("16"));
+    try testing.expectEqual(@as(c_int, 64), parseEarlyKick(" 64 "));
+    try testing.expectEqual(max_early_kick_ops, parseEarlyKick("999999"));
+
+    const prev = setOverrideForTest(2);
+    defer _ = setOverrideForTest(prev);
+    try testing.expect(isEnabled());
+    _ = setOverrideForTest(1);
+    try testing.expect(!isEnabled());
+}
+
+test "qwen4_hint8: precompiled_graph SegmentKey hashing and equality" {
+    const testing = std.testing;
+    const k1: SegmentKey = .{
+        .seg_idx = 3,
+        .batch_rows = 1,
+        .w_rows = 8,
+        .kind = 0,
+        .qsa_mode = 1,
+        .flags_a = 0x1234,
+        .flags_b = 0x5678,
+        .extra = 42,
+    };
+    const k2 = k1;
+    var k3 = k1;
+    k3.w_rows = 16;
+    var k4 = k1;
+    k4.qsa_mode = 2;
+
+    try testing.expect(k1.eql(k2));
+    try testing.expectEqual(k1.hash(), k2.hash());
+    try testing.expect(!k1.eql(k3));
+    try testing.expect(!k1.eql(k4));
+    try testing.expect(k1.hash() != k3.hash());
+    try testing.expect(k1.hash() != k4.hash());
+}
+
+test "qwen4_hint8: precompiled_graph ModelGraphCache lifecycle and fingerprint eviction" {
+    const testing = std.testing;
+    const dummy_model: u64 = 0xdeadbeef;
+    const fp1: ModelFingerprint = .{
+        .layers_ptr = 0x1000,
+        .layers_len = 40,
+    };
+    const fp2: ModelFingerprint = .{
+        .layers_ptr = 0x2000,
+        .layers_len = 40,
+    };
+    defer freeForModel(&dummy_model);
+
+    const cache1 = try getOrCreateModelCache(@intFromPtr(&dummy_model), fp1);
+    const key: SegmentKey = .{ .seg_idx = 0, .w_rows = 8 };
+    try testing.expect(cache1.lookup(key) == .miss);
+
+    cache1.markUnsupported(key);
+    try testing.expect(cache1.lookup(key) == .unsupported);
+
+    // Same fingerprint returns same cache with existing entry.
+    const cache1_again = try getOrCreateModelCache(@intFromPtr(&dummy_model), fp1);
+    try testing.expectEqual(cache1, cache1_again);
+    try testing.expect(cache1_again.lookup(key) == .unsupported);
+
+    // putCompiled overwrites an `.unsupported` tombstone with a valid entry.
+    const put_res = try cache1_again.putCompiled(key, .{}, .{ .n_inputs = 2, .n_outputs = 3 });
+    try testing.expect(!put_res.unsupported);
+    try testing.expectEqual(@as(u16, 3), put_res.layout.n_outputs);
+    switch (cache1_again.lookup(key)) {
+        .hit => |h_ent| try testing.expectEqual(@as(u16, 3), h_ent.layout.n_outputs),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Changed fingerprint evicts stale cache cleanly.
+    const cache2 = try getOrCreateModelCache(@intFromPtr(&dummy_model), fp2);
+    try testing.expect(cache2.lookup(key) == .miss);
+
+    freeForModel(&dummy_model);
+    // Double free is a safe no-op.
+    freeForModel(&dummy_model);
+}
+
+test "qwen4_hint8: precompiled_graph safe fallback when symbols are absent" {
+    const testing = std.testing;
+    if (!isAvailable()) {
+        var g: Graph = .{};
+        try testing.expect(!g.isValid());
+        try testing.expectError(error.PrecompiledGraphUnavailable, g.stats());
+        var out_buf: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        try testing.expectError(error.PrecompiledGraphUnavailable, g.runIntoBuf(&.{}, &out_buf, true));
+        g.deinit();
+    }
+}

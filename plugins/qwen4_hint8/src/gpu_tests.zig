@@ -21,6 +21,7 @@ const row_attn = kit.blocks.attention.row_attn;
 const dflash2 = @import("dflash2.zig");
 const load_mod = @import("load.zig");
 const model_mod = @import("model.zig");
+const precompiled_graph = @import("precompiled_graph.zig");
 const abi = kit.abi.plugin;
 
 fn makeRandBf16(seed: u64, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -32597,4 +32598,260 @@ test "gpu-q4h8: Wave 22B Grouped+Shared Solo MoE exact" {
     }
 
     std.debug.print("gpu-q4h8: Wave 22B Grouped+Shared Solo MoE exact -> PASS\n", .{});
+}
+
+test "gpu-q4h8: PrecompiledGraph 0-ULP parity & replay speedup" {
+    if (!precompiled_graph.isAvailable()) {
+        std.debug.print("gpu-q4h8: PrecompiledGraph symbols unavailable in libmlxc -> SKIP\n", .{});
+        return;
+    }
+
+    if (mlx.noGpuBackend()) {
+        std.debug.print("gpu-q4h8: no Metal GPU backend -> SKIP\n", .{});
+        return;
+    }
+    const st = mlx.gpuStream();
+    if (!mlx.streamIsGpu(st)) {
+        std.debug.print("gpu-q4h8: no Metal GPU stream -> SKIP\n", .{});
+        return;
+    }
+
+    const alloc = std.heap.c_allocator;
+    const hc_cnt: c_int = 4;
+    const hidden: c_int = 2048;
+    const stream_dim: c_int = hc_cnt * hidden;
+    const seq_len: c_int = 8;
+    const n_blocks: usize = 8;
+
+    var cfg_pg: cfg_mod.Config = .{};
+    cfg_pg.hc_count = @intCast(hc_cnt);
+    cfg_pg.hidden_size = @intCast(hidden);
+    cfg_pg.rms_norm_eps = 1e-6;
+
+    const norm_w = try makeRandBf16(0x9001_0001, &[_]c_int{ hc_cnt, hidden }, 0.5, st);
+    defer _ = mlx.mlx_array_free(norm_w);
+    var dw_lw = try makeHint8Linear(0x9001_0002, 256, stream_dim, st);
+    defer dw_lw.deinit();
+    var uw_lw = try makeHint8Linear(0x9001_0003, stream_dim, 256, st);
+    defer uw_lw.deinit();
+    const iw_arr = try makeRandBf16(0x9001_0004, &[_]c_int{ hc_cnt, stream_dim }, 0.05, st);
+    defer _ = mlx.mlx_array_free(iw_arr);
+    var iw_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_t);
+    try mlx.check(mlx.mlx_transpose(&iw_t, iw_arr, st));
+    var iw_tc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(iw_tc);
+    try mlx.check(mlx.mlx_contiguous(&iw_tc, iw_t, false, st));
+
+    var hcw_blk = hc.HcWeights{
+        .norm_w = norm_w,
+        .down = dw_lw,
+        .up = uw_lw,
+        .inject = .{ .bf16 = iw_tc },
+    };
+    try hc.prepareUpJhs(&hcw_blk, @intCast(hc_cnt), @intCast(hidden), st);
+    defer cmm.freeArr(&hcw_blk.up_jhs_q);
+    defer cmm.freeArr(&hcw_blk.up_jhs_s);
+
+    var hcw_mix = hc.HcWeights{
+        .norm_w = norm_w,
+        .down = dw_lw,
+        .up = uw_lw,
+        .inject = null,
+    };
+    try hc.prepareUpJhs(&hcw_mix, @intCast(hc_cnt), @intCast(hidden), st);
+    defer cmm.freeArr(&hcw_mix.up_jhs_q);
+    defer cmm.freeArr(&hcw_mix.up_jhs_s);
+
+    var w_proj1 = try makeHint8Linear(0x9001_0010, hidden, hidden, st);
+    defer w_proj1.deinit();
+    var w_proj2 = try makeHint8Linear(0x9001_0011, hidden, hidden, st);
+    defer w_proj2.deinit();
+
+    const one_f = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one_f);
+    var one_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one_bf);
+    try mlx.check(mlx.mlx_astype(&one_bf, one_f, .bfloat16, st));
+    var ones_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ones_h);
+    try mlx.check(mlx.mlx_full(&ones_h, &[_]c_int{hidden}, 1, one_bf, .bfloat16, st));
+
+    try evalAllVec(&[_]mlx.mlx_array{
+        norm_w,
+        iw_tc,
+        ones_h,
+        dw_lw.hint8.q,
+        dw_lw.hint8.s,
+        uw_lw.hint8.q,
+        uw_lw.hint8.s,
+        hcw_blk.up_jhs_q,
+        hcw_blk.up_jhs_s,
+        hcw_mix.up_jhs_q,
+        hcw_mix.up_jhs_s,
+        w_proj1.hint8.q,
+        w_proj1.hint8.s,
+        w_proj2.hint8.q,
+        w_proj2.hint8.s,
+    });
+
+    const PgCtx = struct {
+        cfg: *const cfg_mod.Config,
+        hcw: *const hc.HcWeights,
+        mixer: *const hc.HcWeights,
+        ones: mlx.mlx_array,
+        w1: *const h8l.LinearWeight,
+        w2: *const h8l.LinearWeight,
+        m_seq: c_int,
+        s: mlx.mlx_stream,
+
+        fn build(self: *@This(), ins: []const mlx.mlx_array) anyerror![]mlx.mlx_array {
+            var h_cur = try cmm.cloneArr(ins[0]);
+            errdefer cmm.freeArr(&h_cur);
+            var pend: ?hc.HcPending = null;
+            defer if (pend) |*pd| pd.deinit();
+
+            for (0..n_blocks) |_| {
+                var rd = try hc.hcReadPending(self.cfg, &h_cur, self.hcw, self.ones, 1, self.m_seq, &pend, self.s);
+                defer rd.deinit();
+
+                var ac: h8l.ActCache = .{};
+                defer ac.deinit();
+                if (rd.mixed_rot.ctx != null) {
+                    try ac.seedRot(rd.mixed.ctx, self.m_seq, @intCast(self.cfg.hidden_size), rd.mixed_rot);
+                }
+                const mid = try h8l.matmul(rd.mixed, self.w1, &ac, self.s);
+                defer _ = mlx.mlx_array_free(mid);
+                const act = try cmm.silu(mid, self.s);
+                defer _ = mlx.mlx_array_free(act);
+                const sub_out = try h8l.matmul(act, self.w2, null, self.s);
+                defer _ = mlx.mlx_array_free(sub_out);
+
+                try hc.hcWriteOrDefer(self.cfg, &h_cur, sub_out, rd.inj, 1, self.m_seq, self.hcw, &pend, self.s);
+            }
+
+            var mix_rd = try hc.hcReadPending(self.cfg, &h_cur, self.mixer, self.ones, 1, self.m_seq, &pend, self.s);
+            defer mix_rd.deinit();
+
+            const out_slice = try std.heap.c_allocator.alloc(mlx.mlx_array, 2);
+            out_slice[0] = h_cur;
+            h_cur = .{ .ctx = null };
+            out_slice[1] = mix_rd.mixed;
+            mix_rd.mixed = .{ .ctx = null };
+            return out_slice;
+        }
+    };
+
+    var pg_ctx: PgCtx = .{
+        .cfg = &cfg_pg,
+        .hcw = &hcw_blk,
+        .mixer = &hcw_mix,
+        .ones = ones_h,
+        .w1 = &w_proj1,
+        .w2 = &w_proj2,
+        .m_seq = seq_len,
+        .s = st,
+    };
+
+    const h_sample = try makeRandBf16(0x9002_0000, &[_]c_int{ 1, seq_len, stream_dim }, 0.05, st);
+    defer _ = mlx.mlx_array_free(h_sample);
+    try evalSync(h_sample);
+
+    const t_cap0 = nowNs();
+    var graph = try precompiled_graph.compileWithOpts(PgCtx, &pg_ctx, PgCtx.build, &.{h_sample}, st, false, 0);
+    defer graph.deinit();
+    const cap_ms = @as(f64, @floatFromInt(nowNs() - t_cap0)) / 1e6;
+
+    const gstats = try graph.stats();
+    try testing.expect(gstats.num_ops >= 20);
+    try testing.expectEqual(@as(usize, 1), gstats.num_inputs);
+    try testing.expectEqual(@as(usize, 2), gstats.num_outputs);
+
+    const readBf16Bytes = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u8 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n = mlx.mlx_array_size(ca);
+            const p = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u8, std.mem.sliceAsBytes(p[0..n]));
+        }
+    }.run;
+
+    // 5 rounds with distinct inputs: verify exact 0-bit (`std.mem.eql(u8, ...)`) parity on every output.
+    for (0..5) |round_idx| {
+        const h_in = try makeRandBf16(0x9003_0000 + @as(u64, @intCast(round_idx)), &[_]c_int{ 1, seq_len, stream_dim }, 0.05, st);
+        defer _ = mlx.mlx_array_free(h_in);
+        try evalSync(h_in);
+
+        const eager_outs = try PgCtx.build(&pg_ctx, &.{h_in});
+        defer {
+            for (eager_outs) |a| _ = mlx.mlx_array_free(a);
+            alloc.free(eager_outs);
+        }
+        const pg_outs = try graph.run(alloc, &.{h_in}, true);
+        defer {
+            for (pg_outs) |a| _ = mlx.mlx_array_free(a);
+            alloc.free(pg_outs);
+        }
+
+        try testing.expectEqual(eager_outs.len, pg_outs.len);
+        for (0..eager_outs.len) |oi| {
+            const eb = try readBf16Bytes(alloc, eager_outs[oi], st);
+            defer alloc.free(eb);
+            const pb = try readBf16Bytes(alloc, pg_outs[oi], st);
+            defer alloc.free(pb);
+            try testing.expect(std.mem.eql(u8, eb, pb));
+        }
+    }
+
+    // Latency microbenchmark: eager vs PrecompiledGraph replay.
+    const n_warm: usize = 5;
+    const n_bench: usize = 20;
+    for (0..n_warm) |_| {
+        const eo = try PgCtx.build(&pg_ctx, &.{h_sample});
+        defer {
+            for (eo) |a| _ = mlx.mlx_array_free(a);
+            alloc.free(eo);
+        }
+        try evalAllVec(eo);
+    }
+    const t_eager0 = nowNs();
+    for (0..n_bench) |_| {
+        const eo = try PgCtx.build(&pg_ctx, &.{h_sample});
+        defer {
+            for (eo) |a| _ = mlx.mlx_array_free(a);
+            alloc.free(eo);
+        }
+        try evalAllVec(eo);
+    }
+    const eager_ms = @as(f64, @floatFromInt(nowNs() - t_eager0)) / 1e6 / @as(f64, @floatFromInt(n_bench));
+
+    var out_buf: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+    for (0..n_warm) |_| {
+        const n_got = try graph.runIntoBuf(&.{h_sample}, &out_buf, true);
+        defer for (out_buf[0..n_got]) |*oa| cmm.freeArr(oa);
+        try evalAllVec(out_buf[0..n_got]);
+    }
+    const t_pg0 = nowNs();
+    for (0..n_bench) |_| {
+        const n_got = try graph.runIntoBuf(&.{h_sample}, &out_buf, true);
+        defer for (out_buf[0..n_got]) |*oa| cmm.freeArr(oa);
+        try evalAllVec(out_buf[0..n_got]);
+    }
+    const replay_ms = @as(f64, @floatFromInt(nowNs() - t_pg0)) / 1e6 / @as(f64, @floatFromInt(n_bench));
+    const speedup = if (replay_ms > 0.0) eager_ms / replay_ms else 0.0;
+
+    std.debug.print(
+        "gpu-q4h8: PrecompiledGraph 0-ULP parity (5 rounds, 2 outputs) -> PASS | ops={d} arena={d:.2}MiB cap={d:.2}ms | eager={d:.3}ms replay={d:.3}ms ({d:.2}x)\n",
+        .{
+            gstats.num_ops,
+            @as(f64, @floatFromInt(gstats.arena_bytes)) / (1024.0 * 1024.0),
+            cap_ms,
+            eager_ms,
+            replay_ms,
+            speedup,
+        },
+    );
 }

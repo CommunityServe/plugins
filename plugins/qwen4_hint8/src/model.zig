@@ -26,6 +26,7 @@ const mtp_mod = @import("mtp.zig");
 const draft_overlap = @import("draft_overlap.zig");
 const dflash2_mod = @import("dflash2.zig");
 const wide_reserve = @import("wide_reserve.zig");
+const precompiled_graph = @import("precompiled_graph.zig");
 const round_writes = @import("round_writes.zig");
 
 const Array = cmm.Array;
@@ -2784,6 +2785,7 @@ pub fn freeCompiledDecode(m: *const load_mod.LoadedModel) void {
         entry.deinit();
         std.heap.c_allocator.destroy(entry);
     }
+    precompiled_graph.freeForModel(m);
 }
 
 fn getOrCreateCompiledEntry(m: *const load_mod.LoadedModel) !*CompiledModelEntry {
