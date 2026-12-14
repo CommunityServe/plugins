@@ -745,6 +745,7 @@ pub const CachedSegment = struct {
 pub const LookupResult = union(enum) {
     hit: CachedSegment,
     unsupported: void,
+    cache_full: void,
     miss: void,
 };
 
@@ -857,7 +858,7 @@ pub const ModelGraphCache = struct {
                 self.cap_logged = true;
                 log.info("[qwen4_hint8] PrecompiledGraph ModelGraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_model_entries});
             }
-            return .unsupported;
+            return .cache_full;
         }
         return .miss;
     }
@@ -1085,6 +1086,7 @@ pub const Dflash2CachedEntry = struct {
 pub const Dflash2LookupResult = union(enum) {
     hit: Dflash2CachedEntry,
     unsupported: void,
+    cache_full: void,
     miss: void,
 };
 
@@ -1128,7 +1130,7 @@ pub const Dflash2GraphCache = struct {
                 self.cap_logged = true;
                 log.info("[qwen4_hint8] PrecompiledGraph Dflash2GraphCache reached cap ({d} entries); falling back to eager for additional shapes\n", .{max_df2_entries});
             }
-            return .unsupported;
+            return .cache_full;
         }
         return .miss;
     }
@@ -1556,6 +1558,10 @@ test "qwen4_hint8: precompiled_graph isBranchTreeEnabled defaults OFF and honors
 
 test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape caps" {
     const testing = std.testing;
+    const prev_mh = setBatchMinHitsOverrideForTest(6);
+    defer _ = setBatchMinHitsOverrideForTest(prev_mh);
+    const min_hits = batchMinHits();
+    try testing.expectEqual(@as(u32, 6), min_hits);
 
     // 1. ModelGraphCache map cap (max_model_entries), headroom check, and blocked-shape caps.
     {
@@ -1571,11 +1577,11 @@ test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape 
         try testing.expectEqual(@as(u32, max_model_entries), mc.map.count());
         try testing.expect(!mc.hasHeadroomFor(1));
 
-        // Existing entries still hit; new unseen keys fall back without growing map.
+        // Existing entries still hit; new unseen keys report .cache_full without growing map.
         const first_k: SegmentKey = .{ .seg_idx = 0, .w_rows = 4 };
         try testing.expect(mc.lookup(first_k) == .hit);
         const overflow_k: SegmentKey = .{ .seg_idx = @intCast(max_model_entries + 1), .w_rows = 4 };
-        try testing.expect(mc.lookup(overflow_k) == .unsupported);
+        try testing.expect(mc.lookup(overflow_k) == .cache_full);
         try testing.expectError(error.PrecompiledGraphCacheFull, mc.putCompiled(overflow_k, .{}, .{}));
         mc.markUnsupported(overflow_k);
         try testing.expectEqual(@as(u32, max_model_entries), mc.map.count());
@@ -1599,19 +1605,16 @@ test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape 
         try testing.expectEqual(@as(u32, max_blocked_entries), mc.solo_inplace_blocked.count());
 
         // batch_hits prunes cold entries (< min_hits) once reaching max_batch_hits while preserving hot keys.
-        const min_hits = batchMinHits();
-        if (min_hits > 1) {
-            const hot_sk: u64 = 0x7777_0001;
-            for (0..@as(usize, min_hits)) |_| _ = mc.shouldEngageBatch(hot_sk);
-            try testing.expect(mc.shouldEngageBatch(hot_sk));
-            for (0..max_batch_hits) |hi| {
-                const cold_sk: u64 = @intCast(hi + 100);
-                try testing.expect(!mc.shouldEngageBatch(cold_sk));
-            }
-            // After pruning cold entries on overflow, hot_sk stays engaged and count stays bounded.
-            try testing.expect(mc.batch_hits.count() <= max_batch_hits);
-            try testing.expect(mc.shouldEngageBatch(hot_sk));
+        const hot_sk: u64 = 0x7777_0001;
+        for (0..@as(usize, min_hits)) |_| _ = mc.shouldEngageBatch(hot_sk);
+        try testing.expect(mc.shouldEngageBatch(hot_sk));
+        for (0..max_batch_hits) |hi| {
+            const cold_sk: u64 = @intCast(hi + 100);
+            try testing.expect(!mc.shouldEngageBatch(cold_sk));
         }
+        // After pruning 4095 cold entries on overflow and inserting the final cold key, count is exactly 2.
+        try testing.expectEqual(@as(u32, 2), mc.batch_hits.count());
+        try testing.expect(mc.shouldEngageBatch(hot_sk));
     }
 
     // 2. Dflash2GraphCache map cap (max_df2_entries) and batch_hits pruning.
@@ -1629,22 +1632,19 @@ test "qwen4_hint8: precompiled_graph cache entry, batch_hits, and blocked-shape 
         const first_dk: Dflash2Key = .{ .cap = 1, .batch = 1, .q_len = 4 };
         try testing.expect(dc.lookup(first_dk) == .hit);
         const overflow_dk: Dflash2Key = .{ .cap = @intCast(max_df2_entries + 99), .batch = 1, .q_len = 4 };
-        try testing.expect(dc.lookup(overflow_dk) == .unsupported);
+        try testing.expect(dc.lookup(overflow_dk) == .cache_full);
         try testing.expectError(error.PrecompiledGraphCacheFull, dc.putCompiled(overflow_dk, .{}, 8, 2, 16));
         dc.markUnsupported(overflow_dk);
         try testing.expectEqual(@as(u32, max_df2_entries), dc.map.count());
 
-        const min_hits = batchMinHits();
-        if (min_hits > 1) {
-            const hot_dk: Dflash2Key = .{ .cap = 99999, .batch = 16, .q_len = 4 };
-            for (0..@as(usize, min_hits)) |_| _ = dc.shouldEngageBatch(hot_dk);
-            try testing.expect(dc.shouldEngageBatch(hot_dk));
-            for (0..max_batch_hits) |hi| {
-                const cold_dk: Dflash2Key = .{ .cap = @intCast(100000 + hi), .batch = 8, .q_len = 4 };
-                try testing.expect(!dc.shouldEngageBatch(cold_dk));
-            }
-            try testing.expect(dc.batch_hits.count() <= max_batch_hits);
-            try testing.expect(dc.shouldEngageBatch(hot_dk));
+        const hot_dk: Dflash2Key = .{ .cap = 99999, .batch = 16, .q_len = 4 };
+        for (0..@as(usize, min_hits)) |_| _ = dc.shouldEngageBatch(hot_dk);
+        try testing.expect(dc.shouldEngageBatch(hot_dk));
+        for (0..max_batch_hits) |hi| {
+            const cold_dk: Dflash2Key = .{ .cap = @intCast(100000 + hi), .batch = 8, .q_len = 4 };
+            try testing.expect(!dc.shouldEngageBatch(cold_dk));
         }
+        try testing.expectEqual(@as(u32, 2), dc.batch_hits.count());
+        try testing.expect(dc.shouldEngageBatch(hot_dk));
     }
 }

@@ -4570,7 +4570,7 @@ pub const Dflash2State = struct {
 
         const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
         const cached: precompiled_graph.Dflash2CachedEntry = switch (df2_cache.lookup(key)) {
-            .unsupported => return null,
+            .unsupported, .cache_full => return null,
             .hit => |entry| entry,
             .miss => blk_compile: {
                 precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
@@ -6500,7 +6500,7 @@ pub const Dflash2State = struct {
 
         const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
         const lookup_res = df2_cache.lookup(key);
-        if (lookup_res == .unsupported) return null;
+        if (lookup_res == .unsupported or lookup_res == .cache_full) return null;
         if (lookup_res == .miss and !df2_cache.shouldEngageBatch(key)) return null;
 
         const blk_ids = try w.allocator.alloc(i32, b_cnt * bs);
@@ -6594,7 +6594,7 @@ pub const Dflash2State = struct {
         }
 
         const cached: precompiled_graph.Dflash2CachedEntry = switch (lookup_res) {
-            .unsupported => unreachable,
+            .unsupported, .cache_full => unreachable,
             .hit => |entry| entry,
             .miss => blk_compile: {
                 precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);

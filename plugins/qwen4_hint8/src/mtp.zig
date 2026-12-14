@@ -8876,7 +8876,11 @@ fn tryTrunkVerifyForwardPrecompiled(
             .qsa_mode = qsa_mode,
         };
 
-        const cached_seg: precompiled_graph.CachedSegment = switch (model_cache.lookup(seg_key)) {
+        var ephemeral_g: precompiled_graph.Graph = .{};
+        defer ephemeral_g.deinit();
+        var ephemeral_owned = false;
+        const lookup_res = model_cache.lookup(seg_key);
+        const cached_seg: precompiled_graph.CachedSegment = switch (lookup_res) {
             .unsupported => {
                 if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
                     if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
@@ -8886,8 +8890,15 @@ fn tryTrunkVerifyForwardPrecompiled(
                 return false;
             },
             .hit => |entry| entry,
-            .miss => blk_compile: {
-                if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
+            .miss, .cache_full => blk_compile: {
+                const cache_full_mid_round = (lookup_res == .cache_full);
+                if (cache_full_mid_round) {
+                    if (!(solo_gdn_mutated_any or solo_gdn_lazy_pending)) {
+                        try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                        return false;
+                    }
+                    model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                } else if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
                     try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                     return false;
                 }
@@ -8981,16 +8992,32 @@ fn tryTrunkVerifyForwardPrecompiled(
                     const st = compiled_g.stats() catch precompiled_graph.Stats{};
                     precompiled_graph.logCaptureStats(@intCast(seg_idx), @intCast(seq_len), st, cap_ns);
                 }
+                if (cache_full_mid_round) {
+                    ephemeral_g = compiled_g;
+                    ephemeral_owned = true;
+                    break :blk_compile .{
+                        .unsupported = false,
+                        .graph = ephemeral_g,
+                        .layout = bctx.layout,
+                    };
+                }
                 const put_entry = model_cache.putCompiled(seg_key, compiled_g, bctx.layout) catch |err| {
-                    compiled_g.deinit();
                     if (err == error.PrecompiledGraphCacheFull) {
                         if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
-                            if (solo_prev_has_replay) return error.SoloLazyGdnMidRoundFallback;
                             model_cache.markSoloInplaceBlocked(solo_inplace_shape_key);
+                            ephemeral_g = compiled_g;
+                            ephemeral_owned = true;
+                            break :blk_compile .{
+                                .unsupported = false,
+                                .graph = ephemeral_g,
+                                .layout = bctx.layout,
+                            };
                         }
+                        compiled_g.deinit();
                         try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                         return false;
                     }
+                    compiled_g.deinit();
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -9008,18 +9035,21 @@ fn tryTrunkVerifyForwardPrecompiled(
             });
         }
 
-        if (!seg_lazy_mode and !inputs_scheduled) {
+        const run_sync_ephemeral = ephemeral_owned;
+        const run_lazy_seg = seg_lazy_mode and !run_sync_ephemeral;
+        if (!run_lazy_seg and !inputs_scheduled) {
             if (solo_gdn_lazy_pending) solo_gdn_mutated_any = true;
             ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = (if (seg_lazy_mode)
+        const n_out = (if (run_lazy_seg)
             cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
         else
-            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
+            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, !run_sync_ephemeral)) catch |err| {
+            if (seg_use_solo_lazy_gdn and !run_lazy_seg) solo_gdn_mutated_any = true;
             if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] PrecompiledGraph solo replay fallback to eager at seg={d} W={d} (lazy={}, solo_lazy_gdn={}): {s}\n", .{
-                    seg_idx, seq_len, seg_lazy_mode, seg_use_solo_lazy_gdn, @errorName(err),
+                    seg_idx, seq_len, run_lazy_seg, seg_use_solo_lazy_gdn, @errorName(err),
                 });
             }
             if (solo_gdn_mutated_any or solo_gdn_lazy_pending) {
@@ -9030,8 +9060,11 @@ fn tryTrunkVerifyForwardPrecompiled(
             return false;
         };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-        if (seg_use_solo_lazy_gdn) {
-            if (seg_lazy_mode) {
+        if (run_sync_ephemeral) {
+            if (solo_gdn_lazy_pending or seg_use_solo_lazy_gdn) solo_gdn_mutated_any = true;
+            solo_gdn_lazy_pending = false;
+        } else if (seg_use_solo_lazy_gdn) {
+            if (run_lazy_seg) {
                 solo_gdn_lazy_pending = true;
             } else {
                 solo_gdn_mutated_any = true;
@@ -14785,15 +14818,26 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         };
 
         var inputs_scheduled = false;
-        const cached_seg: precompiled_graph.CachedSegment = switch (model_cache.lookup(seg_key)) {
+        var ephemeral_g: precompiled_graph.Graph = .{};
+        defer ephemeral_g.deinit();
+        var ephemeral_owned = false;
+        const lookup_res = model_cache.lookup(seg_key);
+        const cached_seg: precompiled_graph.CachedSegment = switch (lookup_res) {
             .unsupported => {
                 if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                 return false;
             },
             .hit => |entry| entry,
-            .miss => blk_compile: {
-                if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
+            .miss, .cache_full => blk_compile: {
+                const cache_full_mid_round = (lookup_res == .cache_full);
+                if (cache_full_mid_round) {
+                    if (!(pgdn_mutated_any or pgdn_lazy_pending)) {
+                        try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                        return false;
+                    }
+                    model_cache.markBatchInplaceBlocked(inplace_shape_key);
+                } else if (seg_idx == 0 and !model_cache.hasHeadroomFor(n_full + 1)) {
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                     return false;
                 }
@@ -14890,13 +14934,32 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     const st = compiled_g.stats() catch precompiled_graph.Stats{};
                     precompiled_graph.logCaptureStatsBatch(@intCast(seg_idx), @intCast(n_lanes), @intCast(wk_bat), st, cap_ns);
                 }
+                if (cache_full_mid_round) {
+                    ephemeral_g = compiled_g;
+                    ephemeral_owned = true;
+                    break :blk_compile .{
+                        .unsupported = false,
+                        .graph = ephemeral_g,
+                        .layout = bctx.layout,
+                    };
+                }
                 const put_entry = model_cache.putCompiled(seg_key, compiled_g, bctx.layout) catch |err| {
-                    compiled_g.deinit();
                     if (err == error.PrecompiledGraphCacheFull) {
-                        if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
+                        if (pgdn_mutated_any or pgdn_lazy_pending) {
+                            model_cache.markBatchInplaceBlocked(inplace_shape_key);
+                            ephemeral_g = compiled_g;
+                            ephemeral_owned = true;
+                            break :blk_compile .{
+                                .unsupported = false,
+                                .graph = ephemeral_g,
+                                .layout = bctx.layout,
+                            };
+                        }
+                        compiled_g.deinit();
                         try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                         return false;
                     }
+                    compiled_g.deinit();
                     return err;
                 };
                 break :blk_compile put_entry;
@@ -14909,18 +14972,21 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             });
         }
 
-        if (!seg_lazy_mode and !inputs_scheduled) {
+        const run_sync_ephemeral = ephemeral_owned;
+        const run_lazy_seg = seg_lazy_mode and !run_sync_ephemeral;
+        if (!run_lazy_seg and !inputs_scheduled) {
             if (pgdn_lazy_pending) pgdn_mutated_any = true;
             ensureInputsScheduled(inputs[0..n_in]);
         }
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = (if (seg_lazy_mode)
+        const n_out = (if (run_lazy_seg)
             cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
         else
-            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true)) catch |err| {
+            cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, !run_sync_ephemeral)) catch |err| {
+            if (seg_use_gdn_inplace and !run_lazy_seg) pgdn_mutated_any = true;
             if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
                 log.info("[qwen4_hint8] PrecompiledGraph batch replay fallback to eager at seg={d} B={d} W={d} (lazy={}, gdn_inplace={}): {s}\n", .{
-                    seg_idx, n_lanes, wk_bat, seg_lazy_mode, seg_use_gdn_inplace, @errorName(err),
+                    seg_idx, n_lanes, wk_bat, run_lazy_seg, seg_use_gdn_inplace, @errorName(err),
                 });
             }
             if (pgdn_mutated_any or pgdn_lazy_pending) return error.BpgInplaceMidRoundFallback;
@@ -14928,8 +14994,11 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             return false;
         };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
-        if (seg_use_gdn_inplace) {
-            if (seg_lazy_mode) {
+        if (run_sync_ephemeral) {
+            if (pgdn_lazy_pending or seg_use_gdn_inplace) pgdn_mutated_any = true;
+            pgdn_lazy_pending = false;
+        } else if (seg_use_gdn_inplace) {
+            if (run_lazy_seg) {
                 pgdn_lazy_pending = true;
             } else {
                 pgdn_mutated_any = true;
@@ -18750,6 +18819,7 @@ fn trunkVerifyForwardGroupWithIds(
         }
     }
 
+    const pgdn_inplace_engaged = pgdn_used_inplace;
     if (pgdn_used_inplace) {
         advancePersistGdnAfterInPlaceVerify(@intFromPtr(m), pgdn_gen, pgdn_cap, n_lin_cfg, &caps_out[0]) catch |err| {
             pgdn_used_inplace = false;
@@ -18850,7 +18920,7 @@ fn trunkVerifyForwardGroupWithIds(
                     m_tot_usize,
                     wall_ms,
                     persist_gdn_hit,
-                    pgdn_used_inplace,
+                    pgdn_inplace_engaged,
                     @as(f64, @floatFromInt(ns_hc)) / 1e6,
                     @as(f64, @floatFromInt(ns_gdn)) / 1e6,
                     @as(f64, @floatFromInt(ns_attn)) / 1e6,
@@ -23463,7 +23533,7 @@ fn publishPersistGdnCommit(
         if (in_place_ok) {
             for (0..n_lanes) |k| {
                 const sr: usize = @intCast(persist_rows[k]);
-                if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != trunk_slots[k]) {
+                if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != trunk_slots[k] or g_persist_gdn.caches[sr] != caches[k]) {
                     in_place_ok = false;
                     break;
                 }
