@@ -29,6 +29,7 @@ var g_qsa_mixed_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabl
 var g_qsa_batch_tail_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_group_kv_pool_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled('0', default)
 var g_kv_pool_async_deps_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'/'true'), 2=disabled(default)
+var g_qsa_score_pooled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'/'true'), 2=disabled(default)
 var g_group_kv_pool_cap: std.atomic.Value(c_int) = .init(0); // 0=unset, cached 512..16384 (default 2048)
 var g_batch_sparse_sdpa_mode: std.atomic.Value(u8) = .init(255); // 255=unset, else 0 or '1'..'4'
 
@@ -79,6 +80,26 @@ pub fn kvPoolAsyncDepsEnabled() bool {
 /// Overrides `kvPoolAsyncDepsEnabled()` for unit/GPU tests (`0`=unset, `1`=force on, `2`=force off).
 pub fn setKvPoolAsyncDepsOverrideForTest(val: u8) u8 {
     return g_kv_pool_async_deps_flag.swap(val, .monotonic);
+}
+
+/// Opt-in Wave 28B single-dispatch pooled QSA scorer (`QSA_KERNEL == 43`, `tnx.qsa.qsaScoreDecodePooled`)
+/// + batch-256 `tnx.qsa.qsaSelectTopBlocksBatch` (`MLX_SERVE_QWEN4_QSA_SCORE_POOLED=0|1`, default OFF).
+/// Eliminates per-lane `mlx_slice` on `pooled_k_pool`/`raw_tail_pool`, `qsaPoolDepBarrier` copies,
+/// and 16-lane chunking/concatenation when `TrunkGroupKvPool` is active (`n_lanes <= 256`).
+pub fn qsaScorePooledEnabled() bool {
+    const cached = g_qsa_score_pooled_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_QSA_SCORE_POOLED")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_qsa_score_pooled_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Overrides `qsaScorePooledEnabled()` for unit/GPU tests (`0`=unset, `1`=force on, `2`=force off).
+pub fn setQsaScorePooledOverrideForTest(val: u8) u8 {
+    return g_qsa_score_pooled_flag.swap(val, .monotonic);
 }
 
 /// Per-slot KV capacity (`kv_cap`, multiple of 4, default `2048`, clamped `512..16384`) for `TrunkGroupKvPool`
@@ -1816,6 +1837,166 @@ pub fn qsaScoreAndSelectBatchChunked(
     errdefer _ = mlx.mlx_array_free(cat);
     try mlx.check(mlx.mlx_concatenate_axis(&cat, cv, 1, s));
     return cat;
+}
+
+fn isPoolRowContiguousIfAvailable(arr: Array) bool {
+    const st = mlx.arrayStridesIfAvailable(arr) orelse return true;
+    const sh = mlx.getShape(arr);
+    var expect: i64 = 1;
+    var ax: usize = sh.len;
+    while (ax > 0) {
+        ax -= 1;
+        if (sh[ax] > 1 and st[ax] != expect) return false;
+        expect *= @as(i64, sh[ax]);
+    }
+    return true;
+}
+
+/// Single-dispatch pooled `TrunkGroupKvPool` QSA decode scorer (`QSA_KERNEL == 43`,
+/// `tnx.qsa.qsaScoreDecodePooled`) + batch-256 `tnx.qsa.qsaSelectTopBlocksBatch`.
+/// Supports both all-sparse (`n_sparse == n_lanes`, zero-copy reuse of `slot_rows_all`) and
+/// mixed dense+sparse (`0 < n_sparse < n_lanes`, compacting only sparse lanes) in 2 Metal
+/// dispatches total (0 pool `mlx_slice`, 0 `qsaPoolDepBarrier` copies, 0 chunking).
+/// Returns `null` if any precondition fails so the caller falls back seamlessly to the chunked path.
+pub fn qsaScoreAndSelectPooledBatch(
+    q_idx: Array, // [1, 4, m_c, 128] or [m_c, 4, 128] bf16
+    k_raw: Array, // [1, m_c, 128] or [m_c, 128] bf16
+    pooled_k_pool: Array, // [pool_cap, nb_cap, 128] bf16
+    raw_tail_pool: Array, // [pool_cap, tail_cap, 128] bf16
+    idx_k_norm: Array, // [128] bf16/f16/f32
+    slot_rows_all: Array, // [n_lanes] int32 (reused directly when all lanes are sparse)
+    slot_rows_i32: []const i32,
+    dep_in: ?Array, // optional [1] int32 fence token from `qsa_dep[qi]`
+    lanes_all: []const tnx.qsa.QsaScorePooledLane,
+    sel_lanes_all: []const tnx.qsa.QsaSelectBatchLane,
+    is_sparse: []const bool,
+    ratio: c_int,
+    block_topk: c_int,
+    rope_dims: c_int,
+    rope_theta: f32,
+    eps: f32,
+    m_c: c_int,
+    s: Stream,
+) !?Array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const n_lanes = is_sparse.len;
+    if (n_lanes == 0 or n_lanes > max_batched_decode_lanes or
+        lanes_all.len != n_lanes or sel_lanes_all.len != n_lanes or slot_rows_i32.len < n_lanes)
+    {
+        return null;
+    }
+    if (ratio < 1 or block_topk < 1 or m_c < 1) return null;
+    if (rope_dims != 64 and rope_dims != 0) return null;
+    if (q_idx.ctx == null or k_raw.ctx == null or pooled_k_pool.ctx == null or
+        raw_tail_pool.ctx == null or idx_k_norm.ctx == null)
+    {
+        return null;
+    }
+
+    const q_ndim = mlx.mlx_array_ndim(q_idx);
+    const k_ndim = mlx.mlx_array_ndim(k_raw);
+    if ((q_ndim != 4 and q_ndim != 3) or (k_ndim != 3 and k_ndim != 2)) return null;
+    const qs = mlx.getShape(q_idx);
+    const ks = mlx.getShape(k_raw);
+    if (q_ndim == 3) {
+        if (qs[0] != m_c or qs[1] != 4 or qs[2] != 128) return null;
+    } else {
+        if (qs[0] != 1 or qs[1] != 4 or qs[2] != m_c or qs[3] != 128) return null;
+    }
+    if (k_ndim == 3 and ks[0] != 1) return null;
+    if (ks[k_ndim - 2] != m_c or ks[k_ndim - 1] != 128) return null;
+
+    if (mlx.mlx_array_ndim(pooled_k_pool) != 3 or mlx.mlx_array_ndim(raw_tail_pool) != 3) return null;
+    const psh = mlx.getShape(pooled_k_pool);
+    const tsh = mlx.getShape(raw_tail_pool);
+    const pool_cap = psh[0];
+    const nb_cap = psh[1];
+    const tail_cap = tsh[1];
+    if (pool_cap < 1 or pool_cap > 256 or nb_cap < 1 or psh[2] != 128) return null;
+    if (tsh[0] != pool_cap or tail_cap < 1 or tsh[2] != 128) return null;
+
+    if (mlx.mlx_array_dtype(q_idx) != .bfloat16 or mlx.mlx_array_dtype(k_raw) != .bfloat16 or
+        mlx.mlx_array_dtype(pooled_k_pool) != .bfloat16 or mlx.mlx_array_dtype(raw_tail_pool) != .bfloat16)
+    {
+        return null;
+    }
+    if (!isPoolRowContiguousIfAvailable(pooled_k_pool) or !isPoolRowContiguousIfAvailable(raw_tail_pool)) {
+        return null;
+    }
+
+    const knorm_dt = mlx.mlx_array_dtype(idx_k_norm);
+    if ((knorm_dt != .bfloat16 and knorm_dt != .float16 and knorm_dt != .float32) or
+        mlx.mlx_array_size(idx_k_norm) != 128)
+    {
+        return null;
+    }
+    if (dep_in) |di| {
+        if (di.ctx == null or mlx.mlx_array_dtype(di) != .int32 or mlx.mlx_array_size(di) < 1) return null;
+    }
+
+    var sp_lanes: [max_batched_decode_lanes]tnx.qsa.QsaScorePooledLane = undefined;
+    var sp_sel: [max_batched_decode_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+    var sp_slots: [max_batched_decode_lanes]i32 = undefined;
+    var n_sp: usize = 0;
+    for (0..n_lanes) |k| {
+        if (!is_sparse[k]) continue;
+        const pl = lanes_all[k];
+        const sl = sel_lanes_all[k];
+        const sr = slot_rows_i32[k];
+        if (sr < 0 or sr >= pool_cap) return null;
+        if (pl.n_q < 1 or pl.n_q > 16 or pl.nb_hist < 0 or pl.nb_hist > nb_cap or pl.n_extra < 0 or
+            pl.nb_hist + pl.n_extra < 1 or pl.n_htail < 0 or pl.n_htail > tail_cap)
+        {
+            return null;
+        }
+        if (pl.row_off < 0 or pl.row_off + pl.n_q > m_c) return null;
+        if (sl.row_off != pl.row_off or sl.n_q != pl.n_q or sl.nb < 1 or sl.nb > pl.nb_hist + pl.n_extra) {
+            return null;
+        }
+        if (pl.n_extra > 0) {
+            const ga = pl.gather_ids orelse return null;
+            const va = pl.vis_flags orelse return null;
+            if (ga.ctx == null or va.ctx == null) return null;
+            if (mlx.mlx_array_dtype(ga) != .int32 or mlx.mlx_array_dtype(va) != .int32) return null;
+            if (mlx.mlx_array_ndim(ga) != 1 or mlx.mlx_array_ndim(va) != 1) return null;
+            const need_v: usize = @as(usize, @intCast(pl.n_extra)) * @as(usize, @intCast(pl.n_q));
+            const need_g: usize = need_v * @as(usize, @intCast(ratio));
+            if (mlx.mlx_array_size(va) < need_v or mlx.mlx_array_size(ga) < need_g) return null;
+        }
+        sp_lanes[n_sp] = pl;
+        sp_sel[n_sp] = sl;
+        sp_slots[n_sp] = sr;
+        n_sp += 1;
+    }
+    if (n_sp == 0) return null;
+
+    var sp_slot_own: Array = .{ .ctx = null };
+    defer cmm.freeArr(&sp_slot_own);
+    const slot_rows_use: Array = if (n_sp == n_lanes and slot_rows_all.ctx != null and
+        mlx.mlx_array_dtype(slot_rows_all) == .int32 and mlx.mlx_array_size(slot_rows_all) >= n_lanes)
+        slot_rows_all
+    else blk_sr: {
+        sp_slot_own = mlx.mlx_array_new_data(&sp_slots, &[_]c_int{@intCast(n_sp)}, 1, .int32);
+        break :blk_sr sp_slot_own;
+    };
+
+    const scores = try tnx.qsa.qsaScoreDecodePooled(
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_use,
+        dep_in,
+        sp_lanes[0..n_sp],
+        ratio,
+        rope_dims,
+        rope_theta,
+        eps,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(scores);
+    return try tnx.qsa.qsaSelectTopBlocksBatch(scores, sp_sel[0..n_sp], ratio, block_topk, m_c, s);
 }
 
 /// Batched QSA gather-SDPA over `1..max_batched_decode_lanes` (`1..64`) lanes.
@@ -4385,4 +4566,52 @@ test "qwen4_hint8: groupKvPoolEnabled defaults false and TrunkGroupKvPool O(1) h
             try std.testing.expectEqual(@as(?usize, ri), pool.findSlot(k));
         }
     }
+}
+
+test "qwen4_hint8: qsaScorePooledEnabled defaults false and respects env and test overrides" {
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const env_name: [*:0]const u8 = "MLX_SERVE_QWEN4_QSA_SCORE_POOLED";
+    const prev_flag = g_qsa_score_pooled_flag.load(.monotonic);
+    const prev_env_opt: ?[:0]const u8 = if (std.c.getenv(env_name)) |v|
+        try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0)
+    else
+        null;
+    defer {
+        if (prev_env_opt) |prev_v| {
+            _ = c_env.setenv(env_name, prev_v.ptr, 1);
+            std.testing.allocator.free(prev_v);
+        } else {
+            _ = c_env.unsetenv(env_name);
+        }
+        g_qsa_score_pooled_flag.store(prev_flag, .monotonic);
+    }
+
+    _ = c_env.unsetenv(env_name);
+    _ = setQsaScorePooledOverrideForTest(0);
+    try std.testing.expect(!qsaScorePooledEnabled());
+
+    _ = c_env.setenv(env_name, "1", 1);
+    _ = setQsaScorePooledOverrideForTest(0);
+    try std.testing.expect(qsaScorePooledEnabled());
+
+    _ = c_env.setenv(env_name, "0", 1);
+    _ = setQsaScorePooledOverrideForTest(0);
+    try std.testing.expect(!qsaScorePooledEnabled());
+
+    _ = c_env.setenv(env_name, "true", 1);
+    _ = setQsaScorePooledOverrideForTest(0);
+    try std.testing.expect(qsaScorePooledEnabled());
+
+    _ = c_env.setenv(env_name, " 1 ", 1);
+    _ = setQsaScorePooledOverrideForTest(0);
+    try std.testing.expect(qsaScorePooledEnabled());
+
+    _ = c_env.setenv(env_name, "0", 1);
+    _ = setQsaScorePooledOverrideForTest(1);
+    try std.testing.expect(qsaScorePooledEnabled());
+    _ = setQsaScorePooledOverrideForTest(2);
+    try std.testing.expect(!qsaScorePooledEnabled());
 }

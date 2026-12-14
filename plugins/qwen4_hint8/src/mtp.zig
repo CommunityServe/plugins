@@ -240,6 +240,7 @@ var g_qsa_verify_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(
 var g_dense_sdpa_batch_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_dense_sdpa_batch_logged: std.atomic.Value(bool) = .init(false);
 var g_group_kv_pool_logged: std.atomic.Value(bool) = .init(false);
+var g_qsa_score_pooled_logged: std.atomic.Value(bool) = .init(false);
 var g_group_gdn_q8_logged: std.atomic.Value(bool) = .init(false);
 
 fn denseSdpaBatchEnabled() bool {
@@ -12532,117 +12533,227 @@ fn groupAttnExternalQsaSdpa(
             var pooled_lanes: [max_group_lanes]tnx.qsa.QsaPooledTreeLane = undefined;
 
             if (n_pool_sp > 0) {
-                var any_pool_htail = false;
-                for (0..n_lanes) |k_ht| {
-                    if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
-                        any_pool_htail = true;
-                        break;
+                var used_pooled_score = false;
+                if (attn.qsaScorePooledEnabled() and n_lanes <= 256 and mlx.streamIsGpu(s)) {
+                    const dep_raw = m.trunk_kv_pool.qsa_dep[qi];
+                    const dep_tok_opt: ?Array = if (dep_raw.ctx != null and
+                        mlx.mlx_array_dtype(dep_raw) == .int32 and
+                        mlx.mlx_array_size(dep_raw) >= 1)
+                        dep_raw
+                    else
+                        null;
+                    if (m.trunk_kv_pool.qsa_dirty and (!attn.kvPoolAsyncDepsEnabled() or dep_tok_opt == null)) {
+                        try m.trunk_kv_pool.syncQsaDeps();
+                    }
+                    var p_sc_lanes: [max_group_lanes]tnx.qsa.QsaScorePooledLane = undefined;
+                    var p_sel_lanes: [max_group_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+                    for (0..n_lanes) |k| {
+                        const h_k = kv_pool_hist_i32[k];
+                        if (pool_is_sp[k]) {
+                            const nb_h = @divTrunc(h_k, ratio);
+                            const n_ht = @rem(h_k, ratio);
+                            const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
+                            var g_opt: ?Array = null;
+                            var v_opt: ?Array = null;
+                            if (n_ex > 0) {
+                                if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
+                                    g_opt = fork_qsa_gids_lanes[k];
+                                    v_opt = fork_qsa_vflags_lanes[k];
+                                } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
+                                    g_opt = qsa_caches[k].lin_gv.g_arr;
+                                    v_opt = qsa_caches[k].lin_gv.v_arr;
+                                } else {
+                                    const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
+                                    const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
+                                    qsa_caches[k].lin_gv.deinit();
+                                    qsa_caches[k].lin_htail = n_ht;
+                                    qsa_caches[k].lin_n_extra = n_ex;
+                                    qsa_caches[k].lin_gv = ent;
+                                    g_opt = ent.g_arr;
+                                    v_opt = ent.v_arr;
+                                }
+                            }
+                            p_sc_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .n_q = row_len[k],
+                                .gather_ids = g_opt,
+                                .vis_flags = v_opt,
+                                .nb_hist = nb_h,
+                                .n_extra = n_ex,
+                                .n_htail = n_ht,
+                                .abs_blk0 = nb_h * ratio,
+                            };
+                            p_sel_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .n_q = row_len[k],
+                                .nb = nb_h + n_ex,
+                                .offset = (nb_h + n_ex) * ratio,
+                            };
+                            const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
+                            const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
+                            pooled_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .q_len = row_len[k],
+                                .p0 = h_k,
+                                .kb = @min(nb_h + n_ex, block_topk),
+                                .nb_blk_limit = nb_lim,
+                                .tree_mode = true,
+                            };
+                        } else {
+                            p_sc_lanes[k] = undefined;
+                            p_sel_lanes[k] = undefined;
+                            pooled_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .q_len = row_len[k],
+                                .p0 = h_k,
+                                .kb = 0,
+                                .nb_blk_limit = 0,
+                                .tree_mode = true,
+                            };
+                        }
+                    }
+                    if (try attn.qsaScoreAndSelectPooledBatch(
+                        prep_bat.q_idx,
+                        prep_bat.k_raw,
+                        m.trunk_kv_pool.pooled_k_pool[qi],
+                        m.trunk_kv_pool.raw_tail_pool[qi],
+                        aw.idx_k_norm,
+                        kv_pool_rows_arr,
+                        kv_pool_rows_i32[0..n_lanes],
+                        dep_tok_opt,
+                        p_sc_lanes[0..n_lanes],
+                        p_sel_lanes[0..n_lanes],
+                        pool_is_sp[0..n_lanes],
+                        ratio,
+                        block_topk,
+                        rope_dims,
+                        c.rope_theta,
+                        c.rms_norm_eps,
+                        m_c,
+                        s,
+                    )) |blk_pooled| {
+                        blocks_all_pool = blk_pooled;
+                        used_pooled_score = true;
+                        if (!g_qsa_score_pooled_logged.swap(true, .monotonic)) {
+                            log.info("[qwen4_hint8] engaged Wave 28B single-dispatch pooled QSA scorer K43 + batch-256 select (lanes={d}, sparse={d}, m_tot={d})\n", .{
+                                n_lanes, n_pool_sp, m_c,
+                            });
+                        }
                     }
                 }
-                var qsa_bar: attn.QsaPoolBarrierOut = .{};
-                defer qsa_bar.deinit();
-                var idx_k_norm_use: Array = aw.idx_k_norm;
-                var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
-                if (m.trunk_kv_pool.qsa_dirty) {
-                    if (attn.kvPoolAsyncDepsEnabled()) {
-                        if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
-                            qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
-                            idx_k_norm_use = qsa_bar.knorm_out;
-                            if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                if (!used_pooled_score) {
+                    var any_pool_htail = false;
+                    for (0..n_lanes) |k_ht| {
+                        if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
+                            any_pool_htail = true;
+                            break;
+                        }
+                    }
+                    var qsa_bar: attn.QsaPoolBarrierOut = .{};
+                    defer qsa_bar.deinit();
+                    var idx_k_norm_use: Array = aw.idx_k_norm;
+                    var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
+                    if (m.trunk_kv_pool.qsa_dirty) {
+                        if (attn.kvPoolAsyncDepsEnabled()) {
+                            if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
+                                qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
+                                idx_k_norm_use = qsa_bar.knorm_out;
+                                if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                            } else {
+                                try m.trunk_kv_pool.syncQsaDeps();
+                            }
                         } else {
                             try m.trunk_kv_pool.syncQsaDeps();
                         }
-                    } else {
-                        try m.trunk_kv_pool.syncQsaDeps();
                     }
-                }
-                var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
-                defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
-                var tl_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
-                defer for (0..n_lanes) |k| cmm.freeArr(&tl_sl[k]);
-                const sc_lanes_p = try m.allocator.alloc(tnx.qsa.QsaScoreBatchLane, n_lanes);
-                defer m.allocator.free(sc_lanes_p);
-                const sel_lanes_p = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
-                defer m.allocator.free(sel_lanes_p);
+                    var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
+                    defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
+                    var tl_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
+                    defer for (0..n_lanes) |k| cmm.freeArr(&tl_sl[k]);
+                    const sc_lanes_p = try m.allocator.alloc(tnx.qsa.QsaScoreBatchLane, n_lanes);
+                    defer m.allocator.free(sc_lanes_p);
+                    const sel_lanes_p = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
+                    defer m.allocator.free(sel_lanes_p);
 
-                for (0..n_lanes) |k| {
-                    const h_k = kv_pool_hist_i32[k];
-                    if (pool_is_sp[k]) {
-                        const r_k: c_int = kv_pool_rows_i32[k];
-                        const nb_h = @divTrunc(h_k, ratio);
-                        const n_ht = @rem(h_k, ratio);
-                        const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
-                        pv_sl[k] = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3, 3, s));
-                        if (n_ht > 0) {
-                            tl_sl[k] = mlx.mlx_array_new();
-                            try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3, 3, s));
-                        }
-                        var g_opt: ?Array = null;
-                        var v_opt: ?Array = null;
-                        if (n_ex > 0) {
-                            if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
-                                g_opt = fork_qsa_gids_lanes[k];
-                                v_opt = fork_qsa_vflags_lanes[k];
-                            } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
-                                g_opt = qsa_caches[k].lin_gv.g_arr;
-                                v_opt = qsa_caches[k].lin_gv.v_arr;
-                            } else {
-                                const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
-                                const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
-                                qsa_caches[k].lin_gv.deinit();
-                                qsa_caches[k].lin_htail = n_ht;
-                                qsa_caches[k].lin_n_extra = n_ex;
-                                qsa_caches[k].lin_gv = ent;
-                                g_opt = ent.g_arr;
-                                v_opt = ent.v_arr;
+                    for (0..n_lanes) |k| {
+                        const h_k = kv_pool_hist_i32[k];
+                        if (pool_is_sp[k]) {
+                            const r_k: c_int = kv_pool_rows_i32[k];
+                            const nb_h = @divTrunc(h_k, ratio);
+                            const n_ht = @rem(h_k, ratio);
+                            const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
+                            pv_sl[k] = mlx.mlx_array_new();
+                            try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3, 3, s));
+                            if (n_ht > 0) {
+                                tl_sl[k] = mlx.mlx_array_new();
+                                try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3, 3, s));
                             }
+                            var g_opt: ?Array = null;
+                            var v_opt: ?Array = null;
+                            if (n_ex > 0) {
+                                if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
+                                    g_opt = fork_qsa_gids_lanes[k];
+                                    v_opt = fork_qsa_vflags_lanes[k];
+                                } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
+                                    g_opt = qsa_caches[k].lin_gv.g_arr;
+                                    v_opt = qsa_caches[k].lin_gv.v_arr;
+                                } else {
+                                    const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
+                                    const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
+                                    qsa_caches[k].lin_gv.deinit();
+                                    qsa_caches[k].lin_htail = n_ht;
+                                    qsa_caches[k].lin_n_extra = n_ex;
+                                    qsa_caches[k].lin_gv = ent;
+                                    g_opt = ent.g_arr;
+                                    v_opt = ent.v_arr;
+                                }
+                            }
+                            sc_lanes_p[k] = .{
+                                .row_off = row_off[k],
+                                .n_q = row_len[k],
+                                .pooled_k = pv_sl[k],
+                                .tail_opt = if (n_ht > 0) tl_sl[k] else null,
+                                .gather_ids = g_opt,
+                                .vis_flags = v_opt,
+                                .nb_hist = nb_h,
+                                .n_extra = n_ex,
+                                .n_htail = n_ht,
+                                .abs_blk0 = nb_h * ratio,
+                            };
+                            sel_lanes_p[k] = .{
+                                .row_off = row_off[k],
+                                .n_q = row_len[k],
+                                .nb = nb_h + n_ex,
+                                .offset = (nb_h + n_ex) * ratio,
+                            };
+                            const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
+                            const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
+                            pooled_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .q_len = row_len[k],
+                                .p0 = h_k,
+                                .kb = @min(nb_h + n_ex, block_topk),
+                                .nb_blk_limit = nb_lim,
+                                .tree_mode = true,
+                            };
+                        } else {
+                            sc_lanes_p[k] = undefined;
+                            sel_lanes_p[k] = undefined;
+                            pooled_lanes[k] = .{
+                                .row_off = row_off[k],
+                                .q_len = row_len[k],
+                                .p0 = h_k,
+                                .kb = 0,
+                                .nb_blk_limit = 0,
+                                .tree_mode = true,
+                            };
                         }
-                        sc_lanes_p[k] = .{
-                            .row_off = row_off[k],
-                            .n_q = row_len[k],
-                            .pooled_k = pv_sl[k],
-                            .tail_opt = if (n_ht > 0) tl_sl[k] else null,
-                            .gather_ids = g_opt,
-                            .vis_flags = v_opt,
-                            .nb_hist = nb_h,
-                            .n_extra = n_ex,
-                            .n_htail = n_ht,
-                            .abs_blk0 = nb_h * ratio,
-                        };
-                        sel_lanes_p[k] = .{
-                            .row_off = row_off[k],
-                            .n_q = row_len[k],
-                            .nb = nb_h + n_ex,
-                            .offset = (nb_h + n_ex) * ratio,
-                        };
-                        const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
-                        const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
-                        pooled_lanes[k] = .{
-                            .row_off = row_off[k],
-                            .q_len = row_len[k],
-                            .p0 = h_k,
-                            .kb = @min(nb_h + n_ex, block_topk),
-                            .nb_blk_limit = nb_lim,
-                            .tree_mode = true,
-                        };
-                    } else {
-                        sc_lanes_p[k] = undefined;
-                        sel_lanes_p[k] = undefined;
-                        pooled_lanes[k] = .{
-                            .row_off = row_off[k],
-                            .q_len = row_len[k],
-                            .p0 = h_k,
-                            .kb = 0,
-                            .nb_blk_limit = 0,
-                            .tree_mode = true,
-                        };
                     }
+                    blocks_all_pool = if (n_pool_sp == n_lanes)
+                        try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
+                    else
+                        try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
                 }
-                blocks_all_pool = if (n_pool_sp == n_lanes)
-                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
-                else
-                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
             } else {
                 for (0..n_lanes) |k| {
                     pooled_lanes[k] = .{
@@ -16676,122 +16787,237 @@ fn trunkVerifyForwardGroupWithIds(
                             var pooled_lanes: [max_group_lanes]tnx.qsa.QsaPooledTreeLane = undefined;
 
                             if (n_pool_sp > 0) {
-                                var any_pool_htail = false;
-                                for (0..n_lanes) |k_ht| {
-                                    if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
-                                        any_pool_htail = true;
-                                        break;
+                                var used_pooled_score = false;
+                                if (attn.qsaScorePooledEnabled() and n_lanes <= 256 and mlx.streamIsGpu(s)) {
+                                    const dep_raw = m.trunk_kv_pool.qsa_dep[qi];
+                                    const dep_tok_opt: ?Array = if (dep_raw.ctx != null and
+                                        mlx.mlx_array_dtype(dep_raw) == .int32 and
+                                        mlx.mlx_array_size(dep_raw) >= 1)
+                                        dep_raw
+                                    else
+                                        null;
+                                    if (m.trunk_kv_pool.qsa_dirty and (!attn.kvPoolAsyncDepsEnabled() or dep_tok_opt == null)) {
+                                        try m.trunk_kv_pool.syncQsaDeps();
+                                    }
+                                    var p_sc_lanes: [max_group_lanes]tnx.qsa.QsaScorePooledLane = undefined;
+                                    var p_sel_lanes: [max_group_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+                                    for (0..n_lanes) |k| {
+                                        const h_k = kv_pool_hist_i32[k];
+                                        if (pool_is_sp[k]) {
+                                            const nb_h = @divTrunc(h_k, ratio);
+                                            const n_ht = @rem(h_k, ratio);
+                                            const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
+                                            var g_opt: ?Array = null;
+                                            var v_opt: ?Array = null;
+                                            if (n_ex > 0) {
+                                                if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
+                                                    g_opt = fork_qsa_gids_lanes[k];
+                                                    v_opt = fork_qsa_vflags_lanes[k];
+                                                } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
+                                                    g_opt = qsa_caches[k].lin_gv.g_arr;
+                                                    v_opt = qsa_caches[k].lin_gv.v_arr;
+                                                } else {
+                                                    const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
+                                                    const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
+                                                    qsa_caches[k].lin_gv.deinit();
+                                                    qsa_caches[k].lin_htail = n_ht;
+                                                    qsa_caches[k].lin_n_extra = n_ex;
+                                                    qsa_caches[k].lin_gv = ent;
+                                                    g_opt = ent.g_arr;
+                                                    v_opt = ent.v_arr;
+                                                }
+                                            }
+                                            p_sc_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .n_q = row_len[k],
+                                                .gather_ids = g_opt,
+                                                .vis_flags = v_opt,
+                                                .nb_hist = nb_h,
+                                                .n_extra = n_ex,
+                                                .n_htail = n_ht,
+                                                .abs_blk0 = nb_h * ratio,
+                                            };
+                                            p_sel_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .n_q = row_len[k],
+                                                .nb = nb_h + n_ex,
+                                                .offset = (nb_h + n_ex) * ratio,
+                                            };
+                                            const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
+                                            const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
+                                            pooled_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .q_len = row_len[k],
+                                                .p0 = h_k,
+                                                .kb = @min(nb_h + n_ex, block_topk),
+                                                .nb_blk_limit = nb_lim,
+                                                .tree_mode = true,
+                                            };
+                                        } else {
+                                            p_sc_lanes[k] = undefined;
+                                            p_sel_lanes[k] = undefined;
+                                            pooled_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .q_len = row_len[k],
+                                                .p0 = h_k,
+                                                .kb = 0,
+                                                .nb_blk_limit = 0,
+                                                .tree_mode = true,
+                                            };
+                                        }
+                                    }
+                                    const t_qs0_p = if (do_rl) model_mod.monoNs() else 0;
+                                    if (try attn.qsaScoreAndSelectPooledBatch(
+                                        prep_bat.q_idx,
+                                        prep_bat.k_raw,
+                                        m.trunk_kv_pool.pooled_k_pool[qi],
+                                        m.trunk_kv_pool.raw_tail_pool[qi],
+                                        aw.idx_k_norm,
+                                        kv_pool_rows_arr,
+                                        kv_pool_rows_i32[0..n_lanes],
+                                        dep_tok_opt,
+                                        p_sc_lanes[0..n_lanes],
+                                        p_sel_lanes[0..n_lanes],
+                                        pool_is_sp[0..n_lanes],
+                                        ratio,
+                                        block_topk,
+                                        rope_dims,
+                                        c.rope_theta,
+                                        c.rms_norm_eps,
+                                        m_c,
+                                        s,
+                                    )) |blk_pooled| {
+                                        blocks_all_pool = blk_pooled;
+                                        used_pooled_score = true;
+                                        if (do_rl) {
+                                            model_mod.syncArr(blocks_all_pool);
+                                            qsa_sel_layer_ns += model_mod.monoNs() - t_qs0_p;
+                                        }
+                                        if (!g_qsa_score_pooled_logged.swap(true, .monotonic)) {
+                                            log.info("[qwen4_hint8] engaged Wave 28B single-dispatch pooled QSA scorer K43 + batch-256 select (lanes={d}, sparse={d}, m_tot={d})\n", .{
+                                                n_lanes, n_pool_sp, m_c,
+                                            });
+                                        }
                                     }
                                 }
-                                var qsa_bar: attn.QsaPoolBarrierOut = .{};
-                                defer qsa_bar.deinit();
-                                var idx_k_norm_use: Array = aw.idx_k_norm;
-                                var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
-                                if (m.trunk_kv_pool.qsa_dirty) {
-                                    if (attn.kvPoolAsyncDepsEnabled()) {
-                                        if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
-                                            qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
-                                            idx_k_norm_use = qsa_bar.knorm_out;
-                                            if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                                if (!used_pooled_score) {
+                                    var any_pool_htail = false;
+                                    for (0..n_lanes) |k_ht| {
+                                        if (pool_is_sp[k_ht] and @rem(kv_pool_hist_i32[k_ht], ratio) > 0) {
+                                            any_pool_htail = true;
+                                            break;
+                                        }
+                                    }
+                                    var qsa_bar: attn.QsaPoolBarrierOut = .{};
+                                    defer qsa_bar.deinit();
+                                    var idx_k_norm_use: Array = aw.idx_k_norm;
+                                    var raw_tail_pool_use: Array = m.trunk_kv_pool.raw_tail_pool[qi];
+                                    if (m.trunk_kv_pool.qsa_dirty) {
+                                        if (attn.kvPoolAsyncDepsEnabled()) {
+                                            if (m.trunk_kv_pool.qsa_dep[qi].ctx != null and mlx.streamIsGpu(s)) {
+                                                qsa_bar = try m.trunk_kv_pool.qsaPoolDepBarrier(qi, aw.idx_k_norm, any_pool_htail, s);
+                                                idx_k_norm_use = qsa_bar.knorm_out;
+                                                if (any_pool_htail) raw_tail_pool_use = qsa_bar.raw_tail_out;
+                                            } else {
+                                                try m.trunk_kv_pool.syncQsaDeps();
+                                            }
                                         } else {
                                             try m.trunk_kv_pool.syncQsaDeps();
                                         }
-                                    } else {
-                                        try m.trunk_kv_pool.syncQsaDeps();
                                     }
-                                }
-                                var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
-                                defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
-                                var tl_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
-                                defer for (0..n_lanes) |k| cmm.freeArr(&tl_sl[k]);
-                                const sc_lanes_p = try m.allocator.alloc(tnx.qsa.QsaScoreBatchLane, n_lanes);
-                                defer m.allocator.free(sc_lanes_p);
-                                const sel_lanes_p = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
-                                defer m.allocator.free(sel_lanes_p);
-                                const st3_p = [_]c_int{ 1, 1, 1 };
+                                    var pv_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
+                                    defer for (0..n_lanes) |k| cmm.freeArr(&pv_sl[k]);
+                                    var tl_sl: [max_group_lanes]Array = @splat(.{ .ctx = null });
+                                    defer for (0..n_lanes) |k| cmm.freeArr(&tl_sl[k]);
+                                    const sc_lanes_p = try m.allocator.alloc(tnx.qsa.QsaScoreBatchLane, n_lanes);
+                                    defer m.allocator.free(sc_lanes_p);
+                                    const sel_lanes_p = try m.allocator.alloc(tnx.qsa.QsaSelectBatchLane, n_lanes);
+                                    defer m.allocator.free(sel_lanes_p);
+                                    const st3_p = [_]c_int{ 1, 1, 1 };
 
-                                for (0..n_lanes) |k| {
-                                    const h_k = kv_pool_hist_i32[k];
-                                    if (pool_is_sp[k]) {
-                                        const r_k: c_int = kv_pool_rows_i32[k];
-                                        const nb_h = @divTrunc(h_k, ratio);
-                                        const n_ht = @rem(h_k, ratio);
-                                        const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
-                                        pv_sl[k] = mlx.mlx_array_new();
-                                        try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3_p, 3, s));
-                                        if (n_ht > 0) {
-                                            tl_sl[k] = mlx.mlx_array_new();
-                                            try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3_p, 3, s));
-                                        }
-                                        var g_opt: ?Array = null;
-                                        var v_opt: ?Array = null;
-                                        if (n_ex > 0) {
-                                            if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
-                                                g_opt = fork_qsa_gids_lanes[k];
-                                                v_opt = fork_qsa_vflags_lanes[k];
-                                            } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
-                                                g_opt = qsa_caches[k].lin_gv.g_arr;
-                                                v_opt = qsa_caches[k].lin_gv.v_arr;
-                                            } else {
-                                                const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
-                                                const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
-                                                qsa_caches[k].lin_gv.deinit();
-                                                qsa_caches[k].lin_htail = n_ht;
-                                                qsa_caches[k].lin_n_extra = n_ex;
-                                                qsa_caches[k].lin_gv = ent;
-                                                g_opt = ent.g_arr;
-                                                v_opt = ent.v_arr;
+                                    for (0..n_lanes) |k| {
+                                        const h_k = kv_pool_hist_i32[k];
+                                        if (pool_is_sp[k]) {
+                                            const r_k: c_int = kv_pool_rows_i32[k];
+                                            const nb_h = @divTrunc(h_k, ratio);
+                                            const n_ht = @rem(h_k, ratio);
+                                            const n_ex = @divTrunc(n_ht + trees[k].max_depth + 1, ratio);
+                                            pv_sl[k] = mlx.mlx_array_new();
+                                            try mlx.check(mlx.mlx_slice(&pv_sl[k], m.trunk_kv_pool.pooled_k_pool[qi], &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, nb_h, 128 }, 3, &st3_p, 3, s));
+                                            if (n_ht > 0) {
+                                                tl_sl[k] = mlx.mlx_array_new();
+                                                try mlx.check(mlx.mlx_slice(&tl_sl[k], raw_tail_pool_use, &[_]c_int{ r_k, 0, 0 }, 3, &[_]c_int{ r_k + 1, n_ht, 128 }, 3, &st3_p, 3, s));
                                             }
+                                            var g_opt: ?Array = null;
+                                            var v_opt: ?Array = null;
+                                            if (n_ex > 0) {
+                                                if (fork_opt != null and fork_qsa_gids_lanes[k].ctx != null and fork_qsa_vflags_lanes[k].ctx != null) {
+                                                    g_opt = fork_qsa_gids_lanes[k];
+                                                    v_opt = fork_qsa_vflags_lanes[k];
+                                                } else if (qsa_caches[k].lin_gv.g_arr.ctx != null and qsa_caches[k].lin_htail == n_ht and qsa_caches[k].lin_n_extra == n_ex) {
+                                                    g_opt = qsa_caches[k].lin_gv.g_arr;
+                                                    v_opt = qsa_caches[k].lin_gv.v_arr;
+                                                } else {
+                                                    const maxd_stride: usize = @intCast(trees[k].max_depth + 1);
+                                                    const ent = try getLinearQsaGv(trees[k].len, @intCast(n_ht), n_ex, trees[k].depths[0..trees[k].len], lin_arrs_k[k].paths_host[0 .. trees[k].len * maxd_stride], maxd_stride);
+                                                    qsa_caches[k].lin_gv.deinit();
+                                                    qsa_caches[k].lin_htail = n_ht;
+                                                    qsa_caches[k].lin_n_extra = n_ex;
+                                                    qsa_caches[k].lin_gv = ent;
+                                                    g_opt = ent.g_arr;
+                                                    v_opt = ent.v_arr;
+                                                }
+                                            }
+                                            sc_lanes_p[k] = .{
+                                                .row_off = row_off[k],
+                                                .n_q = row_len[k],
+                                                .pooled_k = pv_sl[k],
+                                                .tail_opt = if (n_ht > 0) tl_sl[k] else null,
+                                                .gather_ids = g_opt,
+                                                .vis_flags = v_opt,
+                                                .nb_hist = nb_h,
+                                                .n_extra = n_ex,
+                                                .n_htail = n_ht,
+                                                .abs_blk0 = nb_h * ratio,
+                                            };
+                                            sel_lanes_p[k] = .{
+                                                .row_off = row_off[k],
+                                                .n_q = row_len[k],
+                                                .nb = nb_h + n_ex,
+                                                .offset = (nb_h + n_ex) * ratio,
+                                            };
+                                            const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
+                                            const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
+                                            pooled_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .q_len = row_len[k],
+                                                .p0 = h_k,
+                                                .kb = @min(nb_h + n_ex, block_topk),
+                                                .nb_blk_limit = nb_lim,
+                                                .tree_mode = true,
+                                            };
+                                        } else {
+                                            sc_lanes_p[k] = undefined;
+                                            sel_lanes_p[k] = undefined;
+                                            pooled_lanes[k] = .{
+                                                .row_off = row_off[k],
+                                                .q_len = row_len[k],
+                                                .p0 = h_k,
+                                                .kb = 0,
+                                                .nb_blk_limit = 0,
+                                                .tree_mode = true,
+                                            };
                                         }
-                                        sc_lanes_p[k] = .{
-                                            .row_off = row_off[k],
-                                            .n_q = row_len[k],
-                                            .pooled_k = pv_sl[k],
-                                            .tail_opt = if (n_ht > 0) tl_sl[k] else null,
-                                            .gather_ids = g_opt,
-                                            .vis_flags = v_opt,
-                                            .nb_hist = nb_h,
-                                            .n_extra = n_ex,
-                                            .n_htail = n_ht,
-                                            .abs_blk0 = nb_h * ratio,
-                                        };
-                                        sel_lanes_p[k] = .{
-                                            .row_off = row_off[k],
-                                            .n_q = row_len[k],
-                                            .nb = nb_h + n_ex,
-                                            .offset = (nb_h + n_ex) * ratio,
-                                        };
-                                        const nb_tot = @divTrunc(h_k + trees[k].max_depth + 1, ratio);
-                                        const nb_lim: c_int = if (nb_tot > nb_h) nb_tot else 0;
-                                        pooled_lanes[k] = .{
-                                            .row_off = row_off[k],
-                                            .q_len = row_len[k],
-                                            .p0 = h_k,
-                                            .kb = @min(nb_h + n_ex, block_topk),
-                                            .nb_blk_limit = nb_lim,
-                                            .tree_mode = true,
-                                        };
-                                    } else {
-                                        sc_lanes_p[k] = undefined;
-                                        sel_lanes_p[k] = undefined;
-                                        pooled_lanes[k] = .{
-                                            .row_off = row_off[k],
-                                            .q_len = row_len[k],
-                                            .p0 = h_k,
-                                            .kb = 0,
-                                            .nb_blk_limit = 0,
-                                            .tree_mode = true,
-                                        };
                                     }
-                                }
-                                const t_qs0 = if (do_rl) model_mod.monoNs() else 0;
-                                blocks_all_pool = if (n_pool_sp == n_lanes)
-                                    try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
-                                else
-                                    try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
-                                if (do_rl) {
-                                    model_mod.syncArr(blocks_all_pool);
-                                    qsa_sel_layer_ns += model_mod.monoNs() - t_qs0;
+                                    const t_qs0 = if (do_rl) model_mod.monoNs() else 0;
+                                    blocks_all_pool = if (n_pool_sp == n_lanes)
+                                        try attn.qsaScoreAndSelectBatchChunked(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s)
+                                    else
+                                        try attn.qsaScoreAndSelectMixedBatch(prep_bat.q_idx, prep_bat.k_raw, idx_k_norm_use, sc_lanes_p[0..n_lanes], sel_lanes_p[0..n_lanes], pool_is_sp[0..n_lanes], row_off[0..n_lanes], row_len[0..n_lanes], ratio, block_topk, rope_dims, c.rope_theta, c.rms_norm_eps, m_c, s);
+                                    if (do_rl) {
+                                        model_mod.syncArr(blocks_all_pool);
+                                        qsa_sel_layer_ns += model_mod.monoNs() - t_qs0;
+                                    }
                                 }
                             } else {
                                 for (0..n_lanes) |k| {

@@ -34544,3 +34544,278 @@ test "gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn de
     }
     std.debug.print("gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn dep + PG) -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 28 SumTopK V4 0-ULP parity" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    try tnx.hint8_moe_fused.runWave28SumTopKV4Parity(s);
+}
+
+test "gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    try tnx.qsa.runWave28QsaScorePooledParity(s);
+
+    // End-to-end parity of `attn.qsaScoreAndSelectPooledBatch` vs `attn.qsaScoreAndSelectBatchChunked`
+    // (all-sparse, B=24 crossing 16-lane chunk boundary) and `attn.qsaScoreAndSelectMixedBatch`
+    // (interleaved dense+sparse, B=24) with permuted `slot_rows` and `dep_in`.
+    const ratio: c_int = 4;
+    const rope_dims: c_int = 64;
+    const rope_theta: f32 = 1_000_000.0;
+    const eps: f32 = 1e-6;
+    const block_topk: c_int = 64;
+    const pool_cap: c_int = 32;
+    const nb_cap: c_int = 128;
+    const tail_cap: c_int = 3;
+    const n_lanes: usize = 24;
+    const st3 = [_]c_int{ 1, 1, 1 };
+
+    const pooled_k_pool = try makeRandBf16(0x28C1_0001, &[_]c_int{ pool_cap, nb_cap, 128 }, 0.5, s);
+    defer _ = mlx.mlx_array_free(pooled_k_pool);
+    const raw_tail_pool = try makeRandBf16(0x28C1_0002, &[_]c_int{ pool_cap, tail_cap, 128 }, 0.5, s);
+    defer _ = mlx.mlx_array_free(raw_tail_pool);
+    const idx_k_norm = try makeRandBf16(0x28C1_0003, &[_]c_int{128}, 0.5, s);
+    defer _ = mlx.mlx_array_free(idx_k_norm);
+    const dep_val = [_]i32{11};
+    const dep_arr = mlx.mlx_array_new_data(&dep_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dep_arr);
+
+    var row_offs: [n_lanes]c_int = undefined;
+    var row_lens: [n_lanes]c_int = undefined;
+    var slot_rows: [n_lanes]i32 = undefined;
+    var nb_hs: [n_lanes]c_int = undefined;
+    var n_htails: [n_lanes]c_int = undefined;
+    var n_extras: [n_lanes]c_int = undefined;
+    var m_tot: c_int = 0;
+    for (0..n_lanes) |k| {
+        row_lens[k] = @intCast((k % 5) + 1);
+        row_offs[k] = m_tot;
+        m_tot += row_lens[k];
+        slot_rows[k] = @intCast((k * 5 + 3) % @as(usize, @intCast(pool_cap)));
+        const h_k: c_int = 80 * ratio + @as(c_int, @intCast((k * 11) % 120));
+        nb_hs[k] = @divTrunc(h_k, ratio);
+        n_htails[k] = @rem(h_k, ratio);
+        n_extras[k] = @divTrunc(n_htails[k] + row_lens[k], ratio);
+    }
+
+    const q_idx = try makeRandBf16(0x28C2_0001, &[_]c_int{ 1, 4, m_tot, 128 }, 0.5, s);
+    defer _ = mlx.mlx_array_free(q_idx);
+    const k_raw = try makeRandBf16(0x28C2_0002, &[_]c_int{ 1, m_tot, 128 }, 0.5, s);
+    defer _ = mlx.mlx_array_free(k_raw);
+    const slot_rows_arr = mlx.mlx_array_new_data(&slot_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(slot_rows_arr);
+
+    var pv_sl: [n_lanes]mlx.mlx_array = @splat(.{ .ctx = null });
+    var tl_sl: [n_lanes]?mlx.mlx_array = @splat(null);
+    var gids: [n_lanes]?mlx.mlx_array = @splat(null);
+    var vflags: [n_lanes]?mlx.mlx_array = @splat(null);
+    defer for (0..n_lanes) |k| {
+        cmm.freeArr(&pv_sl[k]);
+        if (tl_sl[k]) |a| _ = mlx.mlx_array_free(a);
+        if (gids[k]) |a| _ = mlx.mlx_array_free(a);
+        if (vflags[k]) |a| _ = mlx.mlx_array_free(a);
+    };
+
+    var p_lanes: [n_lanes]tnx.qsa.QsaScorePooledLane = undefined;
+    var b_lanes: [n_lanes]tnx.qsa.QsaScoreBatchLane = undefined;
+    var sel_lanes: [n_lanes]tnx.qsa.QsaSelectBatchLane = undefined;
+    for (0..n_lanes) |k| {
+        const sr_k: c_int = slot_rows[k];
+        pv_sl[k] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&pv_sl[k], pooled_k_pool, &[_]c_int{ sr_k, 0, 0 }, 3, &[_]c_int{ sr_k + 1, nb_hs[k], 128 }, 3, &st3, 3, s));
+        if (n_htails[k] > 0) {
+            var t_arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(t_arr);
+            try mlx.check(mlx.mlx_slice(&t_arr, raw_tail_pool, &[_]c_int{ sr_k, 0, 0 }, 3, &[_]c_int{ sr_k + 1, n_htails[k], 128 }, 3, &st3, 3, s));
+            tl_sl[k] = t_arr;
+        }
+        if (n_extras[k] > 0) {
+            var gb: [8 * 16 * 4]i32 = @splat(0);
+            var vb: [8 * 16]i32 = @splat(0);
+            for (0..@intCast(n_extras[k])) |bi| {
+                for (0..@intCast(row_lens[k])) |r| {
+                    const vi = bi * @as(usize, @intCast(row_lens[k])) + r;
+                    vb[vi] = if ((n_htails[k] + @as(c_int, @intCast(r)) + 1) >= @as(c_int, @intCast((bi + 1) * 4))) 1 else 0;
+                    for (0..4) |j| {
+                        gb[vi * 4 + j] = @min(@as(c_int, @intCast(bi * 4 + j)), n_htails[k] + @as(c_int, @intCast(r)));
+                    }
+                }
+            }
+            gids[k] = mlx.mlx_array_new_data(&gb, &[_]c_int{n_extras[k] * row_lens[k] * 4}, 1, .int32);
+            vflags[k] = mlx.mlx_array_new_data(&vb, &[_]c_int{n_extras[k] * row_lens[k]}, 1, .int32);
+        }
+        p_lanes[k] = .{
+            .row_off = row_offs[k],
+            .n_q = row_lens[k],
+            .gather_ids = gids[k],
+            .vis_flags = vflags[k],
+            .nb_hist = nb_hs[k],
+            .n_extra = n_extras[k],
+            .n_htail = n_htails[k],
+            .abs_blk0 = nb_hs[k] * ratio,
+        };
+        b_lanes[k] = .{
+            .row_off = row_offs[k],
+            .n_q = row_lens[k],
+            .pooled_k = pv_sl[k],
+            .tail_opt = tl_sl[k],
+            .gather_ids = gids[k],
+            .vis_flags = vflags[k],
+            .nb_hist = nb_hs[k],
+            .n_extra = n_extras[k],
+            .n_htail = n_htails[k],
+            .abs_blk0 = nb_hs[k] * ratio,
+        };
+        sel_lanes[k] = .{
+            .row_off = row_offs[k],
+            .n_q = row_lens[k],
+            .nb = nb_hs[k] + n_extras[k],
+            .offset = (nb_hs[k] + n_extras[k]) * ratio,
+        };
+    }
+
+    // 1. All-sparse (B = 24) exact block-ID parity vs chunked path.
+    const all_sp: [n_lanes]bool = @splat(true);
+    const blk_pool_all = (try attn.qsaScoreAndSelectPooledBatch(
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_arr,
+        slot_rows[0..n_lanes],
+        dep_arr,
+        p_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        all_sp[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    )) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(blk_pool_all);
+    const blk_ref_all = try attn.qsaScoreAndSelectBatchChunked(
+        q_idx,
+        k_raw,
+        idx_k_norm,
+        b_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(blk_ref_all);
+    try evalAllVec(&[_]mlx.mlx_array{ blk_pool_all, blk_ref_all });
+    try testing.expectEqualSlices(c_int, mlx.getShape(blk_ref_all), mlx.getShape(blk_pool_all));
+    const n_el_all = mlx.mlx_array_size(blk_ref_all);
+    const pa_ptr = mlx.mlx_array_data_int32(blk_pool_all) orelse return error.Unreadable;
+    const ra_ptr = mlx.mlx_array_data_int32(blk_ref_all) orelse return error.Unreadable;
+    try testing.expectEqualSlices(i32, ra_ptr[0..n_el_all], pa_ptr[0..n_el_all]);
+
+    // 2. Interleaved mixed dense+sparse (B = 24, 18 sparse + 6 dense) exact parity on every sparse row.
+    var mix_sp: [n_lanes]bool = undefined;
+    for (0..n_lanes) |k| mix_sp[k] = (k % 4) != 1;
+    const blk_pool_mix = (try attn.qsaScoreAndSelectPooledBatch(
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_arr,
+        slot_rows[0..n_lanes],
+        dep_arr,
+        p_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        mix_sp[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    )) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(blk_pool_mix);
+    const blk_ref_mix = try attn.qsaScoreAndSelectMixedBatch(
+        q_idx,
+        k_raw,
+        idx_k_norm,
+        b_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        mix_sp[0..n_lanes],
+        row_offs[0..n_lanes],
+        row_lens[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(blk_ref_mix);
+    try evalAllVec(&[_]mlx.mlx_array{ blk_pool_mix, blk_ref_mix });
+    try testing.expectEqualSlices(c_int, mlx.getShape(blk_ref_mix), mlx.getShape(blk_pool_mix));
+    const kb_mix: usize = @intCast(mlx.getShape(blk_ref_mix)[2]);
+    const pm_ptr = mlx.mlx_array_data_int32(blk_pool_mix) orelse return error.Unreadable;
+    const rm_ptr = mlx.mlx_array_data_int32(blk_ref_mix) orelse return error.Unreadable;
+    for (0..n_lanes) |k| {
+        if (!mix_sp[k]) continue;
+        const r0: usize = @intCast(row_offs[k]);
+        const rl: usize = @intCast(row_lens[k]);
+        try testing.expectEqualSlices(i32, rm_ptr[r0 * kb_mix .. (r0 + rl) * kb_mix], pm_ptr[r0 * kb_mix .. (r0 + rl) * kb_mix]);
+    }
+
+    // 3. Fallback boundary checks return null cleanly (zero sparse lanes / out-of-bounds nb_hist).
+    const no_sp: [n_lanes]bool = @splat(false);
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try attn.qsaScoreAndSelectPooledBatch(
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_arr,
+        slot_rows[0..n_lanes],
+        dep_arr,
+        p_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        no_sp[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    ));
+    var bad_lanes = p_lanes;
+    bad_lanes[0].nb_hist = nb_cap + 1;
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try attn.qsaScoreAndSelectPooledBatch(
+        q_idx,
+        k_raw,
+        pooled_k_pool,
+        raw_tail_pool,
+        idx_k_norm,
+        slot_rows_arr,
+        slot_rows[0..n_lanes],
+        dep_arr,
+        bad_lanes[0..n_lanes],
+        sel_lanes[0..n_lanes],
+        all_sp[0..n_lanes],
+        ratio,
+        block_topk,
+        rope_dims,
+        rope_theta,
+        eps,
+        m_tot,
+        s,
+    ));
+    std.debug.print("gpu-q4h8: Wave 28 Pooled QSA K43 0-ULP parity (all-sparse + mixed + fallback) -> PASS\n", .{});
+}
