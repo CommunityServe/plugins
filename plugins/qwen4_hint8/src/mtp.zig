@@ -7816,12 +7816,32 @@ fn tryTrunkVerifyForwardPrecompiled(
             n_in += 1;
         }
 
+        ensureInputsScheduled(inputs[0..n_in]);
+
+        // Fold non-unit-dim input strides (e.g. transposed SDPA vs contiguous QSA `cur_attn_out`)
+        // into `flags_a` bits 21..28 so layout switches cache cleanly without stride mismatches.
+        var stride_hash: u32 = 2166136261;
+        for (inputs[0..n_in]) |in_a| {
+            if (in_a.ctx == null) continue;
+            const nd_in = mlx.mlx_array_ndim(in_a);
+            const sh_in = mlx.getShape(in_a);
+            const st_in = mlx.mlx_array_strides(in_a);
+            for (0..nd_in) |di| {
+                if (sh_in[di] > 1) {
+                    const s_u64: u64 = @bitCast(@as(i64, @intCast(st_in[di])));
+                    stride_hash ^= @truncate(s_u64 ^ (s_u64 >> 32));
+                    stride_hash *%= 16777619;
+                }
+            }
+        }
+
         var flags_a = base_flags_a;
         if (seg_has_ple) flags_a |= (1 << 16);
         if (has_prev_ple) flags_a |= (1 << 17);
         if (is_final and greedy_only) flags_a |= (1 << 18);
         if (has_sm) flags_a |= (1 << 19);
         if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
+        flags_a |= ((stride_hash & 0xFF) << 21);
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
         const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;

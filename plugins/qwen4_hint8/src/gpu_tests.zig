@@ -32938,9 +32938,17 @@ test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
 
     const copyFresh = struct {
         fn run(src: mlx.mlx_array, s_gpu: mlx.mlx_stream) !mlx.mlx_array {
+            // Note: `mlx_copy` on contiguous tensors can share the underlying MTL::Buffer;
+            // multiplying by typed scalar 1.0 guarantees a fresh, unaliased GPU allocation
+            // while preserving all finite bits (including -0.0) 0-ULP identically.
+            const one_f32 = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(one_f32);
+            var one_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(one_dt);
+            try mlx.check(mlx.mlx_astype(&one_dt, one_f32, mlx.mlx_array_dtype(src), s_gpu));
             var dst = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(dst);
-            try mlx.check(mlx.mlx_copy(&dst, src, s_gpu));
+            try mlx.check(mlx.mlx_multiply(&dst, src, one_dt, s_gpu));
             try evalSync(dst);
             return dst;
         }
