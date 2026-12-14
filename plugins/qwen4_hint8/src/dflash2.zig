@@ -100,6 +100,7 @@ var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(de
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
 var g_overlap_1chain_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_overlap_short_ctx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_splash_budget_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
 var g_splash_budget_logged: std.atomic.Value(bool) = .init(false);
 var g_splash_fork_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
@@ -987,6 +988,18 @@ pub fn overlap1ChainEnabled() bool {
 
 pub fn setOverlap1ChainOverrideForTest(mode: u8) u8 {
     return g_overlap_1chain_flag.swap(mode, .monotonic);
+}
+
+/// Opt-in 0-ULP short-context overlap (`MLX_SERVE_QWEN4_DFLASH2_OVERLAP_SHORT_CTX=1`, default OFF):
+/// allows `draft_overlap` to engage when `0 < ctx_len < sliding_window` (and across the `sliding_window`
+/// boundary) with pre-sized ring headroom and strict `(splits, kps)` invariance guarding 0-ULP parity
+/// with serial `B=1` decode.
+pub fn overlapShortCtxEnabled() bool {
+    return envBoolFlag(&g_overlap_short_ctx_flag, "MLX_SERVE_QWEN4_DFLASH2_OVERLAP_SHORT_CTX", false);
+}
+
+pub fn setOverlapShortCtxOverrideForTest(mode: u8) u8 {
+    return g_overlap_short_ctx_flag.swap(mode, .monotonic);
 }
 
 /// Test seam: the cached `layerShift()` (127 = read the environment again).
@@ -2069,8 +2082,11 @@ pub const Dflash2State = struct {
         const drop = total_len -| win;
         const target_len = @min(win, total_len);
         // A full window grows to `capLimit()`: the window itself, or the window plus the overlap's padded-write gap.
+        // When short-context overlap is enabled, reserve `overlap_pad_rows` headroom past `target_len` (capped at
+        // `cap_lim`) so `self.cap >= self.ctx_len + p_rows` holds immediately from round 1 on short prompts.
         const cap_lim = self.capLimit();
-        const want_cap = if (target_len >= win) cap_lim else target_len;
+        const short_pad: usize = if (overlapEnabled() and overlapShortCtxEnabled()) overlap_pad_rows else 0;
+        const want_cap = if (target_len >= win) cap_lim else @min(cap_lim, target_len + short_pad);
         if (self.cap < want_cap) {
             var grown: usize = if (self.cap == 0) 256 else self.cap;
             while (grown < want_cap and grown < cap_lim) {
@@ -2316,10 +2332,16 @@ pub const Dflash2State = struct {
         self.epoch +%= 1;
     }
 
-    /// Whether a padded write of `p_rows` rows fits the free gap after a full live window without touching a live row.
+    /// Whether a padded write of `p_rows` rows fits the free gap after the live window without touching a live row.
+    /// By default requires a full window (`ctx_len == sliding_window`); when `overlapShortCtxEnabled()` is ON,
+    /// allows any non-empty short context (`0 < ctx_len <= sliding_window`) with `cap >= ctx_len + p_rows`.
     pub fn paddedWriteFits(self: *const Dflash2State, p_rows: usize) bool {
+        const ctx_ok = if (overlapShortCtxEnabled())
+            (self.ctx_len > 0 and self.ctx_len <= self.sliding_window)
+        else
+            (self.ctx_len == self.sliding_window);
         return p_rows >= 1 and p_rows <= overlap_pad_rows and
-            self.ctx_len == self.sliding_window and self.cap >= self.ctx_len + p_rows and
+            ctx_ok and self.cap >= self.ctx_len + p_rows and
             self.layers.len > 0 and self.layers[0].kv_buf.ctx != null;
     }
 
@@ -2461,12 +2483,16 @@ pub const Dflash2State = struct {
         self.epoch +%= 1;
     }
 
-    /// After a padded write: `n_real` of its rows are this round's accepted rows. The window stays full, so the
-    /// `n_real` oldest rows leave it.
+    /// After a padded write: `n_real` of its rows are this round's accepted rows. Advances `ctx_len` up to
+    /// `sliding_window`, dropping any overflow rows from the oldest end of the ring.
     pub fn advancePadded(self: *Dflash2State, n_real: usize) void {
-        std.debug.assert(self.ctx_len == self.sliding_window and n_real >= 1 and n_real <= overlap_pad_rows);
-        self.head = (self.head + n_real) % self.cap;
-        self.base_pos += n_real;
+        std.debug.assert(self.ctx_len > 0 and self.ctx_len <= self.sliding_window and
+            n_real >= 1 and n_real <= overlap_pad_rows and self.cap >= self.ctx_len + n_real);
+        const total = self.ctx_len + n_real;
+        const drop = total -| self.sliding_window;
+        self.head = (self.head + drop) % self.cap;
+        self.ctx_len = @min(self.sliding_window, total);
+        self.base_pos += drop;
         self.pool_gen +%= 1;
         self.epoch +%= 1;
     }
@@ -4996,6 +5022,60 @@ pub const Dflash2State = struct {
         const eff = self.ctx_len - skip;
         const sk = computeSplitsAndKps(@as(c_int, @intCast(eff)) + @as(c_int, @intCast(q_len)), @intCast(w.config.num_key_value_heads), attnSplitsCfg());
         return .{ .skip = skip, .eff_ctx_len = eff, .kps = sk.kps, .splits = sk.splits };
+    }
+
+    /// Effective context length attended by the next draft round after `n_real` rows are accepted
+    /// (`1 <= n_real <= overlap_pad_rows`), matching the serial path's `skip` and `ctx_len - skip`
+    /// identically for all `cur_ctx_len` in `1..sliding_window` (including crossing `sliding_window`).
+    pub fn nextEffCtxLen(cur_ctx_len: usize, n_real: usize, sliding_window: usize) usize {
+        if (sliding_window <= 1) return 0;
+        const total = cur_ctx_len + n_real;
+        const next_ctx_len = @min(sliding_window, total);
+        const next_skip: usize = if (next_ctx_len >= sliding_window) 1 else 0;
+        return next_ctx_len - next_skip;
+    }
+
+    /// Pure `(splits, kps)` invariance check across all reachable accept counts `L = 1..p_rows`
+    /// for a given `(cur_ctx_len, sliding_window, q_len, hkv, splits_cfg)`.
+    /// Returns the invariant `LazyWindow` if every `L` in `1..p_rows` produces the exact same
+    /// `(splits, kps)`, or `null` if any reachable `L` crosses a `splits` or `kps` boundary.
+    pub fn computeLazyWindowChecked(
+        cur_ctx_len: usize,
+        sliding_window: usize,
+        q_len: u32,
+        p_rows: usize,
+        hkv: u32,
+        splits_cfg: c_int,
+    ) ?LazyWindow {
+        if (cur_ctx_len == 0 or cur_ctx_len > sliding_window or p_rows == 0 or sliding_window <= 1 or hkv == 0) return null;
+        const hkv_c: c_int = @intCast(hkv);
+        const q_c: c_int = @intCast(q_len);
+        const eff1 = nextEffCtxLen(cur_ctx_len, 1, sliding_window);
+        if (eff1 == 0) return null;
+        const sk1 = computeSplitsAndKps(@as(c_int, @intCast(eff1)) + q_c, hkv_c, splits_cfg);
+        if (p_rows > 1) {
+            for (2..p_rows + 1) |l| {
+                const eff_l = nextEffCtxLen(cur_ctx_len, l, sliding_window);
+                if (eff_l == 0) return null;
+                const sk_l = computeSplitsAndKps(@as(c_int, @intCast(eff_l)) + q_c, hkv_c, splits_cfg);
+                if (sk_l.splits != sk1.splits or sk_l.kps != sk1.kps) return null;
+            }
+        }
+        const next_ctx_1 = @min(sliding_window, cur_ctx_len + 1);
+        const skip1: usize = if (next_ctx_1 >= sliding_window) 1 else 0;
+        return .{ .skip = skip1, .eff_ctx_len = eff1, .kps = sk1.kps, .splits = sk1.splits };
+    }
+
+    /// Next-round `LazyWindow` verified to have identical `(splits, kps)` across all reachable `L = 1..p_rows`.
+    pub fn lazyWindowChecked(self: *const Dflash2State, w: *const Dflash2Weights, q_len: u32, p_rows: usize) ?LazyWindow {
+        return computeLazyWindowChecked(
+            self.ctx_len,
+            @as(usize, w.config.sliding_window),
+            q_len,
+            p_rows,
+            w.config.num_key_value_heads,
+            attnSplitsCfg(),
+        );
     }
 
     fn applyConvPrepBatch(
@@ -16302,6 +16382,188 @@ test "qwen4_hint8: dflash2 overlap is on by default and MLX_SERVE_QWEN4_DFLASH2_
         var st: Dflash2State = undefined;
         st.sliding_window = 2048;
         try testing.expectEqual(@as(usize, 2048) + (if (c.on) overlap_pad_rows else 0), st.capLimit());
+    }
+}
+
+test "qwen4_hint8: dflash2 overlap short-context env, ring headroom, paddedWriteFits, advancePadded, and splits guard" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const name = "MLX_SERVE_QWEN4_DFLASH2_OVERLAP_SHORT_CTX";
+    const prev_ov = setOverlapOverrideForTest(2);
+    defer _ = setOverlapOverrideForTest(prev_ov);
+    const prev_sc = setOverlapShortCtxOverrideForTest(0);
+    defer _ = setOverlapShortCtxOverrideForTest(prev_sc);
+    const prev_env: ?[:0]u8 = if (std.c.getenv(name)) |raw| try testing.allocator.dupeSentinel(u8, std.mem.span(raw), 0) else null;
+    defer {
+        if (prev_env) |v| {
+            _ = env.setenv(name, v.ptr, 1);
+            testing.allocator.free(v);
+        } else _ = env.unsetenv(name);
+    }
+
+    // 1. Env parsing (default OFF).
+    const env_cases = [_]struct { val: ?[*:0]const u8, on: bool }{
+        .{ .val = null, .on = false },
+        .{ .val = "", .on = false },
+        .{ .val = "0", .on = false },
+        .{ .val = "false", .on = false },
+        .{ .val = "1", .on = true },
+        .{ .val = "true", .on = true },
+    };
+    for (env_cases) |ec| {
+        if (ec.val) |v| _ = env.setenv(name, v, 1) else _ = env.unsetenv(name);
+        _ = setOverlapShortCtxOverrideForTest(0);
+        try testing.expectEqual(ec.on, overlapShortCtxEnabled());
+    }
+
+    var dummy_marker: u8 = 0;
+    var dummy_layers = [_]LayerKv{.{ .kv_buf = .{ .ctx = @ptrCast(&dummy_marker) } }};
+
+    // 2. Ring headroom in computeAppendRingGeom: OFF vs ON.
+    _ = setOverlapShortCtxOverrideForTest(1); // OFF
+    {
+        var st: Dflash2State = .{
+            .allocator = testing.allocator,
+            .layers = &dummy_layers,
+            .sliding_window = 2048,
+        };
+        const g256 = st.computeAppendRingGeom(256, 0);
+        try testing.expectEqual(@as(usize, 256), g256.next_cap);
+        try testing.expectEqual(@as(usize, 256), g256.next_len);
+        st.cap = g256.next_cap;
+        st.ctx_len = g256.next_len;
+        // OFF: short-ctx paddedWriteFits must stay false even if cap had room.
+        st.cap = 512;
+        try testing.expect(!st.paddedWriteFits(8));
+    }
+
+    _ = setOverlapShortCtxOverrideForTest(2); // ON
+    {
+        var st: Dflash2State = .{
+            .allocator = testing.allocator,
+            .layers = &dummy_layers,
+            .sliding_window = 2048,
+        };
+        // Short prompt 10t -> cap=256 (headroom=246 >= 32).
+        const g10 = st.computeAppendRingGeom(10, 0);
+        try testing.expectEqual(@as(usize, 256), g10.next_cap);
+        try testing.expect(g10.next_cap >= g10.next_len + overlap_pad_rows);
+
+        // Website 256t -> want_cap=288 -> cap=512 (headroom=256 >= 32, fits from round 1!).
+        const g256 = st.computeAppendRingGeom(256, 0);
+        try testing.expectEqual(@as(usize, 512), g256.next_cap);
+        try testing.expect(g256.next_cap >= g256.next_len + overlap_pad_rows);
+
+        // Near 2048 boundary (2044t) -> cap=2080 (capLimit, headroom=36 >= 32).
+        const g2044 = st.computeAppendRingGeom(2044, 0);
+        try testing.expectEqual(@as(usize, 2080), g2044.next_cap);
+        try testing.expect(g2044.next_cap >= g2044.next_len + overlap_pad_rows);
+
+        // Growth right after short-ctx exhausts cap=512 at ctx_len=509: 1 serial append grows immediately to 1024.
+        st.cap = 512;
+        st.ctx_len = 509;
+        try testing.expect(!st.paddedWriteFits(8));
+        const g_grow = st.computeAppendRingGeom(4, 509);
+        try testing.expect(g_grow.need_realloc);
+        try testing.expectEqual(@as(usize, 1024), g_grow.next_cap);
+        try testing.expectEqual(@as(usize, 513), g_grow.next_len);
+
+        // paddedWriteFits when ON: requires ctx_len > 0 and cap >= ctx_len + p_rows.
+        st.ctx_len = 0;
+        st.cap = 256;
+        try testing.expect(!st.paddedWriteFits(8));
+        st.ctx_len = 10;
+        try testing.expect(st.paddedWriteFits(8));
+        st.ctx_len = 250;
+        st.cap = 512;
+        try testing.expect(st.paddedWriteFits(8));
+        st.ctx_len = 2044;
+        st.cap = 2080;
+        try testing.expect(st.paddedWriteFits(8));
+        st.ctx_len = 2048;
+        try testing.expect(st.paddedWriteFits(8));
+    }
+
+    // 3. advancePadded matches serial computeAppendRingGeom across ctx_len = 10, 250, 2044 -> 2050, and 2048.
+    const adv_cases = [_]struct { ctx_len: usize, cap: usize, head: usize, base_pos: usize }{
+        .{ .ctx_len = 10, .cap = 256, .head = 0, .base_pos = 0 },
+        .{ .ctx_len = 10, .cap = 256, .head = 250, .base_pos = 100 },
+        .{ .ctx_len = 250, .cap = 512, .head = 0, .base_pos = 0 },
+        .{ .ctx_len = 250, .cap = 512, .head = 500, .base_pos = 0 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 0, .base_pos = 0 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 2070, .base_pos = 0 },
+        .{ .ctx_len = 2048, .cap = 2080, .head = 0, .base_pos = 512 },
+        .{ .ctx_len = 2048, .cap = 2080, .head = 2075, .base_pos = 512 },
+    };
+    for (adv_cases) |ac| {
+        for (1..9) |l| {
+            var padded_st: Dflash2State = .{
+                .allocator = testing.allocator,
+                .layers = &dummy_layers,
+                .ctx_len = ac.ctx_len,
+                .head = ac.head,
+                .cap = ac.cap,
+                .base_pos = ac.base_pos,
+                .sliding_window = 2048,
+            };
+            const serial_g = padded_st.computeAppendRingGeom(l, padded_st.absLen());
+            try testing.expect(!serial_g.need_realloc);
+            try testing.expect(padded_st.paddedWriteFits(8));
+            const padded_write_start = (padded_st.head + padded_st.ctx_len) % padded_st.cap;
+            const serial_write_start = (ac.head + ac.ctx_len) % ac.cap;
+            try testing.expectEqual(serial_write_start, padded_write_start);
+
+            padded_st.advancePadded(l);
+            try testing.expectEqual(serial_g.next_head, padded_st.head);
+            try testing.expectEqual(serial_g.next_len, padded_st.ctx_len);
+            try testing.expectEqual(serial_g.next_base_pos, padded_st.base_pos);
+            try testing.expectEqual(ac.base_pos + ac.ctx_len + l, padded_st.absLen());
+        }
+    }
+
+    // 4. splits/kps invariance guard (`computeLazyWindowChecked`) for Qwen4 drafter (win=2048, q_len=8, hkv=2, auto splits).
+    {
+        // ctx_len = 10, p_rows = 8: eff=11..18, total_keys=19..26 -> splits=1, kps=32 (invariant!).
+        const w10 = Dflash2State.computeLazyWindowChecked(10, 2048, 8, 8, 2, 0);
+        try testing.expect(w10 != null);
+        try testing.expectEqual(@as(usize, 0), w10.?.skip);
+        try testing.expectEqual(@as(usize, 11), w10.?.eff_ctx_len);
+        try testing.expectEqual(@as(c_int, 1), w10.?.splits);
+        try testing.expectEqual(@as(c_int, 32), w10.?.kps);
+
+        // ctx_len = 256, p_rows = 8: eff=257..264, total_keys=265..272 -> splits=9, kps=32 (invariant!).
+        const w256 = Dflash2State.computeLazyWindowChecked(256, 2048, 8, 8, 2, 0);
+        try testing.expect(w256 != null);
+        try testing.expectEqual(@as(c_int, 9), w256.?.splits);
+        try testing.expectEqual(@as(c_int, 32), w256.?.kps);
+
+        // ctx_len = 275, p_rows = 8: eff=276..283, total_keys=284..291 straddles 288->289 (splits 9->10): MUST reject!
+        try testing.expect(Dflash2State.computeLazyWindowChecked(275, 2048, 8, 8, 2, 0) == null);
+
+        // ctx_len = 280, p_rows = 8: eff=281..288, total_keys=289..296 -> splits=10 (NOT 9!), kps=32 (invariant!).
+        const w280 = Dflash2State.computeLazyWindowChecked(280, 2048, 8, 8, 2, 0);
+        try testing.expect(w280 != null);
+        try testing.expectEqual(@as(c_int, 10), w280.?.splits);
+        try testing.expectEqual(@as(c_int, 32), w280.?.kps);
+
+        // ctx_len = 2039, p_rows = 8: eff=2040..2047, total_keys=2048..2055 straddles kps 32->48 (splits 64->43): MUST reject!
+        try testing.expect(Dflash2State.computeLazyWindowChecked(2039, 2048, 8, 8, 2, 0) == null);
+
+        // ctx_len = 2044, p_rows = 8 (crossing 2048 -> 2052): eff=2045..2047, total_keys=2053..2055 -> splits=43, kps=48 (invariant!).
+        const w2044 = Dflash2State.computeLazyWindowChecked(2044, 2048, 8, 8, 2, 0);
+        try testing.expect(w2044 != null);
+        try testing.expectEqual(@as(c_int, 43), w2044.?.splits);
+        try testing.expectEqual(@as(c_int, 48), w2044.?.kps);
+
+        // ctx_len = 2048, p_rows = 8 (steady-state): eff=2047, total_keys=2055 -> splits=43, kps=48 (invariant!).
+        const w2048 = Dflash2State.computeLazyWindowChecked(2048, 2048, 8, 8, 2, 0);
+        try testing.expect(w2048 != null);
+        try testing.expectEqual(@as(usize, 1), w2048.?.skip);
+        try testing.expectEqual(@as(usize, 2047), w2048.?.eff_ctx_len);
+        try testing.expectEqual(@as(c_int, 43), w2048.?.splits);
+        try testing.expectEqual(@as(c_int, 48), w2048.?.kps);
     }
 }
 

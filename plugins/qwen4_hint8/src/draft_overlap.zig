@@ -36,6 +36,7 @@ const max_rows = dflash2.max_block_size;
 var g_disabled: std.atomic.Value(bool) = .init(false);
 var g_engaged_logged: std.atomic.Value(bool) = .init(false);
 var g_overlap_1chain_logged: std.atomic.Value(bool) = .init(false);
+var g_overlap_short_ctx_logged: std.atomic.Value(bool) = .init(false);
 pub var g_kept: std.atomic.Value(u64) = .init(0);
 pub var g_dropped: std.atomic.Value(u64) = .init(0);
 
@@ -108,7 +109,7 @@ pub fn greedyTreeWalk(
 // Shape: one tree of W <= 32 rows, a padded path of P <= 32 rows, a block of Q <= 32 ids. It moves well under 1 KB and
 // runs one serial walk of at most P levels over W rows: latency-bound by its launch, so one thread does the walk and
 // the writes (W, P and Q are template constants). Inputs: `want` [W] int32 (the verify picks), `tree` [3W] int32
-// (tokens, parents, stop flags), `params` [11] int32 (the last: the number of context chains, one per reachable L).
+// (tokens, parents, stop flags), `params` [12] int32 (10: context chains; 11: current active ctx_len).
 
 const VERDICT_SOURCE: [*:0]const u8 =
     \\if (thread_position_in_grid.x != 0) return;
@@ -140,12 +141,19 @@ const VERDICT_SOURCE: [*:0]const u8 =
     \\info[1] = cur;
     \\info[2] = nxt;
     \\info[3] = ok;
+    \\const int window = params[8];
+    \\const int cur_ctx_len = params[11];
+    \\const int total_len = cur_ctx_len + lc;
+    \\const int drop = total_len > window ? (total_len - window) : 0;
+    \\const int next_ctx_len = total_len < window ? total_len : window;
+    \\const int next_skip = next_ctx_len >= window ? 1 : 0;
+    \\const int next_eff = next_ctx_len - next_skip;
     \\pos[0] = params[2] + len;
-    \\meta[0] = (params[3] + len + params[5]) % params[4];
-    \\meta[1] = params[6];
+    \\meta[0] = (params[3] + drop + next_skip) % params[4];
+    \\meta[1] = next_eff;
     \\meta[2] = params[4];
     \\meta[3] = params[7];
-    \\meta[4] = params[8];
+    \\meta[4] = window;
     \\ids[0] = nxt;
     \\for (int i = 1; i < Q; ++i) ids[i] = params[9];
     \\aid[0] = nxt;
@@ -201,7 +209,9 @@ pub const VerdictParams = struct {
     /// Ring geometry before the round's rows land.
     head: usize,
     cap: usize,
-    /// The next round's window (`Dflash2State.lazyWindow`).
+    /// Active context length before the round's rows land (`0` = full window, i.e. `window`).
+    cur_ctx_len: usize = 0,
+    /// The next round's window (`Dflash2State.lazyWindow` / `lazyWindowChecked`).
     skip: usize,
     eff_ctx_len: usize,
     kps: c_int,
@@ -210,6 +220,22 @@ pub const VerdictParams = struct {
     /// Context chains, one per reachable L = 1..n_chains (`paddedContextRows`).
     n_chains: usize,
 };
+
+/// Pure host mirror of `VERDICT_SOURCE`'s `meta[0..5]` calculation for accepted length `len` (`1 <= len <= p_rows`).
+pub fn verdictMetaForLen(head: usize, cap: usize, cur_ctx_len: usize, len: usize, kps: i32, window: usize) [5]i32 {
+    const total_len = cur_ctx_len + len;
+    const drop_n = total_len -| window;
+    const next_ctx_len = @min(window, total_len);
+    const next_skip: usize = if (next_ctx_len >= window) 1 else 0;
+    const next_eff = next_ctx_len - next_skip;
+    return .{
+        @intCast((head + drop_n + next_skip) % cap),
+        @intCast(next_eff),
+        @intCast(cap),
+        kps,
+        @intCast(window),
+    };
+}
 
 pub const Verdict = struct {
     path: Array, // [P] int32: accepted rows, padded with the leaf
@@ -243,7 +269,7 @@ pub fn verdict(
     s: Stream,
 ) !Verdict {
     const w_n = tokens.len;
-    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or prm.n_chains == 0 or prm.n_chains > p_rows) {
+    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or prm.n_chains == 0 or prm.n_chains > p_rows or prm.cap == 0 or prm.window == 0) {
         return error.Dflash2OverlapShape;
     }
     var tree_buf: [3 * max_rows]i32 = @splat(0);
@@ -252,6 +278,7 @@ pub fn verdict(
         tree_buf[w_n + i] = parents[i];
         tree_buf[2 * w_n + i] = @intFromBool(std.mem.indexOfScalar(u32, stops, tokens[i]) != null);
     }
+    const cur_ctx_len_eff: usize = if (prm.cur_ctx_len == 0) prm.window else prm.cur_ctx_len;
     const params = [_]i32{
         @intCast(prm.max_accept),
         @intCast(prm.vocab),
@@ -264,6 +291,7 @@ pub fn verdict(
         @intCast(prm.window),
         @intCast(prm.mask_token),
         @intCast(prm.n_chains),
+        @intCast(cur_ctx_len_eff),
     };
     const tree_arr = mlx.mlx_array_new_data(&tree_buf, &[_]c_int{@intCast(3 * w_n)}, 1, .int32);
     defer _ = mlx.mlx_array_free(tree_arr);
@@ -719,8 +747,17 @@ pub fn arm(
     if (!dflash2.fusedAttnSupportedForQ(w, q_len, w.s)) return null;
     const max_overlap_rows: usize = if (dflash2.overlap1ChainEnabled()) max_rows else @min(target_w, 8);
     if (p_rows > max_overlap_rows or p_rows > round_tree_len) return null;
+    const window = if (ds.ctx_len < ds.sliding_window)
+        (ds.lazyWindowChecked(w, q_len, p_rows) orelse return null)
+    else
+        ds.lazyWindow(w, q_len);
     if (!g_engaged_logged.swap(true, .monotonic)) {
         log.info("[qwen4_hint8] DFlash2 overlap engaged: the next round's draft is queued behind the verify (MLX_SERVE_QWEN4_DFLASH2_OVERLAP=0 turns it off)\n", .{});
+    }
+    if (ds.ctx_len < ds.sliding_window and !g_overlap_short_ctx_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] DFlash2 overlap short-context engaged (ctx_len={d} < window={d}, cap={d}, p_rows={d}, splits={d}, kps={d})\n", .{
+            ds.ctx_len, ds.sliding_window, ds.cap, p_rows, window.splits, window.kps,
+        });
     }
     return .{
         .p_rows = p_rows,
@@ -729,7 +766,7 @@ pub fn arm(
         .max_d = max_d,
         .tree_w = tree_w,
         .max_children = dflash2.treeMaxChildren(),
-        .window = ds.lazyWindow(w, q_len),
+        .window = window,
     };
 }
 
@@ -760,6 +797,7 @@ pub fn dispatch(ds: *Dflash2State, w: *const Dflash2Weights, a: *const Armed, in
         .p0 = in.p0,
         .head = ds.head,
         .cap = ds.cap,
+        .cur_ctx_len = ds.ctx_len,
         .skip = a.window.skip,
         .eff_ctx_len = a.window.eff_ctx_len,
         .kps = a.window.kps,
@@ -920,6 +958,47 @@ test "mtp: greedyTreeWalk follows the first matching child, stops before a stop 
         try std.testing.expectEqual(@as(usize, 1), wk.path_len);
         try std.testing.expectEqual(@as(u32, 99), wk.next_token);
         try std.testing.expectError(error.MtpVerifyTokenOutOfRange, greedyTreeWalk(&toks, &pars, &want, &.{}, 8, 64));
+    }
+}
+
+test "mtp: overlap short-context verdict meta matches serial window across short, crossing, and steady-state" {
+    const win: usize = 2048;
+    const cases = [_]struct { ctx_len: usize, cap: usize, head: usize, base_pos: usize, kps: i32 }{
+        .{ .ctx_len = 10, .cap = 256, .head = 0, .base_pos = 0, .kps = 32 },
+        .{ .ctx_len = 10, .cap = 256, .head = 250, .base_pos = 500, .kps = 32 },
+        .{ .ctx_len = 250, .cap = 512, .head = 0, .base_pos = 0, .kps = 32 },
+        .{ .ctx_len = 250, .cap = 512, .head = 500, .base_pos = 0, .kps = 32 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 0, .base_pos = 0, .kps = 48 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 2070, .base_pos = 0, .kps = 48 },
+        .{ .ctx_len = 2048, .cap = 2080, .head = 0, .base_pos = 1234, .kps = 48 },
+        .{ .ctx_len = 2048, .cap = 2080, .head = 2075, .base_pos = 1234, .kps = 48 },
+    };
+    for (cases) |c| {
+        const p0 = c.base_pos + c.ctx_len;
+        for (1..9) |l| {
+            // Exact serial geometry + context window formula from dflash2.zig (`forwardDraftHiddenImpl`).
+            const total = c.ctx_len + l;
+            const drop_n = total -| win;
+            const serial_next_head = (c.head + drop_n) % c.cap;
+            const serial_next_ctx_len = @min(win, total);
+            const serial_next_base = c.base_pos + drop_n;
+            const serial_anchor_pos = serial_next_base + serial_next_ctx_len;
+            const serial_skip: usize = @min(serial_next_ctx_len, (serial_anchor_pos -| (win - 1)) -| serial_next_base);
+            const serial_eff = serial_next_ctx_len - serial_skip;
+            const serial_ctx_start = (serial_next_head + serial_skip) % c.cap;
+
+            // Verify RoPE anchor position exactness.
+            try std.testing.expectEqual(p0 + l, serial_anchor_pos);
+
+            // Verify GPU verdict meta mirror matches serial 100%.
+            const got = verdictMetaForLen(c.head, c.cap, c.ctx_len, l, c.kps, win);
+            try std.testing.expectEqual(@as(i32, @intCast(serial_ctx_start)), got[0]);
+            try std.testing.expectEqual(@as(i32, @intCast(serial_eff)), got[1]);
+            try std.testing.expectEqual(@as(i32, @intCast(c.cap)), got[2]);
+            try std.testing.expectEqual(c.kps, got[3]);
+            try std.testing.expectEqual(@as(i32, @intCast(win)), got[4]);
+            try std.testing.expectEqual(serial_eff, Dflash2State.nextEffCtxLen(c.ctx_len, l, win));
+        }
     }
 }
 
@@ -1285,4 +1364,132 @@ test "gpu-q4h8: overlap padded context rows equal the serial append for every L 
     }
     std.debug.print("  [overlap context rows] {d} cases, {d} with different rows\n", .{ cases, mismatches });
     try std.testing.expectEqual(@as(usize, 0), mismatches);
+}
+
+test "gpu-q4h8: overlap verdict kernel short-context meta matches serial across short, crossing, and steady-state" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // Linear chain of 8 tokens: node i has parent i-1 and token 10+i.
+    const toks = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 };
+    const pars = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6 };
+    const win: usize = 2048;
+    const cases = [_]struct { ctx_len: usize, cap: usize, head: usize, p0: u64, kps: c_int }{
+        .{ .ctx_len = 10, .cap = 256, .head = 0, .p0 = 10, .kps = 32 },
+        .{ .ctx_len = 250, .cap = 512, .head = 0, .p0 = 250, .kps = 32 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 0, .p0 = 2044, .kps = 48 },
+        .{ .ctx_len = 2044, .cap = 2080, .head = 2070, .p0 = 2044, .kps = 48 },
+        .{ .ctx_len = 2048, .cap = 2080, .head = 2075, .p0 = 3000, .kps = 48 },
+    };
+    for (cases) |c| {
+        for (1..9) |want_l| {
+            var want: [8]i32 = @splat(99);
+            for (0..want_l - 1) |k| want[k] = @intCast(toks[k + 1]);
+            want[want_l - 1] = 42;
+            const want_arr = mlx.mlx_array_new_data(&want, &[_]c_int{8}, 1, .int32);
+            defer _ = mlx.mlx_array_free(want_arr);
+            var v = try verdict(want_arr, &toks, &pars, &.{}, 8, 8, .{
+                .max_accept = 7,
+                .vocab = 128,
+                .p0 = c.p0,
+                .head = c.head,
+                .cap = c.cap,
+                .cur_ctx_len = c.ctx_len,
+                .skip = if (c.ctx_len >= win) 1 else 0,
+                .eff_ctx_len = Dflash2State.nextEffCtxLen(c.ctx_len, 1, win),
+                .kps = c.kps,
+                .window = win,
+                .mask_token = 99,
+                .n_chains = 8,
+            }, s);
+            defer v.deinit();
+            const outs = [_]Array{ v.info, v.pos, v.meta };
+            const vec = mlx.mlx_vector_array_new_data(&outs, outs.len);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_eval(vec));
+            const info = mlx.mlx_array_data_int32(v.info).?;
+            try std.testing.expectEqual(@as(i32, @intCast(want_l)), info[0]);
+            try std.testing.expectEqual(@as(i32, 1), info[3]);
+            try std.testing.expectEqual(@as(i32, @intCast(c.p0 + want_l)), mlx.mlx_array_data_int32(v.pos).?[0]);
+            const exp_meta = verdictMetaForLen(c.head, c.cap, c.ctx_len, want_l, c.kps, win);
+            const got_meta = mlx.mlx_array_data_int32(v.meta).?;
+            try std.testing.expectEqualSlices(i32, &exp_meta, got_meta[0..5]);
+        }
+    }
+}
+
+test "gpu-q4h8: overlap short-context padded write and advancePadded match serial across short and crossing" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    const prev_ov = dflash2.setOverlapOverrideForTest(2);
+    defer _ = dflash2.setOverlapOverrideForTest(prev_ov);
+    const prev_sc = dflash2.setOverlapShortCtxOverrideForTest(2);
+    defer _ = dflash2.setOverlapShortCtxOverrideForTest(prev_sc);
+    const prev_1c = dflash2.setOverlap1ChainOverrideForTest(1);
+    defer _ = dflash2.setOverlap1ChainOverrideForTest(prev_1c);
+
+    // 64-row sliding window starting at short ctx_len = 10 -> crosses 64 -> wraps steady-state.
+    var cfg: dflash2.Dflash2Config = .{ .sliding_window = 64 };
+    cfg.num_target_layers = 5;
+    var w = try testing_fixture.drafter(alloc, cfg, true, 0x0D2F_E000, s);
+    defer w.deinit();
+    const hid: c_int = @intCast(cfg.hidden_size);
+    const n_caps = cfg.num_target_layers;
+
+    var seed_caps: [5]Array = undefined;
+    for (0..n_caps) |ci| seed_caps[ci] = try testing_fixture.randBf16(0x0D2F_E100 + ci, &[_]c_int{ 1, 10, hid }, 2.0, s);
+    defer for (seed_caps[0..n_caps]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var serial = try Dflash2State.init(alloc, &w);
+    defer serial.deinit();
+    var padded = try Dflash2State.init(alloc, &w);
+    defer padded.deinit();
+    try serial.appendContext(&w, seed_caps[0..n_caps], 0);
+    try padded.appendContext(&w, seed_caps[0..n_caps], 0);
+    try std.testing.expectEqual(@as(usize, 10), padded.ctx_len);
+    try std.testing.expect(padded.paddedWriteFits(8));
+
+    const p_rows: usize = 8;
+    const w_rows: usize = 8;
+    // 64 rounds of varying L (1..8): walks from ctx_len=10 across sliding_window=64 and wraps past cap=256.
+    for (0..64) |step| {
+        const l = 1 + (step * 3) % p_rows;
+        var caps: [5]Array = undefined;
+        for (0..n_caps) |ci| caps[ci] = try testing_fixture.randBf16(0x0D2F_E200 + 10 * step + ci, &[_]c_int{ 1, @intCast(w_rows), hid }, 2.0, s);
+        defer for (caps[0..n_caps]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var path_v: [max_rows]i32 = undefined;
+        for (0..p_rows) |i| path_v[i] = @intCast((i * 5 + step) % w_rows);
+        for (l..p_rows) |i| path_v[i] = path_v[l - 1];
+        const first_pos = serial.absLen();
+
+        const idx_l = mlx.mlx_array_new_data(&path_v, &[_]c_int{@intCast(l)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(idx_l);
+        var kept: [5]Array = undefined;
+        for (0..n_caps) |ci| {
+            kept[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&kept[ci], caps[ci], idx_l, 1, s));
+        }
+        defer for (kept[0..n_caps]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try serial.appendContext(&w, kept[0..n_caps], first_pos);
+
+        const path_arr = mlx.mlx_array_new_data(&path_v, &[_]c_int{@intCast(p_rows)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(path_arr);
+        const vi: i32 = @intCast(l - 1);
+        const vidx = mlx.mlx_array_new_data(&vi, &[_]c_int{1}, 1, .int32);
+        defer _ = mlx.mlx_array_free(vidx);
+        var rows: [5]Array = @splat(.{ .ctx = null });
+        defer for (&rows) |*r| cmm.freeArr(r);
+        try paddedContextRows(&w, caps[0..n_caps], path_arr, vidx, p_rows, p_rows, first_pos, rows[0..w.layers.len], s);
+        try std.testing.expect(padded.paddedWriteFits(p_rows));
+        try padded.writePaddedRows(&w, rows[0..w.layers.len], p_rows, s);
+        padded.advancePadded(l);
+
+        try std.testing.expect(try ringsEqual(&serial, &padded, s));
+    }
 }
