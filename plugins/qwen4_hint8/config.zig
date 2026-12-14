@@ -648,13 +648,14 @@ pub fn facts(c: *Config) abi.Parsed {
             p.caps.batches_prefill = true;
         }
     }
-    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled()) {
+    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled() and !c.isFullLayer(0)) {
         // Pool-bound batched slots store full-attention KV directly in `TrunkGroupKvPool` without
         // populating host `KVCache.entries`, so `settleNativeRound` skips them cleanly while
         // `owns_decode_state + slot_state` lets the host track per-slot `cache.step` in
-        // `settleRow`/`forwardBatched` with full concurrent batching. Any non-pooled fallback or
-        // pool export writes to `attn.kvCacheLayerIdx(qi, li)` (never layer 0) so `KVCache.update`
-        // never double-increments `cache.step`.
+        // `settleRow`/`forwardBatched` with full concurrent batching. Gating on `!c.isFullLayer(0)`
+        // guarantees every full-attention layer has `li > 0`, so `attn.kvCacheLayerIdx(c, qi, li)`
+        // never collides and never writes to layer 0 (preventing `KVCache.update` from
+        // double-incrementing `cache.step` on solo fallback or pool export).
         p.caps.owns_decode_state = true;
         p.caps.slot_state = true;
     }
@@ -1038,12 +1039,21 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
         try std.testing.expect(p_bp.caps.batches_prefill);
     }
 
-    // Opt-in GroupKvPool sets owns_decode_state + slot_state (when supported by kit ABI).
+    // Opt-in GroupKvPool sets owns_decode_state + slot_state (when supported by kit ABI and layer 0 is not full-attention).
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_GROUP_KV_POOL", "1", 1));
     try std.testing.expect(groupKvPoolEnabled());
     const p_kvp = facts(&c);
     if (@hasField(abi.Caps, "slot_state")) {
         try std.testing.expect(p_kvp.caps.owns_decode_state);
         try std.testing.expect(p_kvp.caps.slot_state);
+    }
+    var c_full0 = c;
+    c_full0.full_attention_interval = 1;
+    c_full0.has_explicit_layer_types = false;
+    try std.testing.expect(c_full0.isFullLayer(0));
+    const p_full0 = facts(&c_full0);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(!p_full0.caps.owns_decode_state);
+        try std.testing.expect(!p_full0.caps.slot_state);
     }
 }

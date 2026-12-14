@@ -35,7 +35,6 @@ const max_rows = dflash2.max_block_size;
 
 var g_disabled: std.atomic.Value(bool) = .init(false);
 var g_engaged_logged: std.atomic.Value(bool) = .init(false);
-var g_overlap_1chain_logged: std.atomic.Value(bool) = .init(false);
 pub var g_kept: std.atomic.Value(u64) = .init(0);
 pub var g_dropped: std.atomic.Value(u64) = .init(0);
 
@@ -480,31 +479,6 @@ pub fn paddedContextRows(
 ) !void {
     const n_layers = w.layers.len;
     if (out.len != n_layers or n_chains == 0 or n_chains > p_rows or caps_full.len > dflash2.max_target_layers) return error.Dflash2OverlapShape;
-    if (dflash2.overlap1ChainEnabled()) {
-        const path_len_c = mlx.getShape(path)[0];
-        const p_rows_c: c_int = @intCast(p_rows);
-        if (path_len_c < p_rows_c) return error.Dflash2OverlapShape;
-        var idx_owned: Array = .{ .ctx = null };
-        defer cmm.freeArr(&idx_owned);
-        const idx_use = if (path_len_c == p_rows_c)
-            path
-        else blk_idx: {
-            idx_owned = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&idx_owned, path, &[_]c_int{0}, 1, &[_]c_int{p_rows_c}, 1, &[_]c_int{1}, 1, s));
-            break :blk_idx idx_owned;
-        };
-        var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
-        defer for (&sub) |*a| cmm.freeArr(a);
-        for (caps_full, 0..) |cf, ti| {
-            sub[ti] = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_take_axis(&sub[ti], cf, idx_use, 1, s));
-        }
-        if (!g_overlap_1chain_logged.swap(true, .monotonic)) {
-            log.info("[qwen4_hint8] DFlash2 overlap 1-chain contextKvRows engaged (p_rows={d}, n_chains={d} -> 1)\n", .{ p_rows, n_chains });
-        }
-        _ = try dflash2.contextKvRows(w, sub[0..caps_full.len], first_pos, out, s);
-        return;
-    }
     const alloc = std.heap.c_allocator;
     const per = try alloc.alloc(Array, n_chains * n_layers);
     @memset(per, .{ .ctx = null });

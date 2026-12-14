@@ -825,7 +825,7 @@ pub fn forward(
                     const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
                     const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
                     const tat0 = if (do_rl) monoNs() else 0;
-                    attn_out = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, attn.kvCacheLayerIdx(qi, li), offset, batch, seq_len, angles_opt, eps_arr_opt, s);
+                    attn_out = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, attn.kvCacheLayerIdx(c, qi, li), offset, batch, seq_len, angles_opt, eps_arr_opt, s);
                     if (do_rl) {
                         syncArr(attn_out);
                         ns_attn += monoNs() - tat0;
@@ -1456,7 +1456,7 @@ pub fn forwardBatched(
             },
             .full => |*aw| blk_full: {
                 for (0..b_cnt) |bi| qsa_buf[bi] = &slots[bi].qsa_layers[li];
-                const ao = try attn.forwardBatchedDecodeWithPrecomputed(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, attn.kvCacheLayerIdx(qi, li), off_buf[0..b_cnt], eps_arr_opt, ang_all_opt, s);
+                const ao = try attn.forwardBatchedDecodeWithPrecomputed(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, attn.kvCacheLayerIdx(c, qi, li), off_buf[0..b_cnt], eps_arr_opt, ang_all_opt, s);
                 if (do_rl) {
                     syncArr(ao);
                     ns_attn += monoNs() - tat0;
@@ -1726,8 +1726,7 @@ pub fn forwardPrefillGroup(
         const ratio_p: c_int = @intCast(c.indexer_compress_ratio);
         const idx_hd_p: c_int = @intCast(c.indexer_head_dim);
         const rd_p: c_int = @intCast(c.rotaryDims());
-        var want_pool_pf = attn.groupKvPoolEnabled() and
-            @hasField(abi.Caps, "slot_state") and
+        var want_pool_pf = attn.groupKvPoolActiveFor(c) and
             n >= 2 and
             n <= attn.TrunkGroupKvPool.max_pool_cap and
             n_full_pool > 0 and
@@ -1751,7 +1750,7 @@ pub fn forwardPrefillGroup(
                     break;
                 }
                 for (0..n_full_pool) |qi_chk| {
-                    if (cache_ops.len(caches[k], attn.kvCacheLayerIdx(@intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
+                    if (cache_ops.len(caches[k], attn.kvCacheLayerIdx(c, @intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
                         want_pool_pf = false;
                         break;
                     }
@@ -1771,7 +1770,6 @@ pub fn forwardPrefillGroup(
                     }
                     const ent = &m.trunk_kv_pool.slots[row_opt.?];
                     if (ent.slot_epoch != slots[k].kv_pool_epoch or
-                        ent.cache != caches[k] or
                         ent.base_cache_len != 0 or
                         ent.kv_len != offsets[k] or
                         slots[k].qsa_layers[li0].hist_len != offsets[k])
@@ -1803,8 +1801,6 @@ pub fn forwardPrefillGroup(
                         attn.TrunkGroupKvPool.slotKey(slots[k]),
                         &slots[k].kv_pool_bound,
                         &slots[k].kv_pool_epoch,
-                        caches[k],
-                        cache_ops,
                         slots[k].qsa_layers,
                         offsets[k],
                         s,
@@ -1830,6 +1826,7 @@ pub fn forwardPrefillGroup(
         }
     }
     errdefer if (use_kv_pool_prefill) {
+        m.trunk_kv_pool.syncDeps() catch {};
         for (0..n) |k_err| {
             m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k_err]));
             slots[k_err].kv_pool_bound = false;
@@ -2030,7 +2027,7 @@ pub fn forwardPrefillGroup(
                 const tat0 = if (do_rl) monoNs() else 0;
                 var proj = try attn.projectAttnInputs(c, aw, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, 1, total_tokens, h_count, kv_h, hd, s);
                 defer proj.deinit();
-                const kv_layer_pf: u32 = attn.kvCacheLayerIdx(qi, li);
+                const kv_layer_pf: u32 = attn.kvCacheLayerIdx(c, qi, li);
                 for (0..n) |k| {
                     const pool_target: ?attn.PrefillKvPoolTarget = if (use_kv_pool_prefill)
                         .{ .pool = &m.trunk_kv_pool, .qi = @intCast(qi), .row = kv_pool_rows[k] }
@@ -4787,7 +4784,7 @@ pub fn attnFromPrePrep(
     };
 
     var kv_view: abi.KvView = .{};
-    const v_app = cache_ops.append(cache, attn.kvCacheLayerIdx(qi, li), .{ .ctx = reg_c.k_rope.ctx }, .{ .ctx = reg_c.v_t.ctx }, 0, .{ .ctx = s.ctx }, &kv_view);
+    const v_app = cache_ops.append(cache, attn.kvCacheLayerIdx(c, qi, li), .{ .ctx = reg_c.k_rope.ctx }, .{ .ctx = reg_c.v_t.ctx }, 0, .{ .ctx = s.ctx }, &kv_view);
     if (!v_app.isOk()) return error.CacheAppendFailed;
     defer cache_ops.release(&kv_view);
 

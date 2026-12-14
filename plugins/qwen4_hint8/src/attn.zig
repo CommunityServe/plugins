@@ -57,10 +57,7 @@ pub fn qsaBatchTailCommitEnabled() bool {
 pub fn groupKvPoolEnabled() bool {
     const cached = g_group_kv_pool_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
-    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL")) |raw| blk: {
-        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
-    } else false;
+    const enabled = cfg_mod.groupKvPoolEnabled();
     g_group_kv_pool_flag.store(if (enabled) 1 else 2, .monotonic);
     return enabled;
 }
@@ -80,15 +77,22 @@ pub fn groupKvPoolMaxCap() c_int {
     return aligned;
 }
 
+/// Returns true when persistent `TrunkGroupKvPool` is active for `c` (matches `config.facts()`
+/// `owns_decode_state + slot_state` gating: `Caps.slot_state` exists, `groupKvPoolEnabled()`, and
+/// transformer layer `0` is not a full-attention layer).
+pub inline fn groupKvPoolActiveFor(c: *const cfg_mod.Config) bool {
+    return @hasField(abi.Caps, "slot_state") and groupKvPoolEnabled() and !c.isFullLayer(0);
+}
+
 /// Maps full-attention index `qi` (`0..n_full-1`) and transformer layer index `li` to the host
-/// `KVCache` entry index. When `groupKvPoolEnabled()` is active (and `Caps.slot_state` exists),
-/// `config.facts()` declares `owns_decode_state + slot_state` so the host advances `cache.step`
-/// in `settleRow`/`forwardBatched`; using a non-zero layer index (`li` when `li > 0`, else `qi + 1`)
-/// ensures `KVCache.update` (`if (layer == 0) self.step += new_len`) never double-increments
-/// `cache.step` on solo fallback or pool export.
-pub inline fn kvCacheLayerIdx(qi: u32, li: usize) u32 {
-    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled()) {
-        return if (li > 0) @intCast(li) else qi + 1;
+/// `KVCache` entry index. When `groupKvPoolActiveFor(c)` is true, `config.facts()` declares
+/// `owns_decode_state + slot_state` so the host advances `cache.step` in `settleRow`/`forwardBatched`,
+/// and `!c.isFullLayer(0)` guarantees every full-attention layer has `li > 0`, ensuring `KVCache.update`
+/// (`if (layer == 0) self.step += new_len`) never double-increments `cache.step` on solo fallback or pool export.
+pub inline fn kvCacheLayerIdx(c: *const cfg_mod.Config, qi: u32, li: usize) u32 {
+    if (groupKvPoolActiveFor(c)) {
+        std.debug.assert(li > 0);
+        return @intCast(li);
     }
     return qi;
 }
@@ -3383,8 +3387,6 @@ pub const TrunkGroupKvPool = struct {
     pub const SlotEntry = struct {
         slot_key: usize = 0,
         slot_epoch: u64 = 0,
-        cache: abi.Handle = null,
-        cache_ops: ?*const abi.CacheOps = null,
         qsa_layers: ?[*]QsaSlotLayer = null,
         bound_flag: ?*bool = null,
         epoch_ptr: ?*u64 = null,
@@ -3524,10 +3526,13 @@ pub const TrunkGroupKvPool = struct {
         const max_nb: c_int = @divTrunc(kv_cap, 4);
         if (max_nb < 1 or hkv < 1) return error.InvalidShape;
 
+        for (full_layer_indices[0..n_layers]) |fli| {
+            if (fli == 0) return error.InvalidShape;
+        }
         const geom_match = self.cap > 0 and self.n_layers == n_layers and self.hkv == hkv and self.kv_cap == kv_cap;
         if (!geom_match) {
             if (self.active_count > 0) {
-                try self.exportAllActive(s);
+                return error.PoolGeometryMismatch;
             }
             self.deinit();
             const want_cap = @min(max_pool_cap, std.math.ceilPowerOfTwo(usize, @max(min_cap, 16)) catch max_pool_cap);
@@ -3718,8 +3723,6 @@ pub const TrunkGroupKvPool = struct {
         slot_key: usize,
         bound_flag: *bool,
         slot_epoch: *u64,
-        cache: abi.Handle,
-        cache_ops: *const abi.CacheOps,
         qsa_layers: []QsaSlotLayer,
         expected_offset: c_int,
         s: Stream,
@@ -3727,10 +3730,9 @@ pub const TrunkGroupKvPool = struct {
         if (expected_offset > 0) {
             const row = self.findSlot(slot_key) orelse return error.SlotNotBound;
             const ent = &self.slots[row];
-            if (ent.slot_epoch != slot_epoch.* or ent.cache != cache or ent.base_cache_len != 0 or ent.kv_len != expected_offset) {
+            if (ent.slot_epoch != slot_epoch.* or ent.base_cache_len != 0 or ent.kv_len != expected_offset) {
                 return error.SlotStateMismatch;
             }
-            ent.cache_ops = cache_ops;
             ent.qsa_layers = qsa_layers.ptr;
             ent.bound_flag = bound_flag;
             ent.epoch_ptr = slot_epoch;
@@ -3749,8 +3751,6 @@ pub const TrunkGroupKvPool = struct {
         self.slots[row] = .{
             .slot_key = slot_key,
             .slot_epoch = slot_epoch.*,
-            .cache = cache,
-            .cache_ops = cache_ops,
             .qsa_layers = qsa_layers.ptr,
             .bound_flag = bound_flag,
             .epoch_ptr = slot_epoch,
@@ -3844,13 +3844,11 @@ pub const TrunkGroupKvPool = struct {
         qsa_layers: []QsaSlotLayer,
         s: Stream,
     ) !usize {
-        _ = c;
         _ = full_aws;
         if (self.findSlot(slot_key)) |row| {
             const ent = &self.slots[row];
             const li0 = self.full_layer_indices[0];
-            if (ent.slot_epoch == slot_epoch.* and ent.cache == cache and ent.kv_len == qsa_layers[li0].hist_len) {
-                ent.cache_ops = cache_ops;
+            if (ent.slot_epoch == slot_epoch.* and ent.kv_len == qsa_layers[li0].hist_len) {
                 ent.qsa_layers = qsa_layers.ptr;
                 ent.bound_flag = bound_flag;
                 ent.epoch_ptr = slot_epoch;
@@ -3865,7 +3863,7 @@ pub const TrunkGroupKvPool = struct {
         // `mlx-serve`'s `settleNativeRound` never sees a stale initialized host KVCache layer.
         for (0..self.n_layers) |qi| {
             const li = self.full_layer_indices[qi];
-            const kv_li = kvCacheLayerIdx(@intCast(qi), li);
+            const kv_li = kvCacheLayerIdx(c, @intCast(qi), li);
             if (cache_ops.len(cache, kv_li) != 0 or qsa_layers[li].hist_len != 0) {
                 return error.SlotAlreadyInHostCache;
             }
@@ -3881,8 +3879,6 @@ pub const TrunkGroupKvPool = struct {
         self.slots[row] = .{
             .slot_key = slot_key,
             .slot_epoch = slot_epoch.*,
-            .cache = cache,
-            .cache_ops = cache_ops,
             .qsa_layers = qsa_layers.ptr,
             .bound_flag = bound_flag,
             .epoch_ptr = slot_epoch,
@@ -3895,7 +3891,13 @@ pub const TrunkGroupKvPool = struct {
         return row;
     }
 
-    fn exportRowLocked(self: *TrunkGroupKvPool, row: usize, s: Stream) !bool {
+    fn exportRowLocked(
+        self: *TrunkGroupKvPool,
+        row: usize,
+        cache: abi.Handle,
+        cache_ops: *const abi.CacheOps,
+        s: Stream,
+    ) !bool {
         if (row >= self.cap or !self.slots[row].active) return false;
         const ent = self.slots[row];
         if (ent.epoch_ptr) |ep| {
@@ -3904,10 +3906,6 @@ pub const TrunkGroupKvPool = struct {
                 return false;
             }
         }
-        const cops = ent.cache_ops orelse {
-            self.tombstoneRow(row);
-            return false;
-        };
         const qsa_ptr = ent.qsa_layers orelse {
             self.tombstoneRow(row);
             return false;
@@ -3988,11 +3986,12 @@ pub const TrunkGroupKvPool = struct {
         for (0..self.n_layers) |qi| {
             const li = self.full_layer_indices[qi];
             if (delta_len > 0) {
-                const kv_li = kvCacheLayerIdx(@intCast(qi), li);
+                std.debug.assert(li > 0);
+                const kv_li: u32 = @intCast(li);
                 var kv_v: abi.KvView = .{};
-                const v_app = cops.append(ent.cache, kv_li, .{ .ctx = k_owns[qi].ctx }, .{ .ctx = v_owns[qi].ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
+                const v_app = cache_ops.append(cache, kv_li, .{ .ctx = k_owns[qi].ctx }, .{ .ctx = v_owns[qi].ctx }, 0, .{ .ctx = s.ctx }, &kv_v);
                 if (!v_app.isOk()) return error.CacheAppendFailed;
-                cops.release(&kv_v);
+                cache_ops.release(&kv_v);
             }
             const ql = &qsa_ptr[li];
             for (ql.pending_k[0..ql.pending_k_len]) |*pk| cmm.freeArr(pk);
@@ -4022,18 +4021,15 @@ pub const TrunkGroupKvPool = struct {
         return true;
     }
 
-    pub fn exportSlotIfBound(self: *TrunkGroupKvPool, slot_key: usize, s: Stream) !bool {
+    pub fn exportSlotIfBound(
+        self: *TrunkGroupKvPool,
+        slot_key: usize,
+        cache: abi.Handle,
+        cache_ops: *const abi.CacheOps,
+        s: Stream,
+    ) !bool {
         const row = self.findSlot(slot_key) orelse return false;
-        return self.exportRowLocked(row, s);
-    }
-
-    pub fn exportAllActive(self: *TrunkGroupKvPool, s: Stream) !void {
-        if (self.active_count == 0) return;
-        for (0..self.cap) |r| {
-            if (self.slots[r].active) {
-                _ = try self.exportRowLocked(r, s);
-            }
-        }
+        return self.exportRowLocked(row, cache, cache_ops, s);
     }
 };
 
