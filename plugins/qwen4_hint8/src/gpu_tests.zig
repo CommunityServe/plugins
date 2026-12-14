@@ -31662,6 +31662,10 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
 
     const W20Arm = struct {
         label: []const u8,
+        bm32: bool = false,
+        s1_nsg: u8 = 4,
+        s2_nsg: u8 = 4,
+        bn16: bool = false,
         split_bm: bool,
         hot_min_m: u8,
         par_route: bool,
@@ -31669,6 +31673,10 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
     const w20_arms = [_]W20Arm{
         .{ .label = "W18 base (BM16 S1=4 S2=4 SW=1)", .split_bm = false, .hot_min_m = 17, .par_route = false },
         .{ .label = "W18 + PAR_ROUTE=1", .split_bm = false, .hot_min_m = 17, .par_route = true },
+        .{ .label = "BM32+BN16 (S1=4 S2=4 SW=1)", .bm32 = true, .s1_nsg = 4, .s2_nsg = 4, .bn16 = true, .split_bm = false, .hot_min_m = 17, .par_route = false },
+        .{ .label = "BM32+BN16 (S1=8 S2=8 SW=1)", .bm32 = true, .s1_nsg = 8, .s2_nsg = 8, .bn16 = true, .split_bm = false, .hot_min_m = 17, .par_route = false },
+        .{ .label = "BM32+BN16 (S1=4 S2=4) + PAR", .bm32 = true, .s1_nsg = 4, .s2_nsg = 4, .bn16 = true, .split_bm = false, .hot_min_m = 17, .par_route = true },
+        .{ .label = "BM32+BN16 (S1=8 S2=8) + PAR", .bm32 = true, .s1_nsg = 8, .s2_nsg = 8, .bn16 = true, .split_bm = false, .hot_min_m = 17, .par_route = true },
         .{ .label = "SPLIT_BM=1 (H=17)", .split_bm = true, .hot_min_m = 17, .par_route = false },
         .{ .label = "SPLIT_BM=1 (H=13)", .split_bm = true, .hot_min_m = 13, .par_route = false },
         .{ .label = "SPLIT_BM=1 (H=17) + PAR_ROUTE=1", .split_bm = true, .hot_min_m = 17, .par_route = true },
@@ -31744,6 +31752,7 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
 
         // End-to-end 0-ULP + cos > 0.9999 + 4x repeat across all Wave 20 arms (with_shared = false & true)
         var min_cos: f64 = 1.0;
+        var max_abs_diff: f32 = 0.0;
         for ([_]bool{ false, true }) |with_shared| {
             const sh_opt: ?mlx.mlx_array = if (with_shared) sh_dn else null;
             const gt_opt: ?mlx.mlx_array = if (with_shared) sh_gt else null;
@@ -31757,7 +31766,7 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
             defer alloc.free(base_u);
 
             for (w20_arms[1..]) |arm| {
-                applyW20Cfg(false, 4, 4, true, false, false, arm.split_bm, arm.hot_min_m, arm.par_route);
+                applyW20Cfg(arm.bm32, arm.s1_nsg, arm.s2_nsg, true, arm.bn16, false, arm.split_bm, arm.hot_min_m, arm.par_route);
                 const y_got = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
                 defer _ = mlx.mlx_array_free(y_got);
                 const got_f = try readF32(y_got, st);
@@ -31767,6 +31776,9 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
 
                 const c_val = cosine(base_f, got_f);
                 if (c_val < min_cos) min_cos = c_val;
+                for (base_f, got_f) |bf_v, gf_v| {
+                    max_abs_diff = @max(max_abs_diff, @abs(bf_v - gf_v));
+                }
                 try testing.expect(c_val > 0.9999);
                 try testing.expectEqualSlices(u16, base_u, got_u);
 
@@ -31781,8 +31793,8 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
             }
         }
         std.debug.print(
-            "  [W20 Parity {s}] hot17={d:3} cold17={d:3} | min_cos={d:.6} | Route=0-ULP AllArms=0-ULP 4x-Rep=OK\n",
-            .{ tc.label, meta_hot_17, meta_cold_17, min_cos },
+            "  [W20 Parity {s}] hot17={d:3} cold17={d:3} | min_cos={d:.7} max={e:.2} | Route=0-ULP AllArms=0-ULP 4x-Rep=OK\n",
+            .{ tc.label, meta_hot_17, meta_cold_17, min_cos, max_abs_diff },
         );
 
         // Part 3: 40L Zipf stage breakdown at M=192 and M=256
@@ -31792,7 +31804,7 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
             std.debug.print("  --- Wave 20 40L Zipf Stage Breakdown (M={d}, P={d}) ---\n", .{ tc.m_n, total_pairs });
 
             for (w20_arms) |arm| {
-                applyW20Cfg(false, 4, 4, true, false, false, arm.split_bm, arm.hot_min_m, arm.par_route);
+                applyW20Cfg(arm.bm32, arm.s1_nsg, arm.s2_nsg, true, arm.bn16, false, arm.split_bm, arm.hot_min_m, arm.par_route);
 
                 // Warmup end-to-end
                 const y_w = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
