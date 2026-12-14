@@ -141,6 +141,7 @@ test {
     _ = runner;
     _ = drafter;
     _ = passes;
+    _ = @import("src/pack_test.zig");
     _ = @import("src/nax/root.zig");
     _ = @import("src/fp/fp4.zig");
 }

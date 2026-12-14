@@ -16,6 +16,11 @@ shards hold the scales, and the converter checks the result):
 It also writes DSpark's draft vocabulary, `DST_DIR/draft-vocab.txt` (`scripts/dsv41_draft_vocab.txt`). Keep SRC_DIR:
 unchanged shards are symlinks to it.
 
+DeepSeek's own checkpoints (`deepseek-ai/DeepSeek-V4.1-Flash-1017`, `-1214`: fp8 trunk, MXFP4 routed experts, fp8
+Engram tables) convert with the same command and no flag. Their Engram tables keep DeepSeek's fp8 bytes and dtypes,
+and the converter writes `config.json` (the source's plus an `omlx_deepseek_v41.engram_tables` entry per table) so
+the runner reads them in place.
+
 ## Which packs it claims
 
 A marker claim (`config.zig`): `model_type` deepseek_v41, ModelOpt's `quantization_config` (NVIDIA's own names

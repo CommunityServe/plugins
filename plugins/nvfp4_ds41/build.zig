@@ -25,6 +25,11 @@ pub fn build(b: *std.Build) void {
     const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and the copied runner's levers");
     mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
     mlx_free.dependOn(&b.addRunArtifact(tests).step);
+    // The pack converter's own tests (stdlib python3, CPU).
+    const pack_tests = b.addSystemCommand(&.{ "python3", "-m", "unittest", "discover", "-s" });
+    pack_tests.addDirectoryArg(b.path("scripts"));
+    pack_tests.addArgs(&.{ "-p", "test_*.py" });
+    mlx_free.dependOn(&pack_tests.step);
 
     const check = b.step("check", "Analyse the dylib's root and the GPU tests, emitting nothing");
     check.dependOn(&b.addLibrary(.{ .name = "nvfp4_ds41-check", .linkage = .dynamic, .root_module = lib.root_module }).step);
@@ -40,6 +45,8 @@ fn wire(b: *std.Build, m: *std.Build.Module, slow: bool) void {
     m.addImport("mlx_steel_sources", m.import_table.get("mlx_serve").?.import_table.get("mlx_steel_sources").?);
     const opts = b.addOptions();
     opts.addOption(bool, "slow_tests", slow);
+    // The pack converter, which src/pack_test.zig runs on a tiny checkpoint.
+    opts.addOptionPath("pack_script", b.path("scripts/dsv41_nvfp4_pack.py"));
     m.addOptions("build_options", opts);
 }
 

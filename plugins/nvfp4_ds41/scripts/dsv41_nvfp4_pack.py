@@ -14,6 +14,15 @@ Every converted tensor keeps NVIDIA's bytes; only the safetensors headers change
   Engram tables (U8 e2m1 rows, F8_E8M0 `scale` per 32) keep their names; only their 8-bit float dtypes are relabelled
   U8 (the same bytes), which every safetensors reader loads.
 
+DeepSeek's own checkpoints (deepseek-ai/DeepSeek-V4.1-Flash-1017, -1214: `quantization_config` `quant_method` fp8,
+`scale_fmt` ue8m0, `expert_dtype` fp4, no ModelOpt `producer`) ship MXFP4 routed experts (I8 e2m1 pairs beside an
+F8_E8M0 `.scale` per 32: the rule above) and fp8 Engram tables: `layers.<l>.engram.embed.weight` F8_E4M3
+[rows, head_dim] beside `.scale` F8_E8M0 [rows, head_dim/32], both in one shard. Those tables keep their dtypes, and
+config.json is written (not linked): the source's plus `omlx_deepseek_v41.engram_tables`, one entry a table, keyed
+`language_model.layers.<l>.engram.embed` (the runner's `weights.load.dsv41_text_prefix`), naming the shard as both
+`weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
+in place, billed in their shard. NVIDIA's pack converts exactly as before.
+
 Each shard is an APFS clone of NVIDIA's (`cp -c`: no data copied) whose header is rewritten in place at the same
 length (padded with spaces), so every tensor keeps its offsets; a shard with no change is a symlink. The index is
 written new. Runs on the box that holds the pack, never on a laptop:
@@ -67,6 +76,10 @@ EXPERT_SIDE = "model-expert-scales.safetensors"
 GLOBAL_NAMES = {"w1": "gate_proj.expert_scale", "w3": "up_proj.expert_scale", "w2": "expert_scale"}
 EXPERT_RE = __import__("re").compile(r"^(layers\.\d+\.ffn\.experts\.\d+\.w[123])\.(weight|weight_scale|weight_scale_2|input_scale)$")
 BLOCK = 32
+# DeepSeek's own fp8 Engram table: `.weight` F8_E4M3 [rows, head_dim] and `.scale` F8_E8M0 [rows, head_dim/32].
+ENGRAM_RE = __import__("re").compile(r"^layers\.(\d+)\.engram\.embed\.(weight|scale)$")
+# The runner's text prefix (`weights.load.dsv41_text_prefix`): `openRawTable` keys a table's entry with it.
+TEXT_PREFIX = "language_model."
 DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1, "I8": 1, "U32": 4, "F32": 4, "BF16": 2, "F16": 2, "I32": 4, "I64": 8}
 
 
@@ -90,9 +103,65 @@ def nvfp4_expert(t, k):
     return m.group(1) if m and m.group(1) + ".weight_scale_2" in t else None
 
 
-def plan_shard(h, mx=False, nv=False):
+def deepseek_own(cfg):
+    """Whether config.json `cfg` is DeepSeek's own fp8 + MXFP4 release (not NVIDIA's ModelOpt export)."""
+    qc = cfg.get("quantization_config") if isinstance(cfg, dict) else None
+    return (isinstance(qc, dict) and qc.get("quant_method") == "fp8" and qc.get("scale_fmt") == "ue8m0"
+            and qc.get("expert_dtype") == "fp4" and "producer" not in qc)
+
+
+def engram_tables(h, name):
+    """DeepSeek's own fp8 Engram tables in shard `name` (header `h`): {layer: (rows, head_dim)}. A table whose weight
+    and scale are not both here, or not F8_E4M3 [rows, D] beside F8_E8M0 [rows, D/32], stops by name."""
+    parts = {}
+    for k, v in h.items():
+        m = ENGRAM_RE.match(k)
+        if m:
+            parts.setdefault(int(m.group(1)), {})[m.group(2)] = v
+    out = {}
+    for layer, p in sorted(parts.items()):
+        if set(p) != {"weight", "scale"}:
+            raise SystemExit(f"layers.{layer}.engram.embed: weight and scale not both in {name} (the runner reads one shard a table)")
+        w, s = p["weight"], p["scale"]
+        if w["dtype"] != "F8_E4M3" or len(w["shape"]) != 2 or w["shape"][1] % BLOCK:
+            raise SystemExit(f"layers.{layer}.engram.embed.weight: not F8_E4M3 [rows, a multiple of 32]: {w}")
+        rows, dim = w["shape"]
+        if s["dtype"] != "F8_E8M0" or s["shape"] != [rows, dim // BLOCK]:
+            raise SystemExit(f"layers.{layer}.engram.embed.scale: not F8_E8M0 [{rows}, {dim // BLOCK}]: {s}")
+        out[layer] = (rows, dim)
+    return out
+
+
+def engram_config(cfg, tables):
+    """config.json for DeepSeek's own pack: `cfg` plus `omlx_deepseek_v41.engram_tables`, one entry a table in
+    `tables` ({layer: shard}), in the form `openRawTable` reads."""
+    if "omlx_deepseek_v41" in cfg:
+        raise SystemExit("config.json: already has omlx_deepseek_v41; this converter writes it")
+    entries = {}
+    for layer, shard in sorted(tables.items()):
+        base = f"layers.{layer}.engram.embed"
+        entries[TEXT_PREFIX + base] = {"weight_file": shard, "weight_key": base + ".weight", "scale_file": shard,
+                                       "scale_key": base + ".scale", "bias_key": None, "bits": None, "group_size": None}
+    return dict(cfg, omlx_deepseek_v41={"version": 1, "engram_tables": entries})
+
+
+def check_engram_layers(cfg, found):
+    """`found` ({layer: (rows, head_dim)}) against the config's Engram layers, rows and head_dim."""
+    tc = cfg.get("text_config", cfg)
+    ids = tc.get("engram_layer_ids", [])
+    if sorted(found) != sorted(ids):
+        raise SystemExit(f"Engram tables for layers {sorted(found)}, config.json names {ids}")
+    for i, layer in enumerate(ids):
+        rows, dim = found[layer]
+        want = (tc.get("engram_num_embeddings") or [None] * len(ids))[i]
+        if (want is not None and rows != want) or dim != tc.get("engram_head_dim", dim):
+            raise SystemExit(f"layers.{layer}.engram.embed: [{rows}, {dim}], config.json says [{want}, {tc.get('engram_head_dim')}]")
+
+
+def plan_shard(h, mx=False, nv=False, own=False):
     """The shard's new header, the side scales it owes ([(base, out, in, block-scale tensor)]) and, with `mx` or `nv`,
-    its NVFP4 experts ([(base, out, in)])."""
+    its NVFP4 experts ([(base, out, in)]). With `own` (DeepSeek's own checkpoint) the fp8 Engram tables keep their
+    dtypes."""
     meta = h.get("__metadata__")
     t = {k: v for k, v in h.items() if k != "__metadata__"}
     new = {}
@@ -165,6 +234,10 @@ def plan_shard(h, mx=False, nv=False):
             changed = True
             new[k] = v
             continue
+        if own and ENGRAM_RE.match(k):
+            # DeepSeek's fp8 Engram table: read as stored (`openRawTable` wants F8_E4M3 and F8_E8M0).
+            new[k] = v
+            continue
         if v["dtype"] in ("F8_E4M3", "F8_E8M0"):
             # NVFP4 expert scales, Engram scales: the same bytes as U8.
             v["dtype"] = "U8"
@@ -210,6 +283,38 @@ def read_tensor(path, n, t):
         return bytes(out)
     finally:
         os.close(fd)
+
+
+
+def same_bytes(pa, na, ta, pb, nb, tb, chunk=256 << 20):
+    """Whether tensor `ta` of `pa` and `tb` of `pb` hold the same bytes, compared `chunk` at a time past the page cache:
+    a sampled tensor can be an Engram table of 100 GB, more than a whole read should hold in memory."""
+    (a0, a1), (b0, b1) = ta["data_offsets"], tb["data_offsets"]
+    if a1 - a0 != b1 - b0:
+        return False
+    fa, fb = os.open(pa, os.O_RDONLY), os.open(pb, os.O_RDONLY)
+    try:
+        if sys.platform == "darwin":
+            __import__("fcntl").fcntl(fa, 48, 1)
+            __import__("fcntl").fcntl(fb, 48, 1)
+        ba, bb = bytearray(min(chunk, a1 - a0)), bytearray(min(chunk, a1 - a0))
+        pos = 0
+        while pos < a1 - a0:
+            k = min(len(ba), a1 - a0 - pos)
+            for fd, buf, at in ((fa, ba, 8 + na + a0 + pos), (fb, bb, 8 + nb + b0 + pos)):
+                got = 0
+                while got < k:
+                    r = os.preadv(fd, [memoryview(buf)[got:k]], at + got)
+                    if r <= 0:
+                        raise SystemExit(f"{pa if fd == fa else pb}: short read")
+                    got += r
+            if memoryview(ba)[:k] != memoryview(bb)[:k]:
+                return False
+            pos += k
+        return True
+    finally:
+        os.close(fa)
+        os.close(fb)
 
 
 E2M1_ZERO = (0, 8)
@@ -356,13 +461,28 @@ def global_tensors(found):
     return out
 
 
-def convert(src, dst, mx=False, nv=False):
+def own_engram(src, shards):
+    """DeepSeek's own pack's config.json: the source's plus the Engram tables' entry, each table checked against the
+    config ({layer: shard} from the shard headers)."""
+    cfg = json.load(open(os.path.join(src, "config.json")))
+    found, where = {}, {}
+    for name in shards:
+        for layer, geo in engram_tables(read_header(os.path.join(src, name))[1], name).items():
+            if layer in found:
+                raise SystemExit(f"layers.{layer}.engram.embed: in {where[layer]} and {name}")
+            found[layer], where[layer] = geo, name
+    check_engram_layers(cfg, found)
+    return engram_config(cfg, where)
+
+
+def convert(src, dst, mx=False, nv=False, own=False):
     os.makedirs(dst, exist_ok=True)
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
     shards = sorted(set(idx["weight_map"].values()))
     for name in shards:
         if not os.path.exists(os.path.join(src, name)):
             raise SystemExit(f"{name}: missing in {src}")
+    own_cfg = own_engram(src, shards) if own else None
     weight_map = {}
     side_tensors = []  # (key, bytes, shape)
     found = {}  # (layer, proj) -> {expert: global}, with `nv`
@@ -371,7 +491,7 @@ def convert(src, dst, mx=False, nv=False):
         sp = os.path.join(src, name)
         dp = os.path.join(dst, name)
         n, h = read_header(sp)
-        new, side, changed, experts = plan_shard(h, mx, nv)
+        new, side, changed, experts = plan_shard(h, mx, nv, own)
         if os.path.lexists(dp):
             os.remove(dp)
         for base, out, inn, bk in side:
@@ -430,9 +550,17 @@ def convert(src, dst, mx=False, nv=False):
         os.remove(dv)
     shutil.copyfile(DRAFT_VOCAB_SRC, dv)
     print(f"{DRAFT_VOCAB}: DSpark's draft vocabulary, {len(open(dv).read().split())} ids", flush=True)
+    if own:
+        cp = os.path.join(dst, "config.json")
+        if os.path.lexists(cp):
+            os.remove(cp)
+        with open(cp, "w") as f:
+            json.dump(own_cfg, f, indent=2)
+            f.write("\n")
+        print(f"config.json: written, {len(own_cfg['omlx_deepseek_v41']['engram_tables'])} fp8 Engram tables named", flush=True)
     # Everything else (config, tokenizer, the reference code) as links.
     for e in os.listdir(src):
-        if e in shards or e == "model.safetensors.index.json" or e.startswith("."):
+        if e in shards or e == "model.safetensors.index.json" or e.startswith(".") or (own and e == "config.json"):
             continue
         dp = os.path.join(dst, e)
         if not os.path.lexists(dp):
@@ -458,7 +586,7 @@ def mx_same(job):
     return base, f"{bad} values differ" if bad else None
 
 
-def check(src, dst, mx=False, nv=False):
+def check(src, dst, mx=False, nv=False, own=False):
     idx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
     sidx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
     sn, sh = read_header(os.path.join(dst, SIDE))
@@ -468,6 +596,15 @@ def check(src, dst, mx=False, nv=False):
     sides = {}
     n_nv = 0
     found = {}
+    n_engram = 0
+    if own:
+        # config.json written, not linked: the source's plus exactly the Engram entry the shards call for.
+        cp = os.path.join(dst, "config.json")
+        if os.path.islink(cp) or not os.path.isfile(cp):
+            raise SystemExit(f"{cp}: not a written file")
+        want = own_engram(src, sorted(set(sidx["weight_map"].values())))
+        if json.load(open(cp)) != want:
+            raise SystemExit(f"{cp}: not the source config plus its Engram tables' entry")
     if nv:
         gn, gh = read_header(os.path.join(dst, EXPERT_SIDE))
     for name in sorted(set(sidx["weight_map"].values())):
@@ -527,8 +664,8 @@ def check(src, dst, mx=False, nv=False):
             if k.endswith(".scale") and ".engram.embed." not in k and k[:-6] + ".weight" in oh:
                 base = k[:-6]
                 if oh[base + ".weight"]["dtype"] == "F8_E4M3":
-                    nv = nh[base + ".block_scale"]
-                    if nv["data_offsets"] != v["data_offsets"]:
+                    nt = nh[base + ".block_scale"]
+                    if nt["data_offsets"] != v["data_offsets"]:
                         raise SystemExit(f"{k}: block grid moved")
                     out, inn = oh[base + ".weight"]["shape"]
                     grid = read_tensor(os.path.join(src, name), on, v)
@@ -541,24 +678,25 @@ def check(src, dst, mx=False, nv=False):
                             raise SystemExit(f"{base}.scales: row {r} is not its block's scale")
                     n_fp8 += 1
                 else:
-                    nv = nh[base + ".scales"]
-                    if nv["data_offsets"] != v["data_offsets"] or nv["dtype"] != "U8":
+                    nt = nh[base + ".scales"]
+                    if nt["data_offsets"] != v["data_offsets"] or nt["dtype"] != "U8":
                         raise SystemExit(f"{k}: fp4 scale moved")
                     n_fp4 += 1
                 continue
-            nv = nh[k]
-            if nv["data_offsets"] != v["data_offsets"] or nbytes(nv) != nbytes(v):
+            nt = nh[k]
+            if nt["data_offsets"] != v["data_offsets"] or nbytes(nt) != nbytes(v):
                 raise SystemExit(f"{k}: moved or resized")
-            if nv["dtype"] != v["dtype"]:
+            if nt["dtype"] != v["dtype"]:
+                if own and ENGRAM_RE.match(k):
+                    raise SystemExit(f"{k}: relabelled {nt['dtype']}; DeepSeek's fp8 Engram table keeps {v['dtype']}")
                 n_relabel += 1
+            n_engram += bool(own and k.endswith(".engram.embed.weight"))
             if idx["weight_map"].get(k) != name:
                 raise SystemExit(f"{k}: the index does not name {name}")
         # A sample of tensors byte for byte (clones share the blocks; this proves the header kept every offset).
         keys = [] if compact else [k for k in oh if k != "__metadata__" and not k.endswith(".scale") and k in nh]
         for k in rng.sample(keys, min(4, len(keys))):
-            a = read_tensor(os.path.join(src, name), on, oh[k])
-            b = read_tensor(os.path.join(dst, name), nn, nh[k])
-            if a != b:
+            if not same_bytes(os.path.join(src, name), on, oh[k], os.path.join(dst, name), nn, nh[k]):
                 raise SystemExit(f"{k}: bytes differ")
     if mx_jobs:
         from multiprocessing import Pool
@@ -582,6 +720,8 @@ def check(src, dst, mx=False, nv=False):
     print(f"check: {DRAFT_VOCAB} present, {'the shipped list' if same else 'not the shipped list (a rebuilt one?)'}")
     print(f"check: {n_fp8} fp8 grids expanded exactly, {n_fp4} fp4 scales renamed, {n_relabel} tensors relabelled, "
           f"{len(mx_jobs)} NVFP4 experts equal as mxfp4 value for value, offsets all kept")
+    if own:
+        print(f"check: {n_engram} fp8 Engram tables kept as F8_E4M3 + F8_E8M0 in place, config.json names each (omlx_deepseek_v41.engram_tables)")
 
 
 if __name__ == "__main__":
@@ -589,9 +729,13 @@ if __name__ == "__main__":
     if len(args) != 2:
         raise SystemExit(__doc__)
     mx = "--experts-mxfp4" in sys.argv
-    nv = not mx
+    # DeepSeek's own checkpoint (no NVFP4 experts, no globals): its fp8 Engram tables stay as stored.
+    own = deepseek_own(json.load(open(os.path.join(args[0], "config.json"))))
+    if own and mx:
+        raise SystemExit("--experts-mxfp4: DeepSeek's own checkpoint ships its routed experts as MXFP4 already")
+    nv = not mx and not own
     if mx:
         mx_init()
     if "--check" not in sys.argv:
-        convert(args[0], args[1], mx, nv)
-    check(args[0], args[1], mx, nv)
+        convert(args[0], args[1], mx, nv, own)
+    check(args[0], args[1], mx, nv, own)
