@@ -43,6 +43,19 @@ var g_gdn_bat_state_reuse_logged: std.atomic.Value(bool) = .init(false);
 var g_w1_gdn_persist_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
 var g_w1_gdn_persist_logged: std.atomic.Value(bool) = .init(false);
 var g_w1_gdn_persist_i8_logged: std.atomic.Value(bool) = .init(false);
+var g_gdn_state_q8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+
+/// Opt-in Wave 14B INT8 quantized persistent GDN SSM state (`MLX_SERVE_GDN_STATE_Q8=1`, default OFF).
+pub fn gdnStateQ8Enabled() bool {
+    const cached = g_gdn_state_q8_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_GDN_STATE_Q8")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_gdn_state_q8_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
 
 /// Whether `MLX_SERVE_QWEN4_W1_GDN_PERSIST=1` is enabled (default `false` OFF until remote A/B verified).
 pub fn w1GdnPersistEnabled() bool {
@@ -538,6 +551,7 @@ pub const W1PersistLayer = struct {
     n_live: usize = 0,
     conv_bat: Array = .{ .ctx = null },
     ssm_bat: Array = .{ .ctx = null },
+    ssm_scale: ?Array = null,
     row_alive: [max_bat_cache_batch]bool = @splat(false),
     row_cache_keys: [max_bat_cache_batch]usize = @splat(0),
     row_slot_ids: [max_bat_cache_batch]u32 = @splat(w1_no_slot_id),
@@ -551,6 +565,7 @@ pub const W1PersistLayer = struct {
         self.n_live = 0;
         self.conv_bat = .{ .ctx = null };
         self.ssm_bat = .{ .ctx = null };
+        self.ssm_scale = null;
         @memset(&self.row_alive, false);
         @memset(&self.row_cache_keys, 0);
         @memset(&self.row_slot_ids, w1_no_slot_id);
@@ -559,16 +574,18 @@ pub const W1PersistLayer = struct {
         @memset(&self.row_entry_ssm_ctxs, null);
     }
 
-    fn detachArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array } {
+    fn detachArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array, ssm_scale: ?Array } {
         const out_c = self.conv_bat;
         const out_s = self.ssm_bat;
+        const out_sc = self.ssm_scale;
         self.initInPlace();
-        return .{ .conv = out_c, .ssm = out_s };
+        return .{ .conv = out_c, .ssm = out_s, .ssm_scale = out_sc };
     }
 
     pub fn deinit(self: *W1PersistLayer) void {
         cmm.freeArr(&self.conv_bat);
         cmm.freeArr(&self.ssm_bat);
+        if (self.ssm_scale) |*sc| cmm.freeArr(sc);
         self.initInPlace();
     }
 };
@@ -602,6 +619,7 @@ pub const W1PersistGdnPool = struct {
         if (slot_id == w1_no_slot_id or !self.active.load(.acquire)) return;
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -624,6 +642,7 @@ pub const W1PersistGdnPool = struct {
                     const det = ly.detachArraysLocked();
                     free_c[li] = det.conv;
                     free_s[li] = det.ssm;
+                    if (det.ssm_scale) |sc| free_sc[li] = sc;
                 }
             }
             if (changed) {
@@ -633,6 +652,7 @@ pub const W1PersistGdnPool = struct {
         }
         for (&free_c) |*a| cmm.freeArr(a);
         for (&free_s) |*a| cmm.freeArr(a);
+        for (&free_sc) |*a| cmm.freeArr(a);
     }
 
     /// O(1) tombstone by `abi.Handle` address (e.g. slot reset at `pos == 0` or unit tests).
@@ -641,6 +661,7 @@ pub const W1PersistGdnPool = struct {
         const key = @intFromPtr(cache);
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -663,6 +684,7 @@ pub const W1PersistGdnPool = struct {
                     const det = ly.detachArraysLocked();
                     free_c[li] = det.conv;
                     free_s[li] = det.ssm;
+                    if (det.ssm_scale) |sc| free_sc[li] = sc;
                 }
             }
             if (changed) {
@@ -672,6 +694,7 @@ pub const W1PersistGdnPool = struct {
         }
         for (&free_c) |*a| cmm.freeArr(a);
         for (&free_s) |*a| cmm.freeArr(a);
+        for (&free_sc) |*a| cmm.freeArr(a);
     }
 
     /// Export a single bound slot (matched by `slot_id` or `cache` handle) back to `cache_ops.set_state`
@@ -699,6 +722,7 @@ pub const W1PersistGdnPool = struct {
         var n_items: usize = 0;
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         defer {
             for (items[0..n_items]) |*it| {
                 cmm.freeArr(&it.conv_bat);
@@ -706,6 +730,7 @@ pub const W1PersistGdnPool = struct {
             }
             for (&free_c) |*a| cmm.freeArr(a);
             for (&free_s) |*a| cmm.freeArr(a);
+            for (&free_sc) |*a| cmm.freeArr(a);
         }
 
         {
@@ -750,6 +775,7 @@ pub const W1PersistGdnPool = struct {
                     const det = ly.detachArraysLocked();
                     free_c[li] = det.conv;
                     free_s[li] = det.ssm;
+                    if (det.ssm_scale) |sc| free_sc[li] = sc;
                 }
             }
             if (changed) {
@@ -794,6 +820,7 @@ pub const W1PersistGdnPool = struct {
     pub fn clearAll(self: *W1PersistGdnPool) void {
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
@@ -802,11 +829,13 @@ pub const W1PersistGdnPool = struct {
                 const det = ly.detachArraysLocked();
                 free_c[li] = det.conv;
                 free_s[li] = det.ssm;
+                if (det.ssm_scale) |sc| free_sc[li] = sc;
             }
             self.active.store(false, .release);
         }
         for (&free_c) |*a| cmm.freeArr(a);
         for (&free_s) |*a| cmm.freeArr(a);
+        for (&free_sc) |*a| cmm.freeArr(a);
     }
 
     pub fn deinit(self: *W1PersistGdnPool) void {
@@ -2020,6 +2049,7 @@ pub fn forwardBatchedDecodePersist(
     // Commit updated merged [B, ...] conv + SSM states into the persistent pool (zero slices, zero set_state!).
     var drop_conv: Array = .{ .ctx = null };
     var drop_ssm: Array = .{ .ctx = null };
+    var drop_ssm_sc: Array = .{ .ctx = null };
     var need_flush_outputs = false;
     {
         _ = std.c.pthread_mutex_lock(&pool.mu);
@@ -2028,6 +2058,7 @@ pub fn forwardBatchedDecodePersist(
         const det = ly.detachArraysLocked();
         drop_conv = det.conv;
         drop_ssm = det.ssm;
+        if (det.ssm_scale) |ssm_sc| drop_ssm_sc = ssm_sc;
         if (pool.persist_epoch.load(.acquire) == epoch_snap) {
             ly.has_data = true;
             ly.cap = b_cnt;
@@ -2036,6 +2067,7 @@ pub fn forwardBatchedDecodePersist(
             next_conv_out = .{ .ctx = null };
             ly.ssm_bat = next_ssm_out;
             next_ssm_out = .{ .ctx = null };
+            ly.ssm_scale = null;
             for (0..b_cnt) |bi| {
                 ly.row_alive[bi] = true;
                 ly.row_cache_keys[bi] = in_keys[bi];
@@ -2052,6 +2084,7 @@ pub fn forwardBatchedDecodePersist(
     }
     cmm.freeArr(&drop_conv);
     cmm.freeArr(&drop_ssm);
+    cmm.freeArr(&drop_ssm_sc);
     if (need_flush_outputs) {
         // Epoch changed mid-step (e.g. an unrelated slot was tombstoned/flushed); never drop
         // this batch's updated conv/SSM state — materialize and write all lanes back to `cache_ops`.

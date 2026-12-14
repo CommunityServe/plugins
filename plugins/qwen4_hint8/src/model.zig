@@ -31,6 +31,8 @@ const round_writes = @import("round_writes.zig");
 const Array = cmm.Array;
 const Stream = cmm.Stream;
 
+var g_prefill_kv_pool_logged: std.atomic.Value(bool) = .init(false);
+
 pub const SlotState = struct {
     ple_state: ple.PleSlotState = .{},
     qsa_layers: []attn.QsaSlotLayer,
@@ -45,6 +47,9 @@ pub const SlotState = struct {
     ple_group_bound: bool = false,
     ple_group_row: u16 = 0,
     ple_group_gen: u64 = 0,
+    /// Persistent tombstoned trunk KV+QSA pool membership (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`).
+    kv_pool_bound: bool = false,
+    kv_pool_epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -62,6 +67,8 @@ pub const SlotState = struct {
         self.ple_group_bound = false;
         self.ple_group_row = 0;
         self.ple_group_gen = 0;
+        self.kv_pool_bound = false;
+        self.kv_pool_epoch +%= 1;
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();
@@ -357,6 +364,7 @@ pub fn forward(
     if (offset == 0) {
         m.gdn_scratch.tombstoneW1Handle(cache);
         if (slot_id != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_id);
+        m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
         slot.reset();
         if (mtp_slot) |ms| {
             if (ms.dflash2_state) |*ds| {
@@ -420,6 +428,114 @@ pub fn forward(
         _ = mlx.mlx_array_free(ang);
     };
     const eps_arr_opt: ?Array = if (m.gdn_scratch.eps_arr.ctx != null) m.gdn_scratch.eps_arr else null;
+
+    var kv_pool_full_idxs: [attn.TrunkGroupKvPool.max_pool_layers]usize = undefined;
+    var n_full_pool: usize = 0;
+    for (m.layers, 0..) |*ly_p, li_p| {
+        if (ly_p.attn == .full) {
+            if (n_full_pool < attn.TrunkGroupKvPool.max_pool_layers) {
+                kv_pool_full_idxs[n_full_pool] = li_p;
+            }
+            n_full_pool += 1;
+        }
+    }
+    var use_kv_pool_solo = false;
+    var kv_pool_row: usize = 0;
+    {
+        const kv_pool_cap_cfg: c_int = attn.groupKvPoolMaxCap();
+        const ratio_p: c_int = @intCast(c.indexer_compress_ratio);
+        const idx_hd_p: c_int = @intCast(c.indexer_head_dim);
+        const hd_p: c_int = @intCast(c.head_dim);
+        const rd_p: c_int = @intCast(c.rotaryDims());
+        const kv_h_p: c_int = @intCast(c.num_key_value_heads);
+        const is_prefill_fwd = if (@hasField(abi.Forward, "prefill"))
+            (f.size < @offsetOf(abi.Forward, "prefill") + @sizeOf(bool) or f.prefill)
+        else
+            true;
+        var want_pool_solo = attn.groupKvPoolActiveFor(c) and
+            !compileDecodeEnabled() and
+            offset >= 0 and
+            ((offset == 0 and seq_len >= 2) or (offset > 0 and slot.kv_pool_bound and (seq_len >= 2 or (seq_len == 1 and is_prefill_fwd)))) and
+            offset + seq_len <= kv_pool_cap_cfg and
+            !(offset == 0 and f.logits == .none and seq_len >= kv_pool_cap_cfg) and
+            n_full_pool > 0 and
+            n_full_pool <= attn.TrunkGroupKvPool.max_pool_layers and
+            mlx.streamIsGpu(s) and
+            mlx.mlx_array_dtype(m.embed_w) == .bfloat16 and
+            ratio_p == 4 and
+            idx_hd_p == 128 and
+            hd_p == 256 and
+            (rd_p == 64 or rd_p == 0) and
+            (offset > 0 or m.trunk_kv_pool.active_count + 1 <= attn.TrunkGroupKvPool.max_pool_cap);
+        if (want_pool_solo) {
+            for (0..n_full_pool) |qi_chk| {
+                if (cache_ops.len(cache, attn.kvCacheLayerIdx(c, @intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
+                    want_pool_solo = false;
+                    break;
+                }
+            }
+        }
+        if (want_pool_solo and offset > 0) {
+            if (m.trunk_kv_pool.findSlot(attn.TrunkGroupKvPool.slotKey(slot))) |existing_row| {
+                const ent = &m.trunk_kv_pool.slots[existing_row];
+                var hist_match = (ent.slot_epoch == slot.kv_pool_epoch and
+                    ent.base_cache_len == 0 and
+                    ent.qsa_host_synced and
+                    ent.kv_len == offset and
+                    m.trunk_kv_pool.n_layers == n_full_pool and
+                    offset + seq_len <= m.trunk_kv_pool.kv_cap);
+                if (hist_match) {
+                    const exp_nb = @divTrunc(offset, 4);
+                    const exp_rem = @rem(offset, 4);
+                    for (0..n_full_pool) |qi_chk| {
+                        const ql = &slot.qsa_layers[kv_pool_full_idxs[qi_chk]];
+                        const tail_len: c_int = if (ql.raw_tail.ctx != null) mlx.getShape(ql.raw_tail)[1] else 0;
+                        if (ql.hist_len != offset or ql.pending_k_len != 0 or ql.pooledCount() != exp_nb or tail_len != exp_rem) {
+                            hist_match = false;
+                            break;
+                        }
+                    }
+                }
+                if (hist_match) {
+                    try m.trunk_kv_pool.syncDeps();
+                    kv_pool_row = existing_row;
+                    use_kv_pool_solo = true;
+                }
+            }
+        } else if (want_pool_solo) {
+            const need_cap = @max(@as(usize, 2), m.trunk_kv_pool.active_count + 1);
+            if (m.trunk_kv_pool.ensureCapacity(
+                n_full_pool,
+                kv_pool_full_idxs[0..n_full_pool],
+                need_cap,
+                kv_h_p,
+                kv_pool_cap_cfg,
+                s,
+            )) |_| {
+                try m.trunk_kv_pool.syncDeps();
+                if (m.trunk_kv_pool.bindSlotForPrefill(
+                    attn.TrunkGroupKvPool.slotKey(slot),
+                    &slot.kv_pool_bound,
+                    &slot.kv_pool_epoch,
+                    slot.qsa_layers,
+                    0,
+                    s,
+                )) |row_idx| {
+                    kv_pool_row = row_idx;
+                    use_kv_pool_solo = true;
+                } else |_| {}
+            } else |_| {}
+        }
+    }
+    if (!use_kv_pool_solo and slot.kv_pool_bound) {
+        try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
+    }
+    errdefer if (use_kv_pool_solo) {
+        m.trunk_kv_pool.syncDeps() catch {};
+        m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
+        slot.kv_pool_bound = false;
+        slot.kv_pool_epoch +%= 1;
+    };
 
     // Embed token ids and tile across hc residual streams: [1, S, hc * hidden]
     var h = blk: {
@@ -817,7 +933,11 @@ pub fn forward(
                     const a_q_opt: ?Array = if (pre_a.mixed_q.ctx != null) pre_a.mixed_q else null;
                     const a_s_opt: ?Array = if (pre_a.mixed_s.ctx != null) pre_a.mixed_s else null;
                     const tat0 = if (do_rl) monoNs() else 0;
-                    attn_out = try attn.forwardWithPreQuant(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, qi, offset, batch, seq_len, angles_opt, eps_arr_opt, s);
+                    const pool_target_solo: ?attn.PrefillKvPoolTarget = if (use_kv_pool_solo)
+                        .{ .pool = &m.trunk_kv_pool, .qi = @intCast(qi), .row = kv_pool_row }
+                    else
+                        null;
+                    attn_out = try attn.forwardWithPreQuantPooled(c, aw, &slot.qsa_layers[li], pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, cache_ops, cache, attn.kvCacheLayerIdx(c, qi, li), offset, batch, seq_len, angles_opt, eps_arr_opt, pool_target_solo, s);
                     if (do_rl) {
                         syncArr(attn_out);
                         ns_attn += monoNs() - tat0;
@@ -1138,6 +1258,10 @@ pub fn forward(
     }
 
     try hc.hcFlush(c, &h, batch, seq_len, &pending, s);
+    if (use_kv_pool_solo) {
+        m.trunk_kv_pool.finishPrefillSlot(kv_pool_row, offset + seq_len);
+        try m.trunk_kv_pool.syncDeps();
+    }
     const df2_async = df2_active and df2AsyncPrefillEnabled();
     if (df2_active and !df2_async) {
         const dw = &m.dflash2.?;
@@ -1315,6 +1439,7 @@ pub fn forwardBatched(
         if (off_buf[bi] == 0) {
             m.gdn_scratch.tombstoneW1Handle(caches[bi]);
             if (sids_opt) |sids| m.gdn_scratch.tombstoneW1Slot(sids[bi]);
+            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[bi]));
             slots[bi].reset();
             if (mtp_slots[bi]) |ms| {
                 if (ms.dflash2_state) |*ds| {
@@ -1323,7 +1448,7 @@ pub fn forwardBatched(
                 ms.reset();
             }
         } else {
-            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 any_persist_bound = true;
             }
             if (mtp_slots[bi]) |ms| {
@@ -1340,7 +1465,7 @@ pub fn forwardBatched(
     if (any_persist_bound) {
         try mtp_mod.flushPersistentGroupsForModel(m, s);
         for (0..b_cnt) |bi| {
-            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound) {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 try mtp_mod.flushSlotFromPersistentGroup(m, slots[bi], caches[bi], cache_ops);
             }
         }
@@ -1447,7 +1572,7 @@ pub fn forwardBatched(
             },
             .full => |*aw| blk_full: {
                 for (0..b_cnt) |bi| qsa_buf[bi] = &slots[bi].qsa_layers[li];
-                const ao = try attn.forwardBatchedDecodeWithPrecomputed(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, qi, off_buf[0..b_cnt], eps_arr_opt, ang_all_opt, s);
+                const ao = try attn.forwardBatchedDecodeWithPrecomputed(m.allocator, c, aw, qsa_buf[0..b_cnt], pre_a.mixed, a_rot_opt, cache_ops, caches, attn.kvCacheLayerIdx(c, qi, li), off_buf[0..b_cnt], eps_arr_opt, ang_all_opt, s);
                 if (do_rl) {
                     syncArr(ao);
                     ns_attn += monoNs() - tat0;
@@ -1670,6 +1795,7 @@ pub fn forwardPrefillGroup(
         if (offsets[k] == 0) {
             m.gdn_scratch.tombstoneW1Handle(caches[k]);
             if (slot_ids[k] != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_ids[k]);
+            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k]));
             slots[k].reset();
             if (mtp_slots[k]) |ms| {
                 if (ms.dflash2_state) |*ds| {
@@ -1678,7 +1804,7 @@ pub fn forwardPrefillGroup(
                 ms.reset();
             }
         } else {
-            if (slots[k].gdn_group_bound or slots[k].ple_group_bound) {
+            if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 any_persist_bound = true;
             }
             if (mtp_slots[k]) |ms| {
@@ -1699,10 +1825,146 @@ pub fn forwardPrefillGroup(
         }
     }
 
-    if (any_persist_bound) {
-        try mtp_mod.flushPersistentGroupsForModel(m, s);
+    var kv_pool_full_idxs: [attn.TrunkGroupKvPool.max_pool_layers]usize = @splat(0);
+    var n_full_pool: usize = 0;
+    for (m.layers, 0..) |*ly_p, li_p| {
+        if (ly_p.attn == .full) {
+            if (n_full_pool < attn.TrunkGroupKvPool.max_pool_layers) {
+                kv_pool_full_idxs[n_full_pool] = li_p;
+            }
+            n_full_pool += 1;
+        }
+    }
+    var use_kv_pool_prefill: bool = false;
+    var kv_pool_rows: [mtp_mod.max_group_lanes]usize = @splat(0);
+    {
+        const kv_pool_cap_cfg: c_int = attn.groupKvPoolMaxCap();
+        const ratio_p: c_int = @intCast(c.indexer_compress_ratio);
+        const idx_hd_p: c_int = @intCast(c.indexer_head_dim);
+        const rd_p: c_int = @intCast(c.rotaryDims());
+        var want_pool_pf = attn.groupKvPoolActiveFor(c) and
+            n >= 2 and
+            n <= attn.TrunkGroupKvPool.max_pool_cap and
+            n_full_pool > 0 and
+            n_full_pool <= attn.TrunkGroupKvPool.max_pool_layers and
+            mlx.streamIsGpu(s) and
+            mlx.mlx_array_dtype(m.embed_w) == .bfloat16 and
+            ratio_p == 4 and
+            idx_hd_p == 128 and
+            hd == 256 and
+            (rd_p == 64 or rd_p == 0);
+        var need_new_rows: usize = 0;
+        if (want_pool_pf) {
+            const li0 = kv_pool_full_idxs[0];
+            for (0..n) |k| {
+                if (slots[k].gdn_group_bound or slots[k].ple_group_bound) {
+                    want_pool_pf = false;
+                    break;
+                }
+                if (offsets[k] < 0 or offsets[k] + seqs[k] > kv_pool_cap_cfg) {
+                    want_pool_pf = false;
+                    break;
+                }
+                for (0..n_full_pool) |qi_chk| {
+                    if (cache_ops.len(caches[k], attn.kvCacheLayerIdx(c, @intCast(qi_chk), kv_pool_full_idxs[qi_chk])) != 0) {
+                        want_pool_pf = false;
+                        break;
+                    }
+                }
+                if (!want_pool_pf) break;
+                if (offsets[k] == 0) {
+                    need_new_rows += 1;
+                } else {
+                    if (!slots[k].kv_pool_bound) {
+                        want_pool_pf = false;
+                        break;
+                    }
+                    const row_opt = m.trunk_kv_pool.findSlot(attn.TrunkGroupKvPool.slotKey(slots[k]));
+                    if (row_opt == null) {
+                        want_pool_pf = false;
+                        break;
+                    }
+                    const ent = &m.trunk_kv_pool.slots[row_opt.?];
+                    if (ent.slot_epoch != slots[k].kv_pool_epoch or
+                        ent.base_cache_len != 0 or
+                        !ent.qsa_host_synced or
+                        ent.kv_len != offsets[k] or
+                        slots[k].qsa_layers[li0].hist_len != offsets[k])
+                    {
+                        want_pool_pf = false;
+                        break;
+                    }
+                    const exp_nb_g = @divTrunc(offsets[k], 4);
+                    const exp_rem_g = @rem(offsets[k], 4);
+                    for (0..n_full_pool) |qi_g| {
+                        const ql_g = &slots[k].qsa_layers[kv_pool_full_idxs[qi_g]];
+                        const tail_len_g: c_int = if (ql_g.raw_tail.ctx != null) mlx.getShape(ql_g.raw_tail)[1] else 0;
+                        if (ql_g.hist_len != offsets[k] or ql_g.pending_k_len != 0 or ql_g.pooledCount() != exp_nb_g or tail_len_g != exp_rem_g) {
+                            want_pool_pf = false;
+                            break;
+                        }
+                    }
+                    if (!want_pool_pf) break;
+                }
+            }
+        }
+        if (want_pool_pf and m.trunk_kv_pool.active_count + need_new_rows > attn.TrunkGroupKvPool.max_pool_cap) {
+            want_pool_pf = false;
+        }
+        if (want_pool_pf) {
+            const need_cap = @max(n, m.trunk_kv_pool.active_count + need_new_rows);
+            if (m.trunk_kv_pool.ensureCapacity(
+                n_full_pool,
+                kv_pool_full_idxs[0..n_full_pool],
+                need_cap,
+                kv_h,
+                kv_pool_cap_cfg,
+                s,
+            )) |_| {
+                try m.trunk_kv_pool.syncDeps();
+                var bound_n: usize = 0;
+                var all_ok = true;
+                for (0..n) |k| {
+                    if (m.trunk_kv_pool.bindSlotForPrefill(
+                        attn.TrunkGroupKvPool.slotKey(slots[k]),
+                        &slots[k].kv_pool_bound,
+                        &slots[k].kv_pool_epoch,
+                        slots[k].qsa_layers,
+                        offsets[k],
+                        s,
+                    )) |row_idx| {
+                        kv_pool_rows[k] = row_idx;
+                        bound_n = k + 1;
+                    } else |_| {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    use_kv_pool_prefill = true;
+                } else {
+                    for (0..bound_n) |k_u| {
+                        if (offsets[k_u] == 0) {
+                            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k_u]));
+                            slots[k_u].kv_pool_bound = false;
+                        }
+                    }
+                }
+            } else |_| {}
+        }
+    }
+    errdefer if (use_kv_pool_prefill) {
+        m.trunk_kv_pool.syncDeps() catch {};
+        for (0..n) |k_err| {
+            m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k_err]));
+            slots[k_err].kv_pool_bound = false;
+            slots[k_err].kv_pool_epoch +%= 1;
+        }
+    };
+
+    if (!use_kv_pool_prefill and any_persist_bound) {
         for (0..n) |k| {
-            if (slots[k].gdn_group_bound or slots[k].ple_group_bound) {
+            if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 try mtp_mod.flushSlotFromPersistentGroup(m, slots[k], caches[k], cache_ops);
             }
         }
@@ -1893,8 +2155,13 @@ pub fn forwardPrefillGroup(
                 const tat0 = if (do_rl) monoNs() else 0;
                 var proj = try attn.projectAttnInputs(c, aw, pre_a.mixed, a_rot_opt, a_q_opt, a_s_opt, 1, total_tokens, h_count, kv_h, hd, s);
                 defer proj.deinit();
+                const kv_layer_pf: u32 = attn.kvCacheLayerIdx(c, qi, li);
                 for (0..n) |k| {
-                    parts[k] = try attn.forwardCoreFromPreProj(
+                    const pool_target: ?attn.PrefillKvPoolTarget = if (use_kv_pool_prefill)
+                        .{ .pool = &m.trunk_kv_pool, .qi = @intCast(qi), .row = kv_pool_rows[k] }
+                    else
+                        null;
+                    parts[k] = try attn.forwardCoreFromPreProjPooled(
                         c,
                         aw,
                         &slots[k].qsa_layers[li],
@@ -1906,10 +2173,11 @@ pub fn forwardPrefillGroup(
                         seqs[k],
                         cache_ops,
                         caches[k],
-                        qi,
+                        kv_layer_pf,
                         offsets[k],
                         angles_per_slot[k],
                         eps_arr_opt,
+                        pool_target,
                         s,
                     );
                     parts_made = k + 1;
@@ -2148,6 +2416,18 @@ pub fn forwardPrefillGroup(
     }
 
     try hc.hcFlush(c, &h, 1, total_tokens, &pending, s);
+
+    if (use_kv_pool_prefill) {
+        for (0..n) |k| {
+            m.trunk_kv_pool.finishPrefillSlot(kv_pool_rows[k], offsets[k] + seqs[k]);
+        }
+        try m.trunk_kv_pool.syncDeps();
+        if (!g_prefill_kv_pool_logged.swap(true, .monotonic)) {
+            kit.log.info("[qwen4_hint8] engaged direct TrunkGroupKvPool prefill (n={d}, total_tokens={d}, cap={d}, kv_cap={d})\n", .{
+                n, total_tokens, m.trunk_kv_pool.cap, m.trunk_kv_pool.kv_cap,
+            });
+        }
+    }
 
     if (df2_any) {
         const dw = &m.dflash2.?;
@@ -4632,7 +4912,7 @@ pub fn attnFromPrePrep(
     };
 
     var kv_view: abi.KvView = .{};
-    const v_app = cache_ops.append(cache, qi, .{ .ctx = reg_c.k_rope.ctx }, .{ .ctx = reg_c.v_t.ctx }, 0, .{ .ctx = s.ctx }, &kv_view);
+    const v_app = cache_ops.append(cache, attn.kvCacheLayerIdx(c, qi, li), .{ .ctx = reg_c.k_rope.ctx }, .{ .ctx = reg_c.v_t.ctx }, 0, .{ .ctx = s.ctx }, &kv_view);
     if (!v_app.isOk()) return error.CacheAppendFailed;
     defer cache_ops.release(&kv_view);
 

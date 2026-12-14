@@ -7952,7 +7952,7 @@ fn dflashRingWriteBatch(
     };
     const key = DflashRingWriteCfgKey{ .dt = dt, .hkv = hkv, .d = d_dim, .ring_cap = ring_cap, .m_acc = m_acc };
     var owned_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-    const cfg = if (m_acc <= 512) (g_dflash_ring_write_cfgs.get(key) orelse blk_c: {
+    const cfg = if (m_acc <= 1024) (g_dflash_ring_write_cfgs.get(key) orelse blk_c: {
         const c_new = mlx.mlx_fast_metal_kernel_config_new();
         errdefer {
             _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
@@ -8140,6 +8140,8 @@ fn dflashPoolExportRow(
 pub const Dflash2GroupKvPool = struct {
     pub const max_pool_layers: usize = 16;
     pub const max_pool_cap: usize = 256;
+    const ht_cap: usize = 512;
+    const ht_mask: usize = ht_cap - 1;
 
     pub const SlotEntry = struct {
         slot_key: usize = 0,
@@ -8153,6 +8155,8 @@ pub const Dflash2GroupKvPool = struct {
     kv: [max_pool_layers]Array = @splat(.{ .ctx = null }),
     sync: [max_pool_layers]Array = @splat(.{ .ctx = null }),
     slots: [max_pool_cap]SlotEntry = @splat(.{}),
+    ht_keys: [ht_cap]usize = @splat(0),
+    ht_rows: [ht_cap]u16 = @splat(0),
     free_rows: [max_pool_cap]u16 = @splat(0),
     free_top: usize = 0,
     n_layers: usize = 0,
@@ -8167,12 +8171,53 @@ pub const Dflash2GroupKvPool = struct {
         return @intFromPtr(st);
     }
 
+    inline fn htHash(key: usize) usize {
+        return ((key >> 4) *% 0x9e3779b97f4a7c15) >> (64 - 9);
+    }
+
+    fn htInsert(self: *Dflash2GroupKvPool, key: usize, row: usize) void {
+        if (key == 0) return;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0 and self.ht_keys[idx] != key) {
+            idx = (idx + 1) & ht_mask;
+        }
+        self.ht_keys[idx] = key;
+        self.ht_rows[idx] = @intCast(row);
+    }
+
+    fn htRemove(self: *Dflash2GroupKvPool, key: usize) void {
+        if (key == 0) return;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0) {
+            if (self.ht_keys[idx] == key) break;
+            idx = (idx + 1) & ht_mask;
+        }
+        if (self.ht_keys[idx] == 0) return;
+        var hole = idx;
+        var cur = (hole + 1) & ht_mask;
+        while (self.ht_keys[cur] != 0) {
+            const home = htHash(self.ht_keys[cur]);
+            const dist_hole = (hole -% home) & ht_mask;
+            const dist_cur = (cur -% home) & ht_mask;
+            if (dist_hole < dist_cur) {
+                self.ht_keys[hole] = self.ht_keys[cur];
+                self.ht_rows[hole] = self.ht_rows[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & ht_mask;
+        }
+        self.ht_keys[hole] = 0;
+        self.ht_rows[hole] = 0;
+    }
+
     pub fn deinit(self: *Dflash2GroupKvPool) void {
         for (0..max_pool_layers) |li| {
             cmm.freeArr(&self.kv[li]);
             cmm.freeArr(&self.sync[li]);
         }
         @memset(&self.slots, .{});
+        @memset(&self.ht_keys, 0);
+        @memset(&self.ht_rows, 0);
         self.free_top = 0;
         self.n_layers = 0;
         self.cap = 0;
@@ -8189,8 +8234,14 @@ pub const Dflash2GroupKvPool = struct {
 
     pub fn findSlot(self: *const Dflash2GroupKvPool, key: usize) ?usize {
         if (key == 0 or self.cap == 0) return null;
-        for (0..self.cap) |r| {
-            if (self.slots[r].active and self.slots[r].slot_key == key) return r;
+        var idx = htHash(key);
+        while (self.ht_keys[idx] != 0) {
+            if (self.ht_keys[idx] == key) {
+                const r: usize = self.ht_rows[idx];
+                if (r < self.cap and self.slots[r].active and self.slots[r].slot_key == key) return r;
+                return null;
+            }
+            idx = (idx + 1) & ht_mask;
         }
         return null;
     }
@@ -8203,6 +8254,8 @@ pub const Dflash2GroupKvPool = struct {
 
     fn tombstoneRow(self: *Dflash2GroupKvPool, row: usize) void {
         if (row >= self.cap or !self.slots[row].active) return;
+        const old_key = self.slots[row].slot_key;
+        self.htRemove(old_key);
         self.slots[row] = .{};
         self.free_rows[self.free_top] = @intCast(row);
         self.free_top += 1;
@@ -8365,6 +8418,7 @@ pub const Dflash2GroupKvPool = struct {
                 .ctx_len = copy_len,
                 .base_pos = st.base_pos + skip,
             };
+            self.htInsert(key, row);
         } else {
             self.slots[row] = .{
                 .slot_key = key,
@@ -8374,6 +8428,7 @@ pub const Dflash2GroupKvPool = struct {
                 .ctx_len = 0,
                 .base_pos = st.base_pos,
             };
+            self.htInsert(key, row);
         }
         return row;
     }
