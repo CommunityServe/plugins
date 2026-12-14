@@ -2,7 +2,7 @@
     .name = .turboexl3_hy4f,
     .version = "0.0.0",
     .fingerprint = 0xc2351b8e5417abb7,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         // turboexl3 (davidtai/turboexl3): the EXL3 kernels and its plugin-kit launcher.

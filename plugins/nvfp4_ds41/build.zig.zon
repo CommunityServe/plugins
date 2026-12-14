@@ -2,7 +2,7 @@
     .name = .nvfp4_ds41,
     .version = "0.1.0",
     .fingerprint = 0x785ec7cc3d5b1e27,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
     },

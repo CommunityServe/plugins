@@ -2,7 +2,7 @@
     .name = .ergo,
     .version = "0.1.0",
     .fingerprint = 0x8d78e5ba384c2462,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         .sushi_ds41 = .{ .path = "../sushi_ds41" },

@@ -2,7 +2,7 @@
     .name = .glm53f,
     .version = "0.1.0",
     .fingerprint = 0x43a7adf58649db53,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
     },

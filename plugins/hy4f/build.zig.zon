@@ -2,7 +2,7 @@
     .name = .hy4f,
     .version = "0.1.0",
     .fingerprint = 0x9b0d64b5c3e1a742,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
         // turboexl3 (davidtai/turboexl3): the fused finishes (gate, SwiGLU, q_b rope, the norms and prepares) and pg2 at
