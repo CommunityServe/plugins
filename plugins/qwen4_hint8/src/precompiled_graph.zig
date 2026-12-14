@@ -699,6 +699,7 @@ pub const LinCaptureIdx = struct {
     final_ssm: i16 = -1,
     root_ssm: i16 = -1,
     root_ssm_scale: i16 = -1,
+    root_ssm_sync: i16 = -1,
 };
 
 pub const Df2TapIdx = struct {
