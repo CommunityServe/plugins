@@ -41,6 +41,16 @@ var g_host_kernels: std.AutoHashMapUnmanaged(usize, void) = .empty;
 var g_host_kernels_overflow: std.atomic.Value(bool) = .init(false);
 var g_logged_engaged: std.atomic.Value(bool) = .init(false);
 
+/// Clears any host-latched MLX error after a recoverable opt-in failure (such as a PrecompiledGraph
+/// capture fallback to eager) so the server scheduler does not abort the request.
+pub fn dropHostLatchedError() void {
+    if (comptime has_host_launch and @hasField(raw_kit.abi.host.Host, "latch_drop_unless")) {
+        if (g_host.load(.acquire)) |h| {
+            h.latch_drop_unless(h.ctx, false);
+        }
+    }
+}
+
 /// Parse `MLX_SERVE_QWEN4_MLXLCA`: default OFF unless explicitly `"1"` or `"true"`.
 pub fn parseEnabledValue(raw_val: ?[]const u8) bool {
     const val = raw_val orelse return false;

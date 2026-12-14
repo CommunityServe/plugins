@@ -11039,7 +11039,7 @@ fn groupAttnOProjBlockConfig(aw: *const attn.FullAttnWeights, h_count: c_int, m_
 
 fn groupPlePersistFusedFromInputs(
     c: *const cfg_mod.Config,
-    pw: *const ple.PleLayerWeights,
+    pw: *const ple.PleWeights,
     pre_ple_emb: Array,
     prev_ple_conv: Array,
     rm_ple_opt: ?Array,

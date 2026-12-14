@@ -459,6 +459,7 @@ pub fn compileWithOpts(
         if (raw_g.ctx != null) _ = syms.free_fn(raw_g);
         var err_buf: [256]u8 = undefined;
         const mlx_msg = mlx.takeError(&err_buf);
+        kit.metal_launch.dropHostLatchedError();
         if (logEnabled()) {
             log.info("[qwen4_hint8] precompiled_graph compile failed (rc={d}, err={s}, mlx={s})\n", .{
                 rc,
