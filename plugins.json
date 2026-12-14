@@ -154,7 +154,8 @@
       "version": "0.1.0",
       "summary": "DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint, converted header-only and served with DSpark on M5-class Macs: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
       "models": [
-        "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)"
+        "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)",
+        "deepseek_v41 converted from deepseek-ai/DeepSeek-V4.1-Flash-1017 or -1214 (DeepSeek's own fp8 trunk, MXFP4 routed experts, fp8 Engram tables) by scripts/dsv41_nvfp4_pack.py"
       ],
       "requires_mlx_serve": ">=26.11.3",
       "fixture": "none",

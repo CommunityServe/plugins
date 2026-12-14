@@ -1,8 +1,9 @@
 //! nvfp4_ds41's claim and parse, MLX-free. It claims a DeepSeek-V4.1 pack converted from NVIDIA's
 //! DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py: `model_type` deepseek_v41, ModelOpt's
 //! `quantization_config` (NVIDIA's config.json, linked: `producer.name` modelopt beside `quant_method` fp8; or
-//! `quant_method` modelopt) and the converter's side shard of
-//! row scales, `model-mxfp8-scales.safetensors`. A marker claim outranks mlx-serve's in-tree deepseek_v41 (it claims by
+//! `quant_method` modelopt), or DeepSeek's own (deepseek-ai/DeepSeek-V4.1-Flash-1017, -1214: `quant_method` fp8,
+//! `scale_fmt` ue8m0, `expert_dtype` fp4, no `producer`), and the converter's side shard of row scales,
+//! `model-mxfp8-scales.safetensors`. A marker claim outranks mlx-serve's in-tree deepseek_v41 (it claims by
 //! `model_type`), and the in-tree plugin keeps every other V4.1 pack: NVIDIA's checkpoint as published, mlx-community's
 //! packs, sushi's STQ packs (sushi_ds41) and the EXL3 repacks (turboexl3_ds41). The parse is the copied runner's
 //! (`src/ds41/config.zig`); the served drafter's block holds the stages' drafts and `t1` (`native_block`).
@@ -40,8 +41,31 @@ pub fn isModelOpt(model_type: []const u8, config_json: []const u8) bool {
     return n == .string and std.mem.eql(u8, n.string, "modelopt");
 }
 
+/// Whether `config_json` names a deepseek_v41 pack in DeepSeek's own format (deepseek-ai/DeepSeek-V4.1-Flash-1017,
+/// -1214: an fp8 trunk with MXFP4 routed experts): `quantization_config` with `quant_method` fp8, `scale_fmt` ue8m0,
+/// `expert_dtype` fp4 and no ModelOpt `producer`.
+pub fn isDeepSeekOwn(model_type: []const u8, config_json: []const u8) bool {
+    if (!std.mem.eql(u8, model_type, model_types[0])) return false;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return false;
+    if (doc != .object) return false;
+    const qc = doc.object.get("quantization_config") orelse return false;
+    if (qc != .object) return false;
+    return strIs(qc.object.get("quant_method"), "fp8") and strIs(qc.object.get("scale_fmt"), "ue8m0") and
+        strIs(qc.object.get("expert_dtype"), "fp4") and qc.object.get("producer") == null;
+}
+
+fn strIs(v: ?std.json.Value, want: []const u8) bool {
+    const s = v orelse return false;
+    return s == .string and std.mem.eql(u8, s.string, want);
+}
+
+/// A pack the converter wrote: NVIDIA's ModelOpt checkpoint or DeepSeek's own, beside the converter's side shard.
 pub fn claims(model_type: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
-    if (!isModelOpt(model_type.slice(), config_json.slice())) return .no;
+    const mt = model_type.slice();
+    const cj = config_json.slice();
+    if (!isModelOpt(mt, cj) and !isDeepSeekOwn(mt, cj)) return .no;
     return if (dir.has(marker_file)) .by_marker else .no;
 }
 
@@ -96,6 +120,15 @@ test "nvfp4_ds41 claim: every pack the converter writes outranks mlx-serve's in-
     const mt: abi.Str = .of("deepseek_v41");
     const cd = converted.packDir();
     const rd = raw.packDir();
+    // DeepSeek's own config (deepseek-ai/DeepSeek-V4.1-Flash-1214's, written into the pack by the converter), converted
+    // and as published.
+    const own = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"fp8\",\"activation_scheme\":\"dynamic\",\"weight_block_size\":[32,32],\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}}";
+    const own_converted: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = own }, .{ .name = marker_file, .bytes = "" } } };
+    const own_raw: MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = own }} };
+    const ocd = own_converted.packDir();
+    const ord = own_raw.packDir();
+    try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(own), &ocd));
+    try t.expectEqual(abi.Claim.no, claims(mt, .of(own), &ord));
     // The in-tree runner claims by type; a marker claim outranks it, so an installed plugin serves the converted pack.
     try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(nv), &cd));
     try t.expect(@intFromEnum(claims(mt, .of(nv), &cd)) > @intFromEnum(abi.Claim.by_type));
@@ -106,3 +139,17 @@ test "nvfp4_ds41 claim: every pack the converter writes outranks mlx-serve's in-
     try t.expectEqual(abi.Claim.no, claims(mt, .of(stq), &cd));
 }
 
+test "nvfp4_ds41 claim: DeepSeek's own format needs fp8, ue8m0, fp4 experts and no ModelOpt producer" {
+    const t = std.testing;
+    const q = "{\"quantization_config\":{\"quant_method\":\"fp8\",\"activation_scheme\":\"dynamic\",\"weight_block_size\":[32,32],\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}}";
+    try t.expect(isDeepSeekOwn("deepseek_v41", q));
+    try t.expect(!isDeepSeekOwn("deepseek_v4", q));
+    // NVIDIA's ModelOpt export carries the same three fields beside its producer: that pack is isModelOpt's.
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\",\"producer\":{\"name\":\"modelopt\"}}}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"scale_fmt\":\"e8m0\",\"expert_dtype\":\"fp4\"}}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"fp8\",\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp8\"}}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"quant_method\":\"exl3\",\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":\"fp8\"}"));
+    try t.expect(!isDeepSeekOwn("deepseek_v41", "not json"));
+}
