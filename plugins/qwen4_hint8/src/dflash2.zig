@@ -19,6 +19,7 @@ const cfg_mod = @import("../config.zig");
 const cmm = @import("common.zig");
 const h8l = @import("hint8_linear.zig");
 const hc = @import("hc.zig");
+const splash_budget_mod = @import("splash_budget.zig");
 
 const Array = cmm.Array;
 const Stream = cmm.Stream;
@@ -85,6 +86,11 @@ var g_card_sel_top_k_flag: std.atomic.Value(u32) = .init(0); // 0=unset, 255=def
 var g_card_fused_sel_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_card_adaptive_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off('0'), 2=on(default)
+var g_splash_budget_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1'/'true')
+var g_splash_budget_logged: std.atomic.Value(bool) = .init(false);
+var g_splash_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_splash_budget: splash_budget_mod.VerifyBudget = .{};
+var g_splash_costs: splash_budget_mod.StepCosts = .{};
 
 const Df2LayerProf = struct {
     norm_ns: u64 = 0,
@@ -512,6 +518,72 @@ pub fn df2BatchCtxEnabled() bool {
 
 pub fn df2SkipNospecCtxEnabled() bool {
     return envFlagEnabled(&g_df2_skip_nospec_ctx_flag, "MLX_SERVE_QWEN4_DF2_SKIP_NOSPEC_CTX");
+}
+
+/// Opt-in online Splash `VerifyBudget` + `StepCosts` scoring for solo DFlash2 trees
+/// (`MLX_SERVE_QWEN4_SPLASH_BUDGET=1`, default OFF — zero behavior change when OFF).
+pub fn splashBudgetEnabled() bool {
+    var cached = g_splash_budget_flag.load(.monotonic);
+    if (cached == 0) {
+        const parsed_on = if (std.c.getenv("MLX_SERVE_QWEN4_SPLASH_BUDGET")) |raw| blk: {
+            const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+        } else false;
+        cached = if (parsed_on) 2 else 1;
+        g_splash_budget_flag.store(cached, .monotonic);
+    }
+    const enabled = (cached == 2);
+    if (enabled and !g_splash_budget_logged.swap(true, .monotonic)) {
+        log.info("[qwen4_hint8] engaged Splash VerifyBudget + StepCosts for solo DFlash2 trees (MLX_SERVE_QWEN4_SPLASH_BUDGET=1)\n", .{});
+    }
+    return enabled;
+}
+
+/// Test-only override for `splashBudgetEnabled()` (`0`=unset, `1`=off, `2`=on); returns previous mode.
+pub fn setSplashBudgetOverrideForTest(mode: u8) u8 {
+    return g_splash_budget_flag.swap(mode, .monotonic);
+}
+
+pub const SplashSoloSnapshot = struct {
+    calib: splash_budget_mod.CalibParams = .{},
+    pred_ms: [max_block_size + 1]f32 = @splat(0.0),
+};
+
+/// Thread-safe snapshot of solo Splash calibration + predicted per-width latency (`lanes=1`).
+pub fn snapshotSplashSolo(fallback_base_ms: f32, fallback_step_ms: f32) SplashSoloSnapshot {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    var snap: SplashSoloSnapshot = .{
+        .calib = g_splash_budget.paramsFor(false),
+    };
+    var w_cand: usize = 1;
+    while (w_cand <= max_block_size) : (w_cand += 1) {
+        snap.pred_ms[w_cand] = g_splash_costs.predictMs(1, @intCast(w_cand), fallback_base_ms, fallback_step_ms);
+    }
+    return snap;
+}
+
+/// Thread-safe global solo outcome recorder for `mtp.zig` (zero extra GPU syncs).
+pub fn observeSoloSplashOutcomeGlobal(
+    raw_probs: []const f32,
+    accepted_drafts: usize,
+    round_ms: f32,
+    physical_w: u8,
+    is_sampled: bool,
+    compiled_or_repacked: bool,
+) void {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    _ = g_splash_budget.recordOutcome(raw_probs, accepted_drafts, is_sampled);
+    _ = g_splash_costs.observe(1, physical_w, round_ms, compiled_or_repacked);
+}
+
+/// Resets process-wide solo Splash budget & step-cost state (intended for unit tests).
+pub fn resetSplashStateForTest() void {
+    _ = std.c.pthread_mutex_lock(&g_splash_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_splash_mu);
+    g_splash_budget.resetAll();
+    g_splash_costs.reset();
 }
 
 /// The served DFlash2 overlap when `MLX_SERVE_QWEN4_DFLASH2_OVERLAP` is unset: on, accepted by the standard cell on
@@ -1356,6 +1428,7 @@ pub const Dflash2State = struct {
     /// Bumped by every change to the ring's contents or geometry; a queued next-round draft is valid only for the
     /// epoch it was built against (`draft_overlap.zig`).
     epoch: u64 = 0,
+    splash_slot_rounds: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, w: *const Dflash2Weights) !Dflash2State {
         const kv_layers = try allocator.alloc(LayerKv, w.layers.len);
@@ -1375,6 +1448,21 @@ pub const Dflash2State = struct {
         self.base_pos = 0;
         self.pool_gen +%= 1;
         self.epoch +%= 1;
+        self.splash_slot_rounds = 0;
+    }
+
+    /// Feeds one solo verification outcome into the process-safe Splash `VerifyBudget`
+    /// and `StepCosts` tables with zero extra GPU synchronization.
+    pub fn observeSoloSplashOutcome(
+        self: *Dflash2State,
+        raw_probs: []const f32,
+        accepted_drafts: usize,
+        round_ms: f32,
+        physical_w: u8,
+        is_sampled: bool,
+    ) void {
+        self.splash_slot_rounds +|= 1;
+        observeSoloSplashOutcomeGlobal(raw_probs, accepted_drafts, round_ms, physical_w, is_sampled, false);
     }
 
     /// Row capacity the ring grows to: the window, plus the padded-write gap while the overlap is on.
@@ -2509,6 +2597,7 @@ pub const Dflash2State = struct {
         tokens: [max_block_size]u32 = @splat(0),
         parents: [max_block_size]i32 = @splat(-1),
         is_stop: [max_block_size]bool = @splat(false),
+        raw_probs: [max_block_size]f32 = @splat(0.0),
     };
 
     pub const SampledDraftResult = struct {
@@ -11188,6 +11277,7 @@ pub fn buildBestFirstTreeEv(
     res.tokens[0] = anchor_token;
     res.parents[0] = -1;
     res.is_stop[0] = false;
+    res.raw_probs[0] = 1.0;
 
     var depth: [max_block_size]usize = @splat(0);
     var cand_slot: [max_block_size]usize = @splat(0);
@@ -11196,6 +11286,8 @@ pub fn buildBestFirstTreeEv(
     scores[0] = 1.0;
     var ev_sum: f64 = 1.0;
 
+    const use_splash = splashBudgetEnabled();
+    const splash_snap: SplashSoloSnapshot = if (use_splash) snapshotSplashSolo(ev_base_ms, ev_step_ms) else .{};
     const no_calib = (slope == 1.0 and decay == 1.0);
     const slope_f64: f64 = @floatCast(slope);
     const decay_f64: f64 = @floatCast(decay);
@@ -11206,6 +11298,7 @@ pub fn buildBestFirstTreeEv(
         var best_j: usize = 0;
         var best_tok: u32 = 0;
         var best_sc: f64 = -1.0;
+        var best_raw_p: f32 = 0.0;
 
         for (0..res.len) |u| {
             const d = depth[u];
@@ -11222,9 +11315,12 @@ pub fn buildBestFirstTreeEv(
                     }
                 }
                 if (dup) continue;
-                const p_raw: f64 = @floatCast(probs[row_off + j]);
+                const p_raw_f32 = probs[row_off + j];
+                const p_raw: f64 = @floatCast(p_raw_f32);
                 if (!std.math.isFinite(p_raw) or p_raw <= 0.0) continue;
-                const edge_w: f64 = if (no_calib)
+                const edge_w: f64 = if (use_splash)
+                    @floatCast(splash_snap.calib.calibratedProb(d, p_raw_f32))
+                else if (no_calib)
                     p_raw
                 else
                     std.math.pow(f64, @max(p_raw, 1e-12), slope_f64) * (if (d > 0) decay_f64 else 1.0);
@@ -11235,11 +11331,22 @@ pub fn buildBestFirstTreeEv(
                     best_j = j;
                     best_tok = tok;
                     best_sc = sc;
+                    best_raw_p = p_raw_f32;
                 }
             }
         }
         if (!found) break;
-        if (ev_step_ms > 0.0 and res.len >= ev_min_w) {
+        if (use_splash) {
+            if (res.len >= ev_min_w) {
+                const cur_cost: f64 = @floatCast(splash_snap.pred_ms[res.len]);
+                const cand_cost: f64 = @floatCast(splash_snap.pred_ms[res.len + 1]);
+                const step_cost = cand_cost - cur_cost;
+                if (cur_cost > 0.0 and step_cost > 0.0) {
+                    const min_gain = (ev_sum * step_cost) / cur_cost;
+                    if (best_sc < min_gain) break;
+                }
+            }
+        } else if (ev_step_ms > 0.0 and res.len >= ev_min_w) {
             const cur_cost = @as(f64, ev_base_ms) + @as(f64, @floatFromInt(res.len)) * @as(f64, ev_step_ms);
             const min_gain = (ev_sum * @as(f64, ev_step_ms)) / cur_cost;
             if (best_sc < min_gain) break;
@@ -11249,6 +11356,7 @@ pub fn buildBestFirstTreeEv(
         res.tokens[idx] = best_tok;
         res.parents[idx] = @intCast(best_u);
         res.is_stop[idx] = (std.mem.indexOfScalar(u32, stops, best_tok) != null);
+        res.raw_probs[idx] = best_raw_p;
         depth[idx] = depth[best_u] + 1;
         cand_slot[idx] = best_j;
         scores[idx] = best_sc;
@@ -12648,6 +12756,53 @@ test "qwen4_hint8: dflash2 card sampled defaults and adaptive width" {
     const w_high = df2CardAdaptiveWidth(0.88, 7);
     try testing.expect(w_low >= 1 and w_low < w_high);
     try testing.expect(w_high <= 7);
+}
+
+test "qwen4_hint8: dflash2 splash budget defaults off with exact parity and calibrates tree when on" {
+    const prev_mode = setSplashBudgetOverrideForTest(1);
+    defer _ = setSplashBudgetOverrideForTest(prev_mode);
+    resetSplashStateForTest();
+    defer resetSplashStateForTest();
+
+    try testing.expect(!splashBudgetEnabled());
+
+    // Build a 4-level linear chain with overconfident raw probs [0.85, 0.85, 0.85, 0.85].
+    const r_val: usize = 4;
+    const k_val: usize = 2;
+    const cands = [_]i32{ 10, 11, 20, 21, 30, 31, 40, 41 };
+    var probs: [r_val * k_val * k_val]f32 = @splat(0.0);
+    for (0..r_val) |di| {
+        probs[(di * k_val + 0) * k_val + 0] = 0.85;
+        probs[(di * k_val + 0) * k_val + 1] = 0.05;
+    }
+
+    // With SPLASH_BUDGET OFF, high raw probs expand all the way to target_w=5 even with ev_step_ms=1.4.
+    const off_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expectEqual(@as(usize, 5), off_tree.len);
+
+    // Train global Splash solo tracker with strongly overconfident outcomes (pos 0 accepted 40%, pos 1 rejected 95%)
+    // and measured per-width latencies for lanes=1.
+    const raw_obs = [_]f32{ 0.85, 0.85, 0.85, 0.85 };
+    for (0..128) |cyc| {
+        const acc: usize = if ((cyc % 5) < 2) 1 else 0;
+        const w_u8: u8 = @intCast(2 + (cyc % 4)); // warms w=2,3,4,5
+        const ms: f32 = 8.0 + 3.0 * @as(f32, @floatFromInt(w_u8 - 1));
+        observeSoloSplashOutcomeGlobal(&raw_obs, acc, ms, w_u8, false, false);
+    }
+
+    // While OFF, trained Splash state must still have ZERO effect on buildBestFirstTreeEv.
+    const off_tree_after = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expectEqual(off_tree.len, off_tree_after.len);
+    for (0..off_tree.len) |ti| {
+        try testing.expectEqual(off_tree.tokens[ti], off_tree_after.tokens[ti]);
+        try testing.expectEqual(off_tree.parents[ti], off_tree_after.parents[ti]);
+    }
+
+    // Turn SPLASH_BUDGET ON: calibrated low pos-1 reach + measured 3ms/row stop rule prunes the deep chain early.
+    _ = setSplashBudgetOverrideForTest(2);
+    try testing.expect(splashBudgetEnabled());
+    const on_tree = buildBestFirstTreeEv(1, &cands, &probs, r_val, k_val, 5, 1, &.{}, 1.0, 1.0, 1.4, 9.0, 2);
+    try testing.expect(on_tree.len >= 2 and on_tree.len < off_tree.len);
 }
 
 test "gpu-q4h8: dflash2 card fused selector & true-mass sampled draft validity" {

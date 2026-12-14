@@ -29388,3 +29388,532 @@ test "gpu-q4h8: Big Swing #1 MoE 2Pass & SelfGrp exact" {
     }
     std.debug.print("gpu-q4h8: Big Swing #1 MoE 2Pass & SelfGrp exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 15 Deep NAX (D2, D3, D4/2Pass) exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 15 Deep NAX: D2 (Narrow BlkMajorXs), D3 (Split-K ExactBf16), D4 (2Pass BM32/BM24/SIMT4/BM16) ===\n", .{});
+
+    const readBf16Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readI8Bytes = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u8 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            var vu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vu);
+            try mlx.check(mlx.mlx_view(&vu, ca, .uint8, s_gpu));
+            try evalSync(vu);
+            const n_el = mlx.mlx_array_size(vu);
+            const ptr = mlx.mlx_array_data_uint8(vu) orelse return error.Unreadable;
+            return try a_alloc.dupe(u8, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readF32Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u32 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_float32(ca) orelse return error.Unreadable;
+            const out = try a_alloc.alloc(u32, n_el);
+            for (0..n_el) |idx| out[idx] = @bitCast(ptr[idx]);
+            return out;
+        }
+    }.run;
+
+    // -------------------------------------------------------------------------
+    // Part 1: D2 (gemmI8NarrowB256FBlkMajorXs vs gemmI8NarrowB256F, 0-ULP exact)
+    // -------------------------------------------------------------------------
+    {
+        const D2Shape = struct { m: c_int, k: c_int, n: c_int };
+        const d2_shapes = [_]D2Shape{
+            .{ .m = 16, .k = 4096, .n = 1024 }, // square-scale M == K/256
+            .{ .m = 17, .k = 2048, .n = 1024 },
+            .{ .m = 31, .k = 2048, .n = 2048 },
+            .{ .m = 32, .k = 2048, .n = 1024 },
+        };
+        const D2Cfg = struct { bn: c_int, nsg: c_int };
+        const d2_cfgs = [_]D2Cfg{
+            .{ .bn = 64, .nsg = 4 },
+            .{ .bn = 32, .nsg = 2 },
+        };
+
+        for (d2_shapes, 0..) |sh, si| {
+            const fmt_b256 = tnx.hint8Format(@intCast(sh.k)).?;
+            const x_bf = try makeRandBf16(0xD200 + @as(u64, si) * 16 + 1, &[_]c_int{ sh.m, sh.k }, 0.05, st);
+            defer _ = mlx.mlx_array_free(x_bf);
+            const w_bf = try makeRandBf16(0xD200 + @as(u64, si) * 16 + 2, &[_]c_int{ sh.n, sh.k }, 0.05, st);
+            defer _ = mlx.mlx_array_free(w_bf);
+
+            var qx_bm = try tnx.quantizeI8(x_bf, fmt_b256, .x, st);
+            defer qx_bm.deinit();
+            var qx_rm = try tnx.quantizeActSmallM(x_bf, true, st);
+            defer qx_rm.deinit();
+            var qw = try tnx.quantizeI8(w_bf, fmt_b256, .w, st);
+            defer qw.deinit();
+            try evalAllVec(&[_]mlx.mlx_array{ qx_bm.q, qx_bm.s, qx_rm.q, qx_rm.s, qw.q, qw.s });
+
+            if (sh.m == 17 and sh.k == 2048) {
+                try testing.expect(tnx.hint8_decode.refusalGemmI8NarrowB256FBlkMajorXs(qx_rm.q, qx_rm.s, qw.q, qw.s, .bfloat16, 64, 4) != null);
+                try testing.expect(tnx.hint8_decode.refusalGemmI8NarrowB256FBlkMajorXs(qx_rm.q, qx_rm.s, qw.q, qw.s, .bfloat16, 32, 2) != null);
+                try testing.expect(tnx.hint8_decode.refusalGemmI8NarrowB256FBlkMajorXs(qx_bm.q, qx_bm.s, qw.q, qw.s, .bfloat16, 64, 4) == null);
+                try testing.expect(tnx.hint8_decode.refusalGemmI8NarrowB256FBlkMajorXs(qx_bm.q, qx_bm.s, qw.q, qw.s, .bfloat16, 32, 2) == null);
+            }
+
+            for (d2_cfgs) |dc| {
+                const y_rm = try tnx.hint8_decode.gemmI8NarrowB256F(qx_rm.q, qx_rm.s, qw.q, qw.s, .bfloat16, dc.bn, dc.nsg, st);
+                defer _ = mlx.mlx_array_free(y_rm);
+                const y_bm = try tnx.hint8_decode.gemmI8NarrowB256FBlkMajorXs(qx_bm.q, qx_bm.s, qw.q, qw.s, .bfloat16, dc.bn, dc.nsg, st);
+                defer _ = mlx.mlx_array_free(y_bm);
+
+                const rm_u = try readBf16Bits(alloc, y_rm, st);
+                defer alloc.free(rm_u);
+                const bm_u = try readBf16Bits(alloc, y_bm, st);
+                defer alloc.free(bm_u);
+                try testing.expectEqual(rm_u.len, bm_u.len);
+
+                var mis_u: usize = 0;
+                for (rm_u, bm_u) |a_u, b_u| {
+                    if (a_u != b_u) mis_u += 1;
+                }
+                try testing.expectEqual(@as(usize, 0), mis_u);
+
+                // 2x repeat bit-exact check
+                for (0..2) |_| {
+                    const y_rep = try tnx.hint8_decode.gemmI8NarrowB256FBlkMajorXs(qx_bm.q, qx_bm.s, qw.q, qw.s, .bfloat16, dc.bn, dc.nsg, st);
+                    defer _ = mlx.mlx_array_free(y_rep);
+                    const rep_u = try readBf16Bits(alloc, y_rep, st);
+                    defer alloc.free(rep_u);
+                    try testing.expectEqualSlices(u16, bm_u, rep_u);
+                }
+
+                std.debug.print(
+                    "  [D2 NarrowBlkMajorXs M={d:2} K={d:4} N={d:4} BN={d:2} NSG={d}] mis={d}/{d} (0-ULP) 2x-rep=OK\n",
+                    .{ sh.m, sh.k, sh.n, dc.bn, dc.nsg, mis_u, bm_u.len },
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2: D3 (gemmI8BlockSplitPartials + swigluQuantHint8FromSplitKExactBf16
+    //             vs gemmI8Block + swigluQuantHint8, 0-ULP exact, wrow=false|true)
+    // -------------------------------------------------------------------------
+    {
+        const c_env = struct {
+            extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+            extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+        };
+        const prev_swq_z: ?[:0]u8 = if (std.c.getenv("TNX_MOE_SWQ_FAST")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+        defer {
+            if (prev_swq_z) |vz| {
+                _ = c_env.setenv("TNX_MOE_SWQ_FAST", vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = c_env.unsetenv("TNX_MOE_SWQ_FAST");
+            }
+        }
+        _ = c_env.setenv("TNX_MOE_SWQ_FAST", "0", 1);
+
+        const k_d3: c_int = 2048;
+        const inter_d3: c_int = 512;
+        const n_d3: c_int = 2 * inter_d3;
+        const fmt_b256 = tnx.hint8Format(@intCast(k_d3)).?;
+        const fmt_i = tnx.hint8Format(@intCast(inter_d3)).?;
+        const fmt_br: tnx.w8a8_block_f64.Format = .{ .h = 256, .scale = .block, .b = 256, .wrow = true };
+
+        const w_bf = try makeRandBf16(0xD300_0001, &[_]c_int{ n_d3, k_d3 }, 0.05, st);
+        defer _ = mlx.mlx_array_free(w_bf);
+        var qw_b256 = try tnx.quantizeI8(w_bf, fmt_b256, .w, st);
+        defer qw_b256.deinit();
+        var qw_br = try tnx.quantizeI8(w_bf, fmt_br, .w, st);
+        defer qw_br.deinit();
+        try evalAllVec(&[_]mlx.mlx_array{ qw_b256.q, qw_b256.s, qw_br.q, qw_br.s });
+
+        for ([_]c_int{ 48, 64, 128, 256 }) |m_d3| {
+            const x_bf = try makeRandBf16(0xD310 + @as(u64, @intCast(m_d3)), &[_]c_int{ m_d3, k_d3 }, 0.05, st);
+            defer _ = mlx.mlx_array_free(x_bf);
+            var qx = try tnx.quantizeI8(x_bf, fmt_b256, .x, st);
+            defer qx.deinit();
+            try evalAllVec(&[_]mlx.mlx_array{ qx.q, qx.s });
+
+            var base_cfg = tnx.tune.qwen4SmallMBlockConfig(6, fmt_b256, m_d3, n_d3, k_d3) orelse
+                tnx.tune.withFormat(.{ .mode = 2, .bm = 64, .bn = 32, .nsg = 4, .swz = 3, .two = false, .split = 2 }, fmt_b256).?;
+            if (base_cfg.split <= 1) base_cfg.split = 2;
+
+            for ([_]bool{ false, true }) |is_wrow| {
+                const cfg_cur = if (is_wrow) tnx.tune.withFormat(base_cfg, fmt_br).? else base_cfg;
+                const wq_cur = if (is_wrow) qw_br.q else qw_b256.q;
+                const ws_cur = if (is_wrow) qw_br.s else qw_b256.s;
+                const ws_opt: ?mlx.mlx_array = if (is_wrow) qw_br.s else null;
+
+                const y_ref = try tnx.gemmI8Block(qx.q, wq_cur, qx.s, ws_cur, cfg_cur, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y_ref);
+                var qa_ref = try tnx.hint8_moe_fused.swigluQuantHint8(y_ref, fmt_i, st);
+                defer qa_ref.deinit();
+
+                var sp = try tnx.gemmI8BlockSplitPartials(qx.q, wq_cur, qx.s, ws_cur, cfg_cur, .bfloat16, st);
+                defer sp.deinit();
+                var qa_d3 = try tnx.hint8_moe_fused.swigluQuantHint8FromSplitKExactBf16(sp.partials, ws_opt, sp.split, fmt_i, st);
+                defer qa_d3.deinit();
+
+                const ref_q = try readI8Bytes(alloc, qa_ref.q, st);
+                defer alloc.free(ref_q);
+                const d3_q = try readI8Bytes(alloc, qa_d3.q, st);
+                defer alloc.free(d3_q);
+                const ref_s = try readF32Bits(alloc, qa_ref.s, st);
+                defer alloc.free(ref_s);
+                const d3_s = try readF32Bits(alloc, qa_d3.s, st);
+                defer alloc.free(d3_s);
+
+                try testing.expectEqual(ref_q.len, d3_q.len);
+                try testing.expectEqual(ref_s.len, d3_s.len);
+                var q_mis: usize = 0;
+                for (ref_q, d3_q) |a_q, b_q| {
+                    if (a_q != b_q) q_mis += 1;
+                }
+                var s_mis: usize = 0;
+                for (ref_s, d3_s) |a_s, b_s| {
+                    if (a_s != b_s) s_mis += 1;
+                }
+                try testing.expectEqual(@as(usize, 0), q_mis);
+                try testing.expectEqual(@as(usize, 0), s_mis);
+
+                // 4x repeat bit-exact check (1 baseline + 3 repeats)
+                for (0..3) |_| {
+                    var sp_r = try tnx.gemmI8BlockSplitPartials(qx.q, wq_cur, qx.s, ws_cur, cfg_cur, .bfloat16, st);
+                    defer sp_r.deinit();
+                    var qa_r = try tnx.hint8_moe_fused.swigluQuantHint8FromSplitKExactBf16(sp_r.partials, ws_opt, sp_r.split, fmt_i, st);
+                    defer qa_r.deinit();
+                    const rq = try readI8Bytes(alloc, qa_r.q, st);
+                    defer alloc.free(rq);
+                    const rs = try readF32Bits(alloc, qa_r.s, st);
+                    defer alloc.free(rs);
+                    try testing.expectEqualSlices(u8, d3_q, rq);
+                    try testing.expectEqualSlices(u32, d3_s, rs);
+                }
+
+                std.debug.print(
+                    "  [D3 SplitK-ExactBf16 M={d:3} split={d} wrow={d}] q_mis={d}/{d} s_mis={d}/{d} (0-ULP) 4x-0ULP=OK\n",
+                    .{ m_d3, sp.split, @intFromBool(is_wrow), q_mis, d3_q.len, s_mis, d3_s.len },
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3: D4 / 2-Pass MoE (tile_bm=32 [SIMT=0] vs tile_bm=24 [D4 SIMT<=3]
+    //         vs tile_bm=32 [SIMT=4] vs tile_bm=16 [SIMT=0], 0-ULP + 40L Zipf)
+    // -------------------------------------------------------------------------
+    {
+        defer tnx.hint4l.moe.setH4l2PassSimtMaxOverride(null);
+
+        const n_exp: usize = 256;
+        const topk: usize = 8;
+        const k_dim: usize = 2048;
+        const inter: usize = 512;
+        const n_s1: usize = 2 * inter;
+        const nb_s1: usize = k_dim / 256;
+        const nb_s2: usize = inter / 256;
+        const fmt_k = tnx.hint8Format(@intCast(k_dim)).?;
+
+        var prng = std.Random.DefaultPrng.init(0xD400_0001_5120);
+        const rng = prng.random();
+
+        const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+        defer alloc.free(w_gu_buf);
+        prng.fill(w_gu_buf);
+        const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+        defer alloc.free(ms_gu_buf);
+        prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+        const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+        defer alloc.free(ws_gu_buf);
+        for (ws_gu_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+        const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+        defer alloc.free(w_dn_buf);
+        prng.fill(w_dn_buf);
+        const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+        defer alloc.free(ms_dn_buf);
+        prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+        const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+        defer alloc.free(ws_dn_buf);
+        for (ws_dn_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+        const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(w_gu);
+        const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+        defer _ = mlx.mlx_array_free(ms_gu);
+        const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(ws_gu);
+
+        const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+        defer _ = mlx.mlx_array_free(w_dn);
+        const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+        defer _ = mlx.mlx_array_free(ms_dn);
+        const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+        defer _ = mlx.mlx_array_free(ws_dn);
+
+        try evalAllVec(&[_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn });
+
+        // Zipf CDF over 256 experts (alpha = 0.9) matching live Qwen4 MoE skew.
+        var cdf: [n_exp]f64 = undefined;
+        var zsum: f64 = 0.0;
+        for (0..n_exp) |ei| {
+            zsum += 1.0 / std.math.pow(f64, @as(f64, @floatFromInt(ei + 1)), 0.9);
+            cdf[ei] = zsum;
+        }
+        for (&cdf) |*cv| cv.* /= zsum;
+
+        const genZipfRoute = struct {
+            fn run(
+                a_alloc: std.mem.Allocator,
+                r_rng: std.Random,
+                z_cdf: *const [n_exp]f64,
+                m_n: usize,
+                s_gpu: mlx.mlx_stream,
+            ) !struct { inds: mlx.mlx_array, scores: mlx.mlx_array } {
+                const m_c: c_int = @intCast(m_n);
+                const tp: c_int = @intCast(m_n * topk);
+                const inds_buf = try a_alloc.alloc(u32, m_n * topk);
+                defer a_alloc.free(inds_buf);
+                const sc_buf = try a_alloc.alloc(f32, m_n * topk);
+                defer a_alloc.free(sc_buf);
+                for (0..m_n) |ri| {
+                    var used: [topk]u32 = @splat(0xFFFF);
+                    var s_sum: f32 = 0.0;
+                    for (0..topk) |ki| {
+                        var pick: u32 = 0;
+                        var tries: usize = 0;
+                        while (tries < 64) : (tries += 1) {
+                            const u_r = r_rng.float(f64);
+                            var lo: usize = 0;
+                            var hi: usize = n_exp - 1;
+                            while (lo < hi) {
+                                const mid = (lo + hi) / 2;
+                                if (z_cdf[mid] < u_r) lo = mid + 1 else hi = mid;
+                            }
+                            pick = @intCast(lo);
+                            var dup = false;
+                            for (0..ki) |pj| {
+                                if (used[pj] == pick) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) break;
+                        }
+                        used[ki] = pick;
+                        inds_buf[ri * topk + ki] = pick;
+                        const wv: f32 = 0.2 + r_rng.float(f32);
+                        sc_buf[ri * topk + ki] = wv;
+                        s_sum += wv;
+                    }
+                    for (0..topk) |ki| sc_buf[ri * topk + ki] /= s_sum;
+                }
+                const inds_u32 = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{tp}, 1, .uint32);
+                errdefer _ = mlx.mlx_array_free(inds_u32);
+                const scores_f = mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{ m_c, @intCast(topk) }, 2, .float32);
+                defer _ = mlx.mlx_array_free(scores_f);
+                var scores = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(scores);
+                try mlx.check(mlx.mlx_astype(&scores, scores_f, .bfloat16, s_gpu));
+                try evalSync(inds_u32);
+                try evalSync(scores);
+                return .{ .inds = inds_u32, .scores = scores };
+            }
+        }.run;
+
+        const runHybrid = struct {
+            fn call(
+                xr: mlx.mlx_array,
+                wg: mlx.mlx_array,
+                mg: mlx.mlx_array,
+                wsg: mlx.mlx_array,
+                wd: mlx.mlx_array,
+                md: mlx.mlx_array,
+                wsd: mlx.mlx_array,
+                iu: mlx.mlx_array,
+                sc: mlx.mlx_array,
+                m_i: c_int,
+                tp: c_int,
+                s_gpu: mlx.mlx_stream,
+            ) !mlx.mlx_array {
+                var hgrp = try tnx.hint4l.moe.moeGroupSmallMHybrid(iu, tp, 256, 8, s_gpu);
+                defer hgrp.deinit();
+                const s1 = try tnx.hint4l.moe.moeHybridHotColdStage1(xr, wg, mg, wsg, &hgrp, tp, 1024, 2048, 8, .bfloat16, s_gpu);
+                defer _ = mlx.mlx_array_free(s1.y);
+                defer if (s1.dep) |d_arr| {
+                    _ = mlx.mlx_array_free(d_arr);
+                };
+                const act = try tnx.hint8_moe_fused.swigluRotHint8WithDep(s1.y, s1.dep, .bfloat16, s_gpu);
+                defer _ = mlx.mlx_array_free(act);
+                const s2 = try tnx.hint4l.moe.moeHybridHotColdStage2(act, wd, md, wsd, &hgrp, sc, tp, 2048, 512, 8, .bfloat16, s_gpu);
+                defer _ = mlx.mlx_array_free(s2.y);
+                defer if (s2.dep) |d_arr| {
+                    _ = mlx.mlx_array_free(d_arr);
+                };
+                return try tnx.hint8_moe_fused.moeSumTopKInvWithDep(s2.y, hgrp.grp.inv_pair, s2.dep, m_i, 2048, 8, .bfloat16, s_gpu);
+            }
+        }.call;
+
+        for ([_]usize{ 64, 192, 256 }) |m_cur| {
+            const m_c: c_int = @intCast(m_cur);
+            const total_pairs: c_int = @intCast(m_cur * topk);
+            const x_bf = try makeRandBf16(0xD410 + @as(u64, m_cur), &[_]c_int{ m_c, @intCast(k_dim) }, 0.04, st);
+            defer _ = mlx.mlx_array_free(x_bf);
+            const x_rot = try tnx.hint8_gemv.rotateHint8(x_bf, 256, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(x_rot);
+            var qx = try tnx.quantizeI8(x_bf, fmt_k, .x, st);
+            defer qx.deinit();
+            try evalAllVec(&[_]mlx.mlx_array{ x_rot, qx.q, qx.s });
+
+            const rt_z = try genZipfRoute(alloc, rng, &cdf, m_cur, st);
+            defer _ = mlx.mlx_array_free(rt_z.inds);
+            defer _ = mlx.mlx_array_free(rt_z.scores);
+
+            const y_hyb = try runHybrid(x_rot, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, rt_z.inds, rt_z.scores, m_c, total_pairs, st);
+            defer _ = mlx.mlx_array_free(y_hyb);
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+            const y_bm32 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_bm32);
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+            const y_bm24 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 24, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_bm24);
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(4);
+            const y_simt4 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_simt4);
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+            const y_bm16 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 16, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_bm16);
+
+            const hyb_f = try readF32(y_hyb, st);
+            defer alloc.free(hyb_f);
+            const p32_f = try readF32(y_bm32, st);
+            defer alloc.free(p32_f);
+            const p24_f = try readF32(y_bm24, st);
+            defer alloc.free(p24_f);
+            const ps4_f = try readF32(y_simt4, st);
+            defer alloc.free(ps4_f);
+            const p16_f = try readF32(y_bm16, st);
+            defer alloc.free(p16_f);
+
+            const p32_u = try readBf16Bits(alloc, y_bm32, st);
+            defer alloc.free(p32_u);
+            const p24_u = try readBf16Bits(alloc, y_bm24, st);
+            defer alloc.free(p24_u);
+            const ps4_u = try readBf16Bits(alloc, y_simt4, st);
+            defer alloc.free(ps4_u);
+            const p16_u = try readBf16Bits(alloc, y_bm16, st);
+            defer alloc.free(p16_u);
+
+            const cos_32 = cosine(hyb_f, p32_f);
+            const diff_32_24 = maxAbsDiff(p32_f, p24_f);
+            const diff_32_s4 = maxAbsDiff(p32_f, ps4_f);
+            const diff_32_16 = maxAbsDiff(p32_f, p16_f);
+            try testing.expect(cos_32 >= 0.999);
+            try testing.expectEqual(@as(f32, 0.0), diff_32_24);
+            try testing.expectEqual(@as(f32, 0.0), diff_32_s4);
+            try testing.expectEqual(@as(f32, 0.0), diff_32_16);
+            try testing.expectEqualSlices(u16, p32_u, p24_u);
+            try testing.expectEqualSlices(u16, p32_u, ps4_u);
+            try testing.expectEqualSlices(u16, p32_u, p16_u);
+
+            // 4x repeat bit-exact check (1 baseline + 3 repeats) for all 4 arms
+            for (0..3) |_| {
+                tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+                const r32 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(r32);
+                const r32_u = try readBf16Bits(alloc, r32, st);
+                defer alloc.free(r32_u);
+                try testing.expectEqualSlices(u16, p32_u, r32_u);
+
+                tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+                const r24 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 24, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(r24);
+                const r24_u = try readBf16Bits(alloc, r24, st);
+                defer alloc.free(r24_u);
+                try testing.expectEqualSlices(u16, p24_u, r24_u);
+
+                tnx.hint4l.moe.setH4l2PassSimtMaxOverride(4);
+                const rs4 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(rs4);
+                const rs4_u = try readBf16Bits(alloc, rs4, st);
+                defer alloc.free(rs4_u);
+                try testing.expectEqualSlices(u16, ps4_u, rs4_u);
+
+                tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+                const r16 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 16, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(r16);
+                const r16_u = try readBf16Bits(alloc, r16, st);
+                defer alloc.free(r16_u);
+                try testing.expectEqualSlices(u16, p16_u, r16_u);
+            }
+
+            // 40L Zipf Microbench (all arms warmed above)
+            const n_bench: usize = 4;
+            const scale_40l: f64 = 40.0 / @as(f64, @floatFromInt(n_bench));
+
+            const t0_hyb = nowNs();
+            for (0..n_bench) |_| {
+                const yh = try runHybrid(x_rot, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, rt_z.inds, rt_z.scores, m_c, total_pairs, st);
+                defer _ = mlx.mlx_array_free(yh);
+                try evalSync(yh);
+            }
+            const hyb_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_hyb)) / 1e6 * scale_40l;
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+            const t0_bm32 = nowNs();
+            for (0..n_bench) |_| {
+                const y32 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y32);
+                try evalSync(y32);
+            }
+            const bm32_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_bm32)) / 1e6 * scale_40l;
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(0);
+            const t0_bm24 = nowNs();
+            for (0..n_bench) |_| {
+                const y24 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 24, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y24);
+                try evalSync(y24);
+            }
+            const bm24_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_bm24)) / 1e6 * scale_40l;
+
+            tnx.hint4l.moe.setH4l2PassSimtMaxOverride(4);
+            const t0_s4 = nowNs();
+            for (0..n_bench) |_| {
+                const ys4 = try tnx.hint4l.moe.moe2PassH4lForwardWithTileBm(qx.q, qx.s, rt_z.inds, rt_z.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, 32, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(ys4);
+                try evalSync(ys4);
+            }
+            const simt4_40l_ms = @as(f64, @floatFromInt(nowNs() - t0_s4)) / 1e6 * scale_40l;
+
+            std.debug.print(
+                "  [D4 2Pass Zipf M={d:3}] 40L: HYB_BF16={d:.2}ms 2PASS_BM32={d:.2}ms 2PASS_D4_BM24={d:.2}ms 2PASS_SIMT4={d:.2}ms | cos={d:.6} max(32v24/s4/16)={e:.1}/{e:.1}/{e:.1} 4x-0ULP=OK\n",
+                .{ m_cur, hyb_40l_ms, bm32_40l_ms, bm24_40l_ms, simt4_40l_ms, cos_32, diff_32_24, diff_32_s4, diff_32_16 },
+            );
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 15 Deep NAX (D2, D3, D4/2Pass) exact -> PASS\n", .{});
+}

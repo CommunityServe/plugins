@@ -386,7 +386,11 @@ var g_prerot_w8a16_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=of
 var g_w8a16_bm8_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), 1..16=min M
 var g_prerot_nax_min_m: std.atomic.Value(c_int) = .init(-1); // -1=unset, 0=off(default), >=1=min M
 var g_prerot_nax_logged: std.atomic.Value(bool) = .init(false);
-var g_smallm_blk_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..6=preset
+var g_smallm_blk_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..7=preset
+var g_packed_prefill_tile_mode: std.atomic.Value(u8) = .init(255); // 255=unset, 0=off(default), 1..7=preset
+var g_packed_prefill_tile_logged: std.atomic.Value(bool) = .init(false);
+var g_narrow_reuse_b256_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_narrow_reuse_b256_logged: std.atomic.Value(bool) = .init(false);
 
 /// Minimum M for single-launch W8A16 B256F pre-rotated HW NAX path (`MLX_SERVE_QWEN4_PREROT_W8A16_MIN_M`, default 0 = off).
 pub fn preRotW8a16MinM() c_int {
@@ -452,10 +456,47 @@ pub fn smallMBlockTileMode() u8 {
     return mode;
 }
 
+/// Small-M (`M=33..511`) non-group packed prefill Qwen4 NAX block-fold tile preset
+/// (`MLX_SERVE_QWEN4_PACKED_PREFILL_TILE_MODE`, default 0 = off, 1..7 = `qwen4SmallMBlockConfig` preset).
+pub fn packedPrefillTileMode() u8 {
+    const cached = g_packed_prefill_tile_mode.load(.monotonic);
+    if (cached != 255) return cached;
+    const mode: u8 = if (std.c.getenv("MLX_SERVE_QWEN4_PACKED_PREFILL_TILE_MODE")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (sp.len == 1 and sp[0] >= '1' and sp[0] <= '7') break :blk sp[0] - '0';
+        break :blk 0;
+    } else 0;
+    g_packed_prefill_tile_mode.store(mode, .monotonic);
+    return mode;
+}
+
+/// Opt-in zero-copy reuse of cached block-major B256F activation quantization (`ActCache.qa_b256`) in narrow
+/// `M=17..32` NAX GEMM (`MLX_SERVE_QWEN4_NARROW_REUSE_B256=1`, default off).
+pub fn narrowReuseB256Enabled() bool {
+    const cached = g_narrow_reuse_b256_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_NARROW_REUSE_B256")) |v| v[0] == '1' else false;
+    g_narrow_reuse_b256_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 fn blockConfigForHint8(fmt: Format, m: c_int, n: c_int, k: c_int) ?tnx.Config {
-    const tile_mode = if (cmm.inMultiStreamGroup()) smallMBlockTileMode() else 0;
+    const in_grp = cmm.inMultiStreamGroup();
+    const tile_mode: u8 = if (in_grp)
+        smallMBlockTileMode()
+    else if (m >= 33 and m <= 511)
+        packedPrefillTileMode()
+    else
+        0;
     if (tile_mode > 0) {
-        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| return cfg;
+        if (tnx.tune.qwen4SmallMBlockConfig(tile_mode, fmt, m, n, k)) |cfg| {
+            if (!in_grp and !g_packed_prefill_tile_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] engaged packed prefill small-M tile preset mode={d} (M={d}, N={d}, K={d}, BM={d}, BN={d}, NSG={d}, split={d})\n", .{
+                    tile_mode, m, n, k, cfg.bm, cfg.bn, cfg.nsg, cfg.split,
+                });
+            }
+            return cfg;
+        }
     }
     return tnx.blockConfigFor(fmt, m, n, k);
 }
@@ -553,6 +594,20 @@ fn trySmallMNaxGemm(
         return null;
     }
     const bn_n: c_int = if (n <= 2048) 32 else 64;
+    if (narrowReuseB256Enabled() and x_ctx != null and
+        m > tnx.hint8_gemv.max_m and m <= tnx.hint8_decode.narrow_max_m and
+        ac.x_ctx == x_ctx and ac.m == m and ac.k == k)
+    {
+        if (ac.qa_b256) |qa_blk| {
+            if (tnx.hint8_decode.refusalGemmI8NarrowB256FBlkMajorXs(qa_blk.q, qa_blk.s, hw.q, hw.s, out_dt, bn_n, 4) == null) {
+                _ = g_gemv_w8a8_calls.fetchAdd(1, .monotonic);
+                if (!g_narrow_reuse_b256_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged narrow NAX B256F zero-copy block-major xs reuse (M={d}, N={d}, K={d}, BN={d})\n", .{ m, n, k, bn_n });
+                }
+                return try tnx.hint8_decode.gemmI8NarrowB256FBlkMajorXs(qa_blk.q, qa_blk.s, hw.q, hw.s, out_dt, bn_n, 4, s);
+            }
+        }
+    }
     const qa_sm = try ac.getQuantSmallB256(x_ctx, flat_x, s);
     if (tnx.hint8_decode.refusalGemmI8NarrowB256F(qa_sm.q, qa_sm.s, hw.q, hw.s, out_dt, bn_n, 4) != null) {
         return null;
@@ -1620,11 +1675,17 @@ test "qwen4_hint8: ActCache.seedQuantB256 ignores null or unaligned k safely" {
     try std.testing.expect(ac.qa_b256 == null);
 }
 
-test "qwen4_hint8: preRotNaxMinM and smallMBlockTileMode default to off" {
+test "qwen4_hint8: preRotNaxMinM, smallMBlockTileMode, packedPrefillTileMode, and narrowReuseB256Enabled default to off" {
     if (std.c.getenv("MLX_SERVE_QWEN4_PREROT_NAX_MIN_M") == null) {
         try std.testing.expectEqual(@as(c_int, 0), preRotNaxMinM());
     }
     if (std.c.getenv("MLX_SERVE_QWEN4_SMALLM_BLK_TILE") == null) {
         try std.testing.expectEqual(@as(u8, 0), smallMBlockTileMode());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_PACKED_PREFILL_TILE_MODE") == null) {
+        try std.testing.expectEqual(@as(u8, 0), packedPrefillTileMode());
+    }
+    if (std.c.getenv("MLX_SERVE_QWEN4_NARROW_REUSE_B256") == null) {
+        try std.testing.expect(!narrowReuseB256Enabled());
     }
 }

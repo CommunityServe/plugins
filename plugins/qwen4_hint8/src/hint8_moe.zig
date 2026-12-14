@@ -1219,6 +1219,23 @@ pub fn setSharedS1FusedOverrideForTest(val: u8) u8 {
     return g_shared_s1_fused_flag.swap(val, .monotonic);
 }
 
+var g_shared_splitk_swiglu_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on('1'), 2=off(default)
+var g_shared_splitk_swiglu_logged: std.atomic.Value(bool) = .init(false);
+
+/// Opt-in D3 exact-BF16 split-K shared gate/up epilogue fusion (`MLX_SERVE_QWEN4_SHARED_SPLITK_SWIGLU=1`, default OFF).
+pub fn sharedSplitKSwigluEnabled() bool {
+    const cached = g_shared_splitk_swiglu_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_SHARED_SPLITK_SWIGLU")) |v| v[0] == '1' else false;
+    g_shared_splitk_swiglu_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_shared_splitk_swiglu_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
+pub fn setSharedSplitKSwigluOverrideForTest(val: u8) u8 {
+    return g_shared_splitk_swiglu_flag.swap(val, .monotonic);
+}
+
 var g_moe_shared_stream_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_shared_stream_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_shared_stream: Stream = .{ .ctx = null };
@@ -3822,6 +3839,44 @@ fn forwardAtLayer(
                 }
                 _ = try x_cache.getQuantWithRot(x_key, x_2d, mw.shared_gate_up.?.hint8.fmt, xrot_dt_moe, s);
             }
+            if (sharedSplitKSwigluEnabled() and
+                mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and !hessian.isActive() and
+                m > 32 and out_dt == .bfloat16 and
+                mw.shared_gate_up.? == .hint8 and
+                mw.shared_gate_up.?.hint8.fmt.scale == .block and
+                mw.shared_gate_up.?.hint8.cols == @as(u32, @intCast(k)) and
+                mw.shared_gate_up.?.hint8.rows == 2 * s_inter and
+                dn_hw.fmt.h == 256 and dn_hw.fmt.b == 256 and !dn_hw.fmt.wrow and
+                dn_hw.cols == s_inter)
+            {
+                const sgu_hw = &mw.shared_gate_up.?.hint8;
+                const tile_mode_sgu: u8 = if (in_ms_grp)
+                    h8l.smallMBlockTileMode()
+                else if (m >= 33 and m <= 511)
+                    h8l.packedPrefillTileMode()
+                else
+                    0;
+                const sgu_cfg_opt = (if (tile_mode_sgu > 0)
+                    tnx.tune.qwen4SmallMBlockConfig(tile_mode_sgu, sgu_hw.fmt, m, @intCast(sgu_hw.rows), @intCast(sgu_hw.cols))
+                else
+                    null) orelse tnx.blockConfigFor(sgu_hw.fmt, m, @intCast(sgu_hw.rows), @intCast(sgu_hw.cols));
+                if (sgu_cfg_opt) |sgu_cfg| {
+                    if (sgu_cfg.split > 1 and sgu_cfg.split <= 16) {
+                        const qx = try x_cache.getQuant(x_key, x_2d, sgu_hw.fmt, s);
+                        if (tnx.refusalBlock(sgu_cfg, qx.q, sgu_hw.q, qx.s, sgu_hw.s, out_dt) == null) {
+                            if (!g_shared_splitk_swiglu_logged.swap(true, .monotonic)) {
+                                log.info("[qwen4_hint8] engaged D3 exact-BF16 split-K shared SwiGLU+Quant (M={d}, N={d}, K={d}, split={d})\n", .{
+                                    m, @as(c_int, @intCast(sgu_hw.rows)), k, sgu_cfg.split,
+                                });
+                            }
+                            var sp = try tnx.gemmI8BlockSplitPartials(qx.q, sgu_hw.q, qx.s, sgu_hw.s, sgu_cfg, out_dt, sh_s);
+                            defer sp.deinit();
+                            const ws_opt: ?Array = if (sgu_cfg.wrow) sgu_hw.s else null;
+                            break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8FromSplitKExactBf16(sp.partials, ws_opt, sp.split, dn_hw.fmt, sh_s);
+                        }
+                    }
+                }
+            }
             const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
             break :blk_unfused_s1 try tnx.hint8_moe_fused.swigluQuantHint8(s_gu, dn_hw.fmt, sh_s);
@@ -4304,6 +4359,7 @@ test "qwen4_hint8: moeFusedRouterEnabled defaults false and moeS1ReuseRotEnabled
     try testEnvBool("MLX_SERVE_QWEN4_MOE_S1_REUSE_ROT", &g_moe_s1_reuse_rot_flag, &moeS1ReuseRotEnabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_S2_FUSE_SHARED", &g_moe_s2_fuse_shared_flag, &moeS2FuseSharedEnabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_SHARED_S1_FUSED", &g_shared_s1_fused_flag, &sharedS1FusedEnabled, false);
+    try testEnvBool("MLX_SERVE_QWEN4_SHARED_SPLITK_SWIGLU", &g_shared_splitk_swiglu_flag, &sharedSplitKSwigluEnabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S1", &g_moe_dedup_s1_flag, &moeDedupS1Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_MOE_DEDUP_S2", &g_moe_dedup_s2_flag, &moeDedupS2Enabled, false);
     try testEnvBool("MLX_SERVE_QWEN4_H8_MEGAFUSE5_V2", &g_h8_megafuse5_v2_flag, &h8Megafuse5V2Enabled, false);
