@@ -717,7 +717,6 @@ pub const Dflash2Key = struct {
     top_k: u16 = 0,
     early_kick: u16 = 0,
     kind: u8 = 0, // 0 = solo candidates, 1 = batch pooled lazy, 2 = batch pooled lazy fork
-    _pad: u8 = 0,
 
     pub fn hash(self: Dflash2Key) u64 {
         var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);

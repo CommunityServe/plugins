@@ -3917,11 +3917,10 @@ pub const Dflash2State = struct {
         if (sm_opt) |sm| {
             sm_dt_u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(sm)));
             sm_nd_u8 = @intCast(mlx.mlx_array_ndim(sm));
-            if (sm_nd_u8 >= 1) {
-                const d0 = mlx.getShape(sm)[0];
-                if (d0 < 0) return null;
-                sm_dim0_u32 = @intCast(d0);
-            }
+            if (sm_nd_u8 != 1) return null;
+            const d0 = mlx.getShape(sm)[0];
+            if (d0 < 0) return null;
+            sm_dim0_u32 = @intCast(d0);
         }
 
         var inputs: [max_df2_pg_inputs]Array = @splat(.{ .ctx = null });
@@ -5631,6 +5630,73 @@ pub const Dflash2State = struct {
         const sk = computeSplitsAndKpsForBatch(total_keys, hkv_c, splits_b, attnSplitsCfg());
         if (sk.splits <= 0 or sk.splits > std.math.maxInt(u16)) return null;
 
+        const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
+        const has_sm = sm_opt != null;
+        var sm_dt_u8: u8 = 0;
+        var sm_nd_u8: u8 = 0;
+        var sm_dim0_u32: u32 = 0;
+        if (sm_opt) |sm| {
+            sm_dt_u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(sm)));
+            sm_nd_u8 = @intCast(mlx.mlx_array_ndim(sm));
+            if (sm_nd_u8 != 1) return null;
+            const d0 = mlx.getShape(sm)[0];
+            if (d0 < 0) return null;
+            sm_dim0_u32 = @intCast(d0);
+        }
+
+        const eff_top_k: u32 = if (no_selector) 0 else @min(cfg.selector_top_k, cfg.vocab_size);
+        if (eff_top_k > std.math.maxInt(u16)) return null;
+        const q2_active = q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8;
+        const early_kick_ops = precompiled_graph.earlyKickOps();
+        const tile_mode_u32: u32 = @as(u32, h8l.smallMBlockTileMode() & 0xF);
+
+        var flags_a: u32 = 0;
+        if (is_causal) flags_a |= (1 << 0);
+        if (use_fused_conv_norm) flags_a |= (1 << 1);
+        if (use_fused_conv) flags_a |= (1 << 2);
+        if (fusedQkvRopeEnabled()) flags_a |= (1 << 3);
+        if (use_fused_swiglu) flags_a |= (1 << 4);
+        if (use_nax_attn) flags_a |= (1 << 5);
+        if (q2_active) flags_a |= (1 << 6);
+        if (trueMassEnabled()) flags_a |= (1 << 7);
+        if (has_sm) flags_a |= (1 << 8);
+        if (cmm.inMultiStreamGroup()) flags_a |= (1 << 9);
+        if (tnx.hint8_decode.q2WideNaxEnabled()) flags_a |= (1 << 10);
+        if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
+        if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
+        if (naxSwigluEnabled()) flags_a |= (1 << 13);
+        if (no_selector) flags_a |= (1 << 14);
+        flags_a |= (tile_mode_u32 << 16);
+        flags_a |= (@as(u32, @intCast(n_layers)) << 20);
+
+        const kv_dt_u8: u8 = @intCast(@intFromEnum(pool.dt));
+        const flags_b: u32 = (@as(u32, kv_dt_u8) << 6) |
+            (@as(u32, sm_dt_u8) << 12) |
+            (@as(u32, sm_nd_u8 & 0xF) << 18);
+
+        const kind_u8: u8 = if (is_fork) 2 else 1;
+        const key: precompiled_graph.Dflash2Key = .{
+            .embed_ctx = ptrAddr(embed_w.ctx),
+            .lm_head_ctx = linearWeightCtx(lm_head),
+            .q2_ctx = if (q2_draft_head) |q2| ptrAddr(q2.q.ctx) else 0,
+            .flags_a = flags_a,
+            .flags_b = flags_b,
+            .cap = @intCast(pool.ring_cap),
+            .sm_dim0 = sm_dim0_u32,
+            .pool_cap = @intCast(pool.cap),
+            .batch = @intCast(b_cnt),
+            .q_len = @intCast(q_len),
+            .eff_drafts = @intCast(eff_drafts),
+            .splits = @intCast(sk.splits),
+            .top_k = @intCast(eff_top_k),
+            .early_kick = @intCast(@max(early_kick_ops, 0)),
+            .kind = kind_u8,
+        };
+
+        const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
+        const lookup_res = df2_cache.lookup(key);
+        if (lookup_res == .unsupported) return null;
+
         const blk_ids = try w.allocator.alloc(i32, b_cnt * bs);
         defer w.allocator.free(blk_ids);
         for (0..b_cnt) |bi| {
@@ -5694,21 +5760,6 @@ pub const Dflash2State = struct {
             eps_arr = mlx.mlx_array_new_data(&eps_buf, &[_]c_int{1}, 1, .float32);
         }
 
-        const sm_opt: ?Array = if (suppress_mask) |sm| (if (sm.ctx != null) sm else null) else null;
-        const has_sm = sm_opt != null;
-        var sm_dt_u8: u8 = 0;
-        var sm_nd_u8: u8 = 0;
-        var sm_dim0_u32: u32 = 0;
-        if (sm_opt) |sm| {
-            sm_dt_u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(sm)));
-            sm_nd_u8 = @intCast(mlx.mlx_array_ndim(sm));
-            if (sm_nd_u8 >= 1) {
-                const d0 = mlx.getShape(sm)[0];
-                if (d0 < 0) return null;
-                sm_dim0_u32 = @intCast(d0);
-            }
-        }
-
         var inputs: [max_df2_pg_inputs]Array = @splat(.{ .ctx = null });
         inputs[0] = blk_ids_arr;
         inputs[1] = batch_qkv_pos_arr;
@@ -5733,58 +5784,8 @@ pub const Dflash2State = struct {
             n_in += 1;
         }
 
-        const eff_top_k: u32 = if (no_selector) 0 else @min(cfg.selector_top_k, cfg.vocab_size);
-        if (eff_top_k > std.math.maxInt(u16)) return null;
-        const q2_active = q2HeadEnabled() and q2_draft_head != null and lm_head.* == .hint8;
-        const early_kick_ops = precompiled_graph.earlyKickOps();
-        const tile_mode_u32: u32 = @as(u32, h8l.smallMBlockTileMode() & 0xF);
-
-        var flags_a: u32 = 0;
-        if (is_causal) flags_a |= (1 << 0);
-        if (use_fused_conv_norm) flags_a |= (1 << 1);
-        if (use_fused_conv) flags_a |= (1 << 2);
-        if (fusedQkvRopeEnabled()) flags_a |= (1 << 3);
-        if (use_fused_swiglu) flags_a |= (1 << 4);
-        if (use_nax_attn) flags_a |= (1 << 5);
-        if (q2_active) flags_a |= (1 << 6);
-        if (trueMassEnabled()) flags_a |= (1 << 7);
-        if (has_sm) flags_a |= (1 << 8);
-        if (cmm.inMultiStreamGroup()) flags_a |= (1 << 9);
-        if (tnx.hint8_decode.q2WideNaxEnabled()) flags_a |= (1 << 10);
-        if (tnx.hint8_decode.q2WideNaxM128Enabled()) flags_a |= (1 << 11);
-        if (tnx.hint8_decode.q2WideNaxI8Enabled()) flags_a |= (1 << 12);
-        if (naxSwigluEnabled()) flags_a |= (1 << 13);
-        if (no_selector) flags_a |= (1 << 14);
-        flags_a |= (tile_mode_u32 << 16);
-        flags_a |= (@as(u32, @intCast(n_layers)) << 20);
-
-        const kv_dt_u8: u8 = @intCast(@intFromEnum(pool.dt));
-        const flags_b: u32 = (@as(u32, kv_dt_u8) << 6) |
-            (@as(u32, sm_dt_u8) << 12) |
-            (@as(u32, sm_nd_u8 & 0xF) << 18);
-
-        const kind_u8: u8 = if (is_fork) 2 else 1;
-        const key: precompiled_graph.Dflash2Key = .{
-            .embed_ctx = ptrAddr(embed_w.ctx),
-            .lm_head_ctx = linearWeightCtx(lm_head),
-            .q2_ctx = if (q2_draft_head) |q2| ptrAddr(q2.q.ctx) else 0,
-            .flags_a = flags_a,
-            .flags_b = flags_b,
-            .cap = @intCast(pool.ring_cap),
-            .sm_dim0 = sm_dim0_u32,
-            .pool_cap = @intCast(pool.cap),
-            .batch = @intCast(b_cnt),
-            .q_len = @intCast(q_len),
-            .eff_drafts = @intCast(eff_drafts),
-            .splits = @intCast(sk.splits),
-            .top_k = @intCast(eff_top_k),
-            .early_kick = @intCast(@max(early_kick_ops, 0)),
-            .kind = kind_u8,
-        };
-
-        const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
-        const cached: precompiled_graph.Dflash2CachedEntry = switch (df2_cache.lookup(key)) {
-            .unsupported => return null,
+        const cached: precompiled_graph.Dflash2CachedEntry = switch (lookup_res) {
+            .unsupported => unreachable,
             .hit => |entry| entry,
             .miss => blk_compile: {
                 precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
@@ -10274,7 +10275,7 @@ fn dflashAttnBatchPoolWithMetaArr(
     s: Stream,
 ) !Array {
     if (!mlx.streamIsGpu(s)) return error.GpuStreamRequired;
-    if (splits <= 0 or pool_kv.ctx == null or pool_sync.ctx == null) return error.InvalidDflash2Batch;
+    if (splits <= 0 or pool_kv.ctx == null or pool_sync.ctx == null or meta_arr.ctx == null) return error.InvalidDflash2Batch;
     const dt = mlx.mlx_array_dtype(q);
     const qsh = mlx.getShape(q);
     const ksh = mlx.getShape(kb);
@@ -10282,6 +10283,10 @@ fn dflashAttnBatchPoolWithMetaArr(
         return error.InvalidDflash2Batch;
     }
     const b_c = qsh[0];
+    const msh = mlx.getShape(meta_arr);
+    if (msh.len != 2 or msh[0] < b_c or msh[1] != 6 or mlx.mlx_array_dtype(meta_arr) != .int32) {
+        return error.InvalidDflash2Batch;
+    }
     const hq = qsh[1];
     const q_len = qsh[2];
     const d_dim = qsh[3];
