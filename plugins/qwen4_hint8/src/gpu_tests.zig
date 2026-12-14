@@ -31417,3 +31417,484 @@ test "gpu-q4h8: Wave 17 RegDirect v2 BM32/NSG/GridSweep exact" {
 
     std.debug.print("gpu-q4h8: Wave 17 RegDirect v2 BM32/NSG/GridSweep exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
+    if (mlx.noGpuBackend() or !tnx.nax()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 20: RegDirect Split-BM (Hot BM32 / Cold BM16) & ParRoute Parity, 0-ULP & 40L Zipf Breakdown ===\n", .{});
+
+    const EnvApi = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const env_keys = [_][*:0]const u8{
+        "TNX_H4L_REGDIR_BM32",
+        "TNX_H4L_REGDIR_S1_NSG",
+        "TNX_H4L_REGDIR_S2_NSG",
+        "TNX_H4L_REGDIR_GRID_SWAP",
+        "TNX_H4L_REGDIR_BN16",
+        "TNX_H4L_REGDIR_WPREF",
+        "TNX_H4L_REGDIR_SPLIT_BM",
+        "TNX_H4L_REGDIR_HOT_MIN_M",
+        "TNX_H4L_REGDIR_PAR_ROUTE",
+    };
+    var saved_env: [env_keys.len]?[:0]u8 = @splat(null);
+    var saved_n: usize = 0;
+    defer {
+        for (env_keys[0..saved_n], saved_env[0..saved_n]) |ekey, eval_opt| {
+            if (eval_opt) |vz| {
+                _ = EnvApi.setenv(ekey, vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = EnvApi.unsetenv(ekey);
+            }
+        }
+        tnx.hint4l.moe.reloadHint4lMoeEnv();
+    }
+    for (env_keys, 0..) |ekey, ei| {
+        if (std.c.getenv(ekey)) |raw_v| {
+            saved_env[ei] = try alloc.dupeSentinel(u8, std.mem.span(raw_v), 0);
+        }
+        saved_n += 1;
+    }
+
+    const applyW20Cfg = struct {
+        fn set(
+            bm32: bool,
+            s1_nsg: u8,
+            s2_nsg: u8,
+            grid_swap: bool,
+            bn16: bool,
+            wpref: bool,
+            split_bm: bool,
+            hot_min_m: u8,
+            par_route: bool,
+        ) void {
+            var hbuf: [8]u8 = undefined;
+            const h_slice = std.fmt.bufPrintSentinel(&hbuf, "{d}", .{hot_min_m}, 0) catch "17";
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_BM32", if (bm32) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_S1_NSG", if (s1_nsg == 4) "4" else "8", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_S2_NSG", if (s2_nsg == 4) "4" else "8", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_GRID_SWAP", if (grid_swap) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_BN16", if (bn16) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_WPREF", if (wpref) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_SPLIT_BM", if (split_bm) "1" else "0", 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_HOT_MIN_M", h_slice.ptr, 1);
+            _ = EnvApi.setenv("TNX_H4L_REGDIR_PAR_ROUTE", if (par_route) "1" else "0", 1);
+            tnx.hint4l.moe.reloadHint4lMoeEnv();
+        }
+    }.set;
+
+    const readBf16BitsW20 = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readU32W20 = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u32 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_uint32(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u32, ptr[0..n_el]);
+        }
+    }.run;
+
+    const n_exp: usize = 256;
+    const topk: usize = 8;
+    const k_dim: usize = 2048;
+    const inter: usize = 512;
+    const n_s1: usize = 2 * inter;
+    const nb_s1: usize = k_dim / 256;
+    const nb_s2: usize = inter / 256;
+    const fmt_k = tnx.hint8Format(@intCast(k_dim)).?;
+
+    var prng = std.Random.DefaultPrng.init(0x2000_0001_5120);
+    const rng = prng.random();
+
+    const w_gu_buf = try alloc.alloc(u8, n_exp * n_s1 * (k_dim / 2));
+    defer alloc.free(w_gu_buf);
+    prng.fill(w_gu_buf);
+    const ms_gu_buf = try alloc.alloc(u64, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ms_gu_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_gu_buf));
+    const ws_gu_buf = try alloc.alloc(f32, n_exp * n_s1 * nb_s1);
+    defer alloc.free(ws_gu_buf);
+    for (ws_gu_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_dn_buf = try alloc.alloc(u8, n_exp * k_dim * (inter / 2));
+    defer alloc.free(w_dn_buf);
+    prng.fill(w_dn_buf);
+    const ms_dn_buf = try alloc.alloc(u64, n_exp * k_dim * nb_s2);
+    defer alloc.free(ms_dn_buf);
+    prng.fill(std.mem.sliceAsBytes(ms_dn_buf));
+    const ws_dn_buf = try alloc.alloc(f32, n_exp * k_dim * nb_s2);
+    defer alloc.free(ws_dn_buf);
+    for (ws_dn_buf) |*sp_v| sp_v.* = (0.5 + rng.float(f32)) / 256.0;
+
+    const w_gu = mlx.mlx_array_new_data(w_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(k_dim / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_gu);
+    const ms_gu = mlx.mlx_array_new_data(ms_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_gu);
+    const ws_gu = mlx.mlx_array_new_data(ws_gu_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(n_s1), @intCast(nb_s1) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_gu);
+
+    const w_dn = mlx.mlx_array_new_data(w_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(inter / 2) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(w_dn);
+    const ms_dn = mlx.mlx_array_new_data(ms_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .uint64);
+    defer _ = mlx.mlx_array_free(ms_dn);
+    const ws_dn = mlx.mlx_array_new_data(ws_dn_buf.ptr, &[_]c_int{ @intCast(n_exp), @intCast(k_dim), @intCast(nb_s2) }, 3, .float32);
+    defer _ = mlx.mlx_array_free(ws_dn);
+
+    try evalAllVec(&[_]mlx.mlx_array{ w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn });
+
+    var cdf: [n_exp]f64 = undefined;
+    var zsum: f64 = 0.0;
+    for (0..n_exp) |ei| {
+        zsum += 1.0 / std.math.pow(f64, @as(f64, @floatFromInt(ei + 1)), 0.9);
+        cdf[ei] = zsum;
+    }
+    for (&cdf) |*cv| cv.* /= zsum;
+
+    const RouteDist = enum { zipf, all_cold, all_hot };
+    const genRouteW20 = struct {
+        fn run(
+            a_alloc: std.mem.Allocator,
+            r_rng: std.Random,
+            z_cdf: *const [n_exp]f64,
+            m_n: usize,
+            dist: RouteDist,
+            s_gpu: mlx.mlx_stream,
+        ) !struct { inds: mlx.mlx_array, scores: mlx.mlx_array } {
+            const m_c: c_int = @intCast(m_n);
+            const tp: c_int = @intCast(m_n * topk);
+            const inds_buf = try a_alloc.alloc(u32, m_n * topk);
+            defer a_alloc.free(inds_buf);
+            const sc_buf = try a_alloc.alloc(f32, m_n * topk);
+            defer a_alloc.free(sc_buf);
+
+            for (0..m_n) |ri| {
+                var used: [topk]u32 = @splat(0xFFFF);
+                var s_sum: f32 = 0.0;
+                for (0..topk) |ki| {
+                    var pick: u32 = 0;
+                    switch (dist) {
+                        .all_cold => {
+                            // Strictly 1 pair per expert for m_n <= 32 (guarantees hot_tiles == 0).
+                            pick = @intCast((ri * topk + ki) % n_exp);
+                        },
+                        .all_hot => {
+                            // Exact 32 pairs per expert for m_n multiple of 32 (guarantees cold_tiles == 0).
+                            const group_blk = ri / 32;
+                            pick = @intCast((group_blk * topk + ki) % n_exp);
+                        },
+                        .zipf => {
+                            var tries: usize = 0;
+                            while (tries < 64) : (tries += 1) {
+                                const u_r = r_rng.float(f64);
+                                var lo: usize = 0;
+                                var hi: usize = n_exp - 1;
+                                while (lo < hi) {
+                                    const mid = (lo + hi) / 2;
+                                    if (z_cdf[mid] < u_r) lo = mid + 1 else hi = mid;
+                                }
+                                pick = @intCast(lo);
+                                var dup = false;
+                                for (0..ki) |pj| {
+                                    if (used[pj] == pick) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) break;
+                            }
+                        },
+                    }
+                    used[ki] = pick;
+                    inds_buf[ri * topk + ki] = pick;
+                    const wv: f32 = 0.2 + r_rng.float(f32);
+                    sc_buf[ri * topk + ki] = wv;
+                    s_sum += wv;
+                }
+                for (0..topk) |ki| sc_buf[ri * topk + ki] /= s_sum;
+            }
+            const inds_u32 = mlx.mlx_array_new_data(inds_buf.ptr, &[_]c_int{tp}, 1, .uint32);
+            errdefer _ = mlx.mlx_array_free(inds_u32);
+            const scores_f = mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{ m_c, @intCast(topk) }, 2, .float32);
+            defer _ = mlx.mlx_array_free(scores_f);
+            var scores = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(scores);
+            try mlx.check(mlx.mlx_astype(&scores, scores_f, .bfloat16, s_gpu));
+            try evalSync(inds_u32);
+            try evalSync(scores);
+            return .{ .inds = inds_u32, .scores = scores };
+        }
+    }.run;
+
+    const TestCase = struct {
+        label: []const u8,
+        m_n: usize,
+        dist: RouteDist,
+        expect_zero_hot: bool,
+        expect_zero_cold: bool,
+    };
+    const cases = [_]TestCase{
+        .{ .label = "M=1   (P=8,    hot=0)", .m_n = 1, .dist = .all_cold, .expect_zero_hot = true, .expect_zero_cold = false },
+        .{ .label = "M=17  (P=136,  hot=0)", .m_n = 17, .dist = .all_cold, .expect_zero_hot = true, .expect_zero_cold = false },
+        .{ .label = "M=64  (P=512,  Zipf)", .m_n = 64, .dist = .zipf, .expect_zero_hot = false, .expect_zero_cold = false },
+        .{ .label = "M=64  (P=512,  cold=0)", .m_n = 64, .dist = .all_hot, .expect_zero_hot = false, .expect_zero_cold = true },
+        .{ .label = "M=192 (P=1536, Zipf)", .m_n = 192, .dist = .zipf, .expect_zero_hot = false, .expect_zero_cold = false },
+        .{ .label = "M=256 (P=2048, Zipf)", .m_n = 256, .dist = .zipf, .expect_zero_hot = false, .expect_zero_cold = false },
+        .{ .label = "M=256 (P=2048, cold=0)", .m_n = 256, .dist = .all_hot, .expect_zero_hot = false, .expect_zero_cold = true },
+    };
+
+    const W20Arm = struct {
+        label: []const u8,
+        split_bm: bool,
+        hot_min_m: u8,
+        par_route: bool,
+    };
+    const w20_arms = [_]W20Arm{
+        .{ .label = "W18 base (BM16 S1=4 S2=4 SW=1)", .split_bm = false, .hot_min_m = 17, .par_route = false },
+        .{ .label = "W18 + PAR_ROUTE=1", .split_bm = false, .hot_min_m = 17, .par_route = true },
+        .{ .label = "SPLIT_BM=1 (H=17)", .split_bm = true, .hot_min_m = 17, .par_route = false },
+        .{ .label = "SPLIT_BM=1 (H=13)", .split_bm = true, .hot_min_m = 13, .par_route = false },
+        .{ .label = "SPLIT_BM=1 (H=17) + PAR_ROUTE=1", .split_bm = true, .hot_min_m = 17, .par_route = true },
+        .{ .label = "SPLIT_BM=1 (H=13) + PAR_ROUTE=1", .split_bm = true, .hot_min_m = 13, .par_route = true },
+    };
+
+    // Part 1 & 2: Route bit-exactness, boundary assertions (hot=0 & cold=0), end-to-end cos > 0.9999 + 0-ULP + 4x repeat
+    for (cases, 0..) |tc, ci| {
+        const m_c: c_int = @intCast(tc.m_n);
+        const total_pairs: c_int = @intCast(tc.m_n * topk);
+        const x_bf = try makeRandBf16(0x2010 + @as(u64, ci) * 16 + @as(u64, tc.m_n), &[_]c_int{ m_c, @intCast(k_dim) }, 0.04, st);
+        defer _ = mlx.mlx_array_free(x_bf);
+        var qx = try tnx.quantizeI8(x_bf, fmt_k, .x, st);
+        defer qx.deinit();
+        const sh_dn = try makeRandBf16(0x2020 + @as(u64, ci) * 16 + @as(u64, tc.m_n), &[_]c_int{ m_c, @intCast(k_dim) }, 0.05, st);
+        defer _ = mlx.mlx_array_free(sh_dn);
+        const sh_gt = try makeRandBf16(0x2030 + @as(u64, ci) * 16 + @as(u64, tc.m_n), &[_]c_int{ m_c, 1 }, 0.5, st);
+        defer _ = mlx.mlx_array_free(sh_gt);
+        try evalAllVec(&[_]mlx.mlx_array{ qx.q, qx.s, sh_dn, sh_gt });
+
+        const rt_in = try genRouteW20(alloc, rng, &cdf, tc.m_n, tc.dist, st);
+        defer _ = mlx.mlx_array_free(rt_in.inds);
+        defer _ = mlx.mlx_array_free(rt_in.scores);
+
+        // Route bit-exact check: PAR_ROUTE=1 vs MODE 31 across HOT_MIN_M in {17, 13}
+        var meta_hot_17: u32 = 0;
+        var meta_cold_17: u32 = 0;
+        for ([_]u8{ 17, 13 }) |hmin| {
+            applyW20Cfg(false, 4, 4, true, false, false, true, hmin, false);
+            var rt_seq = try tnx.hint4l.moe.moeRouteRegDirect(rt_in.inds, total_pairs, 256, 8, st);
+            defer rt_seq.deinit();
+            const seq_sp = try readU32W20(alloc, rt_seq.sorted_pair, st);
+            defer alloc.free(seq_sp);
+            const seq_rm = try readU32W20(alloc, rt_seq.rmap, st);
+            defer alloc.free(seq_rm);
+            const seq_tl = try readU32W20(alloc, rt_seq.tiles, st);
+            defer alloc.free(seq_tl);
+            const seq_mt = try readU32W20(alloc, rt_seq.tile_meta, st);
+            defer alloc.free(seq_mt);
+            const seq_iv = try readU32W20(alloc, rt_seq.inv_pair, st);
+            defer alloc.free(seq_iv);
+
+            applyW20Cfg(false, 4, 4, true, false, false, true, hmin, true);
+            var rt_par = try tnx.hint4l.moe.moeRouteRegDirect(rt_in.inds, total_pairs, 256, 8, st);
+            defer rt_par.deinit();
+            const par_sp = try readU32W20(alloc, rt_par.sorted_pair, st);
+            defer alloc.free(par_sp);
+            const par_rm = try readU32W20(alloc, rt_par.rmap, st);
+            defer alloc.free(par_rm);
+            const par_tl = try readU32W20(alloc, rt_par.tiles, st);
+            defer alloc.free(par_tl);
+            const par_mt = try readU32W20(alloc, rt_par.tile_meta, st);
+            defer alloc.free(par_mt);
+            const par_iv = try readU32W20(alloc, rt_par.inv_pair, st);
+            defer alloc.free(par_iv);
+
+            try testing.expectEqualSlices(u32, seq_mt, par_mt);
+            try testing.expectEqualSlices(u32, seq_sp, par_sp);
+            try testing.expectEqualSlices(u32, seq_rm, par_rm);
+            try testing.expectEqualSlices(u32, seq_iv, par_iv);
+            const used_t4: usize = @as(usize, seq_mt[1]) * 4;
+            try testing.expect(used_t4 <= seq_tl.len);
+            try testing.expectEqualSlices(u32, seq_tl[0..used_t4], par_tl[0..used_t4]);
+            try testing.expectEqual(seq_mt[1], seq_mt[2] + seq_mt[3]);
+
+            if (hmin == 17) {
+                meta_hot_17 = seq_mt[2];
+                meta_cold_17 = seq_mt[3];
+                if (tc.expect_zero_hot) try testing.expectEqual(@as(u32, 0), seq_mt[2]);
+                if (tc.expect_zero_cold) try testing.expectEqual(@as(u32, 0), seq_mt[3]);
+            }
+        }
+
+        // End-to-end 0-ULP + cos > 0.9999 + 4x repeat across all Wave 20 arms (with_shared = false & true)
+        var min_cos: f64 = 1.0;
+        for ([_]bool{ false, true }) |with_shared| {
+            const sh_opt: ?mlx.mlx_array = if (with_shared) sh_dn else null;
+            const gt_opt: ?mlx.mlx_array = if (with_shared) sh_gt else null;
+
+            applyW20Cfg(false, 4, 4, true, false, false, false, 17, false);
+            const y_base = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+            defer _ = mlx.mlx_array_free(y_base);
+            const base_f = try readF32(y_base, st);
+            defer alloc.free(base_f);
+            const base_u = try readBf16BitsW20(alloc, y_base, st);
+            defer alloc.free(base_u);
+
+            for (w20_arms[1..]) |arm| {
+                applyW20Cfg(false, 4, 4, true, false, false, arm.split_bm, arm.hot_min_m, arm.par_route);
+                const y_got = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y_got);
+                const got_f = try readF32(y_got, st);
+                defer alloc.free(got_f);
+                const got_u = try readBf16BitsW20(alloc, y_got, st);
+                defer alloc.free(got_u);
+
+                const c_val = cosine(base_f, got_f);
+                if (c_val < min_cos) min_cos = c_val;
+                try testing.expect(c_val > 0.9999);
+                try testing.expectEqualSlices(u16, base_u, got_u);
+
+                // 4x repeat 0-ULP determinism check
+                for (0..3) |_| {
+                    const y_rep = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, sh_opt, gt_opt, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(y_rep);
+                    const rep_u = try readBf16BitsW20(alloc, y_rep, st);
+                    defer alloc.free(rep_u);
+                    try testing.expectEqualSlices(u16, got_u, rep_u);
+                }
+            }
+        }
+        std.debug.print(
+            "  [W20 Parity {s}] hot17={d:3} cold17={d:3} | min_cos={d:.6} | Route=0-ULP AllArms=0-ULP 4x-Rep=OK\n",
+            .{ tc.label, meta_hot_17, meta_cold_17, min_cos },
+        );
+
+        // Part 3: 40L Zipf stage breakdown at M=192 and M=256
+        if (tc.dist == .zipf and (tc.m_n == 192 or tc.m_n == 256)) {
+            const n_bench: usize = 4;
+            const scale_40l: f64 = 40.0 / @as(f64, @floatFromInt(n_bench));
+            std.debug.print("  --- Wave 20 40L Zipf Stage Breakdown (M={d}, P={d}) ---\n", .{ tc.m_n, total_pairs });
+
+            for (w20_arms) |arm| {
+                applyW20Cfg(false, 4, 4, true, false, false, arm.split_bm, arm.hot_min_m, arm.par_route);
+
+                // Warmup end-to-end
+                const y_w = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(y_w);
+                try evalSync(y_w);
+
+                // End-to-end 40L timing
+                const t_e2e0 = nowNs();
+                for (0..n_bench) |_| {
+                    const y_b = try tnx.hint4l.moe.moeRegDirectH4lForward(qx.q, qx.s, rt_in.inds, rt_in.scores, w_gu, ms_gu, ws_gu, w_dn, ms_dn, ws_dn, null, null, m_c, 2048, 512, 256, 8, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(y_b);
+                    try evalSync(y_b);
+                }
+                const e2e_ms = @as(f64, @floatFromInt(nowNs() - t_e2e0)) / 1e6 * scale_40l;
+
+                // Per-stage setup + warmup
+                var rt_s = try tnx.hint4l.moe.moeRouteRegDirect(rt_in.inds, total_pairs, 256, 8, st);
+                defer rt_s.deinit();
+                try evalAllVec(&[_]mlx.mlx_array{ rt_s.sorted_pair, rt_s.rmap, rt_s.tiles, rt_s.tile_meta, rt_s.inv_pair });
+
+                const s1_w = try tnx.hint4l.moe.moeRegDirectH4lStage1SwigluSplit(qx.q, w_gu, ms_gu, qx.s, ws_gu, &rt_s, total_pairs, 512, 2048, st);
+                defer {
+                    _ = mlx.mlx_array_free(s1_w.y);
+                    if (s1_w.dep) |d1| {
+                        _ = mlx.mlx_array_free(d1);
+                    }
+                }
+                try evalSync(s1_w.y);
+
+                var qa_s = try tnx.hint8_moe_fused.rotQuant256(s1_w.y, total_pairs, 512, .bfloat16, st);
+                defer qa_s.deinit();
+                try evalAllVec(&[_]mlx.mlx_array{ qa_s.q, qa_s.s });
+
+                const s2_w = try tnx.hint4l.moe.moeRegDirectH4lStage2SortedSplit(qa_s.q, w_dn, ms_dn, qa_s.s, ws_dn, &rt_s, rt_in.scores, total_pairs, 2048, 512, .bfloat16, st);
+                defer {
+                    _ = mlx.mlx_array_free(s2_w.y);
+                    if (s2_w.dep) |d2| {
+                        _ = mlx.mlx_array_free(d2);
+                    }
+                }
+                try evalSync(s2_w.y);
+
+                const sm_w = try tnx.hint8_moe_fused.moeSumTopKInv(s2_w.y, rt_s.inv_pair, m_c, 2048, 8, .bfloat16, st);
+                defer _ = mlx.mlx_array_free(sm_w);
+                try evalSync(sm_w);
+
+                const t_rt0 = nowNs();
+                for (0..n_bench) |_| {
+                    var rb = try tnx.hint4l.moe.moeRouteRegDirect(rt_in.inds, total_pairs, 256, 8, st);
+                    defer rb.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ rb.sorted_pair, rb.rmap, rb.tiles, rb.tile_meta, rb.inv_pair });
+                }
+                const rt_ms = @as(f64, @floatFromInt(nowNs() - t_rt0)) / 1e6 * scale_40l;
+
+                const t_s10 = nowNs();
+                for (0..n_bench) |_| {
+                    const s1b = try tnx.hint4l.moe.moeRegDirectH4lStage1SwigluSplit(qx.q, w_gu, ms_gu, qx.s, ws_gu, &rt_s, total_pairs, 512, 2048, st);
+                    defer {
+                        _ = mlx.mlx_array_free(s1b.y);
+                        if (s1b.dep) |d1| {
+                            _ = mlx.mlx_array_free(d1);
+                        }
+                    }
+                    try evalSync(s1b.y);
+                }
+                const s1_ms = @as(f64, @floatFromInt(nowNs() - t_s10)) / 1e6 * scale_40l;
+
+                const t_rq0 = nowNs();
+                for (0..n_bench) |_| {
+                    var qab = try tnx.hint8_moe_fused.rotQuant256(s1_w.y, total_pairs, 512, .bfloat16, st);
+                    defer qab.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ qab.q, qab.s });
+                }
+                const rq_ms = @as(f64, @floatFromInt(nowNs() - t_rq0)) / 1e6 * scale_40l;
+
+                const t_s20 = nowNs();
+                for (0..n_bench) |_| {
+                    const s2b = try tnx.hint4l.moe.moeRegDirectH4lStage2SortedSplit(qa_s.q, w_dn, ms_dn, qa_s.s, ws_dn, &rt_s, rt_in.scores, total_pairs, 2048, 512, .bfloat16, st);
+                    defer {
+                        _ = mlx.mlx_array_free(s2b.y);
+                        if (s2b.dep) |d2| {
+                            _ = mlx.mlx_array_free(d2);
+                        }
+                    }
+                    try evalSync(s2b.y);
+                }
+                const s2_ms = @as(f64, @floatFromInt(nowNs() - t_s20)) / 1e6 * scale_40l;
+
+                const t_sm0 = nowNs();
+                for (0..n_bench) |_| {
+                    const smb = try tnx.hint8_moe_fused.moeSumTopKInv(s2_w.y, rt_s.inv_pair, m_c, 2048, 8, .bfloat16, st);
+                    defer _ = mlx.mlx_array_free(smb);
+                    try evalSync(smb);
+                }
+                const sm_ms = @as(f64, @floatFromInt(nowNs() - t_sm0)) / 1e6 * scale_40l;
+
+                std.debug.print(
+                    "    {s:<32} | E2E={d:6.2}ms | Route={d:5.2} S1={d:5.2} RotQ={d:5.2} S2={d:5.2} Sum={d:5.2}ms\n",
+                    .{ arm.label, e2e_ms, rt_ms, s1_ms, rq_ms, s2_ms, sm_ms },
+                );
+            }
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact -> PASS\n", .{});
+}
