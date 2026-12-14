@@ -7482,7 +7482,7 @@ fn canUseSoloLazyGdn(
         if (l.attn == .linear) {
             const gw = &l.attn.linear;
             if (gw.joined_qkvz == null) return false;
-            if (gw.joined_ab == null or gw.joined_ab.? != .bf16) return false;
+            if (gw.joined_ab == null or gw.joined_ab.? != .bf16 or mlx.mlx_array_dtype(gw.joined_ab.?.bf16) != .bfloat16) return false;
             if (!h8l.preRotatedEligible(&gw.out_proj, seq_len, s)) return false;
             if (mlx.mlx_array_dtype(gw.conv1d_w) != .bfloat16) return false;
             const a_log_use = if (gw.a_log_bf16.ctx != null) gw.a_log_bf16 else gw.a_log;
@@ -7578,6 +7578,12 @@ fn initSoloLazyGdn(
     var zero_path = try getSoloLazyZeroPath();
     defer cmm.freeArr(&zero_path);
 
+    const one_f32 = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(one_f32);
+    var one_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one_bf16);
+    try mlx.check(mlx.mlx_astype(&one_bf16, one_f32, .bfloat16, s));
+
     const ev_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev_vec);
     _ = mlx.mlx_vector_array_append_value(ev_vec, dummy_pk);
@@ -7592,11 +7598,14 @@ fn initSoloLazyGdn(
 
         const ssm_raw = cache_ops.state(cache, li_u32, .ssm);
         if (ssm_raw.ctx != null) {
-            // Force a fresh, unaliased, row-contiguous BF16 buffer (never alias cache_ops!).
+            // Force a fresh, unaliased, row-contiguous BF16 buffer (never alias cache_ops!):
+            // MLX `mlx_contiguous` and `mlx_copy` share buffers on row-contiguous tensors, while
+            // `mlx_multiply(..., one_bf16)` allocates a new buffer because `cache_ops` + `ssm_rc` keep refcount >= 2.
             var ssm_rc = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(ssm_rc);
             try mlx.check(mlx.mlx_contiguous(&ssm_rc, .{ .ctx = ssm_raw.ctx }, false, s));
-            lay.ssm_state = try detachCopy(s, ssm_rc);
+            lay.ssm_state = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_multiply(&lay.ssm_state, ssm_rc, one_bf16, s));
         } else {
             var z_raw = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(z_raw);
@@ -7708,6 +7717,7 @@ pub fn flushSoloLazyGdn(
 ) !void {
     if (!slot.solo_gdn_lazy.active) return;
     defer slot.solo_gdn_lazy.deinit(slot.allocator);
+    if (slot.solo_gdn_lazy.model_ptr != @intFromPtr(m) or slot.solo_gdn_lazy.cache_handle != cache) return;
 
     const c = m.config;
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -7772,7 +7782,9 @@ pub fn flushSoloLazyGdn(
             var c_sl = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(c_sl);
             try mlx.check(mlx.mlx_slice(&c_sl, lay.prev_conv_in, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 3, conv_dim }, 3, &st3, 3, s));
-            conv_out = try detachCopy(s, c_sl);
+            conv_out = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&conv_out);
+            try mlx.check(mlx.mlx_contiguous(&conv_out, c_sl, false, s));
         } else {
             const pk_sh = mlx.getShape(lay.prev_pk);
             const pv_sh = mlx.getShape(lay.prev_pv);
