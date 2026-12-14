@@ -31898,3 +31898,408 @@ test "gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact" {
 
     std.debug.print("gpu-q4h8: Wave 20 RegDirect Split-BM & ParRoute exact -> PASS\n", .{});
 }
+
+test "gpu-q4h8: Wave 21 EPI11 v2 exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 21B: EPI_MODE 11 v2 (Half-SIMD uint4 + prev_pk/pg SMEM + Coalesced FUSE_AB) Parity, 4x-0ULP & 30L Bench ===\n", .{});
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const prev_v2_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_EPI11_V2")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    const prev_tg_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_LAZY_TG256")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    const prev_pw_z: ?[:0]u8 = if (std.c.getenv("TNX_GDN_PREWORK_BF16")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    defer {
+        if (prev_v2_z) |vz| {
+            _ = c_env.setenv("TNX_GDN_EPI11_V2", vz.ptr, 1);
+            alloc.free(vz);
+        } else {
+            _ = c_env.unsetenv("TNX_GDN_EPI11_V2");
+        }
+        if (prev_tg_z) |vz| {
+            _ = c_env.setenv("TNX_GDN_LAZY_TG256", vz.ptr, 1);
+            alloc.free(vz);
+        } else {
+            _ = c_env.unsetenv("TNX_GDN_LAZY_TG256");
+        }
+        if (prev_pw_z) |vz| {
+            _ = c_env.setenv("TNX_GDN_PREWORK_BF16", vz.ptr, 1);
+            alloc.free(vz);
+        } else {
+            _ = c_env.unsetenv("TNX_GDN_PREWORK_BF16");
+        }
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+    }
+
+    const readBf16Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readI8Bytes = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u8 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            var vu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vu);
+            try mlx.check(mlx.mlx_view(&vu, ca, .uint8, s_gpu));
+            try evalSync(vu);
+            const n_el = mlx.mlx_array_size(vu);
+            const ptr = mlx.mlx_array_data_uint8(vu) orelse return error.Unreadable;
+            return try a_alloc.dupe(u8, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readF32Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u32 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_float32(ca) orelse return error.Unreadable;
+            const out = try a_alloc.alloc(u32, n_el);
+            for (0..n_el) |idx| out[idx] = @bitCast(ptr[idx]);
+            return out;
+        }
+    }.run;
+
+    const dequantOutI8 = struct {
+        fn run(a_alloc: std.mem.Allocator, q_bytes: []const u8, s_bits: []const u32, rows: usize, dim: usize) ![]f32 {
+            const n_blk = dim / 256;
+            const out = try a_alloc.alloc(f32, rows * dim);
+            for (0..rows) |r| {
+                for (0..n_blk) |blk_i| {
+                    const sc: f32 = @bitCast(s_bits[blk_i * rows + r]);
+                    const base = r * dim + blk_i * 256;
+                    for (0..256) |j| {
+                        const qv: i8 = @bitCast(q_bytes[base + j]);
+                        out[base + j] = @as(f32, @floatFromInt(qv)) * sc;
+                    }
+                }
+            }
+            return out;
+        }
+    }.run;
+
+    const batch_u: usize = 64;
+    const batch_i: c_int = 64;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const c_dim: c_int = hk * dk * 2 + hv * dv; // 8192
+    const qkv_stride: c_int = c_dim + hv * dv; // 12288
+    const eps: f32 = 1e-6;
+
+    const wab = try makeRandBf16(0x21B0_0001, &[_]c_int{ k_dim, 2 * hv }, 0.08, st);
+    defer _ = mlx.mlx_array_free(wab);
+    const conv0 = try makeRandBf16(0x21B0_0002, &[_]c_int{ batch_i, 3, c_dim }, 0.20, st);
+    defer _ = mlx.mlx_array_free(conv0);
+    const ssm0 = try makeRandBf16(0x21B0_0003, &[_]c_int{ batch_i, hv, dv, dk }, 0.10, st);
+    defer _ = mlx.mlx_array_free(ssm0);
+    const conv_w = try makeRandBf16(0x21B0_0004, &[_]c_int{ 4, c_dim }, 0.25, st);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const a_log = try makeRandBf16(0x21B0_0005, &[_]c_int{hv}, 0.30, st);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try makeRandBf16(0x21B0_0006, &[_]c_int{hv}, 0.25, st);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try makeRandBf16(0x21B0_0007, &[_]c_int{dv}, 0.10, st);
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    const inv_sqrt_dk: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+    const qsf = mlx.mlx_array_new_data(&[_]f32{inv_sqrt_dk}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(qsf);
+    var q_sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_sc);
+    try mlx.check(mlx.mlx_astype(&q_sc, qsf, .bfloat16, st));
+    var k_sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_sc);
+    try mlx.check(mlx.mlx_astype(&k_sc, qsf, .bfloat16, st));
+    try evalAllVec(&[_]mlx.mlx_array{ q_sc, k_sc });
+
+    // Enable BF16 prework + TG256=1 (DV_SLICE=4) to match live Q4H8 control preset
+    _ = c_env.setenv("TNX_GDN_PREWORK_BF16", "1", 1);
+    _ = c_env.setenv("TNX_GDN_LAZY_TG256", "1", 1);
+
+    // Seed valid W=4 and W=5 prework buffers (k, v, gb, conv_input) via baseline single-dispatch
+    const j0_w4 = try makeRandBf16(0x21B1_0001, &[_]c_int{ 1, batch_i * 4, qkv_stride }, 0.12, st);
+    defer _ = mlx.mlx_array_free(j0_w4);
+    const x0_w4 = try makeRandBf16(0x21B1_0002, &[_]c_int{ 1, batch_i * 4, k_dim }, 0.12, st);
+    defer _ = mlx.mlx_array_free(x0_w4);
+    var seed4 = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+        j0_w4, x0_w4, wab, conv0, ssm0, conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+        eps, hk, hv, dk, dv, batch_i, 4, 0, st,
+    );
+    defer seed4.deinit();
+    var seed4_k_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed4_k_bf);
+    try mlx.check(mlx.mlx_astype(&seed4_k_bf, seed4.k, .bfloat16, st));
+    var seed4_v_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed4_v_bf);
+    try mlx.check(mlx.mlx_astype(&seed4_v_bf, seed4.v, .bfloat16, st));
+    try evalAllVec(&[_]mlx.mlx_array{ seed4_k_bf, seed4_v_bf, seed4.gb, seed4.conv_input });
+
+    const j0_w5 = try makeRandBf16(0x21B2_0001, &[_]c_int{ 1, batch_i * 5, qkv_stride }, 0.12, st);
+    defer _ = mlx.mlx_array_free(j0_w5);
+    const x0_w5 = try makeRandBf16(0x21B2_0002, &[_]c_int{ 1, batch_i * 5, k_dim }, 0.12, st);
+    defer _ = mlx.mlx_array_free(x0_w5);
+    var seed5 = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+        j0_w5, x0_w5, wab, conv0, ssm0, conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+        eps, hk, hv, dk, dv, batch_i, 5, 0, st,
+    );
+    defer seed5.deinit();
+    var seed5_k_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed5_k_bf);
+    try mlx.check(mlx.mlx_astype(&seed5_k_bf, seed5.k, .bfloat16, st));
+    var seed5_v_bf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed5_v_bf);
+    try mlx.check(mlx.mlx_astype(&seed5_v_bf, seed5.v, .bfloat16, st));
+    try evalAllVec(&[_]mlx.mlx_array{ seed5_k_bf, seed5_v_bf, seed5.gb, seed5.conv_input });
+
+    const j1_w4 = try makeRandBf16(0x21B3_0001, &[_]c_int{ 1, batch_i * 4, qkv_stride }, 0.12, st);
+    defer _ = mlx.mlx_array_free(j1_w4);
+    const x1_w4 = try makeRandBf16(0x21B3_0002, &[_]c_int{ 1, batch_i * 4, k_dim }, 0.12, st);
+    defer _ = mlx.mlx_array_free(x1_w4);
+
+    const j1_w5 = try makeRandBf16(0x21B4_0001, &[_]c_int{ 1, batch_i * 5, qkv_stride }, 0.12, st);
+    defer _ = mlx.mlx_array_free(j1_w5);
+    const x1_w5 = try makeRandBf16(0x21B4_0002, &[_]c_int{ 1, batch_i * 5, k_dim }, 0.12, st);
+    defer _ = mlx.mlx_array_free(x1_w5);
+
+    // Linear prev_path_lens for W=4 (0..4) and W=5 (0..5)
+    var pl4_h: [batch_u]i32 = undefined;
+    var pl5_h: [batch_u]i32 = undefined;
+    var lm_h: [batch_u]i32 = undefined;
+    var pk_h: [batch_u]i32 = undefined;
+    const sample_packs = [_]i32{
+        0,
+        1 | (0 << 4),
+        2 | (0 << 4) | (3 << 6), // fork2 alt [0, 3]
+        2 | (0 << 4) | (2 << 6), // fork3 branch [0, 2]
+        3 | (0 << 4) | (1 << 6) | (2 << 8),
+        4 | (0 << 4) | (1 << 6) | (2 << 8) | (3 << 10),
+    };
+    for (0..batch_u) |bi| {
+        pl4_h[bi] = @intCast((bi + 1) % 5);
+        pl5_h[bi] = @intCast((bi + 1) % 6);
+        lm_h[bi] = @intCast(bi % 3); // 0=LINEAR, 1=FORK2, 2=FORK3
+        pk_h[bi] = sample_packs[bi % sample_packs.len];
+    }
+    const pl4_arr = mlx.mlx_array_new_data(&pl4_h, &[_]c_int{batch_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(pl4_arr);
+    const pl5_arr = mlx.mlx_array_new_data(&pl5_h, &[_]c_int{batch_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(pl5_arr);
+    const lm_arr = mlx.mlx_array_new_data(&lm_h, &[_]c_int{batch_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lm_arr);
+    const pk_arr = mlx.mlx_array_new_data(&pk_h, &[_]c_int{batch_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(pk_arr);
+
+    const CaseSpec = struct {
+        label: []const u8,
+        w_len: c_int,
+        is_fork: bool,
+    };
+    const cases = [_]CaseSpec{
+        .{ .label = "B=64 W=4 Linear", .w_len = 4, .is_fork = false },
+        .{ .label = "B=64 W=4 ForkTree (Lin/F2/F3)", .w_len = 4, .is_fork = true },
+        .{ .label = "B=64 W=5 Linear (TL=5 FUSE_AB)", .w_len = 5, .is_fork = false },
+    };
+
+    for (cases) |tc| {
+        const j_in = if (tc.w_len == 4) j1_w4 else j1_w5;
+        const x_in = if (tc.w_len == 4) x1_w4 else x1_w5;
+        const pk_in = if (tc.w_len == 4) seed4_k_bf else seed5_k_bf;
+        const pv_in = if (tc.w_len == 4) seed4_v_bf else seed5_v_bf;
+        const pg_in = if (tc.w_len == 4) seed4.gb else seed5.gb;
+        const ci_in = if (tc.w_len == 4) seed4.conv_input else seed5.conv_input;
+        const pl_in = if (tc.is_fork) pk_arr else (if (tc.w_len == 4) pl4_arr else pl5_arr);
+
+        // 1) Baseline EPI_MODE 11 (TNX_GDN_EPI11_V2=0, TG256=1)
+        _ = c_env.setenv("TNX_GDN_EPI11_V2", "0", 1);
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+        var ref_out = if (tc.is_fork)
+            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+            )
+        else
+            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+            );
+        defer ref_out.deinit();
+
+        const ref_q = try readI8Bytes(alloc, ref_out.out_q, st);
+        defer alloc.free(ref_q);
+        const ref_s = try readF32Bits(alloc, ref_out.out_s, st);
+        defer alloc.free(ref_s);
+        const ref_st_f = try readF32(ref_out.committed_state, st);
+        defer alloc.free(ref_st_f);
+        const ref_ci = try readBf16Bits(alloc, ref_out.conv_input, st);
+        defer alloc.free(ref_ci);
+        const rows_u: usize = batch_u * @as(usize, @intCast(tc.w_len));
+        const dim_u: usize = @as(usize, @intCast(hv * dv));
+        const ref_y_f = try dequantOutI8(alloc, ref_q, ref_s, rows_u, dim_u);
+        defer alloc.free(ref_y_f);
+
+        // 2) EPI11 v2 (TNX_GDN_EPI11_V2=1, TG256=1)
+        _ = c_env.setenv("TNX_GDN_EPI11_V2", "1", 1);
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+        var v2_out = if (tc.is_fork)
+            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+            )
+        else
+            try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+            );
+        defer v2_out.deinit();
+
+        const v2_q = try readI8Bytes(alloc, v2_out.out_q, st);
+        defer alloc.free(v2_q);
+        const v2_s = try readF32Bits(alloc, v2_out.out_s, st);
+        defer alloc.free(v2_s);
+        const v2_st_u = try readBf16Bits(alloc, v2_out.committed_state, st);
+        defer alloc.free(v2_st_u);
+        const v2_st_f = try readF32(v2_out.committed_state, st);
+        defer alloc.free(v2_st_f);
+        const v2_ci = try readBf16Bits(alloc, v2_out.conv_input, st);
+        defer alloc.free(v2_ci);
+        const v2_y_f = try dequantOutI8(alloc, v2_q, v2_s, rows_u, dim_u);
+        defer alloc.free(v2_y_f);
+
+        const y_max = maxAbsDiff(ref_y_f, v2_y_f);
+        const y_cos = cosine(ref_y_f, v2_y_f);
+        const st_max = maxAbsDiff(ref_st_f, v2_st_f);
+        const st_cos = cosine(ref_st_f, v2_st_f);
+        try testing.expect(y_max < 1e-3);
+        try testing.expect(y_cos > 0.99999);
+        try testing.expect(st_max < 1e-3);
+        try testing.expect(st_cos > 0.99999);
+        try testing.expectEqualSlices(u16, ref_ci, v2_ci);
+
+        // 3) 4x repeat 0-ULP determinism check (1 baseline v2 + 3 repeats) on out_q, out_s, committed_state, conv_in
+        for (0..3) |_| {
+            var rep_out = if (tc.is_fork)
+                try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                    j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                    eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+                )
+            else
+                try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                    j_in, x_in, wab, ssm0, pk_in, pv_in, pg_in, ci_in, pl_in,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                    eps, hk, hv, dk, dv, batch_i, tc.w_len, st,
+                );
+            defer rep_out.deinit();
+
+            const rq = try readI8Bytes(alloc, rep_out.out_q, st);
+            defer alloc.free(rq);
+            const rs = try readF32Bits(alloc, rep_out.out_s, st);
+            defer alloc.free(rs);
+            const rst = try readBf16Bits(alloc, rep_out.committed_state, st);
+            defer alloc.free(rst);
+            const rci = try readBf16Bits(alloc, rep_out.conv_input, st);
+            defer alloc.free(rci);
+
+            try testing.expectEqualSlices(u8, v2_q, rq);
+            try testing.expectEqualSlices(u32, v2_s, rs);
+            try testing.expectEqualSlices(u16, v2_st_u, rst);
+            try testing.expectEqualSlices(u16, v2_ci, rci);
+        }
+
+        std.debug.print(
+            "  [{s:<30}] out_y: max={d:.6} cos={d:.7} | state: max={d:.6} cos={d:.7} | conv_in=0-ULP | 4x-repeat 0-ULP=OK\n",
+            .{ tc.label, y_max, y_cos, st_max, st_cos },
+        );
+    }
+
+    // 4) 30-layer B=64, W=4 timed microbench: baseline EPI_MODE 11 vs TNX_GDN_EPI11_V2=1 (DV_SLICE=4 & DV_SLICE=8)
+    {
+        const BenchArm = struct {
+            label: []const u8,
+            v2_env: [*:0]const u8,
+            tg_env: [*:0]const u8,
+        };
+        const arms = [_]BenchArm{
+            .{ .label = "Baseline EPI11 (TG256 DV=4)", .v2_env = "0", .tg_env = "1" },
+            .{ .label = "EPI11_V2 (TG256 DV=4, DV_H=2)", .v2_env = "1", .tg_env = "1" },
+            .{ .label = "EPI11_V2 (TG256 DV=8, DV_H=4)", .v2_env = "1", .tg_env = "8" },
+        };
+        const n_warm: usize = 3;
+        const n_bench: usize = 12;
+        const scale_30l: f64 = 30.0 / @as(f64, @floatFromInt(n_bench));
+        // BF16 SSM state R+W across 30 layers: 30 * 2 * 64 * 32 * 128 * 128 * 2 B = 4.02653 GB
+        const state_rw_gb_30l: f64 = 30.0 * 2.0 * 64.0 * 32.0 * 128.0 * 128.0 * 2.0 / 1e9;
+        // Total R+W bytes across 30 layers (state + qkv + x_in + prev/cur conv_in + prev/cur pk/pv/pg + out_q/s)
+        const total_rw_gb_30l: f64 = 30.0 * (
+            2.0 * 64.0 * 32.0 * 128.0 * 128.0 * 2.0 + // state_in + committed_state
+            256.0 * 12288.0 * 2.0 + // qkv
+            256.0 * 2048.0 * 2.0 + // x_in
+            2.0 * 64.0 * 7.0 * 8192.0 * 2.0 + // prev_conv_in + conv_in
+            2.0 * 64.0 * 4.0 * 48.0 * 128.0 * 2.0 + // prev_pk/pv + pk/pv
+            256.0 * 4096.0 // out_q
+        ) / 1e9;
+
+        std.debug.print("  --- 30-Layer B=64, W=4 Timed Microbench (state R+W={d:.2}GB, total R+W={d:.2}GB) ---\n", .{ state_rw_gb_30l, total_rw_gb_30l });
+        var base_ms: f64 = 0.0;
+        for (arms, 0..) |arm, ai| {
+            _ = c_env.setenv("TNX_GDN_EPI11_V2", arm.v2_env, 1);
+            _ = c_env.setenv("TNX_GDN_LAZY_TG256", arm.tg_env, 1);
+            tnx.qwen4.epilogue.reloadGdnEpi11Env();
+
+            for (0..n_warm) |_| {
+                var w_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                    j1_w4, x1_w4, wab, ssm0, seed4_k_bf, seed4_v_bf, seed4.gb, seed4.conv_input, pl4_arr,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                    eps, hk, hv, dk, dv, batch_i, 4, st,
+                );
+                defer w_out.deinit();
+                try evalAllVec(&[_]mlx.mlx_array{ w_out.out_q, w_out.out_s, w_out.committed_state, w_out.k, w_out.v, w_out.gb, w_out.conv_input });
+            }
+
+            const t0 = nowNs();
+            for (0..n_bench) |_| {
+                var b_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                    j1_w4, x1_w4, wab, ssm0, seed4_k_bf, seed4_v_bf, seed4.gb, seed4.conv_input, pl4_arr,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                    eps, hk, hv, dk, dv, batch_i, 4, st,
+                );
+                defer b_out.deinit();
+                try evalAllVec(&[_]mlx.mlx_array{ b_out.out_q, b_out.out_s, b_out.committed_state, b_out.k, b_out.v, b_out.gb, b_out.conv_input });
+            }
+            const ms_30l = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6 * scale_30l;
+            if (ai == 0) base_ms = ms_30l;
+            const state_gbps = state_rw_gb_30l / (ms_30l * 1e-3);
+            const total_gbps = total_rw_gb_30l / (ms_30l * 1e-3);
+            const speedup = if (ms_30l > 0.0) base_ms / ms_30l else 0.0;
+            std.debug.print(
+                "    {s:<32} | 30L={d:6.2}ms ({d:.2}x) | StateBW={d:6.1} GB/s | TotalBW={d:6.1} GB/s\n",
+                .{ arm.label, ms_30l, speedup, state_gbps, total_gbps },
+            );
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 21 EPI11 v2 exact -> PASS\n", .{});
+}

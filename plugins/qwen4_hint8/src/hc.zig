@@ -476,12 +476,16 @@ pub fn hcFlush(
 }
 
 fn hint8HcSmallMNaxEligible(c: *const cfg_mod.Config, h: Array, w: *const HcWeights, batch: c_int, seq_len: c_int) bool {
-    const in_grp = cmm.inMultiStreamGroup();
-    if (!hcSmallMNaxEnabled() or !tnx.nax()) return false;
-    if (!in_grp and !hcSmallMPrefillEnabled()) return false;
+    if (!tnx.nax()) return false;
     const m = batch * seq_len;
-    const max_m: c_int = if (in_grp) hcSmallMMaxM() else @min(@as(c_int, 256), hcSmallMMaxM());
-    if (m <= 16 or m > max_m) return false;
+    const solo_fuse = (m >= 1 and m <= 16 and tnx.qwen4.hc.hcSoloFuseEnabled());
+    if (!solo_fuse) {
+        const in_grp = cmm.inMultiStreamGroup();
+        if (!hcSmallMNaxEnabled()) return false;
+        if (!in_grp and !hcSmallMPrefillEnabled()) return false;
+        const max_m: c_int = if (in_grp) hcSmallMMaxM() else @min(@as(c_int, 256), hcSmallMMaxM());
+        if (m <= 16 or m > max_m) return false;
+    }
     if (hcRotOutEnabled() or hcRotOutV2Enabled()) return false;
     if (c.hc_count != 4 or c.hidden_size < 256 or c.hidden_size > 4096 or @rem(c.hidden_size, 256) != 0) return false;
     if (mlx.mlx_array_dtype(h) != .bfloat16) return false;
