@@ -7867,6 +7867,14 @@ fn tryTrunkVerifyForwardPrecompiled(
                 }
             }
             stride_tag = @truncate((stride_h64 ^ (stride_h64 >> 31)) & 0xFF);
+        } else {
+            for (inputs[0..n_in], 0..) |in_a, in_i| {
+                if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
+                if (!isRowContiguousIfAvailable(in_a)) {
+                    try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                    return false;
+                }
+            }
         }
 
         var flags_a = base_flags_a;
@@ -7887,13 +7895,24 @@ fn tryTrunkVerifyForwardPrecompiled(
         const sm_dt_u8: u8 = if (has_sm) @intCast(@intFromEnum(mlx.mlx_array_dtype(sm_arr_k))) else 0;
         const sm_nd_u8: u8 = if (has_sm) @intCast(mlx.mlx_array_ndim(sm_arr_k)) else 0;
         var sm_dim0_u16: u16 = 0;
-        if (has_sm and sm_nd_u8 >= 2) {
-            const sm_d0 = mlx.getShape(sm_arr_k)[0];
-            if (sm_d0 < 0 or sm_d0 > std.math.maxInt(u16)) {
+        if (has_sm) {
+            if ((sm_nd_u8 != 1 and sm_nd_u8 != 2) or !isRowContiguousIfAvailable(sm_arr_k)) {
                 try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
                 return false;
             }
-            sm_dim0_u16 = @intCast(sm_d0);
+            const sm_sh = mlx.getShape(sm_arr_k);
+            if (sm_sh[sm_nd_u8 - 1] != @as(c_int, @intCast(c.vocab_size))) {
+                try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                return false;
+            }
+            if (sm_nd_u8 == 2) {
+                const sm_d0 = sm_sh[0];
+                if (sm_d0 < 0 or sm_d0 > std.math.maxInt(u16)) {
+                    try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
+                    return false;
+                }
+                sm_dim0_u16 = @intCast(sm_d0);
+            }
         }
         const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(df2_tap_mode) else 0;
 
@@ -7958,8 +7977,8 @@ fn tryTrunkVerifyForwardPrecompiled(
                 ) catch |err| {
                     model_cache.markUnsupported(seg_key);
                     if (!g_solo_pg_fallback_logged.swap(true, .monotonic)) {
-                        log.info("[qwen4_hint8] PrecompiledGraph fallback to eager at seg={d} W={d}: {s}\n", .{
-                            seg_idx, seq_len, @errorName(err),
+                        log.info("[qwen4_hint8] PrecompiledGraph fallback to eager at seg={d} W={d} (lazy={}): {s}\n", .{
+                            seg_idx, seq_len, lazy_mode, @errorName(err),
                         });
                     }
                     try resetVerifyCaptureForFallback(cap_out, use_kv_pool_solo, n_full_pool_solo, kv_pool_row_solo, offset);
@@ -11080,8 +11099,10 @@ fn isRowContiguousIfAvailable(arr: Array) bool {
     if (arr.ctx == null) return true;
     var avail = false;
     if (mlx._mlx_array_is_available(&avail, arr) != 0 or !avail) {
-        // Unevaluated lazy arrays do not have materialized strides yet; defer any stride
-        // mismatch to `runIntoBuf` (which catches errors and falls back cleanly to eager).
+        // Unevaluated lazy arrays do not have materialized strides yet. Under `runIntoBuf`,
+        // any stride mismatch is caught on replay and falls back cleanly to eager; under
+        // `runLazyIntoBuf`, internal lazy inputs must be row-contiguous by construction
+        // (except `cur_attn_out`, whose stride layout is explicitly keyed via `prev_attn_layout`).
         return true;
     }
     return isRowContiguous(arr);
@@ -13159,8 +13180,8 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 ) catch |err| {
                     model_cache.markUnsupported(seg_key);
                     if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
-                        log.info("[qwen4_hint8] PrecompiledGraph batch fallback to eager at seg={d} B={d} W={d}: {s}\n", .{
-                            seg_idx, n_lanes, wk_bat, @errorName(err),
+                        log.info("[qwen4_hint8] PrecompiledGraph batch fallback to eager at seg={d} B={d} W={d} (lazy={}): {s}\n", .{
+                            seg_idx, n_lanes, wk_bat, lazy_mode, @errorName(err),
                         });
                     }
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);

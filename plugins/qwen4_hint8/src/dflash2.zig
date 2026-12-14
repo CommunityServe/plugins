@@ -3920,6 +3920,10 @@ pub const Dflash2State = struct {
             if (sm_nd_u8 != 1) return null;
             const d0 = mlx.getShape(sm)[0];
             if (d0 < 0) return null;
+            var sm_avail = false;
+            if (mlx._mlx_array_is_available(&sm_avail, sm) == 0 and sm_avail) {
+                if (d0 > 1 and mlx.mlx_array_strides(sm)[0] != 1) return null;
+            }
             sm_dim0_u32 = @intCast(d0);
         }
 
@@ -5647,6 +5651,10 @@ pub const Dflash2State = struct {
             if (sm_nd_u8 != 1) return null;
             const d0 = mlx.getShape(sm)[0];
             if (d0 < 0) return null;
+            var sm_avail = false;
+            if (mlx._mlx_array_is_available(&sm_avail, sm) == 0 and sm_avail) {
+                if (d0 > 1 and mlx.mlx_array_strides(sm)[0] != 1) return null;
+            }
             sm_dim0_u32 = @intCast(d0);
         }
 
