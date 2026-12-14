@@ -3015,10 +3015,13 @@ pub const Dflash2State = struct {
         if (m_acc == 0) return true;
 
         // Validate distinct states and ring bounds before mutating pool state.
+        const ring_cap_chk: usize = @intCast(cfg.sliding_window);
         var off_cur: usize = 0;
         for (0..states.len) |k| {
             const wn = write_ns[k];
-            if (wn == 0 or wn >= states[k].sliding_window or states[k].absLen() != lane_p0s[k]) {
+            if (wn == 0 or wn > states[k].sliding_window or states[k].sliding_window != ring_cap_chk or
+                (wn < states[k].sliding_window and states[k].absLen() != lane_p0s[k]))
+            {
                 return error.InvalidDflash2Batch;
             }
             for (0..k) |j| {
@@ -3031,7 +3034,7 @@ pub const Dflash2State = struct {
         const out_dt = mlx.mlx_array_dtype(w.hidden_norm);
         const kv_h: c_int = @intCast(cfg.num_key_value_heads);
         const hd: c_int = @intCast(cfg.head_dim);
-        const ring_cap: usize = @intCast(cfg.sliding_window);
+        const ring_cap: usize = ring_cap_chk;
         try pool.ensureCapacity(w.layers.len, states.len, kv_h, ring_cap, hd, out_dt, s);
 
         var row_map: [max_dflash_batch]usize = undefined;
@@ -3053,20 +3056,32 @@ pub const Dflash2State = struct {
             const row_idx = try pool.ensureSlotBound(st, s);
             row_map[k] = row_idx;
             const ent = &pool.slots[row_idx];
-            const base_before: usize = if (ent.ctx_len == 0) lane_p0s[k] else ent.base_pos;
             const wn = write_ns[k];
-            const write_start: usize = (ent.head + ent.ctx_len) % ring_cap;
-            const total_len = ent.ctx_len + wn;
-            const drop = total_len -| ring_cap;
-            next_lens[k] = @min(ring_cap, total_len);
-            next_heads[k] = (ent.head + drop) % ring_cap;
-            next_base_pos[k] = base_before + drop;
+            if (wn == ring_cap) {
+                next_lens[k] = ring_cap;
+                next_heads[k] = 0;
+                next_base_pos[k] = lane_p0s[k];
+                for (0..wn) |ri| {
+                    const mi = tok_off + ri;
+                    pos_host[mi] = @intCast(lane_p0s[k] + ri);
+                    dst_meta_host[mi * 2 + 0] = @intCast(row_idx);
+                    dst_meta_host[mi * 2 + 1] = @intCast(ri);
+                }
+            } else {
+                const base_before: usize = if (ent.ctx_len == 0) lane_p0s[k] else ent.base_pos;
+                const write_start: usize = (ent.head + ent.ctx_len) % ring_cap;
+                const total_len = ent.ctx_len + wn;
+                const drop = total_len -| ring_cap;
+                next_lens[k] = @min(ring_cap, total_len);
+                next_heads[k] = (ent.head + drop) % ring_cap;
+                next_base_pos[k] = base_before + drop;
 
-            for (0..wn) |ri| {
-                const mi = tok_off + ri;
-                pos_host[mi] = @intCast(lane_p0s[k] + ri);
-                dst_meta_host[mi * 2 + 0] = @intCast(row_idx);
-                dst_meta_host[mi * 2 + 1] = @intCast((write_start + ri) % ring_cap);
+                for (0..wn) |ri| {
+                    const mi = tok_off + ri;
+                    pos_host[mi] = @intCast(lane_p0s[k] + ri);
+                    dst_meta_host[mi * 2 + 0] = @intCast(row_idx);
+                    dst_meta_host[mi * 2 + 1] = @intCast((write_start + ri) % ring_cap);
+                }
             }
             tok_off += wn;
         }

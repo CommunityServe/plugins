@@ -137,10 +137,85 @@ pub inline fn kvCacheLayerIdx(c: *const cfg_mod.Config, qi: u32, li: usize) u32 
     return qi;
 }
 
+/// Batch fan-out / fan-in collector for parallel disjoint-row `TrunkGroupKvPool` prefill writes.
+/// Snapshots one input `kv_dep[qi]` and `qsa_dep[qi]` for all `n` disjoint pool rows in a layer so
+/// all `trunkKvPoolWriteRow` and `trunkQsaPoolWriteRow` kernels execute concurrently on the GPU
+/// instead of forming an `n`-deep serial Metal fence chain, then reduces the `n` output tokens into
+/// a single `[1]` int32 dep per pool buffer via `concat + max_axis`.
+pub const PrefillPoolBatchDeps = struct {
+    kv_dep_in: Array = .{ .ctx = null },
+    qsa_dep_in: Array = .{ .ctx = null },
+    kv_deps: [TrunkGroupKvPool.max_pool_cap]Array = @splat(.{ .ctx = null }),
+    kv_cnt: usize = 0,
+    qsa_deps: [TrunkGroupKvPool.max_pool_cap * 2]Array = @splat(.{ .ctx = null }),
+    qsa_cnt: usize = 0,
+
+    pub fn begin(pool: *const TrunkGroupKvPool, qi: usize) PrefillPoolBatchDeps {
+        return .{
+            .kv_dep_in = pool.kv_dep[qi],
+            .qsa_dep_in = pool.qsa_dep[qi],
+        };
+    }
+
+    pub fn deinit(self: *PrefillPoolBatchDeps) void {
+        for (self.kv_deps[0..self.kv_cnt]) |*kd| cmm.freeArr(kd);
+        self.kv_cnt = 0;
+        for (self.qsa_deps[0..self.qsa_cnt]) |*qd| cmm.freeArr(qd);
+        self.qsa_cnt = 0;
+    }
+
+    pub fn finish(self: *PrefillPoolBatchDeps, pool: *TrunkGroupKvPool, qi: usize, s: Stream) !void {
+        if (self.kv_cnt > 0) {
+            const next_kdep: Array = if (self.kv_cnt == 1) blk_k1: {
+                const a = self.kv_deps[0];
+                self.kv_deps[0] = .{ .ctx = null };
+                self.kv_cnt = 0;
+                break :blk_k1 a;
+            } else blk_kn: {
+                const vec = mlx.mlx_vector_array_new_data(&self.kv_deps, self.kv_cnt);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var cat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cat);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+                var red = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(red);
+                try mlx.check(mlx.mlx_max_axis(&red, cat, 0, true, s));
+                break :blk_kn red;
+            };
+            cmm.freeArr(&pool.kv_dep[qi]);
+            pool.kv_dep[qi] = next_kdep;
+            pool.kv_unscheduled = true;
+        }
+        if (self.qsa_cnt > 0) {
+            const next_qdep: Array = if (self.qsa_cnt == 1) blk_q1: {
+                const a = self.qsa_deps[0];
+                self.qsa_deps[0] = .{ .ctx = null };
+                self.qsa_cnt = 0;
+                break :blk_q1 a;
+            } else blk_qn: {
+                const vec = mlx.mlx_vector_array_new_data(&self.qsa_deps, self.qsa_cnt);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var cat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cat);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+                var red = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(red);
+                try mlx.check(mlx.mlx_max_axis(&red, cat, 0, true, s));
+                break :blk_qn red;
+            };
+            cmm.freeArr(&pool.qsa_dep[qi]);
+            pool.qsa_dep[qi] = next_qdep;
+            pool.qsa_unscheduled = true;
+            pool.qsa_dirty = true;
+        }
+    }
+};
+
 pub const PrefillKvPoolTarget = struct {
     pool: *TrunkGroupKvPool,
     qi: usize,
     row: usize,
+    batch_deps: ?*PrefillPoolBatchDeps = null,
 };
 
 fn batchSparseSdpaMode() u8 {
@@ -3298,7 +3373,7 @@ fn forwardCoreFromProjSlice(
     }
 
     if (kv_pool_target) |pt| {
-        try pt.pool.writePrefillLayer(c, aw, pt.qi, pt.row, offset, seq_len, k_rope, v_t, qsa, s);
+        try pt.pool.writePrefillLayerWithBatchDeps(c, aw, pt.qi, pt.row, offset, seq_len, k_rope, v_t, qsa, pt.batch_deps, s);
     }
 
     if (gate_out) |gout| {
@@ -4216,13 +4291,40 @@ pub const TrunkGroupKvPool = struct {
         qsa: *QsaSlotLayer,
         s: Stream,
     ) !void {
+        return self.writePrefillLayerWithBatchDeps(c, aw, qi, row, offset, seq_len, k_rope, v_t, qsa, null, s);
+    }
+
+    pub fn writePrefillLayerWithBatchDeps(
+        self: *TrunkGroupKvPool,
+        c: *const cfg_mod.Config,
+        aw: *const FullAttnWeights,
+        qi: usize,
+        row: usize,
+        offset: c_int,
+        seq_len: c_int,
+        k_rope: Array,
+        v_t: Array,
+        qsa: *QsaSlotLayer,
+        batch_deps: ?*PrefillPoolBatchDeps,
+        s: Stream,
+    ) !void {
         if (qi >= self.n_layers or row >= self.cap or !self.slots[row].active) return error.InvalidShape;
         if (offset < 0 or seq_len <= 0 or offset + seq_len > self.kv_cap) return error.InvalidShape;
 
-        const next_kdep = try trunkKvPoolWriteRow(k_rope, v_t, self.kv_pool[qi], self.kv_dep[qi], row, offset, seq_len, self.kv_cap, self.hkv, s);
-        cmm.freeArr(&self.kv_dep[qi]);
-        self.kv_dep[qi] = next_kdep;
-        self.kv_unscheduled = true;
+        const kv_dep_use = if (batch_deps) |bd| bd.kv_dep_in else self.kv_dep[qi];
+        const next_kdep = try trunkKvPoolWriteRow(k_rope, v_t, self.kv_pool[qi], kv_dep_use, row, offset, seq_len, self.kv_cap, self.hkv, s);
+        if (batch_deps) |bd| {
+            if (bd.kv_cnt >= bd.kv_deps.len) {
+                _ = mlx.mlx_array_free(next_kdep);
+                return error.InvalidShape;
+            }
+            bd.kv_deps[bd.kv_cnt] = next_kdep;
+            bd.kv_cnt += 1;
+        } else {
+            cmm.freeArr(&self.kv_dep[qi]);
+            self.kv_dep[qi] = next_kdep;
+            self.kv_unscheduled = true;
+        }
 
         if (qsa.pending_k_len > 0) {
             try flushQsaPending(c, aw, qsa, s);
@@ -4243,21 +4345,41 @@ pub const TrunkGroupKvPool = struct {
                 try mlx.check(mlx.mlx_slice(&pv_sl, pv, &[_]c_int{ 0, old_nb, 0 }, 3, &[_]c_int{ 1, new_nb, 128 }, 3, &st3, 3, s));
                 break :blk_pv pv_sl;
             } else pv;
-            const next_qdep = try trunkQsaPoolWriteRow(pv_in, self.pooled_k_pool[qi], self.qsa_dep[qi], row, old_nb, write_nb, self.max_nb, s);
-            cmm.freeArr(&self.qsa_dep[qi]);
-            self.qsa_dep[qi] = next_qdep;
-            self.qsa_unscheduled = true;
-            self.qsa_dirty = true;
+            const qsa_dep_use = if (batch_deps) |bd| bd.qsa_dep_in else self.qsa_dep[qi];
+            const next_qdep = try trunkQsaPoolWriteRow(pv_in, self.pooled_k_pool[qi], qsa_dep_use, row, old_nb, write_nb, self.max_nb, s);
+            if (batch_deps) |bd| {
+                if (bd.qsa_cnt >= bd.qsa_deps.len) {
+                    _ = mlx.mlx_array_free(next_qdep);
+                    return error.InvalidShape;
+                }
+                bd.qsa_deps[bd.qsa_cnt] = next_qdep;
+                bd.qsa_cnt += 1;
+            } else {
+                cmm.freeArr(&self.qsa_dep[qi]);
+                self.qsa_dep[qi] = next_qdep;
+                self.qsa_unscheduled = true;
+                self.qsa_dirty = true;
+            }
         }
         if (qsa.raw_tail.ctx != null) {
             const tl = mlx.getShape(qsa.raw_tail)[1];
             if (tl > 0) {
                 if (tl > 3 or mlx.mlx_array_dtype(qsa.raw_tail) != .bfloat16) return error.InvalidShape;
-                const next_qdep = try trunkQsaPoolWriteRow(qsa.raw_tail, self.raw_tail_pool[qi], self.qsa_dep[qi], row, 0, tl, 3, s);
-                cmm.freeArr(&self.qsa_dep[qi]);
-                self.qsa_dep[qi] = next_qdep;
-                self.qsa_unscheduled = true;
-                self.qsa_dirty = true;
+                const qsa_dep_use = if (batch_deps) |bd| bd.qsa_dep_in else self.qsa_dep[qi];
+                const next_qdep = try trunkQsaPoolWriteRow(qsa.raw_tail, self.raw_tail_pool[qi], qsa_dep_use, row, 0, tl, 3, s);
+                if (batch_deps) |bd| {
+                    if (bd.qsa_cnt >= bd.qsa_deps.len) {
+                        _ = mlx.mlx_array_free(next_qdep);
+                        return error.InvalidShape;
+                    }
+                    bd.qsa_deps[bd.qsa_cnt] = next_qdep;
+                    bd.qsa_cnt += 1;
+                } else {
+                    cmm.freeArr(&self.qsa_dep[qi]);
+                    self.qsa_dep[qi] = next_qdep;
+                    self.qsa_unscheduled = true;
+                    self.qsa_dirty = true;
+                }
             }
         }
     }
