@@ -10981,6 +10981,17 @@ fn ensureConstantEvaluated(arr: Array) void {
     }
 }
 
+fn isRowContiguousIfAvailable(arr: Array) bool {
+    if (arr.ctx == null) return true;
+    var avail = false;
+    if (mlx._mlx_array_is_available(&avail, arr) != 0 or !avail) {
+        // Unevaluated lazy arrays do not have materialized strides yet; defer any stride
+        // mismatch to `runIntoBuf` (which catches errors and falls back cleanly to eager).
+        return true;
+    }
+    return isRowContiguous(arr);
+}
+
 fn resetVerifyCaptureGroupForFallback(caps_out: []VerifyCapture, verify_repacked: bool) !void {
     for (caps_out) |*cap| {
         const n_lin = cap.n_lin;
@@ -11217,8 +11228,12 @@ fn buildGroupSegOutputs(ctx: *GroupSegBuildCtx, inputs: []const Array) anyerror!
             in_pos += 1;
         }
         if (ctx.fork_active) {
-            ple_fork_modes_opt = inputs[in_pos];
-            in_pos += 1;
+            if (ctx.n_seg_lin > 0 and ctx.gdn_uses_path_packs) {
+                ple_fork_modes_opt = gdn_modes_in;
+            } else {
+                ple_fork_modes_opt = inputs[in_pos];
+                in_pos += 1;
+            }
         }
     }
 
@@ -12583,6 +12598,8 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             if (l.moe.routed.hint4l.cache) |cp| {
                 const need_i8_cache = h8m.h4lI8CacheDecodeEnabled() or m_c >= h8m.h4lI8CacheMinM();
                 if (need_i8_cache and !cp.ready.load(.acquire)) return false;
+            } else if (h8m.h4lAsyncUnpackMode() != 0 and m_c > h8m.effH4lDecodeMaxM()) {
+                return false;
             }
         }
         switch (l.attn) {
@@ -12721,7 +12738,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         var gdn_ssm_dt: u8 = 0;
         var gdn_conv_dt: u8 = 0;
         var prev_w_u7: u8 = 0;
-        var gdn_pg_dt: u8 = 0;
+        var gdn_pg_dt_u2: u2 = 0;
 
         if (n_seg_lin > 0) {
             for (0..n_seg_lin) |j| {
@@ -12741,7 +12758,9 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 }
                 if (mlx.mlx_array_ndim(lh.prev_ssm_in) != 4 or mlx.getShape(lh.prev_ssm_in)[0] != pgdn_cap_c or
                     mlx.mlx_array_ndim(lh.prev_pk) != 4 or mlx.getShape(lh.prev_pk)[0] != pgdn_cap_c or
+                    mlx.mlx_array_dtype(lh.prev_pk) != .bfloat16 or
                     mlx.mlx_array_ndim(lh.prev_pv) != 4 or mlx.getShape(lh.prev_pv)[0] != pgdn_cap_c or
+                    mlx.mlx_array_dtype(lh.prev_pv) != .bfloat16 or
                     mlx.mlx_array_ndim(lh.prev_pg) != 4 or mlx.getShape(lh.prev_pg)[0] != pgdn_cap_c or
                     mlx.mlx_array_ndim(lh.prev_conv_in) != 3 or mlx.getShape(lh.prev_conv_in)[0] != pgdn_cap_c or
                     mlx.mlx_array_ndim(lh.prev_path_lens) != 1 or mlx.getShape(lh.prev_path_lens)[0] != pgdn_cap_c or
@@ -12773,7 +12792,15 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 }
                 const cur_ssm_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lh.prev_ssm_in)));
                 const cur_conv_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lh.prev_conv_in)));
-                const cur_pg_dt: u8 = @intCast(@intFromEnum(mlx.mlx_array_dtype(lh.prev_pg)));
+                const cur_pg_dt_u2: u2 = switch (mlx.mlx_array_dtype(lh.prev_pg)) {
+                    .float32 => 1,
+                    .bfloat16 => 2,
+                    .float16 => 3,
+                    else => {
+                        try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                        return false;
+                    },
+                };
                 const cur_pw_u7: u8 = @intCast(pw_dim1);
                 if (j == 0) {
                     gdn_uses_path_packs = lh.uses_path_packs;
@@ -12781,14 +12808,14 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                     has_prev_ssm_scale = cur_has_sc;
                     gdn_ssm_dt = cur_ssm_dt;
                     gdn_conv_dt = cur_conv_dt;
-                    gdn_pg_dt = cur_pg_dt;
+                    gdn_pg_dt_u2 = cur_pg_dt_u2;
                     prev_w_u7 = cur_pw_u7;
                 } else if (lh.uses_path_packs != gdn_uses_path_packs or
                     cur_use_q8 != use_gdn_q8 or
                     cur_has_sc != has_prev_ssm_scale or
                     cur_ssm_dt != gdn_ssm_dt or
                     cur_conv_dt != gdn_conv_dt or
-                    cur_pg_dt != gdn_pg_dt or
+                    cur_pg_dt_u2 != gdn_pg_dt_u2 or
                     cur_pw_u7 != prev_w_u7)
                 {
                     try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
@@ -12871,8 +12898,10 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 n_in += 1;
             }
             if (fork_opt) |fk| {
-                inputs[n_in] = fk.modes;
-                n_in += 1;
+                if (!(n_seg_lin > 0 and gdn_uses_path_packs)) {
+                    inputs[n_in] = fk.modes;
+                    n_in += 1;
+                }
             }
         }
 
@@ -12900,7 +12929,10 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 15);
         if (is_final and want_streams) flags_a |= (1 << 16);
         if (seg_has_ple and ple_joined_kv) flags_a |= (1 << 17);
-        if (n_seg_lin > 0) flags_a |= (@as(u32, @intCast(pgdn_cap)) << 22);
+        if (n_seg_lin > 0) {
+            flags_a |= (@as(u32, @intCast(pgdn_cap)) << 22);
+            flags_a |= (@as(u32, gdn_pg_dt_u2) << 30);
+        }
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
         const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;
@@ -12910,13 +12942,30 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         const sm_dt_u8: u8 = if (has_sm) @intCast(@intFromEnum(mlx.mlx_array_dtype(sm_arr_k))) else 0;
         const sm_nd_u8: u8 = if (has_sm) @intCast(mlx.mlx_array_ndim(sm_arr_k)) else 0;
         var sm_dim0_u16: u16 = 0;
-        if (has_sm and sm_nd_u8 >= 2) {
-            const sm_d0 = mlx.getShape(sm_arr_k)[0];
-            if (sm_d0 < 0 or sm_d0 > std.math.maxInt(u16)) {
+        if (has_sm) {
+            if ((sm_nd_u8 != 1 and sm_nd_u8 != 2) or !isRowContiguousIfAvailable(sm_arr_k)) {
                 try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
                 return false;
             }
-            sm_dim0_u16 = @intCast(sm_d0);
+            const sm_sh = mlx.getShape(sm_arr_k);
+            if (sm_sh[sm_nd_u8 - 1] != @as(c_int, @intCast(c.vocab_size))) {
+                try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                return false;
+            }
+            if (sm_nd_u8 == 2) {
+                const sm_d0 = sm_sh[0];
+                if (sm_d0 < 0 or sm_d0 > std.math.maxInt(u16)) {
+                    try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                    return false;
+                }
+                sm_dim0_u16 = @intCast(sm_d0);
+            }
+        }
+        for (inputs[0..n_in]) |in_arr| {
+            if (!isRowContiguousIfAvailable(in_arr)) {
+                try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+                return false;
+            }
         }
         const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(df2_tap_mode) else 0;
         const pple_cap_u8: u8 = if (seg_has_ple) @intCast(pple_cap) else 0;
@@ -13026,11 +13075,27 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
 
         ensureInputsScheduled(inputs[0..n_in]);
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
-        const n_out = try cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true);
+        const n_out = cached_seg.graph.runIntoBuf(inputs[0..n_in], &out_buf, true) catch |err| {
+            if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph batch replay fallback to eager at seg={d} B={d} W={d}: {s}\n", .{
+                    seg_idx, n_lanes, wk_bat, @errorName(err),
+                });
+            }
+            try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+            return false;
+        };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
 
         const layout = cached_seg.layout;
-        if (n_out != layout.n_outputs) return error.PrecompiledGraphOutputMismatch;
+        if (n_out != layout.n_outputs) {
+            if (!g_group_pg_fallback_logged.swap(true, .monotonic)) {
+                log.info("[qwen4_hint8] PrecompiledGraph batch replay output mismatch at seg={d} B={d} W={d} (got={d}, want={d})\n", .{
+                    seg_idx, n_lanes, wk_bat, n_out, layout.n_outputs,
+                });
+            }
+            try resetVerifyCaptureGroupForFallback(caps_out, verify_repacked);
+            return false;
+        }
 
         // Unpack persistent PLE capture (if this segment ran PLE).
         if (layout.ple_batch_gvn >= 0) {
@@ -13095,11 +13160,9 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                         cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_cur].k);
                         cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_cur].v);
                         cmm.freeArr(&caps_out[k_cl].gdn_preworks[gi_cur].gb);
-                        caps_out[k_cl].gdn_preworks[gi_cur] = .{
-                            .k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].k),
-                            .v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].v),
-                            .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].gb),
-                        };
+                        caps_out[k_cl].gdn_preworks[gi_cur].k = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].k);
+                        caps_out[k_cl].gdn_preworks[gi_cur].v = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].v);
+                        caps_out[k_cl].gdn_preworks[gi_cur].gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi_cur].gb);
                         cmm.freeArr(&caps_out[k_cl].gdn_root_ssms[gi_cur]);
                         caps_out[k_cl].gdn_root_ssms[gi_cur] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi_cur]);
                         if (caps_out[0].gdn_root_ssm_scales[gi_cur].ctx != null) {

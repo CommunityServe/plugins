@@ -1144,7 +1144,7 @@ pub fn moeDecodeMaxM() c_int {
 /// Effective MoE decode max-M cutoff for HINT4L experts: clamped to `< unpackPrefillMinM()`
 /// whenever `unpackPrefillMinM() > 0` so `m >= unpackPrefillMinM()` cleanly unpacks rather than
 /// being trapped in small-M decode paths when `MOE_DEC_MAX_M == H4L_UNPACK_MIN_M` (e.g. both `512`).
-fn effH4lDecodeMaxM() c_int {
+pub fn effH4lDecodeMaxM() c_int {
     const dec_max = moeDecodeMaxM();
     const min_unpack = unpackPrefillMinM();
     return if (min_unpack > 0 and dec_max >= min_unpack) min_unpack - 1 else dec_max;
