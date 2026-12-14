@@ -1292,7 +1292,7 @@ pub const Dflash2Weights = struct {
         };
         const mb = @as(f64, @floatFromInt(out.residentBytes())) / (1024.0 * 1024.0);
         log.info(
-            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}/{d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, ev_dense={d:.2}/{d:.1}, inplace_rw={d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
+            "[qwen4_hint8] loaded DFlash2 drafter: layers={d}, hidden={d}, block={d}, max_draft={d}, targets={any}, quant={s}, q2_head={}, tap={s}, decode={s}, causal={}, shift={d}, no_sel={}, fused={d}/{d}/{d}/{d}/{d}, nax_attn={d}/{d}, tree_w={d}, calib={d:.2}/{d:.2}, ev={d:.2}/{d:.1}/{d}, tm={d}, fctx={d}, fcn={d}, GPU={d:.1} MB\n",
             .{
                 cfg.num_hidden_layers,
                 cfg.hidden_size,
@@ -1314,21 +1314,28 @@ pub const Dflash2Weights = struct {
                 @intFromBool(naxAttnEnabled()),
                 @intFromBool(naxAttnWideEnabled()),
                 treeWidth(),
-                treeWidthDense(),
                 calibSlope(),
                 calibDecay(),
                 evStepMs(),
                 evBaseMs(),
                 evMinWidth(),
-                evStepDenseMs(),
-                evBaseDenseMs() orelse 0.0,
-                @intFromBool(df2InplaceRingWriteEnabled()),
                 @intFromBool(trueMassEnabled()),
                 @intFromBool(fusedCtxKvEnabled()),
                 @intFromBool(fusedConvNormEnabled()),
                 mb,
             },
         );
+        if (treeWidthDense() > 0 or evStepDenseMs() > 0.0 or df2InplaceRingWriteEnabled()) {
+            log.info(
+                "[qwen4_hint8] DFlash2 Wave 27 opts: tree_w_dense={d}, ev_dense={d:.2}/{d:.1}, inplace_rw={d}\n",
+                .{
+                    treeWidthDense(),
+                    evStepDenseMs(),
+                    evBaseDenseMs() orelse 0.0,
+                    @intFromBool(df2InplaceRingWriteEnabled()),
+                },
+            );
+        }
         if (mlx.streamIsGpu(s)) {
             prewarmDflash2Psos(&cfg, if (out.selector) |*sel| sel else null, s) catch |e| {
                 log.warn("[qwen4_hint8] DFlash2 PSO prewarm skipped: {s}\n", .{@errorName(e)});
