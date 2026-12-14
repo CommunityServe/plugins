@@ -778,7 +778,7 @@ pub const LookupResult = union(enum) {
 };
 
 pub const max_model_entries: usize = 256;
-pub const max_df2_entries: usize = 64;
+pub const max_df2_entries: usize = 256;
 pub const max_batch_hits: usize = 4096;
 pub const max_blocked_entries: usize = 512;
 

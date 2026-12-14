@@ -269,7 +269,7 @@ pub fn verdict(
     s: Stream,
 ) !Verdict {
     const w_n = tokens.len;
-    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or prm.n_chains == 0 or prm.n_chains > p_rows or prm.cap == 0 or prm.window == 0) {
+    if (w_n == 0 or w_n > max_rows or parents.len != w_n or p_rows == 0 or p_rows > max_rows or q_len == 0 or q_len > max_rows or prm.n_chains == 0 or prm.n_chains > p_rows or prm.cap == 0 or prm.window == 0 or prm.cur_ctx_len > prm.window) {
         return error.Dflash2OverlapShape;
     }
     var tree_buf: [3 * max_rows]i32 = @splat(0);
@@ -1436,11 +1436,9 @@ test "gpu-q4h8: overlap short-context padded write and advancePadded match seria
     const hid: c_int = @intCast(cfg.hidden_size);
     const n_caps = cfg.num_target_layers;
 
-    var seed_caps: [5]Array = undefined;
+    var seed_caps: [5]Array = @splat(.{ .ctx = null });
+    defer for (&seed_caps) |*a| cmm.freeArr(a);
     for (0..n_caps) |ci| seed_caps[ci] = try testing_fixture.randBf16(0x0D2F_E100 + ci, &[_]c_int{ 1, 10, hid }, 2.0, s);
-    defer for (seed_caps[0..n_caps]) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
 
     var serial = try Dflash2State.init(alloc, &w);
     defer serial.deinit();
@@ -1456,11 +1454,9 @@ test "gpu-q4h8: overlap short-context padded write and advancePadded match seria
     // 64 rounds of varying L (1..8): walks from ctx_len=10 across sliding_window=64 and wraps past cap=256.
     for (0..64) |step| {
         const l = 1 + (step * 3) % p_rows;
-        var caps: [5]Array = undefined;
+        var caps: [5]Array = @splat(.{ .ctx = null });
+        defer for (&caps) |*a| cmm.freeArr(a);
         for (0..n_caps) |ci| caps[ci] = try testing_fixture.randBf16(0x0D2F_E200 + 10 * step + ci, &[_]c_int{ 1, @intCast(w_rows), hid }, 2.0, s);
-        defer for (caps[0..n_caps]) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
         var path_v: [max_rows]i32 = undefined;
         for (0..p_rows) |i| path_v[i] = @intCast((i * 5 + step) % w_rows);
         for (l..p_rows) |i| path_v[i] = path_v[l - 1];
@@ -1468,14 +1464,12 @@ test "gpu-q4h8: overlap short-context padded write and advancePadded match seria
 
         const idx_l = mlx.mlx_array_new_data(&path_v, &[_]c_int{@intCast(l)}, 1, .int32);
         defer _ = mlx.mlx_array_free(idx_l);
-        var kept: [5]Array = undefined;
+        var kept: [5]Array = @splat(.{ .ctx = null });
+        defer for (&kept) |*a| cmm.freeArr(a);
         for (0..n_caps) |ci| {
             kept[ci] = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_take_axis(&kept[ci], caps[ci], idx_l, 1, s));
         }
-        defer for (kept[0..n_caps]) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
         try serial.appendContext(&w, kept[0..n_caps], first_pos);
 
         const path_arr = mlx.mlx_array_new_data(&path_v, &[_]c_int{@intCast(p_rows)}, 1, .int32);
