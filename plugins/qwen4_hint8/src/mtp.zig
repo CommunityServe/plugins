@@ -268,6 +268,7 @@ var g_group_gdn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off
 var g_group_gdn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_gdn_lazy_commit_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_gdn_lazy_commit_logged: std.atomic.Value(bool) = .init(false);
+var g_group_gdn_inplace_logged: std.atomic.Value(bool) = .init(false);
 var g_group_attn_fuse_i8_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_group_attn_fuse_i8_logged: std.atomic.Value(bool) = .init(false);
 var g_group_ple_fused_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
@@ -2181,6 +2182,7 @@ pub const VerifyCapture = struct {
     gdn_final_convs: [max_verify_lin]Array, // linear fast-commit only: [1, 3, conv_dim]
     gdn_root_ssms: [max_verify_lin]Array, // linear root-only fast-commit: [B, hv, dv, dk]
     gdn_root_ssm_scales: [max_verify_lin]Array, // opt-in Q8 SSM state scales: [cap, hv, dv, 4] f16
+    gdn_root_ssm_syncs: [max_verify_lin]Array, // opt-in INPLACE_STATE hazard tokens: [1] u32
     qsa_raw_ks: [max_verify_full]Array, // indexed by full layer ordinal, [1, W, idx_hd]
     kv_ks: [max_verify_full]Array, // indexed by full layer ordinal, [1, hkv, W, hd]
     kv_vs: [max_verify_full]Array, // indexed by full layer ordinal, [1, hkv, W, hd]
@@ -2229,6 +2231,7 @@ pub const VerifyCapture = struct {
         @memset(self.gdn_final_convs[0..n_lin], .{ .ctx = null });
         @memset(self.gdn_root_ssms[0..n_lin], .{ .ctx = null });
         @memset(self.gdn_root_ssm_scales[0..n_lin], .{ .ctx = null });
+        @memset(self.gdn_root_ssm_syncs[0..n_lin], .{ .ctx = null });
         @memset(self.qsa_raw_ks[0..n_full], .{ .ctx = null });
         @memset(self.kv_ks[0..n_full], .{ .ctx = null });
         @memset(self.kv_vs[0..n_full], .{ .ctx = null });
@@ -2272,6 +2275,7 @@ pub const VerifyCapture = struct {
         for (self.gdn_final_convs[0..self.n_lin]) |*fc| cmm.freeArr(fc);
         for (self.gdn_root_ssms[0..self.n_lin]) |*rs| cmm.freeArr(rs);
         for (self.gdn_root_ssm_scales[0..self.n_lin]) |*rsc| cmm.freeArr(rsc);
+        for (self.gdn_root_ssm_syncs[0..self.n_lin]) |*rsy| cmm.freeArr(rsy);
         for (self.qsa_raw_ks[0..self.n_full]) |*rk| cmm.freeArr(rk);
         for (self.kv_ks[0..self.n_full]) |*kk| cmm.freeArr(kk);
         for (self.kv_vs[0..self.n_full]) |*vv| cmm.freeArr(vv);
@@ -9931,6 +9935,10 @@ fn commitRoundWithEvalBatchOpts5(
                         var lane_ssm_in: Array = .{ .ctx = null };
                         defer cmm.freeArr(&lane_ssm_in);
                         const ssm_in: Array = if (open.verify_cap.gdn_persist_cap > 0 and open.verify_cap.gdn_root_ssms[gi].ctx != null and bl >= 0) blk_pssm: {
+                            const rs_sync = open.verify_cap.gdn_root_ssm_syncs[gi];
+                            if (rs_sync.ctx != null and !arrayIsAvail(rs_sync)) {
+                                try mlx.check(mlx.mlx_array_eval(rs_sync));
+                            }
                             const rs_arr = open.verify_cap.gdn_root_ssms[gi];
                             const rsh = mlx.getShape(rs_arr);
                             const st4_s = [_]c_int{ 1, 1, 1, 1 };
@@ -11353,6 +11361,7 @@ fn trunkVerifyForwardGroupWithIds(
     var pgdn_gen: u64 = 0;
     var pgdn_is_sparse: bool = false;
     var pgdn_uses_path_packs: bool = false;
+    var pgdn_rows_injective: bool = false;
     var persist_gdn_hit: bool = false;
     var pgdn_row_map_arr: Array = .{ .ctx = null };
     defer cmm.freeArr(&pgdn_row_map_arr);
@@ -11373,6 +11382,26 @@ fn trunkVerifyForwardGroupWithIds(
                 persist_gdn_hit = true;
                 if (pgdn_is_sparse) {
                     pgdn_row_map_arr = mlx.mlx_array_new_data(&pgdn_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
+                    var seen_r: [max_group_lanes]bool = @splat(false);
+                    var inj = (pgdn_cap <= max_group_lanes and pgdn_cap >= n_lanes);
+                    if (inj) {
+                        for (0..n_lanes) |k_inj| {
+                            const r_i = pgdn_rows[k_inj];
+                            if (r_i < 0 or @as(usize, @intCast(r_i)) >= pgdn_cap) {
+                                inj = false;
+                                break;
+                            }
+                            const r_u: usize = @intCast(r_i);
+                            if (seen_r[r_u]) {
+                                inj = false;
+                                break;
+                            }
+                            seen_r[r_u] = true;
+                        }
+                    }
+                    pgdn_rows_injective = inj;
+                } else {
+                    pgdn_rows_injective = (pgdn_cap == n_lanes);
                 }
                 if (fork_opt == null and pgdn_uses_path_packs) {
                     pgdn_zero_modes_arr = try getLinearGroupZeroModes(n_lanes);
@@ -12490,7 +12519,131 @@ fn trunkVerifyForwardGroupWithIds(
                                 if (!g_group_gdn_lazy_commit_logged.swap(true, .monotonic)) {
                                     log.info("[qwen4_hint8] engaged fused GDN lazy-commit verify in trunkVerifyForwardGroup (B={d}, W={d})\n", .{ n_lanes, wk_bat });
                                 }
-                                var rec = if (gdn_fork_modes_opt) |gdn_modes|
+                                const use_gdn_inplace = tnx.qwen4.epilogue.gdnEpi11InplaceEnabled() and
+                                    used_persist_gdn_layer and
+                                    pgdn_rows_injective and
+                                    pgdn_cap >= n_lanes and
+                                    !precompiled_graph.isEnabled() and
+                                    mlx.mlx_array_dtype(lh.prev_ssm_in) == .bfloat16;
+                                if (use_gdn_inplace and !g_group_gdn_inplace_logged.swap(true, .monotonic)) {
+                                    log.info("[qwen4_hint8] engaged Wave 23 opt-in GDN EPI11 v2 in-place persistent SSM update (B={d}, cap={d}, W={d}, fork={any})\n", .{ n_lanes, pgdn_cap, wk_bat, gdn_fork_modes_opt != null });
+                                }
+                                const prev_sync_opt: ?Array = if (lh.prev_ssm_sync.ctx != null) lh.prev_ssm_sync else null;
+                                var rec = if (use_gdn_inplace) (if (gdn_fork_modes_opt) |gdn_modes|
+                                    (if (used_persist_gdn_layer and pgdn_is_sparse)
+                                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMapInPlace(
+                                            j_all,
+                                            pre_a.mixed,
+                                            gw.joined_ab.?.bf16,
+                                            lh.prev_ssm_in,
+                                            lh.prev_pk,
+                                            lh.prev_pv,
+                                            lh.prev_pg,
+                                            lh.prev_conv_in,
+                                            lh.prev_path_lens,
+                                            gw.conv1d_w,
+                                            a_log_use,
+                                            gw.dt_bias,
+                                            sc_ver.q_scale,
+                                            sc_ver.k_scale,
+                                            gw.norm_w,
+                                            pgdn_row_map_arr,
+                                            gdn_modes,
+                                            prev_sync_opt,
+                                            @intCast(pgdn_cap),
+                                            c.rms_norm_eps,
+                                            hk,
+                                            hv,
+                                            dk,
+                                            dv,
+                                            @intCast(n_lanes),
+                                            wk_bat,
+                                            s,
+                                        )
+                                    else
+                                        try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkInPlace(
+                                            j_all,
+                                            pre_a.mixed,
+                                            gw.joined_ab.?.bf16,
+                                            lh.prev_ssm_in,
+                                            lh.prev_pk,
+                                            lh.prev_pv,
+                                            lh.prev_pg,
+                                            lh.prev_conv_in,
+                                            lh.prev_path_lens,
+                                            gw.conv1d_w,
+                                            a_log_use,
+                                            gw.dt_bias,
+                                            sc_ver.q_scale,
+                                            sc_ver.k_scale,
+                                            gw.norm_w,
+                                            gdn_modes,
+                                            prev_sync_opt,
+                                            c.rms_norm_eps,
+                                            hk,
+                                            hv,
+                                            dk,
+                                            dv,
+                                            @intCast(n_lanes),
+                                            wk_bat,
+                                            s,
+                                        ))
+                                else if (used_persist_gdn_layer and pgdn_is_sparse)
+                                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8RowMapInPlace(
+                                        j_all,
+                                        pre_a.mixed,
+                                        gw.joined_ab.?.bf16,
+                                        lh.prev_ssm_in,
+                                        lh.prev_pk,
+                                        lh.prev_pv,
+                                        lh.prev_pg,
+                                        lh.prev_conv_in,
+                                        lh.prev_path_lens,
+                                        gw.conv1d_w,
+                                        a_log_use,
+                                        gw.dt_bias,
+                                        sc_ver.q_scale,
+                                        sc_ver.k_scale,
+                                        gw.norm_w,
+                                        pgdn_row_map_arr,
+                                        prev_sync_opt,
+                                        @intCast(pgdn_cap),
+                                        c.rms_norm_eps,
+                                        hk,
+                                        hv,
+                                        dk,
+                                        dv,
+                                        @intCast(n_lanes),
+                                        wk_bat,
+                                        s,
+                                    )
+                                else
+                                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8InPlace(
+                                        j_all,
+                                        pre_a.mixed,
+                                        gw.joined_ab.?.bf16,
+                                        lh.prev_ssm_in,
+                                        lh.prev_pk,
+                                        lh.prev_pv,
+                                        lh.prev_pg,
+                                        lh.prev_conv_in,
+                                        lh.prev_path_lens,
+                                        gw.conv1d_w,
+                                        a_log_use,
+                                        gw.dt_bias,
+                                        sc_ver.q_scale,
+                                        sc_ver.k_scale,
+                                        gw.norm_w,
+                                        prev_sync_opt,
+                                        c.rms_norm_eps,
+                                        hk,
+                                        hv,
+                                        dk,
+                                        dv,
+                                        @intCast(n_lanes),
+                                        wk_bat,
+                                        s,
+                                    )) else if (gdn_fork_modes_opt) |gdn_modes|
                                     (if (used_persist_gdn_layer and pgdn_is_sparse)
                                         try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
                                             j_all,
@@ -12630,6 +12783,8 @@ fn trunkVerifyForwardGroupWithIds(
                                 caps_out[0].gdn_final_ssms[gi] = .{ .ctx = null };
                                 caps_out[0].gdn_root_ssms[gi] = rec.committed_state;
                                 rec.committed_state = .{ .ctx = null };
+                                caps_out[0].gdn_root_ssm_syncs[gi] = rec.state_sync;
+                                rec.state_sync = .{ .ctx = null };
                                 if (!skip_gdn_lane_clones) {
                                     for (1..n_lanes) |k| {
                                         caps_out[k].gdn_batch_lane = if (used_persist_gdn_layer) pgdn_rows[k] else @intCast(k);
@@ -12641,6 +12796,9 @@ fn trunkVerifyForwardGroupWithIds(
                                             .gb = try cmm.cloneArr(caps_out[0].gdn_preworks[gi].gb),
                                         };
                                         caps_out[k].gdn_root_ssms[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssms[gi]);
+                                        if (caps_out[0].gdn_root_ssm_syncs[gi].ctx != null) {
+                                            caps_out[k].gdn_root_ssm_syncs[gi] = try cmm.cloneArr(caps_out[0].gdn_root_ssm_syncs[gi]);
+                                        }
                                     }
                                 }
                                 }
@@ -16699,6 +16857,7 @@ pub fn draftStepGroup(
             caps[0].gdn_final_ssms[0..n_lin],
             caps[0].gdn_root_ssms[0..n_lin],
             caps[0].gdn_root_ssm_scales[0..n_lin],
+            caps[0].gdn_root_ssm_syncs[0..n_lin],
             caps[0].gdn_preworks[0..n_lin],
             caps[0].gdn_conv_inputs[0..n_lin],
             true,
@@ -17541,6 +17700,7 @@ const LazyGdnLayerEntry = struct {
 const LazyGdnLayerHit = struct {
     prev_ssm_in: Array = .{ .ctx = null },
     prev_ssm_scale: Array = .{ .ctx = null },
+    prev_ssm_sync: Array = .{ .ctx = null },
     prev_pk: Array = .{ .ctx = null },
     prev_pv: Array = .{ .ctx = null },
     prev_pg: Array = .{ .ctx = null },
@@ -17551,6 +17711,7 @@ const LazyGdnLayerHit = struct {
     fn deinit(self: *LazyGdnLayerHit) void {
         cmm.freeArr(&self.prev_ssm_in);
         cmm.freeArr(&self.prev_ssm_scale);
+        cmm.freeArr(&self.prev_ssm_sync);
         cmm.freeArr(&self.prev_pk);
         cmm.freeArr(&self.prev_pv);
         cmm.freeArr(&self.prev_pg);
@@ -17749,6 +17910,7 @@ const PersistGdnLayer = struct {
     valid: bool = false,
     ssm_state: Array = .{ .ctx = null }, // [cap, HV, DV, DK] (BF16/FP32 or Q8 i8 when ssm_scale != null)
     ssm_scale: ?Array = null, // [cap, HV, DV, 4] f16 when MLX_SERVE_GDN_STATE_Q8=1
+    ssm_sync: ?Array = null, // [1] u32 hazard token when TNX_GDN_EPI11_INPLACE=1
     pk: Array = .{ .ctx = null }, // [cap, prev_tl, HK, DK]
     pv: Array = .{ .ctx = null }, // [cap, prev_tl, HV, DV]
     pg: Array = .{ .ctx = null }, // [cap, prev_tl, HV, 2]
@@ -17757,6 +17919,7 @@ const PersistGdnLayer = struct {
     fn clearFree(self: *PersistGdnLayer) void {
         cmm.freeArr(&self.ssm_state);
         if (self.ssm_scale) |*sc| cmm.freeArr(sc);
+        if (self.ssm_sync) |*sy| cmm.freeArr(sy);
         cmm.freeArr(&self.pk);
         cmm.freeArr(&self.pv);
         cmm.freeArr(&self.pg);
@@ -18142,6 +18305,9 @@ pub fn flushSlotFromPersistentGroup(
                         if (src_l[gi].ssm_scale) |sc_arr| {
                             p[gi].ssm_scale = try cmm.cloneArr(sc_arr);
                         }
+                        if (src_l[gi].ssm_sync) |sy_arr| {
+                            p[gi].ssm_sync = try cmm.cloneArr(sy_arr);
+                        }
                         p[gi].pk = try cmm.cloneArr(src_l[gi].pk);
                         p[gi].pv = try cmm.cloneArr(src_l[gi].pv);
                         p[gi].pg = try cmm.cloneArr(src_l[gi].pg);
@@ -18177,6 +18343,20 @@ pub fn flushSlotFromPersistentGroup(
             var owned_n: usize = 0;
             defer for (0..owned_n) |oi| cmm.freeArr(&owned_outs[oi]);
             const lp = snap_layers.?;
+            {
+                const sync_ev = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(sync_ev);
+                var sync_n: usize = 0;
+                for (0..snap_n_lin) |gi_sy| {
+                    if (lp[gi_sy].valid) {
+                        if (lp[gi_sy].ssm_sync) |sy_arr| {
+                            _ = mlx.mlx_vector_array_append_value(sync_ev, sy_arr);
+                            sync_n += 1;
+                        }
+                    }
+                }
+                if (sync_n > 0) try mlx.check(mlx.mlx_eval(sync_ev));
+            }
             const out_state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
             for (0..snap_n_lin) |gi| {
                 if (!lp[gi].valid) continue;
@@ -18357,6 +18537,20 @@ fn flushDetachedPersistGdn(
     defer for (0..owned_n) |oi| cmm.freeArr(&owned_bat[oi]);
 
     const lp = det.layers.?;
+    {
+        const sync_ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sync_ev);
+        var sync_n: usize = 0;
+        for (0..det.n_lin) |gi_sy| {
+            if (lp[gi_sy].valid) {
+                if (lp[gi_sy].ssm_sync) |sy_arr| {
+                    _ = mlx.mlx_vector_array_append_value(sync_ev, sy_arr);
+                    sync_n += 1;
+                }
+            }
+        }
+        if (sync_n > 0) try mlx.check(mlx.mlx_eval(sync_ev));
+    }
     for (0..det.n_lin) |gi| {
         if (!lp[gi].valid) continue;
         var res = if (lp[gi].ssm_scale) |sc_arr|
@@ -18630,6 +18824,9 @@ fn tryTakePersistGdnLayer(
     h_val.prev_ssm_in = try cmm.cloneArr(lp[gi].ssm_state);
     if (lp[gi].ssm_scale) |sc_arr| {
         h_val.prev_ssm_scale = try cmm.cloneArr(sc_arr);
+    }
+    if (lp[gi].ssm_sync) |sy_arr| {
+        h_val.prev_ssm_sync = try cmm.cloneArr(sy_arr);
     }
     h_val.prev_pk = try cmm.cloneArr(lp[gi].pk);
     h_val.prev_pv = try cmm.cloneArr(lp[gi].pv);
@@ -18945,7 +19142,11 @@ fn arrayIsAvail(a: Array) bool {
 fn lazyCapInputsAvailable(cap: *const VerifyCapture, n_lin: usize) bool {
     if (n_lin == 0 or n_lin > max_verify_lin) return false;
     for (0..n_lin) |gi_chk| {
-        if (!arrayIsAvail(cap.gdn_root_ssms[gi_chk]) or
+        const ssm_ok = if (cap.gdn_root_ssm_syncs[gi_chk].ctx != null)
+            arrayIsAvail(cap.gdn_root_ssm_syncs[gi_chk])
+        else
+            arrayIsAvail(cap.gdn_root_ssms[gi_chk]);
+        if (!ssm_ok or
             !arrayIsAvail(cap.gdn_preworks[gi_chk].k) or
             !arrayIsAvail(cap.gdn_preworks[gi_chk].v) or
             !arrayIsAvail(cap.gdn_preworks[gi_chk].gb) or
@@ -18973,6 +19174,7 @@ fn commitGroupGdnBatched(
     fin_ssms: []const Array,
     root_ssms: []const Array,
     root_ssm_scales: []const Array,
+    root_ssm_syncs: []const Array,
     preworks: []const gdn_dec.Prework,
     conv_inputs: []const Array,
     lazy_allowed: bool,
@@ -19019,6 +19221,7 @@ fn commitGroupGdnBatched(
             log.info("[qwen4_hint8] engaged persistent tombstoned GDN group commit (B={d}, cap={d})\n", .{ n_lanes, persist_cap });
         }
         clearLazyGdnCommitForModel(@intFromPtr(m));
+        if (gdnBatCacheAnyEnabled()) sc_mut.invalidateBatCache();
         const staged_p = try std.heap.c_allocator.create(PersistGdnLayerArray);
         staged_p.* = @splat(.{});
         var staged_opt: ?*PersistGdnLayerArray = staged_p;
@@ -19037,6 +19240,9 @@ fn commitGroupGdnBatched(
             ent.ssm_state = try cmm.cloneArr(root_ssms[gi_p]);
             if (root_ssm_scales[gi_p].ctx != null) {
                 ent.ssm_scale = try cmm.cloneArr(root_ssm_scales[gi_p]);
+            }
+            if (root_ssm_syncs[gi_p].ctx != null) {
+                ent.ssm_sync = try cmm.cloneArr(root_ssm_syncs[gi_p]);
             }
             ent.pk = try cmm.cloneArr(preworks[gi_p].k);
             ent.pv = try cmm.cloneArr(preworks[gi_p].v);
@@ -19063,6 +19269,18 @@ fn commitGroupGdnBatched(
 
     clearLazyGdnCommitForModel(@intFromPtr(m));
     if (gdnBatCacheAnyEnabled()) sc_mut.invalidateBatCache();
+    {
+        const sync_ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sync_ev);
+        var sync_n: usize = 0;
+        for (root_ssm_syncs) |sy_arr| {
+            if (sy_arr.ctx != null and !arrayIsAvail(sy_arr)) {
+                _ = mlx.mlx_vector_array_append_value(sync_ev, sy_arr);
+                sync_n += 1;
+            }
+        }
+        if (sync_n > 0) try mlx.check(mlx.mlx_eval(sync_ev));
+    }
     const bat_epoch_snap = sc_mut.batEpoch();
     const persist_needs_row_map: bool = blk_rm: {
         if (persist_cap < n_lanes or persist_cap > max_group_lanes or persist_rows.len != n_lanes) break :blk_rm false;
@@ -20349,6 +20567,7 @@ pub fn draftFinishGroup(
                     cap0.gdn_final_ssms[0..n_lin],
                     cap0.gdn_root_ssms[0..n_lin],
                     cap0.gdn_root_ssm_scales[0..n_lin],
+                    cap0.gdn_root_ssm_syncs[0..n_lin],
                     cap0.gdn_preworks[0..n_lin],
                     cap0.gdn_conv_inputs[0..n_lin],
                     lazy_allowed_fin,
