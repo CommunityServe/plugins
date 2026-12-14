@@ -13335,12 +13335,25 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     var all_lin_taken: usize = 0;
     defer for (0..all_lin_taken) |gi_d| all_lin_hits[gi_d].deinit();
 
+    const early_kick_ops = precompiled_graph.earlyKickOps();
+    const lazy_mode = precompiled_graph.isLazyAvailable();
+    const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
+    const inplace_shape_key: u64 =
+        (@as(u64, @intCast(n_lanes)) << 32) |
+        (@as(u64, @intCast(wk_bat)) << 16) |
+        (@as(u64, @intCast(pgdn_cap)) << 4) |
+        (@as(u64, @intFromBool(pgdn_is_sparse)) << 3) |
+        (@as(u64, @intFromBool(fork_opt != null)) << 2) |
+        (@as(u64, @intFromBool(lazy_mode)) << 1) |
+        @as(u64, @intFromBool(hybrid_kick));
+
     var round_use_gdn_inplace = bpgInplaceGdnEnabled() and
         greedy_only and
         tnx.qwen4.epilogue.gdnEpi11InplaceEnabled() and
         pgdn_rows_injective and
         pgdn_cap >= n_lanes and
-        n_lin_total > 0;
+        n_lin_total > 0 and
+        !model_cache.isBatchInplaceBlocked(inplace_shape_key);
 
     {
         var gi_pre: usize = 0;
@@ -13483,12 +13496,17 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     if (round_use_gdn_inplace) {
         zero_sync_arr = try getGdnZeroSync();
     } else {
+        const sync_ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(sync_ev);
+        var sync_n: usize = 0;
         for (0..all_lin_taken) |gi_sy| {
             const sy_a = all_lin_hits[gi_sy].prev_ssm_sync;
             if (sy_a.ctx != null and !arrayIsAvail(sy_a)) {
-                try mlx.check(mlx.mlx_array_eval(sy_a));
+                _ = mlx.mlx_vector_array_append_value(sync_ev, sy_a);
+                sync_n += 1;
             }
         }
+        if (sync_n > 0) try mlx.check(mlx.mlx_eval(sync_ev));
     }
 
     // Flush deferred writes from the previous round's commit once up front in a single batch so state
@@ -13499,9 +13517,6 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         round_writes.evalWithNext(wr_buf[0..n_lanes], &.{});
     }
 
-    const early_kick_ops = precompiled_graph.earlyKickOps();
-    const lazy_mode = precompiled_graph.isLazyAvailable();
-    const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
     const want_streams = (streams_out.len == n_lanes);
     const skip_gdn_lane_clones = greedy_only and groupGdnBatchCommitEnabled() and
         n_lanes >= 2 and n_lanes <= gdn.max_bat_cache_batch and
@@ -13530,8 +13545,11 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
 
     var gi_base: usize = 0;
     var pgdn_mutated_any: bool = false;
+    var pgdn_lazy_pending: bool = false;
     errdefer if (pgdn_mutated_any) {
-        log.err("[qwen4_hint8] B_PG in-place GDN aborted mid-round after mutating persistent SSM\n", .{});
+        model_cache.markBatchInplaceBlocked(inplace_shape_key);
+        discardPersistGdnIfGen(@intFromPtr(m), pgdn_gen);
+        log.err("[qwen4_hint8] B_PG in-place GDN aborted mid-round after mutating persistent SSM; blocked shape and discarded torn pool\n", .{});
     };
 
     for (0..n_full + 1) |seg_idx| {
@@ -13801,6 +13819,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                         }
                     }
                 }
+                if (pgdn_lazy_pending) pgdn_mutated_any = true;
                 ensureInputsScheduled(cap_inputs[0..n_in]);
                 if (!seg_use_gdn_inplace) {
                     inputs_scheduled = true;
@@ -13873,9 +13892,9 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
         }
 
         if (!seg_lazy_mode and !inputs_scheduled) {
+            if (pgdn_lazy_pending) pgdn_mutated_any = true;
             ensureInputsScheduled(inputs[0..n_in]);
         }
-        if (seg_use_gdn_inplace) pgdn_mutated_any = true;
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
         const n_out = (if (seg_lazy_mode)
             cached_seg.graph.runLazyIntoBuf(inputs[0..n_in], &out_buf)
@@ -13891,6 +13910,13 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             return false;
         };
         defer for (out_buf[0..n_out]) |*oa| cmm.freeArr(oa);
+        if (seg_use_gdn_inplace) {
+            if (seg_lazy_mode) {
+                pgdn_lazy_pending = true;
+            } else {
+                pgdn_mutated_any = true;
+            }
+        }
 
         const layout = cached_seg.layout;
         if (n_out != layout.n_outputs) {
@@ -13955,7 +13981,10 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
                 cmm.freeArr(&caps_out[0].gdn_root_ssms[gi_cur]);
                 cmm.freeArr(&caps_out[0].gdn_root_ssm_syncs[gi_cur]);
                 if (seg_use_gdn_inplace) {
-                    if (lc.root_ssm_sync < 0) return error.BpgInplaceMidRoundFallback;
+                    if (lc.root_ssm_sync < 0) {
+                        model_cache.markBatchInplaceBlocked(inplace_shape_key);
+                        return error.BpgInplaceMidRoundFallback;
+                    }
                     caps_out[0].gdn_root_ssms[gi_cur] = try cmm.cloneArr(all_lin_hits[gi_cur].prev_ssm_in);
                     caps_out[0].gdn_root_ssm_syncs[gi_cur] = takeOutArr(out_buf[0..n_out], lc.root_ssm_sync);
                 } else {
@@ -14114,7 +14143,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
             }
         }
     }
-    out_pgdn_used_inplace.* = pgdn_mutated_any;
+    out_pgdn_used_inplace.* = pgdn_mutated_any or pgdn_lazy_pending;
     return true;
 }
 
@@ -21968,6 +21997,22 @@ fn flushAllPersistentGdn(m: *load_mod.LoadedModel, s: Stream) !void {
     }
     defer freeDetachedPersistGdn(&det);
     try flushDetachedPersistGdn(&det, &.{}, s);
+}
+
+/// Discards `g_persist_gdn` matching `(model_ptr, gen)` WITHOUT flushing torn layers into slot
+/// caches (used when an in-place B_PG verify round aborts mid-flight after mutating a subset of
+/// persistent GDN layers, preventing any subsequent flush from double-replaying `prev_path_lens`).
+fn discardPersistGdnIfGen(model_ptr: usize, gen: u64) void {
+    if (gen == 0 or !g_persist_gdn_active.load(.acquire)) return;
+    var det: DetachedPersistGdn = .{};
+    {
+        _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
+        if (g_persist_gdn.active and g_persist_gdn.model_ptr == model_ptr and g_persist_gdn.gen == gen) {
+            det = detachPersistGdnLocked(true);
+        }
+    }
+    freeDetachedPersistGdn(&det);
 }
 
 /// Flushes ALL surviving rows of `g_persist_ple` back into their `slot.ple_state.conv_state` and frees the group.

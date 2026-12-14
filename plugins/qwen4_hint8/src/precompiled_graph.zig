@@ -753,6 +753,7 @@ pub const ModelGraphCache = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     map: std.AutoHashMapUnmanaged(SegmentKey, CachedSegment) = .{},
     batch_hits: std.AutoHashMapUnmanaged(u64, u32) = .{},
+    batch_inplace_blocked: std.AutoHashMapUnmanaged(u64, void) = .{},
 
     /// Returns true once `shape_key` has been observed at least `batchMinHits()` times,
     /// avoiding one-off capture storms on transient tail-drain batch sizes (`B=63..2`).
@@ -768,6 +769,18 @@ pub const ModelGraphCache = struct {
             gop.value_ptr.* += 1;
         }
         return gop.value_ptr.* >= min_hits;
+    }
+
+    pub fn isBatchInplaceBlocked(self: *ModelGraphCache, shape_key: u64) bool {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.batch_inplace_blocked.contains(shape_key);
+    }
+
+    pub fn markBatchInplaceBlocked(self: *ModelGraphCache, shape_key: u64) void {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        self.batch_inplace_blocked.put(std.heap.c_allocator, shape_key, {}) catch {};
     }
 
     pub fn lookup(self: *ModelGraphCache, key: SegmentKey) LookupResult {
@@ -813,6 +826,7 @@ pub const ModelGraphCache = struct {
         }
         self.map.deinit(std.heap.c_allocator);
         self.batch_hits.deinit(std.heap.c_allocator);
+        self.batch_inplace_blocked.deinit(std.heap.c_allocator);
         _ = std.c.pthread_mutex_destroy(&self.mu);
     }
 };
