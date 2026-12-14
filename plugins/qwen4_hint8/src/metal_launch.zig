@@ -37,9 +37,28 @@ const HostPtr = if (has_host_launch) *const raw_kit.abi.host.Host else *const an
 /// double-free in `mlx_fast_metal_kernel_free` or races with another loaded model instance).
 var g_host: std.atomic.Value(?HostPtr) = .init(null);
 var g_kernel_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
-var g_host_kernels: std.AutoHashMapUnmanaged(usize, void) = .empty;
+var g_host_kernels: std.AutoHashMapUnmanaged(usize, raw_mlx.mlx_fast_metal_kernel) = .empty;
 var g_host_kernels_overflow: std.atomic.Value(bool) = .init(false);
 var g_logged_engaged: std.atomic.Value(bool) = .init(false);
+threadlocal var g_pg_capture_depth: u32 = 0;
+
+/// Temporarily bypass host `mlxlc` on the current thread ONLY during `precompile_graph()`
+/// capture so CustomKernel dispatches record through libmlx's CommandEncoder hooks while
+/// keeping full `mlxlc` speed for prefill, commit, and eager tail-drain rounds.
+pub fn enterPgCapture() void {
+    g_pg_capture_depth += 1;
+}
+
+pub fn exitPgCapture() void {
+    if (g_pg_capture_depth > 0) g_pg_capture_depth -= 1;
+}
+
+fn anyPgEnvEnabled() bool {
+    const pg_solo = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    const pg_batch = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    const pg_df2 = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |p| parseEnabledValue(std.mem.span(p)) else false;
+    return pg_solo or pg_batch or pg_df2;
+}
 
 /// Clears any host-latched MLX error after a recoverable opt-in failure (such as a PrecompiledGraph
 /// capture fallback to eager) so the server scheduler does not abort the request.
@@ -63,16 +82,9 @@ pub fn enabled() bool {
     const raw_slice = if (raw_env) |p| std.mem.span(p) else null;
     if (raw_slice) |s| {
         const sp = std.mem.trim(u8, s, " \t\r\n");
-        if (std.mem.eql(u8, sp, "2")) return true; // explicit force override
+        if (std.mem.eql(u8, sp, "2")) return true;
     }
-    if (!parseEnabledValue(raw_slice)) return false;
-    // Automatically bypass host mlxlc when any PrecompiledGraph flag is active so CustomKernel
-    // dispatches always record through libmlx's CommandEncoder hooks (even on un-rebuilt hosts).
-    const pg_solo = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |p| parseEnabledValue(std.mem.span(p)) else false;
-    const pg_batch = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |p| parseEnabledValue(std.mem.span(p)) else false;
-    const pg_df2 = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |p| parseEnabledValue(std.mem.span(p)) else false;
-    if (pg_solo or pg_batch or pg_df2) return false;
-    return true;
+    return parseEnabledValue(raw_slice);
 }
 
 pub fn isBound() bool {
@@ -167,7 +179,7 @@ pub fn mlx_fast_metal_kernel_new(
     ensure_row_contiguous: bool,
     atomic_outputs: bool,
 ) raw_mlx.mlx_fast_metal_kernel {
-    if (has_host_launch) {
+    if (has_host_launch and g_pg_capture_depth == 0) {
         if (g_host.load(.acquire)) |h| {
             var in_buf: [max_names]raw_kit.abi.common.Str = undefined;
             var out_buf: [max_names]raw_kit.abi.common.Str = undefined;
@@ -186,12 +198,28 @@ pub fn mlx_fast_metal_kernel_new(
                         .inputs = .of(ins),
                         .outputs = .of(outs),
                     };
+                    const need_pair = anyPgEnvEnabled();
                     _ = std.c.pthread_mutex_lock(&g_kernel_mu);
                     const k_ctx = h.kernel(h.ctx, &desc);
                     if (k_ctx) |ptr| {
-                        g_host_kernels.put(std.heap.c_allocator, @intFromPtr(ptr), {}) catch {
+                        if (g_host_kernels.getOrPut(std.heap.c_allocator, @intFromPtr(ptr))) |gop| {
+                            if (!gop.found_existing) {
+                                gop.value_ptr.* = if (need_pair)
+                                    raw_mlx.mlx_fast_metal_kernel_new(
+                                        name,
+                                        input_names,
+                                        output_names,
+                                        source,
+                                        header,
+                                        ensure_row_contiguous,
+                                        atomic_outputs,
+                                    )
+                                else
+                                    .{ .ctx = null };
+                            }
+                        } else |_| {
                             g_host_kernels_overflow.store(true, .release);
-                        };
+                        }
                     }
                     _ = std.c.pthread_mutex_unlock(&g_kernel_mu);
                     if (k_ctx != null) return .{ .ctx = k_ctx };
@@ -237,6 +265,20 @@ pub fn mlx_fast_metal_kernel_apply(
     s: raw_mlx.mlx_stream,
 ) c_int {
     if (has_host_launch and cls.ctx != null) {
+        if (g_pg_capture_depth > 0) {
+            _ = std.c.pthread_mutex_lock(&g_kernel_mu);
+            const paired_opt = g_host_kernels.get(@intFromPtr(cls.ctx.?));
+            _ = std.c.pthread_mutex_unlock(&g_kernel_mu);
+            if (paired_opt) |paired| {
+                if (paired.ctx != null) {
+                    return raw_mlx.mlx_fast_metal_kernel_apply(outputs, paired, inputs, config, s);
+                }
+            }
+            // If cls was created directly via raw_mlx during capture (not in g_host_kernels), apply directly.
+            if (paired_opt == null) {
+                return raw_mlx.mlx_fast_metal_kernel_apply(outputs, cls, inputs, config, s);
+            }
+        }
         if (g_host.load(.acquire)) |h| {
             const g = h.gpu;
             var out_vec: raw_kit.abi.host.VectorArray = .{ .ctx = outputs.ctx };

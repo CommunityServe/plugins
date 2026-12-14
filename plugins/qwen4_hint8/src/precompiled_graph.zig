@@ -579,6 +579,8 @@ pub fn compileWithOpts(
     defer _ = mlx.mlx_vector_array_free(sample_vec);
 
     var raw_g = syms.new_fn();
+    metal_launch.enterPgCapture();
+    defer metal_launch.exitPgCapture();
     const rc = syms.compile_fn(&raw_g, cls, sample_vec, s, allow_fusion, early_kick_ops);
     if (rc != 0) {
         if (raw_g.ctx != null) _ = syms.free_fn(raw_g);
