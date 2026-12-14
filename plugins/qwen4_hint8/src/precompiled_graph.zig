@@ -4,7 +4,8 @@
 //! keeps zero ABI breakage on older `mlx-serve` hosts that do not yet export them.
 //!
 //! Environment controls (all default OFF):
-//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs.
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=1`: enable inter-QSA segment precompiled graphs (solo B=1).
+//! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH=1`: enable inter-QSA segment precompiled graphs (batched B>=2).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_EARLY_KICK=<int>`: early CB kick op threshold (`0..4096`, default `0`).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_FUSION=1`: allow MLX elementwise fusion during capture (default `0` for 0-ULP parity).
 //! - `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LOG=1`: log per-segment capture stats (ops, arena bytes, inputs/outputs, ms).
@@ -72,6 +73,7 @@ var g_sym_state: std.atomic.Value(u8) = .init(0); // 0=unchecked, 1=unavailable,
 var g_syms: Symbols = undefined;
 
 var g_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+var g_batch_enabled_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_early_kick_flag: std.atomic.Value(i32) = .init(-1); // -1=unset, 0..4096
 var g_fusion_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 var g_log_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
@@ -107,6 +109,23 @@ pub fn isEnabled() bool {
 /// Returns the previous cached state for `defer _ = setOverrideForTest(prev);`.
 pub fn setOverrideForTest(val: u8) u8 {
     return g_enabled_flag.swap(val, .monotonic);
+}
+
+pub fn isBatchEnabled() bool {
+    const cached = g_batch_enabled_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |raw|
+        parseBoolEnv(std.mem.span(raw))
+    else
+        false;
+    g_batch_enabled_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Overrides `isBatchEnabled()` for unit/GPU tests (`0`=unset, `1`=force off, `2`=force on).
+/// Returns the previous cached state for `defer _ = setBatchOverrideForTest(prev);`.
+pub fn setBatchOverrideForTest(val: u8) u8 {
+    return g_batch_enabled_flag.swap(val, .monotonic);
 }
 
 pub fn earlyKickOps() c_int {
@@ -493,6 +512,8 @@ pub const LinCaptureIdx = struct {
     gb: i16 = -1,
     final_conv: i16 = -1,
     final_ssm: i16 = -1,
+    root_ssm: i16 = -1,
+    root_ssm_scale: i16 = -1,
 };
 
 pub const Df2TapIdx = struct {
@@ -506,6 +527,7 @@ pub const SegLayout = struct {
     n_lin: u8 = 0,
     n_df2_taps: u8 = 0,
     ple_conv_cat: i16 = -1,
+    ple_batch_gvn: i16 = -1,
     lin_caps: [max_seg_lin_layers]LinCaptureIdx = @splat(.{}),
     df2_taps: [max_seg_df2_taps]Df2TapIdx = @splat(.{}),
     // Non-final segment outputs (Full-Attn Pre-QSA boundary):
@@ -656,6 +678,23 @@ pub fn logCaptureStats(seg_idx: u16, w_rows: u16, st: Stats, capture_ns: u64) vo
     );
 }
 
+pub fn logCaptureStatsBatch(seg_idx: u16, batch_rows: u16, w_rows: u16, st: Stats, capture_ns: u64) void {
+    if (!logEnabled()) return;
+    log.info(
+        "[qwen4_hint8] PrecompiledGraph captured batch seg={d} B={d} W={d} ops={d} arena={d:.2}MiB in={d} out={d} capture={d:.2}ms\n",
+        .{
+            seg_idx,
+            batch_rows,
+            w_rows,
+            st.num_ops,
+            @as(f64, @floatFromInt(st.arena_bytes)) / (1024.0 * 1024.0),
+            st.num_inputs,
+            st.num_outputs,
+            @as(f64, @floatFromInt(capture_ns)) / 1e6,
+        },
+    );
+}
+
 // ── MLX-free Unit Tests ──
 
 test "qwen4_hint8: precompiled_graph env parsing and test override" {
@@ -682,6 +721,12 @@ test "qwen4_hint8: precompiled_graph env parsing and test override" {
     try testing.expect(isEnabled());
     _ = setOverrideForTest(1);
     try testing.expect(!isEnabled());
+
+    const prev_b = setBatchOverrideForTest(2);
+    defer _ = setBatchOverrideForTest(prev_b);
+    try testing.expect(isBatchEnabled());
+    _ = setBatchOverrideForTest(1);
+    try testing.expect(!isBatchEnabled());
 }
 
 test "qwen4_hint8: precompiled_graph SegmentKey hashing and equality" {
@@ -701,13 +746,18 @@ test "qwen4_hint8: precompiled_graph SegmentKey hashing and equality" {
     k3.w_rows = 16;
     var k4 = k1;
     k4.qsa_mode = 2;
+    var k5 = k1;
+    k5.kind = 1;
+    k5.batch_rows = 64;
 
     try testing.expect(k1.eql(k2));
     try testing.expectEqual(k1.hash(), k2.hash());
     try testing.expect(!k1.eql(k3));
     try testing.expect(!k1.eql(k4));
+    try testing.expect(!k1.eql(k5));
     try testing.expect(k1.hash() != k3.hash());
     try testing.expect(k1.hash() != k4.hash());
+    try testing.expect(k1.hash() != k5.hash());
 }
 
 test "qwen4_hint8: precompiled_graph ModelGraphCache lifecycle and fingerprint eviction" {
