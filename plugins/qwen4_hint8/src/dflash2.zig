@@ -9976,16 +9976,18 @@ const DFLASH_RING_WRITE_INPLACE_SOURCE: [*:0]const u8 =
     \\const int write_start = meta[0];
     \\const int p_rows = meta[1];
     \\const int cap = meta[2];
-    \\if (d >= D || m >= p_rows) return;
+    \\if (d >= D || kh >= 2 * HKV || m >= p_rows) return;
     \\const int kv_idx = kh / HKV;
     \\const int h = kh - kv_idx * HKV;
     \\int dst_pos = write_start + m;
     \\if (dst_pos >= cap) dst_pos -= cap;
-    \\const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(p_rows) + size_t(m)) * size_t(D) + size_t(d);
-    \\const size_t dst_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(cap) + size_t(dst_pos)) * size_t(D) + size_t(d);
-    \\((device T*)kv_buf)[dst_off] = kv_in[src_off];
+    \\if (dst_pos >= 0 && dst_pos < cap) {
+    \\  const size_t src_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(p_rows) + size_t(m)) * size_t(D) + size_t(d);
+    \\  const size_t dst_off = ((size_t(kv_idx) * size_t(HKV) + size_t(h)) * size_t(cap) + size_t(dst_pos)) * size_t(D) + size_t(d);
+    \\  ((device T*)kv_buf)[dst_off] = kv_in[src_off];
+    \\}
     \\if (m == 0 && kh == 0 && d == 0) {
-    \\  dep_out[0] = dep_in[0] + 1;
+    \\  dep_out[0] = int(uint(dep_in[0]) + 1u);
     \\}
 ;
 
@@ -10016,46 +10018,43 @@ fn dflashRingWriteInplace(
     const dt = mlx.mlx_array_dtype(kv_in);
     if (p_rows <= 0 or d_dim <= 0 or d_dim > 1024 or hkv <= 0) return error.InvalidDflash2Batch;
 
-    _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
-    const kern = g_dflash_ring_write_inplace_kern orelse blk_k: {
-        const ins = [_][*:0]const u8{ "kv_in", "kv_buf", "dep_in", "meta" };
-        const outs = [_][*:0]const u8{"dep_out"};
-        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
-        defer _ = mlx.mlx_vector_string_free(iv);
-        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
-        defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new("msv_df2_ring_write_inplace", iv, ov, DFLASH_RING_WRITE_INPLACE_SOURCE, "", true, false);
-        if (k.ctx == null) {
-            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
-            return error.MetalKernelCompileFailed;
-        }
-        g_dflash_ring_write_inplace_kern = k;
-        break :blk_k k;
+    const kc = blk_mu: {
+        _ = std.c.pthread_mutex_lock(&g_dflash_pool_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
+        const kern = g_dflash_ring_write_inplace_kern orelse blk_k: {
+            const ins = [_][*:0]const u8{ "kv_in", "kv_buf", "dep_in", "meta" };
+            const outs = [_][*:0]const u8{"dep_out"};
+            const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+            defer _ = mlx.mlx_vector_string_free(iv);
+            const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+            defer _ = mlx.mlx_vector_string_free(ov);
+            const k = mlx.mlx_fast_metal_kernel_new("msv_df2_ring_write_inplace", iv, ov, DFLASH_RING_WRITE_INPLACE_SOURCE, "", true, false);
+            if (k.ctx == null) return error.MetalKernelCompileFailed;
+            g_dflash_ring_write_inplace_kern = k;
+            break :blk_k k;
+        };
+        const key = DflashRingWriteInplaceCfgKey{ .dt = dt, .hkv = hkv, .d = d_dim, .p_rows = p_rows };
+        const cfg = g_dflash_ring_write_inplace_cfgs.get(key) orelse blk_c: {
+            const c_new = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{1}, 1, .int32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, d_dim, 2 * hkv, p_rows));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, d_dim, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", hkv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", d_dim));
+            try g_dflash_ring_write_inplace_cfgs.put(std.heap.c_allocator, key, c_new);
+            break :blk_c c_new;
+        };
+        break :blk_mu .{ .kern = kern, .cfg = cfg };
     };
-    const key = DflashRingWriteInplaceCfgKey{ .dt = dt, .hkv = hkv, .d = d_dim, .p_rows = p_rows };
-    const cfg = g_dflash_ring_write_inplace_cfgs.get(key) orelse blk_c: {
-        const c_new = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer {
-            _ = mlx.mlx_fast_metal_kernel_config_free(c_new);
-            _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
-        }
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c_new, &[_]c_int{1}, 1, .int32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c_new, d_dim, 2 * hkv, p_rows));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c_new, d_dim, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c_new, "T", dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "HKV", hkv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c_new, "D", d_dim));
-        try g_dflash_ring_write_inplace_cfgs.put(std.heap.c_allocator, key, c_new);
-        break :blk_c c_new;
-    };
-    _ = std.c.pthread_mutex_unlock(&g_dflash_pool_mu);
 
     const ins = [_]Array{ kv_in, kv_buf, dep_in, meta_arr };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var out_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out_vec);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kern, in_vec, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out_vec, kc.kern, in_vec, kc.cfg, s));
     var dep_out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(dep_out);
     try mlx.check(mlx.mlx_vector_array_get(&dep_out, out_vec, 0));
@@ -13883,14 +13882,58 @@ fn makePrewarmZeros(shape: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
 
 fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelector, s: Stream) !void {
     if (!mlx.streamIsGpu(s)) return;
-    var eff_drafts = maxDraftTokens(cfg.draftCount());
-    const tw_base = treeWidth();
-    const tw = if (tw_base > 1) @max(tw_base, treeWidthDense()) else tw_base;
-    if (tw > 1) eff_drafts = @min(eff_drafts, tw -| 1);
-    if (eff_drafts == 0) return;
-
+    const base_drafts = maxDraftTokens(cfg.draftCount());
     const is_causal = causalEnabled(cfg.is_causal);
-    const q_len: c_int = if (is_causal) @intCast(1 + eff_drafts) else @intCast(cfg.block_size);
+    const tw_base = treeWidth();
+    const eff_base = if (tw_base > 1) @min(base_drafts, tw_base -| 1) else base_drafts;
+    if (eff_base == 0) return;
+    const q_base: c_int = if (is_causal) @intCast(1 + eff_base) else @intCast(cfg.block_size);
+
+    try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_base, eff_base, q_base, is_causal, s);
+
+    const tw_dense = treeWidthDense();
+    if (tw_base > 1 and tw_dense >= 2 and tw_dense != tw_base) {
+        const eff_dense = @min(base_drafts, tw_dense -| 1);
+        if (eff_dense > 0) {
+            const q_dense: c_int = if (is_causal) @intCast(1 + eff_dense) else @intCast(cfg.block_size);
+            if (eff_dense != eff_base or q_dense != q_base) {
+                try prewarmDflash2PsosForWidth(cfg, sel_opt, tw_dense, eff_dense, q_dense, is_causal, s);
+            }
+        }
+    }
+
+    if (df2InplaceRingWriteEnabled()) {
+        const hkv: c_int = @intCast(cfg.num_key_value_heads);
+        const hd: c_int = @intCast(cfg.head_dim);
+        if (hkv > 0 and hd > 0 and hd <= 1024) {
+            const kv_buf_pw = try makePrewarmZeros(&[_]c_int{ 2, hkv, 64, hd }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(kv_buf_pw);
+            try mlx.check(mlx.mlx_array_eval(kv_buf_pw));
+            const kv_in_pw = try makePrewarmZeros(&[_]c_int{ 2, hkv, 1, hd }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(kv_in_pw);
+            const dep_zero_pw: i32 = 0;
+            const dep_in_pw = mlx.mlx_array_new_data(&dep_zero_pw, &[_]c_int{1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(dep_in_pw);
+            const meta_vals_pw = [4]i32{ 0, 1, 64, 0 };
+            const meta_pw = mlx.mlx_array_new_data(&meta_vals_pw, &[_]c_int{4}, 1, .int32);
+            defer _ = mlx.mlx_array_free(meta_pw);
+            const dep_out_pw = try dflashRingWriteInplace(kv_in_pw, kv_buf_pw, dep_in_pw, meta_pw, hkv, hd, 1, s);
+            defer _ = mlx.mlx_array_free(dep_out_pw);
+            try mlx.check(mlx.mlx_array_eval(dep_out_pw));
+        }
+    }
+    _ = mlx.mlx_clear_cache();
+}
+
+fn prewarmDflash2PsosForWidth(
+    cfg: *const Dflash2Config,
+    sel_opt: ?*const CandidateSelector,
+    tw: usize,
+    eff_drafts: usize,
+    q_len: c_int,
+    is_causal: bool,
+    s: Stream,
+) !void {
     const h_dim: c_int = @intCast(cfg.hidden_size);
     const hq: c_int = @intCast(cfg.num_attention_heads);
     const hkv: c_int = @intCast(cfg.num_key_value_heads);
@@ -14024,6 +14067,24 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
             eval_list[eval_n] = a_sp;
             eval_n += 1;
         }
+        if (df2InplaceRingWriteEnabled() and (use_nax_pw or (fusedAttnEnabled() and q_len <= 8))) {
+            const dep_zero: i32 = 0;
+            const dep_pw = mlx.mlx_array_new_data(&dep_zero, &[_]c_int{1}, 1, .int32);
+            free_list[free_n] = dep_pw;
+            free_n += 1;
+            const a_dep = try dflashAttnImplDep(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, use_nax_pw, null, dep_pw, s);
+            free_list[free_n] = a_dep;
+            free_n += 1;
+            eval_list[eval_n] = a_dep;
+            eval_n += 1;
+            if (attnSplitsCfg() != 1) {
+                const a_dep_sp = try dflashAttnImplDep(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, 0, 32, cfg.sliding_window, is_causal, use_nax_pw, 1, dep_pw, s);
+                free_list[free_n] = a_dep_sp;
+                free_n += 1;
+                eval_list[eval_n] = a_dep_sp;
+                eval_n += 1;
+            }
+        }
     }
 
     if (fusedSwigluEnabled()) {
@@ -14102,7 +14163,6 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
         defer _ = mlx.mlx_vector_array_free(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
-    _ = mlx.mlx_clear_cache();
 }
 
 // ── Top-K Kernel & Candidate Selector ──

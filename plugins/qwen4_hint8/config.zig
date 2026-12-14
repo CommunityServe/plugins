@@ -187,9 +187,11 @@ pub fn configuredDraftDepth() u32 {
 }
 
 fn configuredDflash2TreeW() u32 {
-    const base_w = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
+    const base_raw = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 0, abi.max_round_tokens) orelse 0;
+    const base_w: u32 = if (base_raw < 2) 0 else base_raw;
     if (base_w == 0) return 0;
-    const dense_w = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", 2, abi.max_round_tokens) orelse 0;
+    const dense_raw = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", 0, abi.max_round_tokens) orelse 0;
+    const dense_w: u32 = if (dense_raw < 2) 0 else dense_raw;
     return @max(base_w, dense_w);
 }
 
@@ -834,10 +836,12 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
         try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
         try std.testing.expectEqual(case.block, p.spec.native_block);
     }
-    // TREE_W_DENSE widens native_block when TREE_W is enabled, and stays a no-op when TREE_W is unset.
+    // TREE_W_DENSE widens native_block when TREE_W is enabled, and stays a no-op when TREE_W is unset or 0.
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "12", 1));
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", "16", 1));
     try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "0", 1));
+    try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
     _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
     try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
 }

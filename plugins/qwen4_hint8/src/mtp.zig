@@ -9545,11 +9545,15 @@ fn openRound(
         const ds = try mtp_slot.ensureDflash2(m.allocator, dw);
         _ = try m.df2_kv_pool.exportSlotIfBound(ds, s);
         if (ds.absLen() == p0) {
-            const qsa_min_ctx = dflash2_mod.qsaMinCtxFromConfig(c.indexer_budget, c.indexer_compress_ratio);
-            const hist_usize: usize = @intCast(p0);
-            const tw: usize = @min(dflash2_mod.treeWidthForCtx(hist_usize, qsa_min_ctx), max_tree_nodes);
-            const ev_cost = dflash2_mod.evCostForCtx(hist_usize, qsa_min_ctx);
             const max_d = @min(dflash2_mod.maxDraftTokens(dw.draftCount()), @as(usize, cap));
+            const qsa_min_ctx = dflash2_mod.qsaMinCtxFromConfig(c.indexer_budget, c.indexer_compress_ratio);
+            // Conservative verify horizon: trunk verify engages sparse QSA whenever
+            // `hist + tree.max_depth + 1 > qsa_min_ctx` (where `tree.max_depth <= max_d`).
+            // Using `p0 + min(max_d, max_tree_nodes - 1)` guarantees `is_dense == true` implies
+            // dense trunk attention (avoiding throwaway sparse-QSA `W=16` graphs at `p0 = 2040..2050`).
+            const hist_for_qsa: usize = @as(usize, @intCast(p0)) + @min(max_d, max_tree_nodes - 1);
+            const tw: usize = @min(dflash2_mod.treeWidthForCtx(hist_for_qsa, qsa_min_ctx), max_tree_nodes);
+            const ev_cost = dflash2_mod.evCostForCtx(hist_for_qsa, qsa_min_ctx);
             const sm_opt: ?Array = if (f.suppress_mask.ctx != null) .{ .ctx = f.suppress_mask.ctx } else null;
             const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
             const max_ch = dflash2_mod.treeMaxChildren();

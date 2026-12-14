@@ -34432,11 +34432,11 @@ test "gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn de
     var lm_head: h8l.LinearWeight = .{ .bf16 = lm_w };
     defer lm_head.deinit();
 
-    var seed_caps: [n_taps]mlx.mlx_array = undefined;
+    var seed_caps: [n_taps]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (&seed_caps) |*ca| cmm.freeArr(ca);
     for (0..n_taps) |ci| {
         seed_caps[ci] = try draft_overlap.testing_fixture.randBf16(0x2720 + ci, &[_]c_int{ 1, @intCast(win_len), hid }, 1.5, st);
     }
-    defer for (&seed_caps) |*ca| cmm.freeArr(ca);
 
     const pg_modes = if (precompiled_graph.isAvailable())
         &[_]u8{ 1, 2 }
@@ -34457,7 +34457,8 @@ test "gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn de
         for (0..24) |step| {
             const p_rows: usize = 1 + (step % 8);
             const l_acc: usize = 1 + ((step * 3) % p_rows);
-            var kv_rows: [n_layers]mlx.mlx_array = undefined;
+            var kv_rows: [n_layers]mlx.mlx_array = @splat(.{ .ctx = null });
+            defer for (&kv_rows) |*r| cmm.freeArr(r);
             for (0..n_layers) |li| {
                 kv_rows[li] = try draft_overlap.testing_fixture.randBf16(
                     0x2740 + @as(u64, pg_mode) * 10000 + step * 16 + li,
@@ -34466,7 +34467,6 @@ test "gpu-q4h8: Wave 27 DFlash2 in-place ring write 0-ULP parity (wrap + attn de
                     st,
                 );
             }
-            defer for (&kv_rows) |*r| cmm.freeArr(r);
 
             try testing.expect(st_ref.paddedWriteFits(p_rows));
             try testing.expect(st_inp.paddedWriteFits(p_rows));
