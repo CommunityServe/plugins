@@ -902,6 +902,7 @@ var g_h4l_grp_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(defaul
 var g_h4l_grp_v2_logged: std.atomic.Value(bool) = .init(false);
 var g_h4l_m17_reglut_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s2_coalesce_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_moe_s2_coalesce_solo_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s2_coalesce_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s12_sorted_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s12_sorted_logged: std.atomic.Value(bool) = .init(false);
@@ -1064,6 +1065,24 @@ pub fn moeS2CoalesceEnabled() bool {
     } else false;
     g_moe_s2_coalesce_flag.store(if (on) 2 else 1, .monotonic);
     return on;
+}
+
+/// Opt-in Wave 23B solo `B=1` Constant-LUT MODE 17 S2 coalesced sorted output + `moeSumTopKWithSharedInv`
+/// (`MLX_SERVE_QWEN4_MOE_S2_COALESCE_SOLO=1`, default OFF; unlocks `use_h4l_m17_s2_coalesce` for `!in_ms_grp`, `M >= min_grouped_m`).
+pub fn moeS2CoalesceSoloEnabled() bool {
+    const cached = g_moe_s2_coalesce_solo_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_S2_COALESCE_SOLO")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_s2_coalesce_solo_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `g_moe_s2_coalesce_solo_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setMoeS2CoalesceSoloOverrideForTest(val: u8) u8 {
+    return g_moe_s2_coalesce_solo_flag.swap(val, .monotonic);
 }
 
 /// Opt-in Wave 10C Constant-LUT MODE 17 coalesced S1_OUT_SORTED -> swigluRotHint8 -> S2_SORTED_IN_OUT + `moeSumTopK[WithShared]Inv` (`MLX_SERVE_QWEN4_MOE_S12_SORTED=1`, default OFF, B>=2 only).
@@ -2369,7 +2388,9 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const use_h4l_hybrid_hot = (in_ms_grp or m <= 511) and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and hybrid_hot_t > 0 and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 1024 and @rem(k, 256) == 0 and @rem(inter * 2, 64) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s2_coalesce_grp = in_ms_grp and moeS2CoalesceEnabled() and m >= 17;
+    const use_h4l_m17_s2_coalesce_solo = !in_ms_grp and moeS2CoalesceSoloEnabled() and groupedMoeEnabled() and m >= min_grouped_m;
+    const use_h4l_m17_s2_coalesce = (use_h4l_m17_s2_coalesce_grp or use_h4l_m17_s2_coalesce_solo) and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeGroupS2FuseMode() == 0 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const max_decode_pairs: c_int = if (in_ms_grp) 8192 else 4096;
     if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= dec_max_m and e <= 256 and total_pairs <= max_decode_pairs and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
@@ -2405,7 +2426,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
             }
         } else if (use_h4l_m17_s2_coalesce) {
             if (!g_moe_s2_coalesce_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged Wave 8A Constant-LUT M17 coalesced S2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
+                log.info("[qwen4_hint8] engaged Constant-LUT M17 coalesced S2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d}, solo={any})\n", .{ m, e, topk, inter, k, use_h4l_m17_s2_coalesce_solo });
             }
         } else if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
