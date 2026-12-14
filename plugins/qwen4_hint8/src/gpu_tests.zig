@@ -32855,3 +32855,544 @@ test "gpu-q4h8: PrecompiledGraph 0-ULP parity & replay speedup" {
         },
     );
 }
+
+test "gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const st = mlx.gpuStream();
+    const alloc = std.heap.c_allocator;
+    std.debug.print("\n=== Wave 23: GDN EPI11 v2 InPlace Persistent SSM + ForkDV4 (0-ULP 3-Round Parity & 30L Bench) ===\n", .{});
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    var prev_v2_z: ?[:0]u8 = null;
+    var prev_tg_z: ?[:0]u8 = null;
+    var prev_pw_z: ?[:0]u8 = null;
+    var prev_ip_z: ?[:0]u8 = null;
+    var prev_f4_z: ?[:0]u8 = null;
+    defer {
+        inline for (.{
+            .{ "TNX_GDN_EPI11_V2", prev_v2_z },
+            .{ "TNX_GDN_LAZY_TG256", prev_tg_z },
+            .{ "TNX_GDN_PREWORK_BF16", prev_pw_z },
+            .{ "TNX_GDN_EPI11_INPLACE", prev_ip_z },
+            .{ "TNX_GDN_EPI11_FORK_DV4", prev_f4_z },
+        }) |pair| {
+            if (pair[1]) |vz| {
+                _ = c_env.setenv(pair[0], vz.ptr, 1);
+                alloc.free(vz);
+            } else {
+                _ = c_env.unsetenv(pair[0]);
+            }
+        }
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+    }
+    prev_v2_z = if (std.c.getenv("TNX_GDN_EPI11_V2")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_tg_z = if (std.c.getenv("TNX_GDN_LAZY_TG256")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_pw_z = if (std.c.getenv("TNX_GDN_PREWORK_BF16")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_ip_z = if (std.c.getenv("TNX_GDN_EPI11_INPLACE")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+    prev_f4_z = if (std.c.getenv("TNX_GDN_EPI11_FORK_DV4")) |vp| try alloc.dupeSentinel(u8, std.mem.span(vp), 0) else null;
+
+    const readBf16Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u16 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_bfloat16(ca) orelse return error.Unreadable;
+            return try a_alloc.dupe(u16, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readI8Bytes = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u8 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            var vu = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vu);
+            try mlx.check(mlx.mlx_view(&vu, ca, .uint8, s_gpu));
+            try evalSync(vu);
+            const n_el = mlx.mlx_array_size(vu);
+            const ptr = mlx.mlx_array_data_uint8(vu) orelse return error.Unreadable;
+            return try a_alloc.dupe(u8, ptr[0..n_el]);
+        }
+    }.run;
+
+    const readF32Bits = struct {
+        fn run(a_alloc: std.mem.Allocator, arr: mlx.mlx_array, s_gpu: mlx.mlx_stream) ![]u32 {
+            var ca = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ca);
+            try mlx.check(mlx.mlx_contiguous(&ca, arr, false, s_gpu));
+            try evalSync(ca);
+            const n_el = mlx.mlx_array_size(ca);
+            const ptr = mlx.mlx_array_data_float32(ca) orelse return error.Unreadable;
+            const out = try a_alloc.alloc(u32, n_el);
+            for (0..n_el) |idx| out[idx] = @bitCast(ptr[idx]);
+            return out;
+        }
+    }.run;
+
+    const copyFresh = struct {
+        fn run(src: mlx.mlx_array, s_gpu: mlx.mlx_stream) !mlx.mlx_array {
+            var dst = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(dst);
+            try mlx.check(mlx.mlx_copy(&dst, src, s_gpu));
+            try evalSync(dst);
+            return dst;
+        }
+    }.run;
+
+    const batch_u: usize = 64;
+    const batch_i: c_int = 64;
+    const sparse_b_u: usize = 48;
+    const sparse_b_i: c_int = 48;
+    const w_len: c_int = 4;
+    const hk: c_int = 16;
+    const hv: c_int = 32;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const k_dim: c_int = 2048;
+    const c_dim: c_int = hk * dk * 2 + hv * dv; // 8192
+    const qkv_stride: c_int = c_dim + hv * dv; // 12288
+    const eps: f32 = 1e-6;
+
+    const wab = try makeRandBf16(0x2300_0001, &[_]c_int{ k_dim, 2 * hv }, 0.08, st);
+    defer _ = mlx.mlx_array_free(wab);
+    const conv0 = try makeRandBf16(0x2300_0002, &[_]c_int{ batch_i, 3, c_dim }, 0.20, st);
+    defer _ = mlx.mlx_array_free(conv0);
+    const ssm0 = try makeRandBf16(0x2300_0003, &[_]c_int{ batch_i, hv, dv, dk }, 0.10, st);
+    defer _ = mlx.mlx_array_free(ssm0);
+    const conv_w = try makeRandBf16(0x2300_0004, &[_]c_int{ 4, c_dim }, 0.25, st);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const a_log = try makeRandBf16(0x2300_0005, &[_]c_int{hv}, 0.30, st);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try makeRandBf16(0x2300_0006, &[_]c_int{hv}, 0.25, st);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try makeRandBf16(0x2300_0007, &[_]c_int{dv}, 0.10, st);
+    defer _ = mlx.mlx_array_free(norm_w);
+
+    const inv_sqrt_dk: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+    const qsf = mlx.mlx_array_new_data(&[_]f32{inv_sqrt_dk}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(qsf);
+    var q_sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_sc);
+    try mlx.check(mlx.mlx_astype(&q_sc, qsf, .bfloat16, st));
+    var k_sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_sc);
+    try mlx.check(mlx.mlx_astype(&k_sc, qsf, .bfloat16, st));
+    try evalAllVec(&[_]mlx.mlx_array{ q_sc, k_sc, ssm0 });
+
+    _ = c_env.setenv("TNX_GDN_PREWORK_BF16", "1", 1);
+    _ = c_env.setenv("TNX_GDN_EPI11_V2", "1", 1);
+    _ = c_env.setenv("TNX_GDN_LAZY_TG256", "8", 1);
+    _ = c_env.setenv("TNX_GDN_EPI11_FORK_DV4", "0", 1);
+    tnx.qwen4.epilogue.reloadGdnEpi11Env();
+
+    // Seed initial round-0 prework (k, v, gb, conv_input) for B=64, W=4
+    const j_seed = try makeRandBf16(0x2301_0001, &[_]c_int{ 1, batch_i * w_len, qkv_stride }, 0.12, st);
+    defer _ = mlx.mlx_array_free(j_seed);
+    const x_seed = try makeRandBf16(0x2301_0002, &[_]c_int{ 1, batch_i * w_len, k_dim }, 0.12, st);
+    defer _ = mlx.mlx_array_free(x_seed);
+    var seed = try tnx.qwen4.epilogue.gdnVerifyTreeBatchSingleDispatchI8(
+        j_seed, x_seed, wab, conv0, ssm0, conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+        eps, hk, hv, dk, dv, batch_i, w_len, 0, st,
+    );
+    defer seed.deinit();
+    var seed_k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed_k);
+    try mlx.check(mlx.mlx_astype(&seed_k, seed.k, .bfloat16, st));
+    var seed_v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(seed_v);
+    try mlx.check(mlx.mlx_astype(&seed_v, seed.v, .bfloat16, st));
+    try evalAllVec(&[_]mlx.mlx_array{ seed_k, seed_v, seed.gb, seed.conv_input });
+
+    // 3 distinct rounds of inputs (j_r, x_r) for B=64 and B=48 sparse
+    var j_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    var x_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    var j_sp_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    var x_sp_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (0..3) |ri_f| {
+        cmm.freeArr(&j_rounds[ri_f]);
+        cmm.freeArr(&x_rounds[ri_f]);
+        cmm.freeArr(&j_sp_rounds[ri_f]);
+        cmm.freeArr(&x_sp_rounds[ri_f]);
+    };
+    for (0..3) |ri| {
+        const s_base: u64 = 0x2310_0000 + @as(u64, @intCast(ri)) * 0x100;
+        j_rounds[ri] = try makeRandBf16(s_base + 1, &[_]c_int{ 1, batch_i * w_len, qkv_stride }, 0.12, st);
+        x_rounds[ri] = try makeRandBf16(s_base + 2, &[_]c_int{ 1, batch_i * w_len, k_dim }, 0.12, st);
+        j_sp_rounds[ri] = try makeRandBf16(s_base + 3, &[_]c_int{ 1, sparse_b_i * w_len, qkv_stride }, 0.12, st);
+        x_sp_rounds[ri] = try makeRandBf16(s_base + 4, &[_]c_int{ 1, sparse_b_i * w_len, k_dim }, 0.12, st);
+        try evalAllVec(&[_]mlx.mlx_array{ j_rounds[ri], x_rounds[ri], j_sp_rounds[ri], x_sp_rounds[ri] });
+    }
+
+    // Path lens (including 0-commit lanes!) and fork packs/modes for 3 rounds
+    const sample_packs = [_]i32{
+        0, // prev_L == 0 (tests 0-write skip!)
+        1 | (0 << 4),
+        2 | (0 << 4) | (3 << 6), // fork2 alt [0, 3]
+        2 | (0 << 4) | (2 << 6), // fork3 branch [0, 2]
+        3 | (0 << 4) | (1 << 6) | (2 << 8),
+        4 | (0 << 4) | (1 << 6) | (2 << 8) | (3 << 10),
+    };
+    var pl_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    var pk_rounds: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (0..3) |ri_p| {
+        cmm.freeArr(&pl_rounds[ri_p]);
+        cmm.freeArr(&pk_rounds[ri_p]);
+    };
+    for (0..3) |ri| {
+        var pl_h: [batch_u]i32 = undefined;
+        var pk_h: [batch_u]i32 = undefined;
+        for (0..batch_u) |bi| {
+            pl_h[bi] = @intCast((bi + ri) % 5); // 0..4, includes prev_L == 0!
+            pk_h[bi] = sample_packs[(bi + ri) % sample_packs.len];
+        }
+        pl_rounds[ri] = mlx.mlx_array_new_data(&pl_h, &[_]c_int{batch_i}, 1, .int32);
+        pk_rounds[ri] = mlx.mlx_array_new_data(&pk_h, &[_]c_int{batch_i}, 1, .int32);
+    }
+
+    var lm_h: [batch_u]i32 = undefined;
+    for (0..batch_u) |bi| lm_h[bi] = @intCast(bi % 3); // 0=LINEAR, 1=FORK2, 2=FORK3
+    const lm_arr = mlx.mlx_array_new_data(&lm_h, &[_]c_int{batch_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lm_arr);
+
+    // Sparse injective row_map (48 active rows out of cap=64; tombstoned rows are indices 3,7,11,...,63)
+    var rm_sp_h: [sparse_b_u]i32 = undefined;
+    var lm_sp_h: [sparse_b_u]i32 = undefined;
+    var sp_cur: usize = 0;
+    for (0..batch_u) |bi| {
+        if ((bi & 3) == 3) continue; // tombstone 16 rows
+        rm_sp_h[sp_cur] = @intCast(bi);
+        lm_sp_h[sp_cur] = @intCast(bi % 3);
+        sp_cur += 1;
+    }
+    try testing.expectEqual(sparse_b_u, sp_cur);
+    const rm_sp_arr = mlx.mlx_array_new_data(&rm_sp_h, &[_]c_int{sparse_b_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(rm_sp_arr);
+    const lm_sp_arr = mlx.mlx_array_new_data(&lm_sp_h, &[_]c_int{sparse_b_i}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lm_sp_arr);
+
+    // 1) Part A: FORK_DV4=1,2,3 exact 0-ULP parity vs baseline EPI11_V2 (TG256=8, FORK_DV4=0)
+    {
+        _ = c_env.setenv("TNX_GDN_EPI11_FORK_DV4", "0", 1);
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+        var ref_fk = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+            j_rounds[0], x_rounds[0], wab, ssm0, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+            conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+            eps, hk, hv, dk, dv, batch_i, w_len, st,
+        );
+        defer ref_fk.deinit();
+        const ref_q = try readI8Bytes(alloc, ref_fk.out_q, st);
+        defer alloc.free(ref_q);
+        const ref_s = try readF32Bits(alloc, ref_fk.out_s, st);
+        defer alloc.free(ref_s);
+        const ref_st = try readBf16Bits(alloc, ref_fk.committed_state, st);
+        defer alloc.free(ref_st);
+        const ref_ci = try readBf16Bits(alloc, ref_fk.conv_input, st);
+        defer alloc.free(ref_ci);
+
+        for ([_][*:0]const u8{ "1", "2", "3" }) |dv4_v| {
+            _ = c_env.setenv("TNX_GDN_EPI11_FORK_DV4", dv4_v, 1);
+            tnx.qwen4.epilogue.reloadGdnEpi11Env();
+            var cand_fk = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                j_rounds[0], x_rounds[0], wab, ssm0, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+                conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                eps, hk, hv, dk, dv, batch_i, w_len, st,
+            );
+            defer cand_fk.deinit();
+            const cq = try readI8Bytes(alloc, cand_fk.out_q, st);
+            defer alloc.free(cq);
+            const cs = try readF32Bits(alloc, cand_fk.out_s, st);
+            defer alloc.free(cs);
+            const cst = try readBf16Bits(alloc, cand_fk.committed_state, st);
+            defer alloc.free(cst);
+            const cci = try readBf16Bits(alloc, cand_fk.conv_input, st);
+            defer alloc.free(cci);
+
+            try testing.expectEqualSlices(u8, ref_q, cq);
+            try testing.expectEqualSlices(u32, ref_s, cs);
+            try testing.expectEqualSlices(u16, ref_st, cst);
+            try testing.expectEqualSlices(u16, ref_ci, cci);
+            std.debug.print("  [Part A FORK_DV4={s}] B=64 W=4 ForkTree vs baseline TG256=8 -> 0-ULP BIT-EXACT PASS\n", .{std.mem.span(dv4_v)});
+        }
+    }
+
+    // 2) Part B: 3-Round Consecutive In-Place Persistent Pool 0-ULP Parity (Linear, ForkTree DV4=1/2, Sparse RowMap, + Lazy-Chained)
+    const ssm0_bits = try readBf16Bits(alloc, ssm0, st);
+    defer alloc.free(ssm0_bits);
+    const row_elems: usize = @as(usize, @intCast(hv)) * @as(usize, @intCast(dv)) * @as(usize, @intCast(dk));
+
+    const InPlaceCase = struct {
+        label: []const u8,
+        is_fork: bool,
+        is_sparse: bool,
+        dv4_env: [*:0]const u8,
+        lazy_chain_only: bool,
+    };
+    const ip_cases = [_]InPlaceCase{
+        .{ .label = "Dense B=64 W=4 Linear (3 rounds)", .is_fork = false, .is_sparse = false, .dv4_env = "0", .lazy_chain_only = false },
+        .{ .label = "Dense B=64 W=4 ForkTree DV4=1 (3 rounds)", .is_fork = true, .is_sparse = false, .dv4_env = "1", .lazy_chain_only = false },
+        .{ .label = "Dense B=64 W=4 ForkTree DV4=2 (3 rounds)", .is_fork = true, .is_sparse = false, .dv4_env = "2", .lazy_chain_only = false },
+        .{ .label = "Sparse B=48/64 W=4 ForkTree DV4=1 (3 rounds)", .is_fork = true, .is_sparse = true, .dv4_env = "1", .lazy_chain_only = false },
+        .{ .label = "Lazy-Chained 3-Round No-Mid-Eval ForkTree DV4=1", .is_fork = true, .is_sparse = false, .dv4_env = "1", .lazy_chain_only = true },
+    };
+
+    for (ip_cases) |ic| {
+        _ = c_env.setenv("TNX_GDN_EPI11_V2", "1", 1);
+        _ = c_env.setenv("TNX_GDN_LAZY_TG256", "8", 1);
+        _ = c_env.setenv("TNX_GDN_EPI11_FORK_DV4", ic.dv4_env, 1);
+        tnx.qwen4.epilogue.reloadGdnEpi11Env();
+
+        var ref_ssm = try copyFresh(ssm0, st);
+        defer cmm.freeArr(&ref_ssm);
+        var ref_pk = try cmm.cloneArr(seed_k);
+        defer cmm.freeArr(&ref_pk);
+        var ref_pv = try cmm.cloneArr(seed_v);
+        defer cmm.freeArr(&ref_pv);
+        var ref_pg = try cmm.cloneArr(seed.gb);
+        defer cmm.freeArr(&ref_pg);
+        var ref_ci = try cmm.cloneArr(seed.conv_input);
+        defer cmm.freeArr(&ref_ci);
+
+        var inp_ssm = try copyFresh(ssm0, st);
+        defer cmm.freeArr(&inp_ssm);
+        var inp_sync: mlx.mlx_array = .{ .ctx = null };
+        defer cmm.freeArr(&inp_sync);
+        var inp_pk = try cmm.cloneArr(seed_k);
+        defer cmm.freeArr(&inp_pk);
+        var inp_pv = try cmm.cloneArr(seed_v);
+        defer cmm.freeArr(&inp_pv);
+        var inp_pg = try cmm.cloneArr(seed.gb);
+        defer cmm.freeArr(&inp_pg);
+        var inp_ci = try cmm.cloneArr(seed.conv_input);
+        defer cmm.freeArr(&inp_ci);
+
+        for (0..3) |r_idx| {
+            const j_cur = if (ic.is_sparse) j_sp_rounds[r_idx] else j_rounds[r_idx];
+            const x_cur = if (ic.is_sparse) x_sp_rounds[r_idx] else x_rounds[r_idx];
+            const pl_cur = if (ic.is_fork) pk_rounds[r_idx] else pl_rounds[r_idx];
+            const cur_b: c_int = if (ic.is_sparse) sparse_b_i else batch_i;
+
+            var r_out = if (ic.is_fork)
+                (if (ic.is_sparse)
+                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMap(
+                        j_cur, x_cur, wab, ref_ssm, ref_pk, ref_pv, ref_pg, ref_ci, pl_cur,
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, rm_sp_arr, lm_sp_arr,
+                        batch_i, eps, hk, hv, dk, dv, cur_b, w_len, st,
+                    )
+                else
+                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                        j_cur, x_cur, wab, ref_ssm, ref_pk, ref_pv, ref_pg, ref_ci, pl_cur,
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                        eps, hk, hv, dk, dv, cur_b, w_len, st,
+                    ))
+            else
+                try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8(
+                    j_cur, x_cur, wab, ref_ssm, ref_pk, ref_pv, ref_pg, ref_ci, pl_cur,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                    eps, hk, hv, dk, dv, cur_b, w_len, st,
+                );
+            defer r_out.deinit();
+
+            const prev_dep_opt: ?mlx.mlx_array = if (inp_sync.ctx != null) inp_sync else null;
+            var i_out = if (ic.is_fork)
+                (if (ic.is_sparse)
+                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkRowMapInPlace(
+                        j_cur, x_cur, wab, inp_ssm, inp_pk, inp_pv, inp_pg, inp_ci, pl_cur,
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, rm_sp_arr, lm_sp_arr,
+                        prev_dep_opt, batch_i, eps, hk, hv, dk, dv, cur_b, w_len, st,
+                    )
+                else
+                    try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkInPlace(
+                        j_cur, x_cur, wab, inp_ssm, inp_pk, inp_pv, inp_pg, inp_ci, pl_cur,
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                        prev_dep_opt, eps, hk, hv, dk, dv, cur_b, w_len, st,
+                    ))
+            else
+                try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8InPlace(
+                    j_cur, x_cur, wab, inp_ssm, inp_pk, inp_pv, inp_pg, inp_ci, pl_cur,
+                    conv_w, a_log, dt_bias, q_sc, k_sc, norm_w,
+                    prev_dep_opt, eps, hk, hv, dk, dv, cur_b, w_len, st,
+                );
+            defer i_out.deinit();
+            try testing.expect(i_out.state_sync.ctx != null);
+
+            if (!ic.lazy_chain_only or r_idx == 2) {
+                const rq = try readI8Bytes(alloc, r_out.out_q, st);
+                defer alloc.free(rq);
+                const iq = try readI8Bytes(alloc, i_out.out_q, st);
+                defer alloc.free(iq);
+                try testing.expectEqualSlices(u8, rq, iq);
+
+                const rs = try readF32Bits(alloc, r_out.out_s, st);
+                defer alloc.free(rs);
+                const is_b = try readF32Bits(alloc, i_out.out_s, st);
+                defer alloc.free(is_b);
+                try testing.expectEqualSlices(u32, rs, is_b);
+
+                const rst = try readBf16Bits(alloc, r_out.committed_state, st);
+                defer alloc.free(rst);
+                const ist = try readBf16Bits(alloc, i_out.committed_state, st);
+                defer alloc.free(ist);
+                if (ic.is_sparse) {
+                    // Active rows must match reference 0-ULP; tombstoned rows must stay bit-exact to ssm0!
+                    for (0..batch_u) |bi| {
+                        const off = bi * row_elems;
+                        if ((bi & 3) == 3) {
+                            try testing.expectEqualSlices(u16, ssm0_bits[off .. off + row_elems], ist[off .. off + row_elems]);
+                        } else {
+                            try testing.expectEqualSlices(u16, rst[off .. off + row_elems], ist[off .. off + row_elems]);
+                        }
+                    }
+                } else {
+                    try testing.expectEqualSlices(u16, rst, ist);
+                }
+
+                const rci = try readBf16Bits(alloc, r_out.conv_input, st);
+                defer alloc.free(rci);
+                const ici = try readBf16Bits(alloc, i_out.conv_input, st);
+                defer alloc.free(ici);
+                if (!ic.is_sparse) {
+                    try testing.expectEqualSlices(u16, rci, ici);
+                }
+            }
+
+            // Advance chain to next round
+            cmm.freeArr(&ref_ssm);
+            ref_ssm = r_out.committed_state;
+            r_out.committed_state = .{ .ctx = null };
+            cmm.freeArr(&ref_pk);
+            ref_pk = r_out.k;
+            r_out.k = .{ .ctx = null };
+            cmm.freeArr(&ref_pv);
+            ref_pv = r_out.v;
+            r_out.v = .{ .ctx = null };
+            cmm.freeArr(&ref_pg);
+            ref_pg = r_out.gb;
+            r_out.gb = .{ .ctx = null };
+            cmm.freeArr(&ref_ci);
+            ref_ci = r_out.conv_input;
+            r_out.conv_input = .{ .ctx = null };
+
+            cmm.freeArr(&inp_ssm);
+            inp_ssm = i_out.committed_state;
+            i_out.committed_state = .{ .ctx = null };
+            cmm.freeArr(&inp_sync);
+            inp_sync = i_out.state_sync;
+            i_out.state_sync = .{ .ctx = null };
+            cmm.freeArr(&inp_pk);
+            inp_pk = i_out.k;
+            i_out.k = .{ .ctx = null };
+            cmm.freeArr(&inp_pv);
+            inp_pv = i_out.v;
+            i_out.v = .{ .ctx = null };
+            cmm.freeArr(&inp_pg);
+            inp_pg = i_out.gb;
+            i_out.gb = .{ .ctx = null };
+            cmm.freeArr(&inp_ci);
+            inp_ci = i_out.conv_input;
+            i_out.conv_input = .{ .ctx = null };
+        }
+        std.debug.print("  [Part B {s:<48}] -> 0-ULP BIT-EXACT PASS\n", .{ic.label});
+    }
+
+    // 3) 30-layer B=64, W=4 ForkTree (Lin/F2/F3) timed microbench
+    {
+        const W23Arm = struct {
+            label: []const u8,
+            dv4_env: [*:0]const u8,
+            use_ip: bool,
+        };
+        const arms = [_]W23Arm{
+            .{ .label = "Baseline EPI11_V2 Fork (TG256=8)", .dv4_env = "0", .use_ip = false },
+            .{ .label = "FORK_DV4=1 (DV4, 8SG/TG)", .dv4_env = "1", .use_ip = false },
+            .{ .label = "FORK_DV4=2 (DV4, 16SG/TG)", .dv4_env = "2", .use_ip = false },
+            .{ .label = "FORK_DV4=3 (DV2, 8SG/TG)", .dv4_env = "3", .use_ip = false },
+            .{ .label = "INPLACE=1 (TG256=8)", .dv4_env = "0", .use_ip = true },
+            .{ .label = "INPLACE=1 + FORK_DV4=1 (DV4,8SG)", .dv4_env = "1", .use_ip = true },
+            .{ .label = "INPLACE=1 + FORK_DV4=2 (DV4,16SG)", .dv4_env = "2", .use_ip = true },
+        };
+        const n_warm: usize = 3;
+        const n_bench: usize = 12;
+        const scale_30l: f64 = 30.0 / @as(f64, @floatFromInt(n_bench));
+        const state_rw_gb_30l: f64 = 30.0 * 2.0 * 64.0 * 32.0 * 128.0 * 128.0 * 2.0 / 1e9;
+        std.debug.print("  --- 30-Layer B=64, W=4 ForkTree (Lin/F2/F3) Timed Microbench (state R+W={d:.2}GB) ---\n", .{state_rw_gb_30l});
+
+        var base_ms: f64 = 0.0;
+        for (arms, 0..) |arm, ai| {
+            _ = c_env.setenv("TNX_GDN_EPI11_V2", "1", 1);
+            _ = c_env.setenv("TNX_GDN_LAZY_TG256", "8", 1);
+            _ = c_env.setenv("TNX_GDN_EPI11_FORK_DV4", arm.dv4_env, 1);
+            tnx.qwen4.epilogue.reloadGdnEpi11Env();
+
+            var pool_b = try copyFresh(ssm0, st);
+            defer cmm.freeArr(&pool_b);
+            var sync_b: mlx.mlx_array = .{ .ctx = null };
+            defer cmm.freeArr(&sync_b);
+
+            for (0..n_warm) |_| {
+                if (arm.use_ip) {
+                    const dep_w: ?mlx.mlx_array = if (sync_b.ctx != null) sync_b else null;
+                    var w_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkInPlace(
+                        j_rounds[0], x_rounds[0], wab, pool_b, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr, dep_w,
+                        eps, hk, hv, dk, dv, batch_i, w_len, st,
+                    );
+                    defer w_out.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ w_out.out_q, w_out.out_s, w_out.state_sync, w_out.k, w_out.v, w_out.gb, w_out.conv_input });
+                    cmm.freeArr(&sync_b);
+                    sync_b = w_out.state_sync;
+                    w_out.state_sync = .{ .ctx = null };
+                } else {
+                    var w_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                        j_rounds[0], x_rounds[0], wab, pool_b, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                        eps, hk, hv, dk, dv, batch_i, w_len, st,
+                    );
+                    defer w_out.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ w_out.out_q, w_out.out_s, w_out.committed_state, w_out.k, w_out.v, w_out.gb, w_out.conv_input });
+                }
+            }
+
+            const t0 = nowNs();
+            for (0..n_bench) |_| {
+                if (arm.use_ip) {
+                    const dep_b: ?mlx.mlx_array = if (sync_b.ctx != null) sync_b else null;
+                    var b_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8ForkInPlace(
+                        j_rounds[0], x_rounds[0], wab, pool_b, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr, dep_b,
+                        eps, hk, hv, dk, dv, batch_i, w_len, st,
+                    );
+                    defer b_out.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ b_out.out_q, b_out.out_s, b_out.state_sync, b_out.k, b_out.v, b_out.gb, b_out.conv_input });
+                    cmm.freeArr(&sync_b);
+                    sync_b = b_out.state_sync;
+                    b_out.state_sync = .{ .ctx = null };
+                } else {
+                    var b_out = try tnx.qwen4.epilogue.gdnVerifyTreeBatchLazyCommitI8Fork(
+                        j_rounds[0], x_rounds[0], wab, pool_b, seed_k, seed_v, seed.gb, seed.conv_input, pk_rounds[0],
+                        conv_w, a_log, dt_bias, q_sc, k_sc, norm_w, lm_arr,
+                        eps, hk, hv, dk, dv, batch_i, w_len, st,
+                    );
+                    defer b_out.deinit();
+                    try evalAllVec(&[_]mlx.mlx_array{ b_out.out_q, b_out.out_s, b_out.committed_state, b_out.k, b_out.v, b_out.gb, b_out.conv_input });
+                }
+            }
+            const ms_30l = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6 * scale_30l;
+            if (ai == 0) base_ms = ms_30l;
+            const state_gbps = state_rw_gb_30l / (ms_30l * 1e-3);
+            const speedup_arm = if (ms_30l > 0.0) base_ms / ms_30l else 0.0;
+            std.debug.print(
+                "    {s:<34} | 30L={d:6.2}ms ({d:.2}x) | StateBW={d:6.1} GB/s\n",
+                .{ arm.label, ms_30l, speedup_arm, state_gbps },
+            );
+        }
+    }
+
+    std.debug.print("gpu-q4h8: Wave 23 GDN EPI11 v2 InPlace & ForkDV4 exact -> PASS\n", .{});
+}
