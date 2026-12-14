@@ -3505,7 +3505,7 @@ fn qsaSelectTreeBlocksImpl(
         }
         const has_htail = (n_htail > 0 and raw_tail_use.ctx != null);
         const tail_ready = (n_htail == 0 or raw_tail_use.ctx != null);
-        const max_fuse_nq: c_int = if (treeVerifyV2Enabled()) 16 else 8;
+        const max_fuse_nq: c_int = 16;
         if (qsaFuseDecEnabled() and (is_linear or treeVerifyV2Enabled()) and n_q <= max_fuse_nq and nb_hist >= 1 and
             pv_tree.ctx != null and mlx.mlx_array_dtype(pv_tree) == .bfloat16 and
             mlx.mlx_array_dtype(cand_raw_pool) == .bfloat16 and tail_ready and
@@ -21036,7 +21036,7 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             ev_buf[ev_n] = top_blk;
             ev_n += 1;
 
-            if (fuse_qsa and (m_w <= 8 or (treeVerifyV2Enabled() and m_w <= 16))) {
+            if (fuse_qsa and m_w <= 16) {
                 const cand_raw = try zeroArrMtp(&[_]c_int{ 1, 2 * ratio, idx_hd }, .bfloat16, s);
                 owned_buf[owned_n] = cand_raw;
                 owned_n += 1;

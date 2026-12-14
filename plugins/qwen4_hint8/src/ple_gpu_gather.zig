@@ -558,10 +558,36 @@ const PLE_GPU_GATHER_DEVICE_IDS_FORK_SOURCE: [*:0]const u8 =
     \\
 ;
 
+const GatherCfgKey = struct {
+    total_toks: c_int,
+    emb_dim: c_int,
+    grid_x: c_int,
+};
+
 var g_kern_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_gather_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g_gather_dev_ids_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g_gather_dev_ids_fork_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g_gather_cfgs: std.AutoHashMapUnmanaged(GatherCfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn getOrCreateGatherConfig(total_toks: c_int, emb_dim: c_int, grid_x: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = GatherCfgKey{
+        .total_toks = total_toks,
+        .emb_dim = emb_dim,
+        .grid_x = grid_x,
+    };
+    _ = std.c.pthread_mutex_lock(&g_kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_kern_mu);
+    if (g_gather_cfgs.get(key)) |cached| return cached;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out_shape = [_]c_int{ 1, total_toks, emb_dim };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try g_gather_cfgs.put(std.heap.c_allocator, key, cfg);
+    return cfg;
+}
 
 fn getGatherKernel() !mlx.mlx_fast_metal_kernel {
     _ = std.c.pthread_mutex_lock(&g_kern_mu);
@@ -729,12 +755,7 @@ pub fn gatherBatchGpuImpl(
     defer _ = mlx.mlx_array_free(params_arr);
 
     const kern = try getGatherKernel();
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_shape = [_]c_int{ 1, @intCast(total_toks), @intCast(emb_dim) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n_tgs * 128), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const cfg = try getOrCreateGatherConfig(@intCast(total_toks), @intCast(emb_dim), @intCast(n_tgs * 128));
 
     const ins_data = [_]Array{ tbl_arr, toks_arr, params_arr };
     const ins_vec = mlx.mlx_vector_array_new_data(&ins_data, ins_data.len);
@@ -843,12 +864,7 @@ pub fn gatherBatchGpuDeviceIds(
     defer _ = mlx.mlx_array_free(params_arr);
 
     const kern = try getGatherDeviceIdsKernel();
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_shape = [_]c_int{ 1, @intCast(total_toks), @intCast(emb_dim) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n_tgs * 128), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const cfg = try getOrCreateGatherConfig(@intCast(total_toks), @intCast(emb_dim), @intCast(n_tgs * 128));
 
     const ins_data = [_]Array{ tbl_arr, ids_use, prev_arr, params_arr };
     const ins_vec = mlx.mlx_vector_array_new_data(&ins_data, ins_data.len);
@@ -932,12 +948,7 @@ pub fn gatherBatchGpuDeviceIdsFork(
     defer _ = mlx.mlx_array_free(params_arr);
 
     const kern = try getGatherDeviceIdsForkKernel();
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_shape = [_]c_int{ 1, @intCast(total_toks), @intCast(emb_dim) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n_tgs * 128), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    const cfg = try getOrCreateGatherConfig(@intCast(total_toks), @intCast(emb_dim), @intCast(n_tgs * 128));
 
     const ins_data = [_]Array{ tbl_arr, ids_use, prev_arr, lane_modes, params_arr };
     const ins_vec = mlx.mlx_vector_array_new_data(&ins_data, ins_data.len);
