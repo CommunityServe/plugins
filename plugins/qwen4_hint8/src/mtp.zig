@@ -9609,6 +9609,8 @@ fn openRound(
             if (dflash2_mod.suffixExtEnabled()) {
                 const ext_max_w: usize = if (dflash2_mod.chain2Enabled())
                     @min(@max(tw, dflash2_mod.chain2MaxW()), max_tree_nodes)
+                else if (tw > dflash2_mod.treeWidth())
+                    @min(dflash2_mod.treeWidthForCtx(@as(usize, @intCast(p0)) + @min(@as(usize, cap), tw -| 1), qsa_min_ctx), max_tree_nodes)
                 else
                     tw;
                 if (t_res.len < ext_max_w and p0 + @as(u64, @intCast(ext_max_w)) <= c.max_position_embeddings) {

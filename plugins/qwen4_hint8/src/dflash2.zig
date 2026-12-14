@@ -232,9 +232,27 @@ pub fn effectiveConvQuantBits(req_bits: u32, k_dim: usize) u32 {
     return 16;
 }
 
+fn parseEnvBool(raw: []const u8, default_val: bool) bool {
+    const val = std.mem.trim(u8, raw, " \t\r\n");
+    if (val.len == 0) return default_val;
+    if (std.ascii.eqlIgnoreCase(val, "1") or std.ascii.eqlIgnoreCase(val, "true") or
+        std.ascii.eqlIgnoreCase(val, "on") or std.ascii.eqlIgnoreCase(val, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(val, "0") or std.ascii.eqlIgnoreCase(val, "false") or
+        std.ascii.eqlIgnoreCase(val, "off") or std.ascii.eqlIgnoreCase(val, "no")) return false;
+    return default_val;
+}
+
+fn envBoolFlag(cache: *std.atomic.Value(u8), env_name: [*:0]const u8, default_val: bool) bool {
+    const cached = cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv(env_name)) |raw| parseEnvBool(std.mem.span(raw), default_val) else default_val;
+    cache.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
 /// Opt-in confidence-gated Chained 2-Pass DFlash2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2=1`, default OFF).
 pub fn chain2Enabled() bool {
-    return envFlagEnabled(&g_chain2_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    return envBoolFlag(&g_chain2_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2", false);
 }
 
 pub fn setChain2OverrideForTest(mode: u8) u8 {
@@ -295,7 +313,7 @@ pub fn setChain2MaxWOverrideForTest(val: u32) u32 {
 /// Block-causal attention mask for Pass 2 (`MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL`, default `1` = ON):
 /// prefix rows `0..prefix_len-1` attend only to `ctx + 0..prefix_len-1`, while masks `prefix_len..q_len-1` attend to `ctx + 0..q_len-1`.
 pub fn chain2BlockCausalEnabled() bool {
-    return envFlagDefaultTrue(&g_chain2_block_causal_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL");
+    return envBoolFlag(&g_chain2_block_causal_flag, "MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL", true);
 }
 
 pub fn setChain2BlockCausalOverrideForTest(mode: u8) u8 {
@@ -304,7 +322,7 @@ pub fn setChain2BlockCausalOverrideForTest(mode: u8) u8 {
 
 /// Opt-in zero-GPU-cost 4-gram suffix continuation from slot history (`MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT=1`, default OFF).
 pub fn suffixExtEnabled() bool {
-    return envFlagEnabled(&g_suffix_ext_flag, "MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT");
+    return envBoolFlag(&g_suffix_ext_flag, "MLX_SERVE_QWEN4_DFLASH2_SUFFIX_EXT", false);
 }
 
 pub fn setSuffixExtOverrideForTest(mode: u8) u8 {
@@ -14456,6 +14474,7 @@ pub fn selectChain2Leaf(
         const sc = res.cum_scores[u];
         const sp: f64 = @floatCast(res.raw_probs[u]);
         if (!std.math.isFinite(sc) or !std.math.isFinite(sp)) continue;
+        if (sc < min_p7 or sp < min_step7) continue;
 
         // Verify no token on path `root -> u` is a stop token.
         var has_stop = false;
@@ -14478,7 +14497,7 @@ pub fn selectChain2Leaf(
         }
     }
 
-    if (!found or best_score < min_p7 or best_step < min_step7) return null;
+    if (!found) return null;
 
     var trig: Chain2Trigger = .{
         .leaf_idx = best_u,
@@ -16381,6 +16400,18 @@ test "qwen4_hint8: dflash2 conv_bits, chain2, and suffix_ext env defaults and cl
     _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_BLOCK_CAUSAL", "0", 1);
     _ = setChain2BlockCausalOverrideForTest(0);
     try testing.expect(!chain2BlockCausalEnabled());
+
+    // Boolean parity with config.zig (`true`/`yes`/`on` and `false`/`no`/`off`).
+    for ([_][*:0]const u8{ "1", "true", "TRUE", "on", "yes" }) |tv| {
+        _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2", tv, 1);
+        _ = setChain2OverrideForTest(0);
+        try testing.expect(chain2Enabled());
+    }
+    for ([_][*:0]const u8{ "0", "false", "off", "no" }) |fv| {
+        _ = EnvApi.setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2", fv, 1);
+        _ = setChain2OverrideForTest(0);
+        try testing.expect(!chain2Enabled());
+    }
 }
 
 test "qwen4_hint8: dflash2 selectChain2Leaf and extendTreeFromLeafEv invariants" {
@@ -16424,6 +16455,21 @@ test "qwen4_hint8: dflash2 selectChain2Leaf and extendTreeFromLeafEv invariants"
     try testing.expectEqual(@as(usize, 7), trig.leaf_depth);
     try testing.expectEqual(@as(usize, 8), trig.prefix_len);
     try testing.expectEqualSlices(u32, &[_]u32{ 100, 101, 102, 103, 104, 105, 106, 107 }, trig.prefix_tokens[0..8]);
+
+    // A higher-cum_score depth-7 leaf that fails `min_step7` must NOT mask a lower-cum_score depth-7 leaf that passes both gates.
+    var res_two = res;
+    res_two.tokens[7] = 107;
+    res_two.raw_probs[7] = 0.60; // fails min_step7 = 0.70
+    res_two.cum_scores[7] = 0.55; // higher cum_score than sibling
+    res_two.tokens[9] = 108;
+    res_two.parents[9] = 6; // depth 7 sibling of node 7
+    res_two.is_stop[9] = false;
+    res_two.raw_probs[9] = 0.85; // passes min_step7 = 0.70
+    res_two.cum_scores[9] = 0.42; // passes min_p7 = 0.30
+    res_two.len = 10;
+    const trig2 = selectChain2Leaf(&res_two, 7, 14, 15, 0.30, 0.70, &.{}).?;
+    try testing.expectEqual(@as(usize, 9), trig2.leaf_idx);
+    try testing.expectEqual(@as(u32, 108), trig2.prefix_tokens[7]);
 
     // Pass-2 candidates (r=7, k=2): strong linear chain 200->201->202->203(stop)->204...
     // plus weaker branch 210 at step 0.
