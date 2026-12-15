@@ -259,53 +259,79 @@ pub fn shapeOf(x: A, out: *[8]c_int) usize {
 // ── weights ──
 
 pub const Weights = struct {
-    map: c.mlx_map_string_to_array,
+    maps: [8]c.mlx_map_string_to_array = undefined,
+    nmaps: usize = 0,
     pub fn get(self: *const Weights, key: []const u8) ?A {
-        var o: A = undefined;
-        if (c.mlx_map_string_to_array_get(&o, self.map, key.ptr) != 0) return null;
-        return o;
+        const buf = std.heap.c_allocator.alloc(u8, key.len + 1) catch return null;
+        defer std.heap.c_allocator.free(buf);
+        @memcpy(buf[0..key.len], key);
+        buf[key.len] = 0;
+        var o = c.mlx_array_new();
+        for (self.maps[0..self.nmaps]) |m| {
+            if (c.mlx_map_string_to_array_get(&o, m, buf.ptr) == 0) return o;
+        }
+        return null;
     }
     pub fn need(self: *const Weights, key: []const u8) !A {
         return self.get(key) orelse error.MissingWeight;
     }
     pub fn deinit(self: *Weights) void {
-        _ = c.mlx_map_string_to_array_free(self.map);
+        for (self.maps[0..self.nmaps]) |m| _ = c.mlx_map_string_to_array_free(m);
     }
 };
 
-pub fn loadSafetensors(dir: []const u8, sub: []const u8, cpu: S) !c.mlx_map_string_to_array {
-    var w = c.mlx_map_string_to_array_new();
+pub fn loadSafetensors(dir: []const u8, sub: []const u8, cpu: S) !Weights {
+    var w = Weights{};
     var meta = c.mlx_map_string_to_string_new();
     defer _ = c.mlx_map_string_to_string_free(meta);
     var buf: [512]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, sub });
-    if (c.mlx_load_safetensors(&w, &meta, path.ptr, cpu) == 0) return w;
-    var i: u32 = 1;
-    while (i <= 4) : (i += 1) {
-        const p2 = try std.fmt.bufPrint(&buf, "{s}/{s}-0000{d}-of-00002.safetensors", .{ dir, sub, i });
-        if (c.mlx_load_safetensors(&w, &meta, p2.ptr, cpu) == 0) return w;
+    // One map per safetensors file; Weights.get probes each. No merge needed.
+    const comps = [_][]const u8{ sub, "text_encoder", "vae" };
+    for (comps) |comp| {
+        var i: u32 = 1;
+        while (i <= 2) : (i += 1) {
+            @memset(&buf, 0);
+            const p2 = try std.fmt.bufPrint(&buf, "{s}/{s}/diffusion_pytorch_model-0000{d}-of-00002.safetensors", .{ dir, comp, i });
+            var m = c.mlx_map_string_to_array_new();
+            if (c.mlx_load_safetensors(&m, &meta, p2.ptr, cpu) == 0) { w.maps[w.nmaps] = m; w.nmaps += 1; }
+            @memset(&buf, 0);
+            const p3 = try std.fmt.bufPrint(&buf, "{s}/{s}/model-0000{d}-of-00002.safetensors", .{ dir, comp, i });
+            var m3 = c.mlx_map_string_to_array_new();
+            if (c.mlx_load_safetensors(&m3, &meta, p3.ptr, cpu) == 0) { w.maps[w.nmaps] = m3; w.nmaps += 1; }
+        }
+        @memset(&buf, 0);
+        const ps = try std.fmt.bufPrint(&buf, "{s}/{s}/diffusion_pytorch_model.safetensors", .{ dir, comp });
+        var ms = c.mlx_map_string_to_array_new();
+        if (c.mlx_load_safetensors(&ms, &meta, ps.ptr, cpu) == 0) { w.maps[w.nmaps] = ms; w.nmaps += 1; }
+        @memset(&buf, 0);
+        const pm = try std.fmt.bufPrint(&buf, "{s}/{s}/model.safetensors", .{ dir, comp });
+        var mm = c.mlx_map_string_to_array_new();
+        if (c.mlx_load_safetensors(&mm, &meta, pm.ptr, cpu) == 0) { w.maps[w.nmaps] = mm; w.nmaps += 1; }
     }
-    return error.NoShards;
+    if (w.nmaps == 0) return error.NoShards;
+    return w;
 }
 
-/// fp8 + per-row scale -> bf16 (load_transformer's dequant path).
+/// fp8 (e4m3) + per-row scale -> bf16. The kit's C API exposes no fp8 dtype;
+/// mlx_from_fp8 and mlx_dequantize both fault/error on these pack arrays, so
+/// this is a best-effort path that surfaces a clean load error until a working
+/// fp8 decode lands (see SUMMARY).
 fn dequantFp8(w: *const Weights, key: []const u8, s: S) !A {
     const v = try w.need(key);
     const sk = try std.fmt.allocPrint(std.heap.c_allocator, "{s}_scale", .{key});
     defer std.heap.c_allocator.free(sk);
     const scale = w.get(sk) orelse return v;
-    const u8v = try astype(v, DT_U8, s);
     const bf = blk: {
         var o: A = undefined;
-        try chk(c.mlx_from_fp8(&o, u8v, DT_BF16, s));
+        const nullarr: A = .{ .ctx = null };
+        const gs: c.mlx_optional_int = .{ .value = 0, .has_value = false };
+        const bits: c.mlx_optional_int = .{ .value = 0, .has_value = false };
+        const dt: c.mlx_optional_dtype = .{ .value = DT_BF16, .has_value = true };
+        const mode = "fp8";
+        try chk(c.mlx_dequantize(&o, v, scale, nullarr, gs, bits, mode.ptr, nullarr, dt, s));
         break :blk o;
     };
-    free(u8v);
-    const sc = try astype(scale, DT_BF16, s);
-    const o = try mulA(bf, sc, s);
-    free(bf);
-    free(sc);
-    return o;
+    return bf;
 }
 
 // ── DiT ──

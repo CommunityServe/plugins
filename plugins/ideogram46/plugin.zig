@@ -60,7 +60,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.refuse(.failed, "ideogram46: oom");
         return null;
     };
-    w.* = .{ .map = wmap };
+    w.* = wmap;
     const dit = ig.Dit.load(w, s) catch {
         out.* = Verdict.refuse(.failed, "ideogram46: transformer load failed");
         return null;
