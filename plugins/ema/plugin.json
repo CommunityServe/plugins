@@ -1,0 +1,18 @@
+{
+  "name": "ema",
+  "title": "EMA Lightning - Turkish TTS",
+  "kind": "media",
+  "version": "0.1.2",
+  "summary": "Turkish text-to-speech on /v1/audio/speech: EMA Lightning (8.6M params, f32) reads numbers, times, dates and amounts aloud in the model's one voice; 48 kHz mono 16-bit WAV, faster than real time on M-series Macs.",
+  "models": [
+    "canberkkkkkk/ema-lightning as an MLX-Serve pack (model_type ema_lightning, f32): config.json, model.safetensors and decoder.safetensors written by scripts/convert_ema_weights.py"
+  ],
+  "requires_mlx_serve": ">=26.12.3",
+  "fixture": "kit",
+  "maintainers": [
+    "myetis433"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/canberk7/ema-lightning",
+  "icon": "icon.png"
+}
