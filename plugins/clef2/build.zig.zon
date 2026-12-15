@@ -1,0 +1,8 @@
+.{
+    .name = .clef2,
+    .version = "0.1.0",
+    .fingerprint = 0xdc2c2651e8cc9235,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "plugin.json", "README.md", "NOTICE" },
+}

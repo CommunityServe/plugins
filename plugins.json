@@ -17,6 +17,19 @@
       "icon": "plugins/breeze_tts/icon.png"
     },
     {
+      "name": "clef2",
+      "title": "Cloudflare Clef-2",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "Joint decisions over text and images on the registered Qwen4 MoE trunk.",
+      "models": [
+        "Cloudflare/clef-2 (original BF16 release)"
+      ],
+      "requires_mlx_serve": "Qwen4 outside trunk hook (see README)",
+      "fixture": "kit",
+      "homepage": "https://huggingface.co/Cloudflare/clef-2"
+    },
+    {
       "name": "ergo",
       "title": "Amazon Ergo (ErgoForCausalLM)",
       "kind": "model",
