@@ -40,14 +40,12 @@ const config =
 const index = "{\"metadata\":{},\"weight_map\":{\"layers.1.engram.embed.weight\":\"" ++ shard ++ "\",\"layers.1.engram.embed.scale\":\"" ++
     shard ++ "\",\"layers.1.engram.wkv.weight\":\"" ++ shard ++ "\",\"layers.1.engram.wkv.scale\":\"" ++ shard ++ "\"}}";
 
-test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through openRawTable as mxfp8 rows billed in their shard" {
+/// The fixture checkpoint in `td`/src, converted by the script as a user runs it into `td`/dst; returns dst's path.
+fn convertFixture(td: *std.testing.TmpDir, src_bytes: []const u8) ![]u8 {
     const t = std.testing;
     const io = t.io;
-    var td = t.tmpDir(.{});
-    defer td.cleanup();
     try td.dir.createDirPath(io, "src");
-    const src_bytes = sourceBytes();
-    try td.dir.writeFile(io, .{ .sub_path = "src/" ++ shard, .data = &src_bytes });
+    try td.dir.writeFile(io, .{ .sub_path = "src/" ++ shard, .data = src_bytes });
     try td.dir.writeFile(io, .{ .sub_path = "src/config.json", .data = config });
     try td.dir.writeFile(io, .{ .sub_path = "src/model.safetensors.index.json", .data = index });
     var buf: [1024]u8 = undefined;
@@ -55,8 +53,7 @@ test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through
     const src = try std.fs.path.join(t.allocator, &.{ root, "src" });
     defer t.allocator.free(src);
     const dst = try std.fs.path.join(t.allocator, &.{ root, "dst" });
-    defer t.allocator.free(dst);
-
+    errdefer t.allocator.free(dst);
     const r = try std.process.run(t.allocator, io, .{ .argv = &.{ "python3", "-I", build_options.pack_script, src, dst } });
     defer t.allocator.free(r.stdout);
     defer t.allocator.free(r.stderr);
@@ -64,6 +61,16 @@ test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through
         std.debug.print("converter failed:\n{s}{s}\n", .{ r.stdout, r.stderr });
         return error.ConverterFailed;
     }
+    return dst;
+}
+
+test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through openRawTable as mxfp8 rows billed in their shard" {
+    const t = std.testing;
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    const src_bytes = sourceBytes();
+    const dst = try convertFixture(&td, &src_bytes);
+    defer t.allocator.free(dst);
 
     var tbl = try engram.Table.open(t.allocator, dst, 0, 1, rows, dim);
     defer tbl.close();
@@ -72,7 +79,7 @@ test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through
     try t.expect(tbl.in_shards);
     try t.expectEqual(@as(u64, rows * dim + rows * dim / 32), tbl.shardBytes());
     // Every row's codes and scales sit where the table reads them: the source's bytes.
-    const out = try td.dir.readFileAlloc(io, "dst/" ++ shard, t.allocator, .limited(1 << 20));
+    const out = try td.dir.readFileAlloc(t.io, "dst/" ++ shard, t.allocator, .limited(1 << 20));
     defer t.allocator.free(out);
     const d = src_bytes[8 + header.len ..];
     for (0..rows) |row| {
@@ -84,22 +91,30 @@ test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through
     }
 }
 
-// Bar: DeepSeek-V4.1-Flash-1214 converted (1214-MX) on a 512 GiB Mac serves on the ssd weight path. Its two fp8 Engram
-// tables (384,006,168 and 384,016,682 rows of 256 fp8 codes and 8 e8m0 scales: 202.8 GB) do not fit in memory beside
-// the pack's other 307.8 GB (the converted index's total_size, 510,517,315,928 B, less the tables), so `holdEngram`
-// leaves them on the drive and `fuse.settle`'s auto path takes ssd: no resident fusion. The same at the load's measured
-// 323.9 GB outside the file cache (job 1680's log). A pack half the tables' size beside the same weights is held.
-test "nvfp4_ds41 pack: 1214-MX on a 512 GiB Mac reads its two fp8 Engram tables from the drive, so the weight path is ssd" {
+// Bar: the weight path follows whether the Engram tables fit. A load holds its tables when `engram.residentFits` says
+// they fit beside the memory in use outside the file cache, below 7/8 of RAM (`holdEngram`); `fuse.settle` then reads
+// whether every table is held, and auto is resident only if so. A converted pack's table, opened as the load opens it:
+// at exactly the limit it is held and the path is resident; one byte past it the table stays on the drive and the path
+// is ssd. (DeepSeek-V4.1-Flash-1214: 202.8 GB of fp8 tables beside 307.8 GB of other weights on a 512 GiB Mac, past
+// the limit, so it serves on ssd.)
+test "nvfp4_ds41 pack: a converted pack's Engram table is held up to 7/8 of RAM and the weight path is resident; one byte past it the path is ssd" {
     const t = std.testing;
-    const gib: u64 = 1 << 30;
-    const ram = 512 * gib;
-    const tables: u64 = (384_006_168 + 384_016_682) * (256 + 8);
-    try t.expectEqual(@as(u64, 202_758_032_400), tables);
-    const weights: u64 = 510_517_315_928 - tables;
-    try t.expect(!engram.residentFits(weights, tables, ram, 0));
-    try t.expect(!engram.residentFits(323_900_000_000, tables, ram, 0));
-    try t.expect(engram.residentFits(weights, tables / 2, ram, 0));
-    const mode = try fuse.choose(.auto, false, false);
-    try t.expect(!mode.resident);
-    try t.expectEqualStrings("auto: the Engram tables are read from disk per lookup", mode.why);
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    const src_bytes = sourceBytes();
+    const dst = try convertFixture(&td, &src_bytes);
+    defer t.allocator.free(dst);
+    var tbl = try engram.Table.open(t.allocator, dst, 0, 1, rows, dim);
+    defer tbl.close();
+    const tables = tbl.tableBytes();
+    try t.expect(tables > 0);
+    const ram: u64 = 512 << 30;
+    const limit = ram - ram / 8;
+    for ([_]u64{ 0, 1 }) |over| {
+        const held = engram.residentFits(limit - tables + over, tables, ram, 0);
+        try t.expectEqual(over == 0, held);
+        const mode = try fuse.choose(.auto, false, held);
+        try t.expectEqual(held, mode.resident);
+        try t.expectEqualStrings(if (held) "auto: every bank and Engram table is resident" else "auto: the Engram tables are read from disk per lookup", mode.why);
+    }
 }
