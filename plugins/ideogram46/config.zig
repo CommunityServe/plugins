@@ -1,0 +1,75 @@
+//! Ideogram 4.6 dev's claims, caps and bills: MLX-free. The pack is configless at the root;
+//! `model_index.json` names `Ideogram46Pipeline`.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.media;
+
+pub const plugin = kit.sdk.Plugin{
+    .name = "ideogram46",
+    .kind = .media,
+    .claims = &model_types,
+};
+
+pub const modality: abi.Modality = .image;
+
+pub const model_types = [_][]const u8{"ideogram46"};
+
+pub const required_file = "";
+
+/// The Flux2 VAE downsamples /16 (4 down blocks of /2).
+pub const VAE_DOWNSAMPLE: u32 = 16;
+pub const MAX_PROMPT_TOKENS: u64 = 512;
+pub const max_dim = 2048;
+/// The turbo preset runs 12 steps; the pipeline ignores a requested step count.
+pub const STEPS: u32 = 12;
+
+pub fn claims(model_type: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
+    const mt = model_type.slice();
+    if (std.mem.eql(u8, mt, "ideogram46")) return .by_type;
+    if (mt.len == 0) {
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        if (dir.read(dir.ctx, abi.Str.of("model_index.json"), &buf, buf.len, &len).code == .ok and
+            std.mem.indexOf(u8, buf[0..len], "Ideogram46Pipeline") != null) return .by_marker;
+    }
+    return .no;
+}
+
+/// Text to image plus reference-conditioned edits (the pipeline's reference_images path).
+pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
+    _ = dir;
+    out.* = .{
+        .img2img = true,
+        .edit = true,
+        .edit_raw_bytes = true,
+        .guidance = false,
+        .default_guidance = 1.0,
+        .max_dim = max_dim,
+        .edit_ref_cap = 1,
+        .lora_arch = .of(""),
+    };
+}
+
+// ── bills ──
+
+/// What a text-to-image request holds above the weights: denoise latents plus the prompt features.
+const GEN_TOKEN_BYTES: u64 = 640 << 10;
+const GEN_BASE_BYTES: u64 = 1 << 30;
+
+pub fn genTransientBytes(width: u32, height: u32) u64 {
+    const latents: u64 = @as(u64, width / VAE_DOWNSAMPLE) * (height / VAE_DOWNSAMPLE);
+    return GEN_BASE_BYTES + (latents + MAX_PROMPT_TOKENS) * GEN_TOKEN_BYTES;
+}
+
+pub const GEN_TRANSIENT_BYTES: u64 = genTransientBytes(1024, 1024);
+
+pub fn billLoad() callconv(.c) u64 {
+    // fp8 transformer dequantized to bf16 (9.3B params ~ 18.6 GB) + Qwen3-VL encoder bf16 (~16 GB)
+    // + Flux2 VAE (~1 GB) + working set.
+    return 40 << 30;
+}
+
+pub fn billRequest() callconv(.c) u64 {
+    return GEN_TRANSIENT_BYTES;
+}

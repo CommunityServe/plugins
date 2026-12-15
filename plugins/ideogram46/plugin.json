@@ -1,0 +1,12 @@
+{
+  "name": "ideogram46",
+  "title": "Project - Model it serves",
+  "kind": "media",
+  "version": "0.1.0",
+  "summary": "One line: what this plugin serves.",
+  "models": [],
+  "requires_mlx_serve": ">=26.12.3",
+  "fixture": "kit",
+  "maintainers": [],
+  "license": "MIT"
+}
