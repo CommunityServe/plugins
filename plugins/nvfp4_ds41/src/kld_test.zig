@@ -560,21 +560,36 @@ pub fn expectServed(server: comp.Composition, got: comp.Composition) error{KldSe
     return error.KldServedComposition;
 }
 
-test "dsv41 kld served: a planted lever (the arm's NVFP4_DS41_HEAD8=1) fails the served composition check by name on the head field alone; a second load while one is open is refused (DSV41_KLD_PLANT)" {
-    // DSV41_KLD_PLANT = the pack dir, DSV41_KLD_SERVED_LOG = a server's log for it (`servedComposition`).
+/// A planted lever and the record fields it must move: `HEAD8=1` the head alone; `FLASH_ATTN=0` flash attention off,
+/// and its trim with it (configure turns trim off with the mode).
+const Plant = struct { lever: load.Lever, fields: []const comp.Field };
+
+fn plantOf(name: []const u8) ?Plant {
+    if (std.mem.eql(u8, name, "HEAD8")) return .{ .lever = load.Lever.of(.HEAD8, "1"), .fields = &.{.head} };
+    if (std.mem.eql(u8, name, "FLASH_ATTN")) return .{ .lever = load.Lever.of(.FLASH_ATTN, "0"), .fields = &.{ .flash, .trim } };
+    return null;
+}
+
+test "dsv41 kld served: a planted lever in the arm (NVFP4_DS41_HEAD8=1, or NVFP4_DS41_FLASH_ATTN=0) fails the served composition check by name on its own fields alone; a second load while one is open is refused (DSV41_KLD_PLANT)" {
+    // DSV41_KLD_PLANT = the pack dir, DSV41_KLD_PLANT_LEVER = HEAD8 or FLASH_ATTN, DSV41_KLD_SERVED_LOG = a server's log
+    // for the pack (`servedComposition`).
     const dir = getenv("DSV41_KLD_PLANT") orelse return error.SkipZigTest;
+    const which = getenv("DSV41_KLD_PLANT_LEVER") orelse return error.KldPlantNoLever;
+    const plant = plantOf(which) orelse return error.KldPlantUnknownLever;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const server = try servedComposition(gpa, io);
-    const ld = try load.open(io, gpa, dir, .{ .levers = &.{load.Lever.of(.HEAD8, "1")} });
+    const levers = [_]load.Lever{plant.lever};
+    const ld = try load.open(io, gpa, dir, .{ .levers = &levers });
     defer ld.close();
     const got = ld.composition();
     try testing.expectError(error.KldServedComposition, expectServed(server, got));
     const d = comp.differs(server, got);
-    try testing.expectEqual(@as(usize, 1), d.count());
-    try testing.expect(d.contains(.head) and got.head == .@"8-bit");
+    try testing.expectEqual(plant.fields.len, d.count());
+    for (plant.fields) |f| try testing.expect(d.contains(f));
     try testing.expectError(error.Dsv41SecondLiveLoad, load.open(io, gpa, dir, .{}));
 }
+
 
 // ── the real pack ──
 

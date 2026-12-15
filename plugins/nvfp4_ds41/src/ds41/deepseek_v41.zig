@@ -2666,9 +2666,11 @@ pub const InitOpts = struct {
 /// Whether `opts` is a hand-assembled load of a pack this plugin claims: `pack_dir` holds the converter's side shard
 /// (config.zig `marker_file`, which the claim requires) and no plugin load is named. Such a load skips what the
 /// plugin's parse and load decide (the hint8_trunk marker, `configureLoad`, the served options), so it would run another
-/// composition than the server's; a test or tool opens the pack through src/load.zig instead. Known limit: a caller can
-/// still fill a `LoadCtx` by hand and pass it as `load`; that takes a `PackDir` and the plugin's own parse, more work
-/// than src/load.zig and plain in review. The synthetic fixtures and the Tiny oracle packs hold no side shard.
+/// composition than the server's; a test or tool opens the pack through src/load.zig instead. Known limits, two ways
+/// past the check: a caller can fill a `LoadCtx` by hand and pass it as `load` (that takes a `PackDir` and the plugin's
+/// own parse, more work than src/load.zig and plain in review), and a caller can load a claimed pack's weights by hand
+/// with `pack_dir` null (the check has no directory to look in). The synthetic fixtures and the Tiny oracle packs hold
+/// no side shard.
 fn outsideTheLoad(opts: InitOpts) bool {
     if (opts.load != null) return false;
     const dir = opts.pack_dir orelse return false;

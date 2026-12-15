@@ -1,7 +1,11 @@
 //! The composition a load serves, as one record read from the loaded model: the trunk's int8 plan (`pf_int8.Plan.of`:
 //! its form, its level, the weights it built, how many an epilogue serves), the head the load took (`pf_int8.head8Of`),
 //! every Engram table as its reader opened it (`engram.Table.open`) and whether it is held, the routed experts' format
-//! (`dsv41.routedBank`) and the weight path's fusions (`fuse.settle`; they are on only on the resident path).
+//! (`dsv41.routedBank`) and the weight path's fusions (`fuse.settle`; they are on only on the resident path); then the
+//! prompt attention the load configured (`configureLoad`: flash attention's mode, trim and psum, process state), the
+//! f16 attention core, the activation dtype, the DSpark stages loaded and the prompt pass plan (`passSettle`).
+//! The line prints the first part as it always did and appends the rest, so a reader of the old line's prefix still
+//! matches.
 //!
 //! The served load logs `format` (src/ds41/plugin.zig `logComposition`: "nvfp4_ds41: composition: <record>"), and a
 //! test that loads a pack in-process (src/load.zig) reads the same record from its model. `fromLog` reads the record
@@ -10,6 +14,8 @@
 const std = @import("std");
 const dsv41 = @import("ds41/deepseek_v41.zig");
 const QuantMode = @import("mlx_serve").quant.params.QuantMode;
+const Dtype = @import("mlx_serve").mlx.mlx_dtype;
+const flash_attn = @import("ds41/prompt/flash_attn.zig");
 
 /// The tag the served load's line carries before the record.
 pub const tag = "nvfp4_ds41: composition: ";
@@ -69,9 +75,17 @@ pub const Composition = struct {
     expert_bits: u32,
     down_scale: bool,
     mxfp8_qmm: bool,
+    flash: flash_attn.Mode,
+    trim: bool,
+    psum: bool,
+    attn_f16: bool,
+    act: Dtype,
+    dspark_stages: usize,
+    pass_plan: bool,
+    pass_no_lead: bool,
 
     pub fn format(c: Composition, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("trunk {s} level {d}, {d} int8 weights ({d} by epilogue) | head {t} | Engram {d} tables: {d} HINT4XL, {d} MXFP4, {d} other ({d} held) | routed experts {s} bits {d} | fusions down_scale={} mxfp8_qmm={}", .{ c.trunk.name(), c.level, c.int8, c.by_epilogue, c.head, c.tables, c.hint4xl, c.mxfp4, c.other, c.held, c.experts.name(), c.expert_bits, c.down_scale, c.mxfp8_qmm });
+        try w.print("trunk {s} level {d}, {d} int8 weights ({d} by epilogue) | head {t} | Engram {d} tables: {d} HINT4XL, {d} MXFP4, {d} other ({d} held) | routed experts {s} bits {d} | fusions down_scale={} mxfp8_qmm={} | attention flash={t} trim={} psum={} attn_f16={} | act {t} | DSpark {d} stages | pass plan={} no_lead={}", .{ c.trunk.name(), c.level, c.int8, c.by_epilogue, c.head, c.tables, c.hint4xl, c.mxfp4, c.other, c.held, c.experts.name(), c.expert_bits, c.down_scale, c.mxfp8_qmm, c.flash, c.trim, c.psum, c.attn_f16, c.act, c.dspark_stages, c.pass_plan, c.pass_no_lead });
     }
 };
 
@@ -98,6 +112,14 @@ pub fn of(m: *const dsv41.Dsv41Model) Composition {
     c.expert_bits = if (ex) |q| @intCast(q.bits) else 0;
     c.down_scale = m.fuse.down_scale;
     c.mxfp8_qmm = m.fuse.mxfp8_qmm;
+    c.flash = flash_attn.ps().mode;
+    c.trim = flash_attn.ps().trim;
+    c.psum = flash_attn.ps().psum;
+    c.attn_f16 = m.attn_f16;
+    c.act = m.act;
+    c.dspark_stages = m.n_mtp;
+    c.pass_plan = m.pass_plan;
+    c.pass_no_lead = m.pass_no_lead;
     return c;
 }
 
@@ -135,6 +157,20 @@ pub fn parse(text: []const u8) ParseError!Composition {
     c.down_scale = try s.boolean();
     try s.lit(" mxfp8_qmm=");
     c.mxfp8_qmm = try s.boolean();
+    try s.lit(" | attention flash=");
+    c.flash = std.meta.stringToEnum(flash_attn.Mode, try s.until(" trim=")) orelse return error.CompositionLine;
+    c.trim = try s.boolean();
+    try s.lit(" psum=");
+    c.psum = try s.boolean();
+    try s.lit(" attn_f16=");
+    c.attn_f16 = try s.boolean();
+    try s.lit(" | act ");
+    c.act = std.meta.stringToEnum(Dtype, try s.until(" | DSpark ")) orelse return error.CompositionLine;
+    c.dspark_stages = try s.int(usize);
+    try s.lit(" stages | pass plan=");
+    c.pass_plan = try s.boolean();
+    try s.lit(" no_lead=");
+    c.pass_no_lead = try s.boolean();
     if (s.i != s.s.len) return error.CompositionLine;
     return c;
 }
@@ -217,20 +253,21 @@ const Scan = struct {
 
 const testing = std.testing;
 
-/// The line the served load of ~/models/DeepSeek-V4.1-Flash-1214-HINT8-E4-N4 logged (m2, ticket 1843's server).
-const served_1214 = "info: nvfp4_ds41: composition: trunk HINT8-RF (I8-H256-RF) level 5, 100 int8 weights (80 by epilogue) | head bf16 | Engram 2 tables: 2 HINT4XL, 0 MXFP4, 0 other (2 held) | routed experts mxfp4 bits 4 | fusions down_scale=true mxfp8_qmm=true";
+/// The line the served load of ~/models/DeepSeek-V4.1-Flash-1214-HINT8-E4-N4 logs (m2, a load-only server on this
+/// plugin build).
+const served_1214 = "info: nvfp4_ds41: composition: trunk HINT8-RF (I8-H256-RF) level 5, 100 int8 weights (80 by epilogue) | head bf16 | Engram 2 tables: 2 HINT4XL, 0 MXFP4, 0 other (2 held) | routed experts mxfp4 bits 4 | fusions down_scale=true mxfp8_qmm=true | attention flash=on trim=true psum=false attn_f16=false | act bfloat16 | DSpark 3 stages | pass plan=true no_lead=true";
 
 test "nvfp4_ds41 composition: a server's line reads back as the record it printed, field by field, and prints the same text" {
     const log_text = "info: [plugin] loading\n" ++ served_1214 ++ "\ninfo: [plugin] nvfp4_ds41 serves deepseek_v41 (40 layers)\n";
     const c = try fromLog(log_text);
-    try testing.expectEqual(Composition{ .trunk = .hint8, .level = 5, .int8 = 100, .by_epilogue = 80, .head = .bf16, .tables = 2, .hint4xl = 2, .mxfp4 = 0, .other = 0, .held = 2, .experts = .{ .bank = .mxfp4 }, .expert_bits = 4, .down_scale = true, .mxfp8_qmm = true }, c);
+    try testing.expectEqual(Composition{ .trunk = .hint8, .level = 5, .int8 = 100, .by_epilogue = 80, .head = .bf16, .tables = 2, .hint4xl = 2, .mxfp4 = 0, .other = 0, .held = 2, .experts = .{ .bank = .mxfp4 }, .expert_bits = 4, .down_scale = true, .mxfp8_qmm = true, .flash = .on, .trim = true, .psum = false, .attn_f16 = false, .act = .bfloat16, .dspark_stages = 3, .pass_plan = true, .pass_no_lead = true }, c);
     var buf: [512]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "info: " ++ tag ++ "{f}", .{c});
     try testing.expectEqualStrings(served_1214, text);
     // The other forms print and read back too.
     for ([_]Composition{
-        .{ .trunk = .exact, .level = 0, .int8 = 0, .by_epilogue = 0, .head = .@"8-bit", .tables = 2, .hint4xl = 0, .mxfp4 = 1, .other = 1, .held = 0, .experts = .streamed, .expert_bits = 0, .down_scale = false, .mxfp8_qmm = false },
-        .{ .trunk = .kit_w8a8, .level = 4, .int8 = 140, .by_epilogue = 0, .head = .bf16, .tables = 0, .hint4xl = 0, .mxfp4 = 0, .other = 0, .held = 0, .experts = .outside, .expert_bits = 0, .down_scale = false, .mxfp8_qmm = true },
+        .{ .trunk = .exact, .level = 0, .int8 = 0, .by_epilogue = 0, .head = .@"8-bit", .tables = 2, .hint4xl = 0, .mxfp4 = 1, .other = 1, .held = 0, .experts = .streamed, .expert_bits = 0, .down_scale = false, .mxfp8_qmm = false, .flash = .off, .trim = false, .psum = false, .attn_f16 = true, .act = .float32, .dspark_stages = 0, .pass_plan = false, .pass_no_lead = false },
+        .{ .trunk = .kit_w8a8, .level = 4, .int8 = 140, .by_epilogue = 0, .head = .bf16, .tables = 0, .hint4xl = 0, .mxfp4 = 0, .other = 0, .held = 0, .experts = .outside, .expert_bits = 0, .down_scale = false, .mxfp8_qmm = true, .flash = .on, .trim = false, .psum = true, .attn_f16 = false, .act = .bfloat16, .dspark_stages = 3, .pass_plan = true, .pass_no_lead = false },
     }) |want| {
         const t = try std.fmt.bufPrint(&buf, "{f}", .{want});
         try testing.expectEqual(want, try parse(t));
@@ -250,6 +287,12 @@ test "nvfp4_ds41 composition: a log with no line, two lines or a changed line is
     var d = differs(want, got);
     try testing.expectEqual(@as(usize, 1), d.count());
     try testing.expect(d.contains(.head));
+    // The gather where the server runs flash (FLASH_ATTN=0): the flash field, and trim with it.
+    var gather = want;
+    gather.flash = .off;
+    gather.trim = false;
+    d = differs(want, gather);
+    try testing.expect(d.count() == 2 and d.contains(.flash) and d.contains(.trim));
     // The hand route of 1834: level 0, the exact trunk and the requantized head.
     got.trunk = .exact;
     got.level = 0;

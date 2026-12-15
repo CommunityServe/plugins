@@ -28,6 +28,9 @@ const dsv41 = @import("ds41/deepseek_v41.zig");
 const env = @import("env.zig");
 const lev = @import("ds41/levers.zig");
 const comp = @import("composition.zig");
+const flash_attn = @import("ds41/prompt/flash_attn.zig");
+const scratch_attn = @import("ds41/prompt/scratch_attn.zig");
+const engram_decode = @import("ds41/decode/engram_decode.zig");
 const FsPackDir = @import("pack_dir.zig").FsPackDir;
 
 /// One of the plugin's options (a lever row of src/ds41/levers.zig, `PRECISION` or a stack switch `STACK_<STACK>`) at
@@ -121,12 +124,17 @@ pub const Loaded = struct {
         return comp.of(self.model());
     }
 
-    /// The plugin's unload and the parse's free, as the server does at a model's close; then the levers put back.
+    /// The plugin's unload and the parse's free, as the server does at a model's close; then the process state the
+    /// load's `configureLoad` set back at its defaults (flash attention off, the ring regions, the Engram LRU size), so
+    /// a fixture test after a real-pack test in the same process runs as it would alone; then the levers put back.
     pub fn close(self: *Loaded) void {
         const gpa = self.gpa;
         _ = mlx.mlx_synchronize(self.stream);
         owner.table.unload(self.mp);
         owner.table.free_parsed(&self.parsed);
+        flash_attn.ps().* = .{};
+        scratch_attn.ps().ring_regions = true;
+        engram_decode.ps().lru_mb = engram_decode.default_mb;
         _ = mlx.mlx_stream_free(self.stream);
         self.fs.close();
         restore(gpa, self.saved);
