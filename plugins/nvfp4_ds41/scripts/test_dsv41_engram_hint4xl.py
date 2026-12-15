@@ -12,10 +12,7 @@ import sys
 import tempfile
 import unittest
 
-try:
-    import numpy as np
-except ImportError:  # the build's mlx-free step runs the system python3; the mode and these tests need numpy
-    raise unittest.SkipTest("numpy is not installed: --engram-hint4xl and its tests need it")
+import numpy as np  # the mode and these tests need it: a python3 without numpy fails them
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "dsv41_nvfp4_pack.py")
@@ -303,6 +300,43 @@ class Pack(unittest.TestCase):
             start = __import__("random").Random(2468).randrange(3)
             want = sorted({0, 3} | set(range(start, 4, 3)))
             self.assertIn(f"{2 * len(want)} table rows ({len(want)} chunks", out.getvalue())
+
+    def test_a_failed_table_check_leaves_no_marker(self):
+        # One byte of each written chunk flipped (only when `write` is set, so the check reads what it would compare
+        # against): the check fails, and the marker never reaches DST.
+        from unittest import mock
+        real = pack._chunk_put
+
+        def flip(job, arrs, held):
+            if job[9]:
+                a = np.array(arrs[0], copy=True)
+                a.reshape(-1).view(np.uint8)[0] ^= 1
+                arrs = [a] + list(arrs[1:])
+            return real(job, arrs, held)
+
+        with tempfile.TemporaryDirectory() as td:
+            _, mx, _, _ = mx_pack(td)
+            dst = os.path.join(td, "h4")
+            with mock.patch.object(pack, "_chunk_put", flip):
+                with self.assertRaises(SystemExit):
+                    pack.run_table_mode(mx, dst, pack.FORMATS["hint4xl"], workers=1)
+            self.assertFalse(os.path.lexists(os.path.join(dst, pack.SIDE)))
+
+    def test_a_source_without_its_marker_or_with_a_partial_one_stops_by_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, mx, _, _ = mx_pack(td)
+            side, part = os.path.join(mx, pack.SIDE), os.path.join(mx, pack.SIDE_PARTIAL)
+            os.rename(side, os.path.join(td, "side"))
+            with self.assertRaises(SystemExit) as e:
+                pack.convert_engram(mx, os.path.join(td, "a"), pack.FORMATS["hint4xl"], workers=1)
+            self.assertIn(pack.SIDE, str(e.exception))
+            self.assertFalse(os.path.lexists(os.path.join(td, "a")))
+            os.rename(os.path.join(td, "side"), side)
+            shutil.copyfile(side, part)
+            with self.assertRaises(SystemExit) as e:
+                pack.convert_engram(mx, os.path.join(td, "b"), pack.FORMATS["hint4xl"], workers=1)
+            self.assertIn(pack.SIDE_PARTIAL, str(e.exception))
+            self.assertFalse(os.path.lexists(os.path.join(td, "b")))
 
     def test_a_table_that_is_not_256_wide_is_refused(self):
         with tempfile.TemporaryDirectory() as td:

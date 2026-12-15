@@ -1,13 +1,19 @@
 //! The converter (scripts/dsv41_nvfp4_pack.py) against the runner's Engram reader: a tiny checkpoint in DeepSeek's own
 //! layout (deepseek-ai/DeepSeek-V4.1-Flash-1214: an F8_E4M3 table beside an F8_E8M0 scale per 32, in one shard with
-//! its fp8 `wkv`), converted by the script as a user runs it, opens through `openRawTable` as mxfp8 rows read in place
-//! and billed in their shard. The script needs only the system python3 (stdlib), so this runs MLX-free.
+//! its fp8 `wkv`), converted by the script as a user runs it, opens through the reader's oMLX arm as mxfp8 rows read in place
+//! and billed in their shard. Below, the converter's table modes and older packs through the plugin's claim, its served parse
+//! and the reader. The base mode needs only python3's stdlib, the table modes numpy (python3 is the first on PATH); all
+//! of it runs MLX-free.
 
 const std = @import("std");
 const build_options = @import("build_options");
 const engram = @import("ds41/engram.zig");
 const fuse = @import("ds41/fuse.zig");
 const hint4xl = @import("engram_hint4xl.zig");
+const abi = @import("mlx_serve").abi.plugin;
+const plugin_config = @import("../config.zig");
+const engram_tables = @import("engram_tables.zig");
+const hint8_marker = @import("hint8_marker.zig");
 
 const shard = "model-00001-of-00001.safetensors";
 const rows = 4;
@@ -65,7 +71,7 @@ fn convertFixture(td: *std.testing.TmpDir, src_bytes: []const u8) ![]u8 {
     return dst;
 }
 
-test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through openRawTable as mxfp8 rows billed in their shard" {
+test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through the reader's oMLX arm as mxfp8 rows billed in their shard" {
     const t = std.testing;
     var td = t.tmpDir(.{});
     defer td.cleanup();
@@ -198,4 +204,248 @@ test "nvfp4_ds41 pack: a HINT4XL table the converter wrote opens and decodes as 
         try t.expectEqualSlices(u8, want[id * hint4xl.width * 4 ..][0 .. hint4xl.width * 4], std.mem.sliceAsBytes(&out));
     }
     std.debug.print("[hint4xl-fixture] {d} rows read and decoded equal the converter's decode\n", .{ids.len});
+}
+
+// ── The converter's packs through the plugin's claim, its served parse (stub = false) and the reader ──
+// DeepSeek's own checkpoint at the release's width: the iq3 fixture's config (Engram layers 1 and 14, head_dim 256),
+// edited to DeepSeek's own quantization_config, no oMLX entry and 4 rows a table; each table in a shard of its own,
+// F8_E4M3 [4, 256] beside F8_E8M0 [4, 8]. Values in +-[0.5, 2), every scale 2^0.
+const wide_rows = 4;
+const wide_dim = 256;
+const wide_layers = [_]u32{ 1, 14 };
+const own_qc = "{\"quant_method\":\"fp8\",\"activation_scheme\":\"dynamic\",\"weight_block_size\":[32,32],\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}";
+
+fn wideShardName(comptime k: usize) []const u8 {
+    return std.fmt.comptimePrint("model-{d:0>5}-of-00002.safetensors", .{k + 1});
+}
+
+fn wideHeader(comptime layer: u32, comptime wdt: []const u8, comptime sdt: []const u8) []const u8 {
+    const raw = std.fmt.comptimePrint("{{\"layers.{d}.engram.embed.weight\":{{\"dtype\":\"{s}\",\"shape\":[4,256],\"data_offsets\":[0,1024]}}," ++
+        "\"layers.{d}.engram.embed.scale\":{{\"dtype\":\"{s}\",\"shape\":[4,8],\"data_offsets\":[1024,1056]}}}}", .{ layer, wdt, layer, sdt });
+    const pad: [(8 - raw.len % 8) % 8]u8 = @splat(' ');
+    return raw ++ &pad;
+}
+
+/// Layer `layer`'s table as a shard, its dtypes `wdt` and `sdt` (the release's F8_E4M3 and F8_E8M0; 0.1.0 relabelled
+/// both U8, the same bytes).
+fn wideShard(gpa: std.mem.Allocator, comptime layer: u32, comptime wdt: []const u8, comptime sdt: []const u8) ![]u8 {
+    const h = comptime wideHeader(layer, wdt, sdt);
+    const b = try gpa.alloc(u8, 8 + h.len + 1056);
+    std.mem.writeInt(u64, b[0..8], h.len, .little);
+    @memcpy(b[8..][0..h.len], h);
+    const d = b[8 + h.len ..];
+    for (d[0..1024], 0..) |*x, i| x.* = @intCast((0x30 + (i * 7 + layer) % 16) | (if (i % 3 == 0) @as(usize, 0x80) else 0));
+    @memset(d[1024..], 127);
+    return b;
+}
+
+/// The iq3 fixture's config as DeepSeek's own checkpoint ships it (no oMLX entry), with 4 rows a table.
+fn wideConfig(gpa: std.mem.Allocator) ![]u8 {
+    var p = try std.json.parseFromSlice(std.json.Value, gpa, @embedFile("../fixtures/model-configs/deepseek_v41-iq-mlx-3.0bpw.json"), .{});
+    defer p.deinit();
+    const a = p.arena.allocator();
+    const root = &p.value.object;
+    _ = root.orderedRemove("omlx_deepseek_v41");
+    try root.put(a, "quantization_config", try std.json.parseFromSliceLeaky(std.json.Value, a, own_qc, .{}));
+    try root.getPtr("text_config").?.object.put(a, "engram_num_embeddings", try std.json.parseFromSliceLeaky(std.json.Value, a, "[4,4]", .{}));
+    return std.json.Stringify.valueAlloc(gpa, p.value, .{});
+}
+
+/// The converter run as a user runs it, `args` after the script.
+fn runConverter(args: []const []const u8) !void {
+    const t = std.testing;
+    var argv: [6][]const u8 = undefined;
+    argv[0] = "python3";
+    argv[1] = "-I";
+    argv[2] = build_options.pack_script;
+    @memcpy(argv[3..][0..args.len], args);
+    const r = try std.process.run(t.allocator, t.io, .{ .argv = argv[0 .. 3 + args.len] });
+    defer t.allocator.free(r.stdout);
+    defer t.allocator.free(r.stderr);
+    if (!r.term.success()) {
+        std.debug.print("converter failed ({s}):\n{s}{s}\n", .{ args[args.len - 1], r.stdout, r.stderr });
+        return error.ConverterFailed;
+    }
+}
+
+/// The wide checkpoint's index: each table's two names in its shard.
+fn wideIndex() []const u8 {
+    var s: []const u8 = "{\"metadata\":{},\"weight_map\":{";
+    for (wide_layers, 0..) |l, k| s = s ++ std.fmt.comptimePrint("{s}\"layers.{d}.engram.embed.weight\":\"{s}\",\"layers.{d}.engram.embed.scale\":\"{s}\"", .{ if (k == 0) "" else ",", l, wideShardName(k), l, wideShardName(k) });
+    return s ++ "}}";
+}
+
+/// The wide checkpoint in `td`/src, converted by the default mode into `td`/mx; returns `td`'s path.
+fn widePack(td: *std.testing.TmpDir, buf: []u8) ![]const u8 {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    try td.dir.createDirPath(io, "src");
+    const cfg = try wideConfig(gpa);
+    defer gpa.free(cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "src/config.json", .data = cfg });
+    inline for (wide_layers, 0..) |l, k| {
+        const s = try wideShard(gpa, l, "F8_E4M3", "F8_E8M0");
+        defer gpa.free(s);
+        try td.dir.writeFile(io, .{ .sub_path = "src/" ++ comptime wideShardName(k), .data = s });
+    }
+    try td.dir.writeFile(io, .{ .sub_path = "src/model.safetensors.index.json", .data = comptime wideIndex() });
+    const root = buf[0..try td.dir.realPath(io, buf)];
+    var pb: [2][1024]u8 = undefined;
+    try runConverter(&.{ try std.fmt.bufPrint(&pb[0], "{s}/src", .{root}), try std.fmt.bufPrint(&pb[1], "{s}/mx", .{root}) });
+    return root;
+}
+
+/// Pack `dir`'s claim and served parse, its config.json read from the pack. `ok`: the parse is expected to pass.
+fn claimAndParse(dir_path: []const u8, ok: bool) !?abi.Parsed {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var pack = try engram_tables.DirPack.open(t.io, dir_path);
+    defer pack.close();
+    const pd = pack.packDir();
+    var cb: [1024]u8 = undefined;
+    const cfg = try std.Io.Dir.cwd().readFileAlloc(t.io, try std.fmt.bufPrint(&cb, "{s}/config.json", .{dir_path}), gpa, .limited(1 << 20));
+    defer gpa.free(cfg);
+    try t.expectEqual(abi.Claim.by_marker, plugin_config.claims(.of("deepseek_v41"), .of(cfg), &pd));
+    var p: abi.Parsed = .{};
+    const v = plugin_config.parse(&pd, .of(cfg), .of(""), null, false, &p);
+    if (!ok) {
+        try t.expect(!v.isOk() and v.code == .failed and p.private == null);
+        // The refusal names what to do.
+        try t.expect(std.mem.indexOf(u8, v.why.slice(), "scripts/dsv41_nvfp4_pack.py") != null);
+        return null;
+    }
+    try t.expect(v.isOk());
+    return p;
+}
+
+test "nvfp4_ds41 pack: the converter's table modes give packs the plugin claims, its served parse takes and the reader opens: FP8-E4-N4 (--engram-hint4xl), its --engram-mxfp4 twin, and HINT8-E4-N4 over FP8-E4-N4" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var rb: [1024]u8 = undefined;
+    const root = try widePack(&td, &rb);
+    const Mode = struct { flag: []const u8, name: []const u8, hint4xl: bool };
+    for ([_]Mode{ .{ .flag = "--engram-hint4xl", .name = "h4", .hint4xl = true }, .{ .flag = "--engram-mxfp4", .name = "m4", .hint4xl = false } }) |m| {
+        var pb: [3][1024]u8 = undefined;
+        const mx = try std.fmt.bufPrint(&pb[0], "{s}/mx", .{root});
+        const dst = try std.fmt.bufPrint(&pb[1], "{s}/{s}", .{ root, m.name });
+        try runConverter(&.{ mx, dst, m.flag });
+        var p = (try claimAndParse(dst, true)).?;
+        plugin_config.freeParsed(&p);
+        for (wide_layers, 0..) |l, k| {
+            var tbl = try engram.Table.open(gpa, dst, k, l, wide_rows, wide_dim);
+            defer tbl.close();
+            try t.expectEqual(m.hint4xl, tbl.hint4xl);
+            try t.expect(tbl.in_shards and (m.hint4xl or tbl.mode == .mxfp4));
+        }
+        if (!m.hint4xl) continue;
+        // HINT8-E4-N4's shape: the hint8_trunk marker in config.json and its shard beside FP8-E4-N4's files.
+        const cp = try std.fmt.bufPrint(&pb[2], "{s}/config.json", .{m.name});
+        const cfg = try td.dir.readFileAlloc(io, cp, gpa, .limited(1 << 20));
+        defer gpa.free(cfg);
+        const marked = try hint8_marker.withMarker(gpa, cfg, 20);
+        defer gpa.free(marked);
+        try td.dir.writeFile(io, .{ .sub_path = cp, .data = marked });
+        var hb: [2048]u8 = undefined;
+        var sb: [4096]u8 = undefined;
+        const sp = try std.fmt.bufPrint(&pb[2], "{s}/" ++ hint8_marker.file, .{m.name});
+        try td.dir.createDirPath(io, std.fs.path.dirname(sp).?);
+        try td.dir.writeFile(io, .{ .sub_path = sp, .data = hint8_marker.shardBytes(&sb, try hint8_marker.headerJson(&hb, hint8_marker.format, hint8_marker.sites_joined, "20", hint8_marker.convert)) });
+        var q = (try claimAndParse(dst, true)).?;
+        defer plugin_config.freeParsed(&q);
+        try t.expect(plugin_config.of(&q).dsv41_hint8_trunk);
+    }
+}
+
+test "nvfp4_ds41 pack: a 0.1.0 conversion of DeepSeek's own checkpoint (its tables relabelled U8, no oMLX entry, the marker) is claimed and refused by the served parse; the reader refuses its geometry" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var rb: [1024]u8 = undefined;
+    const root = try widePack(&td, &rb);
+    // 0.1.0 linked DeepSeek's config.json and relabelled the tables' dtypes U8 in the shard headers.
+    const cfg = try td.dir.readFileAlloc(io, "src/config.json", gpa, .limited(1 << 20));
+    defer gpa.free(cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "mx/config.json", .data = cfg });
+    inline for (wide_layers, 0..) |l, k| {
+        const s = try wideShard(gpa, l, "U8", "U8");
+        defer gpa.free(s);
+        try td.dir.deleteFile(io, "mx/" ++ comptime wideShardName(k));
+        try td.dir.writeFile(io, .{ .sub_path = "mx/" ++ comptime wideShardName(k), .data = s });
+    }
+    var pb: [1024]u8 = undefined;
+    const mx = try std.fmt.bufPrint(&pb, "{s}/mx", .{root});
+    try t.expect((try claimAndParse(mx, false)) == null);
+    try t.expectError(error.EngramTableGeometry, engram.Table.open(gpa, mx, 0, wide_layers[0], wide_rows, wide_dim));
+}
+
+test "nvfp4_ds41 pack: a table under a name this build does not read (layers.1.engram.embed.hint5 only) is claimed and refused by the served parse; the reader finds no table" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    var rb: [1024]u8 = undefined;
+    const root = try widePack(&td, &rb);
+    const cfg = try td.dir.readFileAlloc(io, "src/config.json", gpa, .limited(1 << 20));
+    defer gpa.free(cfg);
+    try td.dir.writeFile(io, .{ .sub_path = "mx/config.json", .data = cfg });
+    // The index names layer 1's table only as `.hint5`, in the shard that holds it.
+    const raw = try td.dir.readFileAlloc(io, "mx/model.safetensors.index.json", gpa, .limited(1 << 20));
+    defer gpa.free(raw);
+    const p = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer p.deinit();
+    const wm = &p.value.object.getPtr("weight_map").?.object;
+    _ = wm.orderedRemove("layers.1.engram.embed.weight");
+    _ = wm.orderedRemove("layers.1.engram.embed.scale");
+    try wm.put(p.arena.allocator(), "layers.1.engram.embed.hint5", .{ .string = comptime wideShardName(0) });
+    const idx = try std.json.Stringify.valueAlloc(gpa, p.value, .{});
+    defer gpa.free(idx);
+    try td.dir.writeFile(io, .{ .sub_path = "mx/model.safetensors.index.json", .data = idx });
+    var pb: [1024]u8 = undefined;
+    const mx = try std.fmt.bufPrint(&pb, "{s}/mx", .{root});
+    try t.expect((try claimAndParse(mx, false)) == null);
+    try t.expectError(error.EngramTableMissing, engram.Table.open(gpa, mx, 0, 1, wide_rows, wide_dim));
+}
+
+// Real packs, read-only (the gate sets DSV41_CLAIM_PACKS to its packs, separated by colons; skipped without it): the
+// plugin's claim, its stub parse and its served parse, MLX-free, read through engram_tables.DirPack (config.json, the
+// index and the Engram table shards' headers). No model load.
+test "nvfp4_ds41 pack: real packs (DSV41_CLAIM_PACKS): each is claimed by its marker and both parses take it" {
+    const t = std.testing;
+    const list = std.mem.span(std.c.getenv("DSV41_CLAIM_PACKS") orelse return error.SkipZigTest);
+    var it = std.mem.splitScalar(u8, list, ':');
+    var n: usize = 0;
+    while (it.next()) |dir| {
+        var pack = try engram_tables.DirPack.open(t.io, dir);
+        defer pack.close();
+        const pd = pack.packDir();
+        var cb: [1024]u8 = undefined;
+        const cfg = try std.Io.Dir.cwd().readFileAlloc(t.io, try std.fmt.bufPrint(&cb, "{s}/config.json", .{dir}), t.allocator, .limited(4 << 20));
+        defer t.allocator.free(cfg);
+        const c = plugin_config.claims(.of("deepseek_v41"), .of(cfg), &pd);
+        var ok: [2]bool = .{ false, false };
+        var stored = false;
+        for ([_]bool{ true, false }, 0..) |stub, i| {
+            var p: abi.Parsed = .{};
+            const v = plugin_config.parse(&pd, .of(cfg), .of(""), null, stub, &p);
+            ok[i] = v.isOk();
+            if (!v.isOk()) {
+                std.debug.print("[claim-probe] {s}: parse (stub {}) refused: {s}\n", .{ dir, stub, v.why.slice() });
+                continue;
+            }
+            if (!stub) stored = plugin_config.of(&p).dsv41_hint8_trunk;
+            plugin_config.freeParsed(&p);
+        }
+        std.debug.print("[claim-probe] {s}: claim {t}, stub parse {s}, served parse {s}, hint8 trunk {}\n", .{ dir, c, if (ok[0]) "ok" else "REFUSED", if (ok[1]) "ok" else "REFUSED", stored });
+        try t.expectEqual(abi.Claim.by_marker, c);
+        try t.expect(ok[0] and ok[1]);
+        n += 1;
+    }
+    try t.expect(n > 0);
 }

@@ -15,6 +15,11 @@ const edir = @import("prompt/engram_direct.zig");
 /// read on a pool; a prompt grid's rows and the rounds' bonus rows go into it.
 const edec = @import("decode/engram_decode.zig");
 const hint4xl = @import("../engram_hint4xl.zig");
+/// Which table a pack holds for each layer, and how its rows read: the one owner (`resolve`), MLX-free.
+const engram_tables = @import("../engram_tables.zig");
+comptime {
+    if (!std.mem.eql(u8, engram_tables.text_prefix, weights_load.dsv41_text_prefix)) @compileError("engram_tables.text_prefix is not weights.load.dsv41_text_prefix");
+}
 const log = @import("mlx_serve").log;
 const gguf_claim = @import("mlx_serve").quant.gguf.claim;
 const gguf_root = @import("mlx_serve").quant.gguf.root;
@@ -267,7 +272,7 @@ pub const Table = struct {
     b_off: u64 = 0,
     /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
     in_shards: bool = false,
-    /// HINT4XL rows (`openHint4xlTable`): one 148-byte record a row, decoded on the host (`engram_hint4xl.zig`); the
+    /// HINT4XL rows (`engram_tables.resolve`): one 148-byte record a row, decoded on the host (`engram_hint4xl.zig`); the
     /// table's `mode` is `.gguf`, raw records no MLX quantized op reads.
     hint4xl: bool = false,
     /// A prompt grid's rows read whole and past the page cache (`readDirect`); else span by span through it.
@@ -438,8 +443,9 @@ pub const Table = struct {
         return self.rows * (self.w_stride + self.s_stride * @as(u64, if (self.mode == .affine) 2 else 1));
     }
 
-    /// Layer `layer`'s table in `dir`; `index` is its position among the
-    /// config's Engram layers.
+    /// Layer `layer`'s table in `dir_path`; `index` is its position among the config's Engram layers. A GGUF set's
+    /// table first; else `engram_tables.resolve`, the one owner of what a pack's tables are, over the pack folder (the
+    /// served parse asks it the same), and its file opened at the geometry it returns.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
         if (comptime @import("builtin").os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -447,79 +453,37 @@ pub const Table = struct {
         const a = arena.allocator();
         const io = std.Io.Threaded.global_single_threaded.io();
         if (try openGgufTable(a, io, dir_path, index, layer, rows, head_dim)) |t| return t;
-        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-        defer dir.close(io);
-        if (dir.readFileAlloc(io, "engram/engram-manifest.json", a, .limited(16 << 20))) |raw| {
-            const Layer = struct { layer_id: u32, file: []const u8, rows: u64, record_bytes: u32, quant: struct { bits: u32, group_size: u32, mode: []const u8, head_dim: u32 } };
-            const M = struct { layers: []const Layer };
-            const man = std.json.parseFromSliceLeaky(M, a, raw, .{ .ignore_unknown_fields = true }) catch return error.EngramManifest;
-            for (man.layers) |ly| {
-                if (ly.layer_id != layer) continue;
-                const rec: u32 = head_dim + head_dim / 32;
-                if (ly.rows != rows or ly.record_bytes != rec or ly.quant.bits != 8 or ly.quant.group_size != 32 or
-                    !std.mem.eql(u8, ly.quant.mode, "mxfp8") or ly.quant.head_dim != head_dim) return error.EngramManifest;
-                if (std.mem.indexOfAny(u8, ly.file, "/\\") != null) return error.EngramManifest;
-                const path = try std.fmt.allocPrint(a, "engram/{s}", .{ly.file});
-                const fd = try openAt(a, dir_path, path);
-                errdefer crt.close(fd);
-                if (fileSize(fd) != rows * rec) return error.EngramTableSize;
-                return mxfp8Records(fd, rows, head_dim, 0);
-            }
-            return error.EngramManifest;
-        } else |_| {}
-        if (try openRawTable(a, dir, dir_path, layer, rows, head_dim)) |t| return t;
-        if (try openHint4xlTable(a, io, dir, dir_path, layer, rows, head_dim)) |t| return t;
-        if (try openMxfp4Table(a, io, dir, dir_path, layer, rows, head_dim)) |t| return t;
-        // An MLX pack: the three tensors in one shard named by the index.
-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return error.EngramTableMissing;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return error.EngramTableMissing;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return error.EngramTableMissing;
-        if (wm != .object) return error.EngramTableMissing;
-        var names: [3][]const u8 = undefined;
-        var file: ?[]const u8 = null;
-        for ([_][]const u8{ "weight", "scales", "biases" }, 0..) |part, i| {
-            names[i] = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.{s}", .{ layer, part });
-            if (wm.object.get(names[i]) == null) names[i] = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, names[i] });
-            const f = wm.object.get(names[i]) orelse return error.EngramTableMissing;
-            if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
-            if (file) |prev| if (!std.mem.eql(u8, prev, f.string)) return error.EngramTableSplit;
-            file = f.string;
-        }
-        const fd = try openAt(a, dir_path, file.?);
-        errdefer crt.close(fd);
-        var hl: [8]u8 = undefined;
-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-        const hlen = std.mem.readInt(u64, &hl, .little);
-        if (hlen > 16 << 20) return error.EngramTableHeader;
-        const hbuf = try a.alloc(u8, @intCast(hlen));
-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-        if (hdr != .object) return error.EngramTableHeader;
-        const size = fileSize(fd);
-        var regions: [3]qwen4_ple.HeaderRegion = undefined;
-        for (names, 0..) |name, i| {
-            regions[i] = qwen4_ple.headerRegion(hdr.object, name, if (i == 0) "U32" else "BF16", if (i == 0) 4 else 2, @intCast(size), @intCast(8 + hlen), .matrix) catch return error.EngramTableHeader;
-            if (regions[i].rows != rows) return error.EngramTableSize;
-        }
-        const wcols = regions[0].cols;
-        const scols = regions[1].cols;
-        if (regions[2].cols != scols or scols == 0 or head_dim % scols != 0 or (wcols * 32) % head_dim != 0) return error.EngramTableGeometry;
-        const base = 8 + hlen;
+        var pack = try engram_tables.DirPack.open(io, dir_path);
+        defer pack.close();
+        const pd = pack.packDir();
+        const spec = try engram_tables.resolve(a, &pd, layer, rows, head_dim);
+        return ofGeometry(try openAt(a, dir_path, spec.file), rows, head_dim, spec.geo);
+    }
+
+    /// The table of `rows` rows of `head_dim` whose file is `fd`, at geometry `g`. HINT4XL rows are raw records no MLX
+    /// quantized op reads (`mode` `.gguf`).
+    fn ofGeometry(fd: c_int, rows: u64, head_dim: u32, g: engram_tables.Geometry) Table {
         return .{
             .fd = fd,
             .rows = rows,
             .head_dim = head_dim,
-            .mode = .affine,
-            .bits = @intCast(wcols * 32 / head_dim),
-            .group_size = @intCast(head_dim / scols),
-            .w_off = base + regions[0].start,
-            .w_stride = wcols * 4,
-            .wlen = @intCast(wcols * 4),
-            .s_off = base + regions[1].start,
-            .s_stride = scols * 2,
-            .slen = @intCast(scols * 2),
-            .b_off = base + regions[2].start,
-            .in_shards = true,
+            .mode = switch (g.fmt) {
+                .mxfp8 => .mxfp8,
+                .mxfp4 => .mxfp4,
+                .affine => .affine,
+                .hint4xl => .gguf,
+            },
+            .bits = g.bits,
+            .group_size = g.group_size,
+            .w_off = g.w_off,
+            .w_stride = g.w_stride,
+            .wlen = g.wlen,
+            .s_off = g.s_off,
+            .s_stride = g.s_stride,
+            .slen = g.slen,
+            .b_off = g.b_off,
+            .in_shards = g.in_shards,
+            .hint4xl = g.hint4xl,
         };
     }
 
@@ -571,117 +535,7 @@ pub const Table = struct {
     /// named apart from the method `records`, the plugin's.
     /// `rows` mxfp8 records from `base`: `head_dim` e4m3 codes, then one e8m0 scale per 32.
     fn mxfp8Records(fd: c_int, rows: u64, head_dim: u32, base: u64) Table {
-        const rec: u64 = head_dim + head_dim / 32;
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base, .w_stride = rec, .wlen = head_dim, .s_off = base + head_dim, .s_stride = rec, .slen = head_dim / 32 };
-    }
-
-    /// oMLX's lossless layout: `omlx_deepseek_v41.engram_tables` names the
-    /// release's own shard, its table e4m3 with one e8m0 scale per 32 (mxfp8).
-    fn openRawTable(a: std.mem.Allocator, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const raw = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch return null;
-        const Spec = struct { weight_file: []const u8, weight_key: []const u8, scale_file: ?[]const u8 = null, scale_key: ?[]const u8 = null, bits: ?u32 = null };
-        const cfg = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return null;
-        const fmt = (if (cfg == .object) cfg.object.get("omlx_deepseek_v41") else null) orelse return null;
-        const tables = (if (fmt == .object) fmt.object.get("engram_tables") else null) orelse return null;
-        if (tables != .object) return null;
-        const name = try std.fmt.allocPrint(a, "{s}layers.{d}.engram.embed", .{ weights_load.dsv41_text_prefix, layer });
-        const v = tables.object.get(name) orelse return null;
-        const spec = std.json.parseFromValueLeaky(Spec, a, v, .{ .ignore_unknown_fields = true }) catch return error.EngramTableHeader;
-        if (spec.bits != null) return null; // a requantized table rides the index arm
-        const scale_key = spec.scale_key orelse return error.EngramTableHeader;
-        if (spec.scale_file) |sf| if (!std.mem.eql(u8, sf, spec.weight_file)) return error.EngramTableSplit;
-        if (std.mem.indexOf(u8, spec.weight_file, "..") != null or std.fs.path.isAbsolute(spec.weight_file)) return error.EngramTableMissing;
-        const fd = try openAt(a, dir_path, spec.weight_file);
-        errdefer crt.close(fd);
-        var hl: [8]u8 = undefined;
-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-        const hlen = std.mem.readInt(u64, &hl, .little);
-        if (hlen > 16 << 20) return error.EngramTableHeader;
-        const hbuf = try a.alloc(u8, @intCast(hlen));
-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-        if (hdr != .object) return error.EngramTableHeader;
-        const size: usize = @intCast(fileSize(fd));
-        const base = 8 + hlen;
-        const w = qwen4_ple.headerRegion(hdr.object, spec.weight_key, "F8_E4M3", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
-        const s = qwen4_ple.headerRegion(hdr.object, scale_key, "F8_E8M0", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
-        if (w.rows != rows or s.rows != rows) return error.EngramTableSize;
-        if (w.cols != head_dim or s.cols * 32 != head_dim) return error.EngramTableGeometry;
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base + w.start, .w_stride = head_dim, .wlen = head_dim, .s_off = base + s.start, .s_stride = s.cols, .slen = s.cols, .in_shards = billedShard(a, io, dir, spec.weight_file) };
-    }
-
-    /// NVIDIA's mxfp4 table (`layers.<l>.engram.embed.weight` U8 e2m1 pairs [rows, head_dim/2] beside `.scale`, one
-    /// e8m0 per 32, F8_E8M0 or relabelled U8, in the same shard): MLX's mxfp4 at group 32, read as stored. Null
-    /// where the index names no `.scale` beside the table.
-    fn openMxfp4Table(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return null;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return null;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return null;
-        if (wm != .object) return null;
-        var names: [2][]const u8 = undefined;
-        var file: ?[]const u8 = null;
-        for ([_][]const u8{ "weight", "scale" }, 0..) |part, i| {
-            names[i] = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.{s}", .{ layer, part });
-            if (wm.object.get(names[i]) == null) names[i] = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, names[i] });
-            const f = wm.object.get(names[i]) orelse return null;
-            if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
-            if (file) |prev| if (!std.mem.eql(u8, prev, f.string)) return error.EngramTableSplit;
-            file = f.string;
-        }
-        const fd = try openAt(a, dir_path, file.?);
-        errdefer crt.close(fd);
-        var hl: [8]u8 = undefined;
-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-        const hlen = std.mem.readInt(u64, &hl, .little);
-        if (hlen > 16 << 20) return error.EngramTableHeader;
-        const hbuf = try a.alloc(u8, @intCast(hlen));
-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-        if (hdr != .object) return error.EngramTableHeader;
-        const size: usize = @intCast(fileSize(fd));
-        const base: usize = @intCast(8 + hlen);
-        const w = qwen4_ple.headerRegion(hdr.object, names[0], "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
-        const s = qwen4_ple.headerRegion(hdr.object, names[1], "F8_E8M0", 1, size, base, .matrix) catch
-            qwen4_ple.headerRegion(hdr.object, names[1], "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
-        if (w.rows != rows or s.rows != rows) return error.EngramTableSize;
-        if (w.cols * 2 != head_dim or s.cols * 32 != head_dim) return error.EngramTableGeometry;
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp4, .bits = 4, .group_size = 32, .w_off = base + w.start, .w_stride = w.cols, .wlen = @intCast(w.cols), .s_off = base + s.start, .s_stride = s.cols, .slen = @intCast(s.cols), .in_shards = true };
-    }
-
-    /// A HINT4XL table (`dsv41_nvfp4_pack.py --engram-hint4xl`: `layers.<l>.engram.embed.hint4xl` U8
-    /// [rows, 148], L4G16M8-B256F rows, `engram_hint4xl.zig`), read as stored. Null where the index names none.
-    fn openHint4xlTable(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return null;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return null;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return null;
-        if (wm != .object) return null;
-        var name = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.hint4xl", .{layer});
-        if (wm.object.get(name) == null) name = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, name });
-        const f = wm.object.get(name) orelse return null;
-        if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
-        if (head_dim != hint4xl.width) return error.EngramTableGeometry;
-        const fd = try openAt(a, dir_path, f.string);
-        errdefer crt.close(fd);
-        var hl: [8]u8 = undefined;
-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-        const hlen = std.mem.readInt(u64, &hl, .little);
-        if (hlen > 16 << 20) return error.EngramTableHeader;
-        const hbuf = try a.alloc(u8, @intCast(hlen));
-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-        if (hdr != .object) return error.EngramTableHeader;
-        hint4xl.checkMeta(hdr.object.get("__metadata__")) catch |err| {
-            log.err("deepseek_v41: Engram layer {d}'s HINT4XL table in {s} is refused: {t}\n", .{ layer, f.string, err });
-            return err;
-        };
-        const size: usize = @intCast(fileSize(fd));
-        const base: usize = @intCast(8 + hlen);
-        const w = qwen4_ple.headerRegion(hdr.object, name, "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
-        if (w.rows != rows) return error.EngramTableSize;
-        if (w.cols != hint4xl.row_bytes) return error.EngramTableGeometry;
-        const rb: u64 = hint4xl.row_bytes;
-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .gguf, .bits = 4, .group_size = 16, .w_off = base + w.start, .w_stride = rb, .wlen = hint4xl.row_bytes, .s_off = 0, .s_stride = 0, .slen = 0, .in_shards = true, .hint4xl = true };
+        return ofGeometry(fd, rows, head_dim, engram_tables.mxfp8Records(head_dim, base));
     }
 
     /// `n` HINT4XL rows of `raw` decoded on the host (the decode pool's threads): f32 `[n, 256]`, each value a bf16.
@@ -691,18 +545,6 @@ pub const Table = struct {
         const job: hint4xl.Rows = .{ .src = raw.w[0 .. n * hint4xl.row_bytes], .dst = out, .n = n };
         edec.parallel(&job, job.chunks(), hint4xl.Rows.decodeChunk);
         return mlx.mlx_array_new_data(out.ptr, &[_]c_int{ @intCast(n), @intCast(hint4xl.width) }, 2, .float32);
-    }
-
-    /// Whether the preflight bills `file` (`preflight.modelDiskBytes`): a shard the index names, or with no index a
-    /// top-level one.
-    fn billedShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) bool {
-        const top = std.mem.indexOfScalar(u8, file, '/') == null;
-        const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return top;
-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return top;
-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return top;
-        if (wm != .object) return top;
-        for (wm.object.values()) |v| if (v == .string and std.mem.eql(u8, v.string, file)) return true;
-        return false;
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
@@ -1367,7 +1209,7 @@ test "dsv41 engram: a dead token (an image span's) makes every n-gram across it 
     try testing.expectEqualSlices(u32, want[0..48], got[0..48]);
 }
 
-/// NVIDIA's mxfp4 table layout (`openMxfp4Table`) at 4 rows of 256: e2m1 pairs [4, 128] then e8m0 scales [4, 8],
+/// NVIDIA's mxfp4 table layout (`engram_tables.resolve`) at 4 rows of 256: e2m1 pairs [4, 128] then e8m0 scales [4, 8],
 /// the codes 16-byte aligned in the file.
 pub fn writeMxfp4SlotFixture(io: std.Io, dir: std.Io.Dir) !void {
     const n = "layers.1.engram.embed.";

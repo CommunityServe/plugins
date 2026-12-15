@@ -11,32 +11,23 @@
 
 const std = @import("std");
 const tnx = @import("turbonax");
+/// The row's facts a pack states and the reader checks (width, record size, format, table checksum, `checkMeta`) live
+/// with the table reader, `engram_tables.zig`, which needs no TurboNAX; this file re-exports them beside the decode.
+const tables = @import("engram_tables.zig");
 
-pub const width: usize = 256;
+pub const width = tables.hint4xl_width;
 pub const groups: usize = width / 16;
-pub const row_bytes: usize = width / 2 + groups + 4;
+pub const row_bytes = tables.hint4xl_row_bytes;
 pub const lut = &tnx.hint4l.moe.HINT4_LUT_G16_M8;
 /// sha256 of the table's bytes (TurboNAX tools/quantize/hint_spec.py LUT_TABLE_SHA256, g16-m8-v1).
-pub const lut_sha256 = "5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc";
+pub const lut_sha256 = tables.hint4xl_lut_sha256;
 
 /// The format and table a pack states for its rows (the shard's `__metadata__`, dsv41_nvfp4_pack.py H4XL_META).
-pub const format = "L4G16M8-B256F";
+pub const format = tables.hint4xl_format;
 
 /// A table shard's metadata checked against what `decodeRow` and the GPU decode read: this format, this table (by
 /// its sha256) and no rotation. Each mismatch refused by name; a shard that states none is refused too.
-pub fn checkMeta(meta: ?std.json.Value) !void {
-    const m = meta orelse return error.EngramHint4xlMetaMissing;
-    if (m != .object) return error.EngramHint4xlMetaMissing;
-    const want = [_]struct { []const u8, []const u8, anyerror }{
-        .{ "engram_embed_format", format, error.EngramHint4xlFormat },
-        .{ "engram_embed_lut_sha256", lut_sha256, error.EngramHint4xlLut },
-        .{ "engram_embed_rotation", "none", error.EngramHint4xlRotation },
-    };
-    for (want) |w| {
-        const v = m.object.get(w[0]) orelse return error.EngramHint4xlMetaMissing;
-        if (v != .string or !std.mem.eql(u8, v.string, w[1])) return w[2];
-    }
-}
+pub const checkMeta = tables.checkMeta;
 
 /// The GPU's decode of the same rows, for the Engram kernels' `#if H4XL` loads (decode/engram_kv.zig): TurboNAX's
 /// Metal table and its G16-M8 group decode (`decode_hint4_g16_m8_f32_16`), then the row's scale and one bf16

@@ -7,9 +7,10 @@
 //!     DSV41_HINT8_PACK=<source pack dir> DSV41_HINT8_PACK_OUT=<new pack dir> zig-out/bin/gpu-test
 //!
 //! The new pack: every entry of the source but config.json cloned (APFS clonefile: no data is copied, so the pack
-//! costs the side shard alone, about 2.57 GB for the 1214 release), `hint8/trunk.safetensors`, then config.json with
-//! the marker added as its last member (the pack is whole only once config.json is written). A source that already
-//! stores the trunk, an existing output, or a load whose level-5 plan builds nothing is refused by name.
+//! costs the side shard alone, about 2.57 GB for the 1214 release), `hint8/trunk.safetensors` on disk and read back byte for
+//! byte against the load's table (`verifyShard`), then config.json with the marker added as its last member, on disk (the
+//! pack is whole only once config.json is written). A source that already stores the trunk, an existing output, or a
+//! load whose level-5 plan builds nothing is refused by name.
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const device = @import("mlx_serve").mlx_device;
@@ -19,6 +20,10 @@ const pfint8 = @import("ds41/prompt/pf_int8.zig");
 const marker = @import("hint8_marker.zig");
 const lev = @import("ds41/levers.zig");
 const kld = @import("kld_test.zig");
+const tables = @import("engram_tables.zig");
+const abi = @import("mlx_serve").abi.plugin;
+const resident = @import("mlx_serve").weights.resident;
+const weights_load = @import("mlx_serve").weights.load;
 
 const A = mlx.mlx_array;
 
@@ -122,13 +127,107 @@ pub fn writePack(gpa: std.mem.Allocator, io: std.Io, src: []const u8, out: []con
         }
         cloned += 1;
     }
+    // The commit order: the shard on disk, read back and held to the load's table (`verifyShard`), then config.json
+    // with the marker on disk, then the folder. Only config.json makes the pack claimable as HINT8; a failed check
+    // leaves none.
     try writeShard(gpa, io, m, out);
+    const shard = try std.fmt.allocPrint(gpa, "{s}/" ++ marker.file, .{out});
+    defer gpa.free(shard);
+    try fsyncPath(gpa, shard);
+    try verifyShard(gpa, io, m, out);
     const marked = try marker.withMarker(gpa, cfg_text, @intCast(m.trunk8.plan.layers));
     defer gpa.free(marked);
     var od = try std.Io.Dir.openDirAbsolute(io, out, .{});
     defer od.close(io);
     try od.writeFile(io, .{ .sub_path = "config.json", .data = marked });
+    const cfg_path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{out});
+    defer gpa.free(cfg_path);
+    try fsyncPath(gpa, cfg_path);
+    try fsyncPath(gpa, out);
     std.debug.print("[dsv41-hint8-pack] {s}: {d} entries of {s} cloned, " ++ marker.file ++ " ({d} " ++ marker.format ++ " weights over {d} wide layers, {d} bytes), config.json marked\n", .{ out, cloned, src, m.trunk8.count(), m.trunk8.plan.layers, m.trunk8.bytes() });
+}
+
+/// `writeShard`'s shard under `out_dir` read back, the pack's own check before config.json makes it whole: its header,
+/// read as the parse reads a pack's (`engram_tables.DirPack`), held to the marker's facts (`hint8_marker.checkShard`);
+/// its tensors, loaded, each the byte-for-byte codes and scales of `m`'s level-5 table (what the load builds), as many
+/// and no other. A refusal is named with the load's own errors (`pf_int8.Stored.Error`) or the marker's.
+pub fn verifyShard(gpa: std.mem.Allocator, io: std.Io, m: *const dsv41.Dsv41Model, out_dir: []const u8) !void {
+    const t = &m.trunk8;
+    {
+        var pack = try tables.DirPack.open(io, out_dir);
+        defer pack.close();
+        const pd = pack.packDir();
+        const buf = try gpa.alloc(u8, 4 << 20);
+        defer gpa.free(buf);
+        var len: usize = 0;
+        if (!pd.safetensors_header(pd.ctx, abi.Str.of(marker.file), buf.ptr, buf.len, &len).isOk()) {
+            std.debug.print("[dsv41-hint8-pack] REFUSED: {s}/" ++ marker.file ++ " has no readable header\n", .{out_dir});
+            return error.Hint8ShardHeader;
+        }
+        marker.checkShard(buf[0..len], @intCast(t.plan.layers)) catch |e| {
+            std.debug.print("[dsv41-hint8-pack] REFUSED: {s}/" ++ marker.file ++ "'s header is not the marker's: {t}\n", .{ out_dir, e });
+            return e;
+        };
+    }
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}/" ++ marker.file, .{out_dir}, 0);
+    defer gpa.free(path);
+    var stored = resident.Weights.init(gpa);
+    defer stored.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    weights_load.loadSafetensorsFile(gpa, &stored, path.ptr, cpu, .{ .nocache = true }) catch |e| {
+        std.debug.print("[dsv41-hint8-pack] REFUSED: {s} does not load: {t}\n", .{ path, e });
+        return error.Dsv41Hint8StoredOpen;
+    };
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var kb: [96]u8 = undefined;
+    var want: usize = 0;
+    for (t.w, 0..) |w, i| if (w) |x| {
+        const h = x.hint8;
+        const parts = [_]struct { []const u8, A, mlx.mlx_dtype }{ .{ "weight", h.q, .int8 }, .{ "scales", h.s, .uint32 } };
+        for (parts) |p| {
+            const k = try marker.key(&kb, i / pfint8.N_SLOTS, i % pfint8.N_SLOTS, p[0]);
+            const got = stored.map.get(k) orelse {
+                std.debug.print("[dsv41-hint8-pack] REFUSED: {s} is missing\n", .{k});
+                return error.Dsv41Hint8StoredTensor;
+            };
+            if (mlx.mlx_array_dtype(got) != mlx.mlx_array_dtype(p[1])) {
+                std.debug.print("[dsv41-hint8-pack] REFUSED: {s} is not the table's dtype\n", .{k});
+                return error.Dsv41Hint8StoredTensor;
+            }
+            if (!try sameBits(&sc, p[1], got, p[2])) {
+                std.debug.print("[dsv41-hint8-pack] REFUSED: {s}'s bytes are not the load's\n", .{k});
+                return error.Dsv41Hint8StoredNotThisConvert;
+            }
+            want += 1;
+        }
+    };
+    if (stored.map.count() != want) {
+        std.debug.print("[dsv41-hint8-pack] REFUSED: {s} holds {d} tensors, the table {d}\n", .{ path, stored.map.count(), want });
+        return error.Dsv41Hint8StoredTensor;
+    }
+}
+
+/// Whether `a` and `b` hold the same shape and bits (each viewed as `as`).
+fn sameBits(sc: *dsv41.Scope, a: A, b: A, as: mlx.mlx_dtype) !bool {
+    if (!std.mem.eql(c_int, mlx.getShape(a), mlx.getShape(b))) return false;
+    var o = mlx.mlx_array_new();
+    const eq = try sc.res(mlx.mlx_array_equal(&o, try sc.view(a, as), try sc.view(b, as), false, sc.s), &o);
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return same;
+}
+
+/// `path` (a file or a folder) on disk.
+fn fsyncPath(gpa: std.mem.Allocator, path: []const u8) !void {
+    const z = try gpa.dupeSentinel(u8, path, 0);
+    defer gpa.free(z);
+    const fd = std.c.open(z, .{ .ACCMODE = .RDONLY });
+    if (fd < 0) return error.Hint8PackSave;
+    defer _ = std.c.close(fd);
+    if (std.c.fsync(fd) != 0) return error.Hint8PackSave;
 }
 
 fn getenv(name: [*:0]const u8) ?[]const u8 {

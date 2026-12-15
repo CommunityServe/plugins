@@ -15,10 +15,7 @@ import unittest
 from fractions import Fraction
 from unittest import mock
 
-try:
-    import numpy as np
-except ImportError:  # the build's mlx-free step runs the system python3; the mode and these tests need numpy
-    raise unittest.SkipTest("numpy is not installed: --engram-mxfp4 and its tests need it")
+import numpy as np  # the mode and these tests need it: a python3 without numpy fails them
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "dsv41_nvfp4_pack.py")
@@ -303,6 +300,26 @@ class Pack(unittest.TestCase):
             r = mxfp4_cli(mx, dst, "--check")
             self.assertNotEqual(r.returncode, 0)
             self.assertTrue("differ" in r.stderr or "the rule gives" in r.stderr, r.stderr)
+
+    def test_a_failed_table_check_leaves_no_marker(self):
+        # One byte of each written chunk flipped (only when `write` is set, so the check reads what it would compare
+        # against): the check fails, and the marker never reaches DST.
+        real = pack._chunk_put
+
+        def flip(job, arrs, held):
+            if job[9]:
+                a = np.array(arrs[0], copy=True)
+                a.reshape(-1).view(np.uint8)[0] ^= 1
+                arrs = [a] + list(arrs[1:])
+            return real(job, arrs, held)
+
+        with tempfile.TemporaryDirectory() as td:
+            _, mx, _, _ = mx_pack(td)
+            dst = os.path.join(td, "mx4")
+            with mock.patch.object(pack, "_chunk_put", flip):
+                with self.assertRaises(SystemExit):
+                    pack.run_table_mode(mx, dst, pack.FORMATS["mxfp4"], workers=1)
+            self.assertFalse(os.path.lexists(os.path.join(dst, pack.SIDE)))
 
     def test_refusals_by_name(self):
         with tempfile.TemporaryDirectory() as td:

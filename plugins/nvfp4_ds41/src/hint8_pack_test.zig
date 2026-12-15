@@ -233,3 +233,23 @@ test "dsv41 hint8 pack: the parse refuses by name a written shard whose form, si
         try testing.expectEqual(live, pfint8.live.load(.monotonic));
     }
 }
+
+test "dsv41 hint8 pack: the writer's own check reads its shard back before config.json: the first weight's codes zeroed are refused by name, the true shard passes" {
+    if (skip()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const src = try source(gpa);
+    defer src.deinit();
+    for ([_]bool{ true, false }) |planted| {
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        var pb: [1024]u8 = undefined;
+        const dir = try pathOf(&td, &pb);
+        if (planted) {
+            try pack.writeShardPlanted(gpa, testing.io, src.m, dir, .{ .zero_first = true });
+            try testing.expectError(error.Dsv41Hint8StoredNotThisConvert, pack.verifyShard(gpa, testing.io, src.m, dir));
+        } else {
+            try pack.writeShard(gpa, testing.io, src.m, dir);
+            try pack.verifyShard(gpa, testing.io, src.m, dir);
+        }
+    }
+}

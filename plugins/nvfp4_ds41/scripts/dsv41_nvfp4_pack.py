@@ -22,7 +22,7 @@ F8_E8M0 `.scale` per 32: the rule above) and fp8 Engram tables: `layers.<l>.engr
 [rows, head_dim] beside `.scale` F8_E8M0 [rows, head_dim/32], both in one shard. Those tables keep their dtypes, and
 config.json is written (not linked): the source's plus `omlx_deepseek_v41.engram_tables`, one entry a table, keyed
 `language_model.layers.<l>.engram.embed` (the runner's `weights.load.dsv41_text_prefix`), naming the shard as both
-`weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
+`weight_file` and `scale_file`. The runner reads that entry first (`src/engram_tables.zig` `resolve`, its oMLX arm): mxfp8 records read
 in place, billed in their shard. NVIDIA's pack converts exactly as before.
 
 Each shard is an APFS clone of the source's (`cp -c`: no data copied) whose header is rewritten in place at the same
@@ -82,14 +82,15 @@ nearest e2m1 magnitude, ties to even, keeping its sign bit. An all-zero group ta
 smallest (2^-127) holds at it (the values round toward zero); one past its largest (2^127), an fp8 NaN code or a NaN
 scale stops the conversion by name. DST is new: every other entry of MX_DIR is an APFS clone (or the same link), the two
 table shards are written whole (their other tensors copied byte for byte), the index keeps its names with the new
-total_size, and config.json (written last) is MX_DIR's without `omlx_deepseek_v41`, so the runner opens the tables
-as NVIDIA's (`engram.zig` `openMxfp4Table`). Reads and writes go in pieces of at most `MAX_IO` (1 GiB). The check
+total_size, and config.json is MX_DIR's without `omlx_deepseek_v41`, so the runner opens the tables
+as NVIDIA's (`src/engram_tables.zig` `resolve`, its MXFP4 arm). Reads and writes go in pieces of at most `MAX_IO` (1 GiB). The check
 proves every other entry against MX_DIR, every table byte against a second quantization of its rows, and a sample of
-rows against the per-value rule.
+rows against the per-value rule. MX_DIR must hold its marker (its own check passed); DST gets a clone of it last, only
+after DST's check has passed, so a DST whose conversion or check failed is never served.
 
 `--engram-hint4xl` (numpy; LOSSY) is the same with HINT4XL rows in place of MXFP4: one tensor a table,
 `layers.<l>.engram.embed.hint4xl` U8 [rows, 148], L4G16M8-B256F with no rotation (the row format of qwen4_hint8's
-n-gram table at 256 values; the runner reads it with `engram.zig` `openHint4xlTable` and decodes it with
+n-gram table at 256 values; the runner reads it through `src/engram_tables.zig` `resolve` and decodes it with
 `src/engram_hint4xl.zig`): 128 bytes of 4-bit codes (even values in the low nibble), one byte a 16-group naming its
 row of TurboNAX's 256-row table g16-m8-v1, an f32 scale; value = bf16_rne(s x TABLE[row][code]). The rows are
 quantized by TurboNAX's RTN (563e843, vendored below): nearest level, the best table row per group, the least-squares
@@ -128,7 +129,7 @@ EXPERT_RE = __import__("re").compile(r"^(layers\.\d+\.ffn\.experts\.\d+\.w[123])
 BLOCK = 32
 # DeepSeek's own fp8 Engram table: `.weight` F8_E4M3 [rows, head_dim] and `.scale` F8_E8M0 [rows, head_dim/32].
 ENGRAM_RE = __import__("re").compile(r"^layers\.(\d+)\.engram\.embed\.(weight|scale)$")
-# The runner's text prefix (`weights.load.dsv41_text_prefix`): `openRawTable` keys a table's entry with it.
+# The runner's text prefix (`weights.load.dsv41_text_prefix`): `engram_tables.resolve` keys a table's entry with it.
 TEXT_PREFIX = "language_model."
 DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1, "I8": 1, "U32": 4, "F32": 4, "BF16": 2, "F16": 2, "I32": 4, "I64": 8}
 
@@ -184,7 +185,7 @@ def engram_tables(h, name):
 
 def engram_config(cfg, tables):
     """config.json for DeepSeek's own pack: `cfg` plus `omlx_deepseek_v41.engram_tables`, one entry a table in
-    `tables` ({layer: shard}), in the form `openRawTable` reads."""
+    `tables` ({layer: shard}), in the form `engram_tables.resolve` reads."""
     if "omlx_deepseek_v41" in cfg:
         raise SystemExit("config.json: already has omlx_deepseek_v41; this converter writes it")
     entries = {}
@@ -304,7 +305,7 @@ def plan_shard(h, mx=False, nv=False, own=False):
             new[k] = v
             continue
         if own and ENGRAM_RE.match(k):
-            # DeepSeek's fp8 Engram table: read as stored (`openRawTable` wants F8_E4M3 and F8_E8M0).
+            # DeepSeek's fp8 Engram table: read as stored (`engram_tables.resolve` wants F8_E4M3 and F8_E8M0).
             new[k] = v
             continue
         if v["dtype"] in ("F8_E4M3", "F8_E8M0"):
@@ -563,6 +564,23 @@ def fsync_path(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def publish(dst, side_src=None):
+    """The marker last, in every mode, once that mode's check has passed: `side_src` (a table mode: the source pack's
+    marker) cloned in as SIDE_PARTIAL; every regular file of DST on disk, then SIDE_PARTIAL; SIDE_PARTIAL renamed SIDE;
+    the folder on disk. DST is a pack nvfp4_ds41 claims only from the rename on."""
+    part = os.path.join(dst, SIDE_PARTIAL)
+    if side_src is not None:
+        subprocess.run(["cp", "-c", side_src, part], check=True)
+    for e in sorted(os.listdir(dst)):
+        p = os.path.join(dst, e)
+        if e != SIDE_PARTIAL and os.path.isfile(p) and not os.path.islink(p):
+            fsync_path(p)
+    fsync_path(part)
+    os.replace(part, os.path.join(dst, SIDE))
+    fsync_path(dst)
+    print(f"{SIDE}: in place (the check passed): {dst} is a pack nvfp4_ds41 claims", flush=True)
 
 
 def convert(src, dst, mx=False, nv=False, own=False, across=False):
@@ -1225,6 +1243,8 @@ def _run_gpu(jobs, ahead=8):
 def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO):
     chunk_rows = chunk_rows or fmt.chunk_rows
     tables = own_tables(mx)
+    if not os.path.isfile(os.path.join(mx, SIDE)) or os.path.lexists(os.path.join(mx, SIDE_PARTIAL)):
+        raise SystemExit(f"{mx}: no {SIDE}, or a {SIDE_PARTIAL} beside it: not a pack whose check passed. Convert it again")
     if os.path.lexists(dst):
         raise SystemExit(f"{dst}: exists; {fmt.flag} writes a new pack folder")
     idx = json.load(open(os.path.join(mx, "model.safetensors.index.json")))
@@ -1236,9 +1256,9 @@ def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO)
         n, h = read_header(os.path.join(mx, shard))
         plans[shard] = (n, h, wk, sk) + table_shard_plan(h, layer, wk, sk, fmt)
     os.makedirs(dst)
-    # Every other entry: an APFS clone, or the same link.
+    # Every other entry: an APFS clone, or the same link. The marker comes last, after the check (`run_table_mode`).
     for e in sorted(os.listdir(mx)):
-        if e.startswith(".") or e in shards or e in ("config.json", "model.safetensors.index.json"):
+        if e.startswith(".") or e in shards or e in ("config.json", "model.safetensors.index.json", SIDE, SIDE_PARTIAL):
             continue
         sp, dp = os.path.join(mx, e), os.path.join(dst, e)
         if os.path.islink(sp):
@@ -1283,7 +1303,7 @@ def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO)
     with open(os.path.join(dst, "config.json"), "w") as f:
         json.dump(table_config(mx), f, indent=2)
         f.write("\n")
-    print(f"config.json: written last, without omlx_deepseek_v41 (the tables open as {fmt.label})", flush=True)
+    print(f"config.json: written, without omlx_deepseek_v41 (the tables open as {fmt.label})", flush=True)
 
 
 def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, sample=1024, recheck_every=None):
@@ -1301,8 +1321,9 @@ def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, s
     didx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
     if didx["weight_map"] != table_weight_map(sidx["weight_map"], tables, fmt):
         raise SystemExit("the index's weight_map is not the source's with the tables' names replaced")
-    ea = sorted(e for e in os.listdir(mx) if not e.startswith("."))
-    eb = sorted(e for e in os.listdir(dst) if not e.startswith("."))
+    # The marker is not compared: a new DST has none until `publish`, and a finished one holds MX_DIR's.
+    ea = sorted(e for e in os.listdir(mx) if not e.startswith(".") and e not in (SIDE, SIDE_PARTIAL))
+    eb = sorted(e for e in os.listdir(dst) if not e.startswith(".") and e not in (SIDE, SIDE_PARTIAL))
     if ea != eb:
         raise SystemExit(f"entries differ: only new {sorted(set(eb) - set(ea))}, only source {sorted(set(ea) - set(eb))}")
 
@@ -1422,6 +1443,13 @@ def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, s
     every = "every table row" if len(jobs) == n_jobs else f"{rows_checked} table rows ({len(jobs)} chunks: each table's first and last, every {recheck_every}th)"
     print(f"check: {every} equals a second quantization of its fp8 row ({held} groups held at 2^-127); "
           f"{n_clone} entries cloned, {n_link} links kept; config.json and the index right")
+
+
+def run_table_mode(mx, dst, fmt, workers=WORKERS):
+    """A table mode as the CLI runs it: convert, check, then the marker (MX_DIR's) placed last by `publish`."""
+    convert_engram(mx, dst, fmt, workers=workers)
+    check_engram(mx, dst, fmt, workers=workers)
+    publish(dst, side_src=os.path.join(mx, SIDE))
 
 
 def convert_engram_mxfp4(mx, dst, **kw):
@@ -1615,7 +1643,10 @@ def main(argv):
                 raise SystemExit("--gpu rounds HINT4XL rows; --engram-mxfp4 has no GPU path")
             print(f"HINT4XL rows rounded on the GPU: TurboNAX {gpu[0]}/formats/gpu_lut.py sha256 {use_gpu(gpu[0])}", flush=True)
         if "--check" not in flags:
-            convert_engram(args[0], args[1], table_modes[0])
+            run_table_mode(args[0], args[1], table_modes[0])
+            return
+        if not os.path.isfile(os.path.join(args[1], SIDE)):
+            raise SystemExit(f"{args[1]}: no {SIDE}: its conversion did not finish or its check failed. Convert again")
         check_engram(args[0], args[1], table_modes[0])
         return
     if gpu:
@@ -1633,14 +1664,7 @@ def main(argv):
         return
     convert(args[0], args[1], mx, nv, own, "--copy-across-volumes" in flags)
     check(args[0], args[1], mx, nv, own, SIDE_PARTIAL)
-    # On disk before the marker takes its name: what the check read, then the name, then the folder entry.
-    for e in (SIDE_PARTIAL, "model.safetensors.index.json", "config.json", EXPERT_SIDE):
-        p = os.path.join(args[1], e)
-        if os.path.isfile(p) and not os.path.islink(p):
-            fsync_path(p)
-    os.replace(os.path.join(args[1], SIDE_PARTIAL), os.path.join(args[1], SIDE))
-    fsync_path(args[1])
-    print(f"{SIDE}: in place (the check passed): {args[1]} is a pack nvfp4_ds41 claims")
+    publish(args[1])
 
 
 if __name__ == "__main__":

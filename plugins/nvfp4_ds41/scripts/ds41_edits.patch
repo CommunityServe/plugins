@@ -24,7 +24,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +[rows, head_dim] beside `.scale` F8_E8M0 [rows, head_dim/32], both in one shard. Those tables keep their dtypes, and
 +config.json is written (not linked): the source's plus `omlx_deepseek_v41.engram_tables`, one entry a table, keyed
 +`language_model.layers.<l>.engram.embed` (the runner's `weights.load.dsv41_text_prefix`), naming the shard as both
-+`weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
++`weight_file` and `scale_file`. The runner reads that entry first (`src/engram_tables.zig` `resolve`, its oMLX arm): mxfp8 records read
 +in place, billed in their shard. NVIDIA's pack converts exactly as before.
 +
 +Each shard is an APFS clone of the source's (`cp -c`: no data copied) whose header is rewritten in place at the same
@@ -43,7 +43,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  The converter also writes DSpark's draft vocabulary, this directory's dsv41_draft_vocab.txt, as DST/draft-vocab.txt
  (the plugin reads it from the pack; dsv41_draft_vocab.py builds it from a corpus, not from the checkpoint).
  
-@@ -47,6 +64,45 @@
+@@ -47,6 +64,46 @@
  and `input_scale` leave it and the e8m0 scales join it, so its size is what the load holds. The check then
  dequantizes every expert both ways and requires every value equal, and compares every other tensor of those shards
  byte for byte.
@@ -65,14 +65,15 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +smallest (2^-127) holds at it (the values round toward zero); one past its largest (2^127), an fp8 NaN code or a NaN
 +scale stops the conversion by name. DST is new: every other entry of MX_DIR is an APFS clone (or the same link), the two
 +table shards are written whole (their other tensors copied byte for byte), the index keeps its names with the new
-+total_size, and config.json (written last) is MX_DIR's without `omlx_deepseek_v41`, so the runner opens the tables
-+as NVIDIA's (`engram.zig` `openMxfp4Table`). Reads and writes go in pieces of at most `MAX_IO` (1 GiB). The check
++total_size, and config.json is MX_DIR's without `omlx_deepseek_v41`, so the runner opens the tables
++as NVIDIA's (`src/engram_tables.zig` `resolve`, its MXFP4 arm). Reads and writes go in pieces of at most `MAX_IO` (1 GiB). The check
 +proves every other entry against MX_DIR, every table byte against a second quantization of its rows, and a sample of
-+rows against the per-value rule.
++rows against the per-value rule. MX_DIR must hold its marker (its own check passed); DST gets a clone of it last, only
++after DST's check has passed, so a DST whose conversion or check failed is never served.
 +
 +`--engram-hint4xl` (numpy; LOSSY) is the same with HINT4XL rows in place of MXFP4: one tensor a table,
 +`layers.<l>.engram.embed.hint4xl` U8 [rows, 148], L4G16M8-B256F with no rotation (the row format of qwen4_hint8's
-+n-gram table at 256 values; the runner reads it with `engram.zig` `openHint4xlTable` and decodes it with
++n-gram table at 256 values; the runner reads it through `src/engram_tables.zig` `resolve` and decodes it with
 +`src/engram_hint4xl.zig`): 128 bytes of 4-bit codes (even values in the low nibble), one byte a 16-group naming its
 +row of TurboNAX's 256-row table g16-m8-v1, an f32 scale; value = bf16_rne(s x TABLE[row][code]). The rows are
 +quantized by TurboNAX's RTN (563e843, vendored below): nearest level, the best table row per group, the least-squares
@@ -89,7 +90,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  """
  
  import json
-@@ -58,6 +114,9 @@
+@@ -58,6 +115,9 @@
  import sys
  
  SIDE = "model-mxfp8-scales.safetensors"
@@ -99,18 +100,18 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  # DSpark's draft vocabulary: the shipped list beside this script, written into the pack under the name the plugin reads.
  DRAFT_VOCAB_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsv41_draft_vocab.txt")
  DRAFT_VOCAB = "draft-vocab.txt"
-@@ -67,6 +126,10 @@
+@@ -67,6 +127,10 @@
  GLOBAL_NAMES = {"w1": "gate_proj.expert_scale", "w3": "up_proj.expert_scale", "w2": "expert_scale"}
  EXPERT_RE = __import__("re").compile(r"^(layers\.\d+\.ffn\.experts\.\d+\.w[123])\.(weight|weight_scale|weight_scale_2|input_scale)$")
  BLOCK = 32
 +# DeepSeek's own fp8 Engram table: `.weight` F8_E4M3 [rows, head_dim] and `.scale` F8_E8M0 [rows, head_dim/32].
 +ENGRAM_RE = __import__("re").compile(r"^layers\.(\d+)\.engram\.embed\.(weight|scale)$")
-+# The runner's text prefix (`weights.load.dsv41_text_prefix`): `openRawTable` keys a table's entry with it.
++# The runner's text prefix (`weights.load.dsv41_text_prefix`): `engram_tables.resolve` keys a table's entry with it.
 +TEXT_PREFIX = "language_model."
  DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1, "I8": 1, "U32": 4, "F32": 4, "BF16": 2, "F16": 2, "I32": 4, "I64": 8}
  
  
-@@ -90,9 +153,84 @@
+@@ -90,9 +154,84 @@
      return m.group(1) if m and m.group(1) + ".weight_scale_2" in t else None
  
  
@@ -146,7 +147,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +
 +def engram_config(cfg, tables):
 +    """config.json for DeepSeek's own pack: `cfg` plus `omlx_deepseek_v41.engram_tables`, one entry a table in
-+    `tables` ({layer: shard}), in the form `openRawTable` reads."""
++    `tables` ({layer: shard}), in the form `engram_tables.resolve` reads."""
 +    if "omlx_deepseek_v41" in cfg:
 +        raise SystemExit("config.json: already has omlx_deepseek_v41; this converter writes it")
 +    entries = {}
@@ -197,18 +198,18 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      meta = h.get("__metadata__")
      t = {k: v for k, v in h.items() if k != "__metadata__"}
      new = {}
-@@ -165,6 +303,10 @@
+@@ -165,6 +304,10 @@
              changed = True
              new[k] = v
              continue
 +        if own and ENGRAM_RE.match(k):
-+            # DeepSeek's fp8 Engram table: read as stored (`openRawTable` wants F8_E4M3 and F8_E8M0).
++            # DeepSeek's fp8 Engram table: read as stored (`engram_tables.resolve` wants F8_E4M3 and F8_E8M0).
 +            new[k] = v
 +            continue
          if v["dtype"] in ("F8_E4M3", "F8_E8M0"):
              # NVFP4 expert scales, Engram scales: the same bytes as U8.
              v["dtype"] = "U8"
-@@ -212,6 +354,38 @@
+@@ -212,6 +355,38 @@
          os.close(fd)
  
  
@@ -247,7 +248,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  E2M1_ZERO = (0, 8)
  
  
-@@ -356,13 +530,67 @@
+@@ -356,13 +531,84 @@
      return out
  
  
@@ -288,6 +289,23 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +        os.close(fd)
 +
 +
++def publish(dst, side_src=None):
++    """The marker last, in every mode, once that mode's check has passed: `side_src` (a table mode: the source pack's
++    marker) cloned in as SIDE_PARTIAL; every regular file of DST on disk, then SIDE_PARTIAL; SIDE_PARTIAL renamed SIDE;
++    the folder on disk. DST is a pack nvfp4_ds41 claims only from the rename on."""
++    part = os.path.join(dst, SIDE_PARTIAL)
++    if side_src is not None:
++        subprocess.run(["cp", "-c", side_src, part], check=True)
++    for e in sorted(os.listdir(dst)):
++        p = os.path.join(dst, e)
++        if e != SIDE_PARTIAL and os.path.isfile(p) and not os.path.islink(p):
++            fsync_path(p)
++    fsync_path(part)
++    os.replace(part, os.path.join(dst, SIDE))
++    fsync_path(dst)
++    print(f"{SIDE}: in place (the check passed): {dst} is a pack nvfp4_ds41 claims", flush=True)
++
++
 +def convert(src, dst, mx=False, nv=False, own=False, across=False):
 +    # DST replaces its own entries (each shard name is removed, then cloned or linked from SRC): DST at SRC, or inside
 +    # it, would delete the source's shards.
@@ -317,7 +335,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      weight_map = {}
      side_tensors = []  # (key, bytes, shape)
      found = {}  # (layer, proj) -> {expert: global}, with `nv`
-@@ -371,7 +599,7 @@
+@@ -371,7 +617,7 @@
          sp = os.path.join(src, name)
          dp = os.path.join(dst, name)
          n, h = read_header(sp)
@@ -326,7 +344,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
          if os.path.lexists(dp):
              os.remove(dp)
          for base, out, inn, bk in side:
-@@ -412,8 +640,8 @@
+@@ -412,8 +658,8 @@
      for k, data, shape in side_tensors:
          weight_map[k] = SIDE
          total += len(data)
@@ -337,7 +355,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      if nv:
          globals_ = global_tensors(found)
          write_side(os.path.join(dst, EXPERT_SIDE), globals_, "BF16")
-@@ -430,15 +658,780 @@
+@@ -430,15 +676,790 @@
          os.remove(dv)
      shutil.copyfile(DRAFT_VOCAB_SRC, dv)
      print(f"{DRAFT_VOCAB}: DSpark's draft vocabulary, {len(open(dv).read().split())} ids", flush=True)
@@ -909,6 +927,8 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO):
 +    chunk_rows = chunk_rows or fmt.chunk_rows
 +    tables = own_tables(mx)
++    if not os.path.isfile(os.path.join(mx, SIDE)) or os.path.lexists(os.path.join(mx, SIDE_PARTIAL)):
++        raise SystemExit(f"{mx}: no {SIDE}, or a {SIDE_PARTIAL} beside it: not a pack whose check passed. Convert it again")
 +    if os.path.lexists(dst):
 +        raise SystemExit(f"{dst}: exists; {fmt.flag} writes a new pack folder")
 +    idx = json.load(open(os.path.join(mx, "model.safetensors.index.json")))
@@ -920,9 +940,9 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +        n, h = read_header(os.path.join(mx, shard))
 +        plans[shard] = (n, h, wk, sk) + table_shard_plan(h, layer, wk, sk, fmt)
 +    os.makedirs(dst)
-+    # Every other entry: an APFS clone, or the same link.
++    # Every other entry: an APFS clone, or the same link. The marker comes last, after the check (`run_table_mode`).
 +    for e in sorted(os.listdir(mx)):
-+        if e.startswith(".") or e in shards or e in ("config.json", "model.safetensors.index.json"):
++        if e.startswith(".") or e in shards or e in ("config.json", "model.safetensors.index.json", SIDE, SIDE_PARTIAL):
 +            continue
 +        sp, dp = os.path.join(mx, e), os.path.join(dst, e)
 +        if os.path.islink(sp):
@@ -967,7 +987,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +    with open(os.path.join(dst, "config.json"), "w") as f:
 +        json.dump(table_config(mx), f, indent=2)
 +        f.write("\n")
-+    print(f"config.json: written last, without omlx_deepseek_v41 (the tables open as {fmt.label})", flush=True)
++    print(f"config.json: written, without omlx_deepseek_v41 (the tables open as {fmt.label})", flush=True)
 +
 +
 +def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, sample=1024, recheck_every=None):
@@ -985,8 +1005,9 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +    didx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
 +    if didx["weight_map"] != table_weight_map(sidx["weight_map"], tables, fmt):
 +        raise SystemExit("the index's weight_map is not the source's with the tables' names replaced")
-+    ea = sorted(e for e in os.listdir(mx) if not e.startswith("."))
-+    eb = sorted(e for e in os.listdir(dst) if not e.startswith("."))
++    # The marker is not compared: a new DST has none until `publish`, and a finished one holds MX_DIR's.
++    ea = sorted(e for e in os.listdir(mx) if not e.startswith(".") and e not in (SIDE, SIDE_PARTIAL))
++    eb = sorted(e for e in os.listdir(dst) if not e.startswith(".") and e not in (SIDE, SIDE_PARTIAL))
 +    if ea != eb:
 +        raise SystemExit(f"entries differ: only new {sorted(set(eb) - set(ea))}, only source {sorted(set(ea) - set(eb))}")
 +
@@ -1108,6 +1129,13 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +          f"{n_clone} entries cloned, {n_link} links kept; config.json and the index right")
 +
 +
++def run_table_mode(mx, dst, fmt, workers=WORKERS):
++    """A table mode as the CLI runs it: convert, check, then the marker (MX_DIR's) placed last by `publish`."""
++    convert_engram(mx, dst, fmt, workers=workers)
++    check_engram(mx, dst, fmt, workers=workers)
++    publish(dst, side_src=os.path.join(mx, SIDE))
++
++
 +def convert_engram_mxfp4(mx, dst, **kw):
 +    return convert_engram(mx, dst, FORMATS["mxfp4"], **kw)
 +
@@ -1119,7 +1147,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  def mx_same(job):
      """Every value of one expert: NVIDIA's e2m1 x e4m3 x global against the mxfp4 e2m1 x 2^(scale - 127)."""
      import numpy as np
-@@ -458,16 +1451,31 @@
+@@ -458,16 +1479,31 @@
      return base, f"{bad} values differ" if bad else None
  
  
@@ -1153,7 +1181,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      if nv:
          gn, gh = read_header(os.path.join(dst, EXPERT_SIDE))
      for name in sorted(set(sidx["weight_map"].values())):
-@@ -527,12 +1535,12 @@
+@@ -527,12 +1563,12 @@
              if k.endswith(".scale") and ".engram.embed." not in k and k[:-6] + ".weight" in oh:
                  base = k[:-6]
                  if oh[base + ".weight"]["dtype"] == "F8_E4M3":
@@ -1169,7 +1197,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
                      gc = -(-inn // BLOCK)
                      if sh[base + ".scales"]["shape"] != [out, inn // BLOCK] or len(rows) != out * gc:
                          raise SystemExit(f"{base}.scales: shape")
-@@ -541,24 +1549,27 @@
+@@ -541,24 +1577,27 @@
                              raise SystemExit(f"{base}.scales: row {r} is not its block's scale")
                      n_fp8 += 1
                  else:
@@ -1207,7 +1235,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
                  raise SystemExit(f"{k}: bytes differ")
      if mx_jobs:
          from multiprocessing import Pool
-@@ -582,16 +1593,55 @@
+@@ -582,16 +1621,51 @@
      print(f"check: {DRAFT_VOCAB} present, {'the shipped list' if same else 'not the shipped list (a rebuilt one?)'}")
      print(f"check: {n_fp8} fp8 grids expanded exactly, {n_fp4} fp4 scales renamed, {n_relabel} tensors relabelled, "
            f"{len(mx_jobs)} NVFP4 experts equal as mxfp4 value for value, offsets all kept")
@@ -1237,7 +1265,10 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +                raise SystemExit("--gpu rounds HINT4XL rows; --engram-mxfp4 has no GPU path")
 +            print(f"HINT4XL rows rounded on the GPU: TurboNAX {gpu[0]}/formats/gpu_lut.py sha256 {use_gpu(gpu[0])}", flush=True)
 +        if "--check" not in flags:
-+            convert_engram(args[0], args[1], table_modes[0])
++            run_table_mode(args[0], args[1], table_modes[0])
++            return
++        if not os.path.isfile(os.path.join(args[1], SIDE)):
++            raise SystemExit(f"{args[1]}: no {SIDE}: its conversion did not finish or its check failed. Convert again")
 +        check_engram(args[0], args[1], table_modes[0])
 +        return
 +    if gpu:
@@ -1258,14 +1289,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +        return
 +    convert(args[0], args[1], mx, nv, own, "--copy-across-volumes" in flags)
 +    check(args[0], args[1], mx, nv, own, SIDE_PARTIAL)
-+    # On disk before the marker takes its name: what the check read, then the name, then the folder entry.
-+    for e in (SIDE_PARTIAL, "model.safetensors.index.json", "config.json", EXPERT_SIDE):
-+        p = os.path.join(args[1], e)
-+        if os.path.isfile(p) and not os.path.islink(p):
-+            fsync_path(p)
-+    os.replace(os.path.join(args[1], SIDE_PARTIAL), os.path.join(args[1], SIDE))
-+    fsync_path(args[1])
-+    print(f"{SIDE}: in place (the check passed): {args[1]} is a pack nvfp4_ds41 claims")
++    publish(args[1])
 +
 +
 +if __name__ == "__main__":
@@ -2553,72 +2577,191 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 diff -ruN a/src/ds41/engram.zig b/src/ds41/engram.zig
 --- a/src/ds41/engram.zig	2026-12-15 15:01:51
 +++ b/src/ds41/engram.zig	2026-12-15 15:01:51
-@@ -14,6 +14,8 @@
+@@ -14,6 +14,13 @@
  /// the Engram LRU a decode read takes its rows from, its misses
  /// read on a pool; a prompt grid's rows and the rounds' bonus rows go into it.
  const edec = @import("decode/engram_decode.zig");
 +const hint4xl = @import("../engram_hint4xl.zig");
++/// Which table a pack holds for each layer, and how its rows read: the one owner (`resolve`), MLX-free.
++const engram_tables = @import("../engram_tables.zig");
++comptime {
++    if (!std.mem.eql(u8, engram_tables.text_prefix, weights_load.dsv41_text_prefix)) @compileError("engram_tables.text_prefix is not weights.load.dsv41_text_prefix");
++}
 +const log = @import("mlx_serve").log;
  const gguf_claim = @import("mlx_serve").quant.gguf.claim;
  const gguf_root = @import("mlx_serve").quant.gguf.root;
  const ds41_gguf = @import("mlx_serve").quant.gguf.deepseek41;
-@@ -265,6 +267,9 @@
+@@ -265,6 +272,9 @@
      b_off: u64 = 0,
      /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
      in_shards: bool = false,
-+    /// HINT4XL rows (`openHint4xlTable`): one 148-byte record a row, decoded on the host (`engram_hint4xl.zig`); the
++    /// HINT4XL rows (`engram_tables.resolve`): one 148-byte record a row, decoded on the host (`engram_hint4xl.zig`); the
 +    /// table's `mode` is `.gguf`, raw records no MLX quantized op reads.
 +    hint4xl: bool = false,
      /// A prompt grid's rows read whole and past the page cache (`readDirect`); else span by span through it.
      direct: bool = false,
      /// The codes' own descriptor, which reads past the page cache (`openCodes`); -1: none.
-@@ -463,6 +468,7 @@
-             return error.EngramManifest;
-         } else |_| {}
-         if (try openRawTable(a, dir, dir_path, layer, rows, head_dim)) |t| return t;
-+        if (try openHint4xlTable(a, io, dir, dir_path, layer, rows, head_dim)) |t| return t;
-         if (try openMxfp4Table(a, io, dir, dir_path, layer, rows, head_dim)) |t| return t;
-         // An MLX pack: the three tensors in one shard named by the index.
-         const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return error.EngramTableMissing;
-@@ -643,6 +649,50 @@
-         return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp4, .bits = 4, .group_size = 32, .w_off = base + w.start, .w_stride = w.cols, .wlen = @intCast(w.cols), .s_off = base + s.start, .s_stride = s.cols, .slen = @intCast(s.cols), .in_shards = true };
+@@ -433,8 +443,9 @@
+         return self.rows * (self.w_stride + self.s_stride * @as(u64, if (self.mode == .affine) 2 else 1));
      }
  
-+    /// A HINT4XL table (`dsv41_nvfp4_pack.py --engram-hint4xl`: `layers.<l>.engram.embed.hint4xl` U8
-+    /// [rows, 148], L4G16M8-B256F rows, `engram_hint4xl.zig`), read as stored. Null where the index names none.
-+    fn openHint4xlTable(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
-+        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return null;
-+        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return null;
-+        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return null;
-+        if (wm != .object) return null;
-+        var name = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.hint4xl", .{layer});
-+        if (wm.object.get(name) == null) name = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, name });
-+        const f = wm.object.get(name) orelse return null;
-+        if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
-+        if (head_dim != hint4xl.width) return error.EngramTableGeometry;
-+        const fd = try openAt(a, dir_path, f.string);
-+        errdefer crt.close(fd);
-+        var hl: [8]u8 = undefined;
-+        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
-+        const hlen = std.mem.readInt(u64, &hl, .little);
-+        if (hlen > 16 << 20) return error.EngramTableHeader;
-+        const hbuf = try a.alloc(u8, @intCast(hlen));
-+        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
-+        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
-+        if (hdr != .object) return error.EngramTableHeader;
-+        hint4xl.checkMeta(hdr.object.get("__metadata__")) catch |err| {
-+            log.err("deepseek_v41: Engram layer {d}'s HINT4XL table in {s} is refused: {t}\n", .{ layer, f.string, err });
-+            return err;
-+        };
-+        const size: usize = @intCast(fileSize(fd));
-+        const base: usize = @intCast(8 + hlen);
-+        const w = qwen4_ple.headerRegion(hdr.object, name, "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
-+        if (w.rows != rows) return error.EngramTableSize;
-+        if (w.cols != hint4xl.row_bytes) return error.EngramTableGeometry;
-+        const rb: u64 = hint4xl.row_bytes;
-+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .gguf, .bits = 4, .group_size = 16, .w_off = base + w.start, .w_stride = rb, .wlen = hint4xl.row_bytes, .s_off = 0, .s_stride = 0, .slen = 0, .in_shards = true, .hint4xl = true };
+-    /// Layer `layer`'s table in `dir`; `index` is its position among the
+-    /// config's Engram layers.
++    /// Layer `layer`'s table in `dir_path`; `index` is its position among the config's Engram layers. A GGUF set's
++    /// table first; else `engram_tables.resolve`, the one owner of what a pack's tables are, over the pack folder (the
++    /// served parse asks it the same), and its file opened at the geometry it returns.
+     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, index: usize, layer: usize, rows: u64, head_dim: u32) !Table {
+         if (comptime @import("builtin").os.tag == .windows) return error.EngramUnsupportedOnWindows; // its tables open through std.c.open
+         var arena = std.heap.ArenaAllocator.init(gpa);
+@@ -442,78 +453,37 @@
+         const a = arena.allocator();
+         const io = std.Io.Threaded.global_single_threaded.io();
+         if (try openGgufTable(a, io, dir_path, index, layer, rows, head_dim)) |t| return t;
+-        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+-        defer dir.close(io);
+-        if (dir.readFileAlloc(io, "engram/engram-manifest.json", a, .limited(16 << 20))) |raw| {
+-            const Layer = struct { layer_id: u32, file: []const u8, rows: u64, record_bytes: u32, quant: struct { bits: u32, group_size: u32, mode: []const u8, head_dim: u32 } };
+-            const M = struct { layers: []const Layer };
+-            const man = std.json.parseFromSliceLeaky(M, a, raw, .{ .ignore_unknown_fields = true }) catch return error.EngramManifest;
+-            for (man.layers) |ly| {
+-                if (ly.layer_id != layer) continue;
+-                const rec: u32 = head_dim + head_dim / 32;
+-                if (ly.rows != rows or ly.record_bytes != rec or ly.quant.bits != 8 or ly.quant.group_size != 32 or
+-                    !std.mem.eql(u8, ly.quant.mode, "mxfp8") or ly.quant.head_dim != head_dim) return error.EngramManifest;
+-                if (std.mem.indexOfAny(u8, ly.file, "/\\") != null) return error.EngramManifest;
+-                const path = try std.fmt.allocPrint(a, "engram/{s}", .{ly.file});
+-                const fd = try openAt(a, dir_path, path);
+-                errdefer crt.close(fd);
+-                if (fileSize(fd) != rows * rec) return error.EngramTableSize;
+-                return mxfp8Records(fd, rows, head_dim, 0);
+-            }
+-            return error.EngramManifest;
+-        } else |_| {}
+-        if (try openRawTable(a, dir, dir_path, layer, rows, head_dim)) |t| return t;
+-        if (try openMxfp4Table(a, io, dir, dir_path, layer, rows, head_dim)) |t| return t;
+-        // An MLX pack: the three tensors in one shard named by the index.
+-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return error.EngramTableMissing;
+-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return error.EngramTableMissing;
+-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return error.EngramTableMissing;
+-        if (wm != .object) return error.EngramTableMissing;
+-        var names: [3][]const u8 = undefined;
+-        var file: ?[]const u8 = null;
+-        for ([_][]const u8{ "weight", "scales", "biases" }, 0..) |part, i| {
+-            names[i] = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.{s}", .{ layer, part });
+-            if (wm.object.get(names[i]) == null) names[i] = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, names[i] });
+-            const f = wm.object.get(names[i]) orelse return error.EngramTableMissing;
+-            if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
+-            if (file) |prev| if (!std.mem.eql(u8, prev, f.string)) return error.EngramTableSplit;
+-            file = f.string;
+-        }
+-        const fd = try openAt(a, dir_path, file.?);
+-        errdefer crt.close(fd);
+-        var hl: [8]u8 = undefined;
+-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
+-        const hlen = std.mem.readInt(u64, &hl, .little);
+-        if (hlen > 16 << 20) return error.EngramTableHeader;
+-        const hbuf = try a.alloc(u8, @intCast(hlen));
+-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
+-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
+-        if (hdr != .object) return error.EngramTableHeader;
+-        const size = fileSize(fd);
+-        var regions: [3]qwen4_ple.HeaderRegion = undefined;
+-        for (names, 0..) |name, i| {
+-            regions[i] = qwen4_ple.headerRegion(hdr.object, name, if (i == 0) "U32" else "BF16", if (i == 0) 4 else 2, @intCast(size), @intCast(8 + hlen), .matrix) catch return error.EngramTableHeader;
+-            if (regions[i].rows != rows) return error.EngramTableSize;
+-        }
+-        const wcols = regions[0].cols;
+-        const scols = regions[1].cols;
+-        if (regions[2].cols != scols or scols == 0 or head_dim % scols != 0 or (wcols * 32) % head_dim != 0) return error.EngramTableGeometry;
+-        const base = 8 + hlen;
++        var pack = try engram_tables.DirPack.open(io, dir_path);
++        defer pack.close();
++        const pd = pack.packDir();
++        const spec = try engram_tables.resolve(a, &pd, layer, rows, head_dim);
++        return ofGeometry(try openAt(a, dir_path, spec.file), rows, head_dim, spec.geo);
 +    }
 +
++    /// The table of `rows` rows of `head_dim` whose file is `fd`, at geometry `g`. HINT4XL rows are raw records no MLX
++    /// quantized op reads (`mode` `.gguf`).
++    fn ofGeometry(fd: c_int, rows: u64, head_dim: u32, g: engram_tables.Geometry) Table {
+         return .{
+             .fd = fd,
+             .rows = rows,
+             .head_dim = head_dim,
+-            .mode = .affine,
+-            .bits = @intCast(wcols * 32 / head_dim),
+-            .group_size = @intCast(head_dim / scols),
+-            .w_off = base + regions[0].start,
+-            .w_stride = wcols * 4,
+-            .wlen = @intCast(wcols * 4),
+-            .s_off = base + regions[1].start,
+-            .s_stride = scols * 2,
+-            .slen = @intCast(scols * 2),
+-            .b_off = base + regions[2].start,
+-            .in_shards = true,
++            .mode = switch (g.fmt) {
++                .mxfp8 => .mxfp8,
++                .mxfp4 => .mxfp4,
++                .affine => .affine,
++                .hint4xl => .gguf,
++            },
++            .bits = g.bits,
++            .group_size = g.group_size,
++            .w_off = g.w_off,
++            .w_stride = g.w_stride,
++            .wlen = g.wlen,
++            .s_off = g.s_off,
++            .s_stride = g.s_stride,
++            .slen = g.slen,
++            .b_off = g.b_off,
++            .in_shards = g.in_shards,
++            .hint4xl = g.hint4xl,
+         };
+     }
+ 
+@@ -565,96 +535,18 @@
+     /// named apart from the method `records`, the plugin's.
+     /// `rows` mxfp8 records from `base`: `head_dim` e4m3 codes, then one e8m0 scale per 32.
+     fn mxfp8Records(fd: c_int, rows: u64, head_dim: u32, base: u64) Table {
+-        const rec: u64 = head_dim + head_dim / 32;
+-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base, .w_stride = rec, .wlen = head_dim, .s_off = base + head_dim, .s_stride = rec, .slen = head_dim / 32 };
++        return ofGeometry(fd, rows, head_dim, engram_tables.mxfp8Records(head_dim, base));
+     }
+ 
+-    /// oMLX's lossless layout: `omlx_deepseek_v41.engram_tables` names the
+-    /// release's own shard, its table e4m3 with one e8m0 scale per 32 (mxfp8).
+-    fn openRawTable(a: std.mem.Allocator, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
+-        const io = std.Io.Threaded.global_single_threaded.io();
+-        const raw = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch return null;
+-        const Spec = struct { weight_file: []const u8, weight_key: []const u8, scale_file: ?[]const u8 = null, scale_key: ?[]const u8 = null, bits: ?u32 = null };
+-        const cfg = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return null;
+-        const fmt = (if (cfg == .object) cfg.object.get("omlx_deepseek_v41") else null) orelse return null;
+-        const tables = (if (fmt == .object) fmt.object.get("engram_tables") else null) orelse return null;
+-        if (tables != .object) return null;
+-        const name = try std.fmt.allocPrint(a, "{s}layers.{d}.engram.embed", .{ weights_load.dsv41_text_prefix, layer });
+-        const v = tables.object.get(name) orelse return null;
+-        const spec = std.json.parseFromValueLeaky(Spec, a, v, .{ .ignore_unknown_fields = true }) catch return error.EngramTableHeader;
+-        if (spec.bits != null) return null; // a requantized table rides the index arm
+-        const scale_key = spec.scale_key orelse return error.EngramTableHeader;
+-        if (spec.scale_file) |sf| if (!std.mem.eql(u8, sf, spec.weight_file)) return error.EngramTableSplit;
+-        if (std.mem.indexOf(u8, spec.weight_file, "..") != null or std.fs.path.isAbsolute(spec.weight_file)) return error.EngramTableMissing;
+-        const fd = try openAt(a, dir_path, spec.weight_file);
+-        errdefer crt.close(fd);
+-        var hl: [8]u8 = undefined;
+-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
+-        const hlen = std.mem.readInt(u64, &hl, .little);
+-        if (hlen > 16 << 20) return error.EngramTableHeader;
+-        const hbuf = try a.alloc(u8, @intCast(hlen));
+-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
+-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
+-        if (hdr != .object) return error.EngramTableHeader;
+-        const size: usize = @intCast(fileSize(fd));
+-        const base = 8 + hlen;
+-        const w = qwen4_ple.headerRegion(hdr.object, spec.weight_key, "F8_E4M3", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
+-        const s = qwen4_ple.headerRegion(hdr.object, scale_key, "F8_E8M0", 1, size, @intCast(base), .matrix) catch return error.EngramTableHeader;
+-        if (w.rows != rows or s.rows != rows) return error.EngramTableSize;
+-        if (w.cols != head_dim or s.cols * 32 != head_dim) return error.EngramTableGeometry;
+-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = base + w.start, .w_stride = head_dim, .wlen = head_dim, .s_off = base + s.start, .s_stride = s.cols, .slen = s.cols, .in_shards = billedShard(a, io, dir, spec.weight_file) };
 +    /// `n` HINT4XL rows of `raw` decoded on the host (the decode pool's threads): f32 `[n, 256]`, each value a bf16.
 +    fn hint4xlRows(raw: Raw, n: usize) !mlx.mlx_array {
 +        const out = try std.heap.page_allocator.alloc(f32, n * hint4xl.width);
@@ -2626,12 +2769,62 @@ diff -ruN a/src/ds41/engram.zig b/src/ds41/engram.zig
 +        const job: hint4xl.Rows = .{ .src = raw.w[0 .. n * hint4xl.row_bytes], .dst = out, .n = n };
 +        edec.parallel(&job, job.chunks(), hint4xl.Rows.decodeChunk);
 +        return mlx.mlx_array_new_data(out.ptr, &[_]c_int{ @intCast(n), @intCast(hint4xl.width) }, 2, .float32);
-+    }
-+
-     /// Whether the preflight bills `file` (`preflight.modelDiskBytes`): a shard the index names, or with no index a
-     /// top-level one.
-     fn billedShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) bool {
-@@ -840,6 +890,7 @@
+     }
+ 
+-    /// NVIDIA's mxfp4 table (`layers.<l>.engram.embed.weight` U8 e2m1 pairs [rows, head_dim/2] beside `.scale`, one
+-    /// e8m0 per 32, F8_E8M0 or relabelled U8, in the same shard): MLX's mxfp4 at group 32, read as stored. Null
+-    /// where the index names no `.scale` beside the table.
+-    fn openMxfp4Table(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !?Table {
+-        const index_raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return null;
+-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, index_raw, .{}) catch return null;
+-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return null;
+-        if (wm != .object) return null;
+-        var names: [2][]const u8 = undefined;
+-        var file: ?[]const u8 = null;
+-        for ([_][]const u8{ "weight", "scale" }, 0..) |part, i| {
+-            names[i] = try std.fmt.allocPrint(a, "layers.{d}.engram.embed.{s}", .{ layer, part });
+-            if (wm.object.get(names[i]) == null) names[i] = try std.fmt.allocPrint(a, "{s}{s}", .{ weights_load.dsv41_text_prefix, names[i] });
+-            const f = wm.object.get(names[i]) orelse return null;
+-            if (f != .string or std.mem.indexOfAny(u8, f.string, "/\\") != null) return error.EngramTableMissing;
+-            if (file) |prev| if (!std.mem.eql(u8, prev, f.string)) return error.EngramTableSplit;
+-            file = f.string;
+-        }
+-        const fd = try openAt(a, dir_path, file.?);
+-        errdefer crt.close(fd);
+-        var hl: [8]u8 = undefined;
+-        if (crt.pread(fd, &hl, 8, 0) != 8) return error.EngramTableHeader;
+-        const hlen = std.mem.readInt(u64, &hl, .little);
+-        if (hlen > 16 << 20) return error.EngramTableHeader;
+-        const hbuf = try a.alloc(u8, @intCast(hlen));
+-        if (crt.pread(fd, hbuf.ptr, hbuf.len, 8) != @as(isize, @intCast(hlen))) return error.EngramTableHeader;
+-        const hdr = std.json.parseFromSliceLeaky(std.json.Value, a, hbuf, .{}) catch return error.EngramTableHeader;
+-        if (hdr != .object) return error.EngramTableHeader;
+-        const size: usize = @intCast(fileSize(fd));
+-        const base: usize = @intCast(8 + hlen);
+-        const w = qwen4_ple.headerRegion(hdr.object, names[0], "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
+-        const s = qwen4_ple.headerRegion(hdr.object, names[1], "F8_E8M0", 1, size, base, .matrix) catch
+-            qwen4_ple.headerRegion(hdr.object, names[1], "U8", 1, size, base, .matrix) catch return error.EngramTableHeader;
+-        if (w.rows != rows or s.rows != rows) return error.EngramTableSize;
+-        if (w.cols * 2 != head_dim or s.cols * 32 != head_dim) return error.EngramTableGeometry;
+-        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .mode = .mxfp4, .bits = 4, .group_size = 32, .w_off = base + w.start, .w_stride = w.cols, .wlen = @intCast(w.cols), .s_off = base + s.start, .s_stride = s.cols, .slen = @intCast(s.cols), .in_shards = true };
+-    }
+-
+-    /// Whether the preflight bills `file` (`preflight.modelDiskBytes`): a shard the index names, or with no index a
+-    /// top-level one.
+-    fn billedShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, file: []const u8) bool {
+-        const top = std.mem.indexOfScalar(u8, file, '/') == null;
+-        const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch return top;
+-        const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return top;
+-        const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return top;
+-        if (wm != .object) return top;
+-        for (wm.object.values()) |v| if (v == .string and std.mem.eql(u8, v.string, file)) return true;
+-        return false;
+-    }
+-
+     /// Rows `ids` as they sit on disk (host only, any thread).
+     pub const Raw = struct {
+         w: []align(4) u8,
+@@ -840,6 +732,7 @@
  
      /// `dequant` into `dt` where `dequantsTo`, else f32.
      pub fn dequantTo(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -2639,6 +2832,15 @@ diff -ruN a/src/ds41/engram.zig b/src/ds41/engram.zig
          if (self.mode == .gguf) {
              // IQ4_NL blocks in the kernels' split row layout.
              const kernels = gguf_root.kernels;
+@@ -1316,7 +1209,7 @@
+     try testing.expectEqualSlices(u32, want[0..48], got[0..48]);
+ }
+ 
+-/// NVIDIA's mxfp4 table layout (`openMxfp4Table`) at 4 rows of 256: e2m1 pairs [4, 128] then e8m0 scales [4, 8],
++/// NVIDIA's mxfp4 table layout (`engram_tables.resolve`) at 4 rows of 256: e2m1 pairs [4, 128] then e8m0 scales [4, 8],
+ /// the codes 16-byte aligned in the file.
+ pub fn writeMxfp4SlotFixture(io: std.Io, dir: std.Io.Dir) !void {
+     const n = "layers.1.engram.embed.";
 diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
 --- a/src/ds41/fuse.zig	2026-12-15 15:01:51
 +++ b/src/ds41/fuse.zig	2026-12-15 15:01:51

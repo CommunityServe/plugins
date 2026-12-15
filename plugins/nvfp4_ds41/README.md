@@ -26,8 +26,9 @@ runs the tuned runner of mlx-serve pull request 1256 (its levers, NVFP4 and MXFP
 
    The converter checks its result and ends with `check:` lines and `model-mxfp8-scales.safetensors: in place (the
    check passed)`; a check that fails stops it with an error and leaves no `model-mxfp8-scales.safetensors`, so the
-   plugin does not claim that DST. A pack converted by nvfp4_ds41 0.1.0 from DeepSeek's checkpoint is refused at the
-   claim (its `config.json` names no Engram tables): convert it again. The trunk's
+   plugin does not claim that DST. A pack whose Engram tables this build does not read (for example one converted by
+   nvfp4_ds41 0.1.0 from DeepSeek's checkpoint) is refused when the server loads it; the log names the layer and why:
+   convert it again. The trunk's
    fp8 linears gain MXFP8 row scales in a side shard (`model-mxfp8-scales.safetensors`, also the claim's marker), the
    routed experts are read as MLX mxfp4 as stored, and the two fp8 Engram tables keep DeepSeek's bytes and dtypes:
    `config.json` is written (DeepSeek's plus an `omlx_deepseek_v41.engram_tables` entry per table) so the runner reads

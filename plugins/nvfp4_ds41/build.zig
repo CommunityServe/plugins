@@ -40,7 +40,7 @@ pub fn build(b: *std.Build) void {
     const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and the copied runner's levers");
     mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
     mlx_free.dependOn(&b.addRunArtifact(tests).step);
-    // The pack converter's own tests (stdlib python3, CPU).
+    // The pack converter's own tests (CPU): the python3 first on PATH, with numpy (the table modes need it).
     const pack_tests = b.addSystemCommand(&.{ "python3", "-m", "unittest", "discover", "-s" });
     pack_tests.addDirectoryArg(b.path("scripts"));
     pack_tests.addArgs(&.{ "-p", "test_*.py" });

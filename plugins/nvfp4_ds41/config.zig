@@ -14,6 +14,7 @@ const abi = kit.abi.plugin;
 const ds41 = @import("src/ds41/config.zig");
 const lev = @import("src/ds41/levers.zig");
 const hint8_marker = @import("src/hint8_marker.zig");
+const tables = @import("src/engram_tables.zig");
 const log = kit.log;
 
 pub const model_types = [_][]const u8{"deepseek_v41"};
@@ -63,33 +64,13 @@ fn strIs(v: ?std.json.Value, want: []const u8) bool {
     return s == .string and std.mem.eql(u8, s.string, want);
 }
 
-/// Whether DeepSeek's own config names its fp8 Engram tables (`omlx_deepseek_v41.engram_tables`, a non-empty object):
-/// what the converter writes into config.json from 0.2.0 on, so the runner reads the tables in place. A pack converted
-/// before (0.1.0: the tables relabelled U8, config.json linked to DeepSeek's) lacks it, and the runner cannot read
-/// those tables.
-pub fn namesEngramTables(config_json: []const u8) bool {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json, .{}) catch return false;
-    if (doc != .object) return false;
-    const o = doc.object.get("omlx_deepseek_v41") orelse return false;
-    if (o != .object) return false;
-    const t = o.object.get("engram_tables") orelse return false;
-    return t == .object and t.object.count() > 0;
-}
-
-/// A pack the converter wrote: NVIDIA's ModelOpt checkpoint or DeepSeek's own, beside the converter's side shard.
-/// DeepSeek's own also needs its Engram tables' entry (`namesEngramTables`): an older conversion is refused by name.
+/// A pack the converter wrote: NVIDIA's ModelOpt checkpoint or DeepSeek's own, beside the converter's side shard. Whether
+/// this build reads its Engram tables is the served parse's question (`engram_tables.resolve`), not the claim's.
 pub fn claims(model_type: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
     const mt = model_type.slice();
     const cj = config_json.slice();
-    const own = isDeepSeekOwn(mt, cj);
-    if (!isModelOpt(mt, cj) and !own) return .no;
+    if (!isModelOpt(mt, cj) and !isDeepSeekOwn(mt, cj)) return .no;
     if (!dir.has(marker_file)) return .no;
-    if (own and !namesEngramTables(cj)) {
-        kit.log.err("nvfp4_ds41: a DeepSeek-V4.1 pack in DeepSeek's own format whose config.json does not name its fp8 Engram tables (omlx_deepseek_v41.engram_tables): converted before nvfp4_ds41 0.2.0; convert the checkpoint again with scripts/dsv41_nvfp4_pack.py. Not claimed\n", .{});
-        return .no;
-    }
     return .by_marker;
 }
 
@@ -102,6 +83,13 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     if (v.isOk()) {
         // A pack that stores level 5's HINT8-RF trunk (src/hint8_marker.zig): level 5 by default, read from the pack.
         const c: *Config = @ptrCast(@alignCast(out.private.?));
+        // The served parse asks the reader whether it reads every Engram table the config names (`engram_tables.resolve`,
+        // which logs the layer and why): a refusal in this parse is final, where a claim's `.no` would hand the pack to
+        // mlx-serve's in-tree runner. The stub parse (discovery) reads no table.
+        if (!stub) tablesRead(dir, c) catch {
+            freeParsed(out);
+            return abi.Verdict.refuse(.failed, tables.why);
+        };
         const k = hint8_marker.read(config_json.slice(), dir) catch |e| {
             freeParsed(out);
             log.err("{s}\n", .{hint8_marker.why(e)});
@@ -112,6 +100,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         hint8_marker.applyTo(c, k);
     }
     return v;
+}
+
+/// Every Engram table of config `c` resolved in `dir` (`engram_tables.resolve`), or its refusal.
+fn tablesRead(dir: *const abi.PackDir, c: *const Config) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    for (c.dsv41_engram_layers[0..c.dsv41_n_engram_layers], 0..) |l, k|
+        _ = try tables.resolve(arena.allocator(), dir, l, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim);
 }
 
 /// `NVFP4_DS41_EXACT=solo`: every request decodes alone, on any GPU. The pack declares no batched decode (the
@@ -168,15 +164,6 @@ test "nvfp4_ds41 claim: every pack the converter writes outranks mlx-serve's in-
     const ord = own_raw.packDir();
     try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(own), &ocd));
     try t.expectEqual(abi.Claim.no, claims(mt, .of(own), &ord));
-    // A 0.1.0 conversion of DeepSeek's own checkpoint: the marker beside DeepSeek's config as published (linked, no
-    // Engram tables' entry; the tables relabelled U8, which the runner cannot read). Refused at the claim, by name.
-    const own_old = "{" ++ own_qc ++ "}";
-    const own_empty = "{" ++ own_qc ++ ",\"omlx_deepseek_v41\":{\"version\":1,\"engram_tables\":{}}}";
-    try t.expect(!namesEngramTables(own_old) and !namesEngramTables(own_empty) and namesEngramTables(own));
-    const old_converted: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = own_old }, .{ .name = marker_file, .bytes = "" } } };
-    const oold = old_converted.packDir();
-    try t.expectEqual(abi.Claim.no, claims(mt, .of(own_old), &oold));
-    try t.expectEqual(abi.Claim.no, claims(mt, .of(own_empty), &oold));
     // The in-tree runner claims by type; a marker claim outranks it, so an installed plugin serves the converted pack.
     try t.expectEqual(abi.Claim.by_marker, claims(mt, .of(nv), &cd));
     try t.expect(@intFromEnum(claims(mt, .of(nv), &cd)) > @intFromEnum(abi.Claim.by_type));
