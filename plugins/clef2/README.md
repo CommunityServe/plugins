@@ -22,7 +22,7 @@ measure image throughput or time the live pack on Metal.
 ## Build and check
 
 Use Zig 0.17.1 and build the server and kit from the **same checkout and staged MLX**. Both need
-the [Qwen4 trunk hook](<HOOK_PR>). The CommunityServe `MLX_SERVE_REF` pin lacks this hook.
+the [Qwen4 trunk hook](https://github.com/ddalcu/mlx-serve/pull/1803). The CommunityServe `MLX_SERVE_REF` pin lacks this hook.
 The tested hook produces kit 26.11.4. CommunityServe's `fetch-kit.sh` labels a supplied kit with its
 own pin and `KIT_VERSION` (26.12.3). Use a fresh checkout and set `MLX_SERVE_KIT` to the hook build
 as shown below. Linux also needs the

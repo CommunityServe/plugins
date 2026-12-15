@@ -1,6 +1,6 @@
 The decision and fixture code, build files and HTTP fixtures were adapted from
 mlx-serve (https://github.com/ddalcu/mlx-serve) and the Clef-2 port on
-thoro/mlx-serve. The Qwen4 trunk integration needs <HOOK_PR>.
+thoro/mlx-serve. The Qwen4 trunk integration needs https://github.com/ddalcu/mlx-serve/pull/1803.
 The adapted files carry the following license.
 
 MIT License
