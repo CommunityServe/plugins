@@ -32,6 +32,11 @@ written new. Runs on the box that holds the pack, never on a laptop:
                                                                           # (--experts-mxfp4: NVIDIA's only)
     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR --check [--experts-mxfp4]  # check an existing DST only
 
+DST must be on SRC's APFS volume: a rewritten shard is a clone, and across volumes `cp -c` would copy it whole (the
+converter refuses; `--copy-across-volumes` accepts the full copies). The claim's marker, the side shard of row scales,
+is written under a temporary name and takes its own name only once the check has passed, so a DST whose conversion or
+check failed is never served; a run into an existing DST takes the old marker away first.
+
 The converter also writes DSpark's draft vocabulary, this directory's dsv41_draft_vocab.txt, as DST/draft-vocab.txt
 (the plugin reads it from the pack; dsv41_draft_vocab.py builds it from a corpus, not from the checkpoint).
 
@@ -69,6 +74,9 @@ import subprocess
 import sys
 
 SIDE = "model-mxfp8-scales.safetensors"
+# The side shard until the check passes: the plugin claims a pack by SIDE, so an unchecked DST holds no SIDE.
+SIDE_PARTIAL = SIDE + ".partial"
+FLAGS = ("--experts-mxfp4", "--check", "--copy-across-volumes")
 # DSpark's draft vocabulary: the shipped list beside this script, written into the pack under the name the plugin reads.
 DRAFT_VOCAB_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsv41_draft_vocab.txt")
 DRAFT_VOCAB = "draft-vocab.txt"
@@ -150,14 +158,33 @@ def engram_config(cfg, tables):
 def check_engram_layers(cfg, found):
     """`found` ({layer: (rows, head_dim)}) against the config's Engram layers, rows and head_dim."""
     tc = cfg.get("text_config", cfg)
-    ids = tc.get("engram_layer_ids", [])
+    if not isinstance(tc, dict):
+        raise SystemExit("config.json: text_config is not an object")
+
+    def ints(key, default):
+        v = tc.get(key, default)
+        if v is None:
+            return None
+        if not isinstance(v, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in v):
+            raise SystemExit(f"config.json: {key} is not a list of non-negative integers: {v!r}")
+        return v
+
+    ids = ints("engram_layer_ids", [])
+    if len(set(ids)) != len(ids):
+        raise SystemExit(f"config.json: engram_layer_ids names a layer twice: {ids}")
+    rows_want = ints("engram_num_embeddings", None) or None
+    if rows_want is not None and len(rows_want) != len(ids):
+        raise SystemExit(f"config.json: engram_num_embeddings has {len(rows_want)} entries for {len(ids)} Engram layers")
+    dim_want = tc.get("engram_head_dim")
+    if dim_want is not None and (not isinstance(dim_want, int) or isinstance(dim_want, bool) or dim_want <= 0):
+        raise SystemExit(f"config.json: engram_head_dim is not a positive integer: {dim_want!r}")
     if sorted(found) != sorted(ids):
         raise SystemExit(f"Engram tables for layers {sorted(found)}, config.json names {ids}")
     for i, layer in enumerate(ids):
         rows, dim = found[layer]
-        want = (tc.get("engram_num_embeddings") or [None] * len(ids))[i]
-        if (want is not None and rows != want) or dim != tc.get("engram_head_dim", dim):
-            raise SystemExit(f"layers.{layer}.engram.embed: [{rows}, {dim}], config.json says [{want}, {tc.get('engram_head_dim')}]")
+        want = rows_want[i] if rows_want is not None else None
+        if (want is not None and rows != want) or (dim_want is not None and dim != dim_want):
+            raise SystemExit(f"layers.{layer}.engram.embed: [{rows}, {dim}], config.json says [{want}, {dim_want}]")
 
 
 def plan_shard(h, mx=False, nv=False, own=False):
@@ -477,8 +504,21 @@ def own_engram(src, shards):
     return engram_config(cfg, where)
 
 
-def convert(src, dst, mx=False, nv=False, own=False):
+def volume_of(path):
+    """The device id of the volume that holds `path`."""
+    return os.stat(path).st_dev
+
+
+def convert(src, dst, mx=False, nv=False, own=False, across=False):
     os.makedirs(dst, exist_ok=True)
+    if not across and volume_of(src) != volume_of(dst):
+        raise SystemExit(f"{dst}: not on the volume of {src}; a rewritten shard is an APFS clone of its source, and across "
+                         "volumes `cp -c` copies it whole (hundreds of GB). Put DST on SRC's volume, or pass "
+                         "--copy-across-volumes to accept the full copies")
+    # The claim's marker goes first: until the check passes, DST is not a pack the plugin serves.
+    for p in (os.path.join(dst, SIDE), os.path.join(dst, SIDE_PARTIAL)):
+        if os.path.lexists(p):
+            os.remove(p)
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
     shards = sorted(set(idx["weight_map"].values()))
     for name in shards:
@@ -534,8 +574,8 @@ def convert(src, dst, mx=False, nv=False, own=False):
     for k, data, shape in side_tensors:
         weight_map[k] = SIDE
         total += len(data)
-    write_side(os.path.join(dst, SIDE), side_tensors)
-    print(f"{SIDE}: {len(side_tensors)} row-scale tensors, {off} B", flush=True)
+    write_side(os.path.join(dst, SIDE_PARTIAL), side_tensors)
+    print(f"{SIDE}: {len(side_tensors)} row-scale tensors, {off} B (as {SIDE_PARTIAL} until the check passes)", flush=True)
     if nv:
         globals_ = global_tensors(found)
         write_side(os.path.join(dst, EXPERT_SIDE), globals_, "BF16")
@@ -588,10 +628,11 @@ def mx_same(job):
     return base, f"{bad} values differ" if bad else None
 
 
-def check(src, dst, mx=False, nv=False, own=False):
+def check(src, dst, mx=False, nv=False, own=False, side=SIDE):
+    """DST against SRC; `side`: the file that holds the side shard (SIDE_PARTIAL straight after a conversion)."""
     idx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
     sidx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
-    sn, sh = read_header(os.path.join(dst, SIDE))
+    sn, sh = read_header(os.path.join(dst, side))
     rng = random.Random(1234)
     n_fp8 = n_fp4 = n_relabel = 0
     mx_jobs = []
@@ -671,7 +712,7 @@ def check(src, dst, mx=False, nv=False, own=False):
                         raise SystemExit(f"{k}: block grid moved")
                     out, inn = oh[base + ".weight"]["shape"]
                     grid = read_tensor(os.path.join(src, name), on, v)
-                    rows = read_tensor(os.path.join(dst, SIDE), sn, sh[base + ".scales"])
+                    rows = read_tensor(os.path.join(dst, side), sn, sh[base + ".scales"])
                     gc = -(-inn // BLOCK)
                     if sh[base + ".scales"]["shape"] != [out, inn // BLOCK] or len(rows) != out * gc:
                         raise SystemExit(f"{base}.scales: shape")
@@ -695,8 +736,10 @@ def check(src, dst, mx=False, nv=False, own=False):
             n_engram += bool(own and k.endswith(".engram.embed.weight"))
             if idx["weight_map"].get(k) != name:
                 raise SystemExit(f"{k}: the index does not name {name}")
-        # A sample of tensors byte for byte (clones share the blocks; this proves the header kept every offset).
-        keys = [] if compact else [k for k in oh if k != "__metadata__" and not k.endswith(".scale") and k in nh]
+        # A sample of tensors byte for byte (clones share the blocks; this proves the header kept every offset). A shard
+        # linked to its source is the same file: nothing to compare.
+        linked = os.path.realpath(os.path.join(dst, name)) == os.path.realpath(os.path.join(src, name))
+        keys = [] if compact or linked else [k for k in oh if k != "__metadata__" and not k.endswith(".scale") and k in nh]
         for k in rng.sample(keys, min(4, len(keys))):
             if not same_bytes(os.path.join(src, name), on, oh[k], os.path.join(dst, name), nn, nh[k]):
                 raise SystemExit(f"{k}: bytes differ")
@@ -726,11 +769,15 @@ def check(src, dst, mx=False, nv=False, own=False):
         print(f"check: {n_engram} fp8 Engram tables kept as F8_E4M3 + F8_E8M0 in place, config.json names each (omlx_deepseek_v41.engram_tables)")
 
 
-if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+def main(argv):
+    flags = [a for a in argv if a.startswith("--")]
+    for f in flags:
+        if f not in FLAGS:
+            raise SystemExit(f"{f}: not a flag of this converter ({', '.join(FLAGS)})")
+    args = [a for a in argv if not a.startswith("--")]
     if len(args) != 2:
         raise SystemExit(__doc__)
-    mx = "--experts-mxfp4" in sys.argv
+    mx = "--experts-mxfp4" in flags
     # DeepSeek's own checkpoint (no NVFP4 experts, no globals): its fp8 Engram tables stay as stored.
     own = deepseek_own(json.load(open(os.path.join(args[0], "config.json"))))
     if own and mx:
@@ -738,6 +785,14 @@ if __name__ == "__main__":
     nv = not mx and not own
     if mx:
         mx_init()
-    if "--check" not in sys.argv:
-        convert(args[0], args[1], mx, nv, own)
-    check(args[0], args[1], mx, nv, own)
+    if "--check" in flags:
+        check(args[0], args[1], mx, nv, own)
+        return
+    convert(args[0], args[1], mx, nv, own, "--copy-across-volumes" in flags)
+    check(args[0], args[1], mx, nv, own, SIDE_PARTIAL)
+    os.replace(os.path.join(args[1], SIDE_PARTIAL), os.path.join(args[1], SIDE))
+    print(f"{SIDE}: in place (the check passed): {args[1]} is a pack nvfp4_ds41 claims")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
