@@ -19,7 +19,8 @@ runs the tuned runner of mlx-serve pull request 1256 (its levers, NVFP4 and MXFP
 
 2. Convert it on the Mac that serves it (header-only, about 4 minutes; DST is APFS clones of the shards and links to
    them, so it needs about 1 GB of new disk, and SRC must stay). DST must be on the same APFS volume as SRC (the
-   converter refuses another volume by name). From `plugins/nvfp4_ds41`:
+   converter refuses another volume by name; `--copy-across-volumes` accepts full copies of the rewritten shards,
+   hundreds of GB), and outside SRC. From `plugins/nvfp4_ds41`:
 
        python3 -I scripts/dsv41_nvfp4_pack.py ~/models/DeepSeek-V4.1-Flash-1214 ~/models/DeepSeek-V4.1-Flash-1214-MX
 
@@ -157,7 +158,8 @@ limit 512,000 MB), mlx-serve 7fbc9abe (the kit this repository pins), nvfp4_ds41
 ssd weight path), DSpark on as served, `--ctx-size 32768 --warmup-full`. The 16K standard cell: three coding prompts of about 17,600
 tokens (p01, p14, p21), 1,024 tokens out each, greedy (temperature 0), seed 1234, A B B A A B on a fresh server per run,
 fans at max and a 40 C cool gate before each run. A is this plugin's earlier build of the same runner (the 1214
-baseline), B is 0.2.0; both decode the same text on every prompt.
+baseline), B is 0.2.0 (ca18667d, before its final converter and claim fixes, which do not touch the runner); both
+decode the same text on every prompt. Means are of the rows shown.
 
 | Run | Arm | Prompt | Prefill tok/s | Decode tok/s | TTFT s | Wall s | DSpark acceptance | Tok/round | Peak GB |
 |---|---|---|---|---|---|---|---|---|---|
@@ -168,7 +170,7 @@ baseline), B is 0.2.0; both decode the same text on every prompt.
 | 5 | A | p21 | 4,538.8 | 92.00 | 3.88 | 15.01 | 0.81 | 2.42 | 325.4 |
 | 6 | B | p21 | 4,527.1 | 92.10 | 3.89 | 15.02 | 0.81 | 2.42 | 325.4 |
 | mean | A | | 4,565.8 | 94.00 | 3.86 | 14.76 | 0.77 | 2.53 | 325.4 |
-| mean | B | | 4,562.0 | 94.07 | 3.87 | 14.76 | 0.77 | 2.53 | 325.4 |
+| mean | B | | 4,561.9 | 94.07 | 3.87 | 14.76 | 0.77 | 2.53 | 325.4 |
 
 Peak GB is the server process's peak footprint; the box's physical memory in use peaked at 368.4 GB. Not measured:
 sampled decoding (the card settings), two or more concurrent requests, `NVFP4_DS41_PRECISION=lossy`, contexts past

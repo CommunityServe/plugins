@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A DeepSeek-V4.1-Flash checkpoint as a pack the nvfp4_ds41 runner reads, exact: NVIDIA's
-DeepSeek-V4.1-Flash-1017-NVFP4, or DeepSeek's own deepseek-ai/DeepSeek-V4.1-Flash-1017 or -1214 (below).
+DeepSeek-V4.1-Flash-1017-NVFP4, or DeepSeek's own deepseek-ai/DeepSeek-V4.1-Flash-1214 (below; its -1017, the
+same format, untested).
 
 Every converted tensor keeps the checkpoint's bytes; only the safetensors headers change, plus one side shard of row scales:
 
@@ -15,7 +16,7 @@ Every converted tensor keeps the checkpoint's bytes; only the safetensors header
   Engram tables (U8 e2m1 rows, F8_E8M0 `scale` per 32) keep their names; only their 8-bit float dtypes are relabelled
   U8 (the same bytes), which every safetensors reader loads.
 
-DeepSeek's own checkpoints (deepseek-ai/DeepSeek-V4.1-Flash-1017, -1214: `quantization_config` `quant_method` fp8,
+DeepSeek's own checkpoints (deepseek-ai/DeepSeek-V4.1-Flash-1214; -1017 untested: `quantization_config` `quant_method` fp8,
 `scale_fmt` ue8m0, `expert_dtype` fp4, no ModelOpt `producer`) ship MXFP4 routed experts (I8 e2m1 pairs beside an
 F8_E8M0 `.scale` per 32: the rule above) and fp8 Engram tables: `layers.<l>.engram.embed.weight` F8_E4M3
 [rows, head_dim] beside `.scale` F8_E8M0 [rows, head_dim/32], both in one shard. Those tables keep their dtypes, and
@@ -509,21 +510,47 @@ def volume_of(path):
     return os.stat(path).st_dev
 
 
+def nearest_dir(path):
+    """`path`, or its nearest existing parent."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p):
+        p = os.path.dirname(p)
+    return p
+
+
+def fsync_path(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def convert(src, dst, mx=False, nv=False, own=False, across=False):
-    os.makedirs(dst, exist_ok=True)
-    if not across and volume_of(src) != volume_of(dst):
-        raise SystemExit(f"{dst}: not on the volume of {src}; a rewritten shard is an APFS clone of its source, and across "
-                         "volumes `cp -c` copies it whole (hundreds of GB). Put DST on SRC's volume, or pass "
-                         "--copy-across-volumes to accept the full copies")
-    # The claim's marker goes first: until the check passes, DST is not a pack the plugin serves.
-    for p in (os.path.join(dst, SIDE), os.path.join(dst, SIDE_PARTIAL)):
-        if os.path.lexists(p):
-            os.remove(p)
+    # DST replaces its own entries (each shard name is removed, then cloned or linked from SRC): DST at SRC, or inside
+    # it, would delete the source's shards.
+    rs, rd = os.path.realpath(src), os.path.realpath(dst)
+    if rd == rs or rd.startswith(rs + os.sep):
+        raise SystemExit(f"{dst}: is {src} or inside it; the converter writes DST entry by entry and would delete the "
+                         "source's shards. Pick a DST outside SRC")
     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
     shards = sorted(set(idx["weight_map"].values()))
     for name in shards:
         if not os.path.exists(os.path.join(src, name)):
             raise SystemExit(f"{name}: missing in {src}")
+    # A rewritten shard is an APFS clone of its source (through any link): across volumes `cp -c` copies it whole.
+    dvol = volume_of(nearest_dir(dst))
+    if not across:
+        for name in shards:
+            if volume_of(os.path.join(src, name)) != dvol:
+                raise SystemExit(f"{dst}: not on the volume of {os.path.join(src, name)}; a rewritten shard is an APFS clone "
+                                 "of its source, and across volumes `cp -c` copies it whole (hundreds of GB). Put DST on "
+                                 "SRC's volume, or pass --copy-across-volumes to accept the full copies")
+    os.makedirs(dst, exist_ok=True)
+    # The claim's marker goes first: until the check passes, DST is not a pack the plugin serves.
+    for p in (os.path.join(dst, SIDE), os.path.join(dst, SIDE_PARTIAL)):
+        if os.path.lexists(p):
+            os.remove(p)
     own_cfg = own_engram(src, shards) if own else None
     weight_map = {}
     side_tensors = []  # (key, bytes, shape)
@@ -632,6 +659,11 @@ def check(src, dst, mx=False, nv=False, own=False, side=SIDE):
     """DST against SRC; `side`: the file that holds the side shard (SIDE_PARTIAL straight after a conversion)."""
     idx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
     sidx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
+    if not os.path.isfile(os.path.join(dst, side)):
+        if os.path.lexists(os.path.join(dst, SIDE_PARTIAL)):
+            raise SystemExit(f"{dst}: holds {SIDE_PARTIAL} and no {SIDE}: its conversion did not finish or its check "
+                             "failed. Convert again")
+        raise SystemExit(f"{dst}: no {side}; not a pack this converter wrote")
     sn, sh = read_header(os.path.join(dst, side))
     rng = random.Random(1234)
     n_fp8 = n_fp4 = n_relabel = 0
@@ -790,7 +822,13 @@ def main(argv):
         return
     convert(args[0], args[1], mx, nv, own, "--copy-across-volumes" in flags)
     check(args[0], args[1], mx, nv, own, SIDE_PARTIAL)
+    # On disk before the marker takes its name: what the check read, then the name, then the folder entry.
+    for e in (SIDE_PARTIAL, "model.safetensors.index.json", "config.json", EXPERT_SIDE):
+        p = os.path.join(args[1], e)
+        if os.path.isfile(p) and not os.path.islink(p):
+            fsync_path(p)
     os.replace(os.path.join(args[1], SIDE_PARTIAL), os.path.join(args[1], SIDE))
+    fsync_path(args[1])
     print(f"{SIDE}: in place (the check passed): {args[1]} is a pack nvfp4_ds41 claims")
 
 

@@ -200,14 +200,37 @@ class Cli(unittest.TestCase):
             src, dst = os.path.join(td, "src"), os.path.join(td, "dst")
             checkpoint(src, OWN_QC, own_shards(own_engram(1, 13)))
             real = pack.volume_of
-            # DST's volume as another device than SRC's (the test has one volume; the converter reads it here).
-            pack.volume_of = lambda p: real(p) + (1 if os.path.realpath(p).startswith(os.path.realpath(dst)) else 0)
+            # SRC's shards on another device than DST's folder (the test has one volume; the converter reads it here).
+            pack.volume_of = lambda p: real(p) + (1 if os.path.realpath(p).startswith(os.path.realpath(src) + os.sep) else 0)
             with self.assertRaises(SystemExit) as e:
                 pack.main([src, dst])
             self.assertIn("not on the volume of", str(e.exception.code))
-            self.assertFalse(os.path.lexists(os.path.join(dst, "model-00002-of-00002.safetensors")))
+            self.assertFalse(os.path.lexists(dst))
             pack.main([src, dst, "--copy-across-volumes"])
             self.assertTrue(os.path.isfile(os.path.join(dst, MARKER)))
+
+    def test_a_dst_that_is_src_or_inside_it_stops_by_name_and_keeps_the_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src")
+            checkpoint(src, OWN_QC, own_shards(own_engram(1, 13)))
+            shard = os.path.join(src, "model-00002-of-00002.safetensors")
+            before = open(shard, "rb").read()
+            for dst in (src, os.path.join(src, "mx")):
+                r = convert(src, dst)
+                self.assertNotEqual(r.returncode, 0, dst)
+                self.assertIn("or inside it; the converter writes DST entry by entry", r.stderr)
+                self.assertEqual(open(shard, "rb").read(), before)
+                self.assertFalse(os.path.lexists(os.path.join(src, MARKER)))
+
+    def test_a_check_of_a_dst_holding_only_the_partial_marker_stops_by_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = os.path.join(td, "src"), os.path.join(td, "dst")
+            checkpoint(src, OWN_QC, own_shards(own_engram(1, 13)))
+            self.assertEqual(convert(src, dst).returncode, 0)
+            os.rename(os.path.join(dst, MARKER), os.path.join(dst, MARKER + ".partial"))
+            r = subprocess.run([sys.executable, "-I", SCRIPT, src, dst, "--check"], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(f"holds {MARKER}.partial and no {MARKER}: its conversion did not finish or its check failed", r.stderr)
 
     def test_engram_rows_that_are_not_a_list_stop_by_name(self):
         with tempfile.TemporaryDirectory() as td:
@@ -230,7 +253,12 @@ class Cli(unittest.TestCase):
             self.assertIn("config.json: engram_num_embeddings has 2 entries for 1 Engram layers", r.stderr)
 
 
-@unittest.skipUnless(importlib.util.find_spec("numpy"), "--experts-mxfp4 needs numpy")
+def converter_has_numpy():
+    """Whether the interpreter the converter runs with (`sys.executable -I`, as `convert` calls it) imports numpy."""
+    return subprocess.run([sys.executable, "-I", "-c", "import numpy"], capture_output=True).returncode == 0
+
+
+@unittest.skipUnless(converter_has_numpy(), "--experts-mxfp4 needs numpy in the converter's interpreter")
 class Mxfp4View(unittest.TestCase):
     def test_a_non_expert_shard_sorting_first_does_not_turn_the_check_to_nvfp4(self):
         """NVIDIA's MXFP4 view (--experts-mxfp4) where the shard that sorts first holds only an fp8 linear: the check

@@ -1,7 +1,7 @@
 //! nvfp4_ds41's claim and parse, MLX-free. It claims a DeepSeek-V4.1 pack converted from NVIDIA's
 //! DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py: `model_type` deepseek_v41, ModelOpt's
 //! `quantization_config` (NVIDIA's config.json, linked: `producer.name` modelopt beside `quant_method` fp8; or
-//! `quant_method` modelopt), or DeepSeek's own (deepseek-ai/DeepSeek-V4.1-Flash-1017, -1214: `quant_method` fp8,
+//! `quant_method` modelopt), or DeepSeek's own (deepseek-ai/DeepSeek-V4.1-Flash-1214; -1017 untested: `quant_method` fp8,
 //! `scale_fmt` ue8m0, `expert_dtype` fp4, no `producer`), and the converter's side shard of row scales,
 //! `model-mxfp8-scales.safetensors`. A marker claim outranks mlx-serve's in-tree deepseek_v41 (it claims by
 //! `model_type`), and the in-tree plugin keeps every other V4.1 pack: NVIDIA's checkpoint as published, mlx-community's
@@ -41,8 +41,8 @@ pub fn isModelOpt(model_type: []const u8, config_json: []const u8) bool {
     return n == .string and std.mem.eql(u8, n.string, "modelopt");
 }
 
-/// Whether `config_json` names a deepseek_v41 pack in DeepSeek's own format (deepseek-ai/DeepSeek-V4.1-Flash-1017,
-/// -1214: an fp8 trunk with MXFP4 routed experts): `quantization_config` with `quant_method` fp8, `scale_fmt` ue8m0,
+/// Whether `config_json` names a deepseek_v41 pack in DeepSeek's own format (deepseek-ai/DeepSeek-V4.1-Flash-1214;
+/// -1017, the same format, untested: an fp8 trunk with MXFP4 routed experts): `quantization_config` with `quant_method` fp8, `scale_fmt` ue8m0,
 /// `expert_dtype` fp4 and no ModelOpt `producer`.
 pub fn isDeepSeekOwn(model_type: []const u8, config_json: []const u8) bool {
     if (!std.mem.eql(u8, model_type, model_types[0])) return false;
