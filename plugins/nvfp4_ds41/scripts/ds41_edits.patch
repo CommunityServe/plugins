@@ -22,6 +22,28 @@ diff -ruN a/src/ds41/decode/engram_decode.zig b/src/ds41/decode/engram_decode.zi
  }
  pub const default_mb: u32 = 256;
  pub const max_mb: u32 = 16384;
+diff -ruN a/src/ds41/decode/ffn_in.zig b/src/ds41/decode/ffn_in.zig
+--- a/src/ds41/decode/ffn_in.zig
++++ b/src/ds41/decode/ffn_in.zig
+@@ -11,6 +11,7 @@
+ const kernelSource = @import("../../kernel_text.zig").source;
+ const kit = @import("../../v4/contract_kit.zig");
+ const dsv41 = @import("../deepseek_v41.zig");
++const pp = @import("../../phase_prof.zig");
+ const contract = @import("../contract.zig");
+ const decode = @import("decode.zig");
+ 
+@@ -289,8 +290,10 @@
+ pub fn launch(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, sa: *const dsv41.Split, eps: A, scal: A) !?Out {
+     if (!serves(p)) return null;
+     const a = try launchA(sc, ks, p, w, oa, x, sa);
++    if (pp.on()) pp.mark(.dec_ffn_in_a, &.{ a.x1, a.hv, a.ctr, a.parts, a.logits });
+     const apart = sinkOn();
+     const b = if (apart) try launchBApart(sc, ks, p, w, a, eps, scal) else try launchB(sc, ks, p, w, a, eps, scal);
++    if (pp.on()) pp.mark(.dec_ffn_in_b, &.{ b.h2, b.sf.pre, b.sf.post, b.sf.comb, b.idx, b.wts });
+     return .{ .x1 = a.x1, .h2 = b.h2, .sf = b.sf, .idx = b.idx, .wts = b.wts, .sink = apart };
+ }
+ 
 diff -ruN a/src/ds41/decode/fp8_codes.zig b/src/ds41/decode/fp8_codes.zig
 --- a/src/ds41/decode/fp8_codes.zig
 +++ b/src/ds41/decode/fp8_codes.zig
@@ -43,7 +65,17 @@ diff -ruN a/src/ds41/decode/fp8_codes.zig b/src/ds41/decode/fp8_codes.zig
 diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 --- a/src/ds41/deepseek_v41.zig
 +++ b/src/ds41/deepseek_v41.zig
-@@ -998,19 +998,15 @@
+@@ -104,6 +104,9 @@
+ const fusion = @import("fuse.zig");
+ /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
+ const abl = @import("ablation.zig");
++/// `MLX_SERVE_DIAG=dsv41-phase` (this plugin's src/phase_prof.zig): every call site is behind `pp.on()`, the one flag
++/// latched at load.
++const pp = @import("../phase_prof.zig");
+ const Shard = @import("mlx_serve").weights.shard.Shard;
+ const array_util = @import("mlx_serve").mlx_array;
+ 
+@@ -998,19 +1001,15 @@
      try std.testing.expect(b.on and b.tail and b.engram and !b.head and !b.argmax);
  }
  
@@ -67,7 +99,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (l.s.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
      const mode = l.qp.mode;
      if (!((mode == .affine and l.qp.bits == 8) or (mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32))) return null;
-@@ -1023,9 +1019,13 @@
+@@ -1023,9 +1022,13 @@
      const xn = mlx.mlx_array_ndim(x);
      const wn = mlx.mlx_array_ndim(l.w);
      if (!((xn == 2 and wn == 2) or (xn == 3 and wn == 3 and dim(x, 0) == dim(l.w, 0)))) return null;
@@ -83,7 +115,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          _ = mlx.mlx_array_free(o);
          return error.Dsv41RowQmv;
      }
-@@ -2491,7 +2491,7 @@
+@@ -2491,7 +2494,7 @@
      }
  };
  
@@ -92,7 +124,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  const ClusterHooksState = struct {
      /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
      /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
-@@ -2526,9 +2526,9 @@
+@@ -2526,9 +2529,9 @@
  /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
  /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
  pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
@@ -104,11 +136,538 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  
  /// The highest set bit of `mask` at or below `l`, or -1.
-@@ -15053,28 +15053,4 @@
-     // A bucket past the vocabulary stops at every id.
+@@ -4126,6 +4129,10 @@
+         wp = p0 - prev_lo;
+         keys_w = if (prev.ctx != null) try sc.concat(&.{ prev, kv }, 0) else kv;
+         try ls.win.write(kv, p0, sc.s);
++    }
++    if (pp.on()) {
++        if (pre == null) pp.mark(.qkv_proj, &.{ q, kv, qr });
++        pp.mark(.kv_write, &.{ ls.win.buf, keys_w });
+     }
+ 
+     const comp_rows, const topk = try compressed(sc, m, st, li, x, qr, p0, sh);
+@@ -4133,8 +4140,10 @@
+     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+     if (compiled) {
+         const o = try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, ropeFor(m, li).inv);
++        if (pp.on()) pp.mark(.attn_core, &.{o});
+         var y: [1]A = undefined;
+         try runRegion(sc, m, li, .attn_out, &.{o}, &y);
++        if (pp.on()) pp.mark(.region_attn_out, &y);
+         return if (m.tp != null) tpSum(sc, m, y[0]) else y[0];
+     }
+     const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
+@@ -4151,6 +4160,7 @@
+         .f16 => try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act),
+         .f32 => try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act),
+     };
++    if (pp.on()) pp.mark(.attn_core, &.{o});
+     if (m.trace) |t| {
+         try t.put("sa_q_{d}", .{li}, q);
+         try t.put("sa_kv_{d}", .{li}, keys_w);
+@@ -4162,6 +4172,7 @@
+         return o;
+     }
+     const y = if (grouped) try ly.wo_b.apply(sc, try attnOutA(sc, m, ly, o, null)) else try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
++    if (pp.on()) pp.mark(.wo_b, &.{y});
+     return if (m.tp != null) tpSum(sc, m, y) else y;
+ }
+ 
+@@ -4203,14 +4214,24 @@
+     return if (m.attn_f16 and f16_ok) .f16 else .f32;
+ }
+ 
++/// `pp.mark(.compressor)` on a layer's compressor state.
++fn markComp(ls: *const LState) void {
++    const xs = [_]A{ if (ls.comp) |r| r.buf else none, if (ls.idx_k) |r| r.buf else none, ls.pend_kv, ls.pend_gate };
++    pp.mark(.compressor, &xs);
++}
++
+ /// The compressed rows the rows at [p0, p0 + L) attend and the indexer's picks among them (none at ratio 0): the
+ /// compressor and the indexer run first.
+ fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0: usize, sh: *Shared) ![2]A {
+     const ly = &m.layers[li];
+     if (ly.ratio == 0) return .{ none, none };
+     const clen = (p0 + dim(x, 0)) / ly.ratio;
+-    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
++    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) {
++        try compress(sc, m, st, li, cw, x, p0);
++        if (pp.on()) markComp(&st.layers[li]);
++    };
+     if (ly.idx) |*iw| sh.topk = if (clen == 0) none else if (sh.idx_q.ctx != null) try indexerQ(sc, m, st, li, sh.idx_w, sh.idx_q, p0, sh) else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
++    if (pp.on() and ly.idx != null) pp.mark(.indexer, &.{ sh.topk, sh.cand });
+     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
+     return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
+ }
+@@ -5386,8 +5407,13 @@
+     const sgu = ly.shared_gu orelse return null;
+     const dn = &ly.experts.down;
+     const sdn = &ly.shared[2];
+-    if (fp4Decode(m)) |kf| if (try fp4Up(sc, m, kf, ly, h, idx, wts)) |act|
+-        if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
++    if (fp4Decode(m)) |kf| if (try fp4Up(sc, m, kf, ly, h, idx, wts)) |act| {
++        if (pp.on()) pp.mark(.dec_moe_up, &.{act});
++        if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| {
++            if (pp.on()) pp.mark(.dec_moe_down, &.{y});
++            return y;
++        }
++    };
+     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
+         if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
+     if (dim(h, 0) != 1 or mlx.mlx_array_dtype(h) == .float32 or !mlx.streamIsGpu(sc.s)) return null;
+@@ -5914,6 +5940,7 @@
+     const sidx = sp.sidx;
+     const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
+     const w_sorted = sp.w;
++    if (pp.on()) pp.mark(.moe_sort, &.{ inv, rows, sidx, w_sorted });
+     if (env.get(.DSV41_ROUTE_DUMP)) |path| if (env.on(.DSV41_ROUTE_DUMP_WIDE) or n < 4 * dim(e.down.w, 0)) try dumpRoute(sc, path, L, k, dim(e.down.w, 0), sidx, rows);
+     // The paired gate/up (`mpair.act`, the one owner): the routing weight rides the paired kernel's epilogue.
+     const act = if (try mpair.act(sc, m, e, x3, rows, sidx, w_sorted)) |a| a else blk: {
+@@ -5924,11 +5951,14 @@
+         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
+         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
+     };
++    if (pp.on()) pp.mark(.moe_up_gate, &.{act});
+     // NVFP4_DS41_PF_DOWN_TOKORD: the staged down writes each row to its pair's slot, so the combine reads in place.
+     if (fp4gemm.on() and lev.onUnlessZero(.PF_DOWN_TOKORD)) if (try fp4gemm.downTok(sc, &e.down, act, sidx, rows, flat, k)) |tokdn| {
++        if (pp.on()) pp.mark(.moe_down, &.{tokdn});
+         return .{ .dn = try sc.reshape(tokdn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt), .tok = true };
+     };
+     const dn = (if (fp4gemm.on()) try fp4gemm.down(sc, &e.down, act, sidx) else null) orelse try sortedBank(sc, act, null, &e.down, sidx); // [n, 1, d]
++    if (pp.on()) pp.mark(.moe_down, &.{dn});
+     return .{ .dn = try sc.reshape(dn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt) };
+ }
+ 
+@@ -6411,6 +6441,7 @@
+     if (sh.floor == null and sh.img.ctx == null and li < m.regions.len and compiledAt(m, dim(x, 0)) and fetchServes(m, dim(x, 0))) {
+         var a: [4]A = undefined; // the attention's pre, post, comb; its input
+         try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
++        if (pp.on()) pp.mark(.hc_attn, &a);
+         const ao = try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null));
+         if (m.streamed) |src| {
+             var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
+@@ -6449,9 +6480,12 @@
+             return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
+         }
+         if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
+-        return ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
++        const y = try ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
++        if (pp.on()) pp.mark(.region_ffn, &.{ y, pre.* });
++        return y;
+     }
+     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
++    if (pp.on()) pp.mark(.hc_ffn, &.{ mid.x1, mid.h, mid.sf.pre, mid.sf.post, mid.sf.comb });
+     // the replaying chunk's last decoder layer routes its last row only.
+     const y = try abl.ablate(sc, m, if (sh.last_row and li < m.n_layers) try moeLast(sc, m, li, mid.h, sh.img) else try moe(sc, m, li, mid.h, sh.img));
+     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
+@@ -6472,16 +6506,21 @@
+     // The owner's plans (`decode/plan.zig`): these launches serve the call's rows; another answer declines the layer.
+     if (!rowsServe(m, .in_proj, L, verify) or !rowsServe(m, .wq_b, L, verify)) return null;
+     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
++    if (pp.on()) pp.mark(.dec_in_proj, &.{ a.h, a.qa, a.kv, a.iw orelse none, a.comp orelse none, a.z });
+     const pos = try dkern.wq_b.rowsAt(sc, p0, L);
+     // `NVFP4_DS41_FUSE_WQB_RING=1`: wq_b returns the window ring with these rows written (no slice_update launch).
+     const kr = m.dec.wq_b_ring;
+     const wr = if (kr != null and dkern.wq_b.ringOn()) try dkern.wq_b.runRing(sc, m, kq, ly, li, a.qa, a.kv, a.z, pos, .{ .kern = kr.?, .buf = ls.win.buf }) else null;
+     const w = wr orelse try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, pos) orelse return null;
++    if (pp.on()) pp.mark(.dec_wq_b, &.{ w.q, w.q_idx orelse none, w.kv_row, w.ring, w.sa.pre, w.sa.post, w.sa.comb });
+     if (w.ring.ctx != null) {
+         engaged(m, 0, lev.line(.FUSE_WQB_RING));
+         _ = mlx.mlx_array_free(ls.win.buf);
+         ls.win.buf = sc.out(w.ring);
+-    } else try ls.win.write(w.kv_row, p0, sc.s);
++    } else {
++        try ls.win.write(w.kv_row, p0, sc.s);
++        if (pp.on()) pp.mark(.kv_write, &.{ls.win.buf});
++    }
+     var comp_rows = none;
+     var topk = none;
+     if (ly.ratio > 0) {
+@@ -6490,7 +6529,9 @@
+             exactMissAt(m, li, .compressor, verify, L);
+             try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
+         };
++        if (pp.on()) markComp(ls);
+         if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
++        if (pp.on()) pp.mark(.indexer, &.{ sh.topk, sh.cand });
+         topk = sh.topk;
+         if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+     }
+@@ -6512,6 +6553,7 @@
+     // The owner's kernels (`decode/plan.zig`): the fused attention and wo_a serve its answer for the call's rows (wo_a
+     // `one_row`: WOA_PLAIN's GEMV, else wo_a's vector units, the plain step's at any row count).
+     if (rowsServe(m, .attention, L, verify)) if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try attnPartials(sc, m, ka, q, ls.win, comp_rows, topk, p0, scale)) |p| {
++        if (pp.on()) pp.mark(.attn_core, &.{ p.acc, p.m, p.l });
+         const meta = try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0);
+         const woa_k = kernelAt(m, .wo_a, L, verify);
+         // `NVFP4_DS41_WOA_PLAIN=1`: the splits merged once, wo_a a plain grouped GEMV over the merged heads.
+@@ -6521,11 +6563,13 @@
+             oa = v;
+         };
+         if (oa == null) oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, meta, p.acc, p.m, p.l, woa_k);
++        if (pp.on()) pp.mark(.wo_a, &.{oa orelse none});
+     };
+     if (oa == null) exactMissAt(m, li, .attention, verify, L);
+     // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
+     if (m.tp == null and m.ablation == null and rowsServe(m, .ffn_in, L, verify) and rowsServe(m, .wo_b, L, verify)) if (oa) |v| if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
+         if (f.sink) logOnce(&ffn_sink_logged, lev.line(.FFN_IN_SINK) ++ ": ffn_in launch 2's mix tail in its own launch, beside the MoE up\n");
++        if (pp.on()) pp.experts(li, f.idx, sc.s);
+         pre.* = f.sf.pre;
+         if (rowsServe(m, .moe, L, verify)) {
+             // `fuse.down_scale`: the fused fp4 launches put the down scale on the routes themselves.
+@@ -6538,9 +6582,16 @@
+     };
+     if (oa != null) exactMissAt(m, li, .ffn_in, verify, L);
+     var ao: [1]A = undefined;
+-    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
++    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else {
++        const core = try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv);
++        if (pp.on()) pp.mark(.attn_core, &.{core});
++        try runRegion(sc, m, li, .attn_out, &.{core}, &ao);
++    }
++    if (pp.on()) pp.mark(if (oa != null) .wo_b else .region_attn_out, &ao);
+     if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
+-    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
++    const y = try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
++    if (pp.on()) pp.mark(.region_ffn, &.{ y, pre.* });
++    return y;
+ }
+ 
+ /// The fused decode attention's split partials: `NVFP4_DS41_ATTN_DEC` (on by default) on the shape-cut kernel where it serves, else
+@@ -6973,6 +7024,8 @@
+     const p0 = st.n;
+     const hc = c.dsv4_hc_mult;
+     const d = c.hidden_size;
++    const pp_unit = pp.on() and pp.begin(if (st.verify != null) .round else if (L == 1 and want == .last) .step else .chunk, L, p0, m.s);
++    defer if (pp_unit) pp.end(m.s);
+     var rank0_tok: A = none;
+     defer if (rank0_tok.ctx != null) {
+         _ = mlx.mlx_array_free(rank0_tok);
+@@ -7096,6 +7149,7 @@
+             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(hc), ci(d) }));
+             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
+         }
++        if (pp.on()) pp.mark(.embed, sp.xs);
+     }
+ 
+     // The chunk's Engram rows come off the SSD on a thread while the layers before them run (a
+@@ -7132,6 +7186,7 @@
+             sp.eng_plan = kvc_plan;
+             engaged(m, 7, lev.line(.ENGRAM_KV_CACHE));
+         };
++        if (pp.on()) pp.mark(.engram, &.{ gpu_ids, kvc_plan });
+     };
+     if (ids == .gpu and m.engrams.len > 0 and gpu_ids.ctx == null) {
+         var first = m.n_layers;
+@@ -7198,6 +7253,12 @@
+         if (st.verify) |*v| {
+             v.mh = sc.out(all);
+         } else try commitMain(&sc, m, st, all, sp.p0);
++        if (pp.on()) {
++            var dsx: [8]A = @splat(none);
++            for (st.ds[0..@min(st.ds.len, 7)], 0..) |r, i| dsx[i] = r.buf;
++            dsx[7] = if (st.verify) |v| v.mh else st.mh;
++            pp.mark(.dspark_commit, &dsx);
++        }
+     }
+     if (want == .replay) {
+         var ev: std.ArrayList(A) = .empty;
+@@ -7227,6 +7288,7 @@
+     }
+     // A tensor rank's logits are its rows of the head gathered with every rank's, a rank without a head its stream.
+     const logits = try headLogits(&sc, m, h, want == .all and st.verify != null);
++    if (pp.on()) pp.mark(.head, &.{logits});
+     // ced_lazy.zig: a replay that another replaying chunk of the prompt follows is left to its first reader: the
+     // logits, the decoder layers' window rings and the DSpark rows stay unevaluated.
+     const lazy = tail != null and ced_lazy.on() and m.tp == null and m.streamed == null and ids == .host and
+@@ -7296,10 +7358,12 @@
+             var sc = Scope.init(gpa, m.s);
+             defer sc.deinit();
+             var x = try spanInAt(&sc, m, gpa, sp, li, k, st.verify != null);
++            if (pp.on()) for (m.engrams) |e| if (e.layer == li) pp.mark(.engram, &.{x});
+             const a, const b = sp.bounds(k);
+             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .img = try sp.imgSlice(&sc, a, b), .last_row = sp.floor != null and li + 1 == m.n_layers and k + 1 == n_spans and m.trace == null };
+             var pre = sp.pres[k];
+             x = try block(&sc, m, st, li, x, &pre, sp.p0 + k * sp.span, &sh);
++            if (pp.on()) pp.mark(.block_other, &.{ x, pre });
+             if (m.trace) |t| try t.put("stream_{d}", .{li}, x);
+             hold(&sp.xs[k], x);
+             hold(&sp.pres[k], pre);
+@@ -7625,6 +7689,7 @@
+     if (!try engramPass(&sc, m, gpa, sp, li, parts)) {
+         for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
+     }
++    if (pp.on()) for (m.engrams) |e| if (e.layer == li) pp.mark(.engram, parts);
+     // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
+     // Engram rows, and nothing replaced a span since): the same words, no copy.
+     const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
+@@ -7652,11 +7717,13 @@
+     const v2 = !fused and hv2.serves(m) and m.ablation == null;
+     if (v2) pa = if (try hv2.take(&sc, li, x)) |r| r.n else (try hv2.attn(&sc, m, x, pres, &ly.hc_attn, ly.attn_norm)).n;
+     if (!fused and !v2) pa = (try attnHcWide(&sc, m, x, pres, ly, null)).pa;
++    if (pp.on()) pp.mark(.hc_attn, &.{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb });
+     const pos = try sc.i(ci(sp.p0));
+     // The heads unroped and their roped tail apart, where the gather reads them (a trace keeps the whole roped heads it
+     // records).
+     const q_tail = m.attn_gather != null and m.trace == null and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
+     const pj = try qkvProjWith(&sc, m, ly, ropeFor(m, li).fwd, pa.h, pos, q_tail);
++    if (pp.on()) pp.mark(.qkv_proj, &.{ pj.q, pj.kv, pj.qr, pj.qt });
+     const heads = try gpa.alloc(A, n_spans);
+     defer gpa.free(heads);
+     var n_heads: usize = 0;
+@@ -7700,6 +7767,7 @@
+         else
+             try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
+     };
++    if (pp.on() and comp_first) markComp(&st.layers[li]);
+     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
+     // the region: no join, no transpose (with an EXL3 `wo_a`).
+     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
+@@ -7715,6 +7783,7 @@
+         _ = idx_pass_count.fetchAdd(1, .monotonic);
+         if (!idx_pass_logged.swap(true, .monotonic)) log.info(lev.line(.PF_IDX_PASS) ++ " (layer {d}, {d} rows)\n", .{ li, sp.L });
+     };
++    if (pp.on()) pp.mark(.indexer, &.{ idx_q, idx_w });
+     for (0..n_spans) |k| {
+         const lo, const hi = sp.bounds(k);
+         // A span's core intermediates are dropped once built, as in the per-span path.
+@@ -7751,6 +7820,7 @@
+                     try sc.keep(try attnOutARun(&run_scope.?, m, ly, r_region.?))
+                 else
+                     try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run]));
++                if (pp.on()) pp.mark(.wo_a, heads[n_heads..][0..1]);
+                 if (r_region != null) try sat.headsReleased(heads[n_heads]);
+                 n_heads += 1;
+                 in_run = 0;
+@@ -7761,6 +7831,7 @@
+             if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
+             const wd: ?A = if (woa_dense.ctx != null) woa_dense else null;
+             const oa = if (woa_join) try attnOutAGroups(&ssc, m, ly, o_k, wd) else try attnOutA(&ssc, m, ly, o_k, wd);
++            if (pp.on()) pp.mark(.wo_a, &.{oa});
+             // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
+             heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
+             n_heads += 1;
+@@ -7782,6 +7853,7 @@
+     const wo_in = if (woa_join) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;
+     if (m.tp == null) try trunkDump(&sc, "wo_b_in", wo_in);
+     const y = try abl.ablate(&sc, m, if (m.tp != null) joined else (try pfint8.trunk(&sc, m, ly, .wo_b, wo_in, "wo_b")) orelse try ly.wo_b.apply(&sc, wo_in));
++    if (pp.on()) pp.mark(.wo_b, &.{y});
+     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
+     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
+     // ablated against x1 after the call that would end the region's reads.
+@@ -7790,6 +7862,7 @@
+         const r = try hv2.ffn(&sc, m, x, y, &pa.sp, &ly.hc_ffn, ly.ffn_norm);
+         break :blk .{ .x1 = none, .sp = r.n.sp, .h = r.n.h, .z = r.z };
+     } else if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
++    if (pp.on()) pp.mark(.hc_ffn, &.{ pf.x1, pf.h, pf.z, pf.sp.pre, pf.sp.post, pf.sp.comb });
+     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
+     const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
+     var k0: usize = 0;
+@@ -7821,6 +7894,7 @@
+         // its own) the next layer's attention side.
+         const v2t: ?hv2.Tail = if (v2) try v2Tail(&gsc, m, sp, li, x, y, &pa.sp, lo, hi, hg, img, &sf, next_wide and k0 == 0 and k1 == n_spans) else null;
+         const xg = if (v2t) |t| t.x2 else if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else if (try mtail.tail(&gsc, m, li, hg, img, x1g, &sf)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
++        if (pp.on()) pp.mark(if (v2t != null) .moe_combine else .moe_other, &.{xg});
+         // scratch_x1.zig: the region's next writer waits for this, its last reader.
+         if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
+         for (k0..k1) |k| {
+@@ -7861,7 +7935,13 @@
+     const ly = &m.layers[li];
+     const y2: hv2.Moe = if (ly.experts.ext == null and mlx.mlx_array_dtype(h) == m.act) blk: {
+         const r = try route(sc, m, ly, h, img);
+-        break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, try shared(sc, m, ly, h)) };
++        if (pp.on()) {
++            pp.mark(.router, &.{ r.idx, r.wts });
++            pp.experts(li, r.idx, sc.s);
++        }
++        const shy = try shared(sc, m, ly, h);
++        if (pp.on()) pp.mark(.shared_expert, &.{shy});
++        break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, shy) };
+     } else .{ .rows = try moe(sc, m, li, h, img) };
+     return hv2.tail(sc, m, xr, yr, &rs, y2, sf, next);
+ }
+@@ -8198,6 +8278,8 @@
+     };
+     const r = &m.regions[li];
+     const f = r.fns[@backingInt(kind)];
++    if (pp.on()) pp.quietBegin();
++    defer if (pp.on()) pp.quietEnd();
+     // A stretch left uncompiled (`compileRegions`): its body, eager, sets `res` to its outputs.
+     if (f.ctx == null) {
+         _ = mlx.mlx_vector_array_free(res);
+@@ -8985,6 +9067,8 @@
+     const N = chunks.len;
+     if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
+     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
++    const pp_unit = pp.on() and pp.begin(.batch, N, 0, m.s);
++    defer if (pp_unit) pp.end(m.s);
+     if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
+     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
+     const parts = try gpa.alloc(A, N);
+@@ -9100,7 +9184,11 @@
+         }
+     }
+     for (0..m.n_layers) |li| {
+-        try batchedLayer(m, gpa, states, &sp, li);
++        if (pp.on()) pp.quietBegin();
++        const r = batchedLayer(m, gpa, states, &sp, li);
++        if (pp.on()) pp.quietEnd();
++        try r;
++        if (pp.on()) pp.mark(.batch_layer, held);
+         if (li + 1 == m.n_layers) break;
+         // As a solo decode step: hand each layer to the GPU as it is built.
+         var ev: std.ArrayList(A) = .empty;
+@@ -9296,6 +9384,7 @@
+ /// bigram bias chained position by position on the GPU (greedy), and the
+ /// confidence head's logit per position; it truncates the block only when a threshold is set.
+ pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
++    if (pp.on()) pp.beginRound(st.n, m.s);
+     // `NVFP4_DS41_SPEC_SYNC`: the draft the last round queued, when it is this one.
+     if (m.ds_next) |*a| {
+         if (a.st == st and draftAheadFits(m, st, a, t1)) {
+@@ -9452,7 +9541,9 @@
+     var sc = Scope.init(gpa, m.s);
+     defer sc.deinit();
+     try evalAll(&a.ev);
+-    return draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
++    const d = try draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
++    if (pp.on()) pp.mark(.draft_read, &.{});
++    return d;
+ }
+ /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
+ /// by its gen: only the module's own state drafts alone.
+@@ -9468,7 +9559,9 @@
+     const g = try draftGraph(&sc, m, st, t1, keep_logits, null, null);
+     var ev = g.ev;
+     try evalAll(&ev);
+-    return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
++    const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
++    if (pp.on()) pp.mark(.draft_read, &.{});
++    return d;
+ }
+ /// A sampled draft (`NVFP4_DS41_DRAFT_SAMPLE`): the draft and its proposal `q` (f32 [B, vocab], each row
+ /// softmax(biased row / T), the distribution its token was drawn from; the caller frees it).
+@@ -9536,6 +9629,7 @@
+     const emb = try abl.ablate(sc, m, if (at) |g| try m.embed.rows(sc, try sc.concat(&.{ g.t1, try sc.ints(ids[1..B], &.{ci(B - 1)}) }, 0), m.act) else try embedIds(m, sc, uids[0..B], m.act));
+     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
+     var pre = try onehotPre(sc, m, B);
++    if (pp.on()) pp.mark(.draft_embed, &.{ x, pre });
+     var at1 = at;
+     if (at1) |*g| if (lev.onUnlessZero(.DRAFT_POS_ONCE) and st.ds.len > 0) {
+         const cap = st.ds[0].cap;
+@@ -9550,12 +9644,25 @@
+             logOnce(&draft_pos_once_logged, lev.line(.DRAFT_POS_ONCE) ++ ": a draft's ring slots and row positions made once for every stage\n");
+         }
+     };
+-    for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B, at1);
++    for (0..m.n_mtp) |si| {
++        // A stage is timed whole: the trunk kernels it shares keep their marks quiet.
++        if (pp.on()) pp.quietBegin();
++        const y = stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B, at1);
++        if (pp.on()) pp.quietEnd();
++        x = try y;
++        if (pp.on()) {
++            const stage: usize = @min(si, 3);
++            pp.mark(@enumFromInt(@intFromEnum(pp.Phase.draft_stage0) + stage), &.{ x, pre });
++        }
++    }
+     const hout = try hcCollapse(sc, x, pre);
+     const logits = try draftLogits(sc, m, ds, st, try sc.rms(hout, ds.norm, c.rms_norm_eps));
++    if (pp.on()) pp.mark(.draft_head, &.{ hout, logits });
+     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
+     const t1a = if (at) |g| g.t1 else try sc.ints(ids[0..1], &.{1});
+-    return .{ .ev = try draftChain(sc, ds, draftSetOf(ds, st), m.act, logits, hout, t1a, B, want_conf, keep_logits, sample), .want_conf = want_conf };
++    const ev = try draftChain(sc, ds, draftSetOf(ds, st), m.act, logits, hout, t1a, B, want_conf, keep_logits, sample);
++    if (pp.on()) pp.mark(.draft_markov, &ev);
++    return .{ .ev = ev, .want_conf = want_conf };
+ }
+ 
+ /// A draft's Markov chain from the head's f32 logits [B, scored ids] and the last stage's collapse `hout` [B, dim], `t1`
+@@ -9665,6 +9772,13 @@
+     if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
+     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
+     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
++    const pp_unit = pp.on() and pp.begin(.batch, states.len, 0, m.s);
++    defer if (pp_unit) pp.end(m.s);
++    if (pp.on()) pp.quietBegin();
++    defer if (pp.on()) {
++        pp.quietEnd();
++        pp.mark(.draft_batched, &.{});
++    };
+     if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
+     // States under different ablations draft one at a time, each under its own.
+     var made: usize = 0;
+@@ -10030,6 +10144,7 @@
+     const b = d.len;
+     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
+     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
++    if (pp.on()) _ = pp.begin(.round, b + 1, st.n, m.s);
+     try armVerify(st, m.n_layers);
+     var ids: [16]u32 = undefined;
+     ids[0] = t1;
+@@ -10096,8 +10211,15 @@
+ 
+ fn dsparkFinishWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *DsparkPending, accepted: usize, next_token: u32, committed: bool) !DsparkRound {
+     const keep_n = accepted + 1;
++    if (pp.on() and !committed) pp.mark(.accept_host, &.{});
+     const t0 = monoUs();
+     try finishVerifyWith(m, gpa, st, keep_n, committed);
++    if (pp.on()) {
++        var rb: [8]A = @splat(none);
++        for (st.ds[0..@min(st.ds.len, 7)], 0..) |r, i| rb[i] = r.buf;
++        rb[7] = st.mh;
++        pp.mark(.rollback, &rb);
++    }
+     const t1 = monoUs();
+     const tokens = try gpa.alloc(u32, keep_n);
+     @memcpy(tokens, pending.verify[0..keep_n]);
+@@ -10132,6 +10254,7 @@
+ }
+ 
+ pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
++    if (pp.on()) pp.endRound(ph.submitted, ph.accepted, m.s);
+     if (m.ds_prof) |*p| {
+         p.observe(ph);
+         if (p.rounds % 16 == 0) p.report();
+@@ -10193,6 +10316,7 @@
+     }
+     const am32 = try greedyRows(pending.vl_g, if (m.exact.argmax) m.suppress else none, m.s);
+     defer _ = mlx.mlx_array_free(am32);
++    if (pp.on()) pp.mark(.accept, &.{am32});
+     const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
+     var accepted: usize = 0;
+     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
+@@ -10290,7 +10414,13 @@
+     const acc = ag.acc;
+     const next = ag.next;
+     const n_gpu = ag.n;
++    if (pp.on()) pp.mark(.accept, &.{ acc, next, n_gpu });
+     try commitRows(&sc, m, st, v.mh, n0);
++    if (pp.on()) {
++        var cr: [8]A = @splat(none);
++        for (st.ds[0..@min(st.ds.len, 8)], 0..) |ring, j| cr[j] = ring.buf;
++        pp.mark(.dspark_commit, &cr);
++    }
+     const t_launch = monoUs();
+     const g = try draftGraph(&sc, m, st, 0, false, .{ .t1 = next, .n = n_gpu, .window = m.cfg.sliding_window }, null);
+     var ahead: DraftAhead = .{ .t1 = 0, .n = 0, .gen = m.state_gen, .want_conf = g.want_conf, .st = st };
+@@ -10306,7 +10436,10 @@
+     ahead.t1 = next_token;
+     ahead.n = n0 + accepted + 1;
+     const r = try dsparkFinishWith(m, gpa, st, pending, accepted, next_token, true);
+-    if (engAheadOn() and engAheadServes(m)) try engAheadLaunch(&sc, m, st, &ahead, next_token);
++    if (engAheadOn() and engAheadServes(m)) {
++        try engAheadLaunch(&sc, m, st, &ahead, next_token);
++        if (pp.on()) pp.mark(.engram_ahead, &ahead.eng);
++    }
+     m.ds_shift_ns += @intCast(ahead.launch_ns);
+     m.ds_next = ahead;
+     _ = sync_rounds.fetchAdd(1, .monotonic);
+@@ -15054,27 +15187,3 @@
      try padIds(a, &ids, &taken, 64);
      try std.testing.expectEqual(@as(usize, 12), ids.items.len);
--}
+ }
 -
 -// One test's state must not reach the next. Each pair runs in every shard ("sharded:"), the leak first, in file order.
 -var world_comp_bf16_at_start: ?[]u8 = null;
@@ -132,11 +691,19 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -    try testing.expect(ced_env == null);
 -    try testing.expect(!fusion.ps().mxfp8_qmm);
 -    try testing.expectEqual(@as(u64, 0), sync_rounds.load(.monotonic));
- }
+-}
 diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
 --- a/src/ds41/fuse.zig
 +++ b/src/ds41/fuse.zig
-@@ -34,11 +34,11 @@
+@@ -17,6 +17,7 @@
+ const dsv41 = @import("deepseek_v41.zig");
+ const dkern = @import("decode/decode.zig");
+ const engram = @import("engram.zig");
++const pp = @import("../phase_prof.zig");
+ const QuantMode = @import("mlx_serve").quant.params.QuantMode;
+ 
+ const A = mlx.mlx_array;
+@@ -34,11 +35,11 @@
      }
  };
  
@@ -151,6 +718,16 @@ diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
  }
  
  /// `NVFP4_DS41_WEIGHT_PATH`.
+@@ -160,7 +161,9 @@
+     const ds = ly.experts.scale[2] orelse return null;
+     const kf = dsv41.fp4Decode(m) orelse return null;
+     const act = try dkern.moe_fp4.moeUpScaled(sc, m, kf, ly, h, idx, wts, .{ .gate = ly.experts.scale[0], .up = ly.experts.scale[1], .down = ds }) orelse return null;
++    if (pp.on()) pp.mark(.dec_moe_up, &.{act});
+     const y = try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp) orelse return null;
++    if (pp.on()) pp.mark(.dec_moe_down, &.{y});
+     engage("down_scale", lev.line(.FUSE_DOWN_SCALE), " (an NVFP4 bank's per-expert down scale inside the fp4 gate/up launch)");
+     return y;
+ }
 diff -ruN a/src/ds41/levers.zig b/src/ds41/levers.zig
 --- a/src/ds41/levers.zig
 +++ b/src/ds41/levers.zig
@@ -190,6 +767,33 @@ diff -ruN a/src/ds41/levers.zig b/src/ds41/levers.zig
      return r;
  }
  
+diff -ruN a/src/ds41/plugin.zig b/src/ds41/plugin.zig
+--- a/src/ds41/plugin.zig
++++ b/src/ds41/plugin.zig
+@@ -30,6 +30,7 @@
+ const scratch_attn = @import("prompt/scratch_attn.zig");
+ const keep_wide = @import("prompt/keep_wide.zig");
+ const ablation = @import("ablation.zig");
++const phase_prof = @import("../phase_prof.zig");
+ pub const config = @import("config.zig");
+ 
+ pub const plugin = config.plugin;
+@@ -331,6 +332,7 @@
+         try dsv41.warmDraftVocab(m.mdl, dsv41.draftSampleOn());
+     };
+     try dsv41.syncWarm(m.mdl);
++    phase_prof.arm(m.mdl.n_layers, m.cfg.num_experts);
+     m.bank = null;
+     m.bank_streams = false;
+     m.owner = 0;
+@@ -479,6 +481,7 @@
+     m.parked.deinit(gpa);
+     if (m.idle) |*k| k.deinit();
+     freeTap(m);
++    phase_prof.finish(m.s);
+     m.mdl.deinit();
+     m.weights.deinit();
+     gpa.destroy(m);
 diff -ruN a/src/ds41/prompt/engram_direct.zig b/src/ds41/prompt/engram_direct.zig
 --- a/src/ds41/prompt/engram_direct.zig	2026-12-04 20:42:06
 +++ b/src/ds41/prompt/engram_direct.zig	2026-12-04 20:30:32
@@ -524,3 +1128,462 @@ diff -ruN a/src/ds41/prompt/transient_keep.zig b/src/ds41/prompt/transient_keep.
  }
  
  fn bytesOf(x: A) u64 {
+diff -ruN a/src/env.zig b/src/env.zig
+--- a/src/env.zig
++++ b/src/env.zig
+@@ -378,6 +378,7 @@
+     pub const NVFP4_DS41_STACK_SPEC: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "=0: every default-on DeepSeek-V4.1 DSpark drafter lever of `deepseek_v41/levers.zig`'s spec stack takes its =0 path; a lever's own variable wins over it; read at each load" };
+     pub const NVFP4_DS41_STACK_MEMORY: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "=0: every default-on DeepSeek-V4.1 memory-for-speed lever of `deepseek_v41/levers.zig`'s memory stack takes its =0 path; a lever's own variable wins over it; read at each load" };
+     pub const DSPARK_PROFILE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.7.12", .doc = "DeepSeek-V4 DSpark per-round profile" };
++    pub const DSV41_PHASE: Var = .{ .kind = .diag, .type = .text, .default = "off", .owner = "nvfp4_ds41 src/phase_prof.zig", .since = "unreleased", .doc = "DeepSeek-V4.1 per-phase GPU profile (syncs at every phase): =<dir> writes per-chunk/per-round rows and per-request summaries there, the bare token logs each request's summary; =0 off" };
+     pub const DSV41_TAP_DIR: Var = .{ .kind = .diag, .type = .text, .default = "unset (no tap)", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "calibration tap directory for the built-in DeepSeek-V4.1 ablation stream tap: each prompt forward's per-layer stream means (its last rows) as tap-<stamp>.npy beside its .json sidecar, the dir 0700, the files 0600; a bare token or =0 leaves it off" };
+     pub const DSV41_ROUTE_DUMP: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "each DeepSeek-V4.1 prompt MoE call with under 4 rows an expert (every call under DSV41_ROUTE_DUMP_WIDE) appends its routing to the named file (u32 rows, picks a row, experts, pairs, then the pairs' experts in expert order and their rows), a profile of the calls' expert reuse" };
+     pub const DSV41_TRUNK_DUMP: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "a directory: each DeepSeek-V4.1 wide prompt pass writes the inputs of its trunk projections (the q/kv input, wq_b, wo_b, the shared expert's gate/up and down) at layers 3, 10 and 17, every stride-th row to at most 1,024 rows, raw bf16 (L<layer>_<name>.bin: u32 rows, u32 columns, then the words), for NVFP4_DS41_PF_INT8's quality test" };
+diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
+--- a/scripts/dsv41_nvfp4_pack.py	2026-12-14 16:16:24
++++ b/scripts/dsv41_nvfp4_pack.py	2026-12-14 16:22:40
+@@ -1,7 +1,9 @@
+ #!/usr/bin/env python3
+-"""NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4 as a pack mlx-serve's deepseek_v41 reads, exact.
++"""A DeepSeek-V4.1-Flash checkpoint as a pack the nvfp4_ds41 runner reads, exact: NVIDIA's
++DeepSeek-V4.1-Flash-1017-NVFP4, or DeepSeek's own deepseek-ai/DeepSeek-V4.1-Flash-1214 (below; its -1017, the
++same format, untested).
+ 
+-Every converted tensor keeps NVIDIA's bytes; only the safetensors headers change, plus one side shard of row scales:
++Every converted tensor keeps the checkpoint's bytes; only the safetensors headers change, plus one side shard of row scales:
+ 
+ - The fp8 linears (attention, shared experts, the indexer's wq_b, Engram's wkv): F8_E4M3 `.weight` [out, in] with an
+   F8_E8M0 `.scale` grid of one scale per 32x32 block. MLX's mxfp8 at group 32 reads the same codes as U32 words
+@@ -14,13 +16,28 @@
+   Engram tables (U8 e2m1 rows, F8_E8M0 `scale` per 32) keep their names; only their 8-bit float dtypes are relabelled
+   U8 (the same bytes), which every safetensors reader loads.
+ 
+-Each shard is an APFS clone of NVIDIA's (`cp -c`: no data copied) whose header is rewritten in place at the same
++DeepSeek's own checkpoints (deepseek-ai/DeepSeek-V4.1-Flash-1214; -1017 untested: `quantization_config` `quant_method` fp8,
++`scale_fmt` ue8m0, `expert_dtype` fp4, no ModelOpt `producer`) ship MXFP4 routed experts (I8 e2m1 pairs beside an
++F8_E8M0 `.scale` per 32: the rule above) and fp8 Engram tables: `layers.<l>.engram.embed.weight` F8_E4M3
++[rows, head_dim] beside `.scale` F8_E8M0 [rows, head_dim/32], both in one shard. Those tables keep their dtypes, and
++config.json is written (not linked): the source's plus `omlx_deepseek_v41.engram_tables`, one entry a table, keyed
++`language_model.layers.<l>.engram.embed` (the runner's `weights.load.dsv41_text_prefix`), naming the shard as both
++`weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
++in place, billed in their shard. NVIDIA's pack converts exactly as before.
++
++Each shard is an APFS clone of the source's (`cp -c`: no data copied) whose header is rewritten in place at the same
+ length (padded with spaces), so every tensor keeps its offsets; a shard with no change is a symlink. The index is
+ written new. Runs on the box that holds the pack, never on a laptop:
+ 
+     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR [--experts-mxfp4]      # convert, then check
++                                                                          # (--experts-mxfp4: NVIDIA's only)
+     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR --check [--experts-mxfp4]  # check an existing DST only
+ 
++DST must be on SRC's APFS volume: a rewritten shard is a clone, and across volumes `cp -c` would copy it whole (the
++converter refuses; `--copy-across-volumes` accepts the full copies). The claim's marker, the side shard of row scales,
++is written under a temporary name and takes its own name only once the check has passed, so a DST whose conversion or
++check failed is never served; a run into an existing DST takes the old marker away first.
++
+ The converter also writes DSpark's draft vocabulary, this directory's dsv41_draft_vocab.txt, as DST/draft-vocab.txt
+ (the plugin reads it from the pack; dsv41_draft_vocab.py builds it from a corpus, not from the checkpoint).
+ 
+@@ -58,6 +75,9 @@
+ import sys
+ 
+ SIDE = "model-mxfp8-scales.safetensors"
++# The side shard until the check passes: the plugin claims a pack by SIDE, so an unchecked DST holds no SIDE.
++SIDE_PARTIAL = SIDE + ".partial"
++FLAGS = ("--experts-mxfp4", "--check", "--copy-across-volumes")
+ # DSpark's draft vocabulary: the shipped list beside this script, written into the pack under the name the plugin reads.
+ DRAFT_VOCAB_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsv41_draft_vocab.txt")
+ DRAFT_VOCAB = "draft-vocab.txt"
+@@ -67,6 +87,10 @@
+ GLOBAL_NAMES = {"w1": "gate_proj.expert_scale", "w3": "up_proj.expert_scale", "w2": "expert_scale"}
+ EXPERT_RE = __import__("re").compile(r"^(layers\.\d+\.ffn\.experts\.\d+\.w[123])\.(weight|weight_scale|weight_scale_2|input_scale)$")
+ BLOCK = 32
++# DeepSeek's own fp8 Engram table: `.weight` F8_E4M3 [rows, head_dim] and `.scale` F8_E8M0 [rows, head_dim/32].
++ENGRAM_RE = __import__("re").compile(r"^layers\.(\d+)\.engram\.embed\.(weight|scale)$")
++# The runner's text prefix (`weights.load.dsv41_text_prefix`): `openRawTable` keys a table's entry with it.
++TEXT_PREFIX = "language_model."
+ DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1, "I8": 1, "U32": 4, "F32": 4, "BF16": 2, "F16": 2, "I32": 4, "I64": 8}
+ 
+ 
+@@ -90,9 +114,84 @@
+     return m.group(1) if m and m.group(1) + ".weight_scale_2" in t else None
+ 
+ 
+-def plan_shard(h, mx=False, nv=False):
++def deepseek_own(cfg):
++    """Whether config.json `cfg` is DeepSeek's own fp8 + MXFP4 release (not NVIDIA's ModelOpt export)."""
++    qc = cfg.get("quantization_config") if isinstance(cfg, dict) else None
++    return (isinstance(qc, dict) and qc.get("quant_method") == "fp8" and qc.get("scale_fmt") == "ue8m0"
++            and qc.get("expert_dtype") == "fp4" and "producer" not in qc)
++
++
++def engram_tables(h, name):
++    """DeepSeek's own fp8 Engram tables in shard `name` (header `h`): {layer: (rows, head_dim)}. A table whose weight
++    and scale are not both here, or not F8_E4M3 [rows, D] beside F8_E8M0 [rows, D/32], stops by name."""
++    parts = {}
++    for k, v in h.items():
++        m = ENGRAM_RE.match(k)
++        if m:
++            parts.setdefault(int(m.group(1)), {})[m.group(2)] = v
++    out = {}
++    for layer, p in sorted(parts.items()):
++        if set(p) != {"weight", "scale"}:
++            raise SystemExit(f"layers.{layer}.engram.embed: weight and scale not both in {name} (the runner reads one shard a table)")
++        w, s = p["weight"], p["scale"]
++        if w["dtype"] != "F8_E4M3" or len(w["shape"]) != 2 or w["shape"][1] % BLOCK:
++            raise SystemExit(f"layers.{layer}.engram.embed.weight: not F8_E4M3 [rows, a multiple of 32]: {w}")
++        rows, dim = w["shape"]
++        if s["dtype"] != "F8_E8M0" or s["shape"] != [rows, dim // BLOCK]:
++            raise SystemExit(f"layers.{layer}.engram.embed.scale: not F8_E8M0 [{rows}, {dim // BLOCK}]: {s}")
++        out[layer] = (rows, dim)
++    return out
++
++
++def engram_config(cfg, tables):
++    """config.json for DeepSeek's own pack: `cfg` plus `omlx_deepseek_v41.engram_tables`, one entry a table in
++    `tables` ({layer: shard}), in the form `openRawTable` reads."""
++    if "omlx_deepseek_v41" in cfg:
++        raise SystemExit("config.json: already has omlx_deepseek_v41; this converter writes it")
++    entries = {}
++    for layer, shard in sorted(tables.items()):
++        base = f"layers.{layer}.engram.embed"
++        entries[TEXT_PREFIX + base] = {"weight_file": shard, "weight_key": base + ".weight", "scale_file": shard,
++                                       "scale_key": base + ".scale", "bias_key": None, "bits": None, "group_size": None}
++    return dict(cfg, omlx_deepseek_v41={"version": 1, "engram_tables": entries})
++
++
++def check_engram_layers(cfg, found):
++    """`found` ({layer: (rows, head_dim)}) against the config's Engram layers, rows and head_dim."""
++    tc = cfg.get("text_config", cfg)
++    if not isinstance(tc, dict):
++        raise SystemExit("config.json: text_config is not an object")
++
++    def ints(key, default):
++        v = tc.get(key, default)
++        if v is None:
++            return None
++        if not isinstance(v, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in v):
++            raise SystemExit(f"config.json: {key} is not a list of non-negative integers: {v!r}")
++        return v
++
++    ids = ints("engram_layer_ids", [])
++    if len(set(ids)) != len(ids):
++        raise SystemExit(f"config.json: engram_layer_ids names a layer twice: {ids}")
++    rows_want = ints("engram_num_embeddings", None) or None
++    if rows_want is not None and len(rows_want) != len(ids):
++        raise SystemExit(f"config.json: engram_num_embeddings has {len(rows_want)} entries for {len(ids)} Engram layers")
++    dim_want = tc.get("engram_head_dim")
++    if dim_want is not None and (not isinstance(dim_want, int) or isinstance(dim_want, bool) or dim_want <= 0):
++        raise SystemExit(f"config.json: engram_head_dim is not a positive integer: {dim_want!r}")
++    if sorted(found) != sorted(ids):
++        raise SystemExit(f"Engram tables for layers {sorted(found)}, config.json names {ids}")
++    for i, layer in enumerate(ids):
++        rows, dim = found[layer]
++        want = rows_want[i] if rows_want is not None else None
++        if (want is not None and rows != want) or (dim_want is not None and dim != dim_want):
++            raise SystemExit(f"layers.{layer}.engram.embed: [{rows}, {dim}], config.json says [{want}, {dim_want}]")
++
++
++def plan_shard(h, mx=False, nv=False, own=False):
+     """The shard's new header, the side scales it owes ([(base, out, in, block-scale tensor)]) and, with `mx` or `nv`,
+-    its NVFP4 experts ([(base, out, in)])."""
++    its NVFP4 experts ([(base, out, in)]). With `own` (DeepSeek's own checkpoint) the fp8 Engram tables keep their
++    dtypes."""
+     meta = h.get("__metadata__")
+     t = {k: v for k, v in h.items() if k != "__metadata__"}
+     new = {}
+@@ -165,6 +264,10 @@
+             changed = True
+             new[k] = v
+             continue
++        if own and ENGRAM_RE.match(k):
++            # DeepSeek's fp8 Engram table: read as stored (`openRawTable` wants F8_E4M3 and F8_E8M0).
++            new[k] = v
++            continue
+         if v["dtype"] in ("F8_E4M3", "F8_E8M0"):
+             # NVFP4 expert scales, Engram scales: the same bytes as U8.
+             v["dtype"] = "U8"
+@@ -212,6 +315,38 @@
+         os.close(fd)
+ 
+ 
++
++def same_bytes(pa, na, ta, pb, nb, tb, chunk=256 << 20):
++    """Whether tensor `ta` of `pa` and `tb` of `pb` hold the same bytes, compared `chunk` at a time past the page cache:
++    a sampled tensor can be an Engram table of 100 GB, more than a whole read should hold in memory."""
++    (a0, a1), (b0, b1) = ta["data_offsets"], tb["data_offsets"]
++    if a1 - a0 != b1 - b0:
++        return False
++    fa, fb = os.open(pa, os.O_RDONLY), os.open(pb, os.O_RDONLY)
++    try:
++        if sys.platform == "darwin":
++            __import__("fcntl").fcntl(fa, 48, 1)
++            __import__("fcntl").fcntl(fb, 48, 1)
++        ba, bb = bytearray(min(chunk, a1 - a0)), bytearray(min(chunk, a1 - a0))
++        pos = 0
++        while pos < a1 - a0:
++            k = min(len(ba), a1 - a0 - pos)
++            for fd, buf, at in ((fa, ba, 8 + na + a0 + pos), (fb, bb, 8 + nb + b0 + pos)):
++                got = 0
++                while got < k:
++                    r = os.preadv(fd, [memoryview(buf)[got:k]], at + got)
++                    if r <= 0:
++                        raise SystemExit(f"{pa if fd == fa else pb}: short read")
++                    got += r
++            if memoryview(ba)[:k] != memoryview(bb)[:k]:
++                return False
++            pos += k
++        return True
++    finally:
++        os.close(fa)
++        os.close(fb)
++
++
+ E2M1_ZERO = (0, 8)
+ 
+ 
+@@ -356,13 +491,67 @@
+     return out
+ 
+ 
+-def convert(src, dst, mx=False, nv=False):
+-    os.makedirs(dst, exist_ok=True)
++def own_engram(src, shards):
++    """DeepSeek's own pack's config.json: the source's plus the Engram tables' entry, each table checked against the
++    config ({layer: shard} from the shard headers)."""
++    cfg = json.load(open(os.path.join(src, "config.json")))
++    found, where = {}, {}
++    for name in shards:
++        for layer, geo in engram_tables(read_header(os.path.join(src, name))[1], name).items():
++            if layer in found:
++                raise SystemExit(f"layers.{layer}.engram.embed: in {where[layer]} and {name}")
++            found[layer], where[layer] = geo, name
++    check_engram_layers(cfg, found)
++    return engram_config(cfg, where)
++
++
++def volume_of(path):
++    """The device id of the volume that holds `path`."""
++    return os.stat(path).st_dev
++
++
++def nearest_dir(path):
++    """`path`, or its nearest existing parent."""
++    p = os.path.abspath(path)
++    while not os.path.exists(p):
++        p = os.path.dirname(p)
++    return p
++
++
++def fsync_path(path):
++    fd = os.open(path, os.O_RDONLY)
++    try:
++        os.fsync(fd)
++    finally:
++        os.close(fd)
++
++
++def convert(src, dst, mx=False, nv=False, own=False, across=False):
++    # DST replaces its own entries (each shard name is removed, then cloned or linked from SRC): DST at SRC, or inside
++    # it, would delete the source's shards.
++    rs, rd = os.path.realpath(src), os.path.realpath(dst)
++    if rd == rs or rd.startswith(rs + os.sep):
++        raise SystemExit(f"{dst}: is {src} or inside it; the converter writes DST entry by entry and would delete the "
++                         "source's shards. Pick a DST outside SRC")
+     idx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
+     shards = sorted(set(idx["weight_map"].values()))
+     for name in shards:
+         if not os.path.exists(os.path.join(src, name)):
+             raise SystemExit(f"{name}: missing in {src}")
++    # A rewritten shard is an APFS clone of its source (through any link): across volumes `cp -c` copies it whole.
++    dvol = volume_of(nearest_dir(dst))
++    if not across:
++        for name in shards:
++            if volume_of(os.path.join(src, name)) != dvol:
++                raise SystemExit(f"{dst}: not on the volume of {os.path.join(src, name)}; a rewritten shard is an APFS clone "
++                                 "of its source, and across volumes `cp -c` copies it whole (hundreds of GB). Put DST on "
++                                 "SRC's volume, or pass --copy-across-volumes to accept the full copies")
++    os.makedirs(dst, exist_ok=True)
++    # The claim's marker goes first: until the check passes, DST is not a pack the plugin serves.
++    for p in (os.path.join(dst, SIDE), os.path.join(dst, SIDE_PARTIAL)):
++        if os.path.lexists(p):
++            os.remove(p)
++    own_cfg = own_engram(src, shards) if own else None
+     weight_map = {}
+     side_tensors = []  # (key, bytes, shape)
+     found = {}  # (layer, proj) -> {expert: global}, with `nv`
+@@ -371,7 +560,7 @@
+         sp = os.path.join(src, name)
+         dp = os.path.join(dst, name)
+         n, h = read_header(sp)
+-        new, side, changed, experts = plan_shard(h, mx, nv)
++        new, side, changed, experts = plan_shard(h, mx, nv, own)
+         if os.path.lexists(dp):
+             os.remove(dp)
+         for base, out, inn, bk in side:
+@@ -412,8 +601,8 @@
+     for k, data, shape in side_tensors:
+         weight_map[k] = SIDE
+         total += len(data)
+-    write_side(os.path.join(dst, SIDE), side_tensors)
+-    print(f"{SIDE}: {len(side_tensors)} row-scale tensors, {off} B", flush=True)
++    write_side(os.path.join(dst, SIDE_PARTIAL), side_tensors)
++    print(f"{SIDE}: {len(side_tensors)} row-scale tensors, {off} B (as {SIDE_PARTIAL} until the check passes)", flush=True)
+     if nv:
+         globals_ = global_tensors(found)
+         write_side(os.path.join(dst, EXPERT_SIDE), globals_, "BF16")
+@@ -430,9 +619,17 @@
+         os.remove(dv)
+     shutil.copyfile(DRAFT_VOCAB_SRC, dv)
+     print(f"{DRAFT_VOCAB}: DSpark's draft vocabulary, {len(open(dv).read().split())} ids", flush=True)
++    if own:
++        cp = os.path.join(dst, "config.json")
++        if os.path.lexists(cp):
++            os.remove(cp)
++        with open(cp, "w") as f:
++            json.dump(own_cfg, f, indent=2)
++            f.write("\n")
++        print(f"config.json: written, {len(own_cfg['omlx_deepseek_v41']['engram_tables'])} fp8 Engram tables named", flush=True)
+     # Everything else (config, tokenizer, the reference code) as links.
+     for e in os.listdir(src):
+-        if e in shards or e == "model.safetensors.index.json" or e.startswith("."):
++        if e in shards or e == "model.safetensors.index.json" or e.startswith(".") or (own and e == "config.json"):
+             continue
+         dp = os.path.join(dst, e)
+         if not os.path.lexists(dp):
+@@ -458,16 +655,31 @@
+     return base, f"{bad} values differ" if bad else None
+ 
+ 
+-def check(src, dst, mx=False, nv=False):
++def check(src, dst, mx=False, nv=False, own=False, side=SIDE):
++    """DST against SRC; `side`: the file that holds the side shard (SIDE_PARTIAL straight after a conversion)."""
+     idx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
+     sidx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
+-    sn, sh = read_header(os.path.join(dst, SIDE))
++    if not os.path.isfile(os.path.join(dst, side)):
++        if os.path.lexists(os.path.join(dst, SIDE_PARTIAL)):
++            raise SystemExit(f"{dst}: holds {SIDE_PARTIAL} and no {SIDE}: its conversion did not finish or its check "
++                             "failed. Convert again")
++        raise SystemExit(f"{dst}: no {side}; not a pack this converter wrote")
++    sn, sh = read_header(os.path.join(dst, side))
+     rng = random.Random(1234)
+     n_fp8 = n_fp4 = n_relabel = 0
+     mx_jobs = []
+     sides = {}
+     n_nv = 0
+     found = {}
++    n_engram = 0
++    if own:
++        # config.json written, not linked: the source's plus exactly the Engram entry the shards call for.
++        cp = os.path.join(dst, "config.json")
++        if os.path.islink(cp) or not os.path.isfile(cp):
++            raise SystemExit(f"{cp}: not a written file")
++        want = own_engram(src, sorted(set(sidx["weight_map"].values())))
++        if json.load(open(cp)) != want:
++            raise SystemExit(f"{cp}: not the source config plus its Engram tables' entry")
+     if nv:
+         gn, gh = read_header(os.path.join(dst, EXPERT_SIDE))
+     for name in sorted(set(sidx["weight_map"].values())):
+@@ -527,12 +739,12 @@
+             if k.endswith(".scale") and ".engram.embed." not in k and k[:-6] + ".weight" in oh:
+                 base = k[:-6]
+                 if oh[base + ".weight"]["dtype"] == "F8_E4M3":
+-                    nv = nh[base + ".block_scale"]
+-                    if nv["data_offsets"] != v["data_offsets"]:
++                    nt = nh[base + ".block_scale"]
++                    if nt["data_offsets"] != v["data_offsets"]:
+                         raise SystemExit(f"{k}: block grid moved")
+                     out, inn = oh[base + ".weight"]["shape"]
+                     grid = read_tensor(os.path.join(src, name), on, v)
+-                    rows = read_tensor(os.path.join(dst, SIDE), sn, sh[base + ".scales"])
++                    rows = read_tensor(os.path.join(dst, side), sn, sh[base + ".scales"])
+                     gc = -(-inn // BLOCK)
+                     if sh[base + ".scales"]["shape"] != [out, inn // BLOCK] or len(rows) != out * gc:
+                         raise SystemExit(f"{base}.scales: shape")
+@@ -541,24 +753,27 @@
+                             raise SystemExit(f"{base}.scales: row {r} is not its block's scale")
+                     n_fp8 += 1
+                 else:
+-                    nv = nh[base + ".scales"]
+-                    if nv["data_offsets"] != v["data_offsets"] or nv["dtype"] != "U8":
++                    nt = nh[base + ".scales"]
++                    if nt["data_offsets"] != v["data_offsets"] or nt["dtype"] != "U8":
+                         raise SystemExit(f"{k}: fp4 scale moved")
+                     n_fp4 += 1
+                 continue
+-            nv = nh[k]
+-            if nv["data_offsets"] != v["data_offsets"] or nbytes(nv) != nbytes(v):
++            nt = nh[k]
++            if nt["data_offsets"] != v["data_offsets"] or nbytes(nt) != nbytes(v):
+                 raise SystemExit(f"{k}: moved or resized")
+-            if nv["dtype"] != v["dtype"]:
++            if nt["dtype"] != v["dtype"]:
++                if own and ENGRAM_RE.match(k):
++                    raise SystemExit(f"{k}: relabelled {nt['dtype']}; DeepSeek's fp8 Engram table keeps {v['dtype']}")
+                 n_relabel += 1
++            n_engram += bool(own and k.endswith(".engram.embed.weight"))
+             if idx["weight_map"].get(k) != name:
+                 raise SystemExit(f"{k}: the index does not name {name}")
+-        # A sample of tensors byte for byte (clones share the blocks; this proves the header kept every offset).
+-        keys = [] if compact else [k for k in oh if k != "__metadata__" and not k.endswith(".scale") and k in nh]
++        # A sample of tensors byte for byte (clones share the blocks; this proves the header kept every offset). A shard
++        # linked to its source is the same file: nothing to compare.
++        linked = os.path.realpath(os.path.join(dst, name)) == os.path.realpath(os.path.join(src, name))
++        keys = [] if compact or linked else [k for k in oh if k != "__metadata__" and not k.endswith(".scale") and k in nh]
+         for k in rng.sample(keys, min(4, len(keys))):
+-            a = read_tensor(os.path.join(src, name), on, oh[k])
+-            b = read_tensor(os.path.join(dst, name), nn, nh[k])
+-            if a != b:
++            if not same_bytes(os.path.join(src, name), on, oh[k], os.path.join(dst, name), nn, nh[k]):
+                 raise SystemExit(f"{k}: bytes differ")
+     if mx_jobs:
+         from multiprocessing import Pool
+@@ -582,16 +797,40 @@
+     print(f"check: {DRAFT_VOCAB} present, {'the shipped list' if same else 'not the shipped list (a rebuilt one?)'}")
+     print(f"check: {n_fp8} fp8 grids expanded exactly, {n_fp4} fp4 scales renamed, {n_relabel} tensors relabelled, "
+           f"{len(mx_jobs)} NVFP4 experts equal as mxfp4 value for value, offsets all kept")
++    if own:
++        print(f"check: {n_engram} fp8 Engram tables kept as F8_E4M3 + F8_E8M0 in place, config.json names each (omlx_deepseek_v41.engram_tables)")
+ 
+ 
+-if __name__ == "__main__":
+-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
++def main(argv):
++    flags = [a for a in argv if a.startswith("--")]
++    for f in flags:
++        if f not in FLAGS:
++            raise SystemExit(f"{f}: not a flag of this converter ({', '.join(FLAGS)})")
++    args = [a for a in argv if not a.startswith("--")]
+     if len(args) != 2:
+         raise SystemExit(__doc__)
+-    mx = "--experts-mxfp4" in sys.argv
+-    nv = not mx
++    mx = "--experts-mxfp4" in flags
++    # DeepSeek's own checkpoint (no NVFP4 experts, no globals): its fp8 Engram tables stay as stored.
++    own = deepseek_own(json.load(open(os.path.join(args[0], "config.json"))))
++    if own and mx:
++        raise SystemExit("--experts-mxfp4: DeepSeek's own checkpoint ships its routed experts as MXFP4 already")
++    nv = not mx and not own
+     if mx:
+         mx_init()
+-    if "--check" not in sys.argv:
+-        convert(args[0], args[1], mx, nv)
+-    check(args[0], args[1], mx, nv)
++    if "--check" in flags:
++        check(args[0], args[1], mx, nv, own)
++        return
++    convert(args[0], args[1], mx, nv, own, "--copy-across-volumes" in flags)
++    check(args[0], args[1], mx, nv, own, SIDE_PARTIAL)
++    # On disk before the marker takes its name: what the check read, then the name, then the folder entry.
++    for e in (SIDE_PARTIAL, "model.safetensors.index.json", "config.json", EXPERT_SIDE):
++        p = os.path.join(args[1], e)
++        if os.path.isfile(p) and not os.path.islink(p):
++            fsync_path(p)
++    os.replace(os.path.join(args[1], SIDE_PARTIAL), os.path.join(args[1], SIDE))
++    fsync_path(args[1])
++    print(f"{SIDE}: in place (the check passed): {args[1]} is a pack nvfp4_ds41 claims")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1:])

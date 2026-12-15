@@ -30,6 +30,7 @@ const flash_attn = @import("prompt/flash_attn.zig");
 const scratch_attn = @import("prompt/scratch_attn.zig");
 const keep_wide = @import("prompt/keep_wide.zig");
 const ablation = @import("ablation.zig");
+const phase_prof = @import("../phase_prof.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -331,6 +332,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         try dsv41.warmDraftVocab(m.mdl, dsv41.draftSampleOn());
     };
     try dsv41.syncWarm(m.mdl);
+    phase_prof.arm(m.mdl.n_layers, m.cfg.num_experts);
     m.bank = null;
     m.bank_streams = false;
     m.owner = 0;
@@ -479,6 +481,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.parked.deinit(gpa);
     if (m.idle) |*k| k.deinit();
     freeTap(m);
+    phase_prof.finish(m.s);
     m.mdl.deinit();
     m.weights.deinit();
     gpa.destroy(m);
