@@ -42,7 +42,7 @@ const CompileFn = *const fn (
     mlx.mlx_vector_array,
     mlx.mlx_stream,
     bool,
-    c_int,
+    bool,
 ) callconv(.c) c_int;
 const RunFn = *const fn (
     *mlx.mlx_vector_array,
@@ -74,7 +74,7 @@ const Symbols = struct {
     free_fn: FreeFn,
     compile_fn: CompileFn,
     run_fn: RunFn,
-    run_into_fn: RunIntoFn,
+    run_into_fn: ?RunIntoFn = null,
     stats_fn: StatsFn,
     run_lazy_fn: ?RunLazyFn = null,
 };
@@ -333,14 +333,14 @@ fn getSymbols() ?*const Symbols {
     const p_run_lazy = lookupMacSym("mlx_precompiled_graph_run_lazy");
 
     if (p_new != null and p_free != null and p_compile != null and
-        p_run != null and p_run_into != null and p_stats != null)
+        p_run != null and p_stats != null)
     {
         g_syms = .{
             .new_fn = @ptrCast(@alignCast(p_new.?)),
             .free_fn = @ptrCast(@alignCast(p_free.?)),
             .compile_fn = @ptrCast(@alignCast(p_compile.?)),
             .run_fn = @ptrCast(@alignCast(p_run.?)),
-            .run_into_fn = @ptrCast(@alignCast(p_run_into.?)),
+            .run_into_fn = if (p_run_into) |pri| @ptrCast(@alignCast(pri)) else null,
             .stats_fn = @ptrCast(@alignCast(p_stats.?)),
             .run_lazy_fn = if (p_run_lazy) |pl| @ptrCast(@alignCast(pl)) else null,
         };
@@ -550,7 +550,8 @@ pub const Graph = struct {
             mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(out_vec);
 
-        try mlx.check(syms.run_into_fn(self.raw, in_vec, out_vec, async_run));
+        const run_into_fn = syms.run_into_fn orelse return error.PrecompiledGraphUnavailable;
+        try mlx.check(run_into_fn(self.raw, in_vec, out_vec, async_run));
     }
 };
 
@@ -638,7 +639,8 @@ pub fn compileWithOpts(
     var raw_g = syms.new_fn();
     metal_launch.enterPgCapture();
     defer metal_launch.exitPgCapture();
-    const rc = syms.compile_fn(&raw_g, cls, sample_vec, s, allow_fusion, early_kick_ops);
+    _ = early_kick_ops;
+    const rc = syms.compile_fn(&raw_g, cls, sample_vec, s, allow_fusion, true);
     if (rc != 0) {
         if (raw_g.ctx != null) _ = syms.free_fn(raw_g);
         var err_buf: [256]u8 = undefined;
