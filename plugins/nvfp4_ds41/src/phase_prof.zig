@@ -132,7 +132,8 @@ pub const covers = std.enums.EnumArray(Phase, []const u8).init(.{
 pub const Kind = enum(u8) { chunk, step, round, batch };
 const n_kinds = std.enums.values(Kind).len;
 
-/// Trunk layers and routed experts the unique-expert count covers (DeepSeek-V4.1: 43 and 384).
+/// Layers and routed experts the unique-expert count covers (DeepSeek-V4.1: 40 trunk layers plus the DSpark stages, and
+/// 384 experts).
 const MAX_LAYERS = 64;
 const MAX_E = 512;
 const EW = MAX_E / 64;
