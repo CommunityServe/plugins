@@ -385,6 +385,7 @@ var g_moe_1exp_view_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(defa
 
 /// Whether decode GEMV paths bind zero-copy `[1, ...]` axis-0 views over `[E, ...]` expert banks (`MLX_SERVE_QWEN4_MOE_1EXP_VIEW`, default `true`).
 pub fn moe1ExpViewEnabled() bool {
+    if (kit.quicksilver_bridge.inSession()) return false;
     const cached = g_moe_1exp_view_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_1EXP_VIEW")) |v| v[0] != '0' else true;
@@ -1783,7 +1784,9 @@ pub fn stats() struct { gemm: u64, gemv: u64 } {
 }
 
 pub fn swigluUnclamped(gate: Array, up: Array, s: Stream) !Array {
-    if (try fused_act.fusedSwiGLU(s, gate, up)) |fast| return fast;
+    if (!kit.quicksilver_bridge.inSession()) {
+        if (try fused_act.fusedSwiGLU(s, gate, up)) |fast| return fast;
+    }
     const act = try cmm.silu(gate, s);
     defer _ = mlx.mlx_array_free(act);
     var out = mlx.mlx_array_new();
@@ -1793,7 +1796,11 @@ pub fn swigluUnclamped(gate: Array, up: Array, s: Stream) !Array {
 }
 
 fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
-    if (try fused_act.swigluJoined(s, gate_up)) |fast| return fast;
+    if (kit.quicksilver_bridge.inSession()) {
+        if (kit.quicksilver_bridge.hookFusedSwigluJoined(gate_up)) |fast| return fast;
+    } else {
+        if (try fused_act.swigluJoined(s, gate_up)) |fast| return fast;
+    }
     const st = [_]c_int{ 1, 1 };
     var gate = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate);
@@ -1805,8 +1812,14 @@ fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
 }
 
 pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
-    if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
-        return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
+    if (kit.quicksilver_bridge.inSession()) {
+        if (kit.quicksilver_bridge.hookMoeRouteTopK(logits, k, dt)) |rt| {
+            return .{ .inds = rt.inds, .scores = rt.scores, .gate_logit = .{ .ctx = null } };
+        }
+    } else {
+        if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
+            return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
+        }
     }
 
     // Chain fallback: softmax(f32) -> argpartition top-k -> take_along_axis -> normalize
@@ -1923,6 +1936,7 @@ fn preparePrefillRoutingHint8(inds_u32: Array, total_pairs: c_int, e: c_int, top
         try mlx.check(mlx.mlx_astype(&rmap, quo, .uint32, s));
     }
 
+    if (kit.quicksilver_bridge.inSession()) return error.UnsupportedInSession;
     const tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_pairs, e, bm_tile, s);
     return .{ .order = order, .rmap = rmap, .tiles = tiles };
 }
@@ -4513,9 +4527,12 @@ fn forwardAtLayer(
     else blk_fb: {
         var shared_out: Array = .{ .ctx = null };
         defer cmm.freeArr(&shared_out);
-        if (try gates.fusedSigmoidGateMul(s, s_down, sg_for_fuse, 1)) |fast_sh| {
-            shared_out = fast_sh;
-        } else {
+        if (!kit.quicksilver_bridge.inSession()) {
+            if (try gates.fusedSigmoidGateMul(s, s_down, sg_for_fuse, 1)) |fast_sh| {
+                shared_out = fast_sh;
+            }
+        }
+        if (shared_out.ctx == null) {
             var sg_sig = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sg_sig);
             try mlx.check(mlx.mlx_sigmoid(&sg_sig, sg_for_fuse, s));

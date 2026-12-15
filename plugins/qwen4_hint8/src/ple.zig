@@ -48,6 +48,7 @@ pub fn gatherBatchGpu(
 extern "c" fn _mlx_array_is_row_contiguous(res: *bool, arr: mlx.mlx_array) c_int;
 
 inline fn isRowContiguous(arr: Array) bool {
+    if (kit.quicksilver_bridge.hookArrayIsRowContiguous(arr)) |rc| return rc;
     var ok = false;
     return _mlx_array_is_row_contiguous(&ok, arr) == 0 and ok;
 }

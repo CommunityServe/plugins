@@ -3991,7 +3991,7 @@ pub const Dflash2State = struct {
         }
 
         const do_prof = df2ProfEnabled() and (self.ctx_len >= 1000) and (g_df2_prof_round.fetchAdd(1, .monotonic) == 49);
-        if (!do_prof and precompiled_graph.isDflash2Enabled() and precompiled_graph.isAvailable() and w.selector != null and !noSelectorEnabled()) {
+        if (!do_prof and precompiled_graph.isDflash2Enabled() and precompiled_graph.isAvailableFor(.df2) and w.selector != null and !noSelectorEnabled()) {
             if (try self.trySoloTreeCandidatesHostPrecompiled(w, anchor_token, embed_w, lm_head, q2_draft_head, suppress_mask, eff_drafts)) |pg_dc_val| {
                 var pg_dc = pg_dc_val;
                 defer pg_dc.deinit();
@@ -4495,7 +4495,7 @@ pub const Dflash2State = struct {
         suppress_mask: ?Array,
         eff_drafts: usize,
     ) !?DraftCandidates {
-        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return null;
         const s = w.s;
         if (!mlx.streamIsGpu(s) or w.selector == null or noSelectorEnabled()) return null;
         const cfg = &w.config;
@@ -4670,7 +4670,8 @@ pub const Dflash2State = struct {
                     .has_sm = has_sm,
                 };
                 const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
-                var compiled_g = precompiled_graph.compile(
+                var compiled_g = precompiled_graph.compileFor(
+                    .df2,
                     SoloDf2PgBuildCtx,
                     &bctx,
                     buildSoloDf2Candidates,
@@ -4700,7 +4701,7 @@ pub const Dflash2State = struct {
             },
         };
 
-        const lazy_mode = precompiled_graph.isLazyAvailable();
+        const lazy_mode = precompiled_graph.isLazyAvailableFor(.df2);
         if (!g_df2_pg_solo_engaged_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 solo draft (Q={d}, eff_drafts={d}, cap={d}, splits={d}, lazy={})\n", .{
                 q_len, eff_drafts, self.cap, splits, lazy_mode,
@@ -4749,7 +4750,7 @@ pub const Dflash2State = struct {
         suppress_mask: ?Array,
         eff_drafts: usize,
     ) !?DraftCandidates {
-        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return null;
         const cfg = &w.config;
         const is_causal = causalEnabled(cfg.is_causal);
         const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
@@ -4819,7 +4820,7 @@ pub const Dflash2State = struct {
         q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         suppress_mask: ?Array,
     ) !?DraftCandidates {
-        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return null;
         const cfg = &w.config;
         const prefix_len = prefix_tokens.len;
         if (prefix_len < 2 or prefix_len > 31 or eff_drafts == 0) return null;
@@ -6481,7 +6482,7 @@ pub const Dflash2State = struct {
         is_fork: bool,
         out_buf: []Array,
     ) !?usize {
-        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailable()) return null;
+        if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return null;
         const s = w.s;
         const b_cnt = states.len;
         if (!mlx.streamIsGpu(s) or b_cnt < 2 or b_cnt > max_dflash_batch or anchor_tokens.len != b_cnt) return null;
@@ -6750,7 +6751,8 @@ pub const Dflash2State = struct {
                     .has_sm = has_sm,
                 };
                 const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
-                var compiled_g = precompiled_graph.compile(
+                var compiled_g = precompiled_graph.compileFor(
+                    .df2,
                     BatchDf2PgBuildCtx,
                     &bctx,
                     buildBatchDf2Pooled,
@@ -6780,7 +6782,7 @@ pub const Dflash2State = struct {
             },
         };
 
-        const lazy_mode = precompiled_graph.isLazyAvailable();
+        const lazy_mode = precompiled_graph.isLazyAvailableFor(.df2);
         if (!g_df2_pg_batch_engaged_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged PrecompiledGraph DFlash2 batch draft (B={d}, Q={d}, eff_drafts={d}, pool_cap={d}, fork={}, splits={d}, lazy={})\n", .{
                 b_cnt, q_len, eff_drafts, pool.cap, is_fork, sk.splits, lazy_mode,
@@ -11169,6 +11171,7 @@ pub const Dflash2GroupKvPool = struct {
 
     pub fn deinit(self: *Dflash2GroupKvPool) void {
         for (0..max_pool_layers) |li| {
+            kit.quicksilver_bridge.unpinPersistentArray(self.kv[li]);
             cmm.freeArr(&self.kv[li]);
             cmm.freeArr(&self.sync[li]);
         }
@@ -11245,6 +11248,9 @@ pub const Dflash2GroupKvPool = struct {
             const ev = mlx.mlx_vector_array_new_data(&self.kv, n_layers);
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_eval(ev));
+            for (0..n_layers) |li| {
+                kit.quicksilver_bridge.pinPersistentArray(self.kv[li]);
+            }
             self.n_layers = n_layers;
             self.cap = want_cap;
             self.hkv = hkv;
@@ -11300,8 +11306,10 @@ pub const Dflash2GroupKvPool = struct {
         defer _ = mlx.mlx_vector_array_free(ev);
         try mlx.check(mlx.mlx_eval(ev));
         for (0..n_layers) |li| {
+            kit.quicksilver_bridge.unpinPersistentArray(self.kv[li]);
             cmm.freeArr(&self.kv[li]);
             self.kv[li] = new_kvs[li];
+            kit.quicksilver_bridge.pinPersistentArray(self.kv[li]);
         }
         var r: usize = new_cap;
         while (r > old_cap) {

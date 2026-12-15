@@ -3820,6 +3820,9 @@ pub const TrunkGroupKvPool = struct {
 
     pub fn deinit(self: *TrunkGroupKvPool) void {
         for (0..max_pool_layers) |qi| {
+            kit.quicksilver_bridge.unpinPersistentArray(self.kv_pool[qi]);
+            kit.quicksilver_bridge.unpinPersistentArray(self.raw_tail_pool[qi]);
+            kit.quicksilver_bridge.unpinPersistentArray(self.pooled_k_pool[qi]);
             cmm.freeArr(&self.kv_pool[qi]);
             cmm.freeArr(&self.kv_dep[qi]);
             cmm.freeArr(&self.raw_tail_pool[qi]);
@@ -3926,6 +3929,11 @@ pub const TrunkGroupKvPool = struct {
             const ev = mlx.mlx_vector_array_new_data(&init_buf, n_init);
             defer _ = mlx.mlx_vector_array_free(ev);
             try mlx.check(mlx.mlx_eval(ev));
+            for (0..n_layers) |qi| {
+                kit.quicksilver_bridge.pinPersistentArray(self.kv_pool[qi]);
+                kit.quicksilver_bridge.pinPersistentArray(self.raw_tail_pool[qi]);
+                kit.quicksilver_bridge.pinPersistentArray(self.pooled_k_pool[qi]);
+            }
             self.n_layers = n_layers;
             self.cap = want_cap;
             self.hkv = hkv;
@@ -4005,12 +4013,18 @@ pub const TrunkGroupKvPool = struct {
         defer _ = mlx.mlx_vector_array_free(ev);
         try mlx.check(mlx.mlx_eval(ev));
         for (0..n_layers) |qi| {
+            kit.quicksilver_bridge.unpinPersistentArray(self.kv_pool[qi]);
             cmm.freeArr(&self.kv_pool[qi]);
             self.kv_pool[qi] = new_kvs[qi];
+            kit.quicksilver_bridge.pinPersistentArray(self.kv_pool[qi]);
+            kit.quicksilver_bridge.unpinPersistentArray(self.raw_tail_pool[qi]);
             cmm.freeArr(&self.raw_tail_pool[qi]);
             self.raw_tail_pool[qi] = new_tails[qi];
+            kit.quicksilver_bridge.pinPersistentArray(self.raw_tail_pool[qi]);
+            kit.quicksilver_bridge.unpinPersistentArray(self.pooled_k_pool[qi]);
             cmm.freeArr(&self.pooled_k_pool[qi]);
             self.pooled_k_pool[qi] = new_pooled[qi];
+            kit.quicksilver_bridge.pinPersistentArray(self.pooled_k_pool[qi]);
         }
         var r: usize = new_cap;
         while (r > old_cap) {

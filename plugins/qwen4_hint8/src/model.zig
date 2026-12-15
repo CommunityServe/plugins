@@ -90,6 +90,8 @@ pub const SlotState = struct {
     kv_pool_epoch: u64 = 0,
     /// Persistent solo B=1 lazy-commit in-place GDN state (`MLX_SERVE_QWEN4_SOLO_LAZY_GDN=1`).
     solo_gdn_lazy: SoloLazyGdnState = .{},
+    /// Request-scoped Quicksilver pinned KV view spans (unpinned strictly on `reset()`/`deinit()`).
+    qs_kv_pins: [32]kit.quicksilver_bridge.PinnedRange = @splat(.{}),
 
     pub fn init(allocator: std.mem.Allocator, num_layers: usize) !SlotState {
         const ql = try allocator.alloc(attn.QsaSlotLayer, num_layers);
@@ -110,6 +112,7 @@ pub const SlotState = struct {
         self.kv_pool_bound = false;
         self.kv_pool_epoch +%= 1;
         self.solo_gdn_lazy.deinit(self.allocator);
+        for (&self.qs_kv_pins) |*pr| kit.quicksilver_bridge.unpinArraySpan(pr);
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
         for (self.qsa_layers) |*q| q.deinit();

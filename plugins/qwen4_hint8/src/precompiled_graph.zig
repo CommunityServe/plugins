@@ -22,6 +22,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
 const metal_launch = kit.metal_launch;
+const qs_b = kit.quicksilver_bridge;
 
 pub const MlxPrecompiledGraph = extern struct {
     ctx: ?*anyopaque = null,
@@ -121,6 +122,7 @@ pub fn parseEarlyKick(raw_opt: ?[]const u8) c_int {
 }
 
 pub fn isEnabled() bool {
+    if (qs_b.enabledTrunk()) return true;
     const cached = g_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |raw|
@@ -138,6 +140,7 @@ pub fn setOverrideForTest(val: u8) u8 {
 }
 
 pub fn isBatchEnabled() bool {
+    if (qs_b.enabledTrunk()) return true;
     const cached = g_batch_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |raw|
@@ -155,6 +158,7 @@ pub fn setBatchOverrideForTest(val: u8) u8 {
 }
 
 pub fn isDflash2Enabled() bool {
+    if (qs_b.enabledDf2()) return true;
     const cached = g_df2_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = if (std.c.getenv("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |raw|
@@ -352,27 +356,59 @@ fn getSymbols() ?*const Symbols {
     return null;
 }
 
-/// Returns true iff all 6 base `mlx_precompiled_graph*` symbols are resolved in the loaded `libmlxc`.
-pub fn isAvailable() bool {
+pub const GraphKind = enum {
+    generic,
+    df2,
+    trunk,
+};
+
+fn qsActiveFor(kind: GraphKind) bool {
+    return switch (kind) {
+        .generic => qs_b.enabledAll(),
+        .df2 => qs_b.enabledDf2(),
+        .trunk => qs_b.enabledTrunk(),
+    };
+}
+
+/// Returns true iff Quicksilver direct Metal is enabled for `kind` OR the 6 base `mlx_precompiled_graph*` symbols are resolved.
+pub fn isAvailableFor(kind: GraphKind) bool {
+    if (qsActiveFor(kind)) return true;
     return getSymbols() != null;
 }
 
+/// Returns true iff Quicksilver direct Metal is globally enabled OR the 6 base `mlx_precompiled_graph*` symbols are resolved.
+pub fn isAvailable() bool {
+    return isAvailableFor(.generic);
+}
+
 /// Returns true iff `mlx_precompiled_graph_run_lazy` is resolved in `libmlxc` AND
-/// `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY` is not `"0"` / `"false"` (default ON).
-pub fn isLazyAvailable() bool {
+/// `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY` is not `"0"` / `"false"` (default ON),
+/// and Quicksilver direct Metal is not handling `kind`.
+pub fn isLazyAvailableFor(kind: GraphKind) bool {
+    if (qsActiveFor(kind)) return false;
     const syms = getSymbols() orelse return false;
     if (syms.run_lazy_fn == null) return false;
     return isLazyEnabled();
 }
 
+pub fn isLazyAvailable() bool {
+    return isLazyAvailableFor(.generic);
+}
+
 pub const Graph = struct {
     raw: MlxPrecompiledGraph = .{ .ctx = null },
+    qs_graph: ?*qs_b.QsGraph = null,
+    qs_stream: mlx.mlx_stream = .{ .ctx = null },
 
     pub fn isValid(self: Graph) bool {
-        return self.raw.ctx != null;
+        return self.qs_graph != null or self.raw.ctx != null;
     }
 
     pub fn deinit(self: *Graph) void {
+        if (self.qs_graph) |qg| {
+            qg.deinit();
+            self.qs_graph = null;
+        }
         if (self.raw.ctx != null) {
             if (getSymbols()) |syms| {
                 _ = syms.free_fn(self.raw);
@@ -382,6 +418,14 @@ pub const Graph = struct {
     }
 
     pub fn stats(self: Graph) !Stats {
+        if (self.qs_graph) |qg| {
+            return .{
+                .num_ops = qg.cmdCount(),
+                .arena_bytes = qg.arenaHighWater(),
+                .num_inputs = qg.in_count,
+                .num_outputs = qg.numOutputs(),
+            };
+        }
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
         var out: Stats = .{};
@@ -403,6 +447,9 @@ pub const Graph = struct {
         out_buf: []mlx.mlx_array,
         async_run: bool,
     ) !usize {
+        if (self.qs_graph) |qg| {
+            return qg.runIntoBuf(inputs, out_buf, self.qs_stream);
+        }
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -448,6 +495,9 @@ pub const Graph = struct {
         inputs: []const mlx.mlx_array,
         out_buf: []mlx.mlx_array,
     ) !usize {
+        if (self.qs_graph) |qg| {
+            return qg.runIntoBuf(inputs, out_buf, self.qs_stream);
+        }
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
         const lazy_fn = syms.run_lazy_fn orelse return self.runIntoBuf(inputs, out_buf, true);
@@ -495,6 +545,19 @@ pub const Graph = struct {
         inputs: []const mlx.mlx_array,
         async_run: bool,
     ) ![]mlx.mlx_array {
+        if (self.qs_graph) |qg| {
+            const n = qg.numOutputs();
+            const out_slice = try alloc.alloc(mlx.mlx_array, n);
+            @memset(out_slice, .{ .ctx = null });
+            errdefer {
+                for (out_slice) |a| {
+                    if (a.ctx != null) _ = mlx.mlx_array_free(a);
+                }
+                alloc.free(out_slice);
+            }
+            _ = try qg.runIntoBuf(inputs, out_slice, self.qs_stream);
+            return out_slice;
+        }
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -535,6 +598,7 @@ pub const Graph = struct {
         outputs: []const mlx.mlx_array,
         async_run: bool,
     ) !void {
+        if (self.qs_graph != null) return error.PrecompiledGraphUnavailable;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -567,7 +631,19 @@ pub fn compile(
     s: mlx.mlx_stream,
     early_kick_ops: c_int,
 ) !Graph {
-    return compileWithOpts(CtxType, ctx_ptr, build_fn, sample_inputs, s, allowFusion(), early_kick_ops);
+    return compileWithOptsFor(.generic, CtxType, ctx_ptr, build_fn, sample_inputs, s, allowFusion(), early_kick_ops);
+}
+
+pub fn compileFor(
+    kind: GraphKind,
+    comptime CtxType: type,
+    ctx_ptr: *CtxType,
+    comptime build_fn: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+    sample_inputs: []const mlx.mlx_array,
+    s: mlx.mlx_stream,
+    early_kick_ops: c_int,
+) !Graph {
+    return compileWithOptsFor(kind, CtxType, ctx_ptr, build_fn, sample_inputs, s, allowFusion(), early_kick_ops);
 }
 
 pub fn compileWithOpts(
@@ -579,6 +655,24 @@ pub fn compileWithOpts(
     allow_fusion: bool,
     early_kick_ops: c_int,
 ) !Graph {
+    return compileWithOptsFor(.generic, CtxType, ctx_ptr, build_fn, sample_inputs, s, allow_fusion, early_kick_ops);
+}
+
+pub fn compileWithOptsFor(
+    kind: GraphKind,
+    comptime CtxType: type,
+    ctx_ptr: *CtxType,
+    comptime build_fn: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+    sample_inputs: []const mlx.mlx_array,
+    s: mlx.mlx_stream,
+    allow_fusion: bool,
+    early_kick_ops: c_int,
+) !Graph {
+    if (qsActiveFor(kind)) {
+        const domain: qs_b.ArenaDomain = if (kind == .df2) .df2 else .trunk;
+        const qg = try qs_b.compileGraph(CtxType, ctx_ptr, build_fn, sample_inputs, s, domain);
+        return .{ .qs_graph = qg, .qs_stream = s };
+    }
     const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
 
     const Wrapper = struct {
@@ -1346,6 +1440,13 @@ test "qwen4_hint8: precompiled_graph env parsing and test override" {
     try testing.expectEqual(@as(c_int, 16), parseEarlyKick("16"));
     try testing.expectEqual(@as(c_int, 64), parseEarlyKick(" 64 "));
     try testing.expectEqual(max_early_kick_ops, parseEarlyKick("999999"));
+
+    const prev_qs_all = qs_b.setAllOverrideForTest(1);
+    defer _ = qs_b.setAllOverrideForTest(prev_qs_all);
+    const prev_qs_df2 = qs_b.setDf2OverrideForTest(1);
+    defer _ = qs_b.setDf2OverrideForTest(prev_qs_df2);
+    const prev_qs_tr = qs_b.setTrunkOverrideForTest(1);
+    defer _ = qs_b.setTrunkOverrideForTest(prev_qs_tr);
 
     const prev = setOverrideForTest(2);
     defer _ = setOverrideForTest(prev);
