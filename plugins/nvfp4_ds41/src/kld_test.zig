@@ -1,9 +1,11 @@
 //! The in-process KLD of a lossy configuration against native lossless, on one load of the real pack (`DSV41_KLD`).
 //!
-//! One process loads the pack the way the plugin's served load does (`runner.configureLoad`, then the load's
-//! `dsv41.init` options), and runs every window twice on the served all-rows route (`run`'s `.all_rows` arm: a fresh
-//! state, then `extendAllResumable`): the native arm, every lever at its lossless value, then the candidate arm. Per
-//! row it takes the full-vocabulary f32 KL(native || candidate) and whether the two argmaxes agree.
+//! One process loads the pack through the plugin's own load (src/load.zig: its parse and load, as the server loads
+//! it, with the arm's levers set for the load), and runs every window twice on the served all-rows route (`run`'s
+//! `.all_rows` arm: a fresh state, then `extendAllResumable`): the native arm, every lever at its lossless value, then
+//! the candidate arm. Per row it takes the full-vocabulary f32 KL(native || candidate) and whether the two argmaxes
+//! agree. `served=` first compares the load's composition with the server's line for the same pack
+//! (`DSV41_KLD_SERVED_LOG`, src/composition.zig), field by field.
 //!
 //! The arms switch inside the one model, at run time (`DSV41_KLD_ARM`):
 //!   `pf_int8=<level>`: `NVFP4_DS41_PF_INT8` at that level. Its int8 weights are made once at load by its one owner
@@ -47,8 +49,8 @@ const lev = @import("ds41/levers.zig");
 const pfint8 = @import("ds41/prompt/pf_int8.zig");
 const hepi = @import("ds41/prompt/hint8_epi.zig");
 const flash_attn = @import("ds41/prompt/flash_attn.zig");
-const keep_wide = @import("ds41/prompt/keep_wide.zig");
-const runner = @import("ds41/plugin.zig");
+const load = @import("load.zig");
+const comp = @import("composition.zig");
 const fixture = @import("ds41/decode/fixture.zig");
 const engram = @import("ds41/engram.zig");
 const fusion = @import("ds41/fuse.zig");
@@ -523,6 +525,57 @@ fn getenv(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
 }
 
+// ── the served composition ──
+
+/// The composition a server logged for the pack (`DSV41_KLD_SERVED_LOG`: the log of one server load of the same pack
+/// on a plugin build that prints the same record), read as data: its one composition line (`composition.fromLog`).
+/// No log, no line or two lines fail by name.
+fn servedComposition(gpa: std.mem.Allocator, io: std.Io) !comp.Composition {
+    const path = getenv("DSV41_KLD_SERVED_LOG") orelse {
+        std.debug.print("[dsv41-kld] FAIL: served= needs the server's log for this pack (DSV41_KLD_SERVED_LOG)\n", .{});
+        return error.KldServedCompositionMissing;
+    };
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30)) catch |e| {
+        std.debug.print("[dsv41-kld] FAIL: the server's log {s} does not read: {t}\n", .{ path, e });
+        return error.KldServedCompositionMissing;
+    };
+    defer gpa.free(text);
+    const c = comp.fromLog(text) catch |e| {
+        std.debug.print("[dsv41-kld] FAIL: the server's log {s} holds no one composition line: {t}\n", .{ path, e });
+        return error.KldServedCompositionMissing;
+    };
+    std.debug.print("[dsv41-kld] the server's composition ({s}): {f}\n", .{ path, c });
+    return c;
+}
+
+/// `served=`'s first check, right after the load: the load's composition is the server's, field by field; each field
+/// that differs is printed by name.
+pub fn expectServed(server: comp.Composition, got: comp.Composition) error{KldServedComposition}!void {
+    if (comp.differs(server, got).count() == 0) {
+        std.debug.print("[dsv41-kld] served composition: the load's is the server's: {f}\n", .{got});
+        return;
+    }
+    std.debug.print("[dsv41-kld] FAIL: the load's composition is not the server's\n  server: {f}\n  load:   {f}\n", .{ server, got });
+    comp.printDiff(server, got, .{ "server", "load" });
+    return error.KldServedComposition;
+}
+
+test "dsv41 kld served: a planted lever (the arm's NVFP4_DS41_HEAD8=1) fails the served composition check by name on the head field alone; a second load while one is open is refused (DSV41_KLD_PLANT)" {
+    // DSV41_KLD_PLANT = the pack dir, DSV41_KLD_SERVED_LOG = a server's log for it (`servedComposition`).
+    const dir = getenv("DSV41_KLD_PLANT") orelse return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const server = try servedComposition(gpa, io);
+    const ld = try load.open(io, gpa, dir, .{ .levers = &.{load.Lever.of(.HEAD8, "1")} });
+    defer ld.close();
+    const got = ld.composition();
+    try testing.expectError(error.KldServedComposition, expectServed(server, got));
+    const d = comp.differs(server, got);
+    try testing.expectEqual(@as(usize, 1), d.count());
+    try testing.expect(d.contains(.head) and got.head == .@"8-bit");
+    try testing.expectError(error.Dsv41SecondLiveLoad, load.open(io, gpa, dir, .{}));
+}
+
 // ── the real pack ──
 
 test "dsv41 kld: a lossy arm's next-token distributions against native lossless, on the served load and route (DSV41_KLD)" {
@@ -557,24 +610,22 @@ test "dsv41 kld: a lossy arm's next-token distributions against native lossless,
         std.debug.print("[dsv41-kld] REFUSED: served= takes the served load; unset NVFP4_DS41_PF_INT8, _HEAD8, _ENGRAM_RESIDENT and _WEIGHT_PATH\n", .{});
         return error.KldServedLeverSet;
     }
-    const head8 = if (served) null else env.override(.NVFP4_DS41_HEAD8, "0");
-    defer if (head8) |*h| h.restore();
+    // `served=`: the server's composition line for this pack (DSV41_KLD_SERVED_LOG), read before the load; with no
+    // line the test fails, it never skips.
+    const served_want: ?comp.Composition = if (served) try servedComposition(gpa, io) else null;
+    // The pack through the plugin's own load (src/load.zig), as the server loads it. The arm's levers: none for
+    // `served=`; for the other arms HEAD8=0 and PF_INT8 at the arm's level (unset but for `pf_int8=`).
     var lv_buf: [12]u8 = undefined;
-    const pf = if (served) null else env.override(.NVFP4_DS41_PF_INT8, switch (arm) {
-        .pf_int8 => |lv| (try std.fmt.bufPrintSentinel(&lv_buf, "{d}", .{lv}, 0)).ptr,
+    const pf_value: ?[:0]const u8 = switch (arm) {
+        .pf_int8 => |lv| try std.fmt.bufPrintSentinel(&lv_buf, "{d}", .{lv}, 0),
         .f32attn, .engram, .served => null,
-    });
-    defer if (pf) |*p| p.restore();
-
-    // The served load (src/ds41/plugin.zig `load`, `loadModel`): its settings, then the model with the load's options.
-    const cfg = try dsv41.testConfig(io, dir);
-    try runner.configureLoad(&cfg);
-    var w = try dsv41.loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try dsv41.init(gpa, &cfg, &w, mlx.gpuStream(), .{ .dspark = dsv41.dsparkWanted(&cfg, null, null), .tp_sum = try dsv41.tpSumWanted(), .head_8bit = pfint8.head8Of(&cfg), .streamed_experts = cfg.dsv41_streamed, .pack_dir = dir });
-    defer m.deinit();
-    try dsv41.syncWarm(m);
-    keep_wide.prepare(&m.cfg);
+    };
+    const arm_levers = [_]load.Lever{ load.Lever.of(.HEAD8, "0"), load.Lever.of(.PF_INT8, pf_value) };
+    const ld = try load.open(io, gpa, dir, .{ .levers = if (served) &.{} else &arm_levers });
+    defer ld.close();
+    const m = ld.model();
+    // First, before anything runs: the served arm's composition is the server's, field by field.
+    if (served_want) |want| try expectServed(want, ld.composition());
 
     // The load, checked: the bf16 head and the lossless attention (no f16 core) always. The other arms: the Engram
     // tables on the drive, the ssd weight path (no fusion), the 1214-MX pack's. `served=`: the served composition, level
@@ -582,7 +633,7 @@ test "dsv41 kld: a lossy arm's next-token distributions against native lossless,
     var held: usize = 0;
     for (m.engrams) |*e| held += @intFromBool(e.table.isHeld());
     const h4xl = hint4xlCount(m.engrams);
-    std.debug.print("[dsv41-kld] load: {d} layers, head {s}, Engram {d} tables ({d} held, {d} HINT4XL), int8 level {d} ({d} weights), fusions down_scale={} mxfp8_qmm={}, flash {t}, attn_f16 {}, DSpark {d} stages\n", .{ m.n_layers, if (m.head.s.ctx == null) "bf16" else "requantized", m.engrams.len, held, h4xl, m.trunk8.plan.level, m.trunk8.count(), m.fuse.down_scale, m.fuse.mxfp8_qmm, flash_attn.ps().mode, m.attn_f16, m.n_mtp });
+    std.debug.print("[dsv41-kld] load: {d} layers, {f}; flash {t}, attn_f16 {}, DSpark {d} stages\n", .{ m.n_layers, ld.composition(), flash_attn.ps().mode, m.attn_f16, m.n_mtp });
     if (m.head.s.ctx != null) return error.KldHeadNotDense;
     if (m.attn_f16) return error.KldNativeLossy;
     if (served) {

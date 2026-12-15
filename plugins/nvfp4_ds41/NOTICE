@@ -25,6 +25,9 @@ src/phase_prof.zig is ported from mlx-serve's branch diag-dsv41-phase (commit 0e
 src/plugins/deepseek_v41/phase_prof.zig, MIT, by David Tai); its call sites in the copy are hand edits kept in
 scripts/ds41_edits.patch, which scripts/sync_ds41.py applies last.
 
+src/pack_dir.zig is mlx-serve's src/sdk/util/pack_dir.zig `FsPackDir` (MIT) at 7fbc9abe, this repository's MLX_SERVE_REF,
+copied with its tests and its imports pointed at the kit, for src/load.zig; it goes when the kit exports it.
+
 src/nax/ (gather/, narrow/, mlx_gemm/ and w8a8/mpp_tensor_ops.metal) holds mlx-serve PR 1256's NAX gathers (the
 staged schedule, the routed and prompt gathers, NVFP4's per-expert scales), the 32-column GEMM of PF_IDX_PASS's head
 weights and the router's MLX-order GEMM, copied once, byte for byte, from where PR 1256 last served them: TurboNAX

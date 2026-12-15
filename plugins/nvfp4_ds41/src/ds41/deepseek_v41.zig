@@ -38,6 +38,8 @@ const streamed = @import("mlx_serve").streamed;
 const dkern = @import("decode/decode.zig");
 const device = @import("mlx_serve").mlx_device;
 const world = @import("../testing/world.zig");
+/// The one entry for an in-process load of a claimed pack (the real-pack tests below).
+const plugin_load = @import("../load.zig");
 /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
 const outside = @import("mlx_serve").quant.outside;
 /// the embed_pread.zig (the embedding pread): the embedding table read from the pack per lookup.
@@ -2656,9 +2658,29 @@ pub const InitOpts = struct {
     quant: ?*const outside.Format = null,
     /// A pair worker exact serves (`Dsv41Model.exact_pair_ok`): the gate's single-process worker.
     exact_pair_ok: bool = false,
+    /// The plugin's load that builds this model (the runner's `loadModel` sets it). A pack the plugin claims loads only
+    /// with it: see `outsideTheLoad`.
+    load: ?*const cache_abi.LoadCtx = null,
 };
 
+/// Whether `opts` is a hand-assembled load of a pack this plugin claims: `pack_dir` holds the converter's side shard
+/// (config.zig `marker_file`, which the claim requires) and no plugin load is named. Such a load skips what the
+/// plugin's parse and load decide (the hint8_trunk marker, `configureLoad`, the served options), so it would run another
+/// composition than the server's; a test or tool opens the pack through src/load.zig instead. Known limit: a caller can
+/// still fill a `LoadCtx` by hand and pass it as `load`; that takes a `PackDir` and the plugin's own parse, more work
+/// than src/load.zig and plain in review. The synthetic fixtures and the Tiny oracle packs hold no side shard.
+fn outsideTheLoad(opts: InitOpts) bool {
+    if (opts.load != null) return false;
+    const dir = opts.pack_dir orelse return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, @import("../../config.zig").marker_file }) catch return false;
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), p, .{}) catch return false;
+    return true;
+}
+
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
+    // Before anything is read: a claimed pack loads only through the plugin's own load.
+    if (outsideTheLoad(opts)) return error.Dsv41PackOutsideTheLoad;
     var sliced = whole.*;
     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
     if (opts.tp != null and opts.streamed_experts) return error.Dsv41TpStreamedExperts;
@@ -10527,7 +10549,7 @@ const Tiny = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, pack });
         errdefer gpa.free(dir);
-        const cfg = try testConfig(io, dir);
+        const cfg = try @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
         var w = try loadPack(io, gpa, dir, false);
         errdefer w.deinit();
         var fx = try resident.loadWeightsFile(gpa, dir, fixture);
@@ -11105,19 +11127,18 @@ test "dsv41 fixture: the QAT round-trips are bit-exact with the reference's, mid
 
 test "dsv41 perplexity: non-overlapping windows of a token corpus through extend (DSV41_PPL)" {
     // DSV41_PPL = a pack dir, DSV41_PPL_TEXT = the corpus text (wikitext-2-raw test,
-    // rows joined as stored). The head is dense unless NVFP4_DS41_HEAD8 is set to a value that does not start
-    // with 0 (then 8-bit, as the server serves it). PipeNetwork's method: windows of 2048 tokens from the start, each scored
-    // on its own 2047 next-token predictions.
+    // rows joined as stored). The pack loads as the server loads it (src/load.zig), DSpark off: its served head
+    // (bf16 on a pack with the hint8_trunk marker, else 8-bit unless NVFP4_DS41_HEAD8=0), flash attention and trunk
+    // level. PipeNetwork's method: windows of 2048 tokens from the start, each scored on its own 2047 next-token
+    // predictions.
     const dir = std.mem.span(std.c.getenv("DSV41_PPL") orelse return error.SkipZigTest);
     const text_path = std.mem.span(std.c.getenv("DSV41_PPL_TEXT") orelse return error.SkipZigTest);
     const max_win = if (std.c.getenv("DSV41_PPL_WINDOWS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else std.math.maxInt(usize);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = if (env.get(.NVFP4_DS41_HEAD8)) |v| v[0] != '0' else false });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     var tok = try @import("mlx_serve").tokenizer.loadTokenizer(io, gpa, dir);
     defer tok.deinit();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, text_path, gpa, .limited(64 << 20));
@@ -12533,11 +12554,9 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
     const chunk = if (std.c.getenv("DSV41_PREFILL_CHUNK")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8192;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = std.c.getenv("DSV41_PREFILL_DSPARK") != null });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (std.c.getenv("DSV41_PREFILL_DSPARK") != null) "{\"mtp\":true}" else "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     if (std.c.getenv("DSV41_PREFILL_MOE_ROWS")) |v| m.moe_rows = try std.fmt.parseInt(usize, std.mem.span(v), 10);
     // As the server runs after a load: the 8 GB buffer-pool cap and the weights wired resident.
     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
@@ -12775,16 +12794,9 @@ test "dsv41 pass size: on a real pack the pass plan's prefill (near-equal passes
     const greedy: usize = if (std.c.getenv("DSV41_PASS_EQ_GREEDY")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 4;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const was = env.override(.NVFP4_DS41_PF_PASS_SIZE, "1");
-    const m = init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = false }) catch |e| {
-        was.restore();
-        return e;
-    };
-    defer m.deinit();
-    was.restore();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.PF_PASS_SIZE, "1")} });
+    defer ld.close();
+    const m = ld.model();
     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
     _ = mlx.applyWiredPolicy();
     // The switch engaged at load: one MoE call a pass, and (the tables held on a box that holds them) no lead.
@@ -12908,13 +12920,9 @@ test "dsv41 engram gpu ids: steps whose token stays on the GPU decode as with th
     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
-    defer ov.restore();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1")} });
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(m.engram_ids != null);
     const prompt = try gpa.alloc(u32, 1024);
     defer gpa.free(prompt);
@@ -12957,17 +12965,9 @@ test "dsv41 engram kv cache: GPU-id steps through the cache decode as the slot k
     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
-    defer ov.restore();
-    var ov_s = env.override(.NVFP4_DS41_ENGRAM_KV_SLOTS, "1");
-    defer ov_s.restore();
-    var ov_c = env.override(.NVFP4_DS41_ENGRAM_KV_CACHE, "1");
-    defer ov_c.restore();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{ plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1"), plugin_load.Lever.of(.ENGRAM_KV_SLOTS, "1"), plugin_load.Lever.of(.ENGRAM_KV_CACHE, "1") } });
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(m.engram_ids != null and m.kvc != null);
     const prompt = try gpa.alloc(u32, 1024);
     defer gpa.free(prompt);
@@ -13021,11 +13021,9 @@ test "dsv41 decode step: serial one-token steps as the server pipelines them (DS
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13070,11 +13068,9 @@ test "dsv41 DSpark round: draft, verify and finish timed apart, greedy (DSV41_RO
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13229,11 +13225,9 @@ test "dsv41 spec sync: GPU-accept rounds keep the host rounds' tokens, accepts a
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(ctx + 1 >= m.cfg.sliding_window);
     try commitRowsInvariance(m, gpa);
     const prompt = try gpa.alloc(u32, ctx);
@@ -13306,11 +13300,9 @@ test "dsv41 spec engram ahead: on the pack's Engram tables the verify write from
     const dir = std.mem.span(std.c.getenv("DSV41_SPEC_SYNC") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     if (engAheadWhyNot(m)) |why| std.debug.print("[engram-ahead pack] the switch declines: {s}\n", .{why});
     try testing.expect(engAheadServes(m));
     const s = m.s;
@@ -13408,11 +13400,9 @@ test "dsv41 verify width: time of a verify block per draft count (DSV41_VERIFY_R
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 2048;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13492,16 +13482,12 @@ test "dsv41 verify exact: on a real pack, every verify row's logits are its plai
     // logits hash; DSV41_VERIFY_EXACT_NODSPARK the stages left unloaded, plain steps only (two runs' dumps compare).
     const dir = std.mem.span(std.c.getenv("DSV41_VERIFY_EXACT") orelse return error.SkipZigTest);
     const stages = std.c.getenv("DSV41_VERIFY_EXACT_NODSPARK") == null;
-    const xv = env.override(.NVFP4_DS41_EXACT, "1");
-    defer xv.restore();
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 17639;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = stages });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (stages) "{\"mtp\":true}" else "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.EXACT, "1")} });
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13619,11 +13605,9 @@ test "dsv41 group: greedy DSpark group rounds against batched plain steps, by st
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("mlx_serve").util.io_util;
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const max_n = 4;
     var sts: [max_n]State = undefined;
     var ptrs: [max_n]*State = undefined;
@@ -14629,8 +14613,25 @@ test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plu
     }
 }
 
-pub fn testConfig(io: std.Io, dir: []const u8) !Config {
-    return @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
+test "dsv41 init: a converted pack (the side shard beside config.json) is refused by name outside the plugin's load, before it reads a weight; a pack the plugin does not claim still loads by hand" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
+    var w = Weights.init(gpa);
+    defer w.deinit();
+    // No side shard (a fixture's or the Tiny oracle's pack): init goes on, to the first weight its empty map lacks.
+    if (init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir })) |m| {
+        m.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| try std.testing.expect(e != error.Dsv41PackOutsideTheLoad);
+    // The converter's side shard beside it: a pack the plugin claims, refused by name.
+    try tmp.dir.writeFile(io, .{ .sub_path = @import("../../config.zig").marker_file, .data = "" });
+    try std.testing.expectError(error.Dsv41PackOutsideTheLoad, init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir }));
 }
 
 test "dsv41 tp: a tensor split refuses streamed experts by name before it reads a weight" {

@@ -141,6 +141,9 @@ test {
     _ = config;
     _ = runner;
     _ = @import("src/kld_test.zig");
+    _ = @import("src/load.zig");
+    _ = @import("src/composition.zig");
+    _ = @import("src/pack_dir.zig");
     _ = drafter;
     _ = passes;
     _ = @import("src/pack_test.zig");

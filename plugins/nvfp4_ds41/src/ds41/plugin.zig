@@ -298,23 +298,12 @@ pub fn tapDir(setting: []const u8) ?[]const u8 {
     return setting;
 }
 
-/// One line naming the composition the load serves, each part read from its owner: the trunk's int8 plan
-/// (`pf_int8.Plan.of`: its level, the weights it built, how many an epilogue serves), the head the load took
-/// (`pf_int8.head8Of`), every Engram table as its reader opened it (`engram.Table.open`) and whether it is held, the
-/// routed experts' format, and the weight path's fusions (`fuse.settle`).
+/// One line naming the composition the load serves: the record src/composition.zig reads from the model, each part
+/// from its owner. A test that loads a pack in-process (src/load.zig) reads the same record and compares it with this
+/// line.
 fn logComposition(m: *const dsv41.Dsv41Model) void {
-    var h4xl: usize = 0;
-    var mx4: usize = 0;
-    var other: usize = 0;
-    var held: usize = 0;
-    for (m.engrams) |*e| {
-        if (e.table.hint4xl) h4xl += 1 else if (e.table.mode == .mxfp4) mx4 += 1 else other += 1;
-        held += @intFromBool(e.table.isHeld());
-    }
-    const plan = m.trunk8.plan;
-    const trunk = if (plan.hint8()) "HINT8-RF (I8-H256-RF)" else if (plan.on()) "kit w8a8" else "exact";
-    const ex: ?dsv41.QuantParams = if (m.layers.len == 0) null else if (dsv41.routedBank(&m.layers[0].experts)) |b| b.qp else null;
-    std.log.info("nvfp4_ds41: composition: trunk {s} level {d}, {d} int8 weights ({d} by epilogue) | head {s} | Engram {d} tables: {d} HINT4XL, {d} MXFP4, {d} other ({d} held) | routed experts {s} bits {d} | fusions down_scale={} mxfp8_qmm={}", .{ trunk, plan.level, m.trunk8.count(), m.trunk8.epilogueCount(), if (m.head.s.ctx == null) "bf16" else "8-bit", m.engrams.len, h4xl, mx4, other, held, if (ex) |q| @tagName(q.mode) else if (m.streamed_experts) "streamed" else "outside", if (ex) |q| q.bits else 0, m.fuse.down_scale, m.fuse.mxfp8_qmm });
+    const comp = @import("../composition.zig");
+    std.log.info(comp.tag ++ "{f}", .{comp.of(m)});
 }
 
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
@@ -340,7 +329,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = @import("prompt/pf_int8.zig").head8Of(&m.cfg), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = @import("prompt/pf_int8.zig").head8Of(&m.cfg), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant, .load = ctx });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain (no draft vocabulary either).

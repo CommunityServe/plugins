@@ -14,11 +14,10 @@
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const device = @import("mlx_serve").mlx_device;
-const env = @import("env.zig");
 const dsv41 = @import("ds41/deepseek_v41.zig");
 const pfint8 = @import("ds41/prompt/pf_int8.zig");
 const marker = @import("hint8_marker.zig");
-const lev = @import("ds41/levers.zig");
+const load = @import("load.zig");
 const kld = @import("kld_test.zig");
 const tables = @import("engram_tables.zig");
 const abi = @import("mlx_serve").abi.plugin;
@@ -240,15 +239,10 @@ test "dsv41 hint8 pack: write a converted pack's level-5 HINT8-RF trunk as a new
     if (!device.naxAvailable()) return error.Hint8PackNeedsNax;
     const gpa = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    // The bytes level 5 makes at load: the source loaded at level 5, as the served load does (`init` with its pack).
-    const lv = env.override(.NVFP4_DS41_PF_INT8, "5");
-    defer lv.restore();
-    const cfg = try dsv41.testConfig(io, src);
-    var w = try dsv41.loadPack(io, gpa, src, false);
-    defer w.deinit();
-    const m = try dsv41.init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = src });
-    defer m.deinit();
-    try writePack(gpa, io, src, out, m);
+    // The bytes level 5 makes at load: the source loaded at level 5 through the plugin's own load (src/load.zig).
+    const ld = try load.open(io, gpa, src, .{ .settings_json = source_settings, .levers = &source_levers });
+    defer ld.close();
+    try writePack(gpa, io, src, out, ld.model());
 }
 
 /// One load's proof figures: the sha256 of each table weight's codes and scales (as f32), and of the window's logits.
@@ -260,19 +254,16 @@ fn sha(h: *std.crypto.hash.sha2.Sha256, a: A) !void {
     h.update(std.mem.sliceAsBytes(v));
 }
 
-/// Pack `dir` loaded as the served load reads it (its marker applied as the plugin's parse does), its first-window
-/// logits and its table's digests.
-fn proofOf(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, ids: []const u32) !Proof {
-    var cfg = try dsv41.testConfig(io, dir);
-    const cpath = try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir});
-    defer gpa.free(cpath);
-    const text = try std.Io.Dir.cwd().readFileAlloc(io, cpath, gpa, .limited(4 << 20));
-    defer gpa.free(text);
-    marker.applyTo(&cfg, try marker.of(text));
-    var w = try dsv41.loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try dsv41.init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir });
-    defer m.deinit();
+/// The source pack's load for the writer and the proof: level 5 by its variable, the pack's own head, no DSpark stages.
+const source_settings = "{\"mtp\":false}";
+const source_levers = [_]load.Lever{ load.Lever.of(.PF_INT8, "5"), load.Lever.of(.HEAD8, "0") };
+
+/// Pack `dir` loaded through the plugin's own load (src/load.zig: its parse applies the marker, with its shard check),
+/// with `arm`; its first-window logits and its table's digests.
+fn proofOf(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, ids: []const u32, arm: load.Arm) !Proof {
+    const ld = try load.open(io, gpa, dir, arm);
+    defer ld.close();
+    const m = ld.model();
     var p: Proof = .{ .level = m.trunk8.plan.level, .weights = m.trunk8.count(), .table = undefined, .logits = undefined };
     var ht = std.crypto.hash.sha2.Sha256.init(.{});
     for (m.trunk8.w) |x| if (x) |y| if (y == .hint8) {
@@ -306,21 +297,9 @@ test "dsv41 hint8 pack: on a real pack, the written pack's stored trunk serves l
     defer wins.deinit(gpa);
     const ids = wins.ids[0];
     // The source at level 5 by its variable (converted at load), then the written pack with no level, precision or
-    // prefill stack switch set (level 5 by its marker, read as stored).
-    const conv = blk: {
-        const lv = env.override(.NVFP4_DS41_PF_INT8, "5");
-        defer lv.restore();
-        break :blk try proofOf(gpa, io, src, ids);
-    };
-    const pf = env.override(.NVFP4_DS41_PF_INT8, null);
-    defer pf.restore();
-    const pr = env.override(.NVFP4_DS41_PRECISION, null);
-    defer pr.restore();
-    const sp = env.override(.NVFP4_DS41_STACK_PREFILL, null);
-    defer sp.restore();
-    lev.refresh();
-    defer lev.refresh();
-    const stored = try proofOf(gpa, io, hp, ids);
+    // prefill stack switch set (level 5 by its marker, read as stored), both through the plugin's own load.
+    const conv = try proofOf(gpa, io, src, ids, .{ .settings_json = source_settings, .levers = &source_levers });
+    const stored = try proofOf(gpa, io, hp, ids, .{ .settings_json = source_settings, .levers = &.{ load.Lever.of(.PF_INT8, null), load.Lever.of(.PRECISION, null), load.Lever.of(.STACK_PREFILL, null), load.Lever.of(.HEAD8, null) } });
     const h = [4][64]u8{ std.fmt.bytesToHex(conv.table, .lower), std.fmt.bytesToHex(conv.logits, .lower), std.fmt.bytesToHex(stored.table, .lower), std.fmt.bytesToHex(stored.logits, .lower) };
     std.debug.print("[dsv41-hint8-proof] window 0 ({d} ids): converted level {d}, {d} weights, table {s}, logits {s}; stored level {d}, {d} weights, table {s}, logits {s}; table {s}, logits {s}\n", .{ ids.len, conv.level, conv.weights, h[0][0..16], h[1][0..16], stored.level, stored.weights, h[2][0..16], h[3][0..16], if (std.mem.eql(u8, &conv.table, &stored.table)) "SAME" else "DIFFER", if (std.mem.eql(u8, &conv.logits, &stored.logits)) "SAME" else "DIFFER" });
     try std.testing.expectEqual(pfint8.HINT8_LEVEL, conv.level);

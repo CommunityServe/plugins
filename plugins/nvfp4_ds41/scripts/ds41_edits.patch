@@ -1,6 +1,6 @@
 diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
---- a/scripts/dsv41_nvfp4_pack.py	2026-12-15 15:01:50
-+++ b/scripts/dsv41_nvfp4_pack.py	2026-12-15 15:01:50
+--- a/scripts/dsv41_nvfp4_pack.py	2026-12-15 18:04:58
++++ b/scripts/dsv41_nvfp4_pack.py	2026-12-15 18:04:58
 @@ -1,7 +1,9 @@
  #!/usr/bin/env python3
 -"""NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4 as a pack mlx-serve's deepseek_v41 reads, exact.
@@ -1295,8 +1295,8 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +if __name__ == "__main__":
 +    main(sys.argv[1:])
 diff -ruN a/src/ds41/LEVERS.md b/src/ds41/LEVERS.md
---- a/src/ds41/LEVERS.md	2026-12-15 15:01:51
-+++ b/src/ds41/LEVERS.md	2026-12-15 15:01:51
+--- a/src/ds41/LEVERS.md	2026-12-15 18:04:59
++++ b/src/ds41/LEVERS.md	2026-12-15 18:04:59
 @@ -7,7 +7,7 @@
  | Switch | Under lossless | Under lossy | What it does |
  |---|---|---|---|
@@ -1307,8 +1307,8 @@ diff -ruN a/src/ds41/LEVERS.md b/src/ds41/LEVERS.md
  <!-- /levers:lossy -->
  
 diff -ruN a/src/ds41/contract.zig b/src/ds41/contract.zig
---- a/src/ds41/contract.zig	2026-12-15 15:01:50
-+++ b/src/ds41/contract.zig	2026-12-15 15:01:50
+--- a/src/ds41/contract.zig	2026-12-15 18:04:58
++++ b/src/ds41/contract.zig	2026-12-15 18:04:58
 @@ -5914,7 +5914,7 @@
      {
          const r = try ours(HcV2Fin, a, &hc_v2_fin_l, .{}, .{ .rows = 70, .n = DIM, .k = 20 });
@@ -1319,8 +1319,8 @@ diff -ruN a/src/ds41/contract.zig b/src/ds41/contract.zig
      }
      {
 diff -ruN a/src/ds41/decode/engram_decode.zig b/src/ds41/decode/engram_decode.zig
---- a/src/ds41/decode/engram_decode.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/engram_decode.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/engram_decode.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/engram_decode.zig	2026-12-15 18:04:58
 @@ -19,7 +19,7 @@
  const builtin = @import("builtin");
  
@@ -1343,8 +1343,8 @@ diff -ruN a/src/ds41/decode/engram_decode.zig b/src/ds41/decode/engram_decode.zi
  pub const default_mb: u32 = 256;
  pub const max_mb: u32 = 16384;
 diff -ruN a/src/ds41/decode/engram_ids.zig b/src/ds41/decode/engram_ids.zig
---- a/src/ds41/decode/engram_ids.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/engram_ids.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/engram_ids.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/engram_ids.zig	2026-12-15 18:04:58
 @@ -162,12 +162,10 @@
      const g = e.gpu orelse return null;
      if (mlx.getShape(x)[0] != 1 or !fusion.kvServes(m, e, 1)) return null;
@@ -1361,8 +1361,8 @@ diff -ruN a/src/ds41/decode/engram_ids.zig b/src/ds41/decode/engram_ids.zig
          const c = &m.kvc.?;
          const kv = try engram_kv.launchSlots(sc, tab, g[0], g[1], mine, ga, e.wkv.w, e.wkv.s, try c.of(sc, plan, ek, nc)) orelse return null;
 diff -ruN a/src/ds41/decode/engram_kv.zig b/src/ds41/decode/engram_kv.zig
---- a/src/ds41/decode/engram_kv.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/engram_kv.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/engram_kv.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/engram_kv.zig	2026-12-15 18:04:58
 @@ -11,6 +11,8 @@
  const env = @import("../../env.zig");
  const lev = @import("../levers.zig");
@@ -1568,8 +1568,8 @@ diff -ruN a/src/ds41/decode/engram_kv.zig b/src/ds41/decode/engram_kv.zig
      return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
  }
 diff -ruN a/src/ds41/decode/engram_kvc.zig b/src/ds41/decode/engram_kvc.zig
---- a/src/ds41/decode/engram_kvc.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/engram_kvc.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/engram_kvc.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/engram_kvc.zig	2026-12-15 18:04:58
 @@ -64,13 +64,11 @@
      return if (allocates(f)) cap_bytes else 0;
  }
@@ -1589,8 +1589,8 @@ diff -ruN a/src/ds41/decode/engram_kvc.zig b/src/ds41/decode/engram_kvc.zig
  
  /// Sets a table for `nt` tables of `n`-wide partials within `cap_bytes`, at most `max_sets` (each step's look-up
 diff -ruN a/src/ds41/decode/ffn_in.zig b/src/ds41/decode/ffn_in.zig
---- a/src/ds41/decode/ffn_in.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/ffn_in.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/ffn_in.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/ffn_in.zig	2026-12-15 18:04:58
 @@ -11,6 +11,7 @@
  const kernelSource = @import("../../kernel_text.zig").source;
  const kit = @import("../../v4/contract_kit.zig");
@@ -1611,8 +1611,8 @@ diff -ruN a/src/ds41/decode/ffn_in.zig b/src/ds41/decode/ffn_in.zig
  }
  
 diff -ruN a/src/ds41/decode/fixture.zig b/src/ds41/decode/fixture.zig
---- a/src/ds41/decode/fixture.zig	2026-12-15 15:01:50
-+++ b/src/ds41/decode/fixture.zig	2026-12-15 15:01:50
+--- a/src/ds41/decode/fixture.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/fixture.zig	2026-12-15 18:04:58
 @@ -146,10 +146,20 @@
      /// at ratio 1 from its own source (the split), an index source and a reader. `vocab` rows of embedding and head.
      /// Its state is `m.dec_state`, as the plugin serves it.
@@ -1645,8 +1645,8 @@ diff -ruN a/src/ds41/decode/fixture.zig b/src/ds41/decode/fixture.zig
          if (fx.m.dec_state == null) fx.m.dec_state = try dsv41.initState(fx.m, gpa);
          return fx;
 diff -ruN a/src/ds41/decode/fp8_codes.zig b/src/ds41/decode/fp8_codes.zig
---- a/src/ds41/decode/fp8_codes.zig	2026-12-15 15:01:51
-+++ b/src/ds41/decode/fp8_codes.zig	2026-12-15 15:01:51
+--- a/src/ds41/decode/fp8_codes.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/fp8_codes.zig	2026-12-15 18:04:58
 @@ -12,11 +12,11 @@
  
  const A = mlx.mlx_array;
@@ -1662,10 +1662,38 @@ diff -ruN a/src/ds41/decode/fp8_codes.zig b/src/ds41/decode/fp8_codes.zig
  }
  
  /// A code an mxfp8 linear holds that the levers read apart from MLX.
+diff -ruN a/src/ds41/decode/woa_plain.zig b/src/ds41/decode/woa_plain.zig
+--- a/src/ds41/decode/woa_plain.zig	2026-12-15 18:04:58
++++ b/src/ds41/decode/woa_plain.zig	2026-12-15 18:04:58
+@@ -509,11 +509,10 @@
+     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try dsv41.testConfig(io, dir);
+-    var wts = try dsv41.loadPack(io, gpa, dir, false);
+-    defer wts.deinit();
+-    const m = try dsv41.init(gpa, &cfg, &wts, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
+-    defer m.deinit();
++    // The pack as the server loads it (src/load.zig), DSpark off.
++    const ld = try @import("../../load.zig").open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
++    defer ld.close();
++    const m = ld.model();
+     const k = try build();
+     defer k.deinit();
+     const plant = try buildPlant();
 diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
---- a/src/ds41/deepseek_v41.zig	2026-12-15 15:01:51
-+++ b/src/ds41/deepseek_v41.zig	2026-12-15 15:01:51
-@@ -100,10 +100,15 @@
+--- a/src/ds41/deepseek_v41.zig	2026-12-15 18:04:58
++++ b/src/ds41/deepseek_v41.zig	2026-12-15 18:04:58
+@@ -38,6 +38,8 @@
+ const dkern = @import("decode/decode.zig");
+ const device = @import("mlx_serve").mlx_device;
+ const world = @import("../testing/world.zig");
++/// The one entry for an in-process load of a claimed pack (the real-pack tests below).
++const plugin_load = @import("../load.zig");
+ /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
+ const outside = @import("mlx_serve").quant.outside;
+ /// the embed_pread.zig (the embedding pread): the embedding table read from the pack per lookup.
+@@ -100,10 +102,15 @@
  const fp4gemm = @import("prompt/fp4_gemm.zig");
  /// pf_int8.zig: a wide pass's trunk projections on int8 tensor ops (`NVFP4_DS41_PF_INT8`, not lossless).
  const pfint8 = @import("prompt/pf_int8.zig");
@@ -1681,7 +1709,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  const Shard = @import("mlx_serve").weights.shard.Shard;
  const array_util = @import("mlx_serve").mlx_array;
  
-@@ -437,6 +442,15 @@
+@@ -437,6 +444,15 @@
  /// `scale`: an NVFP4 bank's ModelOpt per-expert globals (`expertScales`), each `[E]` bf16: the gate's on the gate
  /// output before the SiLU, the up's on the up output before the clamp, the down's on the routing weight.
  pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, scale: [3]?A = .{ null, null, null } };
@@ -1697,7 +1725,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  pub const Layer = struct {
      attn_norm: A,
      ffn_norm: A,
-@@ -998,19 +1012,15 @@
+@@ -998,19 +1014,15 @@
      try std.testing.expect(b.on and b.tail and b.engram and !b.head and !b.argmax);
  }
  
@@ -1721,7 +1749,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (l.s.ctx == null or mlx.mlx_array_dtype(x) != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
      const mode = l.qp.mode;
      if (!((mode == .affine and l.qp.bits == 8) or (mode == .mxfp8 and l.qp.bits == 8 and l.qp.group_size == 32))) return null;
-@@ -1023,9 +1033,13 @@
+@@ -1023,9 +1035,13 @@
      const xn = mlx.mlx_array_ndim(x);
      const wn = mlx.mlx_array_ndim(l.w);
      if (!((xn == 2 and wn == 2) or (xn == 3 and wn == 3 and dim(x, 0) == dim(l.w, 0)))) return null;
@@ -1737,7 +1765,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          _ = mlx.mlx_array_free(o);
          return error.Dsv41RowQmv;
      }
-@@ -1341,6 +1355,14 @@
+@@ -1341,6 +1357,14 @@
  
  /// `l` (dense) as affine `bits` over groups of `gs`, the dense weight released.
  fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
@@ -1752,7 +1780,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      var qv = mlx.mlx_vector_array_new();
      defer _ = mlx.mlx_vector_array_free(qv);
      try mlx.check(mlx.mlx_quantize(&qv, l.w, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", none, m.s));
-@@ -1351,7 +1373,6 @@
+@@ -1351,7 +1375,6 @@
          a.* = try m.own(o);
      }
      try evalAll(&t);
@@ -1760,7 +1788,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      return .{ .w = t[0], .s = t[1], .b = t[2], .qp = .{ .bits = bits, .group_size = gs } };
  }
  
-@@ -2491,7 +2512,7 @@
+@@ -2491,7 +2514,7 @@
      }
  };
  
@@ -1769,7 +1797,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  const ClusterHooksState = struct {
      /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
      /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
-@@ -2526,9 +2547,9 @@
+@@ -2526,9 +2549,9 @@
  /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
  /// id `b`), `restore` (id `a` made state `b`), `clone` (id `a` copied to id `b`), `free` (id `a`).
  pub const SnapOp = enum(i32) { take, restore, clone, free, capture };
@@ -1781,7 +1809,37 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  
  /// The highest set bit of `mask` at or below `l`, or -1.
-@@ -2857,12 +2878,11 @@
+@@ -2635,9 +2658,29 @@
+     quant: ?*const outside.Format = null,
+     /// A pair worker exact serves (`Dsv41Model.exact_pair_ok`): the gate's single-process worker.
+     exact_pair_ok: bool = false,
++    /// The plugin's load that builds this model (the runner's `loadModel` sets it). A pack the plugin claims loads only
++    /// with it: see `outsideTheLoad`.
++    load: ?*const cache_abi.LoadCtx = null,
+ };
+ 
++/// Whether `opts` is a hand-assembled load of a pack this plugin claims: `pack_dir` holds the converter's side shard
++/// (config.zig `marker_file`, which the claim requires) and no plugin load is named. Such a load skips what the
++/// plugin's parse and load decide (the hint8_trunk marker, `configureLoad`, the served options), so it would run another
++/// composition than the server's; a test or tool opens the pack through src/load.zig instead. Known limit: a caller can
++/// still fill a `LoadCtx` by hand and pass it as `load`; that takes a `PackDir` and the plugin's own parse, more work
++/// than src/load.zig and plain in review. The synthetic fixtures and the Tiny oracle packs hold no side shard.
++fn outsideTheLoad(opts: InitOpts) bool {
++    if (opts.load != null) return false;
++    const dir = opts.pack_dir orelse return false;
++    var buf: [std.fs.max_path_bytes]u8 = undefined;
++    const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, @import("../../config.zig").marker_file }) catch return false;
++    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), p, .{}) catch return false;
++    return true;
++}
++
+ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
++    // Before anything is read: a claimed pack loads only through the plugin's own load.
++    if (outsideTheLoad(opts)) return error.Dsv41PackOutsideTheLoad;
+     var sliced = whole.*;
+     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
+     if (opts.tp != null and opts.streamed_experts) return error.Dsv41TpStreamedExperts;
+@@ -2857,12 +2900,11 @@
      if (dkern.fp8Fold() == 1) log.info(lev.line(.FP8_FOLD) ++ " (NVFP4_DS41_FP8_FOLD)\n", .{});
      if (m.layers.len > 0) {
          const ex = &m.layers[0].experts;
@@ -1796,7 +1854,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      return m;
  }
  
-@@ -4031,6 +4051,9 @@
+@@ -4031,6 +4073,9 @@
  /// The logits `[L, vocab]` f32 of the final hidden rows `h` [L, dim]: the head over the final norm, a verify's
  /// (`verify`) each as its plain step's one row, or under a vocabulary split this rank's part gathered with every other
  /// rank's (every rank gathers, so the split goes first). A rank that holds no head has `h` stand in.
@@ -1806,7 +1864,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  pub fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A, verify: bool) !A {
      const eps = m.cfg.rms_norm_eps;
      if (m.head_part) |*p| {
-@@ -4039,6 +4062,7 @@
+@@ -4039,6 +4084,7 @@
          return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), p.size, m.vocab), .float32);
      }
      if (!m.hasHead()) return sc.astype(h, .float32);
@@ -1814,7 +1872,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (dim(h, 0) > 1 and kernelAt(m, .head, dim(h, 0), verify) == .one_row) return headRows(sc, m, h);
      return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
  }
-@@ -4127,14 +4151,20 @@
+@@ -4127,14 +4173,20 @@
          keys_w = if (prev.ctx != null) try sc.concat(&.{ prev, kv }, 0) else kv;
          try ls.win.write(kv, p0, sc.s);
      }
@@ -1835,7 +1893,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          return if (m.tp != null) tpSum(sc, m, y[0]) else y[0];
      }
      const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
-@@ -4151,6 +4181,7 @@
+@@ -4151,6 +4203,7 @@
          .f16 => try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act),
          .f32 => try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act),
      };
@@ -1843,7 +1901,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (m.trace) |t| {
          try t.put("sa_q_{d}", .{li}, q);
          try t.put("sa_kv_{d}", .{li}, keys_w);
-@@ -4162,6 +4193,7 @@
+@@ -4162,6 +4215,7 @@
          return o;
      }
      const y = if (grouped) try ly.wo_b.apply(sc, try attnOutA(sc, m, ly, o, null)) else try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
@@ -1851,7 +1909,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      return if (m.tp != null) tpSum(sc, m, y) else y;
  }
  
-@@ -4203,14 +4235,24 @@
+@@ -4203,14 +4257,24 @@
      return if (m.attn_f16 and f16_ok) .f16 else .f32;
  }
  
@@ -1877,7 +1935,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
      return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
  }
-@@ -4807,9 +4849,13 @@
+@@ -4807,9 +4871,13 @@
          const n = dim(y, -1);
          break :blk .{ try sc.slice(y, -1, 0, n - c.head_dim), try sc.slice(y, -1, n - c.head_dim, n) };
      } else .{ try ly.wq_a.apply(sc, x), try ly.wkv.apply(sc, x) };
@@ -1892,7 +1950,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const qb = (try pfint8.trunk(sc, m, ly, .wq_b, qr, "wq_b")) orelse try ly.wq_b.apply(sc, qr);
      return .{ .q = try sc.reshape(qb, &.{ ci(dim(x, 0)), -1, ci(c.head_dim) }), .kv = kv, .qr = qr };
  }
-@@ -4819,11 +4865,9 @@
+@@ -4819,11 +4887,9 @@
  /// first; the same words. Null where it declines (the switch off, decode widths, another dtype or rank, rows wider
  /// than MLX's single-row kernel takes).
  pub fn rmsRows(sc: *Scope, x: A, w: A, eps: f32) !?A {
@@ -1905,7 +1963,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const n: usize = @intCast(sh[1]);
      const tg = ((n + 3) / 4 + 31) / 32 * 32;
      if (rms_rows_k == null) {
-@@ -4853,6 +4897,16 @@
+@@ -4853,6 +4919,16 @@
      var o = mlx.mlx_array_new();
      return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
  }
@@ -1922,7 +1980,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  pub const rms_rows_source = kernelSource("plugins/deepseek_v41/kernels/rms_rows.metal");
  var rms_rows_k: ?mlx.mlx_fast_metal_kernel = null;
  var rms_rows_logged = std.atomic.Value(bool).init(false);
-@@ -5386,8 +5440,13 @@
+@@ -5386,8 +5462,13 @@
      const sgu = ly.shared_gu orelse return null;
      const dn = &ly.experts.down;
      const sdn = &ly.shared[2];
@@ -1938,7 +1996,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
          if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
      if (dim(h, 0) != 1 or mlx.mlx_array_dtype(h) == .float32 or !mlx.streamIsGpu(sc.s)) return null;
-@@ -5914,6 +5973,7 @@
+@@ -5914,6 +5995,7 @@
      const sidx = sp.sidx;
      const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
      const w_sorted = sp.w;
@@ -1946,7 +2004,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (env.get(.DSV41_ROUTE_DUMP)) |path| if (env.on(.DSV41_ROUTE_DUMP_WIDE) or n < 4 * dim(e.down.w, 0)) try dumpRoute(sc, path, L, k, dim(e.down.w, 0), sidx, rows);
      // The paired gate/up (`mpair.act`, the one owner): the routing weight rides the paired kernel's epilogue.
      const act = if (try mpair.act(sc, m, e, x3, rows, sidx, w_sorted)) |a| a else blk: {
-@@ -5924,11 +5984,14 @@
+@@ -5924,11 +6006,14 @@
          const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
          break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
      };
@@ -1961,7 +2019,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      return .{ .dn = try sc.reshape(dn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt) };
  }
  
-@@ -6093,9 +6156,14 @@
+@@ -6093,9 +6178,14 @@
          const L = dim(y, 0);
          const n = dim(y, -1) / 2;
          const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
@@ -1977,7 +2035,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          return (try pfint8.trunk(sc, m, ly, .shared_down, act, "shared down")) orelse ly.shared[2].apply(sc, act);
      };
      // An outside plugin's shared expert in one dispatch where it takes the call.
-@@ -6411,6 +6479,7 @@
+@@ -6411,6 +6501,7 @@
      if (sh.floor == null and sh.img.ctx == null and li < m.regions.len and compiledAt(m, dim(x, 0)) and fetchServes(m, dim(x, 0))) {
          var a: [4]A = undefined; // the attention's pre, post, comb; its input
          try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
@@ -1985,7 +2043,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          const ao = try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null));
          if (m.streamed) |src| {
              var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-@@ -6449,9 +6518,12 @@
+@@ -6449,9 +6540,12 @@
              return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
          }
          if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
@@ -1999,7 +2057,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // the replaying chunk's last decoder layer routes its last row only.
      const y = try abl.ablate(sc, m, if (sh.last_row and li < m.n_layers) try moeLast(sc, m, li, mid.h, sh.img) else try moe(sc, m, li, mid.h, sh.img));
      if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
-@@ -6472,16 +6544,21 @@
+@@ -6472,16 +6566,21 @@
      // The owner's plans (`decode/plan.zig`): these launches serve the call's rows; another answer declines the layer.
      if (!rowsServe(m, .in_proj, L, verify) or !rowsServe(m, .wq_b, L, verify)) return null;
      const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
@@ -2022,7 +2080,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      var comp_rows = none;
      var topk = none;
      if (ly.ratio > 0) {
-@@ -6490,7 +6567,9 @@
+@@ -6490,7 +6589,9 @@
              exactMissAt(m, li, .compressor, verify, L);
              try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
          };
@@ -2032,7 +2090,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          topk = sh.topk;
          if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
      }
-@@ -6512,6 +6591,7 @@
+@@ -6512,6 +6613,7 @@
      // The owner's kernels (`decode/plan.zig`): the fused attention and wo_a serve its answer for the call's rows (wo_a
      // `one_row`: WOA_PLAIN's GEMV, else wo_a's vector units, the plain step's at any row count).
      if (rowsServe(m, .attention, L, verify)) if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try attnPartials(sc, m, ka, q, ls.win, comp_rows, topk, p0, scale)) |p| {
@@ -2040,7 +2098,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          const meta = try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0);
          const woa_k = kernelAt(m, .wo_a, L, verify);
          // `NVFP4_DS41_WOA_PLAIN=1`: the splits merged once, wo_a a plain grouped GEMV over the merged heads.
-@@ -6521,11 +6601,13 @@
+@@ -6521,11 +6623,13 @@
              oa = v;
          };
          if (oa == null) oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, meta, p.acc, p.m, p.l, woa_k);
@@ -2054,7 +2112,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          pre.* = f.sf.pre;
          if (rowsServe(m, .moe, L, verify)) {
              // `fuse.down_scale`: the fused fp4 launches put the down scale on the routes themselves.
-@@ -6538,9 +6620,16 @@
+@@ -6538,9 +6642,16 @@
      };
      if (oa != null) exactMissAt(m, li, .ffn_in, verify, L);
      var ao: [1]A = undefined;
@@ -2073,7 +2131,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  
  /// The fused decode attention's split partials: `NVFP4_DS41_ATTN_DEC` (on by default) on the shape-cut kernel where it serves, else
-@@ -6973,6 +7062,8 @@
+@@ -6973,6 +7084,8 @@
      const p0 = st.n;
      const hc = c.dsv4_hc_mult;
      const d = c.hidden_size;
@@ -2082,7 +2140,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      var rank0_tok: A = none;
      defer if (rank0_tok.ctx != null) {
          _ = mlx.mlx_array_free(rank0_tok);
-@@ -7096,6 +7187,7 @@
+@@ -7096,6 +7209,7 @@
              hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(hc), ci(d) }));
              hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
          }
@@ -2090,7 +2148,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      }
  
      // The chunk's Engram rows come off the SSD on a thread while the layers before them run (a
-@@ -7132,6 +7224,7 @@
+@@ -7132,6 +7246,7 @@
              sp.eng_plan = kvc_plan;
              engaged(m, 7, lev.line(.ENGRAM_KV_CACHE));
          };
@@ -2098,7 +2156,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      };
      if (ids == .gpu and m.engrams.len > 0 and gpu_ids.ctx == null) {
          var first = m.n_layers;
-@@ -7198,6 +7291,12 @@
+@@ -7198,6 +7313,12 @@
          if (st.verify) |*v| {
              v.mh = sc.out(all);
          } else try commitMain(&sc, m, st, all, sp.p0);
@@ -2111,7 +2169,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      }
      if (want == .replay) {
          var ev: std.ArrayList(A) = .empty;
-@@ -7227,6 +7326,7 @@
+@@ -7227,6 +7348,7 @@
      }
      // A tensor rank's logits are its rows of the head gathered with every rank's, a rank without a head its stream.
      const logits = try headLogits(&sc, m, h, want == .all and st.verify != null);
@@ -2119,7 +2177,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // ced_lazy.zig: a replay that another replaying chunk of the prompt follows is left to its first reader: the
      // logits, the decoder layers' window rings and the DSpark rows stay unevaluated.
      const lazy = tail != null and ced_lazy.on() and m.tp == null and m.streamed == null and ids == .host and
-@@ -7296,10 +7396,12 @@
+@@ -7296,10 +7418,12 @@
              var sc = Scope.init(gpa, m.s);
              defer sc.deinit();
              var x = try spanInAt(&sc, m, gpa, sp, li, k, st.verify != null);
@@ -2132,7 +2190,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
              if (m.trace) |t| try t.put("stream_{d}", .{li}, x);
              hold(&sp.xs[k], x);
              hold(&sp.pres[k], pre);
-@@ -7625,6 +7727,7 @@
+@@ -7625,6 +7749,7 @@
      if (!try engramPass(&sc, m, gpa, sp, li, parts)) {
          for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
      }
@@ -2140,7 +2198,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
      // Engram rows, and nothing replaced a span since): the same words, no copy.
      const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
-@@ -7650,13 +7753,26 @@
+@@ -7650,13 +7775,26 @@
      if (ra_own) if (m.streamed) |src| if (src.read_ahead_fn) |ra| try readAhead(&sc, m, ly, li, hp, sp.img, ra, src.ctx);
      // hc_v2.zig: the layer before's tail made this side for this stream, else one pass over it.
      const v2 = !fused and hv2.serves(m) and m.ablation == null;
@@ -2169,7 +2227,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const heads = try gpa.alloc(A, n_spans);
      defer gpa.free(heads);
      var n_heads: usize = 0;
-@@ -7700,6 +7816,7 @@
+@@ -7700,6 +7838,7 @@
          else
              try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
      };
@@ -2177,7 +2235,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
      // the region: no join, no transpose (with an EXL3 `wo_a`).
      const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
-@@ -7715,6 +7832,7 @@
+@@ -7715,6 +7854,7 @@
          _ = idx_pass_count.fetchAdd(1, .monotonic);
          if (!idx_pass_logged.swap(true, .monotonic)) log.info(lev.line(.PF_IDX_PASS) ++ " (layer {d}, {d} rows)\n", .{ li, sp.L });
      };
@@ -2185,7 +2243,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      for (0..n_spans) |k| {
          const lo, const hi = sp.bounds(k);
          // A span's core intermediates are dropped once built, as in the per-span path.
-@@ -7751,6 +7869,7 @@
+@@ -7751,6 +7891,7 @@
                      try sc.keep(try attnOutARun(&run_scope.?, m, ly, r_region.?))
                  else
                      try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run]));
@@ -2193,7 +2251,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
                  if (r_region != null) try sat.headsReleased(heads[n_heads]);
                  n_heads += 1;
                  in_run = 0;
-@@ -7761,6 +7880,7 @@
+@@ -7761,6 +7902,7 @@
              if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
              const wd: ?A = if (woa_dense.ctx != null) woa_dense else null;
              const oa = if (woa_join) try attnOutAGroups(&ssc, m, ly, o_k, wd) else try attnOutA(&ssc, m, ly, o_k, wd);
@@ -2201,7 +2259,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
              // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
              heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
              n_heads += 1;
-@@ -7782,14 +7902,20 @@
+@@ -7782,14 +7924,20 @@
      const wo_in = if (woa_join) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;
      if (m.tp == null) try trunkDump(&sc, "wo_b_in", wo_in);
      const y = try abl.ablate(&sc, m, if (m.tp != null) joined else (try pfint8.trunk(&sc, m, ly, .wo_b, wo_in, "wo_b")) orelse try ly.wo_b.apply(&sc, wo_in));
@@ -2223,7 +2281,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
      const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
      var k0: usize = 0;
-@@ -7800,6 +7926,8 @@
+@@ -7800,6 +7948,8 @@
          var gsc = Scope.init(gpa, m.s);
          defer gsc.deinit();
          const hg = try gsc.slice(pf.h, 0, lo, hi);
@@ -2232,7 +2290,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          const img = try sp.imgSlice(&gsc, lo, hi);
          const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
          const x1g = if (v2) none else try gsc.slice(pf.x1, 0, lo, hi);
-@@ -7821,6 +7949,7 @@
+@@ -7821,6 +7971,7 @@
          // its own) the next layer's attention side.
          const v2t: ?hv2.Tail = if (v2) try v2Tail(&gsc, m, sp, li, x, y, &pa.sp, lo, hi, hg, img, &sf, next_wide and k0 == 0 and k1 == n_spans) else null;
          const xg = if (v2t) |t| t.x2 else if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else if (try mtail.tail(&gsc, m, li, hg, img, x1g, &sf)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
@@ -2240,7 +2298,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          // scratch_x1.zig: the region's next writer waits for this, its last reader.
          if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
          for (k0..k1) |k| {
-@@ -7857,11 +7986,17 @@
+@@ -7857,11 +8008,17 @@
      const engram_next = for (m.engrams) |e| {
          if (e.layer == li + 1) break true;
      } else false;
@@ -2260,7 +2318,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      } else .{ .rows = try moe(sc, m, li, h, img) };
      return hv2.tail(sc, m, xr, yr, &rs, y2, sf, next);
  }
-@@ -8198,6 +8333,8 @@
+@@ -8198,6 +8355,8 @@
      };
      const r = &m.regions[li];
      const f = r.fns[@backingInt(kind)];
@@ -2269,7 +2327,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // A stretch left uncompiled (`compileRegions`): its body, eager, sets `res` to its outputs.
      if (f.ctx == null) {
          _ = mlx.mlx_vector_array_free(res);
-@@ -8985,6 +9122,8 @@
+@@ -8985,6 +9144,8 @@
      const N = chunks.len;
      if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
      for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
@@ -2278,7 +2336,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
      // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
      const parts = try gpa.alloc(A, N);
-@@ -9100,7 +9239,11 @@
+@@ -9100,7 +9261,11 @@
          }
      }
      for (0..m.n_layers) |li| {
@@ -2291,7 +2349,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          if (li + 1 == m.n_layers) break;
          // As a solo decode step: hand each layer to the GPU as it is built.
          var ev: std.ArrayList(A) = .empty;
-@@ -9296,6 +9439,7 @@
+@@ -9296,6 +9461,7 @@
  /// bigram bias chained position by position on the GPU (greedy), and the
  /// confidence head's logit per position; it truncates the block only when a threshold is set.
  pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
@@ -2299,7 +2357,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      // `NVFP4_DS41_SPEC_SYNC`: the draft the last round queued, when it is this one.
      if (m.ds_next) |*a| {
          if (a.st == st and draftAheadFits(m, st, a, t1)) {
-@@ -9382,7 +9526,7 @@
+@@ -9382,7 +9548,7 @@
      if (m.engram_ids == null) return "no GPU hash constants (NVFP4_DS41_ENGRAM_GPU_IDS off at load)";
      if (kernelAt(m, .engram, 2, true) != .rows) return "the exact verify (each row's plain-step Engram write)";
      if (m.act != .bfloat16 or !mlx.streamIsGpu(m.s)) return "not bf16 on the GPU";
@@ -2308,7 +2366,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      return null;
  }
  
-@@ -9401,15 +9545,13 @@
+@@ -9401,15 +9567,13 @@
      const R = mlx.mlx_array_size(toks);
      const ids = try dkern.engram_ids.rowsMany(sc, &m.hash.?, ctx, st.hist.items, toks, 0);
      const nc = m.hash.?.cols();
@@ -2326,7 +2384,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
          hold(&a.eng[ek], try engramWkv(sc, e, try sc.reshape(rows, &.{ ci(R), -1 })));
      }
      a.eng_rows = R;
-@@ -9452,7 +9594,9 @@
+@@ -9452,7 +9616,9 @@
      var sc = Scope.init(gpa, m.s);
      defer sc.deinit();
      try evalAll(&a.ev);
@@ -2337,7 +2395,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
  /// by its gen: only the module's own state drafts alone.
-@@ -9468,7 +9612,9 @@
+@@ -9468,7 +9634,9 @@
      const g = try draftGraph(&sc, m, st, t1, keep_logits, null, null);
      var ev = g.ev;
      try evalAll(&ev);
@@ -2348,7 +2406,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  /// A sampled draft (`NVFP4_DS41_DRAFT_SAMPLE`): the draft and its proposal `q` (f32 [B, vocab], each row
  /// softmax(biased row / T), the distribution its token was drawn from; the caller frees it).
-@@ -9536,6 +9682,7 @@
+@@ -9536,6 +9704,7 @@
      const emb = try abl.ablate(sc, m, if (at) |g| try m.embed.rows(sc, try sc.concat(&.{ g.t1, try sc.ints(ids[1..B], &.{ci(B - 1)}) }, 0), m.act) else try embedIds(m, sc, uids[0..B], m.act));
      var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
      var pre = try onehotPre(sc, m, B);
@@ -2356,7 +2414,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      var at1 = at;
      if (at1) |*g| if (lev.onUnlessZero(.DRAFT_POS_ONCE) and st.ds.len > 0) {
          const cap = st.ds[0].cap;
-@@ -9550,12 +9697,25 @@
+@@ -9550,12 +9719,25 @@
              logOnce(&draft_pos_once_logged, lev.line(.DRAFT_POS_ONCE) ++ ": a draft's ring slots and row positions made once for every stage\n");
          }
      };
@@ -2384,7 +2442,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
  }
  
  /// A draft's Markov chain from the head's f32 logits [B, scored ids] and the last stage's collapse `hout` [B, dim], `t1`
-@@ -9665,6 +9825,13 @@
+@@ -9665,6 +9847,13 @@
      if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
      if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
      for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
@@ -2398,7 +2456,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
      // States under different ablations draft one at a time, each under its own.
      var made: usize = 0;
-@@ -10030,6 +10197,7 @@
+@@ -10030,6 +10219,7 @@
      const b = d.len;
      if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
      if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
@@ -2406,7 +2464,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      try armVerify(st, m.n_layers);
      var ids: [16]u32 = undefined;
      ids[0] = t1;
-@@ -10096,8 +10264,15 @@
+@@ -10096,8 +10286,15 @@
  
  fn dsparkFinishWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *DsparkPending, accepted: usize, next_token: u32, committed: bool) !DsparkRound {
      const keep_n = accepted + 1;
@@ -2422,7 +2480,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const t1 = monoUs();
      const tokens = try gpa.alloc(u32, keep_n);
      @memcpy(tokens, pending.verify[0..keep_n]);
-@@ -10132,6 +10307,7 @@
+@@ -10132,6 +10329,7 @@
  }
  
  pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
@@ -2430,7 +2488,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      if (m.ds_prof) |*p| {
          p.observe(ph);
          if (p.rounds % 16 == 0) p.report();
-@@ -10193,6 +10369,7 @@
+@@ -10193,6 +10391,7 @@
      }
      const am32 = try greedyRows(pending.vl_g, if (m.exact.argmax) m.suppress else none, m.s);
      defer _ = mlx.mlx_array_free(am32);
@@ -2438,7 +2496,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
      var accepted: usize = 0;
      while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
-@@ -10290,7 +10467,13 @@
+@@ -10290,7 +10489,13 @@
      const acc = ag.acc;
      const next = ag.next;
      const n_gpu = ag.n;
@@ -2452,7 +2510,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const t_launch = monoUs();
      const g = try draftGraph(&sc, m, st, 0, false, .{ .t1 = next, .n = n_gpu, .window = m.cfg.sliding_window }, null);
      var ahead: DraftAhead = .{ .t1 = 0, .n = 0, .gen = m.state_gen, .want_conf = g.want_conf, .st = st };
-@@ -10306,7 +10489,10 @@
+@@ -10306,7 +10511,10 @@
      ahead.t1 = next_token;
      ahead.n = n0 + accepted + 1;
      const r = try dsparkFinishWith(m, gpa, st, pending, accepted, next_token, true);
@@ -2464,10 +2522,233 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      m.ds_shift_ns += @intCast(ahead.launch_ns);
      m.ds_next = ahead;
      _ = sync_rounds.fetchAdd(1, .monotonic);
-@@ -14447,80 +14633,6 @@
-     return @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
+@@ -10341,7 +10549,7 @@
+         const io = std.Io.Threaded.global_single_threaded.io();
+         const dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, pack });
+         errdefer gpa.free(dir);
+-        const cfg = try testConfig(io, dir);
++        const cfg = try @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
+         var w = try loadPack(io, gpa, dir, false);
+         errdefer w.deinit();
+         var fx = try resident.loadWeightsFile(gpa, dir, fixture);
+@@ -10919,19 +11127,18 @@
+ 
+ test "dsv41 perplexity: non-overlapping windows of a token corpus through extend (DSV41_PPL)" {
+     // DSV41_PPL = a pack dir, DSV41_PPL_TEXT = the corpus text (wikitext-2-raw test,
+-    // rows joined as stored). The head is dense unless NVFP4_DS41_HEAD8 is set to a value that does not start
+-    // with 0 (then 8-bit, as the server serves it). PipeNetwork's method: windows of 2048 tokens from the start, each scored
+-    // on its own 2047 next-token predictions.
++    // rows joined as stored). The pack loads as the server loads it (src/load.zig), DSpark off: its served head
++    // (bf16 on a pack with the hint8_trunk marker, else 8-bit unless NVFP4_DS41_HEAD8=0), flash attention and trunk
++    // level. PipeNetwork's method: windows of 2048 tokens from the start, each scored on its own 2047 next-token
++    // predictions.
+     const dir = std.mem.span(std.c.getenv("DSV41_PPL") orelse return error.SkipZigTest);
+     const text_path = std.mem.span(std.c.getenv("DSV41_PPL_TEXT") orelse return error.SkipZigTest);
+     const max_win = if (std.c.getenv("DSV41_PPL_WINDOWS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else std.math.maxInt(usize);
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = if (env.get(.NVFP4_DS41_HEAD8)) |v| v[0] != '0' else false });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
++    defer ld.close();
++    const m = ld.model();
+     var tok = try @import("mlx_serve").tokenizer.loadTokenizer(io, gpa, dir);
+     defer tok.deinit();
+     const text = try std.Io.Dir.cwd().readFileAlloc(io, text_path, gpa, .limited(64 << 20));
+@@ -12347,11 +12554,9 @@
+     const chunk = if (std.c.getenv("DSV41_PREFILL_CHUNK")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8192;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = std.c.getenv("DSV41_PREFILL_DSPARK") != null });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (std.c.getenv("DSV41_PREFILL_DSPARK") != null) "{\"mtp\":true}" else "{\"mtp\":false}" });
++    defer ld.close();
++    const m = ld.model();
+     if (std.c.getenv("DSV41_PREFILL_MOE_ROWS")) |v| m.moe_rows = try std.fmt.parseInt(usize, std.mem.span(v), 10);
+     // As the server runs after a load: the 8 GB buffer-pool cap and the weights wired resident.
+     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
+@@ -12589,16 +12794,9 @@
+     const greedy: usize = if (std.c.getenv("DSV41_PASS_EQ_GREEDY")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 4;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const was = env.override(.NVFP4_DS41_PF_PASS_SIZE, "1");
+-    const m = init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = false }) catch |e| {
+-        was.restore();
+-        return e;
+-    };
+-    defer m.deinit();
+-    was.restore();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.PF_PASS_SIZE, "1")} });
++    defer ld.close();
++    const m = ld.model();
+     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
+     _ = mlx.applyWiredPolicy();
+     // The switch engaged at load: one MoE call a pass, and (the tables held on a box that holds them) no lead.
+@@ -12722,13 +12920,9 @@
+     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
+-    defer ov.restore();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1")} });
++    defer ld.close();
++    const m = ld.model();
+     try testing.expect(m.engram_ids != null);
+     const prompt = try gpa.alloc(u32, 1024);
+     defer gpa.free(prompt);
+@@ -12771,17 +12965,9 @@
+     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
+-    defer ov.restore();
+-    var ov_s = env.override(.NVFP4_DS41_ENGRAM_KV_SLOTS, "1");
+-    defer ov_s.restore();
+-    var ov_c = env.override(.NVFP4_DS41_ENGRAM_KV_CACHE, "1");
+-    defer ov_c.restore();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{ plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1"), plugin_load.Lever.of(.ENGRAM_KV_SLOTS, "1"), plugin_load.Lever.of(.ENGRAM_KV_CACHE, "1") } });
++    defer ld.close();
++    const m = ld.model();
+     try testing.expect(m.engram_ids != null and m.kvc != null);
+     const prompt = try gpa.alloc(u32, 1024);
+     defer gpa.free(prompt);
+@@ -12835,11 +13021,9 @@
+     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
++    defer ld.close();
++    const m = ld.model();
+     const prompt = try gpa.alloc(u32, ctx);
+     defer gpa.free(prompt);
+     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
+@@ -12884,11 +13068,9 @@
+     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{});
++    defer ld.close();
++    const m = ld.model();
+     const prompt = try gpa.alloc(u32, ctx);
+     defer gpa.free(prompt);
+     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
+@@ -13043,11 +13225,9 @@
+     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{});
++    defer ld.close();
++    const m = ld.model();
+     try testing.expect(ctx + 1 >= m.cfg.sliding_window);
+     try commitRowsInvariance(m, gpa);
+     const prompt = try gpa.alloc(u32, ctx);
+@@ -13120,11 +13300,9 @@
+     const dir = std.mem.span(std.c.getenv("DSV41_SPEC_SYNC") orelse return error.SkipZigTest);
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{});
++    defer ld.close();
++    const m = ld.model();
+     if (engAheadWhyNot(m)) |why| std.debug.print("[engram-ahead pack] the switch declines: {s}\n", .{why});
+     try testing.expect(engAheadServes(m));
+     const s = m.s;
+@@ -13222,11 +13400,9 @@
+     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 2048;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{});
++    defer ld.close();
++    const m = ld.model();
+     const prompt = try gpa.alloc(u32, ctx);
+     defer gpa.free(prompt);
+     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
+@@ -13306,16 +13482,12 @@
+     // logits hash; DSV41_VERIFY_EXACT_NODSPARK the stages left unloaded, plain steps only (two runs' dumps compare).
+     const dir = std.mem.span(std.c.getenv("DSV41_VERIFY_EXACT") orelse return error.SkipZigTest);
+     const stages = std.c.getenv("DSV41_VERIFY_EXACT_NODSPARK") == null;
+-    const xv = env.override(.NVFP4_DS41_EXACT, "1");
+-    defer xv.restore();
+     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 17639;
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = stages });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (stages) "{\"mtp\":true}" else "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.EXACT, "1")} });
++    defer ld.close();
++    const m = ld.model();
+     const prompt = try gpa.alloc(u32, ctx);
+     defer gpa.free(prompt);
+     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
+@@ -13433,11 +13605,9 @@
+     const gpa = testing.allocator;
+     const io = std.Io.Threaded.global_single_threaded.io();
+     const iou = @import("mlx_serve").util.io_util;
+-    const cfg = try testConfig(io, dir);
+-    var w = try loadPack(io, gpa, dir, false);
+-    defer w.deinit();
+-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
+-    defer m.deinit();
++    const ld = try plugin_load.open(io, gpa, dir, .{});
++    defer ld.close();
++    const m = ld.model();
+     const max_n = 4;
+     var sts: [max_n]State = undefined;
+     var ptrs: [max_n]*State = undefined;
+@@ -14443,82 +14613,25 @@
+     }
  }
  
+-pub fn testConfig(io: std.Io, dir: []const u8) !Config {
+-    return @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
+-}
+-
 -test "dsv41 prefill quality: the prompt pass's next-token distributions against an f32-attention reference (DSV41_KLD)" {
 -    // DSV41_KLD = a pack dir, DSV41_KLD_WINDOWS = token windows (u32 count, then u32 length + ids each). Each window runs
 -    // as one full forward (every row's logits) twice: the reference (the f32 attention chain, `attnWideF32`) and the
@@ -2480,7 +2761,17 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -    defer gpa.free(raw);
 -    const cfg = try testConfig(io, dir);
 -    var w = try loadPack(io, gpa, dir, false);
--    defer w.deinit();
++test "dsv41 init: a converted pack (the side shard beside config.json) is refused by name outside the plugin's load, before it reads a weight; a pack the plugin does not claim still loads by hand" {
++    const gpa = std.testing.allocator;
++    const io = std.testing.io;
++    var tmp = std.testing.tmpDir(.{});
++    defer tmp.cleanup();
++    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
++    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
++    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
++    const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
++    var w = Weights.init(gpa);
+     defer w.deinit();
 -    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
 -    defer m.deinit();
 -    const gather = m.attn_gather;
@@ -2540,12 +2831,18 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -        std.debug.print("[dsv41-kld] window {d}: mean KLD {e:.3}\n", .{ wi, wsum / @as(f64, @floatFromInt(kld.len)) });
 -    }
 -    std.debug.print("[dsv41-kld] {d} rows, mean KLD {e:.4}, max {e:.3}, top-1 agreement {d:.3}%\n", .{ rows, kld_sum / @as(f64, @floatFromInt(rows)), kld_max, 100.0 * @as(f64, @floatFromInt(agree)) / @as(f64, @floatFromInt(rows)) });
--}
--
++    // No side shard (a fixture's or the Tiny oracle's pack): init goes on, to the first weight its empty map lacks.
++    if (init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir })) |m| {
++        m.deinit();
++        return error.TestUnexpectedResult;
++    } else |e| try std.testing.expect(e != error.Dsv41PackOutsideTheLoad);
++    // The converter's side shard beside it: a pack the plugin claims, refused by name.
++    try tmp.dir.writeFile(io, .{ .sub_path = @import("../../config.zig").marker_file, .data = "" });
++    try std.testing.expectError(error.Dsv41PackOutsideTheLoad, init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir }));
+ }
+ 
  test "dsv41 tp: a tensor split refuses streamed experts by name before it reads a weight" {
-     const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
-     var w = Weights.init(std.testing.allocator);
-@@ -15053,28 +15165,4 @@
+@@ -15053,28 +15166,4 @@
      // A bucket past the vocabulary stops at every id.
      try padIds(a, &ids, &taken, 64);
      try std.testing.expectEqual(@as(usize, 12), ids.items.len);
@@ -2575,8 +2872,8 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -    try testing.expectEqual(@as(u64, 0), sync_rounds.load(.monotonic));
  }
 diff -ruN a/src/ds41/engram.zig b/src/ds41/engram.zig
---- a/src/ds41/engram.zig	2026-12-15 15:01:51
-+++ b/src/ds41/engram.zig	2026-12-15 15:01:51
+--- a/src/ds41/engram.zig	2026-12-15 18:04:58
++++ b/src/ds41/engram.zig	2026-12-15 18:04:58
 @@ -14,6 +14,13 @@
  /// the Engram LRU a decode read takes its rows from, its misses
  /// read on a pool; a prompt grid's rows and the rounds' bonus rows go into it.
@@ -2842,8 +3139,8 @@ diff -ruN a/src/ds41/engram.zig b/src/ds41/engram.zig
  pub fn writeMxfp4SlotFixture(io: std.Io, dir: std.Io.Dir) !void {
      const n = "layers.1.engram.embed.";
 diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
---- a/src/ds41/fuse.zig	2026-12-15 15:01:51
-+++ b/src/ds41/fuse.zig	2026-12-15 15:01:51
+--- a/src/ds41/fuse.zig	2026-12-15 18:04:58
++++ b/src/ds41/fuse.zig	2026-12-15 18:04:58
 @@ -17,6 +17,7 @@
  const dsv41 = @import("deepseek_v41.zig");
  const dkern = @import("decode/decode.zig");
@@ -2987,8 +3284,8 @@ diff -ruN a/src/ds41/fuse.zig b/src/ds41/fuse.zig
  
  test "dsv41 engram kv: the one-launch wkv from the table's codes is no further from f32 truth than the dequant, cast and quantized_matmul chain, and the gated write within 0.1 rel rms of the chain's, R = 1..6, mxfp4 and mxfp8 tables at the release's shape; a scale a code up, two rows swapped differ" {
 diff -ruN a/src/ds41/kernels/dec_engram_kv.metal b/src/ds41/kernels/dec_engram_kv.metal
---- a/src/ds41/kernels/dec_engram_kv.metal	2026-12-15 15:01:51
-+++ b/src/ds41/kernels/dec_engram_kv.metal	2026-12-15 15:01:51
+--- a/src/ds41/kernels/dec_engram_kv.metal	2026-12-15 18:04:58
++++ b/src/ds41/kernels/dec_engram_kv.metal	2026-12-15 18:04:58
 @@ -5,6 +5,11 @@
  // or rows already copied out of it. They are dequantized in the launch into threadgroup memory CH inputs at a time;
  // W is mxfp8 (e4m3 words, an e8m0 exponent per 32). A threadgroup is SG simdgroups of RT output rows each; a lane
@@ -3026,8 +3323,8 @@ diff -ruN a/src/ds41/kernels/dec_engram_kv.metal b/src/ds41/kernels/dec_engram_k
      for (int i = 0; i < 16; ++i) dst[i * 32] = v[i];
    }
 diff -ruN a/src/ds41/kernels/dec_engram_kv_slots.metal b/src/ds41/kernels/dec_engram_kv_slots.metal
---- a/src/ds41/kernels/dec_engram_kv_slots.metal	2026-12-15 15:01:51
-+++ b/src/ds41/kernels/dec_engram_kv_slots.metal	2026-12-15 15:01:51
+--- a/src/ds41/kernels/dec_engram_kv_slots.metal	2026-12-15 18:04:58
++++ b/src/ds41/kernels/dec_engram_kv_slots.metal	2026-12-15 18:04:58
 @@ -9,7 +9,11 @@
  // With KVC (the contribution cache, decode/engram_kvc.zig) `plan[s]` names slot s's entry in `vals` (f32 [entries, N]):
  // bit 31 set, the partial is read from it and the slot's weights are never loaded; clear, it is computed and stored
@@ -3065,8 +3362,8 @@ diff -ruN a/src/ds41/kernels/dec_engram_kv_slots.metal b/src/ds41/kernels/dec_en
    for (int i = 0; i < 16; ++i) dst[i * 32] = bfloat(v[i]);
  }
 diff -ruN a/src/ds41/kernels/engram_rows.metal b/src/ds41/kernels/engram_rows.metal
---- a/src/ds41/kernels/engram_rows.metal	2026-12-15 15:01:51
-+++ b/src/ds41/kernels/engram_rows.metal	2026-12-15 15:01:51
+--- a/src/ds41/kernels/engram_rows.metal	2026-12-15 18:04:58
++++ b/src/ds41/kernels/engram_rows.metal	2026-12-15 18:04:58
 @@ -1,6 +1,10 @@
  // engram_rows: a prompt chunk's Engram table rows gathered by id and dequantized to T, out[i, :] = row ids[i] of
  // `codes` / `tsc` (bytes where `geo` puts them, as dec_engram_kv reads them: e2m1 nibbles at TB 4 or e4m3 bytes at
@@ -3100,8 +3397,8 @@ diff -ruN a/src/ds41/kernels/engram_rows.metal b/src/ds41/kernels/engram_rows.me
  }
 +#endif
 diff -ruN a/src/ds41/levers.zig b/src/ds41/levers.zig
---- a/src/ds41/levers.zig	2026-12-15 15:01:51
-+++ b/src/ds41/levers.zig	2026-12-15 15:01:51
+--- a/src/ds41/levers.zig	2026-12-15 18:04:59
++++ b/src/ds41/levers.zig	2026-12-15 18:04:59
 @@ -14,7 +14,6 @@
  
  const std = @import("std");
@@ -3255,8 +3552,8 @@ diff -ruN a/src/ds41/levers.zig b/src/ds41/levers.zig
  
  fn block(doc: []const u8, comptime tag: []const u8) ?[]const u8 {
 diff -ruN a/src/ds41/plugin.zig b/src/ds41/plugin.zig
---- a/src/ds41/plugin.zig	2026-12-15 15:01:51
-+++ b/src/ds41/plugin.zig	2026-12-15 15:01:51
+--- a/src/ds41/plugin.zig	2026-12-15 18:04:59
++++ b/src/ds41/plugin.zig	2026-12-15 18:04:59
 @@ -30,6 +30,7 @@
  const scratch_attn = @import("prompt/scratch_attn.zig");
  const keep_wide = @import("prompt/keep_wide.zig");
@@ -3278,42 +3575,31 @@ diff -ruN a/src/ds41/plugin.zig b/src/ds41/plugin.zig
      engram_decode.ps().lru_mb = try engram_decode.parseMb(lev.span(.ENGRAM_LRU_MB));
      flash_attn.ps().mode = .off;
      flash_attn.ps().explicit = false;
-@@ -298,6 +298,25 @@
+@@ -298,6 +298,14 @@
      return setting;
  }
  
-+/// One line naming the composition the load serves, each part read from its owner: the trunk's int8 plan
-+/// (`pf_int8.Plan.of`: its level, the weights it built, how many an epilogue serves), the head the load took
-+/// (`pf_int8.head8Of`), every Engram table as its reader opened it (`engram.Table.open`) and whether it is held, the
-+/// routed experts' format, and the weight path's fusions (`fuse.settle`).
++/// One line naming the composition the load serves: the record src/composition.zig reads from the model, each part
++/// from its owner. A test that loads a pack in-process (src/load.zig) reads the same record and compares it with this
++/// line.
 +fn logComposition(m: *const dsv41.Dsv41Model) void {
-+    var h4xl: usize = 0;
-+    var mx4: usize = 0;
-+    var other: usize = 0;
-+    var held: usize = 0;
-+    for (m.engrams) |*e| {
-+        if (e.table.hint4xl) h4xl += 1 else if (e.table.mode == .mxfp4) mx4 += 1 else other += 1;
-+        held += @intFromBool(e.table.isHeld());
-+    }
-+    const plan = m.trunk8.plan;
-+    const trunk = if (plan.hint8()) "HINT8-RF (I8-H256-RF)" else if (plan.on()) "kit w8a8" else "exact";
-+    const ex: ?dsv41.QuantParams = if (m.layers.len == 0) null else if (dsv41.routedBank(&m.layers[0].experts)) |b| b.qp else null;
-+    std.log.info("nvfp4_ds41: composition: trunk {s} level {d}, {d} int8 weights ({d} by epilogue) | head {s} | Engram {d} tables: {d} HINT4XL, {d} MXFP4, {d} other ({d} held) | routed experts {s} bits {d} | fusions down_scale={} mxfp8_qmm={}", .{ trunk, plan.level, m.trunk8.count(), m.trunk8.epilogueCount(), if (m.head.s.ctx == null) "bf16" else "8-bit", m.engrams.len, h4xl, mx4, other, held, if (ex) |q| @tagName(q.mode) else if (m.streamed_experts) "streamed" else "outside", if (ex) |q| q.bits else 0, m.fuse.down_scale, m.fuse.mxfp8_qmm });
++    const comp = @import("../composition.zig");
++    std.log.info(comp.tag ++ "{f}", .{comp.of(m)});
 +}
 +
  fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
      const io = std.Io.Threaded.global_single_threaded.io();
      const c = config.of(ctx.parsed);
-@@ -321,7 +340,7 @@
+@@ -321,7 +329,7 @@
      defer if (quant) |q| q.close();
      // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
      if (quant != null) m.weights.dropPrefix("vision.");
 -    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
-+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = @import("prompt/pf_int8.zig").head8Of(&m.cfg), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
++    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = @import("prompt/pf_int8.zig").head8Of(&m.cfg), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant, .load = ctx });
      errdefer m.mdl.deinit();
      // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
      // Markov head, which the fused chain's shape check refuses, and runs its own chain (no draft vocabulary either).
-@@ -331,6 +350,8 @@
+@@ -331,6 +339,8 @@
          try dsv41.warmDraftVocab(m.mdl, dsv41.draftSampleOn());
      };
      try dsv41.syncWarm(m.mdl);
@@ -3322,7 +3608,7 @@ diff -ruN a/src/ds41/plugin.zig b/src/ds41/plugin.zig
      m.bank = null;
      m.bank_streams = false;
      m.owner = 0;
-@@ -479,6 +500,7 @@
+@@ -479,6 +489,7 @@
      m.parked.deinit(gpa);
      if (m.idle) |*k| k.deinit();
      freeTap(m);
@@ -3331,8 +3617,8 @@ diff -ruN a/src/ds41/plugin.zig b/src/ds41/plugin.zig
      m.weights.deinit();
      gpa.destroy(m);
 diff -ruN a/src/ds41/prompt/engram_direct.zig b/src/ds41/prompt/engram_direct.zig
---- a/src/ds41/prompt/engram_direct.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/engram_direct.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/engram_direct.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/engram_direct.zig	2026-12-15 18:04:59
 @@ -25,7 +25,7 @@
  
  /// The tables' files read through their blocks (`register`): fd and block.
@@ -3355,8 +3641,8 @@ diff -ruN a/src/ds41/prompt/engram_direct.zig b/src/ds41/prompt/engram_direct.zi
  
  /// At a table's open: the file set F_NOCACHE and its block kept, when the block is a power of two
 diff -ruN a/src/ds41/prompt/flash_attn.zig b/src/ds41/prompt/flash_attn.zig
---- a/src/ds41/prompt/flash_attn.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/flash_attn.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/flash_attn.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/flash_attn.zig	2026-12-15 18:04:59
 @@ -34,7 +34,7 @@
  
  /// Off until the plugin's load configures it (on unless the setting says otherwise): a harness that loads the model
@@ -3379,8 +3665,8 @@ diff -ruN a/src/ds41/prompt/flash_attn.zig b/src/ds41/prompt/flash_attn.zig
  /// The setting named on itself (`=1`), not by default: a span the kernel cannot take is refused, not the gather's.
  
 diff -ruN a/src/ds41/prompt/hc_v2.zig b/src/ds41/prompt/hc_v2.zig
---- a/src/ds41/prompt/hc_v2.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/hc_v2.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/hc_v2.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/hc_v2.zig	2026-12-15 18:04:59
 @@ -22,6 +22,8 @@
  const kernelSource = @import("../../kernel_text.zig").source;
  const dsv41 = @import("../deepseek_v41.zig");
@@ -3542,8 +3828,8 @@ diff -ruN a/src/ds41/prompt/hc_v2.zig b/src/ds41/prompt/hc_v2.zig
      };
      s.* = .{};
 diff -ruN a/src/ds41/prompt/idx_nax.zig b/src/ds41/prompt/idx_nax.zig
---- a/src/ds41/prompt/idx_nax.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/idx_nax.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/idx_nax.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/idx_nax.zig	2026-12-15 18:04:59
 @@ -45,9 +45,9 @@
  }
  
@@ -3557,8 +3843,8 @@ diff -ruN a/src/ds41/prompt/idx_nax.zig b/src/ds41/prompt/idx_nax.zig
  
  pub fn kernel() !mlx.mlx_fast_metal_kernel {
 diff -ruN a/src/ds41/prompt/keep_wide.zig b/src/ds41/prompt/keep_wide.zig
---- a/src/ds41/prompt/keep_wide.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/keep_wide.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/keep_wide.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/keep_wide.zig	2026-12-15 18:04:59
 @@ -54,7 +54,7 @@
      missed_bytes: usize = 0,
  };
@@ -3581,8 +3867,8 @@ diff -ruN a/src/ds41/prompt/keep_wide.zig b/src/ds41/prompt/keep_wide.zig
  
  fn lookUp() void {
 diff -ruN a/src/ds41/prompt/pass_async.zig b/src/ds41/prompt/pass_async.zig
---- a/src/ds41/prompt/pass_async.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/pass_async.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/pass_async.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/pass_async.zig	2026-12-15 18:04:59
 @@ -10,13 +10,13 @@
  const lev = @import("../levers.zig");
  const log = @import("mlx_serve").log;
@@ -3601,8 +3887,8 @@ diff -ruN a/src/ds41/prompt/pass_async.zig b/src/ds41/prompt/pass_async.zig
      return true;
  }
 diff -ruN a/src/ds41/prompt/pass_async_test.zig b/src/ds41/prompt/pass_async_test.zig
---- a/src/ds41/prompt/pass_async_test.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/pass_async_test.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/pass_async_test.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/pass_async_test.zig	2026-12-15 18:04:59
 @@ -149,7 +149,7 @@
      const m = fx.m;
      const ae = env.override(.NVFP4_DS41_PROMPT_ASYNC_EVAL, if (async_end) "1" else "0");
@@ -3622,8 +3908,8 @@ diff -ruN a/src/ds41/prompt/pass_async_test.zig b/src/ds41/prompt/pass_async_tes
  
  /// Every part of `got` has `want`'s words.
 diff -ruN a/src/ds41/prompt/pf_int8.zig b/src/ds41/prompt/pf_int8.zig
---- a/src/ds41/prompt/pf_int8.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/pf_int8.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/pf_int8.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/pf_int8.zig	2026-12-15 18:04:59
 @@ -1,18 +1,25 @@
  //! `NVFP4_DS41_PF_INT8` (default 0), NOT LOSSLESS: a resident wide prompt pass's dense trunk projections on int8
 -//! tensor ops, w8a8's GEMM (`sdk/blocks/dit/w8a8.zig`). The input and the weight are rotated along K by the same signed
@@ -4340,8 +4626,8 @@ diff -ruN a/src/ds41/prompt/pf_int8.zig b/src/ds41/prompt/pf_int8.zig
 +    }
  }
 diff -ruN a/src/ds41/prompt/pf_int8_plan_test.zig b/src/ds41/prompt/pf_int8_plan_test.zig
---- a/src/ds41/prompt/pf_int8_plan_test.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/pf_int8_plan_test.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/pf_int8_plan_test.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/pf_int8_plan_test.zig	2026-12-15 18:04:59
 @@ -137,7 +137,7 @@
          defer w.deinit();
          var eq = mlx.mlx_array_new();
@@ -4520,8 +4806,8 @@ diff -ruN a/src/ds41/prompt/pf_int8_plan_test.zig b/src/ds41/prompt/pf_int8_plan
 +    try testing.expect(dsv41.routedBank(&streamed) == null);
  }
 diff -ruN a/src/ds41/prompt/scratch.zig b/src/ds41/prompt/scratch.zig
---- a/src/ds41/prompt/scratch.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/scratch.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/scratch.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/scratch.zig	2026-12-15 18:04:59
 @@ -33,36 +33,38 @@
  //! fresh path.
  
@@ -4595,8 +4881,8 @@ diff -ruN a/src/ds41/prompt/scratch.zig b/src/ds41/prompt/scratch.zig
      }
      /// The bank pool: the pool's array for the region (`ensure` takes it), a reference kept until `dropPooled`.
 diff -ruN a/src/ds41/prompt/scratch_attn.zig b/src/ds41/prompt/scratch_attn.zig
---- a/src/ds41/prompt/scratch_attn.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/scratch_attn.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/scratch_attn.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/scratch_attn.zig	2026-12-15 18:04:59
 @@ -20,7 +20,7 @@
  //! p live changes.
  
@@ -4661,8 +4947,8 @@ diff -ruN a/src/ds41/prompt/scratch_attn.zig b/src/ds41/prompt/scratch_attn.zig
      return ps().ready_event;
  }
 diff -ruN a/src/ds41/prompt/scratch_x1.zig b/src/ds41/prompt/scratch_x1.zig
---- a/src/ds41/prompt/scratch_x1.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/scratch_x1.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/scratch_x1.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/scratch_x1.zig	2026-12-15 18:04:59
 @@ -12,13 +12,13 @@
  const A = mlx.mlx_array;
  
@@ -4681,8 +4967,8 @@ diff -ruN a/src/ds41/prompt/scratch_x1.zig b/src/ds41/prompt/scratch_x1.zig
  
  /// The decode phase change (or the model's end): the region's buffer let go.
 diff -ruN a/src/ds41/prompt/transient_keep.zig b/src/ds41/prompt/transient_keep.zig
---- a/src/ds41/prompt/transient_keep.zig	2026-12-15 15:01:51
-+++ b/src/ds41/prompt/transient_keep.zig	2026-12-15 15:01:51
+--- a/src/ds41/prompt/transient_keep.zig	2026-12-15 18:04:59
++++ b/src/ds41/prompt/transient_keep.zig	2026-12-15 18:04:59
 @@ -37,14 +37,14 @@
  pub const max_kept = 4;
  
@@ -4702,8 +4988,8 @@ diff -ruN a/src/ds41/prompt/transient_keep.zig b/src/ds41/prompt/transient_keep.
  
  fn bytesOf(x: A) u64 {
 diff -ruN a/src/env.zig b/src/env.zig
---- a/src/env.zig	2026-12-15 15:01:51
-+++ b/src/env.zig	2026-12-15 15:01:51
+--- a/src/env.zig	2026-12-15 18:04:59
++++ b/src/env.zig	2026-12-15 18:04:59
 @@ -328,7 +328,7 @@
      pub const NVFP4_DS41_PF_KV_ROWS: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "on (default; =0 kv_row, one 512-thread threadgroup a row): a DeepSeek-V4.1 prompt call's window kv rows (more than 16) get kv_row's rms, rope and fp8 round trip from one simdgroup a row, the row width compiled in, no threadgroup memory or barrier; the same words; read each call" };
      pub const NVFP4_DS41_PF_DOWN_TOKORD: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "on (default; =0 the down rows in expert order, unsorted by the combine): a DeepSeek-V4.1 prompt MoE call's staged fp4 down (PF_FP4_GEMM) writes each expert row straight to its pair's slot (token order), and the combine, MOE_TAIL and the hc_v2 tail read the rows in place with no unsort gather; the same words; read each call" };
@@ -4739,8 +5025,8 @@ diff -ruN a/src/env.zig b/src/env.zig
      pub const DSV41_ROUTE_DUMP: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "each DeepSeek-V4.1 prompt MoE call with under 4 rows an expert (every call under DSV41_ROUTE_DUMP_WIDE) appends its routing to the named file (u32 rows, picks a row, experts, pairs, then the pairs' experts in expert order and their rows), a profile of the calls' expert reuse" };
      pub const DSV41_TRUNK_DUMP: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "plugins/deepseek_v41", .since = "26.11.5", .doc = "a directory: each DeepSeek-V4.1 wide prompt pass writes the inputs of its trunk projections (the q/kv input, wq_b, wo_b, the shared expert's gate/up and down) at layers 3, 10 and 17, every stride-th row to at most 1,024 rows, raw bf16 (L<layer>_<name>.bin: u32 rows, u32 columns, then the words), for NVFP4_DS41_PF_INT8's quality test" };
 diff -ruN a/src/v4/config.zig b/src/v4/config.zig
---- a/src/v4/config.zig	2026-12-15 15:01:51
-+++ b/src/v4/config.zig	2026-12-15 15:01:51
+--- a/src/v4/config.zig	2026-12-15 18:04:59
++++ b/src/v4/config.zig	2026-12-15 18:04:59
 @@ -116,6 +116,11 @@
      /// (`dsv41_exl3_bank`), else from the MLX pack's own shards (the `stream_experts` setting).
      dsv41_streamed: bool = false,
@@ -4753,3 +5039,19 @@ diff -ruN a/src/v4/config.zig b/src/v4/config.zig
      dv_downsample: u32 = 3,
      dv_max_image_tokens: u32 = 1024,
      dv_min_pixels: u32 = 295936,
+diff -ruN a/tests/dsv41_long_kld.py b/tests/dsv41_long_kld.py
+--- a/tests/dsv41_long_kld.py	2026-12-15 18:04:59
++++ b/tests/dsv41_long_kld.py	2026-12-15 18:04:59
+@@ -1,8 +1,10 @@
+ #!/usr/bin/env python3
+ """dsv41_long_kld.py: how far an opt-in prompt-pass switch moves DeepSeek-V4.1-Flash's next-token distributions after a
+-16K-token prompt, against the exact server. Three arms, each its own mlx-serve server on one build:
++16K-token prompt, against the server at its default environment. Three arms, each its own mlx-serve server on one
++build:
+ 
+-  E  the exact server (default env);
++  E  the server at its default environment (no NVFP4_DS41_ variable): exact on a pack without the hint8_trunk marker;
++     a pack with the marker serves level 5 (HINT8-RF) and its bf16 head, so E is not exact there;
+   I  the opt-in switch under test: NVFP4_DS41_PF_INT8=3 (the trunk's wq_b and wo_b on int8 in the wide prompt
+      pass) or =4 (also the shared expert and wq_a+wkv);
+   F  the floor: NVFP4_DS41_FLASH_ATTN=0, an already-shipped rounding-class switch, so I's distance from E reads
