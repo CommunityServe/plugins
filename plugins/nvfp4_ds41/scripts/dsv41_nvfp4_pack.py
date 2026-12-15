@@ -64,6 +64,45 @@ conversion by name. A shard that holds experts is written whole rather than clon
 and `input_scale` leave it and the e8m0 scales join it, so its size is what the load holds. The check then
 dequantizes every expert both ways and requires every value equal, and compares every other tensor of those shards
 byte for byte.
+
+`--engram-mxfp4` (numpy; LOSSY) makes a converted DeepSeek pack (above: DeepSeek's own checkpoint, fp8 Engram tables
+named in config.json) into a sibling whose two Engram tables are MXFP4, in NVIDIA's 1017 layout
+(nvidia/DeepSeek-V4.1-Flash-1017-NVFP4): `layers.<l>.engram.embed.weight` U8 e2m1 pairs [rows, head_dim/2], low
+nibble first, beside `.scale` F8_E8M0 [rows, head_dim/32], first in their shard. Half the bytes (1214: 202.8 GB of
+fp8 tables become 104.5 GB), so the tables fit in memory beside the weights:
+
+    python3 -I dsv41_nvfp4_pack.py MX_DIR DST_DIR --engram-mxfp4            # convert, then check
+    python3 -I dsv41_nvfp4_pack.py MX_DIR DST_DIR --engram-mxfp4 --check    # check an existing DST only
+
+Each 32-group is quantized from its fp8 values, decoded exactly (e4m3 x 2^(e8m0 - 127)), the way MLX's own mxfp4
+quantizer (`mx.quantize(..., mode="mxfp4")`, the library the runner dequantizes with) does: the shared scale is
+2^ceil(log2(amax / 6)), the smallest power of two that keeps the group's largest magnitude within e2m1's 6 (so no
+value clips; the OCP MX rule floor(log2 amax) - 2 clips magnitudes in (6, 8) x 2^X), and each value rounds to the
+nearest e2m1 magnitude, ties to even, keeping its sign bit. An all-zero group takes scale byte 0. A scale under e8m0's
+smallest (2^-127) holds at it (the values round toward zero); one past its largest (2^127), an fp8 NaN code or a NaN
+scale stops the conversion by name. DST is new: every other entry of MX_DIR is an APFS clone (or the same link), the two
+table shards are written whole (their other tensors copied byte for byte), the index keeps its names with the new
+total_size, and config.json (written last) is MX_DIR's without `omlx_deepseek_v41`, so the runner opens the tables
+as NVIDIA's (`engram.zig` `openMxfp4Table`). Reads and writes go in pieces of at most `MAX_IO` (1 GiB). The check
+proves every other entry against MX_DIR, every table byte against a second quantization of its rows, and a sample of
+rows against the per-value rule.
+
+`--engram-hint4xl` (numpy; LOSSY) is the same with HINT4XL rows in place of MXFP4: one tensor a table,
+`layers.<l>.engram.embed.hint4xl` U8 [rows, 148], L4G16M8-B256F with no rotation (the row format of qwen4_hint8's
+n-gram table at 256 values; the runner reads it with `engram.zig` `openHint4xlTable` and decodes it with
+`src/engram_hint4xl.zig`): 128 bytes of 4-bit codes (even values in the low nibble), one byte a 16-group naming its
+row of TurboNAX's 256-row table g16-m8-v1, an f32 scale; value = bf16_rne(s x TABLE[row][code]). The rows are
+quantized by TurboNAX's RTN (563e843, vendored below): nearest level, the best table row per group, the least-squares
+scale, its start-scale search. 1214's two tables: 768,022,850 rows x 148 B = 113,667,381,800 B. The index names the
+new tensor in place of `.weight` and `.scale`. The check proves the same as for MXFP4, and decodes a sample of rows
+against their fp8 values (each row's relative error under 0.02).
+
+    python3 -I dsv41_nvfp4_pack.py MX_DIR DST_DIR --engram-hint4xl [--check] [--gpu=<TurboNAX tools/quantize>]
+
+With --gpu (MLX on Apple silicon) the rows are rounded by TurboNAX's own Metal rounder (formats/gpu_lut.py
+`pack_lut_b256f_gpu`, as quantize_hint4l.py --gpu runs it): the same search, summed in f32, a chunk of rows a call;
+the shard metadata names the rounder, and `--check` of such a pack takes --gpu too.
+
 """
 
 import json
@@ -77,7 +116,7 @@ import sys
 SIDE = "model-mxfp8-scales.safetensors"
 # The side shard until the check passes: the plugin claims a pack by SIDE, so an unchecked DST holds no SIDE.
 SIDE_PARTIAL = SIDE + ".partial"
-FLAGS = ("--experts-mxfp4", "--check", "--copy-across-volumes")
+FLAGS = ("--experts-mxfp4", "--check", "--copy-across-volumes", "--engram-mxfp4", "--engram-hint4xl")  # and --gpu=<dir> with --engram-hint4xl
 # DSpark's draft vocabulary: the shipped list beside this script, written into the pack under the name the plugin reads.
 DRAFT_VOCAB_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dsv41_draft_vocab.txt")
 DRAFT_VOCAB = "draft-vocab.txt"
@@ -636,6 +675,763 @@ def convert(src, dst, mx=False, nv=False, own=False, across=False):
             os.symlink(os.path.join(src, e), dp)
 
 
+# --- Engram tables as MXFP4 (`--engram-mxfp4`) ---
+
+# No single read or write passes this (macOS refuses one syscall past 2 GiB).
+MAX_IO = 1 << 30
+# Worker processes for the table modes: the box's cores, at most 32.
+WORKERS = min(32, os.cpu_count() or 8)
+# Rows a worker quantizes at once: 256 MiB of fp8 codes at head_dim 256.
+MX4_CHUNK_ROWS = 1 << 20
+MX4_META = {"engram_embed_quant": "MXFP4", "engram_embed_block_size": "32", "engram_embed_scale_dtype": "ue8m0",
+            "engram_embed_rule": "from fp8: scale 2^ceil(log2(amax/6)), e2m1 round half to even (MLX mxfp4)"}
+E2M1_MAG = (0, 0.5, 1, 1.5, 2, 3, 4, 6)
+
+
+def e4m3_exact(b):
+    """e4m3 byte `b` as an exact Fraction; None for NaN (0x7F, 0xFF)."""
+    from fractions import Fraction
+
+    e, m = (b >> 3) & 15, b & 7
+    if e == 15 and m == 7:
+        return None
+    v = Fraction(m, 8) * Fraction(1, 64) if e == 0 else (1 + Fraction(m, 8)) * Fraction(2) ** (e - 7)
+    return -v if b & 0x80 else v
+
+
+def mx4_exponent(amax):
+    """The group exponent for magnitude `amax` > 0 (exact): the smallest k with 6 * 2^k >= amax, i.e. ceil(log2(amax/6))."""
+    from fractions import Fraction
+
+    k = 0
+    while 6 * Fraction(2) ** k < amax:
+        k += 1
+    while 6 * Fraction(2) ** (k - 1) >= amax:
+        k -= 1
+    return k
+
+
+def e2m1_rne(a):
+    """The e2m1 magnitude code (0..7) nearest to `a` >= 0 (exact), ties to the even code, past 6 held at 6."""
+    from fractions import Fraction
+
+    best = 0
+    for c in range(1, 8):
+        da, db = abs(a - Fraction(E2M1_MAG[c])), abs(a - Fraction(E2M1_MAG[best]))
+        if da < db or (da == db and c % 2 == 0):
+            best = c
+    return best
+
+
+# k over an e4m3 magnitude byte (0x01..0x7E); d = fp8 scale - new scale spans [D_MIN, D_MAX]: k is in [-11, 7], and
+# a scale held at 2^-127 leaves d = the fp8 scale byte < 11.
+D_MIN, D_MAX = -7, 11
+_MX4 = None
+
+
+def mx4_tables():
+    """(K [128]: k per magnitude byte, 0 for byte 0; Q [D_MAX - D_MIN + 1, 128]: the e2m1 code of magnitude byte x
+    2^d), built from the exact per-value rule."""
+    global _MX4
+    if _MX4 is None:
+        import numpy as np
+        from fractions import Fraction
+
+        K = np.zeros(128, np.int32)
+        Q = np.zeros((D_MAX - D_MIN + 1, 128), np.uint8)
+        for b in range(1, 127):
+            K[b] = mx4_exponent(e4m3_exact(b))
+        for d in range(D_MIN, D_MAX + 1):
+            for b in range(127):
+                Q[d - D_MIN, b] = e2m1_rne(e4m3_exact(b) * Fraction(2) ** d)
+        _MX4 = (K, Q)
+    return _MX4
+
+
+def engram_mxfp4(codes, scales):
+    """fp8 Engram rows (`codes` uint8 [n, D] e4m3, `scales` uint8 [n, D/32] e8m0) as MXFP4: (uint8 [n, D/2] e2m1
+    pairs, low nibble first; uint8 [n, D/32] e8m0), and the number of groups whose scale held at 2^-127."""
+    import numpy as np
+
+    K, Q = mx4_tables()
+    n, dim = codes.shape
+    g = codes.reshape(n, dim // 32, 32)
+    mag = g & 0x7F
+    if (mag == 0x7F).any():
+        r = int(np.argwhere((mag == 0x7F).any(-1))[0][0])
+        raise SystemExit(f"row {r}: an fp8 NaN code; no MXFP4 value stands for it")
+    if (scales == 255).any():
+        r = int(np.argwhere(scales == 255)[0][0])
+        raise SystemExit(f"row {r}: an fp8 NaN scale (e8m0 0xFF)")
+    amax = mag.max(-1)
+    s = scales.astype(np.int32)
+    b = np.where(amax == 0, 0, s + K[amax])
+    if (b > 254).any():
+        r = int(np.argwhere(b > 254)[0][0])
+        raise SystemExit(f"row {r}: the MXFP4 scale passes e8m0's largest, 2^127")
+    held = int(((b < 0) & (amax > 0)).sum())
+    b = np.maximum(b, 0)
+    d = np.where(amax == 0, 0, s - b)
+    if (d < D_MIN).any() or (d > D_MAX).any():
+        raise SystemExit(f"a group exponent step outside [{D_MIN}, {D_MAX}]; the e4m3 range allows none")
+    c = Q[(d - D_MIN)[..., None], mag] | ((g & 0x80) >> 4)
+    c = c.reshape(n, dim)
+    return (c[:, 0::2] | (c[:, 1::2] << 4)).astype(np.uint8), b.astype(np.uint8), held
+
+
+def pread_all(fd, n, at, limit=MAX_IO):
+    """`n` bytes of `fd` from `at`, read in pieces of at most `limit`."""
+    out = bytearray(n)
+    mv = memoryview(out)
+    got = 0
+    while got < n:
+        k = os.preadv(fd, [mv[got : got + min(limit, n - got)]], at + got)
+        if k <= 0:
+            raise SystemExit(f"short read at {at + got}")
+        got += k
+    return out
+
+
+def pwrite_all(fd, data, at, limit=MAX_IO):
+    """`data` written to `fd` at `at`, in pieces of at most `limit`."""
+    mv = memoryview(data)
+    put = 0
+    while put < len(mv):
+        k = os.pwrite(fd, mv[put : put + min(limit, len(mv) - put)], at + put)
+        if k <= 0:
+            raise SystemExit(f"short write at {at + put}")
+        put += k
+
+
+def _nocache(fd):
+    if sys.platform == "darwin":
+        __import__("fcntl").fcntl(fd, 48, 1)
+
+
+# --- HINT4XL rows (`--engram-hint4xl`) ---
+# Vendored from TurboNAX (davidtai/turbonax) origin/quantize/standard-recipe 563e843, unchanged in what it computes:
+# tools/quantize/quantize_ple_ngram.py (`_assign`, `_start_scale`, `_scale_search`, `RTN_ALPHAS`: nearest level, the best
+# table row per 16-group, the least-squares scale, its start-scale search), formats/block_lut.py
+# (`nearest_level_tables`, `_get_sym_pos_tables`), formats/block_lm16.py (`LM16_SIGMA_SCALE`), formats/common.py
+# (`bf16_round`); the 256-row table src/hint4l/lut_g16_m8_v1.npy (g16-m8-v1, tools/quantize/hint_spec.py), its bytes
+# below. The comparison that chose HINT4XL (box job ds41-1214-engram-fmtcmp) quantized with these.
+
+H4XL_ROW = 148  # 128 bytes of codes, 16 selectors, an f32 scale (src/engram_hint4xl.zig)
+H4XL_LUT_SHA256 = "5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc"
+H4XL_LUT_HEX = "ecf1f4f7f9fbfdff01030507090c0f14ebf0f4f6f9fbfdff010305070a0c1015ebf0f3f6f9fbfdff010305070a0d1015eaf0f3f6f9fbfdff010305070a0d1016eaeff3f6f8fbfdff010305080a0d1116eaeff3f6f8fbfdff010305080a0d1116e9eff2f6f8fbfdff010305080a0e1117e9eef2f5f8fafdff010306080b0e1217e8eef2f5f8fafdff010306080b0e1218e8eef2f5f8fafdff010306080b0e1218e7eff2f5f8fafdff010306080a0f1319e7edf1f5f7fafcff010406090b0f1319e7edf1f4f7fafcff010406090c0f1319e6ecf1f4f7f9fcff010406090c0f141ae6ecf1f4f7fafcff010406090c0f141ae6ecf0f3f6fafdff020407080b11141ce5ecf0f4f7fafcff010406090c10141be6ebf0f2f6fafcfe0103070a0e10151be3ebf1f3f6f9fdff0105070a0d0f151ce5ebeff3f6f9fcff0104070a0d11151de3eaeff3f6f9fcff0104070a0d11161de3eaeff3f6f9fcff0104070a0d11161de2eaeff2f6f9fcff0104070a0e12161ee2e9eef1f6f9fcff0104070a0e12181ee2e8edf2f6f9fcff0104070a0e12171cdfe9eef2f5f9fcff0104070b0e12171fe1e8eef2f5f9fcff0104080b0e12191fe0e8edf1f5f8fcff0104080b0f131820e0e8edf0f5f8fbfe0205080b0f131820e0e6edf1f5f8fbfe0205080b0f131b20dfe7edf1f5f8fbfe0105080b0f121922dfe7ecf1f5f8fbfe0205080b0f141921dee6ecf1f4f8fbfe0205080c0f141a22dee6ecf0f4f8fbfe0205080c10141a22dde6edf0f4f8fbfe0205080c0f131a25dde6ebf0f4f8fbfe0205080c10161a23dde2ebf0f4f7fbfe0205090c10151b23dce5ebf0f4f7fbfe0205090c10151b27dce5ebeff4f7fbfe0205090c11151b24dbe4eaeff3f7fbfe0205090d11161c25dbe4eaeff3f7fbfe0205090d11161c25dbe4eaeff3f7fbfe0205090d11161c25dae3eaeff3f7fbfe0205090d11161d26dae3e8eef3f7fbfe0205090d12171d24d7e4e9eef3f7fafe0206090d12171d27dce2e9eef2f7fafe0206090e12171e27d8e2e9eef2f6fafe02060a0e12171e28d8e2e7eef2f6fafe02060a0e12191e28d9e0e8edf2f6fafe02060a0e13182027d7e1e8edf2f6fafe02060a0e13181f2dd4e1e8edf2f6fafe02060a0e13181f27d6e0e5edf2f6fafe02060a0e1319202ad6e0e7edf1f6fafe02060a0f1319202ad7e0e7ecf1f6fafe02060a0f14192029d4e1e7ecf1f6fafe02060a0f1419202cd7dee6ecf1f6fafe02060a0f141a222bd4dfe6ecf1f5fafe02060b0f141a212cd4dfe6ecf1f5fafe02060b0f141a212cd3dee6ecf1f5fafe02060b0f141a2231d3dee5ebf0f5fafe02060b10151b222dd3dee5ebf0f5fafe02060b10151b222dd2dde5ebf0f5f9fe02070b10151b262ed2dae5ebf0f5f9fe02070b10151b232ed1dee4ebf0f5f9fe02070b10151c222fd2dce4eaf0f5f9fe02070b10171c242bcadce4eaf0f5f9fe02070b10161c2431d0dce4eaeff4f9fe02070c11161c2230d1dae2eaeff4f9fe02070c11161e262ed0dbe3ebeff4f9fe02070c11151d2535d3dbe3e8eff4f9fe02070c11181d2531cedae4e9eff4f9fe02070c11171c2632cedae0e9eff4f9fe02070c111720262fcedae2e9eff4f9fe02070c11171e2632cdd8e2e9eef4f9fe02070c12161e2a33cfd7e2e7eef4f9fe02070c12191e2731ccdadfe8eef4f9fe02070c12181f2634ccdbe1e8eef3f9fe02070d12181f2534cbd8e1e8eef3f9fe02070d12181f2c35cbd8e1e8eef3f8fe02080d12181f2835c9d8dfe7eef3f8fd03080d1219212831ccd4e0e7edf3f8fd03080d1419202934cad7e0e7edf3f8fd03080d1319202936c8d9e0e7edf3f8fd03080d1319202738ced6dde7edf3f8fd03080d1319232a35c9d6dfe7edf3f8fd03080d1319212a37c3d7dfe6edf3f8fd03080d131a21293bcad3dfe6edf2f8fd03080e131a212d36c7d6dce6ecf2f8fd03080e141a222939c7d5dee6ecf2f8fd03080e141a222b39c6d4dfe7ecf2f8fd03080e1419212c40c6d4dfe4ecf2f8fd03080e141c212c3ac9d4dce5ecf2f8fd03080e141b252c38c5d1dde5edf2f8fd03080e131b23323bc5d3dde5ecf2f8fd03080e141b232d3bbdd3dde5ebf2f8fd03080e151b232a3dc4d4dbe3ebf2f7fd03090e151d252c3cc7d0dce4ebf1f7fd03090f151c243039c1d5dee4ebf1f7fd03090f151c232e43c3cddce4ebf1f7fd03090f151c242c3dc2d1d9e5ebf1f7fd03090f151b252f3ec3d1dbe1ebf1f7fd03090f151f252f39c0d3dbe3eaf1f7fd03090f171d252d40c2cedce3eaf1f7fd03090f161d24323ec6d0d8e3eaf1f7fd03090f161d28303bb9d1dae4eaf1f7fd03090f161c262f45c2cadae1eaf1f7fd03090f161f26333ebdcfdbe2eaf0f7fd030910161e253143bfd0d8e2eaf0f7fd030910161e29303fbeced9e2e7f0f7fd030910191e273242beced9e4e9f0f7fd030910171e273242beced9dfe9f0f7fd030910171e273242b9cdd8e1e9f0f8fd030810172128333dc4cdd8e1e9f0f5fd030b10171f283340b8cfd9e1e9f0f6fd030a10171f27314bbccdd8e1e9f0f6fd030a10171f283344c1ccd6e1e8f0f6fd030a10181f2a3741bbced7dee8eef6fd030a111821293245bbccd7e0e8eff6fd030a111820293445bac7d9e0e8eff6fd030a111820273746bfcbd4e0e8eff6fd030a1118202c353fb4cdd6e1e8eff6fd030a11181f2a334abfc9d6dee9eff6fd030a1117222a3944bbcad6dde5eff6fd030a111b212a3644b8ccd3dfe6eff6fd030a1119212d3448bcc7d3dfe7eff6fd030a1119212d3944b1c9d5dfe7eff6fd030a1119202b3753b7cbd5dce7eef6fd030a1219222b354eb8c6d5dce7eef6fd030a1219222b3c48bbc9d5e1e8f0f7fb0009101c242a384fadcad1dee7edf4fb040a141b222c394ab1cad6e0e7eff5ff040a1319252e3646b5c2d1dde8eff7ff060c121a212c3846b9c4d0dbe8eff6fc050b1218242f3a49b4c4d6dfe5eef8fe050b101c232a354cb8c4d4e0e7edf6fc01081319242c384ab2c8d2dce7f0f5fd040c121b232e3f4ab3c6d1dae2ecf5fb030e151a202f374cb2c8cfdde4ebf7fe040e141e272f394cb2c3d4dee4ecf2fa030e161c252e374db8c4d0dae5ebf8ff040b151b242d3b50acbfd3dbe6ecf5fb030c121c262e394fb6c7d2dbe2edf4fd060c151c24313e52b6c1d0dee4ebf6fe060d1319272e3e52b4bfd4dce4eff7fc020b121a232d414facc1cfdae3f0f8ff060b111a22333b50adc6cedbe7eef7ff060e141d272f4055aec1d2dce2e9f2fc020c141f272e4053aec3cfdbe2edf7ff040b151c28303c4ab1bdcedde6eef4fa060d161c24323c53a6c0ccdde5ecf3fd030c121b262e404da8c4d1dce6eef5fc070f151f28344251b1c4ced7e1e9f3f9020a141b29304352adbccddae0eaf1fa0109141c27364351b0c3ced9e1edf2fa060d131a25344059b2c2cbd6e4ebf5fb0209131e24343f54acc4cedbe2e9f6fe060f141b28343e56a6c0cfd6e2ecf3fd070e162027323c58a6c3cddae0e9f3f9040d161c2633425bb1bdcbd6e5ecf6fd040a151d29303d5aaac0cdd7e1eaf5fc030a151c26324857aabacbdae4ecf5fb020913202b314251acbacdd5e4eef5fb050c172028354454a1bdcadbe4ebf2fd040a161e2536435aaabecbd6e2e8f1fc070f171d27314859a0c0cedae1e9f4fa010d151e26374261a8c0cdd8dfedf4fb030c131d2c37455ba1bec9d7dfe9f2fb040a152129353f55acbcc7d9e3e9f0fd030f161e2b323f5eafbec7d4e0ebf6fe050e151c2a3346619fb8c8d4e1ebf6fd070f171e2a3a4755a8bdc8d3deeaf1f9010c151f2a38435aa6b6cfd9e1ecf3ff050b131f2c344657a3b5cdd6e2e8f1fa041017202d35415daab8c7d5e2e9f5fc050e16202e36495fa1bec8d3dee7f2f90410192229344860a6b5ccd5e0eaf3ff060c181f2a384c59a2b7cbd5e2ebf3fe060f1a222d394367a3bbccd7dee8f2fa010f191f2a3c495fa7b7cbd7e0e7f2fb020a15242c3a486398b4c9d6dfeaf4fd061016202a3742609cbbc9d3dfeaf1fa010e172129354a69a3b2c8d7e1e9f2fa020f17212f3b4e5ba4b7c6d3dcecf3fa080e142129394d5ba3bac6d1dce7f0fe050c19212f3b4e6092b6c5d5dee9f4fc020e17232e3d48589bb7c5d2dcebf5fb040d1424303a445e9abcc8d2dde9f0fd08101a232f374d5ca3bac3d4dee8f4fc070f16232c3944619cb2c6d2dce8f2fe050d1721313a46649fb8c3d5e0e7f1f904111822313d47589ab8c3d1dee8eff9070d16242e3e4864a0b8c6d2dfe7f3fb040c18222e3c506f9faec0d4deeaf2fb030b16242f3a4a669ab2c1d3e0e7f1fb030e1b242c3a476da1b2c7d0dbe6f1f8060d1b252e3d505f9bb0c0d0e1eaf1fb07111621303d4f6899b6c0d0dbe5f4fb020e16202e3d496799acc5cedce5f3fb081218202b3b4d64a0b2c4ced9e7eff9020d1b262f3b4e6895b1c6cfdce9f2fa06111827333e4b5e89b2c5d1dbe9f3f9021017272e394d6797acc6d2ddeaf4fe06101b25323f4d6890b8c6d1dee6f0fb030c18262e3f516599b2c6d2d9e6f0f8030c19222e3d576990b4becddbeaf3fc04101723303c4d729caebeccd8e7effc060e1723334252629bb4c0cbdae8f1f8080f1922323f4c6d99a9bdcddee8f3fd08101b26303d54709cabc4d1dee7effc040e1a272f434e6b91aabfd2dbe7eff908111a2335404a6f90aebdcddce5f0f8030d1b232e3c566395aec0ccdae8f4fe060d17263240526992a3c4d2dce6f3fd040c1c27324557718da8bfced8e5f0fd070e18233043506d95adc1d2dde5eff8070f1724303c4e778eb5c0cedae6f2fb06101c2835424e7097adbecadae6f2fb030e1b273645556a95b5c0cfd8e4eef9070f1c263145516689a6c2d0dbe8f1f8020e19243445507995a3beccdae3f0fb05131e26353f4c6c9bacbeced9e5f1f908111c2b3746586993b0bacbdce7eef805131b253443587394adbdc9d7e2eef9070f1d26363f596f8ca7bcd0dbe3eef8020f1d2a3640526d88b5c1cbd7e8f1fe050f18293442567295a9b9ccdbe7f1f904111e293740567b8badb9c7d6e7f2f9040d1d2732475a698cb0bbccdbe2f0fe08111e28354759748dafbcc7dbe6effa06121d2b324a587281a8b9cfd8e7f1fa04131d273744547781aabdcad6e3ecfb050e1925384550758eacbacdd8e2eff9040f1a2636495f6f91a2b7cedae2edf709121a2a354559748ba0bcc9dae5f2fa07101f2b3a475b7086a7b7c6d7e7eef808101c2531445b7887abb5cdd7e7f1f90811202a3549577691a5bdc6d6e0f1fa040e1f273a465371899fb6d0dae4f1fa07121c263742557f8aa9b6cad9e2f2fa050e1e273b44507789a9b6c5d5e1f1fd05101c2834415c7b88a7b6c9d7e4ecf707101a2b394c5a7f90a6bdc8d4e0ecfd050e1a263749597f8aa7b6c8d7e1eef704131c2d3a436a7f90a0bdc7d5e3edf708111f28344b5d7f81a7beccdae5f1fd09141d2a343f617781b1bfcdd8e2f0fa03101f2a3b4c5a7f81a0bac5d4e1effc0914212e3d4a567481a8b6c3d5e5f1f805121e2e3849567881a7b3c8d4dfecf8050f202b3c45697c8b9abfc9d8e2eefc0515212c3b4a5f7f859ab9cbd6e1f0fc07111e2c3752647a81a5b9c4d5e2f0fa070f1b29344e5e7681a2b0c9d6e5edfd07142029364f5f7f81a4b1c8d1e3edfa05101a2c3e4a5e76819cb1cadae5eff908101c2a3a46657f89a2b3c3d1e1eff909131e2b3b45657f"
+LM16_SIGMA_SCALE = 2.7326 / 127.0
+H4XL_RTN_ALPHAS = (0.90, 1.00, 1.10)
+H4XL_META = {"engram_embed_quant": "HINT4XL", "engram_embed_format": "L4G16M8-B256F", "engram_embed_lut": "g16-m8-v1",
+             "engram_embed_lut_sha256": H4XL_LUT_SHA256, "engram_embed_rotation": "none",
+             "engram_embed_rule": "from fp8: TurboNAX 563e843 quantize_ple_ngram RTN (nearest level, best table row per 16, least-squares scale, start-scale search 0.90/1.00/1.10)"}
+_H4XL = None
+
+
+def h4xl_tables():
+    """The table (int8 [256, 16]) and what `_h4_assign` reads of it, as TurboNAX's `Fmt` builds them."""
+    global _H4XL
+    if _H4XL is None:
+        import hashlib
+        import numpy as np
+
+        raw = bytes.fromhex(H4XL_LUT_HEX)
+        if hashlib.sha256(raw).hexdigest() != H4XL_LUT_SHA256:
+            raise SystemExit("the HINT4XL table's bytes are not g16-m8-v1")
+        lut = np.frombuffer(raw, np.int8).reshape(256, 16)
+        l8 = lut.astype(np.int16)
+        sym = bool(np.all(l8[:, 8:] > 0) and np.all(l8[:, :8] == -l8[:, 15:7:-1]) and np.all(np.diff(l8[:, 8:], axis=1) > 0))
+        t = {"lut": lut, "sym": sym}
+        if sym:
+            x_rep = np.arange(256, dtype=np.float32) * np.float32(0.5) + np.float32(0.25)
+            pos_cb = lut[:, 8:].astype(np.float32)
+            t["pos_idx"] = np.argmin(np.abs(x_rep[None, :, None] - pos_cb[:, None, :]), axis=-1).astype(np.uint8)
+            t["pos_q"] = np.take_along_axis(pos_cb, t["pos_idx"], axis=1).astype(np.float32)
+        centers = -128.0 + 0.5 * np.arange(512) + 0.25
+        lut_f = lut.astype(np.float64)
+        t["near_idx"] = np.argmin(np.abs(centers[None, :, None] - lut_f[:, None, :]), axis=-1).astype(np.uint8)
+        t["near_q32"] = np.take_along_axis(lut_f, t["near_idx"].astype(np.intp), axis=1).astype(np.float32)
+        _H4XL = t
+    return _H4XL
+
+
+def _h4_assign(b, h, scale, t):
+    """quantize_ple_ngram `_assign`, also returning each value's code: (q f32 [R, G, 16], sel u8 [R, G], s [R, 1, 1],
+    codes u8 [R, G, 16])."""
+    import numpy as np
+
+    bn = b / scale
+    best_e = np.full(b.shape[:2], np.inf, dtype=np.float32)
+    best_m = np.zeros(b.shape[:2], dtype=np.uint8)
+    if t["sym"]:
+        a = np.abs(bn)
+        key = np.clip(np.ceil(a * np.float32(2.0)) - np.float32(1.0), 0, 255).astype(np.uint8)
+        for m in range(t["lut"].shape[0]):
+            d = a - t["pos_q"][m][key]
+            e = np.einsum("rgk,rgk->rg", d * h, d)
+            better = e < best_e
+            best_e = np.where(better, e, best_e)
+            best_m = np.where(better, np.uint8(m), best_m)
+        qpos = t["pos_q"][best_m[:, :, None], key]
+        q = np.where(bn <= 0, -qpos, qpos).astype(np.float32)
+        pidx = t["pos_idx"][best_m[:, :, None], key]
+        codes = np.where(bn <= 0, np.uint8(7) - pidx, np.uint8(8) + pidx).astype(np.uint8)
+    else:
+        kbin = np.clip(np.floor((bn + np.float32(128.0)) * np.float32(2.0)), 0, 511).astype(np.intp)
+        for m in range(t["lut"].shape[0]):
+            d = bn - t["near_q32"][m][kbin]
+            e = np.einsum("rgk,rgk->rg", d * h, d)
+            better = e < best_e
+            best_e = np.where(better, e, best_e)
+            best_m = np.where(better, np.uint8(m), best_m)
+        q = t["near_q32"][best_m[:, :, None].astype(np.intp), kbin]
+        codes = t["near_idx"][best_m[:, :, None].astype(np.intp), kbin]
+    num = np.sum(h * b * q, axis=(1, 2), dtype=np.float64)
+    den = np.maximum(np.sum(h * q * q, axis=(1, 2), dtype=np.float64), 1e-20)
+    s = np.maximum(num / den, 1e-20).astype(np.float32).reshape(-1, 1, 1)
+    return q, best_m, s, codes
+
+
+def _h4_start_scale(b):
+    import numpy as np
+
+    rms = np.sqrt(np.mean(b * b, axis=2))
+    return (np.maximum(np.max(rms, axis=1), np.float32(1e-20)) * np.float32(LM16_SIGMA_SCALE)).reshape(-1, 1, 1)
+
+
+def _h4_scale_search(b, h, alphas, t):
+    """quantize_ple_ngram `_scale_search`: two assign passes per start multiple, each row's least h-weighted error."""
+    import numpy as np
+
+    s0 = _h4_start_scale(b)
+    best = None
+    for alpha in alphas:
+        q, m, s, c = _h4_assign(b, h, s0 * np.float32(alpha), t)
+        q, m, s, c = _h4_assign(b, h, s, t)
+        err = np.sum(h * (b - q * s) ** 2, axis=(1, 2), dtype=np.float64)
+        if best is None:
+            best = [q, m, s, err, c]
+        else:
+            w = err < best[3]
+            best[0] = np.where(w[:, None, None], q, best[0])
+            best[1] = np.where(w[:, None], m, best[1])
+            best[2] = np.where(w[:, None, None], s, best[2])
+            best[3] = np.where(w, err, best[3])
+            best[4] = np.where(w[:, None, None], c, best[4])
+    return best[0], best[1], best[2], best[4]
+
+
+def fp8_rows(codes, scales):
+    """fp8 Engram rows decoded exactly (f64), as f32 (the HINT4XL quantizer's input, as in the comparison)."""
+    import numpy as np
+
+    n, dim = codes.shape
+    if ((codes & 0x7F) == 0x7F).any():
+        raise SystemExit(f"row {int(np.argwhere(((codes & 0x7F) == 0x7F).any(-1))[0][0])}: an fp8 NaN code")
+    if (scales == 255).any():
+        raise SystemExit(f"row {int(np.argwhere(scales == 255)[0][0])}: an fp8 NaN scale (e8m0 0xFF)")
+    lut = np.array([float(e4m3_exact(b)) if (b & 0x7F) != 0x7F else 0.0 for b in range(256)])
+    x = (lut[codes].reshape(n, dim // 32, 32) * np.ldexp(1.0, scales.astype(np.int64) - 127)[..., None]).reshape(n, dim)
+    return x.astype(np.float32)
+
+
+def engram_hint4xl(codes, scales):
+    """fp8 Engram rows (`codes` uint8 [n, 256] e4m3, `scales` uint8 [n, 8] e8m0) as HINT4XL rows, uint8 [n, 148]."""
+    import numpy as np
+
+    n, dim = codes.shape
+    if dim != 256:
+        raise SystemExit(f"HINT4XL rows are 256 values; this table's are {dim}")
+    t = h4xl_tables()
+    b = fp8_rows(codes, scales).reshape(n, 16, 16)
+    _q, m, s, c = _h4_scale_search(b, np.ones((1, 16, 16), np.float32), H4XL_RTN_ALPHAS, t)
+    c = c.reshape(n, 256).astype(np.uint8)
+    out = np.empty((n, H4XL_ROW), np.uint8)
+    out[:, :128] = c[:, 0::2] | (c[:, 1::2] << 4)
+    out[:, 128:144] = m.astype(np.uint8)
+    out[:, 144:148] = np.asarray(s.reshape(n), dtype="<f4").view(np.uint8).reshape(n, 4)
+    return out
+
+
+def hint4xl_decode(rows):
+    """HINT4XL rows (uint8 [n, 148]) -> bf16 bits uint16 [n, 256]: bf16_rne(f32(s) * f32(TABLE[sel][code]))."""
+    import numpy as np
+
+    lut = h4xl_tables()["lut"]
+    n = rows.shape[0]
+    idx = np.empty((n, 256), np.intp)
+    idx[:, 0::2] = rows[:, :128] & 15
+    idx[:, 1::2] = rows[:, :128] >> 4
+    sel = np.repeat(rows[:, 128:144].astype(np.intp), 16, axis=1)
+    s = np.ascontiguousarray(rows[:, 144:148]).view("<f4").reshape(n).astype(np.float32)
+    v = (s[:, None] * lut[sel, idx].astype(np.float32)).astype(np.float32)
+    u = v.view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+
+
+# `--gpu=<TurboNAX tools/quantize>`: the HINT4XL rows rounded on the GPU by TurboNAX's own Metal rounder
+# (formats/gpu_lut.py `pack_lut_b256f_gpu`, the one quantize_hint4l.py runs with --gpu): the same rule (nearest level,
+# the best table row per 16-group, the least-squares scale, the start-scale search 0.90/1.00/1.10, two passes),
+# summed in f32 on the GPU where the CPU rounder sums in f64. Rows are 256-value blocks, so a chunk of table rows is
+# one call. Set by `use_gpu`; None: the CPU rounder above.
+_GPU = None
+
+
+def use_gpu(tnx_quantize):
+    """TurboNAX's gpu_lut from the checkout's tools/quantize `tnx_quantize`; returns its sha256."""
+    global _GPU
+    import hashlib
+
+    sys.path.insert(0, tnx_quantize)
+    from formats import gpu_lut
+
+    gpu_lut._require_gpu()
+    _GPU = gpu_lut
+    return hashlib.sha256(open(gpu_lut.__file__, "rb").read()).hexdigest()
+
+
+_E4M3_F32 = None
+
+
+def fp8_rows32(codes, scales):
+    """`fp8_rows` in f32 throughout: each value one f32 product of an e4m3 value and a power of two, so it is the
+    exact product rounded once, as `fp8_rows`' f64 product cast to f32 is."""
+    global _E4M3_F32
+    import numpy as np
+
+    if _E4M3_F32 is None:
+        _E4M3_F32 = np.array([float(e4m3_exact(b)) if (b & 0x7F) != 0x7F else 0.0 for b in range(256)], np.float32)
+    n, dim = codes.shape
+    if ((codes & 0x7F) == 0x7F).any():
+        raise SystemExit(f"row {int(np.argwhere(((codes & 0x7F) == 0x7F).any(-1))[0][0])}: an fp8 NaN code")
+    if (scales == 255).any():
+        raise SystemExit(f"row {int(np.argwhere(scales == 255)[0][0])}: an fp8 NaN scale (e8m0 0xFF)")
+    e = np.ldexp(np.float32(1.0), scales.astype(np.int32) - 127).astype(np.float32)
+    return (_E4M3_F32[codes].reshape(n, dim // 32, 32) * e[..., None]).reshape(n, dim)
+
+
+def engram_hint4xl_gpu(codes, scales):
+    """`engram_hint4xl` rounded on the GPU (`use_gpu`): uint8 [n, 148]."""
+    import numpy as np
+
+    n, dim = codes.shape
+    if dim != 256:
+        raise SystemExit(f"HINT4XL rows are 256 values; this table's are {dim}")
+    x = fp8_rows32(codes, scales)
+    c, m, s, _q = _GPU.pack_lut_b256f_gpu(x, group_size=16, lut=h4xl_tables()["lut"], passes=2, alphas=H4XL_RTN_ALPHAS,
+                                          outer_blk=256)
+    out = np.empty((n, H4XL_ROW), np.uint8)
+    out[:, :128] = c
+    out[:, 128:144] = m.T
+    out[:, 144:148] = np.ascontiguousarray(s.reshape(n), dtype="<f4").view(np.uint8).reshape(n, 4)
+    return out
+
+
+# --- the table formats this section writes ---
+
+class TableFmt:
+    """One output format of the fp8 Engram tables: its tensors, its encoder and its shard metadata."""
+
+    def __init__(self, key, label, tensors, encode, meta, flag, chunk_rows, recheck_every):
+        self.key, self.label, self.tensors, self.encode, self.meta, self.flag = key, label, tensors, encode, meta, flag
+        # Rows a worker encodes at once (its memory), and which chunks the check quantizes again: every one, or every
+        # `recheck_every`-th from a seeded start plus each table's first and last (HINT4XL's 256-row search costs
+        # about 35 s a million rows on 24 workers; the whole table again would double a seven-hour conversion).
+        self.chunk_rows, self.recheck_every = chunk_rows, recheck_every
+
+
+def _mx4_tensors(wk, sk, rows, dim):
+    if dim % 64:
+        raise SystemExit(f"{wk}: head_dim {dim} is not whole e2m1 pairs of 32-groups")
+    return [(wk, "U8", [rows, dim // 2]), (sk, "F8_E8M0", [rows, dim // 32])]
+
+
+def _mx4_encode(codes, scales):
+    w, s, held = engram_mxfp4(codes, scales)
+    return [w, s], held
+
+
+def _h4xl_tensors(wk, sk, rows, dim):
+    if dim != 256:
+        raise SystemExit(f"{wk}: HINT4XL rows are 256 values, this table's are {dim}")
+    return [(wk[: -len("weight")] + "hint4xl", "U8", [rows, H4XL_ROW])]
+
+
+def _h4xl_encode(codes, scales):
+    return [engram_hint4xl_gpu(codes, scales) if _GPU is not None else engram_hint4xl(codes, scales)], 0
+
+
+FORMATS = {
+    "mxfp4": TableFmt("mxfp4", "MXFP4", _mx4_tensors, _mx4_encode, MX4_META, "--engram-mxfp4", MX4_CHUNK_ROWS, 1),
+    "hint4xl": TableFmt("hint4xl", "HINT4XL", _h4xl_tensors, _h4xl_encode, H4XL_META, "--engram-hint4xl", 1 << 17, 32),
+}
+
+
+def _chunk_read(job):
+    """A job's fp8 rows: (codes uint8 [n, D], scales uint8 [n, D/32])."""
+    import numpy as np
+
+    key, sp, s_w, s_s, dp, outs, dim, r0, r1, write, limit = job
+    g = dim // 32
+    n = r1 - r0
+    fs = os.open(sp, os.O_RDONLY)
+    try:
+        _nocache(fs)
+        codes = np.frombuffer(pread_all(fs, n * dim, s_w + r0 * dim, limit), np.uint8).reshape(n, dim)
+        scales = np.frombuffer(pread_all(fs, n * g, s_s + r0 * g, limit), np.uint8).reshape(n, g)
+    finally:
+        os.close(fs)
+    return codes, scales
+
+
+def _chunk_put(job, arrs, held):
+    """A job's encoded rows written (`write`) or compared with what the new shard holds: (r0, held, rows that differ)."""
+    import numpy as np
+
+    key, sp, s_w, s_s, dp, outs, dim, r0, r1, write, limit = job
+    n = r1 - r0
+    fd = os.open(dp, os.O_WRONLY if write else os.O_RDONLY)
+    try:
+        _nocache(fd)
+        bad = np.zeros(n, bool)
+        for a, (at, per) in zip(arrs, outs):
+            if write:
+                pwrite_all(fd, np.ascontiguousarray(a).tobytes(), at + r0 * per, limit)
+            else:
+                have = np.frombuffer(pread_all(fd, n * per, at + r0 * per, limit), np.uint8).reshape(n, per)
+                bad |= (have != np.ascontiguousarray(a).view(np.uint8).reshape(n, per)).any(-1)
+        return r0, held, int(bad.sum())
+    finally:
+        os.close(fd)
+
+
+def table_chunk(job):
+    """Rows [r0, r1) of one table: read from the fp8 shard, encoded, and written (`write`) or compared with what the
+    new shard holds. Returns (r0, groups held at 2^-127, rows that differ)."""
+    codes, scales = _chunk_read(job)
+    arrs, held = FORMATS[job[0]].encode(codes, scales)
+    return _chunk_put(job, arrs, held)
+
+
+def own_tables(mx):
+    """The converted pack `mx`'s fp8 Engram tables from its config.json entry: [(layer, shard, weight key, scale key)]."""
+    cfg = json.load(open(os.path.join(mx, "config.json")))
+    ent = cfg.get("omlx_deepseek_v41", {}).get("engram_tables") if isinstance(cfg.get("omlx_deepseek_v41"), dict) else None
+    if not isinstance(ent, dict) or not ent:
+        raise SystemExit(f"{mx}/config.json: no omlx_deepseek_v41.engram_tables (not a converted DeepSeek pack with fp8 tables)")
+    out = []
+    for name, e in sorted(ent.items()):
+        m = ENGRAM_RE.match(e.get("weight_key", ""))
+        if (not name.startswith(TEXT_PREFIX) or not m or e.get("bits") is not None or e.get("scale_file") != e.get("weight_file")
+                or e.get("scale_key") != e["weight_key"][: -len("weight")] + "scale"):
+            raise SystemExit(f"{name}: not an fp8 table entry this converter wrote: {e}")
+        out.append((int(m.group(1)), e["weight_file"], e["weight_key"], e["scale_key"]))
+    return out
+
+
+def table_shard_plan(h, layer, wk, sk, fmt):
+    """The new shard's header from the fp8 shard's `h`: `fmt`'s table tensors first, then every other tensor in its
+    order; [(key, source tensor)] of those to copy; (rows, dim)."""
+    found = engram_tables({k: v for k, v in h.items() if k in (wk, sk)}, f"layer {layer}'s shard")
+    rows, dim = found[layer]
+    hdr = {}
+    off = 0
+    for k, dt, shape in fmt.tensors(wk, sk, rows, dim):
+        size = shape[0] * shape[1]
+        hdr[k] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + size]}
+        off += size
+    rest = sorted(((k, v) for k, v in h.items() if k not in (wk, sk, "__metadata__")), key=lambda kv: kv[1]["data_offsets"][0])
+    for k, v in rest:
+        a, b = v["data_offsets"]
+        if (off - a) % 8:
+            raise SystemExit(f"{k}: would move by {off - a} B, off its 8-byte alignment ({rows} table rows)")
+        hdr[k] = dict(v, data_offsets=[off, off + b - a])
+        off += b - a
+    hdr["__metadata__"] = dict(h.get("__metadata__") or {"format": "pt"}, **fmt.meta)
+    if fmt.key == "hint4xl":
+        hdr["__metadata__"]["engram_embed_rounder"] = (
+            "TurboNAX formats/gpu_lut.py pack_lut_b256f_gpu (f32 sums)" if _GPU is not None else "CPU (f64 sums)")
+    return hdr, rest, rows, dim
+
+
+def header_bytes(hdr):
+    raw = json.dumps(hdr, separators=(",", ":")).encode()
+    return raw + b" " * (-len(raw) % 8)
+
+
+def table_config(mx):
+    cfg = json.load(open(os.path.join(mx, "config.json")))
+    return {k: v for k, v in cfg.items() if k != "omlx_deepseek_v41"}
+
+
+def table_weight_map(wm, tables, fmt):
+    """The index's weight_map with each fp8 table's names replaced by `fmt`'s."""
+    out = dict(wm)
+    for layer, shard, wk, sk in tables:
+        names = [k for k, _, _ in fmt.tensors(wk, sk, 2, 256)]
+        for k in (wk, sk):
+            out.pop(k, None)
+        for k in names:
+            out[k] = shard
+    return dict(sorted(out.items()))
+
+
+def _table_jobs(mx, dst, tables, fmt, write, chunk_rows, limit):
+    jobs = []
+    for layer, shard, wk, sk in tables:
+        sp, dp = os.path.join(mx, shard), os.path.join(dst, shard)
+        sn, sh = read_header(sp)
+        dn, dh = read_header(dp)
+        rows, dim = sh[wk]["shape"]
+        sw, ss = 8 + sn + sh[wk]["data_offsets"][0], 8 + sn + sh[sk]["data_offsets"][0]
+        outs = [(8 + dn + dh[k]["data_offsets"][0], shape[1]) for k, _, shape in fmt.tensors(wk, sk, rows, dim)]
+        for r0 in range(0, rows, chunk_rows):
+            jobs.append((fmt.key, sp, sw, ss, dp, outs, dim, r0, min(rows, r0 + chunk_rows), write, limit))
+    return jobs
+
+
+def _run(jobs, workers):
+    if jobs and jobs[0][0] == "hint4xl" and _GPU is not None:
+        return _run_gpu(jobs)
+    workers = min(workers, len(jobs))
+    if workers <= 1:
+        return [table_chunk(j) for j in jobs]
+    from multiprocessing import Pool
+
+    with Pool(workers) as pool:
+        return list(pool.imap_unordered(table_chunk, jobs, chunksize=1))
+
+
+def _run_gpu(jobs, ahead=8):
+    """`jobs` with their rows encoded on the GPU (`--gpu`) in this process, in order: up to `ahead` chunks read and
+    written on threads around the encode."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    out = []
+    with ThreadPoolExecutor(8) as io:
+        reads = {i: io.submit(_chunk_read, jobs[i]) for i in range(min(ahead, len(jobs)))}
+        puts = []
+        for i, job in enumerate(jobs):
+            codes, scales = reads.pop(i).result()
+            if i + ahead < len(jobs):
+                reads[i + ahead] = io.submit(_chunk_read, jobs[i + ahead])
+            arrs, held = FORMATS[job[0]].encode(codes, scales)
+            puts.append(io.submit(_chunk_put, job, arrs, held))
+            while len(puts) > ahead:
+                out.append(puts.pop(0).result())
+        out.extend(p.result() for p in puts)
+    return out
+
+
+def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO):
+    chunk_rows = chunk_rows or fmt.chunk_rows
+    tables = own_tables(mx)
+    if os.path.lexists(dst):
+        raise SystemExit(f"{dst}: exists; {fmt.flag} writes a new pack folder")
+    idx = json.load(open(os.path.join(mx, "model.safetensors.index.json")))
+    shards = {t[1] for t in tables}
+    if len(shards) != len(tables):
+        raise SystemExit("two Engram tables in one shard; this converter writes one table a shard")
+    plans = {}
+    for layer, shard, wk, sk in tables:
+        n, h = read_header(os.path.join(mx, shard))
+        plans[shard] = (n, h, wk, sk) + table_shard_plan(h, layer, wk, sk, fmt)
+    os.makedirs(dst)
+    # Every other entry: an APFS clone, or the same link.
+    for e in sorted(os.listdir(mx)):
+        if e.startswith(".") or e in shards or e in ("config.json", "model.safetensors.index.json"):
+            continue
+        sp, dp = os.path.join(mx, e), os.path.join(dst, e)
+        if os.path.islink(sp):
+            t = os.readlink(sp)
+            os.symlink(t if os.path.isabs(t) else os.path.join(mx, t), dp)
+        elif os.path.isfile(sp):
+            subprocess.run(["cp", "-c", sp, dp], check=True)
+        else:
+            raise SystemExit(f"{sp}: a directory; this converter clones files and links only")
+    total = idx.get("metadata", {}).get("total_size", 0)
+    for shard, (n, h, wk, sk, hdr, rest, rows, dim) in plans.items():
+        sp, dp = os.path.join(mx, shard), os.path.join(dst, shard)
+        raw = header_bytes(hdr)
+        size = max(v["data_offsets"][1] for k, v in hdr.items() if k != "__metadata__")
+        fd = os.open(dp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            pwrite_all(fd, struct.pack("<Q", len(raw)) + raw, 0, limit)
+            os.ftruncate(fd, 8 + len(raw) + size)
+            src = os.open(sp, os.O_RDONLY)
+            try:
+                _nocache(src)
+                _nocache(fd)
+                for k, v in rest:
+                    a, b = v["data_offsets"]
+                    at = hdr[k]["data_offsets"][0]
+                    for p in range(0, b - a, 64 << 20):
+                        q = min(b - a, p + (64 << 20))
+                        pwrite_all(fd, pread_all(src, q - p, 8 + n + a + p, limit), 8 + len(raw) + at + p, limit)
+            finally:
+                os.close(src)
+        finally:
+            os.close(fd)
+        total += sum(nbytes(hdr[k]) for k, _, _ in fmt.tensors(wk, sk, rows, dim)) - nbytes(h[wk]) - nbytes(h[sk])
+        print(f"{shard}: header and {len(rest)} other tensors written ({rows} rows of {dim})", flush=True)
+    held = 0
+    for _, h_, _ in _run(_table_jobs(mx, dst, tables, fmt, True, chunk_rows, limit), workers):
+        held += h_
+    print(f"Engram tables: {len(tables)} written as {fmt.label}, {held} groups held at scale 2^-127", flush=True)
+    meta = dict(idx.get("metadata", {}), total_size=total, engram_tables=f"{fmt.key} (dsv41_nvfp4_pack.py {fmt.flag})")
+    with open(os.path.join(dst, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": meta, "weight_map": table_weight_map(idx["weight_map"], tables, fmt)}, f, indent=2)
+    with open(os.path.join(dst, "config.json"), "w") as f:
+        json.dump(table_config(mx), f, indent=2)
+        f.write("\n")
+    print(f"config.json: written last, without omlx_deepseek_v41 (the tables open as {fmt.label})", flush=True)
+
+
+def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, sample=1024, recheck_every=None):
+    chunk_rows = chunk_rows or fmt.chunk_rows
+    recheck_every = recheck_every or fmt.recheck_every
+    import hashlib
+    from fractions import Fraction
+
+    tables = own_tables(mx)
+    shards = {t[1] for t in tables}
+    cp = os.path.join(dst, "config.json")
+    if os.path.islink(cp) or not os.path.isfile(cp) or json.load(open(cp)) != table_config(mx):
+        raise SystemExit(f"{cp}: not {mx}'s config.json without omlx_deepseek_v41")
+    sidx = json.load(open(os.path.join(mx, "model.safetensors.index.json")))
+    didx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
+    if didx["weight_map"] != table_weight_map(sidx["weight_map"], tables, fmt):
+        raise SystemExit("the index's weight_map is not the source's with the tables' names replaced")
+    ea = sorted(e for e in os.listdir(mx) if not e.startswith("."))
+    eb = sorted(e for e in os.listdir(dst) if not e.startswith("."))
+    if ea != eb:
+        raise SystemExit(f"entries differ: only new {sorted(set(eb) - set(ea))}, only source {sorted(set(ea) - set(eb))}")
+
+    def sha(p):
+        hh = hashlib.sha256()
+        with open(p, "rb") as f:
+            for c in iter(lambda: f.read(1 << 24), b""):
+                hh.update(c)
+        return hh.hexdigest()
+
+    n_link = n_clone = 0
+    for e in ea:
+        if e in shards or e in ("config.json", "model.safetensors.index.json"):
+            continue
+        sp, dp = os.path.join(mx, e), os.path.join(dst, e)
+        if os.path.islink(sp):
+            t = os.readlink(sp)
+            if not os.path.islink(dp) or os.readlink(dp) != (t if os.path.isabs(t) else os.path.join(mx, t)):
+                raise SystemExit(f"{e}: not the source's link")
+            n_link += 1
+            continue
+        if os.path.islink(dp) or os.path.getsize(sp) != os.path.getsize(dp):
+            raise SystemExit(f"{e}: not a copy of the source's file")
+        if e.endswith(".safetensors") and os.path.getsize(sp) > MAX_IO:
+            (na, ha), (nb, hb) = read_header(sp), read_header(dp)
+            if na != nb or ha != hb:
+                raise SystemExit(f"{e}: header differs")
+            keys = [k for k in ha if k != "__metadata__"]
+            for k in random.Random(1234).sample(keys, min(4, len(keys))):
+                if not same_bytes(sp, na, ha[k], dp, nb, hb[k]):
+                    raise SystemExit(f"{e}: {k} bytes differ")
+        elif sha(sp) != sha(dp):
+            raise SystemExit(f"{e}: sha256 differs")
+        n_clone += 1
+    total = sidx.get("metadata", {}).get("total_size", 0)
+    for layer, shard, wk, sk in tables:
+        sp, dp = os.path.join(mx, shard), os.path.join(dst, shard)
+        sn, sh = read_header(sp)
+        dn, dh = read_header(dp)
+        want, rest, rows, dim = table_shard_plan(sh, layer, wk, sk, fmt)
+        if dh != want:
+            raise SystemExit(f"{shard}: header is not the {fmt.label} plan")
+        if (8 + dn) % 8:
+            raise SystemExit(f"{shard}: data does not start 8-byte aligned")
+        if os.path.getsize(dp) != 8 + dn + max(v["data_offsets"][1] for k, v in dh.items() if k != "__metadata__"):
+            raise SystemExit(f"{shard}: size is not its header's")
+        for k, v in rest:
+            if not same_bytes(sp, sn, v, dp, dn, dh[k]):
+                raise SystemExit(f"{shard}: {k} bytes differ from the source's")
+        names = [k for k, _, _ in fmt.tensors(wk, sk, rows, dim)]
+        total += sum(nbytes(dh[k]) for k in names) - nbytes(sh[wk]) - nbytes(sh[sk])
+        rng = random.Random(4321 + layer)
+        g = dim // 32
+        picks = sorted({0, rows - 1, *(rng.randrange(rows) for _ in range(sample))})
+        fs, fd = os.open(sp, os.O_RDONLY), os.open(dp, os.O_RDONLY)
+        try:
+            if fmt.key == "mxfp4":
+                # A sample of rows (the first, the last, random ones) against the per-value rule, value by value.
+                for r in picks:
+                    c = pread_all(fs, dim, 8 + sn + sh[wk]["data_offsets"][0] + r * dim)
+                    s = pread_all(fs, g, 8 + sn + sh[sk]["data_offsets"][0] + r * g)
+                    w = pread_all(fd, dim // 2, 8 + dn + dh[wk]["data_offsets"][0] + r * (dim // 2))
+                    t = pread_all(fd, g, 8 + dn + dh[sk]["data_offsets"][0] + r * g)
+                    for j in range(g):
+                        vals = [e4m3_exact(x) for x in c[32 * j : 32 * j + 32]]
+                        amax = max(abs(v) for v in vals)
+                        bj = 0 if amax == 0 else max(0, s[j] + mx4_exponent(amax))
+                        if t[j] != bj:
+                            raise SystemExit(f"{wk} row {r} group {j}: scale byte {t[j]}, the rule gives {bj}")
+                        for i, (x, v) in enumerate(zip(c[32 * j : 32 * j + 32], vals)):
+                            code = e2m1_rne(abs(v) * Fraction(2) ** (s[j] - bj)) | ((x & 0x80) >> 4)
+                            got = (w[16 * j + i // 2] >> (4 * (i % 2))) & 15
+                            if got != code:
+                                raise SystemExit(f"{wk} row {r} group {j} value {i}: code {got}, the rule gives {code}")
+                what = "per value"
+            else:
+                # A sample of rows decoded against their fp8 values: each row's relative error under 0.02 (the
+                # comparison's largest over two million rows was 0.0075).
+                import numpy as np
+
+                hk = names[0]
+                worst = 0.0
+                for r in picks:
+                    c = np.frombuffer(pread_all(fs, dim, 8 + sn + sh[wk]["data_offsets"][0] + r * dim), np.uint8).reshape(1, dim)
+                    s = np.frombuffer(pread_all(fs, g, 8 + sn + sh[sk]["data_offsets"][0] + r * g), np.uint8).reshape(1, g)
+                    row = np.frombuffer(pread_all(fd, H4XL_ROW, 8 + dn + dh[hk]["data_offsets"][0] + r * H4XL_ROW), np.uint8).reshape(1, H4XL_ROW)
+                    x = fp8_rows(c, s).astype(np.float64)
+                    v = (hint4xl_decode(row).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+                    sx = float((x * x).sum())
+                    rel = float(((v - x) ** 2).sum()) / sx if sx > 0 else 0.0
+                    worst = max(worst, rel)
+                    if rel >= 0.02:
+                        raise SystemExit(f"{hk} row {r}: relative error {rel:.4f}")
+                what = f"decoded, worst relative error {worst:.4f}"
+        finally:
+            os.close(fs)
+            os.close(fd)
+        print(f"check: {shard}: header, {len(rest)} other tensors and {len(picks)} sampled rows ({what}) right", flush=True)
+    if didx.get("metadata", {}).get("total_size") != total:
+        raise SystemExit(f"index total_size {didx.get('metadata', {}).get('total_size')}, the tensors sum to {total}")
+    jobs = _table_jobs(mx, dst, tables, fmt, False, chunk_rows, limit)
+    n_jobs = len(jobs)
+    if recheck_every > 1:
+        first = {}
+        for i, j in enumerate(jobs):
+            first.setdefault(j[1], []).append(i)
+        start = random.Random(2468).randrange(recheck_every)
+        keep = {i for idx in first.values() for i in (idx[0], idx[-1])} | set(range(start, len(jobs), recheck_every))
+        jobs = [jobs[i] for i in sorted(keep)]
+    rows_checked = sum(j[8] - j[7] for j in jobs)
+    bad = held = 0
+    for _, h_, b_ in _run(jobs, workers):
+        bad += b_
+        held += h_
+    if bad:
+        raise SystemExit(f"{bad} table rows differ from a second quantization of their fp8 rows")
+    every = "every table row" if len(jobs) == n_jobs else f"{rows_checked} table rows ({len(jobs)} chunks: each table's first and last, every {recheck_every}th)"
+    print(f"check: {every} equals a second quantization of its fp8 row ({held} groups held at 2^-127); "
+          f"{n_clone} entries cloned, {n_link} links kept; config.json and the index right")
+
+
+def convert_engram_mxfp4(mx, dst, **kw):
+    return convert_engram(mx, dst, FORMATS["mxfp4"], **kw)
+
+
+def check_engram_mxfp4(mx, dst, **kw):
+    return check_engram(mx, dst, FORMATS["mxfp4"], **kw)
+
+
 def mx_same(job):
     """Every value of one expert: NVIDIA's e2m1 x e4m3 x global against the mxfp4 e2m1 x 2^(scale - 127)."""
     import numpy as np
@@ -804,11 +1600,26 @@ def check(src, dst, mx=False, nv=False, own=False, side=SIDE):
 def main(argv):
     flags = [a for a in argv if a.startswith("--")]
     for f in flags:
-        if f not in FLAGS:
+        if f not in FLAGS and not f.startswith("--gpu="):
             raise SystemExit(f"{f}: not a flag of this converter ({', '.join(FLAGS)})")
     args = [a for a in argv if not a.startswith("--")]
     if len(args) != 2:
         raise SystemExit(__doc__)
+    table_modes = [f for f in FORMATS.values() if f.flag in flags]
+    gpu = [f[len("--gpu="):] for f in flags if f.startswith("--gpu=")]
+    if table_modes:
+        if len(table_modes) > 1 or "--experts-mxfp4" in flags:
+            raise SystemExit("--engram-mxfp4 and --engram-hint4xl convert an already converted pack: one of them, alone")
+        if gpu:
+            if table_modes[0].key != "hint4xl":
+                raise SystemExit("--gpu rounds HINT4XL rows; --engram-mxfp4 has no GPU path")
+            print(f"HINT4XL rows rounded on the GPU: TurboNAX {gpu[0]}/formats/gpu_lut.py sha256 {use_gpu(gpu[0])}", flush=True)
+        if "--check" not in flags:
+            convert_engram(args[0], args[1], table_modes[0])
+        check_engram(args[0], args[1], table_modes[0])
+        return
+    if gpu:
+        raise SystemExit("--gpu=<TurboNAX tools/quantize>: only with --engram-hint4xl")
     mx = "--experts-mxfp4" in flags
     # DeepSeek's own checkpoint (no NVFP4 experts, no globals): its fp8 Engram tables stay as stored.
     own = deepseek_own(json.load(open(os.path.join(args[0], "config.json"))))

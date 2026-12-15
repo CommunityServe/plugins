@@ -5,6 +5,14 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // TurboNAX (davidtai/turbonax) aa00919, the commit qwen4_hint8 pins: NVFP4_DS41_PF_INT8=5's HINT8 trunk kernels
+        // (convertLinear, quantizeI8, gemmI8, gemmI8Block) and HINT4_LUT_G16_M8, the HINT4XL Engram table's levels
+        // (src/engram_hint4xl.zig). Build against a local checkout with -Dturbonax=<checkout>.
+        .turbonax = .{
+            .url = "https://github.com/davidtai/turbonax/archive/aa0091957f28c48d1923234ad29e6eeda053dca2.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxPPPgwBkJTMsYrYz9FuzG9CXeSDuQiNFuXydpyeL",
+            .lazy = true,
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "fixtures", "scripts", "tests", "NOTICE", "README.md" },
 }

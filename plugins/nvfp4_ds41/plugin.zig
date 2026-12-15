@@ -140,10 +140,18 @@ pub const conformanceFixture = runner.conformanceFixture;
 test {
     _ = config;
     _ = runner;
+    _ = @import("src/kld_test.zig");
     _ = drafter;
     _ = passes;
     _ = @import("src/pack_test.zig");
     _ = @import("src/phase_prof.zig");
+    _ = @import("src/ds41/prompt/pf_int8_plan_test.zig");
+    _ = @import("src/ds41/prompt/hint8_trunk_test.zig");
+    _ = @import("src/ds41/prompt/hint8_epi_test.zig");
+    _ = @import("src/hint8_pack.zig");
+    _ = @import("src/hint8_pack_test.zig");
+    _ = @import("src/engram_hint4xl.zig");
+    _ = @import("src/engram_hint4xl_gpu_test.zig");
     _ = @import("src/nax/root.zig");
     _ = @import("src/fp/fp4.zig");
 }

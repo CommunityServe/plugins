@@ -7,7 +7,7 @@ src/plugins/deepseek_v41/README.md by scripts/sync_ds41.py, the levers renamed `
 | Switch | Under lossless | Under lossy | What it does |
 |---|---|---|---|
 | ATTN_F16 | `0` | the switch's own default | f16 attention core: under precision=lossy on without NAX, off on NAX; off under lossless |
-| PF_INT8 | `0` | `4` | A resident wide pass's trunk projections on w8a8's rotated int8 GEMM (3: wq_b, wo_b; 4: also the shared expert and wq_a+wkv) |
+| PF_INT8 | `0` | `5` | A resident wide pass's trunk projections on int8 (3: wq_b, wo_b; 4: also the shared expert and wq_a+wkv, both on w8a8's rotated int8 GEMM; 5: level 4's sites on conforming HINT8-RF, TurboNAX) |
 | typical acceptance (the engine's DSpark rule) | exact | typical at delta 0.3, eps 0.09 (`levers.lossy_typical`), unless `--mtp-typical`, `--mtp-tokenv3` or a model `mtp_acceptance` sets it | a sampled request's drafts kept iff p > min(eps, delta e^-H) |
 <!-- /levers:lossy -->
 

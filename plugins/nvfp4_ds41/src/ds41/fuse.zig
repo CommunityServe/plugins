@@ -114,23 +114,28 @@ fn wrapRegion(mem: []align(std.heap.page_size_min) u8) !?A {
 }
 
 /// `e`'s held codes and scales as GPU buffers (`EngramLayer.gpu`), where the kernel can gather from them: a held
-/// mxfp4 or mxfp8 table of separate code and scale regions, rows aligned to the kernels' code loads (8 bytes for e2m1,
-/// 16 for e4m3), each region within Metal's largest
-/// buffer. Logs why it declines.
+/// table the kernels read (`engram_kv.tableOf`: mxfp4 or mxfp8 codes and scales in two regions, or HINT4XL records in
+/// one, bound as both), each region within Metal's largest buffer. Logs why it declines.
 pub fn wrapHeld(e: *dsv41.EngramLayer) bool {
     const t = &e.table;
     const why: []const u8 = blk: {
         if (!t.isHeld()) break :blk "not held";
-        if (t.records() or t.held[1].len == 0 or !t.dequantsTo()) break :blk "not separate mxfp4/mxfp8 code and scale regions";
-        const page = std.heap.pageSize();
-        // A lane loads 16 codes at once: a uint2 of e2m1, a uint4 of e4m3.
-        const al: u64 = if (t.bits == 4) 8 else 16;
-        if ((t.w_off % page) % al != 0 or t.w_stride % al != 0) break :blk "code rows not aligned to the kernels' loads";
+        const kt = dkern.engram_kv.tableOf(t) orelse break :blk "a table format, or rows not aligned to their loads, the Engram kernels do not read";
+        const regions: usize = if (kt.fmt == .hint4xl) 1 else 2;
+        if (t.held[regions - 1].len == 0) break :blk "not held whole";
         var arrs: [2]A = undefined;
-        for (&arrs, t.held[0..2]) |*a, mem| a.* = (wrapRegion(mem) catch null) orelse {
-            if (a != &arrs[0]) _ = mlx.mlx_array_free(arrs[0]);
+        for (arrs[0..regions], t.held[0..regions], 0..) |*a, mem, i| a.* = (wrapRegion(mem) catch null) orelse {
+            if (i > 0) _ = mlx.mlx_array_free(arrs[0]);
             break :blk "Metal refused a no-copy buffer (or it passes the largest buffer)";
         };
+        if (regions == 1) {
+            arrs[1] = mlx.mlx_array_new();
+            if (mlx.mlx_array_set(&arrs[1], arrs[0]) != 0) {
+                _ = mlx.mlx_array_free(arrs[1]);
+                _ = mlx.mlx_array_free(arrs[0]);
+                break :blk "MLX refused a second handle on the buffer";
+            }
+        }
         e.gpu = arrs;
         return true;
     };
@@ -170,12 +175,11 @@ pub fn ffnDownScaled(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const ds
 
 /// Whether the one-launch Engram wkv (`dec_engram_kv`, `engram_ids.write`) reads `e`'s table and projection.
 pub fn kvServes(m: *const dsv41.Dsv41Model, e: *const dsv41.EngramLayer, rows: usize) bool {
-    const t = &e.table;
     const l = &e.wkv;
     if (m.act != .bfloat16 or rows < 1 or rows > dkern.max_rows) return false;
-    if (!((t.mode == .mxfp4 and t.bits == 4) or (t.mode == .mxfp8 and t.bits == 8)) or t.group_size != 32) return false;
+    if (dkern.engram_kv.tableOf(&e.table) == null) return false;
     if (l.ext != null or l.s.ctx == null or l.b.ctx != null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return false;
-    return mlx.getShape(l.w).len == 2 and t.head_dim > 0 and t.wlen == t.head_dim * t.bits / 8 and t.slen == t.head_dim / 32;
+    return mlx.getShape(l.w).len == 2;
 }
 
 /// Whether an `mode` linear over a prompt chunk's rows stays on MLX's quantized matmul (`Lin.denseAt`): mxfp8 under
@@ -314,11 +318,11 @@ fn hostOf(a: A) ![]f32 {
 
 /// The one-launch kernel over `ids` (`rows * K / head_dim` table rows) in the byte buffers `codes` and `tsc` at `geo`.
 fn kvLaunch(sc: *dsv41.Scope, e: *const dsv41.EngramLayer, rows: usize, codes: A, tsc: A, ids: []const u32, geo: dkern.engram_kv.Geo) !?A {
-    const t = &e.table;
+    const kt = dkern.engram_kv.tableOf(&e.table) orelse return null;
     const ia = try sc.keep(mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ci(ids.len)}, 1, .uint32));
     const gw = geo.words();
     const ga = try sc.keep(mlx.mlx_array_new_data(&gw, &[_]c_int{6}, 1, .uint32));
-    return dkern.engram_kv.launch(sc, .{ .hd = t.head_dim, .tb = t.bits }, rows, codes, tsc, ia, ga, e.wkv.w, e.wkv.s);
+    return dkern.engram_kv.launch(sc, kt, rows, codes, tsc, ia, ga, e.wkv.w, e.wkv.s);
 }
 
 /// An Engram layer's kv `[rows, (hc + 1) * dim]` on the one-launch kernel from rows copied out of the table, `raw`
@@ -331,11 +335,12 @@ fn copiedKv(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.Engram
     const n = rows * K / t.head_dim;
     if (raw.w.len < n * t.wlen or raw.s.len < n * t.slen) return null;
     const codes = try sc.keep(mlx.mlx_array_new_data(raw.w.ptr, &[_]c_int{ ci(n), ci(t.wlen / 4) }, 2, .uint32));
-    const tsc = try sc.keep(mlx.mlx_array_new_data(raw.s.ptr, &[_]c_int{ ci(n), ci(t.slen) }, 2, .uint8));
+    // A HINT4XL record holds its own scale: the codes are bound as both.
+    const tsc = if (t.hint4xl) codes else try sc.keep(mlx.mlx_array_new_data(raw.s.ptr, &[_]c_int{ ci(n), ci(t.slen) }, 2, .uint8));
     var seq: [dkern.max_rows * engram.MAX_COLS]u32 = undefined;
     if (n > seq.len) return null;
     for (seq[0..n], 0..) |*v, i| v.* = @intCast(i);
-    const geo: dkern.engram_kv.Geo = .{ .w_base = 0, .w_stride = t.wlen, .s_base = 0, .s_stride = t.slen };
+    const geo: dkern.engram_kv.Geo = if (t.hint4xl) .{ .w_base = 0, .w_stride = t.wlen, .s_base = 0, .s_stride = t.wlen } else .{ .w_base = 0, .w_stride = t.wlen, .s_base = 0, .s_stride = t.slen };
     return kvLaunch(sc, e, rows, codes, tsc, seq[0..n], geo);
 }
 
@@ -362,9 +367,7 @@ pub fn heldWrite(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.E
         if (id >= t.rows) return null;
         mine[(r - lo) * nc + j] = id;
     };
-    const page = std.heap.pageSize();
-    const geo: dkern.engram_kv.Geo = .{ .w_base = t.w_off % page, .w_stride = t.w_stride, .s_base = t.s_off % page, .s_stride = t.s_stride };
-    const kv = try kvLaunch(sc, e, rows, g[0], g[1], mine[0 .. rows * nc], geo) orelse return null;
+    const kv = try kvLaunch(sc, e, rows, g[0], g[1], mine[0 .. rows * nc], dkern.engram_kv.geoOf(t)) orelse return null;
     return try dsv41.engramGate(sc, m, e.qk, x, kv);
 }
 
@@ -382,12 +385,11 @@ fn heldRows(sc: *dsv41.Scope, e: *const dsv41.EngramLayer, ids: []const u32, tab
         if (id >= t.rows) return null;
         mine[(r - lo) * nc + j] = id;
     };
-    const page = std.heap.pageSize();
-    const geo: dkern.engram_kv.Geo = .{ .w_base = t.w_off % page, .w_stride = t.w_stride, .s_base = t.s_off % page, .s_stride = t.s_stride };
+    const kt = dkern.engram_kv.tableOf(t) orelse return null;
     const ia = try sc.keep(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{ci(n)}, 1, .uint32));
-    const gw = geo.words();
+    const gw = dkern.engram_kv.geoOf(t).words();
     const ga = try sc.keep(mlx.mlx_array_new_data(&gw, &[_]c_int{6}, 1, .uint32));
-    return dkern.engram_kv.gatherRows(sc, .{ .hd = t.head_dim, .tb = t.bits }, g[0], g[1], ia, ga);
+    return dkern.engram_kv.gatherRows(sc, kt, g[0], g[1], ia, ga);
 }
 
 test "dsv41 engram kv: the one-launch wkv from the table's codes is no further from f32 truth than the dequant, cast and quantized_matmul chain, and the gated write within 0.1 rel rms of the chain's, R = 1..6, mxfp4 and mxfp8 tables at the release's shape; a scale a code up, two rows swapped differ" {

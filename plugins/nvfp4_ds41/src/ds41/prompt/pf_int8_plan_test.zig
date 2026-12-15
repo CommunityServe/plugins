@@ -137,7 +137,7 @@ test "dsv41 pf int8 eligibility T5: load, unload, load: the unload frees every i
         defer w.deinit();
         var eq = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(eq);
-        try mlx.check(mlx.mlx_array_equal(&eq, w.wq, fx.m.trunk8.get(li, .wq_b).?.wq, false, sc.s));
+        try mlx.check(mlx.mlx_array_equal(&eq, w.wq, fx.m.trunk8.get(li, .wq_b).?.kit.wq, false, sc.s));
         try mlx.check(mlx.mlx_array_eval(eq));
         var same: bool = false;
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
@@ -163,4 +163,167 @@ test "dsv41 pf int8 eligibility T6: with CED=0 a perplexity window (every row's 
     defer st.deinit();
     try evalFree(try dsv41.extend(fx.m, gpa, &st, p, .all));
     try testing.expectEqual(live, pfint8.live.load(.monotonic));
+}
+
+test "dsv41 pf int8 preset: precision lossy picks level 5 (HINT8-RF) with no PF_INT8 set and bills its wide pass on a NAX machine; PF_INT8 and the prefill stack off win over it" {
+    const lev = @import("../levers.zig");
+    const C = struct {
+        hidden_size: u32 = 5120,
+        dsv4_q_lora_rank: u32 = 1280,
+        num_attention_heads: u32 = 64,
+        head_dim: u32 = 512,
+        dsv4_o_groups: u32 = 8,
+        dsv4_o_lora_rank: u32 = 1024,
+        moe_intermediate_size: u32 = 2304,
+    };
+    const c = C{};
+    const rows: u64 = 38656;
+    const unset = env.override(.NVFP4_DS41_PF_INT8, null);
+    defer unset.restore();
+    const stack = env.override(.NVFP4_DS41_STACK_PREFILL, null);
+    defer stack.restore();
+    const lossy = env.override(.NVFP4_DS41_PRECISION, "lossy");
+    defer {
+        lossy.restore();
+        lev.refresh();
+    }
+    lev.refresh();
+    // The plan's facts given (a NAX GPU): the same on any device. Level 5 bills level 4's 120,852 bytes a row of a wide
+    // pass and the next layer's held wq_a+wkv codes (5,120 + 4).
+    try testing.expectEqual(pfint8.HINT8_LEVEL, pfint8.levelOf(&c));
+    try testing.expectEqual(rows * 125_976, pfint8.Plan.of(pfint8.levelOf(&c), 1, .{}).transientBytes(&c, rows, 2048));
+    {
+        const pin = env.override(.NVFP4_DS41_PF_INT8, "4");
+        defer pin.restore();
+        try testing.expectEqual(@as(u32, 4), pfint8.levelOf(&c));
+        try testing.expectEqual(rows * 120_852, pfint8.Plan.of(pfint8.levelOf(&c), 1, .{}).transientBytes(&c, rows, 2048));
+    }
+    {
+        const off = env.override(.NVFP4_DS41_STACK_PREFILL, "0");
+        defer {
+            off.restore();
+            lev.refresh();
+        }
+        lev.refresh();
+        try testing.expectEqual(@as(u32, 0), pfint8.levelOf(&c));
+    }
+}
+
+test "dsv41 pf int8 pack defaults: a pack that stores the HINT8 trunk serves level 5 and its bf16 head with no environment set; a native pack stays lossless with the 8-bit head; HEAD8 or the precision set wins" {
+    const lev = @import("../levers.zig");
+    const Marked = struct {
+        dsv41_hint8_trunk: bool = true,
+        dsv41_hint8_layers: u32 = 20,
+    };
+    const Native = struct {
+        dsv41_hint8_trunk: bool = false,
+        dsv41_hint8_layers: u32 = 0,
+    };
+    const marked = Marked{};
+    const native = Native{};
+    const pf = env.override(.NVFP4_DS41_PF_INT8, null);
+    defer pf.restore();
+    const h8 = env.override(.NVFP4_DS41_HEAD8, null);
+    defer h8.restore();
+    const pr = env.override(.NVFP4_DS41_PRECISION, null);
+    defer pr.restore();
+    const ds = env.override(.NVFP4_DS41_STACK_DECODE, null);
+    defer ds.restore();
+    const sp = env.override(.NVFP4_DS41_STACK_PREFILL, null);
+    defer sp.restore();
+    lev.refresh();
+    defer lev.refresh();
+    // No environment: the marked pack's composition, and the native pack's defaults.
+    try testing.expectEqual(pfint8.HINT8_LEVEL, pfint8.levelOf(&marked));
+    try testing.expect(!pfint8.head8Of(&marked));
+    try testing.expectEqual(@as(u32, 0), pfint8.levelOf(&native));
+    try testing.expect(pfint8.head8Of(&native));
+    // HEAD8 set wins either way on the marked pack; on the native pack it is the lever as always.
+    {
+        const o = env.override(.NVFP4_DS41_HEAD8, "1");
+        defer o.restore();
+        try testing.expect(pfint8.head8Of(&marked));
+        try testing.expectEqual(pfint8.HINT8_LEVEL, pfint8.levelOf(&marked));
+    }
+    {
+        const o = env.override(.NVFP4_DS41_HEAD8, "0");
+        defer o.restore();
+        try testing.expect(!pfint8.head8Of(&native));
+    }
+    // The precision set (lossless too) chooses both: the lever defaults, the 8-bit head and no int8 trunk.
+    {
+        const o = env.override(.NVFP4_DS41_PRECISION, "lossless");
+        defer {
+            o.restore();
+            lev.refresh();
+        }
+        lev.refresh();
+        try testing.expect(pfint8.head8Of(&marked));
+        try testing.expectEqual(@as(u32, 0), pfint8.levelOf(&marked));
+    }
+}
+
+test "dsv41 pf int8 settings line: a pack that stores the HINT8 trunk reads precision=lossy by its marker; PF_INT8 or the precision set, or a native pack, reads the environment's" {
+    const lev = @import("../levers.zig");
+    const Marked = struct {
+        dsv41_hint8_trunk: bool = true,
+        dsv41_hint8_layers: u32 = 20,
+    };
+    const Native = struct {
+        dsv41_hint8_trunk: bool = false,
+        dsv41_hint8_layers: u32 = 0,
+    };
+    const marked = Marked{};
+    const native = Native{};
+    const pf = env.override(.NVFP4_DS41_PF_INT8, null);
+    defer pf.restore();
+    const pr = env.override(.NVFP4_DS41_PRECISION, null);
+    defer pr.restore();
+    const sp = env.override(.NVFP4_DS41_STACK_PREFILL, null);
+    defer sp.restore();
+    lev.refresh();
+    defer lev.refresh();
+    var buf: [4096]u8 = undefined;
+    // No environment: the marked pack's line names the marker and its level; the native pack's reads lossless.
+    try testing.expectEqual(@as(?u32, pfint8.HINT8_LEVEL), pfint8.markerLevel(&marked));
+    const ml = lev.settingsLine(&buf, .{ .pf_int8 = pfint8.markerLevel(&marked) });
+    try testing.expect(std.mem.startsWith(u8, ml, "[dsv41] settings: precision=lossy (the pack's hint8_trunk marker: PF_INT8=5) "));
+    try testing.expect(std.mem.endsWith(u8, ml, " accept=exact"));
+    try testing.expectEqual(@as(?u32, null), pfint8.markerLevel(&native));
+    try testing.expect(std.mem.startsWith(u8, lev.settingsLine(&buf, .{ .pf_int8 = pfint8.markerLevel(&native) }), "[dsv41] settings: precision=lossless "));
+    // PF_INT8 set: the environment chooses, the marker nothing; the line names the variable.
+    {
+        const o = env.override(.NVFP4_DS41_PF_INT8, "4");
+        defer o.restore();
+        lev.refresh();
+        try testing.expectEqual(@as(?u32, null), pfint8.markerLevel(&marked));
+        const l = lev.settingsLine(&buf, .{ .pf_int8 = pfint8.markerLevel(&marked) });
+        try testing.expect(std.mem.startsWith(u8, l, "[dsv41] settings: precision=lossless "));
+        try testing.expect(std.mem.indexOf(u8, l, "PF_INT8=4") != null);
+    }
+    // The precision set: the environment's lossy preset, its acceptance.
+    {
+        const o = env.override(.NVFP4_DS41_PRECISION, "lossy");
+        defer o.restore();
+        lev.refresh();
+        try testing.expectEqual(@as(?u32, null), pfint8.markerLevel(&marked));
+        try testing.expect(std.mem.startsWith(u8, lev.settingsLine(&buf, .{ .pf_int8 = pfint8.markerLevel(&marked) }), "[dsv41] settings: precision=lossy stacks_off="));
+    }
+}
+
+test "dsv41 routed bank: the experts' format is the served bank's, gate and up fused at load (gate unset) or gate alone; none where no bank was loaded" {
+    const none: A = .{ .ctx = null };
+    const w = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(w);
+    const mx4: dsv41.QuantParams = .{ .mode = .mxfp4, .bits = 4, .group_size = 32 };
+    // 1214's banks: gate and up fused into gu, gate and up unset.
+    const fused: dsv41.Experts = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = w, .qp = mx4 }, .gu = .{ .w = w, .qp = mx4 } };
+    const b = dsv41.routedBank(&fused) orelse return error.NoBank;
+    try testing.expectEqual(dsv41.QuantParams{ .mode = .mxfp4, .bits = 4, .group_size = 32 }, b.qp);
+    // Gate and up apart: the gate bank.
+    const apart: dsv41.Experts = .{ .gate = .{ .w = w, .qp = mx4 }, .up = .{ .w = w, .qp = mx4 }, .down = .{ .w = w, .qp = mx4 } };
+    try testing.expectEqual(@as(u32, 4), dsv41.routedBank(&apart).?.qp.bits);
+    // A streamed bank or an outside quant plugin's weights: no in-memory bank.
+    const streamed: dsv41.Experts = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } };
+    try testing.expect(dsv41.routedBank(&streamed) == null);
 }

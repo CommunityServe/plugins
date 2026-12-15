@@ -7,6 +7,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const engram = @import("ds41/engram.zig");
 const fuse = @import("ds41/fuse.zig");
+const hint4xl = @import("engram_hint4xl.zig");
 
 const shard = "model-00001-of-00001.safetensors";
 const rows = 4;
@@ -117,4 +118,84 @@ test "nvfp4_ds41 pack: a converted pack's Engram table is held up to 7/8 of RAM 
         try t.expectEqual(held, mode.resident);
         try t.expectEqualStrings(if (held) "auto: every bank and Engram table is resident" else "auto: the Engram tables are read from disk per lookup", mode.why);
     }
+}
+
+// Bar: the same 1214 pack with its two Engram tables as MXFP4 (`dsv41_nvfp4_pack.py --engram-mxfp4`, NVIDIA's 1017
+// layout: 128 bytes of e2m1 pairs and 8 e8m0 scales a row of 256, 104.5 GB for both) serves resident, as 1017 does:
+// beside the pack's other 307.8 GB, and beside the 323.3 GB the 1214 load had in use outside the file cache when it
+// decided (job 1680's log), the tables fit within 7/8 of a 512 GiB Mac (481.0 GB), so `holdEngram` holds them and
+// `fuse.settle`'s auto path takes resident, with the fusions. The fp8 tables stay on the drive (ssd).
+test "nvfp4_ds41 pack: 1214 with MXFP4 Engram tables holds them on a 512 GiB Mac (resident weight path); with fp8 tables, ssd" {
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    const ram = 512 * gib;
+    const table_rows: u64 = 384_006_168 + 384_016_682;
+    const fp8: u64 = table_rows * (256 + 8);
+    const mx4: u64 = table_rows * (256 / 2 + 256 / 32);
+    try t.expectEqual(@as(u64, 104_451_107_600), mx4);
+    const weights: u64 = 510_517_315_928 - fp8;
+    const at_load: u64 = 323_300_000_000;
+    const line = ram - ram / 8;
+    try t.expect(engram.residentFits(weights, mx4, ram, 0));
+    try t.expect(engram.residentFits(at_load, mx4, ram, 0));
+    // The margins the 1214 MXFP4 pack keeps under the line: 68.8 GB on the bill, 53.3 GB at the load's measured use.
+    try t.expectEqual(@as(u64, 68_825_946_024), line - (weights + mx4));
+    try t.expectEqual(@as(u64, 53_285_229_552), line - (at_load + mx4));
+    try t.expect(!engram.residentFits(weights, fp8, ram, 0));
+    try t.expect(!engram.residentFits(at_load, fp8, ram, 0));
+    const held = try fuse.choose(.auto, false, true);
+    try t.expect(held.resident);
+    try t.expectEqualStrings("auto: every bank and Engram table is resident", held.why);
+    try t.expect(!(try fuse.choose(.auto, false, false)).resident);
+}
+
+// Bar: the same pack with its two tables as HINT4XL rows (`dsv41_nvfp4_pack.py --engram-hint4xl`: 148 bytes a row of
+// 256, 113.7 GB for both) is held too: within 7/8 of a 512 GiB Mac beside the other 307.8 GB (59.6 GB to spare) and
+// beside the load's measured 323.3 GB (44.1 GB to spare), so the weight path is resident with the fusions.
+test "nvfp4_ds41 pack: 1214 with HINT4XL Engram tables holds them on a 512 GiB Mac (resident weight path)" {
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    const ram = 512 * gib;
+    const table_rows: u64 = 384_006_168 + 384_016_682;
+    const fp8: u64 = table_rows * (256 + 8);
+    const h4xl: u64 = table_rows * hint4xl.row_bytes;
+    try t.expectEqual(@as(u64, 113_667_381_800), h4xl);
+    const weights: u64 = 510_517_315_928 - fp8;
+    const line = ram - ram / 8;
+    try t.expect(engram.residentFits(weights, h4xl, ram, 0));
+    try t.expect(engram.residentFits(323_300_000_000, h4xl, ram, 0));
+    try t.expectEqual(@as(u64, 59_609_671_824), line - (weights + h4xl));
+    try t.expectEqual(@as(u64, 44_068_955_352), line - (323_300_000_000 + h4xl));
+}
+
+// The runner's reader against the converter: with DSV41_HINT4XL_FIXTURE=<dir> (a tiny pack converted by
+// `--engram-hint4xl` and the converter's own decode of its rows, written by test_dsv41_engram_hint4xl.py under
+// DSV41_HINT4XL_FIXTURE_OUT), the table opens as HINT4XL rows billed in their shard, and every row read and decoded here
+// equals the converter's decode bit for bit. Skipped without the variable (the gate sets it and checks the line).
+test "nvfp4_ds41 pack: a HINT4XL table the converter wrote opens and decodes as the converter decodes it" {
+    const t = std.testing;
+    const dir = std.mem.span(std.c.getenv("DSV41_HINT4XL_FIXTURE") orelse return error.SkipZigTest);
+    const pack_dir = try std.fs.path.join(t.allocator, &.{ dir, "pack" });
+    defer t.allocator.free(pack_dir);
+    const n_rows = 8;
+    var tbl = try engram.Table.open(t.allocator, pack_dir, 0, 1, n_rows, hint4xl.width);
+    defer tbl.close();
+    try t.expect(tbl.hint4xl and tbl.in_shards and !tbl.dequantsTo());
+    try t.expectEqual(@as(u64, n_rows * hint4xl.row_bytes), tbl.tableBytes());
+    try t.expectEqual(@as(u64, n_rows * hint4xl.row_bytes), tbl.shardBytes());
+    const io = t.io;
+    const exp_path = try std.fs.path.join(t.allocator, &.{ dir, "expected.f32" });
+    defer t.allocator.free(exp_path);
+    const want = try std.Io.Dir.cwd().readFileAlloc(io, exp_path, t.allocator, .limited(1 << 20));
+    defer t.allocator.free(want);
+    try t.expectEqual(@as(usize, n_rows * hint4xl.width * 4), want.len);
+    const ids = [_]u32{ 7, 0, 3, 3, 5, 1, 2, 4, 6 };
+    const raw = try tbl.read(t.allocator, &ids);
+    defer raw.deinit(t.allocator);
+    var out: [hint4xl.width]f32 = undefined;
+    for (ids, 0..) |id, i| {
+        hint4xl.decodeRow(raw.w[i * hint4xl.row_bytes ..][0..hint4xl.row_bytes], &out);
+        try t.expectEqualSlices(u8, want[id * hint4xl.width * 4 ..][0 .. hint4xl.width * 4], std.mem.sliceAsBytes(&out));
+    }
+    std.debug.print("[hint4xl-fixture] {d} rows read and decoded equal the converter's decode\n", .{ids.len});
 }

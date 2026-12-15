@@ -13,6 +13,8 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const ds41 = @import("src/ds41/config.zig");
 const lev = @import("src/ds41/levers.zig");
+const hint8_marker = @import("src/hint8_marker.zig");
+const log = kit.log;
 
 pub const model_types = [_][]const u8{"deepseek_v41"};
 
@@ -97,6 +99,18 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const v = ds41.parse(dir, config_json, settings_json, span, stub, out);
     if (v.isOk() and out.spec.native_stages > 0) out.spec.native_block = @intCast(of(out).dsv4_dspark_block_size + 1);
     if (v.isOk() and exactSolo()) out.caps.batches_decode = false;
+    if (v.isOk()) {
+        // A pack that stores level 5's HINT8-RF trunk (src/hint8_marker.zig): level 5 by default, read from the pack.
+        const c: *Config = @ptrCast(@alignCast(out.private.?));
+        const k = hint8_marker.read(config_json.slice(), dir) catch |e| {
+            freeParsed(out);
+            log.err("{s}\n", .{hint8_marker.why(e)});
+            return switch (e) {
+                inline else => |x| abi.Verdict.refuse(.failed, comptime hint8_marker.why(x)),
+            };
+        };
+        hint8_marker.applyTo(c, k);
+    }
     return v;
 }
 
@@ -186,4 +200,45 @@ test "nvfp4_ds41 claim: DeepSeek's own format needs fp8, ue8m0, fp4 experts and 
     try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":{\"scale_fmt\":\"ue8m0\",\"expert_dtype\":\"fp4\"}}"));
     try t.expect(!isDeepSeekOwn("deepseek_v41", "{\"quantization_config\":\"fp8\"}"));
     try t.expect(!isDeepSeekOwn("deepseek_v41", "not json"));
+}
+
+test "nvfp4_ds41 claim: parse reads config.json's hint8_trunk marker and its shard into the config; a marker this build does not read, or a marker without its shard, refuses the parse by name" {
+    const t = std.testing;
+    const MemDir = kit.sdk.fixture.MemDir;
+    const iq3 = @embedFile("fixtures/model-configs/deepseek_v41-iq-mlx-3.0bpw.json");
+    const gpa = t.allocator;
+    const marked = try hint8_marker.withMarker(gpa, iq3, 20);
+    defer gpa.free(marked);
+    const old = "hint8-rf-retrofit/1";
+    const i = std.mem.indexOf(u8, marked, old).?;
+    const other = try std.mem.concat(gpa, u8, &.{ marked[0..i], "hint8-rf-retrofit/0", marked[i + old.len ..] });
+    defer gpa.free(other);
+    var hb: [2048]u8 = undefined;
+    var sb: [4096]u8 = undefined;
+    const shard = hint8_marker.shardBytes(&sb, try hint8_marker.headerJson(&hb, hint8_marker.format, hint8_marker.sites_joined, "20", hint8_marker.convert));
+    const Case = struct { json: []const u8, shard: bool, ok: bool, stored: bool };
+    for ([_]Case{
+        .{ .json = iq3, .shard = false, .ok = true, .stored = false },
+        .{ .json = marked, .shard = true, .ok = true, .stored = true },
+        .{ .json = marked, .shard = false, .ok = false, .stored = false },
+        .{ .json = other, .shard = true, .ok = false, .stored = false },
+    }) |c| {
+        const with: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = c.json }, .{ .name = marker_file, .bytes = "" }, .{ .name = hint8_marker.file, .bytes = shard } } };
+        const without: MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = c.json }, .{ .name = marker_file, .bytes = "" } } };
+        const dir = if (c.shard) with.packDir() else without.packDir();
+        var p: abi.Parsed = .{};
+        const v = parse(&dir, .of(c.json), .of(""), null, true, &p);
+        try t.expectEqual(c.ok, v.isOk());
+        if (!c.ok) {
+            try t.expect(p.private == null);
+            continue;
+        }
+        defer freeParsed(&p);
+        try t.expectEqual(c.stored, of(&p).dsv41_hint8_trunk);
+        try t.expectEqual(@as(u32, if (c.stored) 20 else 0), of(&p).dsv41_hint8_layers);
+    }
+}
+
+test {
+    _ = hint8_marker;
 }

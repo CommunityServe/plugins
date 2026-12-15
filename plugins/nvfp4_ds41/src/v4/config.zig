@@ -116,6 +116,11 @@ pub const Config = struct {
     /// (`dsv41_exl3_bank`), else from the MLX pack's own shards (the `stream_experts` setting).
     dsv41_streamed: bool = false,
     dsv41_exl3_bank: bool = false,
+    /// nvfp4_ds41: the pack stores `NVFP4_DS41_PF_INT8=5`'s HINT8-RF trunk over this many wide layers (config.json's
+    /// `hint8_trunk`, src/hint8_marker.zig; set by the plugin's parse): level 5 by default (`pf_int8.levelOf`), its
+    /// weights read from the pack (`pf_int8.trunkLoad`).
+    dsv41_hint8_trunk: bool = false,
+    dsv41_hint8_layers: u32 = 0,
     dv_downsample: u32 = 3,
     dv_max_image_tokens: u32 = 1024,
     dv_min_pixels: u32 = 295936,

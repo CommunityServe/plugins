@@ -162,12 +162,10 @@ pub fn write(sc: *Scope, m: *dsv41.Dsv41Model, e: *const dsv41.EngramLayer, ids:
     const g = e.gpu orelse return null;
     if (mlx.getShape(x)[0] != 1 or !fusion.kvServes(m, e, 1)) return null;
     const t = &e.table;
-    const page = std.heap.pageSize();
-    const geo: engram_kv.Geo = .{ .w_base = t.w_off % page, .w_stride = t.w_stride, .s_base = t.s_off % page, .s_stride = t.s_stride };
-    const gw = geo.words();
+    const gw = engram_kv.geoOf(t).words();
     const ga = try sc.keep(mlx.mlx_array_new_data(&gw, &[_]c_int{6}, 1, .uint32));
     const mine = try sc.slice(ids, 0, ek * nc, (ek + 1) * nc);
-    const tab: engram_kv.Table = .{ .hd = t.head_dim, .tb = t.bits };
+    const tab = engram_kv.tableOf(t) orelse return null;
     const kv = if (plan.ctx != null) blk: {
         const c = &m.kvc.?;
         const kv = try engram_kv.launchSlots(sc, tab, g[0], g[1], mine, ga, e.wkv.w, e.wkv.s, try c.of(sc, plan, ek, nc)) orelse return null;

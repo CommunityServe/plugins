@@ -11,6 +11,8 @@ const decode = @import("decode.zig");
 const env = @import("../../env.zig");
 const lev = @import("../levers.zig");
 const log = @import("mlx_serve").log;
+const engram = @import("../engram.zig");
+const hint4xl = @import("../../engram_hint4xl.zig");
 
 const A = mlx.mlx_array;
 
@@ -23,8 +25,78 @@ pub const cols = 16;
 pub const threads = 256;
 pub const chunk = 1024;
 
-/// The table rows' geometry: `hd` inputs a row, `tb` bits a code (4: e2m1, 8: e4m3), an e8m0 scale per 32.
-pub const Table = struct { hd: usize, tb: usize };
+/// The table rows' geometry: `hd` inputs a row, `tb` bits a code (4: e2m1, 8: e4m3), an e8m0 scale per 32; or, `fmt`
+/// `.hint4xl`, HINT4XL records of 256 four-bit values (`engram_hint4xl.zig`), read whole out of the codes buffer.
+pub const Table = struct {
+    hd: usize,
+    tb: usize,
+    fmt: Fmt = .mx,
+
+    fn reads(t: Table) bool {
+        return switch (t.fmt) {
+            .mx => (t.tb == 4 or t.tb == 8) and t.hd > 0 and t.hd % 32 == 0,
+            .hint4xl => t.tb == 4 and t.hd == hint4xl.width,
+        };
+    }
+};
+
+pub const Fmt = enum(u1) { mx, hint4xl };
+
+/// How the Engram kernels read table `t` (wrapHeld, kvServes, the contribution cache and every gather ask here):
+/// mxfp4 or mxfp8 codes and their e8m0 scales in two regions, rows aligned to a lane's code load (8 bytes of e2m1, 16
+/// of e4m3); or HINT4XL records, 4-aligned (a lane reads 32-bit words). Null where the kernels read no such table.
+pub fn tableOf(t: *const engram.Table) ?Table {
+    const page = std.heap.pageSize();
+    if (t.hint4xl) {
+        if (t.head_dim != hint4xl.width or t.wlen != hint4xl.row_bytes or t.w_stride != hint4xl.row_bytes) return null;
+        return if ((t.w_off % page) % 4 == 0) .{ .hd = hint4xl.width, .tb = 4, .fmt = .hint4xl } else null;
+    }
+    if (!((t.mode == .mxfp4 and t.bits == 4) or (t.mode == .mxfp8 and t.bits == 8)) or t.group_size != 32) return null;
+    if (t.records() or t.head_dim == 0 or t.wlen != t.head_dim * t.bits / 8 or t.slen != t.head_dim / 32) return null;
+    const al: u64 = if (t.bits == 4) 8 else 16;
+    if ((t.w_off % page) % al != 0 or t.w_stride % al != 0) return null;
+    return .{ .hd = t.head_dim, .tb = t.bits };
+}
+
+/// Where held table `t`'s rows sit in its wrapped regions (`fuse.wrapHeld`, each region from its first page): a
+/// HINT4XL table's one region serves as both.
+pub fn geoOf(t: *const engram.Table) Geo {
+    const page = std.heap.pageSize();
+    if (t.hint4xl) return .{ .w_base = t.w_off % page, .w_stride = t.w_stride, .s_base = t.w_off % page, .s_stride = t.w_stride };
+    return .{ .w_base = t.w_off % page, .w_stride = t.w_stride, .s_base = t.s_off % page, .s_stride = t.s_stride };
+}
+
+/// Each kernel's HINT4XL launches, logged at every power of two: a served run's count of the GPU reading the rows.
+pub const H4Kernel = enum { kv, slots, rows };
+pub var h4xl_launches: [3]std.atomic.Value(u64) = @splat(.init(0));
+
+fn countH4(t: Table, k: H4Kernel) void {
+    if (t.fmt != .hint4xl) return;
+    const n = h4xl_launches[@intFromEnum(k)].fetchAdd(1, .monotonic) + 1;
+    if (n & (n - 1) == 0) log.info("deepseek_v41: Engram HINT4XL rows read on the GPU ({t} kernel): launch {d}\n", .{ k, n });
+}
+
+/// A kernel's source for format `f`: HINT4XL builds read records (`#if H4XL`, the decode from engram_hint4xl.zig).
+fn srcOf(comptime src: [:0]const u8, f: Fmt) [*:0]const u8 {
+    return switch (f) {
+        .mx => src,
+        .hint4xl => "#define H4XL 1\n" ++ src,
+    };
+}
+
+fn headerOf(comptime header: [:0]const u8, f: Fmt) [*:0]const u8 {
+    return switch (f) {
+        .mx => header,
+        .hint4xl => header ++ hint4xl.metal_header,
+    };
+}
+
+fn nameOf(comptime name: [:0]const u8, f: Fmt) [*:0]const u8 {
+    return switch (f) {
+        .mx => name,
+        .hint4xl => name ++ "_h4xl",
+    };
+}
 
 /// Where table row `id`'s codes and scales sit in their buffers: byte offset of row 0 and the row stride of each.
 pub const Geo = struct {
@@ -40,7 +112,7 @@ pub const Geo = struct {
 };
 
 /// Built at first use (one per `-Dunits` unit, as the SDK's mxfp8 qmv).
-var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
 fn ci(v: usize) c_int {
     return @intCast(v);
@@ -77,14 +149,16 @@ pub fn slotsOn() bool {
 
 fn launchRows(sc: *dsv41.Scope, t: Table, rows: usize, codes: A, tsc: A, ids: A, geo: A, w: A, wsc: A) !?A {
     if (!mlx.streamIsGpu(sc.s) or rows < 1 or rows > decode.max_rows) return null;
-    if (!(t.tb == 4 or t.tb == 8) or t.hd == 0 or t.hd % 32 != 0) return null;
+    if (!t.reads()) return null;
     if (mlx.getShape(w).len != 2 or codes.ctx == null or tsc.ctx == null) return null;
     const N = dims(w, 0);
     const K = dims(w, 1) * 4;
     if (K == 0 or K % chunk != 0 or K % t.hd != 0 or N == 0 or N % cols != 0) return null;
     if (!is(ids, .uint32, &.{rows * K / t.hd}) or !is(geo, .uint32, &.{6})) return null;
     if (!is(w, .uint32, &.{ N, K / 4 }) or !is(wsc, .uint8, &.{ N, K / 32 })) return null;
-    if (kernel == null) kernel = try dsv41.buildKernel("dsv41_dec_engram_kv", &INS, &.{"kv"}, SOURCE, HEADER);
+    const kf = &kernel[@intFromEnum(t.fmt)];
+    if (kf.* == null) kf.* = try dsv41.buildKernel(nameOf("dsv41_dec_engram_kv", t.fmt), &INS, &.{"kv"}, srcOf(SOURCE, t.fmt), headerOf(HEADER, t.fmt));
+    countH4(t, .kv);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(N) }, 2, .bfloat16));
@@ -97,7 +171,7 @@ fn launchRows(sc: *dsv41.Scope, t: Table, rows: usize, codes: A, tsc: A, ids: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kf.*.?, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -119,7 +193,8 @@ pub const SLOTS_KVC_INS = INS ++ [_][*:0]const u8{ "plan", "vals" };
 /// The slot kernel's output rows a threadgroup (SG x RT) and the table row it reads a half simdgroup at a time.
 pub const slot_cols = 32;
 pub const slot_hd = 256;
-var slots_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
+/// [format][with the cache].
+var slots_kernel: [2][2]?mlx.mlx_fast_metal_kernel = @splat(.{ null, null });
 var slots_logged = std.atomic.Value(bool).init(false);
 
 /// The contribution cache's part of one launch: `plan` u32 `[K / 256]`, each slot's entry of `vals` f32
@@ -130,7 +205,7 @@ pub const Kvc = struct { plan: A, vals: A };
 /// its own and the partials added in slot order, so a partial read from `cache` gives the same bits as computing it.
 /// Null where it does not serve: not a GPU stream, table rows other than 256 inputs, K off 512, N off 32.
 pub fn launchSlots(sc: *dsv41.Scope, t: Table, codes: A, tsc: A, ids: A, geo: A, w: A, wsc: A, cache: ?Kvc) !?A {
-    if (!mlx.streamIsGpu(sc.s) or !(t.tb == 4 or t.tb == 8) or t.hd != slot_hd) return null;
+    if (!mlx.streamIsGpu(sc.s) or !t.reads() or t.hd != slot_hd) return null;
     if (mlx.getShape(w).len != 2 or codes.ctx == null or tsc.ctx == null) return null;
     const N = dims(w, 0);
     const K = dims(w, 1) * 4;
@@ -138,11 +213,12 @@ pub fn launchSlots(sc: *dsv41.Scope, t: Table, codes: A, tsc: A, ids: A, geo: A,
     if (!is(ids, .uint32, &.{K / t.hd}) or !is(geo, .uint32, &.{6})) return null;
     if (!is(w, .uint32, &.{ N, K / 4 }) or !is(wsc, .uint8, &.{ N, K / 32 })) return null;
     if (cache) |c| if (!is(c.plan, .uint32, &.{K / t.hd}) or mlx.mlx_array_dtype(c.vals) != .float32 or mlx.getShape(c.vals).len != 2 or dims(c.vals, 1) != N) return null;
-    const v: usize = @intFromBool(cache != null);
-    if (slots_kernel[v] == null) slots_kernel[v] = try if (cache != null)
-        dsv41.buildKernel("dsv41_dec_engram_kv_slots_kvc", &SLOTS_KVC_INS, &.{"kv"}, SLOTS_KVC_SOURCE, SLOTS_HEADER)
+    const kf = &slots_kernel[@intFromEnum(t.fmt)][@intFromBool(cache != null)];
+    if (kf.* == null) kf.* = try if (cache != null)
+        dsv41.buildKernel(nameOf("dsv41_dec_engram_kv_slots_kvc", t.fmt), &SLOTS_KVC_INS, &.{"kv"}, srcOf(SLOTS_KVC_SOURCE, t.fmt), headerOf(SLOTS_HEADER, t.fmt))
     else
-        dsv41.buildKernel("dsv41_dec_engram_kv_slots", &INS, &.{"kv"}, SLOTS_SOURCE, SLOTS_HEADER);
+        dsv41.buildKernel(nameOf("dsv41_dec_engram_kv_slots", t.fmt), &INS, &.{"kv"}, srcOf(SLOTS_SOURCE, t.fmt), headerOf(SLOTS_HEADER, t.fmt));
+    countH4(t, .slots);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, ci(N) }, 2, .bfloat16));
@@ -159,7 +235,7 @@ pub fn launchSlots(sc: *dsv41.Scope, t: Table, codes: A, tsc: A, ids: A, geo: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, slots_kernel[v].?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kf.*.?, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -168,16 +244,18 @@ pub const ROWS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/engram_rows.m
 pub const ROWS_INS = [_][*:0]const u8{ "codes", "tsc", "ids", "geo" };
 /// Threads a threadgroup of the rows' gather (16 values a thread).
 pub const rows_threads = 256;
-var rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var rows_kernel: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
 
 /// `ids.len` table rows `[n, hd]` bf16, each gathered by id out of `codes` / `tsc` at `geo` and dequantized (a
 /// prompt chunk's Engram rows, the GEMM's input, from the resident table). Null off a GPU stream or off the layouts.
 pub fn gatherRows(sc: *dsv41.Scope, t: Table, codes: A, tsc: A, ids: A, geo: A) !?A {
-    if (!mlx.streamIsGpu(sc.s) or !(t.tb == 4 or t.tb == 8) or t.hd == 0 or t.hd % 32 != 0) return null;
+    if (!mlx.streamIsGpu(sc.s) or !t.reads()) return null;
     if (codes.ctx == null or tsc.ctx == null or mlx.getShape(ids).len != 1 or mlx.mlx_array_dtype(ids) != .uint32 or !is(geo, .uint32, &.{6})) return null;
     const n = dims(ids, 0);
     if (n == 0) return null;
-    if (rows_kernel == null) rows_kernel = try dsv41.buildKernel("dsv41_engram_rows", &ROWS_INS, &.{"out"}, ROWS_SOURCE, HEADER);
+    const kf = &rows_kernel[@intFromEnum(t.fmt)];
+    if (kf.* == null) kf.* = try dsv41.buildKernel(nameOf("dsv41_engram_rows", t.fmt), &ROWS_INS, &.{"out"}, srcOf(ROWS_SOURCE, t.fmt), headerOf(HEADER, t.fmt));
+    countH4(t, .rows);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(n), ci(t.hd) }, 2, .bfloat16));
@@ -190,7 +268,7 @@ pub fn gatherRows(sc: *dsv41.Scope, t: Table, codes: A, tsc: A, ids: A, geo: A) 
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, rows_kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kf.*.?, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
