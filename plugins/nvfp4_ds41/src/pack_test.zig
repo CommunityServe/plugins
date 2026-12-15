@@ -6,6 +6,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const engram = @import("ds41/engram.zig");
+const fuse = @import("ds41/fuse.zig");
 
 const shard = "model-00001-of-00001.safetensors";
 const rows = 4;
@@ -81,4 +82,24 @@ test "nvfp4_ds41 pack: DeepSeek's own fp8 Engram table, converted, opens through
         try t.expectEqualSlices(u8, d[row * dim ..][0..dim], out[w..][0..dim]);
         try t.expectEqualSlices(u8, d[rows * dim + row * 2 ..][0..2], out[s..][0..2]);
     }
+}
+
+// Bar: DeepSeek-V4.1-Flash-1214 converted (1214-MX) on a 512 GiB Mac serves on the ssd weight path. Its two fp8 Engram
+// tables (384,006,168 and 384,016,682 rows of 256 fp8 codes and 8 e8m0 scales: 202.8 GB) do not fit in memory beside
+// the pack's other 307.8 GB (the converted index's total_size, 510,517,315,928 B, less the tables), so `holdEngram`
+// leaves them on the drive and `fuse.settle`'s auto path takes ssd: no resident fusion. The same at the load's measured
+// 323.9 GB outside the file cache (job 1680's log). A pack half the tables' size beside the same weights is held.
+test "nvfp4_ds41 pack: 1214-MX on a 512 GiB Mac reads its two fp8 Engram tables from the drive, so the weight path is ssd" {
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    const ram = 512 * gib;
+    const tables: u64 = (384_006_168 + 384_016_682) * (256 + 8);
+    try t.expectEqual(@as(u64, 202_758_032_400), tables);
+    const weights: u64 = 510_517_315_928 - tables;
+    try t.expect(!engram.residentFits(weights, tables, ram, 0));
+    try t.expect(!engram.residentFits(323_900_000_000, tables, ram, 0));
+    try t.expect(engram.residentFits(weights, tables / 2, ram, 0));
+    const mode = try fuse.choose(.auto, false, false);
+    try t.expect(!mode.resident);
+    try t.expectEqualStrings("auto: the Engram tables are read from disk per lookup", mode.why);
 }
