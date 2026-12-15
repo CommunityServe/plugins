@@ -2741,7 +2741,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
      const max_n = 4;
      var sts: [max_n]State = undefined;
      var ptrs: [max_n]*State = undefined;
-@@ -14443,82 +14613,25 @@
+@@ -14443,84 +14613,6 @@
      }
  }
  
@@ -2761,17 +2761,7 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -    defer gpa.free(raw);
 -    const cfg = try testConfig(io, dir);
 -    var w = try loadPack(io, gpa, dir, false);
-+test "dsv41 init: a converted pack (the side shard beside config.json) is refused by name outside the plugin's load, before it reads a weight; a pack the plugin does not claim still loads by hand" {
-+    const gpa = std.testing.allocator;
-+    const io = std.testing.io;
-+    var tmp = std.testing.tmpDir(.{});
-+    defer tmp.cleanup();
-+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
-+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-+    const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
-+    var w = Weights.init(gpa);
-     defer w.deinit();
+-    defer w.deinit();
 -    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
 -    defer m.deinit();
 -    const gather = m.attn_gather;
@@ -2831,18 +2821,12 @@ diff -ruN a/src/ds41/deepseek_v41.zig b/src/ds41/deepseek_v41.zig
 -        std.debug.print("[dsv41-kld] window {d}: mean KLD {e:.3}\n", .{ wi, wsum / @as(f64, @floatFromInt(kld.len)) });
 -    }
 -    std.debug.print("[dsv41-kld] {d} rows, mean KLD {e:.4}, max {e:.3}, top-1 agreement {d:.3}%\n", .{ rows, kld_sum / @as(f64, @floatFromInt(rows)), kld_max, 100.0 * @as(f64, @floatFromInt(agree)) / @as(f64, @floatFromInt(rows)) });
-+    // No side shard (a fixture's or the Tiny oracle's pack): init goes on, to the first weight its empty map lacks.
-+    if (init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir })) |m| {
-+        m.deinit();
-+        return error.TestUnexpectedResult;
-+    } else |e| try std.testing.expect(e != error.Dsv41PackOutsideTheLoad);
-+    // The converter's side shard beside it: a pack the plugin claims, refused by name.
-+    try tmp.dir.writeFile(io, .{ .sub_path = @import("../../config.zig").marker_file, .data = "" });
-+    try std.testing.expectError(error.Dsv41PackOutsideTheLoad, init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir }));
- }
- 
+-}
+-
  test "dsv41 tp: a tensor split refuses streamed experts by name before it reads a weight" {
-@@ -15053,28 +15166,4 @@
+     const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
+     var w = Weights.init(std.testing.allocator);
+@@ -15053,28 +15145,4 @@
      // A bucket past the vocabulary stops at every id.
      try padIds(a, &ids, &taken, 64);
      try std.testing.expectEqual(@as(usize, 12), ids.items.len);

@@ -76,7 +76,7 @@ fn apply(gpa: std.mem.Allocator, levers: []const Lever) ![]Saved {
         gpa.free(saved);
     }
     for (levers) |l| {
-        const old: ?[:0]u8 = if (env.byName(l.variable.ptr)) |v| try gpa.dupeZ(u8, std.mem.span(v)) else null;
+        const old: ?[:0]u8 = if (env.byName(l.variable.ptr)) |v| try gpa.dupeSentinel(u8, std.mem.span(v), 0) else null;
         saved[n] = .{ .variable = l.variable, .old = old };
         n += 1;
         if (l.value) |v| {
@@ -151,9 +151,9 @@ pub fn open(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, arm: Arm) !*Loa
     self.fs = try FsPackDir.open(io, dir);
     errdefer self.fs.close();
     self.dir = self.fs.packDir();
-    self.model_dir = try gpa.dupeZ(u8, dir);
+    self.model_dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(self.model_dir);
-    self.settings = try gpa.dupeZ(u8, arm.settings_json);
+    self.settings = try gpa.dupeSentinel(u8, arm.settings_json, 0);
     errdefer gpa.free(self.settings);
 
     const buf = try gpa.alloc(u8, 4 << 20);
@@ -226,4 +226,25 @@ test "nvfp4_ds41 load: an arm's levers are set for the load and what was there i
     try testing.expect(env.get(.NVFP4_DS41_PF_INT8) == null);
     try testing.expectEqualStrings("1", env.span(.NVFP4_DS41_HEAD8).?);
     try testing.expect(env.get(.NVFP4_DS41_PRECISION) == null);
+}
+
+test "dsv41 init: a converted pack (the side shard beside config.json) is refused by name outside the plugin's load, before it reads a weight; a pack the plugin does not claim still loads by hand" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    const cfg: @import("ds41/config.zig").Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
+    var w = @import("mlx_serve").weights.resident.Weights.init(gpa);
+    defer w.deinit();
+    // No side shard (a fixture's or the Tiny oracle's pack): init goes on, to the first weight its empty map lacks.
+    if (dsv41.init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir })) |m| {
+        m.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| try std.testing.expect(e != error.Dsv41PackOutsideTheLoad);
+    // The converter's side shard beside it: a pack the plugin claims, refused by name.
+    try tmp.dir.writeFile(io, .{ .sub_path = @import("../config.zig").marker_file, .data = "" });
+    try std.testing.expectError(error.Dsv41PackOutsideTheLoad, dsv41.init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir }));
 }

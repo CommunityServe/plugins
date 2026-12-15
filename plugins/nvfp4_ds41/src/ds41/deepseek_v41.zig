@@ -14613,27 +14613,6 @@ test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plu
     }
 }
 
-test "dsv41 init: a converted pack (the side shard beside config.json) is refused by name outside the plugin's load, before it reads a weight; a pack the plugin does not claim still loads by hand" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-    const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
-    var w = Weights.init(gpa);
-    defer w.deinit();
-    // No side shard (a fixture's or the Tiny oracle's pack): init goes on, to the first weight its empty map lacks.
-    if (init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir })) |m| {
-        m.deinit();
-        return error.TestUnexpectedResult;
-    } else |e| try std.testing.expect(e != error.Dsv41PackOutsideTheLoad);
-    // The converter's side shard beside it: a pack the plugin claims, refused by name.
-    try tmp.dir.writeFile(io, .{ .sub_path = @import("../../config.zig").marker_file, .data = "" });
-    try std.testing.expectError(error.Dsv41PackOutsideTheLoad, init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir }));
-}
-
 test "dsv41 tp: a tensor split refuses streamed experts by name before it reads a weight" {
     const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     var w = Weights.init(std.testing.allocator);

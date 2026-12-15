@@ -158,8 +158,8 @@ pub const Field = std.meta.FieldEnum(Composition);
 /// The fields where `got` differs from `want`.
 pub fn differs(want: Composition, got: Composition) std.EnumSet(Field) {
     var out: std.EnumSet(Field) = .empty;
-    inline for (std.meta.tags(Field)) |f| {
-        if (!std.meta.eql(@field(want, @tagName(f)), @field(got, @tagName(f)))) out.insert(f);
+    inline for (@typeInfo(Composition).@"struct".field_names) |name| {
+        if (!std.meta.eql(@field(want, name), @field(got, name))) out.insert(@field(Field, name));
     }
     return out;
 }
