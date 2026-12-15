@@ -1142,10 +1142,22 @@ diff -ruN a/src/env.zig b/src/env.zig
 diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 --- a/scripts/dsv41_nvfp4_pack.py	2026-12-14 16:16:24
 +++ b/scripts/dsv41_nvfp4_pack.py	2026-12-14 16:22:40
-@@ -14,6 +14,15 @@
+@@ -1,7 +1,8 @@
+ #!/usr/bin/env python3
+-"""NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4 as a pack mlx-serve's deepseek_v41 reads, exact.
++"""A DeepSeek-V4.1-Flash checkpoint as a pack the nvfp4_ds41 runner reads, exact: NVIDIA's
++DeepSeek-V4.1-Flash-1017-NVFP4, or DeepSeek's own deepseek-ai/DeepSeek-V4.1-Flash-1017 or -1214 (below).
+ 
+-Every converted tensor keeps NVIDIA's bytes; only the safetensors headers change, plus one side shard of row scales:
++Every converted tensor keeps the checkpoint's bytes; only the safetensors headers change, plus one side shard of row scales:
+ 
+ - The fp8 linears (attention, shared experts, the indexer's wq_b, Engram's wkv): F8_E4M3 `.weight` [out, in] with an
+   F8_E8M0 `.scale` grid of one scale per 32x32 block. MLX's mxfp8 at group 32 reads the same codes as U32 words
+@@ -14,11 +15,21 @@
    Engram tables (U8 e2m1 rows, F8_E8M0 `scale` per 32) keep their names; only their 8-bit float dtypes are relabelled
    U8 (the same bytes), which every safetensors reader loads.
  
+-Each shard is an APFS clone of NVIDIA's (`cp -c`: no data copied) whose header is rewritten in place at the same
 +DeepSeek's own checkpoints (deepseek-ai/DeepSeek-V4.1-Flash-1017, -1214: `quantization_config` `quant_method` fp8,
 +`scale_fmt` ue8m0, `expert_dtype` fp4, no ModelOpt `producer`) ship MXFP4 routed experts (I8 e2m1 pairs beside an
 +F8_E8M0 `.scale` per 32: the rule above) and fp8 Engram tables: `layers.<l>.engram.embed.weight` F8_E4M3
@@ -1155,10 +1167,16 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
 +`weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
 +in place, billed in their shard. NVIDIA's pack converts exactly as before.
 +
- Each shard is an APFS clone of NVIDIA's (`cp -c`: no data copied) whose header is rewritten in place at the same
++Each shard is an APFS clone of the source's (`cp -c`: no data copied) whose header is rewritten in place at the same
  length (padded with spaces), so every tensor keeps its offsets; a shard with no change is a symlink. The index is
  written new. Runs on the box that holds the pack, never on a laptop:
-@@ -67,6 +76,10 @@
+ 
+     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR [--experts-mxfp4]      # convert, then check
++                                                                          # (--experts-mxfp4: NVIDIA's only)
+     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR --check [--experts-mxfp4]  # check an existing DST only
+ 
+ The converter also writes DSpark's draft vocabulary, this directory's dsv41_draft_vocab.txt, as DST/draft-vocab.txt
+@@ -67,6 +78,10 @@
  GLOBAL_NAMES = {"w1": "gate_proj.expert_scale", "w3": "up_proj.expert_scale", "w2": "expert_scale"}
  EXPERT_RE = __import__("re").compile(r"^(layers\.\d+\.ffn\.experts\.\d+\.w[123])\.(weight|weight_scale|weight_scale_2|input_scale)$")
  BLOCK = 32
@@ -1169,7 +1187,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "U8": 1, "I8": 1, "U32": 4, "F32": 4, "BF16": 2, "F16": 2, "I32": 4, "I64": 8}
  
  
-@@ -90,9 +103,65 @@
+@@ -90,9 +105,65 @@
      return m.group(1) if m and m.group(1) + ".weight_scale_2" in t else None
  
  
@@ -1237,7 +1255,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      meta = h.get("__metadata__")
      t = {k: v for k, v in h.items() if k != "__metadata__"}
      new = {}
-@@ -165,6 +234,10 @@
+@@ -165,6 +236,10 @@
              changed = True
              new[k] = v
              continue
@@ -1248,7 +1266,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
          if v["dtype"] in ("F8_E4M3", "F8_E8M0"):
              # NVFP4 expert scales, Engram scales: the same bytes as U8.
              v["dtype"] = "U8"
-@@ -210,6 +283,38 @@
+@@ -210,6 +285,38 @@
          return bytes(out)
      finally:
          os.close(fd)
@@ -1287,7 +1305,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  
  
  E2M1_ZERO = (0, 8)
-@@ -356,13 +461,28 @@
+@@ -356,13 +463,28 @@
      return out
  
  
@@ -1317,7 +1335,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      weight_map = {}
      side_tensors = []  # (key, bytes, shape)
      found = {}  # (layer, proj) -> {expert: global}, with `nv`
-@@ -371,7 +491,7 @@
+@@ -371,7 +493,7 @@
          sp = os.path.join(src, name)
          dp = os.path.join(dst, name)
          n, h = read_header(sp)
@@ -1326,7 +1344,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
          if os.path.lexists(dp):
              os.remove(dp)
          for base, out, inn, bk in side:
-@@ -430,9 +550,17 @@
+@@ -430,9 +552,17 @@
          os.remove(dv)
      shutil.copyfile(DRAFT_VOCAB_SRC, dv)
      print(f"{DRAFT_VOCAB}: DSpark's draft vocabulary, {len(open(dv).read().split())} ids", flush=True)
@@ -1345,7 +1363,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
              continue
          dp = os.path.join(dst, e)
          if not os.path.lexists(dp):
-@@ -458,7 +586,7 @@
+@@ -458,7 +588,7 @@
      return base, f"{bad} values differ" if bad else None
  
  
@@ -1354,7 +1372,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      idx = json.load(open(os.path.join(dst, "model.safetensors.index.json")))
      sidx = json.load(open(os.path.join(src, "model.safetensors.index.json")))
      sn, sh = read_header(os.path.join(dst, SIDE))
-@@ -468,6 +596,15 @@
+@@ -468,6 +598,15 @@
      sides = {}
      n_nv = 0
      found = {}
@@ -1370,7 +1388,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
      if nv:
          gn, gh = read_header(os.path.join(dst, EXPERT_SIDE))
      for name in sorted(set(sidx["weight_map"].values())):
-@@ -527,8 +664,8 @@
+@@ -527,8 +666,8 @@
              if k.endswith(".scale") and ".engram.embed." not in k and k[:-6] + ".weight" in oh:
                  base = k[:-6]
                  if oh[base + ".weight"]["dtype"] == "F8_E4M3":
@@ -1381,7 +1399,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
                          raise SystemExit(f"{k}: block grid moved")
                      out, inn = oh[base + ".weight"]["shape"]
                      grid = read_tensor(os.path.join(src, name), on, v)
-@@ -541,24 +678,25 @@
+@@ -541,24 +680,25 @@
                              raise SystemExit(f"{base}.scales: row {r} is not its block's scale")
                      n_fp8 += 1
                  else:
@@ -1415,7 +1433,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
                  raise SystemExit(f"{k}: bytes differ")
      if mx_jobs:
          from multiprocessing import Pool
-@@ -582,6 +720,8 @@
+@@ -582,6 +722,8 @@
      print(f"check: {DRAFT_VOCAB} present, {'the shipped list' if same else 'not the shipped list (a rebuilt one?)'}")
      print(f"check: {n_fp8} fp8 grids expanded exactly, {n_fp4} fp4 scales renamed, {n_relabel} tensors relabelled, "
            f"{len(mx_jobs)} NVFP4 experts equal as mxfp4 value for value, offsets all kept")
@@ -1424,7 +1442,7 @@ diff -ruN a/scripts/dsv41_nvfp4_pack.py b/scripts/dsv41_nvfp4_pack.py
  
  
  if __name__ == "__main__":
-@@ -589,9 +729,13 @@
+@@ -589,9 +731,13 @@
      if len(args) != 2:
          raise SystemExit(__doc__)
      mx = "--experts-mxfp4" in sys.argv

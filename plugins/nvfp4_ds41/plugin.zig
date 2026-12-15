@@ -1,5 +1,5 @@
-//! nvfp4_ds41: DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint (converted by scripts/dsv41_nvfp4_pack.py), on the
-//! runner of mlx-serve PR 1256 copied into src/ds41/ (scripts/sync-ds41.sh, NOTICE). The table is the copied runner's
+//! nvfp4_ds41: DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint or DeepSeek's own 1017 and 1214 releases (converted
+//! by scripts/dsv41_nvfp4_pack.py), on the runner of mlx-serve PR 1256 copied into src/ds41/ (scripts/sync-ds41.sh, NOTICE). The table is the copied runner's
 //! with this plugin's name, claim and parse (config.zig), DSpark behind the engine's served-drafter seam
 //! (src/drafter.zig: solo and group rounds, the round policy, the prompt's draft vocabulary, the lossy typical pair),
 //! the prompt passes it sizes and cuts itself (src/passes.zig, `abi.PassHooks`), and the server's GPU internals reached

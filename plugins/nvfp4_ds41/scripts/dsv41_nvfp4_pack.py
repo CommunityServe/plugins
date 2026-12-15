@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4 as a pack mlx-serve's deepseek_v41 reads, exact.
+"""A DeepSeek-V4.1-Flash checkpoint as a pack the nvfp4_ds41 runner reads, exact: NVIDIA's
+DeepSeek-V4.1-Flash-1017-NVFP4, or DeepSeek's own deepseek-ai/DeepSeek-V4.1-Flash-1017 or -1214 (below).
 
-Every converted tensor keeps NVIDIA's bytes; only the safetensors headers change, plus one side shard of row scales:
+Every converted tensor keeps the checkpoint's bytes; only the safetensors headers change, plus one side shard of row scales:
 
 - The fp8 linears (attention, shared experts, the indexer's wq_b, Engram's wkv): F8_E4M3 `.weight` [out, in] with an
   F8_E8M0 `.scale` grid of one scale per 32x32 block. MLX's mxfp8 at group 32 reads the same codes as U32 words
@@ -23,11 +24,12 @@ config.json is written (not linked): the source's plus `omlx_deepseek_v41.engram
 `weight_file` and `scale_file`. The runner reads that entry first (`engram.zig` `openRawTable`): mxfp8 records read
 in place, billed in their shard. NVIDIA's pack converts exactly as before.
 
-Each shard is an APFS clone of NVIDIA's (`cp -c`: no data copied) whose header is rewritten in place at the same
+Each shard is an APFS clone of the source's (`cp -c`: no data copied) whose header is rewritten in place at the same
 length (padded with spaces), so every tensor keeps its offsets; a shard with no change is a symlink. The index is
 written new. Runs on the box that holds the pack, never on a laptop:
 
     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR [--experts-mxfp4]      # convert, then check
+                                                                          # (--experts-mxfp4: NVIDIA's only)
     python3 -I dsv41_nvfp4_pack.py SRC_DIR DST_DIR --check [--experts-mxfp4]  # check an existing DST only
 
 The converter also writes DSpark's draft vocabulary, this directory's dsv41_draft_vocab.txt, as DST/draft-vocab.txt
