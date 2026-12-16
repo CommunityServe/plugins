@@ -179,6 +179,20 @@
       "fixture": "none"
     },
     {
+      "name": "sheetsage2",
+      "title": "SheetSage2 - Audio to ABC Music Transcription",
+      "kind": "media",
+      "version": "0.1.0",
+      "summary": "Native MLX port of M-A-P SheetSage2 + MERT-v2-FullSong on /v1/decisions: transcribes WAV audio into grammar-constrained two-voice (or melody-only) ABC notation.",
+      "models": [
+        "m-a-p/SheetSage2",
+        "m-a-p/MERT-v2-FullSong"
+      ],
+      "requires_mlx_serve": ">=26.12.3",
+      "fixture": "kit",
+      "homepage": "https://huggingface.co/m-a-p/SheetSage2"
+    },
+    {
       "name": "startlux",
       "title": "StartLux Decision - Instant",
       "kind": "media",

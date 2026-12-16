@@ -1,0 +1,8 @@
+sheetsage2 plugin for mlx-serve
+
+The Zig plugin source in this directory is licensed under the MIT License.
+
+Upstream model architectures and weights referenced by this plugin:
+- m-a-p/SheetSage2 (https://huggingface.co/m-a-p/SheetSage2) — weights licensed CC BY-NC 4.0.
+- m-a-p/MERT-v2-FullSong (https://huggingface.co/m-a-p/MERT-v2-FullSong) — weights licensed CC BY-NC 4.0.
+- Original SheetSage2 / MERT2 architecture and ABC notation conversion rules by Multimodal Art Projection (M-A-P) / ACE Music.
