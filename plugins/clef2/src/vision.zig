@@ -62,7 +62,7 @@ pub const temporal = 2;
 pub const merge = 2;
 
 pub fn keep(_: *const anyopaque, name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "model.visual.");
+    return std.mem.startsWith(u8, name, "model.visual.") or std.mem.startsWith(u8, name, "vision_tower.");
 }
 
 fn checkShape(shape: []const c_int, expected: []const c_int) !void {
@@ -83,15 +83,17 @@ fn pair(w: *const Weights, prefix: []const u8, comptime name: []const u8, shape:
 }
 
 pub fn validateTower(w: *const Weights, g: qwen.QwenVision.Geometry) !void {
-    const prefix = "model.visual.";
+    const prefix = qwen.resolveVisionPrefix(w) orelse return error.ClefBadVisionWeight;
     const h: c_int = @intCast(g.hidden);
     const out: c_int = @intCast(g.out_hidden);
     const merged = h * merge * merge;
-    try pair(w, prefix, "patch_embed.proj", &.{ h, 3, temporal, patch, patch });
-    try checkShape(try shapeOf(w, prefix ++ "pos_embed.weight"), &.{ @intCast(g.num_pos_emb), h });
+    // The MLX conversion stores the Conv3d filters channels-last.
+    const channels_last = std.mem.eql(u8, prefix, "vision_tower.");
+    try pair(w, prefix, "patch_embed.proj", if (channels_last) &.{ h, temporal, patch, patch, 3 } else &.{ h, 3, temporal, patch, patch });
+    var buf: [64]u8 = undefined;
+    try checkShape(try shapeOf(w, try std.fmt.bufPrint(&buf, "{s}pos_embed.weight", .{prefix})), &.{ @intCast(g.num_pos_emb), h });
     for (0..g.depth) |i| {
-        var buf: [64]u8 = undefined;
-        const block = try std.fmt.bufPrint(&buf, prefix ++ "blocks.{d}.", .{i});
+        const block = try std.fmt.bufPrint(&buf, "{s}blocks.{d}.", .{ prefix, i });
         try pair(w, block, "norm1", &.{h});
         try pair(w, block, "norm2", &.{h});
         try pair(w, block, "attn.qkv", &.{ 3 * h, h });
@@ -255,4 +257,10 @@ test "clef2: cancellation stops the next image before decoding" {
         }
     };
     try std.testing.expectError(error.Cancelled, checkCancelled(&.{ .ctx = null, .boundary = Cancel.boundary, .report = undefined }));
+}
+
+test "clef2: keep only vision keys for the MLX and original towers" {
+    try std.testing.expect(keep(&sample, "vision_tower.patch_embed.proj.weight"));
+    try std.testing.expect(keep(&sample, "model.visual.blocks.0.attn.qkv.bias"));
+    try std.testing.expect(!keep(&sample, "language_model.lm_head.weight"));
 }

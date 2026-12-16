@@ -32,5 +32,18 @@ except urllib.error.HTTPError as e:
     assert e.code == 400 and b"truncate must be a boolean" in e.read()
 else:
     raise AssertionError("invalid truncate was accepted")
-print("PASS repeated requests, field id fallback and named refusal")
+n = first["usage"]["input_tokens"]
+assert first["usage"] == dict(input_tokens=n, output_tokens=0)
+assert ask("broken order", questions, max_length=n, truncate=False) == first
+cut = ask("broken order", questions, max_length=n - 3)
+assert cut["usage"] == dict(input_tokens=n - 3, output_tokens=0, truncated_tokens=3)
+for extra, why in [(dict(max_length=n - 3, truncate=False), f"{n - 3}-token"),
+                   (dict(max_length=0), "max_length")]:
+    try:
+        ask("broken order", questions, **extra)
+    except urllib.error.HTTPError as e:
+        assert e.code == 400 and why in e.read().decode()
+    else:
+        raise AssertionError(extra)
+print("PASS repeated requests, field id fallback, truncation and named refusals")
 PY

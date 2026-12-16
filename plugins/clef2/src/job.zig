@@ -5,6 +5,16 @@ const abi = kit.abi.media;
 const json = kit.decision.json;
 const mlx = kit.mlx;
 const Verdict = abi.Verdict;
+
+pub fn maxLength(value: ?std.json.Value, ceiling: usize) !usize {
+    const v = value orelse return @min(16384, ceiling);
+    // Decision JSON preserves numeric literals as text.
+    if (v != .number_string) return error.BadMaxLength;
+    const n = std.fmt.parseInt(usize, v.number_string, 10) catch return error.BadMaxLength;
+    if (n == 0 or n > ceiling) return error.BadMaxLength;
+    return n;
+}
+
 /// The request bounds in force, from `LoadCtx.settings_json` (`MLX_SERVE_LAYA_MAX_QUESTIONS` /
 /// `_MAX_INPUT_TOKENS` on the host); a missing or non-positive value keeps the default.
 pub const Limits = struct {
@@ -93,4 +103,19 @@ test "decision job: the body's shape is refused by name before any engine runs; 
     try testing.expectEqualStrings("the questions total more than 32768 input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); split them over several requests", buf[0..len]);
     try testing.expectEqualStrings(json.errorMessage(error.NestingTooDeep).?, refusal(&req, l, error.NestingTooDeep, json.errorMessage).why.slice());
     try testing.expectEqual(Verdict.Code.failed, refusal(&req, l, error.Unexpected, json.errorMessage).code);
+}
+
+test "clef2: max_length can exceed the default but must fit the server limit" {
+    const t = std.testing;
+    try t.expectEqual(16384, try maxLength(null, 32768));
+    try t.expectEqual(1024, try maxLength(null, 1024));
+    try t.expectEqual(24576, try maxLength(.{ .number_string = "24576" }, 32768));
+    try t.expectEqual(32768, try maxLength(.{ .number_string = "32768" }, 32768));
+}
+
+test "clef2: max_length rejects non-integers and values outside the range" {
+    for ([_][]const u8{ "0", "-1", "3.5", "1e2", "4097", "18446744073709551616" }) |n|
+        try std.testing.expectError(error.BadMaxLength, maxLength(.{ .number_string = n }, 4096));
+    try std.testing.expectError(error.BadMaxLength, maxLength(.{ .string = "64" }, 4096));
+    try std.testing.expectError(error.BadMaxLength, maxLength(.null, 4096));
 }

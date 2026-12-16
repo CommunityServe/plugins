@@ -10,7 +10,7 @@ const decision = @import("src/job.zig");
 const Verdict = abi.Verdict;
 pub const config = @import("config.zig");
 pub const plugin = config.plugin;
-pub const version = "0.1.0";
+pub const version = "0.3.0";
 pub const conformanceFixture = @import("src/fixture.zig").make;
 
 pub const table = abi.MediaTable{
@@ -33,9 +33,9 @@ const Job = struct {
     limits: decision.Limits,
     answer: []u8 = &.{},
 
-    fn refusal(self: *Job, req: *const abi.Request, err: anyerror) Verdict {
+    fn refusal(self: *Job, req: *const abi.Request, limit: usize, err: anyerror) Verdict {
         if (err == error.Cancelled) return Verdict.refuse(.failed, "the client left");
-        if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context limit", "Clef schema and state exceed the {d}-token context limit", .{@min(clef.MAX_LENGTH, self.limits.max_input_tokens)});
+        if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context limit", "Clef schema and state exceed the {d}-token context limit", .{limit});
         return decision.refusal(req, self.limits, err, message);
     }
 };
@@ -48,7 +48,9 @@ fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) ca
     defer parsed.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const plan = vision.planImages(arena.allocator(), parsed.parsed.value, clef.MAX_LENGTH, null) catch return 0;
+    // Billing runs before the loaded job supplies the server ceiling.
+    const limit = decision.maxLength(parsed.get("max_length"), std.math.maxInt(usize)) catch return 0;
+    const plan = vision.planImages(arena.allocator(), parsed.parsed.value, limit, null) catch return 0;
     if (plan.sources.len == 0) return 0;
     return config.billLoad(dir, m) +| plan.budget.bytes;
 }
@@ -91,16 +93,18 @@ fn step(ep: *anyopaque, r: *const abi.Request, progress: *const abi.Progress) ca
         .bad => |v| return v,
     };
     defer body.deinit();
-    var qs = schema.Questions.init(gpa, body.questions, j.limits.max_questions) catch |err| return j.refusal(r, err);
+    const limit = decision.maxLength(body.get("max_length"), j.limits.max_input_tokens) catch
+        return r.refuseFmt(.unsupported, "invalid max_length", "max_length must be an integer from 1 to {d}", .{j.limits.max_input_tokens});
+    var qs = schema.Questions.init(gpa, body.questions, j.limits.max_questions) catch |err| return j.refusal(r, limit, err);
     defer qs.deinit(gpa);
-    const images = j.e.prepareImages(gpa, body.parsed.value, @min(clef.MAX_LENGTH, j.limits.max_input_tokens), progress) catch |err| return j.refusal(r, err);
+    const images = j.e.prepareImages(gpa, body.parsed.value, limit, progress) catch |err| return j.refusal(r, limit, err);
     defer {
         for (images) |im| gpa.free(im.pixels);
         gpa.free(images);
     }
     if (progress.boundary(progress.ctx)) return Verdict.refuse(.failed, "the client left");
     const truncate = if (body.get("truncate")) |v| v.bool else true;
-    const answer = j.e.predict(gpa, r.model_id.slice(), body.state, &qs, j.limits.max_input_tokens, truncate, images, progress) catch |err| return j.refusal(r, err);
+    const answer = j.e.predict(gpa, r.model_id.slice(), body.state, &qs, limit, truncate, images, progress) catch |err| return j.refusal(r, limit, err);
     progress.report(progress.ctx, .of("decide"), 1, 1);
     gpa.free(j.answer);
     j.answer = answer;

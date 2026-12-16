@@ -25,7 +25,6 @@ const free = dtrunk.free;
 const V = std.json.Value;
 const Allocator = std.mem.Allocator;
 
-pub const MAX_LENGTH = 16384;
 const system_prompt = "Read the complete state and schema. Decide every field jointly. Each answer must be exactly one of that field's allowed options.";
 const prefix = "<|im_start|>system\n" ++ system_prompt ++ "<|im_end|>\n<|im_start|>user\nSTATE:\n";
 const suffix = "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:";
@@ -34,6 +33,7 @@ const EncodedQuestion = struct { instruction: Span, options: []Span };
 const Encoded = struct {
     ids: []u32,
     questions: []EncodedQuestion,
+    truncated_tokens: usize,
     fn deinit(self: *Encoded, a: Allocator) void {
         a.free(self.ids);
         for (self.questions) |q| a.free(q.options);
@@ -93,8 +93,12 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, config: vision.Config, 
     defer a.free(state_ids);
     try config.checkText(state_ids);
     try config.checkText(schema.items);
-    if (!truncate and fixed + state_ids.len > max_length) return error.TooManyInputTokens;
-    try ids.appendSlice(a, state_ids[0..@min(state_ids.len, max_length - fixed)]);
+    const kept = @min(state_ids.len, max_length - fixed);
+    if (kept < state_ids.len) {
+        if (!truncate) return error.TooManyInputTokens;
+        kit.log.warn("[clef2] truncated state tokens kept={d} total={d} input limit={d}\n", .{ kept, state_ids.len, max_length });
+    }
+    try ids.appendSlice(a, state_ids[0..kept]);
     const offset = ids.items.len;
     for (questions.items) |*q| {
         q.instruction.start += offset;
@@ -111,7 +115,7 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, config: vision.Config, 
         for (owned_q) |q| a.free(q.options);
         a.free(owned_q);
     }
-    return .{ .ids = try ids.toOwnedSlice(a), .questions = owned_q };
+    return .{ .ids = try ids.toOwnedSlice(a), .questions = owned_q, .truncated_tokens = state_ids.len - kept };
 }
 
 // Keep temporary array handles for one head evaluation; the backbone's caches have already been released.
@@ -214,7 +218,12 @@ fn weight(weights: *const model.Weights, base: []const u8, suffix_: []const u8) 
 }
 
 fn checkWeight(weights: *const model.Weights, base: []const u8, suffix_: []const u8, shape: []const c_int) !void {
-    if (!std.mem.eql(c_int, mlx.getShape(try weight(weights, base, suffix_)), shape)) return error.ClefBadHeadWeight;
+    const w = try weight(weights, base, suffix_);
+    switch (mlx.mlx_array_dtype(w)) {
+        .bfloat16, .float32 => {},
+        else => return error.ClefBadHeadWeight,
+    }
+    if (!std.mem.eql(c_int, mlx.getShape(w), shape)) return error.ClefBadHeadWeight;
 }
 
 fn checkNorm(weights: *const model.Weights, base: []const u8, width: c_int) !void {
@@ -336,6 +345,22 @@ fn geluClosure(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload:
     return 0;
 }
 
+// The vocabulary check needs the logical width, even when MLX packs several values per word.
+fn vocabularyShape(weight_: kit.abi.quant.Weight, hidden: u32) ![2]c_int {
+    const w = A{ .ctx = weight_.w.ctx };
+    const shape = mlx.getShape(w);
+    if (shape.len != 2) return error.ClefVocabMismatch;
+    if (weight_.scales.ctx == null) {
+        if (weight_.biases.ctx != null or mlx.mlx_array_dtype(w) != .bfloat16) return error.ClefExpectedBfloat16;
+        return shape[0..2].*;
+    }
+    const scales = A{ .ctx = weight_.scales.ctx };
+    const biases = A{ .ctx = weight_.biases.ctx };
+    if (biases.ctx == null or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(scales) != .bfloat16 or
+        mlx.mlx_array_dtype(biases) != .bfloat16) return error.ClefUnsupportedVocabularyQuantization;
+    return config_mod.affineVocabShape(shape, mlx.getShape(scales), mlx.getShape(biases), hidden, weight_.bits, weight_.group_size);
+}
+
 pub const Engine = struct {
     allocator: Allocator,
     stream: S,
@@ -363,6 +388,7 @@ pub const Engine = struct {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, config_path, a, .limited(1 << 20));
         defer a.free(raw);
         try config_mod.checkDepth(a, raw);
+        try config_mod.validateConfig(a, raw);
         const resident = try config_mod.indexedBill(ctx.dir);
         const machine = if (ctx.machine) |m| m.* else kit.abi.media.Machine{};
         const limit = if (machine.gpu_working_set != 0) machine.gpu_working_set else machine.ram_total;
@@ -417,11 +443,9 @@ pub const Engine = struct {
         };
         t.s = s;
         loaded = true;
-        const head = try t.weight(.head);
-        if (head.scales.ctx != null or mlx.mlx_array_dtype(.{ .ctx = head.w.ctx }) != .bfloat16) return error.ClefExpectedBfloat16;
-        const embed = try t.weight(.embed);
-        if (embed.scales.ctx != null or mlx.mlx_array_dtype(.{ .ctx = embed.w.ctx }) != .bfloat16) return error.ClefExpectedBfloat16;
-        try self.config.validateIds(shell.vocab_size, mlx.getShape(.{ .ctx = embed.w.ctx }), mlx.getShape(.{ .ctx = head.w.ctx }), shell.hidden_size);
+        const head = try vocabularyShape(try t.weight(.head), shell.hidden_size);
+        const embed = try vocabularyShape(try t.weight(.embed), shell.hidden_size);
+        try self.config.validateIds(shell.vocab_size, &embed, &head, shell.hidden_size);
         const raw_gelu = mlx.mlx_closure_new_func_payload(&geluClosure, &self.stream, null);
         defer _ = mlx.mlx_closure_free(raw_gelu);
         self.gelu = .{};
@@ -468,13 +492,13 @@ pub const Engine = struct {
         return images;
     }
 
-    fn mediaTokens(self: *const Engine, a: Allocator, images: []const vision.ImageData) ![]u32 {
+    fn mediaTokens(self: *const Engine, a: Allocator, images: []const vision.ImageData, max_length: usize) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(a);
         const c = self.config;
         for (images) |im| {
             const n = @as(usize, im.grid_h) * im.grid_w / (@as(usize, vision.merge) * vision.merge);
-            if (n == 0 or n > MAX_LENGTH or out.items.len + n + 2 > MAX_LENGTH) return error.TooManyInputTokens;
+            if (n == 0 or out.items.len + n + 2 > max_length) return error.TooManyInputTokens;
             try out.append(a, c.vision_start_token_id);
             try out.appendNTimes(a, c.image_token_id, n);
             try out.append(a, c.vision_end_token_id);
@@ -538,6 +562,21 @@ pub const Engine = struct {
     fn lexical(self: *Engine, o: *Ops, ids: []const u32) !A {
         const index = try o.own(mlx.mlx_array_new_data(ids.ptr, &.{@intCast(ids.len)}, 1, .uint32));
         const head = try self.trunk.weight(.head);
+        if (head.scales.ctx != null) {
+            // Dequantize only the option tokens. The full LM head stays packed.
+            return o.own(try kit.blocks.embedding.gatherQuantizedRows(
+                o.s,
+                .{ .ctx = head.w.ctx },
+                .{ .ctx = head.scales.ctx },
+                .{ .ctx = head.biases.ctx },
+                index,
+                head.group_size,
+                head.bits,
+                .affine,
+                .{ .ctx = null },
+                .{ .value = .bfloat16, .has_value = true },
+            ));
+        }
         return o.own(try dtrunk.take(.{ .ctx = head.w.ctx }, index, 0, o.s));
     }
 
@@ -652,10 +691,10 @@ pub const Engine = struct {
         return probs.toOwnedSlice(a);
     }
 
-    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_input_tokens: usize, truncate: bool, images: []const vision.ImageData, progress: *const Progress) ![]u8 {
-        const media_ids = try self.mediaTokens(a, images);
+    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_length: usize, truncate: bool, images: []const vision.ImageData, progress: *const Progress) ![]u8 {
+        const media_ids = try self.mediaTokens(a, images, max_length);
         defer a.free(media_ids);
-        var enc = try encode(a, &self.tok, self.config, state, questions.qs, media_ids, @min(MAX_LENGTH, max_input_tokens), truncate);
+        var enc = try encode(a, &self.tok, self.config, state, questions.qs, media_ids, max_length, truncate);
         defer enc.deinit(a);
         const probs = try self.score(a, &enc, questions.qs, images, progress);
         defer {
@@ -668,7 +707,9 @@ pub const Engine = struct {
         try djson.wireString(a, &out, model_id);
         try out.appendSlice(a, ",\"answers\":");
         try appendAnswers(a, &out, questions.qs, probs);
-        try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}", .{enc.ids.len});
+        try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0", .{enc.ids.len});
+        if (enc.truncated_tokens != 0) try out.print(a, ",\"truncated_tokens\":{d}", .{enc.truncated_tokens});
+        try out.appendSlice(a, "}}");
         return out.toOwnedSlice(a);
     }
 };

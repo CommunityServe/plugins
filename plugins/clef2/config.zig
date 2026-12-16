@@ -5,6 +5,7 @@ const abi = kit.abi.media;
 const fixture = kit.sdk.fixture;
 const ple = kit.weights.pack_index;
 const bill = kit.bill.media;
+const json = kit.config.json;
 
 pub const plugin = kit.sdk.Plugin{ .name = "clef2", .kind = .media, .claims = &.{"clef2"} };
 pub const modality: abi.Modality = .decision;
@@ -14,9 +15,11 @@ pub fn claims(model_type: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Cla
     if (!std.mem.eql(u8, model_type.slice(), "qwen4_moe") or !dir.has("joint_head_config.json")) return .no;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const text = readText(arena.allocator(), dir) catch return .no;
-    const dtype = text.get("dtype") orelse return .no;
-    return if (dtype == .string and std.mem.eql(u8, dtype.string, "bfloat16")) .by_marker else .no;
+    const text = readText(arena.allocator(), dir) catch |err| {
+        kit.log.warn("[clef2] declining pack: {s}\n", .{@errorName(err)});
+        return .no;
+    };
+    return if (isString(text, "dtype", "bfloat16")) .by_marker else .no;
 }
 
 pub fn checkDepth(a: std.mem.Allocator, bytes: []const u8) !void {
@@ -32,14 +35,103 @@ fn readText(a: std.mem.Allocator, dir: *const abi.PackDir) !std.json.ObjectMap {
     const size = dir.fileBytes("config.json");
     if (size == 0 or size > 1 << 20) return error.InvalidConfig;
     const bytes = dir.readFile("config.json", try a.alloc(u8, @intCast(size)), &why) orelse return error.InvalidConfig;
+    return parseText(a, bytes);
+}
+
+fn isString(obj: json.Object, key: []const u8, value: []const u8) bool {
+    return std.mem.eql(u8, json.string(obj.get(key)) orelse return false, value);
+}
+
+fn affineBits(q: json.Object) !u32 {
+    if (!isString(q, "mode", "affine")) return error.ClefUnsupportedQuantMode;
+    if (json.int(q.get("group_size")) != 64) return error.ClefUnsupportedGroupSize;
+    const bits = json.int(q.get("bits")) orelse return error.ClefUnsupportedQuantBits;
+    if (bits != 4 and bits != 8) return error.ClefUnsupportedQuantBits;
+    return bits;
+}
+
+// MLX writes a second copy under quantization_config. Qwen4 reads the root
+// quantization block and resolves the bit widths of mixed affine layers by shape.
+fn validateAffine(q: json.Object, mirror: json.Object) !void {
+    if (try affineBits(q) != try affineBits(mirror) or q.count() != mirror.count()) return error.ClefConflictingQuantization;
+    var it = q.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "bits") or std.mem.eql(u8, key, "group_size") or std.mem.eql(u8, key, "mode")) continue;
+        const layer = json.object(entry.value_ptr.*) orelse return error.ClefUnsupportedQuantOverride;
+        const copy = json.object(mirror.get(key)) orelse return error.ClefConflictingQuantization;
+        if (layer.count() != 3 or copy.count() != 3 or try affineBits(layer) != try affineBits(copy)) return error.ClefConflictingQuantization;
+    }
+}
+
+// The ModelOpt adapter constructs one bank per routed projection from individual
+// experts. Keep other ModelOpt algorithms away from this path.
+fn validateModelOpt(q: json.Object, text: json.Object) !void {
+    if (!isString(q, "quant_method", "modelopt")) return error.ClefUnsupportedQuantMethod;
+    if (!isString(q, "quant_algo", "MIXED_PRECISION")) return error.ClefUnsupportedModelOptLayout;
+    const layers = json.object(q.get("quantized_layers")) orelse return error.ClefUnsupportedModelOptLayout;
+    const count = json.int(text.get("num_hidden_layers")) orelse return error.InvalidConfig;
+    if (count == 0 or layers.count() < count) return error.ClefUnsupportedModelOptLayout;
+    var buf: [128]u8 = undefined;
+    for (0..count) |i| {
+        const key = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.mlp.experts", .{i});
+        const spec = json.object(layers.get(key)) orelse return error.ClefMissingModelOptExperts;
+        if (!isString(spec, "quant_algo", "W4A16_NVFP4") or json.int(spec.get("group_size")) != 16)
+            return error.ClefUnsupportedModelOptExperts;
+    }
+    if (layers.count() == count) return;
+    const ids = text.get("ple_layer_ids") orelse return error.ClefUnsupportedModelOptLayout;
+    if (layers.count() - count != 1 or ids != .array or ids.array.items.len != 1) return error.ClefUnsupportedModelOptLayout;
+    const id = json.int(ids.array.items[0]) orelse return error.InvalidConfig;
+    if (id == 0 or id > count) return error.InvalidConfig;
+    const key = try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding", .{id - 1});
+    const spec = json.object(layers.get(key)) orelse return error.ClefUnsupportedModelOptLayout;
+    if (!isString(spec, "quant_algo", "FP8")) return error.ClefUnsupportedModelOptTable;
+}
+
+fn parseText(a: std.mem.Allocator, bytes: []const u8) !std.json.ObjectMap {
     const root = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     if (root != .object) return error.InvalidConfig;
     const text = root.object.get("text_config") orelse root;
     if (text != .object) return error.InvalidConfig;
-    for ([_][]const u8{ "quantization", "quantization_config", "expert_quant", "trunk_quant" }) |field| {
-        if (root.object.contains(field) or text.object.contains(field)) return error.UnsupportedQuantization;
+    for ([_][]const u8{ "expert_quant", "trunk_quant" }) |field| {
+        if (root.object.contains(field) or text.object.contains(field)) return error.ClefUnsupportedQuantization;
+    }
+    if (root.object.contains("text_config") and
+        (text.object.contains("quantization") or text.object.contains("quantization_config"))) return error.ClefNestedQuantization;
+    const qc = root.object.get("quantization_config");
+    if (root.object.get("quantization")) |v| {
+        const q = json.object(v) orelse return error.ClefUnsupportedQuantization;
+        try validateAffine(q, if (qc == null) q else json.object(qc) orelse return error.ClefConflictingQuantization);
+    } else if (qc != null) {
+        try validateModelOpt(json.object(qc) orelse return error.ClefUnsupportedQuantization, text.object);
     }
     return text.object;
+}
+
+pub fn validateConfig(a: std.mem.Allocator, bytes: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const text = try parseText(arena.allocator(), bytes);
+    if (!isString(text, "dtype", "bfloat16")) return error.ClefExpectedBfloat16;
+}
+
+pub fn affineVocabShape(words: []const c_int, scales: []const c_int, biases: []const c_int, hidden: u32, bits: u8, group_size: u32) ![2]c_int {
+    if ((bits != 4 and bits != 8) or group_size != 64) return error.ClefUnsupportedVocabularyQuantization;
+    if (words.len != 2 or scales.len != 2 or scales[0] != words[0] or !std.mem.eql(c_int, scales, biases) or
+        @as(i64, words[1]) * 32 != @as(i64, hidden) * bits or @as(i64, scales[1]) * group_size != hidden)
+        return error.ClefVocabMismatch;
+    return .{ words[0], std.math.cast(c_int, hidden) orelse return error.ClefVocabMismatch };
+}
+
+test "clef2: affine word and group shapes must describe the same vocabulary" {
+    const groups = &[_]c_int{ 248320, 32 };
+    const dense = [2]c_int{ 248320, 2048 };
+    try std.testing.expectEqual(dense, try affineVocabShape(&.{ 248320, 256 }, groups, groups, 2048, 4, 64));
+    try std.testing.expectEqual(dense, try affineVocabShape(&.{ 248320, 512 }, groups, groups, 2048, 8, 64));
+    try std.testing.expectError(error.ClefVocabMismatch, affineVocabShape(&.{ 248320, 256 }, groups, groups, 2048, 8, 64));
+    try std.testing.expectError(error.ClefVocabMismatch, affineVocabShape(&.{ 248319, 256 }, groups, groups, 2048, 4, 64));
+    try std.testing.expectError(error.ClefVocabMismatch, affineVocabShape(&.{ 248320, 256 }, groups, &.{ 248320, 16 }, 2048, 4, 64));
 }
 
 pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
@@ -136,7 +228,7 @@ fn mappedBytes(dir: *const abi.PackDir, file: []const u8, size: u64, owners: std
     return total;
 }
 
-test "clef2: the joint head marker only claims the BF16 Qwen4 MoE pack" {
+test "clef2: the joint head marker requires Qwen4 MoE with BF16 activations" {
     try std.testing.expectEqualStrings("clef2", plugin.name);
     var files = [_]fixture.File{
         .{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"dtype\":\"bfloat16\"}}" },
@@ -156,14 +248,14 @@ const ple_config = fixture.File{ .name = "config.json", .bytes =
     \\{"model_type":"qwen4_moe","num_experts":4,"num_hidden_layers":4,"ple_layer_ids":[2],"ple_embed_dim":2,"ngram_size":2,
     \\ "heads_per_ngram":1,"ngram_vocab_size_base":2,"make_ngram_vocab_size_divisible_by":2,"split_ngram_parts":1}
 };
-const key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+const table_key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
 
 test "clef2: the n-gram table is paged even in a mixed shard with resident weights" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var t = kit.sdk.tensors.Tensors.init(arena.allocator(), 1);
-    try t.fill(key, .{}, &.{ 2, 2 }, .BF16, 1);
+    try t.fill(table_key, .{}, &.{ 2, 2 }, .BF16, 1);
     try t.fill("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight", .{}, &.{ 2, 2 }, .BF16, 1);
     try t.fill("lm_head.weight", .{}, &.{ 1, 1 }, .BF16, 1);
     const scale = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
@@ -173,7 +265,7 @@ test "clef2: the n-gram table is paged even in a mixed shard with resident weigh
         ple_config,
         .{ .name = "joint_head.safetensors", .bytes = "head" },
         .{ .name = "shard.safetensors", .bytes = shard },
-        .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"lm_head.weight\":\"shard.safetensors\",\"" ++ key ++ "\":\"shard.safetensors\"}}" },
+        .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"lm_head.weight\":\"shard.safetensors\",\"" ++ table_key ++ "\":\"shard.safetensors\"}}" },
     };
     const mem: fixture.MemDir = .{ .files = &files };
     try std.testing.expectEqual(shard.len + 4 - 8, billLoad(&mem.packDir(), &.{}));
@@ -189,14 +281,14 @@ test "clef2: an indexed table in a subfolder only discounts its own payload" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var t = kit.sdk.tensors.Tensors.init(arena.allocator(), 1);
-    try t.fill(key, .{}, &.{ 2, 2 }, .BF16, 1);
+    try t.fill(table_key, .{}, &.{ 2, 2 }, .BF16, 1);
     const shard = try t.bytes();
     var files = [_]fixture.File{
         ple_config,
         .{ .name = "joint_head.safetensors", .bytes = "head" },
         .{ .name = "model.safetensors", .bytes = "backbone" },
         .{ .name = "tables/part0/a.safetensors", .bytes = shard },
-        .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"w\":\"model.safetensors\",\"" ++ key ++ "\":\"tables/part0/a.safetensors\"}}" },
+        .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"w\":\"model.safetensors\",\"" ++ table_key ++ "\":\"tables/part0/a.safetensors\"}}" },
     };
     const mem: fixture.MemDir = .{ .files = &files };
     try std.testing.expectEqual(12 + shard.len - 8, billLoad(&mem.packDir(), &.{}));
@@ -253,4 +345,90 @@ test "clef2: config depth is bounded before trunk serialization" {
     } };
     try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), &mem.packDir()));
     try std.testing.expectError(error.ClefConfigTooDeep, checkDepth(a.allocator(), raw));
+}
+
+test "clef2: MLX affine packs include per-weight gate overrides and a copy of the quant block" {
+    const quant =
+        \\{"bits":4,"group_size":64,"mode":"affine",
+        \\ "language_model.model.layers.1.mlp.gate":{"bits":8,"group_size":64,"mode":"affine"}}
+    ;
+    var files = [_]fixture.File{
+        .{ .name = "config.json", .bytes = "{\"text_config\":{\"dtype\":\"bfloat16\"},\"quantization\":" ++ quant ++ ",\"quantization_config\":" ++ quant ++ "}" },
+        .{ .name = "joint_head_config.json", .bytes = "{}" },
+    };
+    const mem: fixture.MemDir = .{ .files = &files };
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), &mem.packDir()));
+    for ([_][]const u8{
+        \\"quantization":{"mode":"affine","bits":8,"group_size":16}
+        ,
+        \\"quantization":{"mode":"other","bits":4,"group_size":64}
+        ,
+        \\"quantization":{"mode":"affine","bits":4,"group_size":64,"lm_head":{"mode":"other","bits":4,"group_size":64}}
+        ,
+        \\"quantization_config":{"quant_method":"awq"}
+        ,
+        \\"expert_quant":{"format":"exl3"}
+        ,
+        \\"trunk_quant":{"format":"exl3"}
+        ,
+    }) |bad| {
+        var buf: [512]u8 = undefined;
+        files[0].bytes = try std.fmt.bufPrint(&buf, "{{\"dtype\":\"bfloat16\",{s}}}", .{bad});
+        try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), &mem.packDir()));
+    }
+}
+
+test "clef2: mapped affine n-gram rows exclude weights, scales and biases but keep the resident head" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const base = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0";
+    var t = kit.sdk.tensors.Tensors.init(arena.allocator(), 1);
+    try t.words(base ++ ".weight", .{}, &.{ 2, 8 });
+    try t.fill(base ++ ".scales", .{}, &.{ 2, 1 }, .BF16, 1);
+    try t.fill(base ++ ".biases", .{}, &.{ 2, 1 }, .BF16, 0);
+    try t.words("language_model.lm_head.weight", .{}, &.{ 2, 8 });
+    const shard = try t.bytes();
+    const mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes =
+        \\{"quantization":{"mode":"affine","bits":4,"group_size":64},
+        \\ "text_config":{"dtype":"bfloat16","num_hidden_layers":40,"ple_layer_ids":[2]}}
+        },
+        .{ .name = "joint_head.safetensors", .bytes = "head" },
+        .{ .name = "a.safetensors", .bytes = shard },
+        .{ .name = "model.safetensors.index.json", .bytes = "{\"weight_map\":{\"" ++ base ++ ".weight\":\"a.safetensors\",\"" ++ base ++ ".scales\":\"a.safetensors\",\"" ++ base ++ ".biases\":\"a.safetensors\",\"language_model.lm_head.weight\":\"a.safetensors\"}}" },
+    } };
+    try std.testing.expectEqual(shard.len + 4 - 72, try indexedBill(&mem.packDir()));
+}
+
+test "clef2: ModelOpt mixed precision requires NVFP4 routed experts and supports the FP8 table" {
+    const prefix =
+        \\{"text_config":{"dtype":"bfloat16","num_hidden_layers":1,"ple_layer_ids":[1]},
+        \\ "quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{
+        \\ "model.language_model.layers.0.ple.ple_embedding.ngram_embedding":{"quant_algo":"FP8"},
+        \\ "model.language_model.layers.0.mlp.experts":{"quant_algo":
+    ;
+    var files = [_]fixture.File{
+        .{ .name = "config.json", .bytes = prefix ++ "\"W4A16_NVFP4\",\"group_size\":16}}}}" },
+        .{ .name = "joint_head_config.json", .bytes = "{}" },
+    };
+    const mem: fixture.MemDir = .{ .files = &files };
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), &mem.packDir()));
+    files[0].bytes = prefix ++ "\"FP8\"}}}}";
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), &mem.packDir()));
+    files[0].bytes = prefix ++ "\"W4A16_NVFP4\",\"group_size\":32}}}}";
+    try std.testing.expectEqual(abi.Claim.no, claims(.of("qwen4_moe"), &mem.packDir()));
+}
+
+test "clef2: load refuses ambiguous or foreign quantization by name" {
+    try std.testing.expectError(error.ClefNestedQuantization, validateConfig(std.testing.allocator,
+        \\{"text_config":{"dtype":"bfloat16","quantization":{"mode":"affine","bits":8,"group_size":64}}}
+    ));
+    try std.testing.expectError(error.ClefConflictingQuantization, validateConfig(std.testing.allocator,
+        \\{"dtype":"bfloat16","quantization":{"mode":"affine","bits":4,"group_size":64},
+        \\ "quantization_config":{"mode":"affine","bits":8,"group_size":64}}
+    ));
+    try std.testing.expectError(error.ClefUnsupportedQuantMethod, validateConfig(std.testing.allocator,
+        \\{"dtype":"bfloat16","quantization_config":{"quant_method":"awq"}}
+    ));
 }

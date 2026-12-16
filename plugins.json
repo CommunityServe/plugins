@@ -20,12 +20,15 @@
       "name": "clef2",
       "title": "Cloudflare Clef-2",
       "kind": "media",
-      "version": "0.1.0",
+      "version": "0.3.0",
       "summary": "Joint decisions over text and images on the registered Qwen4 MoE trunk.",
       "models": [
-        "Cloudflare/clef-2 (original BF16 release)"
+        "Cloudflare/clef-2",
+        "mlx-community/clef-2-4bit",
+        "mlx-community/clef-2-8bit",
+        "Xylolabs/clef-2-NVFP4"
       ],
-      "requires_mlx_serve": "Qwen4 outside trunk hook (see README)",
+      "requires_mlx_serve": "Qwen4 trunk hook (#1803). NVFP4 also needs #1820 and the ModelOpt stacked dense expert fix (see README).",
       "fixture": "kit",
       "homepage": "https://huggingface.co/Cloudflare/clef-2"
     },

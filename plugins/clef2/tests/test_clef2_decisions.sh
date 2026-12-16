@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-model = 'Cloudflare/clef-2'
+model = os.getenv('CLEF_TEST_MODEL', 'Cloudflare/clef-2')
 fixtures = Path('fixtures/clef')
 headers = {'Content-Type': 'application/json'}
 if os.getenv('CLEF_API_KEY'):
@@ -61,6 +61,8 @@ def compare(actual, expected):
 
 entry = next((i for i in request('models')['data'] if i['id'] == model), None)
 if entry is None:
+    if os.getenv('CLEF_TEST_MODEL'):
+        sys.exit(f'{model} is not registered')
     print('SKIP', model, 'is not registered')
     sys.exit(0)
 assert 'decisions' in entry['capabilities'] and 'chat' not in entry['capabilities']
