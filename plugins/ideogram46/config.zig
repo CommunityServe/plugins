@@ -73,3 +73,27 @@ pub fn billLoad() callconv(.c) u64 {
 pub fn billRequest() callconv(.c) u64 {
     return GEN_TRANSIENT_BYTES;
 }
+
+test "claims by model type and refuses other families" {
+    try std.testing.expectEqual(abi.Claim.by_type, claims(abi.Str.of("ideogram46"), undefined));
+    try std.testing.expectEqual(abi.Claim.no, claims(abi.Str.of("qwen_image21"), undefined));
+}
+
+test "caps are text-to-image only with the 2048 px cap" {
+    var out: abi.MediaCaps = undefined;
+    caps(undefined, &out);
+    try std.testing.expect(!out.img2img and !out.edit and !out.edit_raw_bytes);
+    try std.testing.expect(!out.guidance);
+    try std.testing.expectEqual(@as(u32, 2048), out.max_dim);
+    try std.testing.expectEqual(@as(u32, 0), out.edit_ref_cap);
+}
+
+test "bills bound the measured load and scale with resolution" {
+    try std.testing.expect(billLoad() >= 40 << 30);
+    try std.testing.expectEqual(genTransientBytes(1024, 1024), billRequest());
+    try std.testing.expect(genTransientBytes(512, 512) < genTransientBytes(1024, 1024));
+}
+
+test "tokenizer and caption helpers" {
+    _ = @import("tokenizer.zig");
+}

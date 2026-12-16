@@ -8,7 +8,8 @@
     "Ideogram-4.6-dev-fp8 (model_index Ideogram46Pipeline, model_type ideogram46)"
   ],
   "requires_mlx_serve": ">=26.12.3",
-  "fixture": "kit",
+  "fixture": "none",
+  "fixture_reason": "Compile-time full geometry (34-layer 4608 DiT, 36-layer Qwen3-VL, Flux2 VAE) cannot load the kit's tiny synthetic fixture; exercised against the real Ideogram-4.6-dev-fp8 pack.",
   "maintainers": [
     "steven"
   ],

@@ -341,3 +341,37 @@ pub fn buildCaption(a: std.mem.Allocator, prompt: []const u8) ![]u8 {
 pub fn wrapChat(a: std.mem.Allocator, caption: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "<|im_start|>user\n{s}<|im_end|>\n<|im_start|>assistant\n", .{caption});
 }
+
+const tiny_tokenizer_json =
+    \\{"model":{"vocab":{"Ġ":0,"h":1,"i":2,"hi":3,"!":4,"Ġ!":5,"'":6,"s":7,"'s":8,"t":9,"a":10,"b":11},"merges":[["h","i"],["Ġ","!"],["'","s"]]},"added_tokens":[{"content":"<|im_end|>","id":99}]}
+;
+
+test "byte-level BPE, pretokenizer splits and added special tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tok = try Tokenizer.load(a, tiny_tokenizer_json);
+    const cases = [_]struct { text: []const u8, want: []const u32 }{
+        .{ .text = " hi", .want = &.{ 0, 3 } },
+        .{ .text = "it's", .want = &.{ 2, 9, 8 } },
+        .{ .text = " !", .want = &.{5} },
+        .{ .text = "a<|im_end|>b", .want = &.{ 10, 99, 11 } },
+    };
+    for (cases) |c| {
+        const got = try tok.encode(c.text);
+        try std.testing.expectEqualSlices(u32, c.want, got);
+    }
+}
+
+test "caption JSON escaping matches Python json.dumps (ensure_ascii, default separators)" {
+    const a = std.testing.allocator;
+    const cap = try buildCaption(a, "he said \"hi\"\n\tcafé");
+    defer a.free(cap);
+    const want_head = "{\"high_level_description\": \"he said \\\"hi\\\"\\n\\tcaf\\u00e9\", \"style_description\": {\"aesthetics\": \"clean, high quality\", \"lighting\": \"soft natural light\", \"photo\": \"natural photographic style\", \"medium\": \"photograph\", \"color_palette\": [\"#C8642C\", \"#3B3026\"]}, \"compositional_deconstruction\": {\"background\": \"Simple, uncluttered background consistent with the subject.\", \"elements\": [{\"type\": \"obj\", \"bbox\": [100, 100, 900, 900], \"desc\": ";
+    try std.testing.expect(std.mem.startsWith(u8, cap, want_head));
+    try std.testing.expect(std.mem.endsWith(u8, cap, "\"}]}}"));
+    const chat = try wrapChat(a, cap);
+    defer a.free(chat);
+    try std.testing.expect(std.mem.startsWith(u8, chat, "<|im_start|>user\n"));
+    try std.testing.expect(std.mem.endsWith(u8, chat, "<|im_end|>\n<|im_start|>assistant\n"));
+}

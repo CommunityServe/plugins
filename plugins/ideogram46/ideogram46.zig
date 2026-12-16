@@ -310,16 +310,12 @@ pub fn shapeOf(x: A, out: *[8]c_int) usize {
 // ── weights ──
 
 pub const Weights = struct {
-    maps: [8]c.mlx_map_string_to_array = undefined,
-    nmaps: usize = 0,
+    files: [8]kit.weights.load.Weights = undefined,
+    nfiles: usize = 0,
+    /// Borrowed handles into the per-file maps (the maps own them).
     pub fn get(self: *const Weights, key: []const u8) ?A {
-        const buf = std.heap.c_allocator.alloc(u8, key.len + 1) catch return null;
-        defer std.heap.c_allocator.free(buf);
-        @memcpy(buf[0..key.len], key);
-        buf[key.len] = 0;
-        var o = c.mlx_array_new();
-        for (self.maps[0..self.nmaps]) |m| {
-            if (c.mlx_map_string_to_array_get(&o, m, buf.ptr) == 0) return o;
+        for (self.files[0..self.nfiles]) |*f| {
+            if (f.get(key)) |a| return A{ .ctx = a.ctx };
         }
         return null;
     }
@@ -327,39 +323,40 @@ pub const Weights = struct {
         return self.get(key) orelse error.MissingWeight;
     }
     pub fn deinit(self: *Weights) void {
-        for (self.maps[0..self.nmaps]) |m| _ = c.mlx_map_string_to_array_free(m);
+        for (self.files[0..self.nfiles]) |*f| f.deinit();
+        self.nfiles = 0;
     }
 };
 
 pub fn loadSafetensors(dir: []const u8, sub: []const u8, cpu: S) !Weights {
+    _ = cpu;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.heap.c_allocator;
     var w = Weights{};
-    var meta = c.mlx_map_string_to_string_new();
-    defer _ = c.mlx_map_string_to_string_free(meta);
     var buf: [512]u8 = undefined;
-    // One map per safetensors file; Weights.get probes each. No merge needed.
+    // One kit weight map per safetensors file; Weights.get probes each.
     const comps = [_][]const u8{ sub, "text_encoder", "vae" };
+    const stems = [_][]const u8{ "diffusion_pytorch_model", "model" };
     for (comps) |comp| {
-        var i: u32 = 1;
-        while (i <= 2) : (i += 1) {
-            @memset(&buf, 0);
-            const p2 = try std.fmt.bufPrint(&buf, "{s}/{s}/diffusion_pytorch_model-0000{d}-of-00002.safetensors", .{ dir, comp, i });
-            var m = c.mlx_map_string_to_array_new();
-            if (c.mlx_load_safetensors(&m, &meta, p2.ptr, cpu) == 0) { w.maps[w.nmaps] = m; w.nmaps += 1; }
-            @memset(&buf, 0);
-            const p3 = try std.fmt.bufPrint(&buf, "{s}/{s}/model-0000{d}-of-00002.safetensors", .{ dir, comp, i });
-            var m3 = c.mlx_map_string_to_array_new();
-            if (c.mlx_load_safetensors(&m3, &meta, p3.ptr, cpu) == 0) { w.maps[w.nmaps] = m3; w.nmaps += 1; }
+        for (stems) |stem| {
+            var i: u32 = 1;
+            while (i <= 2) : (i += 1) {
+                const path = try std.fmt.bufPrint(&buf, "{s}/{s}/{s}-0000{d}-of-00002.safetensors", .{ dir, comp, stem, i });
+                std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+                if (w.nfiles >= w.files.len) break;
+                const kw = kit.weights.load.loadWeightsSingleFile(gpa, path) catch continue;
+                w.files[w.nfiles] = kw;
+                w.nfiles += 1;
+            }
+            const single = try std.fmt.bufPrint(&buf, "{s}/{s}/{s}.safetensors", .{ dir, comp, stem });
+            std.Io.Dir.cwd().access(io, single, .{}) catch continue;
+            if (w.nfiles >= w.files.len) break;
+            const kw = kit.weights.load.loadWeightsSingleFile(gpa, single) catch continue;
+            w.files[w.nfiles] = kw;
+            w.nfiles += 1;
         }
-        @memset(&buf, 0);
-        const ps = try std.fmt.bufPrint(&buf, "{s}/{s}/diffusion_pytorch_model.safetensors", .{ dir, comp });
-        var ms = c.mlx_map_string_to_array_new();
-        if (c.mlx_load_safetensors(&ms, &meta, ps.ptr, cpu) == 0) { w.maps[w.nmaps] = ms; w.nmaps += 1; }
-        @memset(&buf, 0);
-        const pm = try std.fmt.bufPrint(&buf, "{s}/{s}/model.safetensors", .{ dir, comp });
-        var mm = c.mlx_map_string_to_array_new();
-        if (c.mlx_load_safetensors(&mm, &meta, pm.ptr, cpu) == 0) { w.maps[w.nmaps] = mm; w.nmaps += 1; }
     }
-    if (w.nmaps == 0) return error.NoShards;
+    if (w.nfiles == 0) return error.NoShards;
     return w;
 }
 
@@ -389,16 +386,14 @@ fn bf16Bits(f: f32) u16 {
     return @intCast(r >> 16);
 }
 
-pub fn dequantFp8(w: *const Weights, key: []const u8, s: S) !A {
+const Deq = struct { a: A, owned: bool };
+
+fn dequantFp8(w: *const Weights, key: []const u8, s: S) !Deq {
     _ = s;
     const v = try w.need(key);
     const sk = try std.fmt.allocPrint(std.heap.c_allocator, "{s}_scale", .{key});
     defer std.heap.c_allocator.free(sk);
-    const scale_opt = w.get(sk);
-    if (scale_opt == null) return v;
-    const scale = scale_opt.?;
-    defer free(v);
-    defer free(scale);
+    const scale = w.get(sk) orelse return .{ .a = v, .owned = false };
     _ = c.mlx_array_eval(v);
     _ = c.mlx_array_eval(scale);
     const nd = c.mlx_array_ndim(v);
@@ -439,18 +434,18 @@ pub fn dequantFp8(w: *const Weights, key: []const u8, s: S) !A {
     }
     const res = c.mlx_array_new_data(out.ptr, &dims, @intCast(nd), DT_BF16);
     std.heap.c_allocator.free(out);
-    return res;
+    return .{ .a = res, .owned = true };
 }
 
 /// Dequantize an fp8 linear weight and materialize it transposed to (in, out)
 /// once at load time, so forward passes need no per-call weight transpose.
 pub fn dequantT(w: *const Weights, key: []const u8, s: S) !A {
-    const a = try dequantFp8(w, key, s);
+    const dq = try dequantFp8(w, key, s);
     var o = c.mlx_array_new();
     const ax = [_]c_int{ 1, 0 };
-    try chk(c.mlx_transpose_axes(&o, a, &ax, 2, s));
+    try chk(c.mlx_transpose_axes(&o, dq.a, &ax, 2, s));
     _ = c.mlx_array_eval(o);
-    tmpFree(a);
+    if (dq.owned) tmpFree(dq.a);
     return o;
 }
 

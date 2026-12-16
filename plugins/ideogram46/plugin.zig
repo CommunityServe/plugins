@@ -99,6 +99,10 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
     gpa.free(e.png_bytes);
+    e.w.deinit();
+    gpa.destroy(e.w);
+    gpa.free(e.dit.blocks);
+    gpa.free(e.te.layers);
     gpa.destroy(e);
 }
 
