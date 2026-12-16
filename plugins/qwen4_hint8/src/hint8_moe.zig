@@ -1785,6 +1785,333 @@ fn prewarmHint4lUnpack(s: Stream) !void {
     }
 }
 
+var g_moe_topk_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
+
+fn prewarmCustomTopKPrefill(c: *const cfg_mod.Config, s: Stream, topk: c_int) !void {
+    if (c.num_experts == 0 or c.num_experts > 256) return;
+    if (c.hidden_size == 0 or @rem(c.hidden_size, 256) != 0) return;
+    if (c.moe_intermediate_size == 0 or @rem(c.moe_intermediate_size, 256) != 0) return;
+    if (topk < 1 or topk > 16 or @as(usize, @intCast(topk)) > c.num_experts) return;
+
+    const bm_tile = hint8PrefillBm();
+    const e_full: c_int = @intCast(c.num_experts);
+    const e_dummy: c_int = @min(e_full, 2);
+    const k_dim: c_int = @intCast(c.hidden_size);
+    const inter: c_int = @intCast(c.moe_intermediate_size);
+    const kg: c_int = @divExact(k_dim, 256);
+    const ig: c_int = @divExact(inter, 256);
+
+    const m_small: c_int = 8;
+    const pairs_small: c_int = m_small * topk;
+    const pairs_large: c_int = 8200; // > 8192 so MODE 8/9/10 parallel route sort PSO is compiled for `topk`
+
+    var inds_large = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_large);
+    try mlx.check(mlx.mlx_zeros(&inds_large, &[_]c_int{pairs_large}, 1, .uint32, s));
+    var rt_large = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_large, pairs_large, e_full, topk, bm_tile, s);
+    defer rt_large.deinit();
+
+    var inds_small = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_small);
+    try mlx.check(mlx.mlx_zeros(&inds_small, &[_]c_int{pairs_small}, 1, .uint32, s));
+    var rt_small = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_small, pairs_small, e_full, topk, bm_tile, s);
+    defer rt_small.deinit();
+
+    var xq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xq);
+    try mlx.check(mlx.mlx_zeros(&xq, &[_]c_int{ m_small, k_dim }, 2, .int8, s));
+    var xs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_zeros(&xs, &[_]c_int{ kg, m_small }, 2, .float32, s));
+    var w_gu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_gu);
+    try mlx.check(mlx.mlx_zeros(&w_gu, &[_]c_int{ e_dummy, 2 * inter, k_dim }, 3, .int8, s));
+    var ws_gu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_gu);
+    try mlx.check(mlx.mlx_zeros(&ws_gu, &[_]c_int{ e_dummy, 2 * inter, kg }, 3, .float32, s));
+    var w_dn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_dn);
+    try mlx.check(mlx.mlx_zeros(&w_dn, &[_]c_int{ e_dummy, k_dim, inter }, 3, .int8, s));
+    var ws_dn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_dn);
+    try mlx.check(mlx.mlx_zeros(&ws_dn, &[_]c_int{ e_dummy, k_dim, ig }, 3, .float32, s));
+    var scores = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scores);
+    try mlx.check(mlx.mlx_zeros(&scores, &[_]c_int{ m_small, topk }, 2, .bfloat16, s));
+    var sh_down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sh_down);
+    try mlx.check(mlx.mlx_zeros(&sh_down, &[_]c_int{ m_small, k_dim }, 2, .bfloat16, s));
+    var gate_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_1d);
+    try mlx.check(mlx.mlx_zeros(&gate_1d, &[_]c_int{m_small}, 1, .bfloat16, s));
+
+    var q_act = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256Bm(
+        xq,
+        w_gu,
+        xs,
+        ws_gu,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.rmap,
+        pairs_small,
+        rt_small.max_tiles,
+        inter,
+        k_dim,
+        true,
+        bm_tile,
+        s,
+    );
+    defer q_act.deinit();
+
+    // Small-M (BM_S2=32) Stage-2 scatter PSOs for custom `topk`.
+    const y_s2_sm = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(
+        q_act.q,
+        w_dn,
+        q_act.s,
+        ws_dn,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.order,
+        scores,
+        pairs_small,
+        rt_small.max_tiles,
+        k_dim,
+        inter,
+        m_small,
+        topk,
+        .float32,
+        bm_tile,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(y_s2_sm);
+
+    const y_s2_sm_sh = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(
+        q_act.q,
+        w_dn,
+        q_act.s,
+        ws_dn,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.order,
+        scores,
+        sh_down,
+        gate_1d,
+        pairs_small,
+        rt_small.max_tiles,
+        k_dim,
+        inter,
+        m_small,
+        topk,
+        .bfloat16,
+        bm_tile,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(y_s2_sm_sh);
+
+    var det5_sm: tnx.hint8_moe_fused.Det5Deferred = .{};
+    defer det5_sm.deinit();
+    if (tnx.hint8_moe_fused.isDet5Active()) {
+        det5_sm = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(
+            q_act.q,
+            w_dn,
+            q_act.s,
+            ws_dn,
+            rt_small.tiles,
+            rt_small.count,
+            rt_small.order,
+            scores,
+            pairs_small,
+            rt_small.max_tiles,
+            k_dim,
+            inter,
+            m_small,
+            topk,
+            bm_tile,
+            s,
+        );
+    }
+
+    // Large-M (BM_S2=64) Stage-2 scatter PSOs for custom `topk` (triggered when pairs >= TNX_MOE_S2_BM_MIN_PAIRS).
+    const min_pairs_bm64: c_int = blk_mp: {
+        if (std.c.getenv("TNX_MOE_S2_BM_MIN_PAIRS")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseInt(c_int, sp, 10)) |v| {
+                if (v > 0) break :blk_mp v;
+            } else |_| {}
+        }
+        break :blk_mp 32768;
+    };
+    var y_s2_lg: Array = .{ .ctx = null };
+    defer cmm.freeArr(&y_s2_lg);
+    var y_s2_lg_sh: Array = .{ .ctx = null };
+    defer cmm.freeArr(&y_s2_lg_sh);
+    var det5_lg: tnx.hint8_moe_fused.Det5Deferred = .{};
+    defer det5_lg.deinit();
+    if (min_pairs_bm64 > pairs_small and min_pairs_bm64 <= 65536) {
+        const m_lg: c_int = @divTrunc(min_pairs_bm64 + topk - 1, topk);
+        const pairs_lg: c_int = m_lg * topk;
+        var inds_bm64 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inds_bm64);
+        try mlx.check(mlx.mlx_zeros(&inds_bm64, &[_]c_int{pairs_lg}, 1, .uint32, s));
+        var rt_bm64 = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_bm64, pairs_lg, e_full, topk, bm_tile, s);
+        defer rt_bm64.deinit();
+        var qa_q_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qa_q_lg);
+        try mlx.check(mlx.mlx_zeros(&qa_q_lg, &[_]c_int{ pairs_lg, inter }, 2, .int8, s));
+        var qa_s_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qa_s_lg);
+        try mlx.check(mlx.mlx_zeros(&qa_s_lg, &[_]c_int{ ig, pairs_lg }, 2, .float32, s));
+        var sc_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_lg);
+        try mlx.check(mlx.mlx_zeros(&sc_lg, &[_]c_int{ m_lg, topk }, 2, .bfloat16, s));
+        var sh_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sh_lg);
+        try mlx.check(mlx.mlx_zeros(&sh_lg, &[_]c_int{ m_lg, k_dim }, 2, .bfloat16, s));
+        var g_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g_lg);
+        try mlx.check(mlx.mlx_zeros(&g_lg, &[_]c_int{m_lg}, 1, .bfloat16, s));
+
+        y_s2_lg = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(
+            qa_q_lg,
+            w_dn,
+            qa_s_lg,
+            ws_dn,
+            rt_bm64.tiles,
+            rt_bm64.count,
+            rt_bm64.order,
+            sc_lg,
+            pairs_lg,
+            rt_bm64.max_tiles,
+            k_dim,
+            inter,
+            m_lg,
+            topk,
+            .float32,
+            bm_tile,
+            s,
+        );
+        y_s2_lg_sh = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(
+            qa_q_lg,
+            w_dn,
+            qa_s_lg,
+            ws_dn,
+            rt_bm64.tiles,
+            rt_bm64.count,
+            rt_bm64.order,
+            sc_lg,
+            sh_lg,
+            g_lg,
+            pairs_lg,
+            rt_bm64.max_tiles,
+            k_dim,
+            inter,
+            m_lg,
+            topk,
+            .bfloat16,
+            bm_tile,
+            s,
+        );
+        if (tnx.hint8_moe_fused.isDet5Active()) {
+            det5_lg = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(
+                qa_q_lg,
+                w_dn,
+                qa_s_lg,
+                ws_dn,
+                rt_bm64.tiles,
+                rt_bm64.count,
+                rt_bm64.order,
+                sc_lg,
+                pairs_lg,
+                rt_bm64.max_tiles,
+                k_dim,
+                inter,
+                m_lg,
+                topk,
+                bm_tile,
+                s,
+            );
+        }
+    }
+
+    // Fused INT8 prefill router PSOs for custom `topk` (both regular and split-N variants).
+    var r_nosplit: ?tnx.hint8_moe_fused.RouterTopKGateOut = null;
+    defer if (r_nosplit) |*ro| ro.deinit();
+    var r_split: ?tnx.hint8_moe_fused.RouterTopKGateOut = null;
+    defer if (r_split) |*ro| ro.deinit();
+    if (moeRouterI8Enabled()) {
+        const m_r: c_int = 32;
+        var xq_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xq_r);
+        try mlx.check(mlx.mlx_zeros(&xq_r, &[_]c_int{ m_r, k_dim }, 2, .int8, s));
+        var xs_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xs_r);
+        try mlx.check(mlx.mlx_zeros(&xs_r, &[_]c_int{ kg, m_r }, 2, .float32, s));
+        var wr_q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wr_q);
+        try mlx.check(mlx.mlx_zeros(&wr_q, &[_]c_int{ e_full, k_dim }, 2, .int8, s));
+        var wr_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wr_s);
+        try mlx.check(mlx.mlx_zeros(&wr_s, &[_]c_int{ kg, e_full }, 2, .float32, s));
+        var wsg_rot = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsg_rot);
+        try mlx.check(mlx.mlx_zeros(&wsg_rot, &[_]c_int{k_dim}, 1, .float32, s));
+
+        r_nosplit = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(xq_r, xs_r, wr_q, wr_s, wsg_rot, topk, .bfloat16, false, s);
+        r_split = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(xq_r, xs_r, wr_q, wr_s, wsg_rot, topk, .bfloat16, true, s);
+    }
+
+    var evals: [12]Array = undefined;
+    var n_eval: usize = 0;
+    evals[n_eval] = rt_large.order;
+    n_eval += 1;
+    evals[n_eval] = y_s2_sm;
+    n_eval += 1;
+    evals[n_eval] = y_s2_sm_sh;
+    n_eval += 1;
+    if (det5_sm.y_acc.ctx != null) {
+        evals[n_eval] = det5_sm.y_acc;
+        n_eval += 1;
+    }
+    if (y_s2_lg.ctx != null) {
+        evals[n_eval] = y_s2_lg;
+        n_eval += 1;
+    }
+    if (y_s2_lg_sh.ctx != null) {
+        evals[n_eval] = y_s2_lg_sh;
+        n_eval += 1;
+    }
+    if (det5_lg.y_acc.ctx != null) {
+        evals[n_eval] = det5_lg.y_acc;
+        n_eval += 1;
+    }
+    if (r_nosplit) |ro| {
+        evals[n_eval] = ro.scores;
+        n_eval += 1;
+    }
+    if (r_split) |ro| {
+        evals[n_eval] = ro.scores;
+        n_eval += 1;
+    }
+    const ev = mlx.mlx_vector_array_new_data(&evals, n_eval);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+    log.info("[qwen4_hint8] prewarmed custom-topK MoE prefill PSOs (topk={d}, bm={d}, det5={})\n", .{ topk, bm_tile, tnx.hint8_moe_fused.isDet5Active() });
+}
+
+/// Config-aware prefill MoE prewarm: runs standard `prewarmIfEnabled(s)` plus custom-`topk`
+/// prefill PSO prewarm whenever `effectiveTopK(c) != 8` (e.g. `MLX_SERVE_QWEN4_FAST_TOPK=7`),
+/// avoiding cold Request #1 Metal shader compiles for opt-in fast-math Top-K pruning.
+pub fn prewarmIfEnabledForConfig(c: *const cfg_mod.Config, s: Stream) void {
+    prewarmIfEnabled(s);
+    if (!prefillPrewarmEnabled() or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable()) return;
+    const topk = effectiveTopK(c);
+    if (topk == 8) return;
+    if (g_moe_topk_prefill_prewarmed.swap(true, .acq_rel)) return;
+    prewarmCustomTopKPrefill(c, s, topk) catch |e| {
+        log.warn("[qwen4_hint8] custom-topK MoE prefill prewarm failed (topk={d}): {s}\n", .{ topk, @errorName(e) });
+    };
+}
+
 /// Prewarm MoE prefill PSOs (route sort `MODE 8/9/10`, Stage-1 `MODE 20` + `MODE 25/26` if split,
 /// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, shared `gemmI8Block`, and HINT4 `unpackHint4lMoeToI8`
 /// for `K=2048` and `K=512` when `h4lI8CacheMode() != .eager`) when `MLX_SERVE_QWEN4_PREWARM_PREFILL=1`.

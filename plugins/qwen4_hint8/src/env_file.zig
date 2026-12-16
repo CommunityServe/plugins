@@ -5,9 +5,11 @@ const kit = @import("mlx_serve");
 const log = kit.log;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn remove(path: [*:0]const u8) c_int;
 
 const embedded_hint4l_env = @embedFile("../qwen4_hint4l.env");
+const embedded_hint4l_fast_env = @embedFile("../qwen4_hint4l_fast.env");
 const embedded_hint8_env = @embedFile("../qwen4_hint8.env");
 
 var g_loaded: std.atomic.Value(bool) = .init(false);
@@ -82,14 +84,97 @@ fn applyContent(content: []const u8, force_prefix: ?[]const u8) ApplyStats {
     return stats;
 }
 
-fn loadFromPath(path_z: [*:0]const u8, buf: []u8) ?ApplyStats {
+/// Recognizes `# @include <filename>` directives inside overlay `.env` files.
+/// Rejects empty targets and path separators / `..` so includes resolve strictly to sibling preset names.
+pub fn parseIncludeLine(line_raw: []const u8) ?[]const u8 {
+    const line = trimWs(line_raw);
+    if (line.len == 0 or line[0] != '#') return null;
+    const after_hash = trimWs(line[1..]);
+    if (!std.mem.startsWith(u8, after_hash, "@include")) return null;
+    const rest = after_hash["@include".len..];
+    if (rest.len == 0 or (rest[0] != ' ' and rest[0] != '\t')) return null;
+    const target = trimWs(rest);
+    if (target.len == 0 or target.len >= 256) return null;
+    if (std.mem.indexOfScalar(u8, target, '/') != null or
+        std.mem.indexOfScalar(u8, target, '\\') != null or
+        std.mem.indexOf(u8, target, "..") != null)
+    {
+        return null;
+    }
+    return target;
+}
+
+/// Returns true iff `MLX_SERVE_QWEN4_PROFILE` requests the opt-in HINT4L fast-math overlay.
+pub fn profileIsHint4lFast(raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return false;
+    const s = trimWs(raw);
+    return std.ascii.eqlIgnoreCase(s, "hint4l_fast") or
+        std.ascii.eqlIgnoreCase(s, "hint4l-fast") or
+        std.ascii.eqlIgnoreCase(s, "hint4_fast") or
+        std.ascii.eqlIgnoreCase(s, "hint4-fast") or
+        std.ascii.eqlIgnoreCase(s, "fast");
+}
+
+fn embeddedByName(filename: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, filename, "qwen4_hint4l.env")) return embedded_hint4l_env;
+    if (std.mem.eql(u8, filename, "qwen4_hint4l_fast.env")) return embedded_hint4l_fast_env;
+    if (std.mem.eql(u8, filename, "qwen4_hint8.env")) return embedded_hint8_env;
+    return null;
+}
+
+fn readFileBytes(path_z: [*:0]const u8, buf: []u8) ?[]const u8 {
     const f = std.c.fopen(path_z, "rb") orelse return null;
     defer _ = std.c.fclose(f);
     const n = std.c.fread(buf.ptr, 1, buf.len, f);
     if (n == buf.len) {
         log.warn("[qwen4_hint8] env file reached {d}-byte buffer cap; trailing defaults may be truncated\n", .{buf.len});
     }
-    return applyContent(buf[0..n], null);
+    return buf[0..n];
+}
+
+fn loadFromPath(path_z: [*:0]const u8, buf: []u8) ?ApplyStats {
+    const data = readFileBytes(path_z, buf) orelse return null;
+    return applyContent(data, null);
+}
+
+fn applyIncludesFromContent(content: []const u8, source_path: ?[]const u8, inc_buf: []u8) void {
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |line_raw| {
+        const target = parseIncludeLine(line_raw) orelse continue;
+        // 1. Sibling directory of `source_path` (when loaded from an explicit path)
+        if (source_path) |sp| {
+            if (std.mem.lastIndexOfScalar(u8, sp, '/')) |slash| {
+                var sib_buf: [4096]u8 = undefined;
+                if (std.fmt.bufPrint(sib_buf[0 .. sib_buf.len - 1], "{s}/{s}", .{ sp[0..slash], target })) |sib_slice| {
+                    sib_buf[sib_slice.len] = 0;
+                    const sib_z: [:0]const u8 = sib_buf[0..sib_slice.len :0];
+                    if (loadFromPath(sib_z.ptr, inc_buf)) |st| {
+                        log.info("[qwen4_hint8] loaded {d} included defaults from {s} ({d} overridden by env)\n", .{ st.loaded, sib_slice, st.overridden });
+                        continue;
+                    }
+                } else |_| {}
+            }
+        }
+        // 2. `$HOME/.mlx-serve/<target>` or `./<target>`
+        if (tryLoadNamed(target, inc_buf)) continue;
+        // 3. Embedded preset fallback
+        if (embeddedByName(target)) |emb| {
+            const st = applyContent(emb, null);
+            log.info("[qwen4_hint8] loaded {d} included defaults from embedded {s} ({d} overridden by env)\n", .{ st.loaded, target, st.overridden });
+        } else {
+            log.warn("[qwen4_hint8] @include target not found: {s}\n", .{target});
+        }
+    }
+}
+
+/// Loads `path_z` (`overwrite = 0`) and, if it contains any `# @include <name>` directive,
+/// resolves each included base file one level deep (`overwrite = 0`, so overlay keys win).
+fn loadFromPathWithIncludes(path_z: [*:0]const u8, path_slice: []const u8, content_buf: []u8, inc_buf: []u8) ?ApplyStats {
+    const data = readFileBytes(path_z, content_buf) orelse return null;
+    const st = applyContent(data, null);
+    log.info("[qwen4_hint8] loaded {d} defaults from {s} ({d} overridden by env)\n", .{ st.loaded, path_slice, st.overridden });
+    applyIncludesFromContent(data, path_slice, inc_buf);
+    return st;
 }
 
 const hint4l_default_files = [_][]const u8{ "qwen4_hint4l.env", "qwen4_hint8.env" };
@@ -134,11 +219,16 @@ pub fn loadDefaults() void {
 
 /// Loads pack-specific env defaults (`qwen4_hint4l.env` with `qwen4_hint8.env` fallback for
 /// HINT4 expert packs; `qwen4_hint8.env` for uniform HINT8 packs), respecting explicit overrides.
+/// Supports `# @include <base.env>` overlays in `MLX_SERVE_QWEN4_ENV_FILE` and the opt-in
+/// `MLX_SERVE_QWEN4_PROFILE=hint4l_fast` (`fast`) profile layered over `qwen4_hint4l.env`.
 pub fn loadDefaultsForPack(is_hint4l: bool) void {
     if (g_loaded.swap(true, .acq_rel)) return;
 
     const content_buf = std.heap.c_allocator.alloc(u8, 262144) catch return;
     defer std.heap.c_allocator.free(content_buf);
+    const inc_buf = std.heap.c_allocator.alloc(u8, 262144) catch return;
+    defer std.heap.c_allocator.free(inc_buf);
+
     if (std.c.getenv("MLX_SERVE_QWEN4_ENV_FILE")) |raw| {
         const p = trimWs(std.mem.span(raw));
         if (p.len == 0 or std.mem.eql(u8, p, "0") or std.mem.eql(u8, p, "none")) return;
@@ -147,13 +237,19 @@ pub fn loadDefaultsForPack(is_hint4l: bool) void {
             @memcpy(p_buf[0..p.len], p);
             p_buf[p.len] = 0;
             const p_z: [*:0]const u8 = @ptrCast(p_buf[0..p.len :0]);
-            if (loadFromPath(p_z, content_buf)) |st| {
-                log.info("[qwen4_hint8] loaded {d} defaults from {s} ({d} overridden by env)\n", .{ st.loaded, p, st.overridden });
-            } else {
+            if (loadFromPathWithIncludes(p_z, p, content_buf, inc_buf) == null) {
                 log.warn("[qwen4_hint8] MLX_SERVE_QWEN4_ENV_FILE not readable: {s}\n", .{p});
             }
         }
         return;
+    }
+
+    if (is_hint4l and profileIsHint4lFast(if (std.c.getenv("MLX_SERVE_QWEN4_PROFILE")) |raw| std.mem.span(raw) else null)) {
+        if (!tryLoadNamed("qwen4_hint4l_fast.env", content_buf)) {
+            const st_fast = applyContent(embedded_hint4l_fast_env, null);
+            log.info("[qwen4_hint8] loaded {d} defaults from embedded qwen4_hint4l_fast.env ({d} overridden by env)\n", .{ st_fast.loaded, st_fast.overridden });
+        }
+        // Fall through to load base `qwen4_hint4l.env` defaults with `overwrite = 0` so overlay keys stay active.
     }
 
     for (selectDefaultFilenames(is_hint4l)) |fname| {
@@ -223,4 +319,71 @@ test "qwen4_hint8: embedded default env files carry combined Wave 5 speed, decod
         try std.testing.expect(std.mem.indexOf(u8, embedded_hint4l_env, needle) != null);
         try std.testing.expect(std.mem.indexOf(u8, embedded_hint8_env, needle) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, embedded_hint4l_fast_env, "# @include qwen4_hint4l.env") != null);
+    try std.testing.expect(std.mem.indexOf(u8, embedded_hint4l_fast_env, "MLX_SERVE_QWEN4_FAST_TOPK=7") != null);
+}
+
+test "qwen4_hint8: env_file parses @include overlays, profileIsHint4lFast, and preserves precedence" {
+    // Pure directive parser cases
+    try std.testing.expectEqualStrings("qwen4_hint4l.env", parseIncludeLine("# @include qwen4_hint4l.env").?);
+    try std.testing.expectEqualStrings("qwen4_hint4l.env", parseIncludeLine("  #\t@include\tqwen4_hint4l.env  \r").?);
+    try std.testing.expect(parseIncludeLine("# regular comment") == null);
+    try std.testing.expect(parseIncludeLine("# @include") == null);
+    try std.testing.expect(parseIncludeLine("# @include   ") == null);
+    try std.testing.expect(parseIncludeLine("# @include ../secret.env") == null);
+    try std.testing.expect(parseIncludeLine("# @include sub/file.env") == null);
+    try std.testing.expect(parseIncludeLine("KEY=VAL") == null);
+
+    // Profile matcher cases
+    try std.testing.expect(!profileIsHint4lFast(null));
+    try std.testing.expect(!profileIsHint4lFast(""));
+    try std.testing.expect(!profileIsHint4lFast("hint4l"));
+    try std.testing.expect(!profileIsHint4lFast("hint8"));
+    try std.testing.expect(profileIsHint4lFast("hint4l_fast"));
+    try std.testing.expect(profileIsHint4lFast("HINT4L-FAST"));
+    try std.testing.expect(profileIsHint4lFast("fast"));
+
+    // End-to-end overlay + @include precedence: process env > overlay > included base (plus bounded depth on self-include)
+    const base_path: [*:0]const u8 = "/tmp/q4h8_inc_base.env";
+    const ovr_path: [*:0]const u8 = "/tmp/q4h8_inc_overlay.env";
+    defer _ = remove(base_path);
+    defer _ = remove(ovr_path);
+    _ = unsetenv("__Q4H8_INC_PROC");
+    _ = unsetenv("__Q4H8_INC_OVR");
+    _ = unsetenv("__Q4H8_INC_BASE");
+    defer _ = unsetenv("__Q4H8_INC_PROC");
+    defer _ = unsetenv("__Q4H8_INC_OVR");
+    defer _ = unsetenv("__Q4H8_INC_BASE");
+
+    const base_payload =
+        \\# @include q4h8_inc_overlay.env
+        \\__Q4H8_INC_PROC=from_base
+        \\__Q4H8_INC_OVR=from_base
+        \\__Q4H8_INC_BASE=from_base
+        \\
+    ;
+    const ovr_payload =
+        \\# @include q4h8_inc_base.env
+        \\__Q4H8_INC_PROC=from_overlay
+        \\__Q4H8_INC_OVR=from_overlay
+        \\
+    ;
+    {
+        const bf = std.c.fopen(base_path, "wb") orelse return error.TestUnexpectedResult;
+        _ = std.c.fwrite(base_payload.ptr, 1, base_payload.len, bf);
+        _ = std.c.fclose(bf);
+        const of = std.c.fopen(ovr_path, "wb") orelse return error.TestUnexpectedResult;
+        _ = std.c.fwrite(ovr_payload.ptr, 1, ovr_payload.len, of);
+        _ = std.c.fclose(of);
+    }
+
+    try std.testing.expectEqual(@as(c_int, 0), setenv("__Q4H8_INC_PROC", "from_proc", 1));
+    var c_buf: [4096]u8 = undefined;
+    var i_buf: [4096]u8 = undefined;
+    const st = loadFromPathWithIncludes(ovr_path, std.mem.span(ovr_path), &c_buf, &i_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), st.loaded);
+    try std.testing.expectEqual(@as(usize, 1), st.overridden);
+    try std.testing.expectEqualStrings("from_proc", std.mem.span(std.c.getenv("__Q4H8_INC_PROC").?));
+    try std.testing.expectEqualStrings("from_overlay", std.mem.span(std.c.getenv("__Q4H8_INC_OVR").?));
+    try std.testing.expectEqualStrings("from_base", std.mem.span(std.c.getenv("__Q4H8_INC_BASE").?));
 }
