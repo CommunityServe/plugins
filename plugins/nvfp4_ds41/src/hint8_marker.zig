@@ -14,7 +14,8 @@
 //! The shard's `__metadata__` carries the same four facts (`format`, `sites` comma-joined, `layers`, `convert`). The
 //! parse (`read`, MLX-free) holds the marker and the shard's header to this build's facts and to each other, and refuses
 //! by name where they differ; a pack with the marker then serves level 5 and its bf16 head by default (`pf_int8.levelOf`,
-//! `pf_int8.head8Of`): the composition its KLD passed.
+//! `pf_int8.head8Of`). That trunk passed the KLD rule (at most 0.0010 more mean KLD than the f32-attention control, at
+//! the 95% bound); the pack's n-gram tables are the source pack's, and HINT4XL tables are an accepted exception to it.
 const std = @import("std");
 const abi = @import("mlx_serve").abi.plugin;
 

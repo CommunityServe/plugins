@@ -1,4 +1,4 @@
-//! `NVFP4_DS41_PF_INT8=5`'s served activation quantize (design 3.4): a producer that holds a whole row writes the row's
+//! `NVFP4_DS41_PF_INT8=5`'s served activation quantize: a producer that holds a whole row writes the row's
 //! HINT8-RF codes and scale in its own epilogue, so level 5's int8 GEMM reads ready codes and no quantize pass runs.
 //! On the 1214 route (PF_HC_V2, PF_RMS_ROWS):
 //!   - `hc_v2_fin` (hc_v2.zig `finLaunch`, every hc_v2 path: the attention side, the FFN side, the tail's next-layer

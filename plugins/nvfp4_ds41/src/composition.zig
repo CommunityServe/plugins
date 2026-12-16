@@ -253,8 +253,8 @@ const Scan = struct {
 
 const testing = std.testing;
 
-/// The line the served load of ~/models/DeepSeek-V4.1-Flash-1214-HINT8-E4-N4 logs (m2, a load-only server on this
-/// plugin build).
+/// The line the served load of ~/models/DeepSeek-V4.1-Flash-1214-HINT8-E4-N4 logs (a load-only server on an M5 Ultra
+/// 512 GB, this plugin build).
 const served_1214 = "info: nvfp4_ds41: composition: trunk HINT8-RF (I8-H256-RF) level 5, 100 int8 weights (80 by epilogue) | head bf16 | Engram 2 tables: 2 HINT4XL, 0 MXFP4, 0 other (2 held) | routed experts mxfp4 bits 4 | fusions down_scale=true mxfp8_qmm=true | attention flash=on trim=true psum=false attn_f16=false | act bfloat16 | DSpark 3 stages | pass plan=true no_lead=true";
 
 test "nvfp4_ds41 composition: a server's line reads back as the record it printed, field by field, and prints the same text" {

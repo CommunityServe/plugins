@@ -4,7 +4,7 @@
 //!            K by the same signed 256-point Hadamard transform, one block at a time (exact in real arithmetic; it
 //!            spreads outliers). Each side gets one f32 scale a row over int8 values, and the int32 sums are scaled once.
 //!   Level 4: level 3, and the shared expert's gate/up and down and the fused wq_a+wkv, on the same GEMM.
-//!   Level 5: level 4's five sites on conforming HINT8-RF, `I8-H256-RF` (int8-paper `draft/hint8-hint4l-standard.md`):
+//!   Level 5: level 4's five sites on conforming HINT8-RF, `I8-H256-RF` (TurboNAX docs/formats/hint8.md):
 //!            each weight made at load from its MXFP8 rows by the standard's exact retrofit (H256 rotation, one f32
 //!            scale a row over all of K, plain rounding; TurboNAX `convertLinear`, `hint8Of`), or read as stored from a
 //!            pack that holds those bytes (src/hint8_marker.zig, `Stored`); the activations by the standard's quantizer
@@ -75,7 +75,7 @@ pub fn storesHint8(c: anytype) bool {
 /// The level whose sites run on conforming HINT8-RF: level 4's five.
 pub const HINT8_LEVEL: u32 = 5;
 
-/// Level 5's format name (design 3.2). Every trunk K is a multiple of 256, so the rotation is H256.
+/// Level 5's format name. Every trunk K is a multiple of 256, so the rotation is H256.
 pub const FORMAT_NAME = marker.format;
 
 /// TurboNAX's `I8-H<h>-RF` format at reduction depth `k` (null: no HINT8 form at `k`).

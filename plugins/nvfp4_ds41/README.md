@@ -86,11 +86,12 @@ them; a shell variable works the same.
   and the launch set no acceptance of their own; drafts copied from the context keep the exact rule.
 - `NVFP4_DS41_STACK_<PREFILL|ATTENTION|DECODE|SPEC|MEMORY>=0`: one stack's default-on switches take their `=0` path.
 - A pack that stores level 5's HINT8-RF trunk (config.json's `hint8_trunk`, `hint8/trunk.safetensors`; written by the
-  converter mode in `src/hint8_pack.zig`) serves level 5 and its bf16 LM head with no switch set, the composition its
-  in-process KLD passed; `NVFP4_DS41_PF_INT8`, `NVFP4_DS41_HEAD8` or `NVFP4_DS41_PRECISION` set chooses instead.
-  Its Engram tables are whatever its source pack holds (the converter clones them): from a `--engram-hint4xl` pack,
-  HINT4XL tables, held where they fit. The load logs one `nvfp4_ds41: composition:` line naming the trunk, head,
-  Engram tables, routed experts and fusions it serves.
+  converter mode in `src/hint8_pack.zig`) serves level 5 and its bf16 LM head with no switch set; `NVFP4_DS41_PF_INT8`,
+  `NVFP4_DS41_HEAD8` or `NVFP4_DS41_PRECISION` set chooses instead. That trunk passed the KLD rule (at most 0.0010 more
+  mean KLD than the f32-attention control, at the 95% bound). Its Engram tables are whatever its source pack holds (the
+  converter clones them): from a `--engram-hint4xl` pack, HINT4XL tables, held where they fit. The HINT4XL tables do not
+  pass that KLD rule; they are served as an accepted exception. The load logs one `nvfp4_ds41: composition:` line
+  naming the trunk, head, Engram tables, routed experts and fusions it serves.
 - Pack names: the native layout is the converter's output (fp8 trunk and n-gram tables, MXFP4 experts as shipped);
   FP8-E4-N4 is the native layout with `--engram-hint4xl` (HINT4XL n-gram tables); HINT8-E4-N4, the pack this plugin
   ships, is FP8-E4-N4 with the stored HINT8-RF trunk (`src/hint8_pack.zig`): HINT8 trunk, MXFP4 experts, HINT4XL

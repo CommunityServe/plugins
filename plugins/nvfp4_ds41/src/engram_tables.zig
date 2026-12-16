@@ -279,6 +279,7 @@ const Reads = struct {
 /// so a relative path works; the kit exports no FsPackDir, whose open takes absolute paths only). Its reads follow
 /// mlx-serve's FsPackDir (sdk/util/pack_dir.zig): every name relative to the pack, an absolute one refused, symlinks
 /// followed. It lists nothing (`resolve` lists no folder).
+/// Kept apart from src/pack_dir.zig's FsPackDir: the runner's table reader passes relative paths, which that copy refuses.
 pub const DirPack = struct {
     io: std.Io,
     root: std.Io.Dir,

@@ -129,7 +129,7 @@ test "nvfp4_ds41 pack: a converted pack's Engram table is held up to 7/8 of RAM 
 // Bar: the same 1214 pack with its two Engram tables as MXFP4 (`dsv41_nvfp4_pack.py --engram-mxfp4`, NVIDIA's 1017
 // layout: 128 bytes of e2m1 pairs and 8 e8m0 scales a row of 256, 104.5 GB for both) serves resident, as 1017 does:
 // beside the pack's other 307.8 GB, and beside the 323.3 GB the 1214 load had in use outside the file cache when it
-// decided (job 1680's log), the tables fit within 7/8 of a 512 GiB Mac (481.0 GB), so `holdEngram` holds them and
+// decided (its load log), the tables fit within 7/8 of a 512 GiB Mac (481.0 GB), so `holdEngram` holds them and
 // `fuse.settle`'s auto path takes resident, with the fusions. The fp8 tables stay on the drive (ssd).
 test "nvfp4_ds41 pack: 1214 with MXFP4 Engram tables holds them on a 512 GiB Mac (resident weight path); with fp8 tables, ssd" {
     const t = std.testing;

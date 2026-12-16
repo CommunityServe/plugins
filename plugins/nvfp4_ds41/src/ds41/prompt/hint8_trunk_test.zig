@@ -1,6 +1,6 @@
-//! `NVFP4_DS41_PF_INT8=5` (pf_int8.zig): the HINT8-RF trunk (`I8-H256-RF`) against the HINT8 standard (int8-paper
-//! `draft/hint8-hint4l-standard.md`: Retrofit sources, Rotation, Quantizer, Accumulation and fold), written here on the
-//! host from the standard's text (`Std`), at the release's shapes:
+//! `NVFP4_DS41_PF_INT8=5` (pf_int8.zig): the HINT8-RF trunk (`I8-H256-RF`) against the HINT8 format's rules (its retrofit
+//! from MXFP8 rows, H256 rotation, quantizer, int32 accumulation and the f32 fold), written here on the host from those
+//! rules (`Std`), at the release's shapes:
 //!   H1. the load's weights (`hint8Of`: TurboNAX convertLinear from the MXFP8 rows) equal the standard's codes and
 //!       scales bit for bit at every site's [N, K];
 //!   H2. the convert at MXFP8 scale byte 0 (2^-127, a subnormal f32) and the e4m3 edge codes;
@@ -29,7 +29,7 @@ pub fn skip() bool {
     return !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable();
 }
 
-/// The release's [N, K] of each site (design 3.2).
+/// The release's [N, K] of each site.
 fn releaseShape(s: Slot) [2]usize {
     return switch (s) {
         .q_kv => .{ 1792, 5120 },
@@ -481,7 +481,7 @@ fn relL2(y: []const f64, t: []const f64) f64 {
     return @sqrt(e / n);
 }
 
-/// The float64 distance bound of H4: HINT8-RF at these shapes sits near 0.9-1.0% on N(0, 1) inputs (gate 1717); a GEMM
+/// The float64 distance bound of H4: HINT8-RF at these shapes sits near 0.9-1.0% on N(0, 1) inputs (measured); a GEMM
 /// reading the wrong rows sits near 140%.
 const l2_bound = 0.03;
 
