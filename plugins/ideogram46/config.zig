@@ -19,7 +19,7 @@ pub const required_file = "";
 
 /// The Flux2 VAE downsamples /16 (4 down blocks of /2).
 pub const VAE_DOWNSAMPLE: u32 = 16;
-pub const MAX_PROMPT_TOKENS: u64 = 512;
+pub const MAX_PROMPT_TOKENS: u64 = 2048;
 pub const max_dim = 2048;
 /// The turbo preset runs 12 steps; the pipeline ignores a requested step count.
 pub const STEPS: u32 = 12;
@@ -36,17 +36,17 @@ pub fn claims(model_type: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Cla
     return .no;
 }
 
-/// Text to image plus reference-conditioned edits (the pipeline's reference_images path).
+/// Text to image only; the pipeline's reference-image edit path is not ported yet.
 pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     _ = dir;
     out.* = .{
-        .img2img = true,
-        .edit = true,
-        .edit_raw_bytes = true,
+        .img2img = false,
+        .edit = false,
+        .edit_raw_bytes = false,
         .guidance = false,
         .default_guidance = 1.0,
         .max_dim = max_dim,
-        .edit_ref_cap = 1,
+        .edit_ref_cap = 0,
         .lora_arch = .of(""),
     };
 }
@@ -65,9 +65,9 @@ pub fn genTransientBytes(width: u32, height: u32) u64 {
 pub const GEN_TRANSIENT_BYTES: u64 = genTransientBytes(1024, 1024);
 
 pub fn billLoad() callconv(.c) u64 {
-    // fp8 transformer dequantized to bf16 (9.3B params ~ 18.6 GB) + Qwen3-VL encoder bf16 (~16 GB)
-    // + Flux2 VAE (~1 GB) + working set.
-    return 40 << 30;
+    // fp8 transformer dequantized to bf16 (~18.6 GB) + Qwen3-VL encoder bf16 (~16 GB)
+    // + Flux2 VAE + working set; measured RSS after load 46.1 GB on a 512 GB Mac.
+    return 48 << 30;
 }
 
 pub fn billRequest() callconv(.c) u64 {

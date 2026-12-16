@@ -1,5 +1,5 @@
 //! Minimal PNG encoder: RGB8, zlib stored (uncompressed) blocks, CRC32 + ADLER32.
-//! Input is an MLX array (1, 3, H, W) f32 in [-1, 1].
+//! Input is an MLX array (1, 3, H, W) f32 in [-1, 1] (evaluated by the caller).
 
 const std = @import("std");
 const c = @import("mlx_c");
@@ -16,10 +16,10 @@ const crc_table: [256]u32 = blk: {
     break :blk t;
 };
 
-fn crc32(buf: []const u8) u32 {
-    var v: u32 = 0xFFFFFFFF;
+fn crcUpdate(v0: u32, buf: []const u8) u32 {
+    var v = v0;
     for (buf) |b| v = crc_table[(v ^ b) & 0xFF] ^ (v >> 8);
-    return v ^ 0xFFFFFFFF;
+    return v;
 }
 
 fn adler32(buf: []const u8) u32 {
@@ -38,35 +38,40 @@ fn chunk(a: std.mem.Allocator, out: *std.ArrayList(u8), typ: *const [4]u8, data:
     try out.appendSlice(a, &len);
     try out.appendSlice(a, typ);
     try out.appendSlice(a, data);
-    var crcbuf: [4 + 256]u8 = undefined;
-    std.mem.copyForwards(u8, crcbuf[0..4], typ);
-    std.mem.copyForwards(u8, crcbuf[4..][0..data.len], data);
-    const crc = crc32(crcbuf[0 .. 4 + data.len]);
+    var crc: u32 = 0xFFFFFFFF;
+    crc = crcUpdate(crc, typ);
+    crc = crcUpdate(crc, data);
+    crc ^= 0xFFFFFFFF;
     var crcb: [4]u8 = undefined;
     std.mem.writeInt(u32, &crcb, crc, .big);
     try out.appendSlice(a, &crcb);
 }
 
 pub fn encode(a: std.mem.Allocator, x: c.mlx_array, w: u32, h: u32) ![]u8 {
-    // pull pixels to CPU
-    var shb: [8]c_int = undefined; const nsh = ig.shapeOf(x, &shb); const sh = shb[0..nsh];
-    _ = sh;
-    var ev: c.mlx_array = undefined;
-    _ = &ev;
-    // assume already evaluated by caller; read via mlx_array_to_cpu? use data ptr
     const n = @as(usize, w) * @as(usize, h);
-    const plane = n;
-    const buf = try a.alloc(u8, plane * 3);
-    // channels are contiguous (1,3,H,W): r,g,b planes
-    const r = try readPlane(x, 0, plane);
-    const g = try readPlane(x, 1, plane);
-    const b = try readPlane(x, 2, plane);
+    const buf = try a.alloc(u8, n * 3);
+    defer a.free(buf);
+    const r = try readPlane(x, 0, n);
+    defer std.heap.c_allocator.free(r);
+    const g = try readPlane(x, 1, n);
+    defer std.heap.c_allocator.free(g);
+    const b = try readPlane(x, 2, n);
+    defer std.heap.c_allocator.free(b);
     for (0..n) |i| {
         buf[i * 3] = toU8(r[i]);
         buf[i * 3 + 1] = toU8(g[i]);
         buf[i * 3 + 2] = toU8(b[i]);
     }
-    a.free(r); a.free(g); a.free(b);
+
+    // raw scanlines: filter byte 0 + RGB row
+    const stride = 1 + @as(usize, w) * 3;
+    const raw = try a.alloc(u8, stride * @as(usize, h));
+    defer a.free(raw);
+    for (0..@as(usize, h)) |y| {
+        raw[y * stride] = 0;
+        const off = y * @as(usize, w) * 3;
+        @memcpy(raw[y * stride + 1 ..][0 .. @as(usize, w) * 3], buf[off..][0 .. @as(usize, w) * 3]);
+    }
 
     var out = std.ArrayList(u8).empty;
     try out.appendSlice(a, &.{ 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A });
@@ -75,31 +80,32 @@ pub fn encode(a: std.mem.Allocator, x: c.mlx_array, w: u32, h: u32) ![]u8 {
     std.mem.writeInt(u32, ihdr[4..8], h, .big);
     ihdr[8] = 8; // bit depth
     ihdr[9] = 2; // color type RGB
-    ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
     try chunk(a, &out, "IHDR", &ihdr);
 
-    // zlib: one stored block per scanline (filter 0)
+    // zlib stream: stored (uncompressed) deflate blocks of <= 65535 bytes
     var z = std.ArrayList(u8).empty;
+    defer z.deinit(a);
     try z.append(a, 0x78);
     try z.append(a, 0x01);
-    var row: [1 + 3 * 1024]u8 = undefined;
-    var y: u32 = 0;
-    while (y < h) : (y += 1) {
-        row[0] = 0;
-        const off = @as(usize, y) * @as(usize, w) * 3;
-        std.mem.copyForwards(u8, row[1..][0 .. @as(usize, w) * 3], buf[off..][0 .. @as(usize, w) * 3]);
-        const len = 1 + @as(usize, w) * 3;
-        try z.append(a, if (y == h - 1) 1 else 0); // final block
+    var off: usize = 0;
+    while (off < raw.len) {
+        const chunk_len = @min(raw.len - off, 65535);
+        const final = off + chunk_len >= raw.len;
+        try z.append(a, if (final) 1 else 0);
         var nlen: [2]u8 = undefined;
-        std.mem.writeInt(u16, &nlen, @intCast(len), .little);
+        std.mem.writeInt(u16, &nlen, @intCast(chunk_len), .little);
         try z.appendSlice(a, &nlen);
-        const nlen2: u16 = (~@as(u16, nlen[0])) | ((~@as(u16, nlen[1])) << 8);
         var n2: [2]u8 = undefined;
-        std.mem.writeInt(u16, &n2, @intCast(nlen2 & 0xFFFF), .little);
+        const nlen16: u16 = @as(u16, nlen[0]) | (@as(u16, nlen[1]) << 8);
+        std.mem.writeInt(u16, &n2, ~nlen16, .little);
         try z.appendSlice(a, &n2);
-        try z.appendSlice(a, row[0..len]);
+        try z.appendSlice(a, raw[off..][0..chunk_len]);
+        off += chunk_len;
     }
-    const ad = adler32(buf);
+    const ad = adler32(raw);
     var adb: [4]u8 = undefined;
     std.mem.writeInt(u32, &adb, ad, .big);
     try z.appendSlice(a, &adb);
@@ -115,11 +121,9 @@ fn toU8(v: f32) u8 {
 }
 
 fn readPlane(x: c.mlx_array, ch: usize, n: usize) ![]f32 {
-    // copy the whole array to CPU f32 once per plane via mlx_array_data_float32
     const ptr = c.mlx_array_data_float32(x) orelse return error.Mlx;
-    const f: [*]const f32 = @ptrCast(ptr);
     const out = try std.heap.c_allocator.alloc(f32, n);
     const off = ch * n;
-    @memcpy(out, f[off..][0..n]);
+    @memcpy(out, ptr[off..][0..n]);
     return out;
 }

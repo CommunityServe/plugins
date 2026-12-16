@@ -21,32 +21,36 @@ fn chk(rc: c_int) !void {
     if (rc != 0) return error.Mlx;
 }
 inline fn free(a: A) void {
-    _ = c.mlx_array_free(a);
+    ig.tmpFree(a);
+}
+inline fn tr(a: A) A {
+    return ig.track(a);
 }
 inline fn addA(a: A, b: A, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_add(&o, a, b, s));
-    return o;
+    return tr(o);
 }
 inline fn mulA(a: A, b: A, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_multiply(&o, a, b, s));
-    return o;
+    return tr(o);
 }
 inline fn astype(x: A, dt: c.mlx_dtype, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_astype(&o, x, dt, s));
-    return o;
+    return tr(o);
 }
 fn rmsNorm(x: A, w: A, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_fast_rms_norm(&o, x, w, 1e-6, s));
-    return o;
+    return tr(o);
 }
+/// `w` is stored transposed (in, out) at load time (dequantT).
 fn linearW(x: A, w: A, b: ?A, s: S) !A {
-    var o: A = undefined;
-    const wt = try transpose(w, &.{ 1, 0 }, s);
-    try chk(c.mlx_matmul(&o, x, wt, s));
+    var o = c.mlx_array_new();
+    try chk(c.mlx_matmul(&o, x, w, s));
+    _ = tr(o);
     if (b) |bb| return addA(o, bb, s);
     return o;
 }
@@ -54,33 +58,34 @@ fn siluA(x: A, s: S) !A {
     return ig.siluA(x, s);
 }
 fn sdpa(q: A, k: A, v: A, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     const none = c.mlx_array_new();
     try chk(c.mlx_fast_scaled_dot_product_attention(&o, q, k, v, 0.08838834764831845, "causal", none, none, false, s));
-    return o;
+    _ = tr(none);
+    return tr(o);
 }
 fn reshape(x: A, shape: []const c_int, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_reshape(&o, x, shape.ptr, shape.len, s));
-    return o;
+    return tr(o);
 }
 fn transpose(x: A, axes: []const c_int, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_transpose_axes(&o, x, axes.ptr, axes.len, s));
-    return o;
+    return tr(o);
 }
 fn concat(arrs: []const A, axis: c_int, s: S) !A {
     const vec = c.mlx_vector_array_new();
     defer _ = c.mlx_vector_array_free(vec);
     for (arrs) |a| _ = c.mlx_vector_array_append_value(vec, a);
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_concatenate_axis(&o, vec, axis, s));
-    return o;
+    return tr(o);
 }
 fn take(table: A, idx: A, s: S) !A {
-    var o: A = undefined;
-    try chk(c.mlx_take(&o, table, idx, s));
-    return o;
+    var o = c.mlx_array_new();
+    try chk(c.mlx_take_axis(&o, table, idx, 0, s));
+    return tr(o);
 }
 
 const Layer = struct {
@@ -97,7 +102,6 @@ pub const TextEncoder = struct {
     layers: []Layer,
 
     pub fn load(w: *const ig.Weights, s: S) !TextEncoder {
-        _ = s;
         const a = std.heap.c_allocator;
         const layers = try a.alloc(Layer, NLAYERS);
         for (layers, 0..) |*l, i| {
@@ -106,15 +110,15 @@ pub const TextEncoder = struct {
             l.* = .{
                 .in_g = try w.need(try std.fmt.allocPrint(a, "{s}input_layernorm.weight", .{p})),
                 .post_g = try w.need(try std.fmt.allocPrint(a, "{s}post_attention_layernorm.weight", .{p})),
-                .qw = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.q_proj.weight", .{p})),
-                .kw = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.k_proj.weight", .{p})),
-                .vw = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.v_proj.weight", .{p})),
-                .ow = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.o_proj.weight", .{p})),
+                .qw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.q_proj.weight", .{p}), s),
+                .kw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.k_proj.weight", .{p}), s),
+                .vw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.v_proj.weight", .{p}), s),
+                .ow = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.o_proj.weight", .{p}), s),
                 .qn = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.q_norm.weight", .{p})),
                 .kn = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.k_norm.weight", .{p})),
-                .gw = try w.need(try std.fmt.allocPrint(a, "{s}mlp.gate_proj.weight", .{p})),
-                .uw = try w.need(try std.fmt.allocPrint(a, "{s}mlp.up_proj.weight", .{p})),
-                .dw = try w.need(try std.fmt.allocPrint(a, "{s}mlp.down_proj.weight", .{p})),
+                .gw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.gate_proj.weight", .{p}), s),
+                .uw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.up_proj.weight", .{p}), s),
+                .dw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.down_proj.weight", .{p}), s),
             };
         }
         return .{
@@ -129,17 +133,42 @@ pub const TextEncoder = struct {
     pub fn encode(self: *const TextEncoder, ids: A, s: S) !A {
         var shb: [8]c_int = undefined; const nsh = ig.shapeOf(ids, &shb); const sh = shb[0..nsh];
         const L = sh[0];
-        const emb = try take(self.embed, ids, s); // (L, 4096)
-        var x = try reshape(emb, &.{ 1, @intCast(L), @intCast(HIDDEN) }, s);
         // rope cos/sin for positions 0..L-1 (text positions are equal across mrope axes)
         const pos = try arangeI(@intCast(L), s);
         const rs = try ropeCS(pos, @intCast(L), s);
+        const emb = try take(self.embed, ids, s); // (L, 4096)
+        var x = try reshape(emb, &.{ 1, @intCast(L), @intCast(HIDDEN) }, s);
+        _ = c.mlx_array_eval(x);
+        ig.tmpKeepEval(&.{x});
         var taps: [ig.N_TAPS]A = undefined;
+        var x_is_tap = false;
         for (self.layers, 0..) |*l, i| {
-            x = try layerFwd(l, x, rs.cos, rs.sin, s);
-            if (inlineTaps(i)) taps[tapIdx(i)] = x;
+            const nx = try layerFwd(l, x, rs.cos, rs.sin, s);
+            _ = c.mlx_array_eval(nx);
+            const nx_is_tap = inlineTaps(i);
+            if (nx_is_tap) taps[tapIdx(i)] = nx;
+            ig.tmpKeepEval(&.{nx});
+            if (!x_is_tap) ig.tmpFree(x);
+            x = nx;
+            x_is_tap = nx_is_tap;
         }
-        return concat(&taps, 2, s);
+        // pipeline._encode_text stacks taps as (B, L, H, num_taps) then flattens:
+        // taps are the fastest-varying axis (channel = hidden * 13 + tap).
+        const vec = c.mlx_vector_array_new();
+        defer _ = c.mlx_vector_array_free(vec);
+        for (taps) |t| _ = c.mlx_vector_array_append_value(vec, t);
+        var st = c.mlx_array_new();
+        try chk(c.mlx_stack_axis(&st, vec, 3, s)); // (1, L, HIDDEN, N_TAPS)
+        _ = tr(st);
+        const out32 = try reshape(st, &.{ 1, @intCast(L), @intCast(ig.N_TAPS * HIDDEN) }, s);
+        const out = try astype(out32, ig.DT_BF16, s);
+        _ = c.mlx_array_eval(out);
+        ig.tmpKeepEval(&.{out});
+        if (!x_is_tap) ig.tmpFree(x);
+        for (taps) |t| ig.tmpFree(t);
+        ig.tmpFree(rs.cos);
+        ig.tmpFree(rs.sin);
+        return out;
     }
 };
 
@@ -163,14 +192,19 @@ fn layerFwd(l: *const Layer, x: A, cos: A, sin: A, s: S) !A {
     var shb: [8]c_int = undefined; const nsh = ig.shapeOf(x, &shb); const sh = shb[0..nsh];
     const L = sh[1];
     const h = try rmsNorm(x, l.in_g, s);
-    const q = try reshape(try transpose(try reshape(try linearW(h, l.qw, null, s), &.{ 0, 2, 1, 3 }, s), &.{ 1, @intCast(HEADS), @intCast(L), @intCast(HEAD_DIM) }, s), &.{ 1, @intCast(HEADS), @intCast(L), @intCast(HEAD_DIM) }, s);
-    const k = try reshape(try linearW(h, l.kw, null, s), &.{ 1, @intCast(KV_HEADS), @intCast(L), @intCast(HEAD_DIM) }, s);
-    const v = try reshape(try linearW(h, l.vw, null, s), &.{ 1, @intCast(KV_HEADS), @intCast(L), @intCast(HEAD_DIM) }, s);
+    const q_lin = try linearW(h, l.qw, null, s);
+    const k_lin = try linearW(h, l.kw, null, s);
+    const v_lin = try linearW(h, l.vw, null, s);
+    const q = try transpose(try reshape(q_lin, &.{ 1, @intCast(L), @intCast(HEADS), @intCast(HEAD_DIM) }, s), &.{ 0, 2, 1, 3 }, s);
+    const k = try transpose(try reshape(k_lin, &.{ 1, @intCast(L), @intCast(KV_HEADS), @intCast(HEAD_DIM) }, s), &.{ 0, 2, 1, 3 }, s);
+    const v = try transpose(try reshape(v_lin, &.{ 1, @intCast(L), @intCast(KV_HEADS), @intCast(HEAD_DIM) }, s), &.{ 0, 2, 1, 3 }, s);
     const qn = try rmsNorm(q, l.qn, s);
     const kn = try rmsNorm(k, l.kn, s);
     const qr = try addA(try mulA(qn, cos, s), try mulA(try rotHalf(qn, s), sin, s), s);
     const kr = try addA(try mulA(kn, cos, s), try mulA(try rotHalf(kn, s), sin, s), s);
-    const att = try sdpa(qr, kr, v, s);
+    const kr4 = try repeatAxis(kr, 4, 1, s);
+    const v4 = try repeatAxis(v, 4, 1, s);
+    const att = try sdpa(qr, kr4, v4, s);
     const proj = try linearW(try reshape(try transpose(att, &.{ 0, 2, 1, 3 }, s), &.{ 1, @intCast(L), @intCast(HIDDEN) }, s), l.ow, null, s);
     const x2 = try addA(x, proj, s);
     const n2 = try rmsNorm(x2, l.post_g, s);
@@ -188,13 +222,13 @@ fn rotHalf(x: A, s: S) !A {
     for (0..n) |i| his[i] = sh[i];
     los[n - 1] = 0;
     his[n - 1] = h;
-    var lo: A = undefined;
+    var lo = c.mlx_array_new();
     try chk(c.mlx_slice(&lo, x, &los, n, &his, n, &st, n, s));
     los[n - 1] = h;
     his[n - 1] = @intCast(sh[sh.len - 1]);
-    var hi: A = undefined;
+    var hi = c.mlx_array_new();
     try chk(c.mlx_slice(&hi, x, &los, n, &his, n, &st, n, s));
-    var neg: A = undefined;
+    var neg = c.mlx_array_new();
     try chk(c.mlx_negative(&neg, hi, s));
     const o = try concat(&.{ neg, lo }, @intCast(n - 1), s);
     free(lo); free(hi); free(neg);
@@ -202,29 +236,43 @@ fn rotHalf(x: A, s: S) !A {
 }
 
 fn arangeI(n: u64, s: S) !A {
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_arange(&o, 0, @floatFromInt(n), 1, ig.DT_I32, s));
-    return o;
+    return tr(o);
 }
 
 const RopeCS = struct { cos: A, sin: A };
 fn ropeCS(pos: A, L: u64, s: S) !RopeCS {
     const pf = try astype(pos, ig.DT_F32, s);
-    const e = try mulA(try reshape(pf, &.{ 1, @intCast(L), 1 }, s), try reshape(try freqTable(s), &.{ 1, 1, @intCast(HEAD_DIM) }, s), s);
-    var cs: A = undefined;
-    var sn: A = undefined;
+    const e = try mulA(try reshape(pf, &.{ 1, @intCast(L), 1 }, s), try reshape(try freqTable(s), &.{ 1, 1, @intCast(HEAD_DIM / 2) }, s), s);
+    var cs = c.mlx_array_new();
+    var sn = c.mlx_array_new();
     try chk(c.mlx_cos(&cs, e, s));
     try chk(c.mlx_sin(&sn, e, s));
-    return .{ .cos = cs, .sin = sn };
+    const cs2 = try astype(try concat(&.{ cs, cs }, 2, s), ig.DT_BF16, s);
+    const sn2 = try astype(try concat(&.{ sn, sn }, 2, s), ig.DT_BF16, s);
+    _ = c.mlx_array_eval(cs2);
+    _ = c.mlx_array_eval(sn2);
+    ig.tmpKeepEval(&.{ cs2, sn2 });
+    free(cs);
+    free(sn);
+    return .{ .cos = cs2, .sin = sn2 };
 }
 fn freqTable(s: S) !A {
-    var ar: A = undefined;
-    try chk(c.mlx_arange(&ar, 0, @floatFromInt(HEAD_DIM), 1, ig.DT_F32, s));
-    var neg: A = undefined;
-    const sc = c.mlx_array_new_float(-@log(ROPE_THETA) / @as(f32, @floatFromInt(HEAD_DIM)));
+    var ar = c.mlx_array_new();
+    try chk(c.mlx_arange(&ar, 0, @floatFromInt(HEAD_DIM), 2, ig.DT_F32, s));
+    var neg = c.mlx_array_new();
+    const sc = c.mlx_array_new_float(-@as(f32, 15.4249485) / @as(f32, @floatFromInt(HEAD_DIM)));
     try chk(c.mlx_multiply(&neg, ar, sc, s));
-    var o: A = undefined;
+    var o = c.mlx_array_new();
     try chk(c.mlx_exp(&o, neg, s));
-    free(ar); free(neg); free(sc);
-    return o;
+    free(ar);
+    free(neg);
+    free(sc);
+    return tr(o);
+}
+fn repeatAxis(x: A, n: c_int, axis: c_int, s: S) !A {
+    var o = c.mlx_array_new();
+    if (c.mlx_repeat_axis(&o, x, n, axis, s) != 0) return error.Mlx;
+    return tr(o);
 }
