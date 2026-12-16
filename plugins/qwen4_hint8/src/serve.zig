@@ -766,12 +766,12 @@ fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stre
         .{ .d1 = null, .d2 = 2048, .count = 5 }, // 96 MiB class (2 prior + 3 Request #1)
         .{ .d1 = 32768, .d2 = 1024, .count = 1 }, // 64 MiB class
         .{ .d1 = 16384, .d2 = 1024, .count = 20 }, // 32 MiB class (10 full-attn K+V caches)
-        .{ .d1 = 12288, .d2 = 1024, .count = 1 }, // 24 MiB class
+        .{ .d1 = 12288, .d2 = 1024, .count = 3 }, // 24 MiB class (+2 eliminates Request #1 18 MB miss)
         .{ .d1 = 6144, .d2 = 1024, .count = 23 }, // 12 MiB class (QSA kv_preq + DFlash2 caps)
         .{ .d1 = 3072, .d2 = 1024, .count = 10 }, // 6 MiB class
         .{ .d1 = 1536, .d2 = 1024, .count = 3 }, // 3 MiB class
         .{ .d1 = 1024, .d2 = 1024, .count = 26 }, // 2 MiB class
-        .{ .d1 = 768, .d2 = 1024, .count = 12 }, // 1.5 MiB class
+        .{ .d1 = 768, .d2 = 1024, .count = 14 }, // 1.5 MiB class (+2 eliminates Request #1 1.33 MB misses)
         .{ .d1 = 512, .d2 = 1024, .count = 112 }, // 1 MiB class (30 GDN states + intermediates)
         .{ .d1 = 384, .d2 = 1024, .count = 12 }, // 0.75 MiB class
         .{ .d1 = 256, .d2 = 1024, .count = 12 }, // 0.5 MiB class

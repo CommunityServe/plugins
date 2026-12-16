@@ -31339,8 +31339,9 @@ fn prewarmSparseGraphsEnabled() bool {
 }
 
 /// Under `ZERO_MLX=1`, pre-capture Sparse-QSA (`qsa_mode=1`, `prev_attn_layout=1`) Solo Verify
-/// `NativeGraph`s for `W = 3..min(max_w, 12)` across `is_linear in { true, false }` (and both
-/// `has_sm in { false, true }` on the final segment) into `ModelGraphCache`.
+/// `NativeGraph`s for `W = 1..min(max_w, 12)` across `is_linear in { true, false }` (linear-only for
+/// `W < 3`, plus `greedy_only in { true, false }` and `has_sm in { false, true }` on `is_final`) into
+/// `ModelGraphCache`.
 fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) !void {
     if (!prewarmSparseGraphsEnabled()) return;
     if (!precompiled_graph.isEnabled() or !precompiled_graph.isAvailableFor(.trunk)) return;
@@ -31358,7 +31359,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
     if (c.linear_conv_kernel_dim != 4) return;
 
     const w_hi: c_int = @min(max_w, 12);
-    if (w_hi < 3) return;
+    if (w_hi < 1) return;
 
     const hc_cnt: c_int = @intCast(c.hc_count);
     const hidden: c_int = @intCast(c.hidden_size);
@@ -31459,9 +31460,9 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
     const t0_ns = precompiled_graph.monoNs();
     var compiled_total: usize = 0;
 
-    var seq_len: c_int = 3;
+    var seq_len: c_int = 1;
     prewarm_w: while (seq_len <= w_hi) : (seq_len += 1) {
-        if (!model_cache.hasHeadroomFor(n_full + 2)) break :prewarm_w;
+        if (!model_cache.hasHeadroomFor(n_full + 3)) break :prewarm_w;
         var w_ok = true;
         for (m.layers) |*ly_chk| {
             if (h8m.canAsyncUnpackHint4l(c, &ly_chk.moe, 1, seq_len, ms)) {
@@ -31504,7 +31505,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
         defer cmm.freeArr(&pre_ple_emb);
 
         // Synthetic valid branching tree of width `w_u >= 3` for `!is_linear` (`0 -> {1, 2}`, chain thereafter).
-        const allow_branch = !has_ple or precompiled_graph.isBranchTreeEnabled();
+        const allow_branch = (w_u >= 3) and (!has_ple or precompiled_graph.isBranchTreeEnabled());
         var branch_table_arr: Array = .{ .ctx = null };
         defer cmm.freeArr(&branch_table_arr);
         var ple_tap_idx_arr: Array = .{ .ctx = null };
@@ -31543,7 +31544,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
 
         for ([_]bool{ true, false }) |is_linear| {
             if (!is_linear and !allow_branch) continue;
-            if (!model_cache.hasHeadroomFor(n_full + 2)) break :prewarm_w;
+            if (!model_cache.hasHeadroomFor(n_full + 3)) break :prewarm_w;
 
             const base_flags_a = soloSegBaseFlagsA(m, is_linear);
             const tree_table_arr: Array = if (is_linear) getLinearTreeArrays(w_u).table else branch_table_arr;
@@ -31592,9 +31593,26 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
                     }
                 }
 
-                const n_sm_passes: usize = if (is_final) 2 else 1;
-                for (0..n_sm_passes) |sm_pass| {
-                    const has_sm = is_final and (sm_pass == 1);
+                const FinalPass = struct { greedy_only: bool, has_sm: bool };
+                const non_final_passes = [_]FinalPass{.{ .greedy_only = true, .has_sm = false }};
+                const final_w1_passes = [_]FinalPass{
+                    .{ .greedy_only = true, .has_sm = false },
+                    .{ .greedy_only = true, .has_sm = true },
+                    .{ .greedy_only = false, .has_sm = false },
+                };
+                const final_wn_passes = [_]FinalPass{
+                    .{ .greedy_only = true, .has_sm = false },
+                    .{ .greedy_only = true, .has_sm = true },
+                };
+                const seg_passes: []const FinalPass = if (!is_final)
+                    &non_final_passes
+                else if (seq_len == 1)
+                    &final_w1_passes
+                else
+                    &final_wn_passes;
+                for (seg_passes) |sp| {
+                    const greedy_only_pw = sp.greedy_only;
+                    const has_sm = sp.has_sm;
 
                     var inputs: [precompiled_graph.max_seg_inputs]Array = @splat(.{ .ctx = null });
                     var n_in: usize = 0;
@@ -31669,7 +31687,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
                         .seg_has_ple = seg_has_ple,
                         .has_prev_ple = has_prev_ple,
                         .is_final = is_final,
-                        .greedy_only = true,
+                        .greedy_only = greedy_only_pw,
                         .has_sm = has_sm,
                         .stride_tag = stride_tag,
                         .seg_lazy_mode = seg_lazy_mode,
@@ -31708,7 +31726,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
                         .seq_len = seq_len,
                         .is_linear = is_linear,
                         .qsa_mode = qsa_mode,
-                        .greedy_only = true,
+                        .greedy_only = greedy_only_pw,
                         .has_suppress_mask = has_sm,
                         .df2_tap_mode = df2_tap_mode,
                         .use_solo_lazy_gdn = false,
@@ -31747,7 +31765,7 @@ fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c
     }
 
     const elapsed_ms = @as(f64, @floatFromInt(precompiled_graph.monoNs() -| t0_ns)) / 1e6;
-    log.info("[qwen4_hint8] prewarmed sparse-QSA solo verify NativeGraphs (W=3..{d}, compiled={d}, {d:.1} ms)\n", .{
+    log.info("[qwen4_hint8] prewarmed sparse-QSA solo verify NativeGraphs (W=1..{d}, compiled={d}, {d:.1} ms)\n", .{
         w_hi, compiled_total, elapsed_ms,
     });
 }
