@@ -17,7 +17,7 @@ const drafter = @import("src/drafter.zig");
 const passes = @import("src/passes.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.1.0";
+pub const version = "0.3.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "nvfp4_ds41",
