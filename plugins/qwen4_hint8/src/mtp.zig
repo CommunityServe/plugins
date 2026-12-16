@@ -12560,9 +12560,23 @@ fn commitRoundWithEvalBatchOpts5(
         trunk_slot.kv_pool_epoch +%= 1;
     };
 
+    const n_full_layers = m.layers.len -| c.linearLayerCount();
+    const all_full_mask: u16 = if (n_full_layers >= 16)
+        0xFFFF
+    else if (n_full_layers == 0)
+        0
+    else
+        (@as(u16, 1) << @intCast(n_full_layers)) - 1;
+    const all_layers_batched_skip = !solo_kv_pool_active and
+        n_full_layers <= 16 and
+        (skip_gdn or solo_lazy_commit) and
+        ((skip_kv_mask & all_full_mask) == all_full_mask) and
+        ((skip_qsa_mask & all_full_mask) == all_full_mask);
+
     var gi: usize = 0;
     var qi: usize = 0;
-    for (m.layers, 0..) |*l, li| {
+    if (!all_layers_batched_skip) {
+        for (m.layers, 0..) |*l, li| {
         const l_u32: u32 = @intCast(li);
         switch (l.attn) {
             .linear => {
@@ -12881,6 +12895,7 @@ fn commitRoundWithEvalBatchOpts5(
                 qi += 1;
             },
         }
+    }
     }
     if (solo_kv_pool_active) {
         solo_kv_pool_wrote_any = false;
@@ -17073,7 +17088,9 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     const c = m.config;
     const n_lanes = trees.len;
     if (!mlx.streamIsGpu(s) or m.layers.len == 0 or mlx.mlx_array_dtype(m.embed_w) != .bfloat16) return false;
-    if (n_lanes < 2 or n_lanes > max_group_lanes or n_lanes > gdn.max_bat_cache_batch) return false;
+    // Avoid paying 45-63 ms cold 11-segment NativeGraph captures on transient small drain shapes
+    // (`n_lanes < 16`, e.g. lanes=10, 7, 6 during batch tail drain).
+    if (n_lanes < 16 or n_lanes > max_group_lanes or n_lanes > gdn.max_bat_cache_batch) return false;
     if (!all_same_w or !all_full_joined or m_c <= 0 or m_c > 1024 or m_c > max_rope_bat_rows) return false;
     const wk_bat = row_len[0];
     if (wk_bat < 2 or wk_bat > 32) return false;
@@ -23681,6 +23698,10 @@ pub fn draftStepGroup(
     const n_lanes = fs.len;
     const planner_on = group_planner.isPlannerActiveForLanes(n_lanes);
     const t0: u64 = if (prof_on or planner_on) mtpProfNowNs() else 0;
+    // Guarantee any previously staged batched DFlash2 overlap is invalidated on every early exit,
+    // refusal, error, or non-overlap branch unless explicitly consumed by `takeBatchDf2Overlap`.
+    var overlap_handled = false;
+    defer if (!overlap_handled) clearBatchDf2OverlapForModel(@intFromPtr(m));
     if (n_lanes < 1 or n_lanes > max_group_lanes) {
         return abi.Verdict.refuse(.unsupported, "qwen4_hint8: group size unsupported");
     }
@@ -23701,6 +23722,7 @@ pub fn draftStepGroup(
             return abi.Verdict.refuse(.unsupported, "qwen4_hint8: invalid group forward");
         }
         mtp_slots[0].clearOpenVerify();
+        clearBatchDf2OverlapForModel(@intFromPtr(m));
         try draftStepSampledSolo(m, mw, trunk_slots[0], mtp_slots[0], f0, &outs[0]);
         return .ok;
     }
@@ -23778,6 +23800,7 @@ pub fn draftStepGroup(
         };
         var bout: abi.ForwardOut = .{};
         clearLazyGdnCommitForModel(@intFromPtr(m));
+        clearBatchDf2OverlapForModel(@intFromPtr(m));
         try model_mod.forwardBatched(m, trunk_slots, mtp_opt_buf[0..n_lanes], &bf, &bout);
         const logits_all: Array = .{ .ctx = bout.logits.ctx };
         defer _ = mlx.mlx_array_free(logits_all);
@@ -23994,7 +24017,26 @@ pub fn draftStepGroup(
                     const ac_k = fs[k_af].accept_cap;
                     ds_allow_fork_buf[di_af] = if (ac_k == 0) 0 else @intCast(@min(ac_k, 3));
                 }
-                if (try dflash2_mod.Dflash2State.draftBlockBatchPooledLazyFork(
+                overlap_handled = true;
+                const overlap_hit: ?dflash2_mod.Dflash2State.LazyDraftBatchFork = if (use_df2_pool and n_draft == n_lanes and n_lanes >= 16 and batchDf2OverlapEnabled())
+                    takeBatchDf2Overlap(
+                        @intFromPtr(m),
+                        trunk_slots[0..n_lanes],
+                        ds_ptrs[0..n_lanes],
+                        ds_anchors[0..n_lanes],
+                        ds_offsets_buf[0..n_lanes],
+                        ds_allow_fork_buf[0..n_lanes],
+                        ds_sms[0..n_lanes],
+                        max_drafts_grp,
+                        m.df2_kv_pool.active_count,
+                        m.df2_kv_pool.cap,
+                        m.df2_kv_pool.write_epoch,
+                    )
+                else blk_ov_miss: {
+                    clearBatchDf2OverlapForModel(@intFromPtr(m));
+                    break :blk_ov_miss null;
+                };
+                if (overlap_hit orelse try dflash2_mod.Dflash2State.draftBlockBatchPooledLazyFork(
                     if (use_df2_pool) &m.df2_kv_pool else null,
                     ds_ptrs[0..n_draft],
                     dw,
@@ -24454,38 +24496,62 @@ pub fn draftStepGroup(
     }
 
     const uses_path_packs = fork_active and !all_lanes_seq_prefix;
-    var gdn_bat_committed = false;
-    if (use_bat_gdn_commit and have_bat_caps and (all_seq_prefix or fork_active) and n_lin > 0 and
+    const will_stage_df2_overlap = batchDf2OverlapEnabled() and
+        kit.zeroMlxEnabled() and
+        fork_active and
+        n_draft == n_lanes and
+        n_lanes >= 16 and
+        dflash2_mod.df2GroupKvPoolEnabled() and
+        dflash2_mod.df2BatchCommitKvEnabled() and
+        batch_ctx and
+        !skip_nospec_ctx;
+    const can_run_bat_gdn_commit = use_bat_gdn_commit and have_bat_caps and (all_seq_prefix or fork_active) and n_lin > 0 and
         caps[0].gdn_root_ssms[0].ctx != null and
         (caps[0].gdn_final_ssms[0].ctx != null or (caps[0].gdn_no_root and groupGdnLazyCommitEnabled())) and
-        caps[0].gdn_preworks[0].k.ctx != null and caps[0].gdn_conv_inputs[0].ctx != null)
-    {
-        try commitGroupGdnBatched(
-            m,
-            trunk_slots[0..n_lanes],
-            mtp_slots[0..n_lanes],
-            caches[0..n_lanes],
-            base_cops,
-            n_lanes,
-            if (uses_path_packs) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
-            uses_path_packs,
-            all_full_accept,
-            all_root_accept,
-            caps[0].gdn_no_root,
-            caps[0].gdn_final_convs[0..n_lin],
-            caps[0].gdn_final_ssms[0..n_lin],
-            caps[0].gdn_root_ssms[0..n_lin],
-            caps[0].gdn_root_ssm_scales[0..n_lin],
-            caps[0].gdn_root_ssm_syncs[0..n_lin],
-            caps[0].gdn_preworks[0..n_lin],
-            caps[0].gdn_conv_inputs[0..n_lin],
-            true,
-            if (is_persist_gdn_grp) @as(usize, @intCast(caps[0].gdn_persist_cap)) else 0,
-            if (is_persist_gdn_grp) caps[0].gdn_persist_gen else 0,
-            if (is_persist_gdn_grp) gdn_persist_rows[0..n_lanes] else &.{},
-            &eval_batch,
-            m.s,
-        );
+        caps[0].gdn_preworks[0].k.ctx != null and caps[0].gdn_conv_inputs[0].ctx != null;
+    // In persistent lazy-commit GDN mode, `commitGroupGdnBatched` launches ZERO GPU kernels (pure CPU
+    // 180-array clone/swap/free ~0.25-0.30 ms). Defer it until AFTER `evalAsyncSlice(&kick_arrs)` so
+    // the GPU immediately starts `commit + DF2 ctx + Round N+1 DF2 draft` while CPU swaps GDN state!
+    const defer_persist_gdn_commit = can_run_bat_gdn_commit and
+        will_stage_df2_overlap and
+        is_persist_gdn_grp and
+        groupPersistGdnEnabled() and
+        groupGdnLazyCommitEnabled() and
+        caps[0].gdn_no_root and
+        n_lanes <= max_group_lanes and
+        caps[0].gdn_persist_cap <= @as(c_int, @intCast(max_group_lanes)) and
+        m.config.linearLayerCount() <= max_verify_lin and
+        mlx.streamIsGpu(m.s);
+    var gdn_bat_committed = false;
+    if (can_run_bat_gdn_commit) {
+        if (!defer_persist_gdn_commit) {
+            try commitGroupGdnBatched(
+                m,
+                trunk_slots[0..n_lanes],
+                mtp_slots[0..n_lanes],
+                caches[0..n_lanes],
+                base_cops,
+                n_lanes,
+                if (uses_path_packs) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+                uses_path_packs,
+                all_full_accept,
+                all_root_accept,
+                caps[0].gdn_no_root,
+                caps[0].gdn_final_convs[0..n_lin],
+                caps[0].gdn_final_ssms[0..n_lin],
+                caps[0].gdn_root_ssms[0..n_lin],
+                caps[0].gdn_root_ssm_scales[0..n_lin],
+                caps[0].gdn_root_ssm_syncs[0..n_lin],
+                caps[0].gdn_preworks[0..n_lin],
+                caps[0].gdn_conv_inputs[0..n_lin],
+                true,
+                if (is_persist_gdn_grp) @as(usize, @intCast(caps[0].gdn_persist_cap)) else 0,
+                if (is_persist_gdn_grp) caps[0].gdn_persist_gen else 0,
+                if (is_persist_gdn_grp) gdn_persist_rows[0..n_lanes] else &.{},
+                &eval_batch,
+                m.s,
+            );
+        }
         gdn_bat_committed = true;
     } else if (use_bat_cache_grp and have_bat_caps and !is_persist_gdn_grp and (all_full_accept or all_root_accept)) {
         for (0..n_lin) |gi_c| {
@@ -24533,7 +24599,7 @@ pub fn draftStepGroup(
             }
         }
     }
-    if (groupGdnEarlyKickEnabled()) {
+    if (groupGdnEarlyKickEnabled() and !will_stage_df2_overlap) {
         // Wake GPU immediately on batched GDN/PLE/KV+QSA commit ops before the per-lane & DFlash2 CPU loop.
         eval_batch.asyncFlush();
         if (n_lanes > 0) trunk_slots[0].round_writes.flushNext();
@@ -24682,6 +24748,7 @@ pub fn draftStepGroup(
         };
         for (0..path_len) |pi| outs[k].round.tokens[pi] = open_k.tree.tokens[@intCast(path[pi])];
     }
+    var used_df2_pool_stage = false;
     if (n_ctx > 0) {
         var used_df2_pool = false;
         if (can_fast_df2_taps and dflash2_mod.df2GroupKvPoolEnabled() and n_ctx >= 2) {
@@ -24695,6 +24762,7 @@ pub fn draftStepGroup(
                 ctx_p0s[0..n_ctx],
                 m.s,
             );
+            used_df2_pool_stage = used_df2_pool;
         } else {
             if (m.df2_kv_pool.active_count > 0) {
                 for (0..n_ctx) |bi_ex| {
@@ -24775,6 +24843,131 @@ pub fn draftStepGroup(
         );
     }
     eval_batch.flush();
+    // Wave 22: 0-ULP Batched DFlash2 Pre-Launch Overlap.
+    // Stage & asynchronously flush Round N+1's read-only DFlash2 batch draft (coalesced into the
+    // open commit+ctx CB when `eval_batch` is empty, i.e. `df2_defer == 2` and `!df2AsyncCtxEnabled()`)
+    // BEFORE returning to `mlx-serve`, hiding `mlx-serve`'s 1.4-3.0 ms SSE streaming & prep loop.
+    var did_kick_overlap = false;
+    if (will_stage_df2_overlap and used_df2_pool_stage and n_ctx == n_lanes and !ctx_any_copy) {
+        var can_stage = true;
+        var next_offsets: [max_group_lanes]c_int = @splat(0);
+        var next_allow_fork: [max_group_lanes]i32 = @splat(3);
+        var next_ds_ptrs: [max_group_lanes]*const dflash2_mod.Dflash2State = undefined;
+        // Require a single shared, evaluated (or null) suppress mask across all lanes so `maskKey`
+        // + a retained `mask_hold` prevents raw wrapper-pointer ABA across rounds.
+        const sm_key0: usize = draft_overlap.maskKey(if (ds_sms[0]) |sm| sm.ctx else null);
+        if (sm_key0 == 1) can_stage = false;
+        if (can_stage) {
+            for (0..n_lanes) |ks| {
+                const sm_k: usize = draft_overlap.maskKey(if (ds_sms[ks]) |sm| sm.ctx else null);
+                if (sm_k != sm_key0) {
+                    can_stage = false;
+                    break;
+                }
+                const nt = lane_next_toks[ks];
+                if (nt >= m.config.vocab_size or std.mem.indexOfScalar(u32, stopTokensOf(&fs[ks]), nt) != null) {
+                    can_stage = false;
+                    break;
+                }
+                const next_off: c_int = offsets[ks] + lane_path_lens_i32[ks];
+                if (ctx_ds[ks].absLen() != @as(usize, @intCast(next_off)) or fs[ks].accept_cap < 3) {
+                    can_stage = false;
+                    break;
+                }
+                next_offsets[ks] = next_off;
+                next_allow_fork[ks] = 3;
+                next_ds_ptrs[ks] = ctx_ds[ks];
+            }
+        }
+        if (can_stage) {
+            var mask_hold: Array = .{ .ctx = null };
+            var mask_hold_ok = true;
+            if (ds_sms[0]) |sm0| {
+                mask_hold = cmm.cloneArr(sm0) catch blk_mh_err: {
+                    mask_hold_ok = false;
+                    break :blk_mh_err .{ .ctx = null };
+                };
+            }
+            if (mask_hold_ok) {
+                errdefer cmm.freeArr(&mask_hold);
+                const q2_stage: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
+                if (dflash2_mod.Dflash2State.draftBlockBatchPooledLazyFork(
+                    &m.df2_kv_pool,
+                    next_ds_ptrs[0..n_lanes],
+                    dw,
+                    lane_next_toks[0..n_lanes],
+                    next_offsets[0..n_lanes],
+                    next_allow_fork[0..n_lanes],
+                    m.embed_w,
+                    &m.lm_head,
+                    q2_stage,
+                    ds_sms[0..n_lanes],
+                    max_drafts_grp,
+                ) catch null) |staged_fres| {
+                    const kick_arrs = [_]Array{ staged_fres.picks, staged_fres.modes, staged_fres.anc_all, staged_fres.pos_all };
+                    evalAsyncSlice(&kick_arrs);
+                    did_kick_overlap = true;
+                    storeBatchDf2Overlap(
+                        @intFromPtr(m),
+                        trunk_slots[0..n_lanes],
+                        next_ds_ptrs[0..n_lanes],
+                        lane_next_toks[0..n_lanes],
+                        next_offsets[0..n_lanes],
+                        next_allow_fork[0..n_lanes],
+                        sm_key0,
+                        mask_hold,
+                        max_drafts_grp,
+                        m.df2_kv_pool.active_count,
+                        m.df2_kv_pool.cap,
+                        m.df2_kv_pool.write_epoch,
+                        staged_fres,
+                    );
+                    mask_hold = .{ .ctx = null };
+                    if (!g_batch_df2_overlap_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged 0-ULP Batched DFlash2 pre-launch overlap (B={d}, W={d})\n", .{
+                            n_lanes, 1 + staged_fres.eff_drafts,
+                        });
+                    }
+                } else {
+                    cmm.freeArr(&mask_hold);
+                }
+            }
+        }
+    }
+    if (will_stage_df2_overlap and !did_kick_overlap and groupGdnEarlyKickEnabled() and n_lanes > 0) {
+        trunk_slots[0].round_writes.flushNext();
+    }
+    if (defer_persist_gdn_commit) {
+        errdefer clearBatchDf2OverlapForModel(@intFromPtr(m));
+        try commitGroupGdnBatched(
+            m,
+            trunk_slots[0..n_lanes],
+            mtp_slots[0..n_lanes],
+            caches[0..n_lanes],
+            base_cops,
+            n_lanes,
+            if (uses_path_packs) lane_path_packs[0..n_lanes] else lane_path_lens_i32[0..n_lanes],
+            uses_path_packs,
+            all_full_accept,
+            all_root_accept,
+            caps[0].gdn_no_root,
+            caps[0].gdn_final_convs[0..n_lin],
+            caps[0].gdn_final_ssms[0..n_lin],
+            caps[0].gdn_root_ssms[0..n_lin],
+            caps[0].gdn_root_ssm_scales[0..n_lin],
+            caps[0].gdn_root_ssm_syncs[0..n_lin],
+            caps[0].gdn_preworks[0..n_lin],
+            caps[0].gdn_conv_inputs[0..n_lin],
+            true,
+            @as(usize, @intCast(caps[0].gdn_persist_cap)),
+            caps[0].gdn_persist_gen,
+            gdn_persist_rows[0..n_lanes],
+            &eval_batch,
+            m.s,
+        );
+        // Zero-cost no-op in persist_mode; safety flush if commitGroupGdnBatched ever appends to eval_batch.
+        eval_batch.flush();
+    }
     if (planner_on and target_w <= group_planner.effectiveMaxWidth()) {
         const elapsed_ns = mtpProfNowNs() -| t0;
         const round_ms: f32 = @as(f32, @floatFromInt(elapsed_ns)) / 1e6;
@@ -24906,6 +25099,7 @@ pub fn draftVerifyGroup(
         };
         var bout: abi.ForwardOut = .{};
         clearLazyGdnCommitForModel(@intFromPtr(m));
+        clearBatchDf2OverlapForModel(@intFromPtr(m));
         try model_mod.forwardBatched(m, trunk_slots, mtp_opt_buf[0..n_lanes], &bf, &bout);
         const logits_all: Array = .{ .ctx = bout.logits.ctx };
         defer _ = mlx.mlx_array_free(logits_all);
@@ -25861,10 +26055,194 @@ pub fn tombstoneSlotInPersistentGroup(m: *load_mod.LoadedModel, slot: *model_mod
     m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
     slot.kv_pool_bound = false;
     tombstoneSlotBindings(slot);
+    clearBatchDf2OverlapForModel(@intFromPtr(m));
+}
+
+const BatchDf2OverlapState = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    valid: bool = false,
+    model_ptr: usize = 0,
+    n_lanes: usize = 0,
+    max_drafts_grp: usize = 0,
+    eff_drafts: usize = 0,
+    df2_pool_active: usize = 0,
+    df2_pool_cap: usize = 0,
+    df2_pool_write_epoch: u64 = 0,
+    sm_key: usize = 0,
+    mask_hold: Array = .{ .ctx = null },
+    slot_ptrs: [max_group_lanes]usize = @splat(0),
+    ds_ptrs: [max_group_lanes]usize = @splat(0),
+    ds_epochs: [max_group_lanes]u64 = @splat(0),
+    ds_pool_gens: [max_group_lanes]u64 = @splat(0),
+    anchors: [max_group_lanes]u32 = @splat(0),
+    offsets: [max_group_lanes]c_int = @splat(0),
+    allow_fork: [max_group_lanes]i32 = @splat(0),
+    picks: Array = .{ .ctx = null },
+    modes: Array = .{ .ctx = null },
+    anc_all: Array = .{ .ctx = null },
+    pos_all: Array = .{ .ctx = null },
+};
+
+var g_batch_df2_overlap: BatchDf2OverlapState = .{};
+var g_batch_df2_overlap_active: std.atomic.Value(bool) = .init(false);
+var g_batch_df2_overlap_flag: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=off, 2=on
+var g_batch_df2_overlap_logged: std.atomic.Value(bool) = .init(false);
+
+fn batchDf2OverlapEnabled() bool {
+    const cached = g_batch_df2_overlap_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_DF2_OVERLAP")) |v|
+        v[0] != 0 and v[0] != '0'
+    else
+        kit.zeroMlxEnabled();
+    g_batch_df2_overlap_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+pub fn clearBatchDf2OverlapForModel(model_ptr: usize) void {
+    if (!g_batch_df2_overlap_active.load(.acquire)) return;
+    var old: [5]Array = @splat(.{ .ctx = null });
+    {
+        _ = std.c.pthread_mutex_lock(&g_batch_df2_overlap.mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_batch_df2_overlap.mu);
+        if (g_batch_df2_overlap.valid and (model_ptr == 0 or g_batch_df2_overlap.model_ptr == model_ptr)) {
+            old = .{ g_batch_df2_overlap.picks, g_batch_df2_overlap.modes, g_batch_df2_overlap.anc_all, g_batch_df2_overlap.pos_all, g_batch_df2_overlap.mask_hold };
+            g_batch_df2_overlap.picks = .{ .ctx = null };
+            g_batch_df2_overlap.modes = .{ .ctx = null };
+            g_batch_df2_overlap.anc_all = .{ .ctx = null };
+            g_batch_df2_overlap.pos_all = .{ .ctx = null };
+            g_batch_df2_overlap.mask_hold = .{ .ctx = null };
+            g_batch_df2_overlap.valid = false;
+            g_batch_df2_overlap_active.store(false, .release);
+        }
+    }
+    for (&old) |*a| cmm.freeArr(a);
+}
+
+fn storeBatchDf2Overlap(
+    model_ptr: usize,
+    slots: []const *model_mod.SlotState,
+    ds_list: []const *const dflash2_mod.Dflash2State,
+    anchors: []const u32,
+    offsets: []const c_int,
+    allow_fork: []const i32,
+    sm_key: usize,
+    mask_hold: Array,
+    max_drafts_grp: usize,
+    df2_pool_active: usize,
+    df2_pool_cap: usize,
+    df2_pool_write_epoch: u64,
+    fres: dflash2_mod.Dflash2State.LazyDraftBatchFork,
+) void {
+    var old: [5]Array = @splat(.{ .ctx = null });
+    {
+        _ = std.c.pthread_mutex_lock(&g_batch_df2_overlap.mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_batch_df2_overlap.mu);
+        if (g_batch_df2_overlap.valid) {
+            old = .{ g_batch_df2_overlap.picks, g_batch_df2_overlap.modes, g_batch_df2_overlap.anc_all, g_batch_df2_overlap.pos_all, g_batch_df2_overlap.mask_hold };
+        }
+        const n = slots.len;
+        g_batch_df2_overlap.model_ptr = model_ptr;
+        g_batch_df2_overlap.n_lanes = n;
+        g_batch_df2_overlap.max_drafts_grp = max_drafts_grp;
+        g_batch_df2_overlap.eff_drafts = fres.eff_drafts;
+        g_batch_df2_overlap.df2_pool_active = df2_pool_active;
+        g_batch_df2_overlap.df2_pool_cap = df2_pool_cap;
+        g_batch_df2_overlap.df2_pool_write_epoch = df2_pool_write_epoch;
+        g_batch_df2_overlap.sm_key = sm_key;
+        g_batch_df2_overlap.mask_hold = mask_hold;
+        for (0..n) |i| {
+            g_batch_df2_overlap.slot_ptrs[i] = @intFromPtr(slots[i]);
+            g_batch_df2_overlap.ds_ptrs[i] = @intFromPtr(ds_list[i]);
+            g_batch_df2_overlap.ds_epochs[i] = ds_list[i].epoch;
+            g_batch_df2_overlap.ds_pool_gens[i] = ds_list[i].pool_gen;
+            g_batch_df2_overlap.anchors[i] = anchors[i];
+            g_batch_df2_overlap.offsets[i] = offsets[i];
+            g_batch_df2_overlap.allow_fork[i] = allow_fork[i];
+        }
+        g_batch_df2_overlap.picks = fres.picks;
+        g_batch_df2_overlap.modes = fres.modes;
+        g_batch_df2_overlap.anc_all = fres.anc_all;
+        g_batch_df2_overlap.pos_all = fres.pos_all;
+        g_batch_df2_overlap.valid = true;
+        g_batch_df2_overlap_active.store(true, .release);
+    }
+    for (&old) |*a| cmm.freeArr(a);
+}
+
+fn takeBatchDf2Overlap(
+    model_ptr: usize,
+    slots: []const *model_mod.SlotState,
+    ds_list: []const *const dflash2_mod.Dflash2State,
+    anchors: []const u32,
+    offsets: []const c_int,
+    allow_fork: []const i32,
+    sms: []const ?Array,
+    max_drafts_grp: usize,
+    df2_pool_active: usize,
+    df2_pool_cap: usize,
+    df2_pool_write_epoch: u64,
+) ?dflash2_mod.Dflash2State.LazyDraftBatchFork {
+    if (!g_batch_df2_overlap_active.load(.acquire)) return null;
+    var stale: [5]Array = @splat(.{ .ctx = null });
+    var hit: ?dflash2_mod.Dflash2State.LazyDraftBatchFork = null;
+    {
+        _ = std.c.pthread_mutex_lock(&g_batch_df2_overlap.mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_batch_df2_overlap.mu);
+        if (g_batch_df2_overlap.valid) {
+            const n = slots.len;
+            var ok = (g_batch_df2_overlap.model_ptr == model_ptr and
+                g_batch_df2_overlap.n_lanes == n and
+                g_batch_df2_overlap.max_drafts_grp == max_drafts_grp and
+                g_batch_df2_overlap.df2_pool_active == df2_pool_active and
+                g_batch_df2_overlap.df2_pool_cap == df2_pool_cap and
+                g_batch_df2_overlap.df2_pool_write_epoch == df2_pool_write_epoch);
+            if (ok) {
+                const want_sm_key = g_batch_df2_overlap.sm_key;
+                for (0..n) |i| {
+                    const sm_k = draft_overlap.maskKey(if (sms[i]) |sm| sm.ctx else null);
+                    if (sm_k != want_sm_key or
+                        g_batch_df2_overlap.slot_ptrs[i] != @intFromPtr(slots[i]) or
+                        g_batch_df2_overlap.ds_ptrs[i] != @intFromPtr(ds_list[i]) or
+                        g_batch_df2_overlap.ds_epochs[i] != ds_list[i].epoch or
+                        g_batch_df2_overlap.ds_pool_gens[i] != ds_list[i].pool_gen or
+                        g_batch_df2_overlap.anchors[i] != anchors[i] or
+                        g_batch_df2_overlap.offsets[i] != offsets[i] or
+                        g_batch_df2_overlap.allow_fork[i] != allow_fork[i])
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                hit = .{
+                    .picks = g_batch_df2_overlap.picks,
+                    .modes = g_batch_df2_overlap.modes,
+                    .anc_all = g_batch_df2_overlap.anc_all,
+                    .pos_all = g_batch_df2_overlap.pos_all,
+                    .eff_drafts = g_batch_df2_overlap.eff_drafts,
+                };
+                stale[4] = g_batch_df2_overlap.mask_hold;
+            } else {
+                stale = .{ g_batch_df2_overlap.picks, g_batch_df2_overlap.modes, g_batch_df2_overlap.anc_all, g_batch_df2_overlap.pos_all, g_batch_df2_overlap.mask_hold };
+            }
+            g_batch_df2_overlap.picks = .{ .ctx = null };
+            g_batch_df2_overlap.modes = .{ .ctx = null };
+            g_batch_df2_overlap.anc_all = .{ .ctx = null };
+            g_batch_df2_overlap.pos_all = .{ .ctx = null };
+            g_batch_df2_overlap.mask_hold = .{ .ctx = null };
+            g_batch_df2_overlap.valid = false;
+            g_batch_df2_overlap_active.store(false, .release);
+        }
+    }
+    for (&stale) |*a| cmm.freeArr(a);
+    return hit;
 }
 
 /// Releases all persistent batched GDN and PLE handles for `model_ptr` on model unload.
 pub fn clearPersistentGroupsForModel(model_ptr: usize) void {
+    clearBatchDf2OverlapForModel(model_ptr);
     if (g_persist_gdn_active.load(.acquire)) {
         var det: DetachedPersistGdn = .{};
         {
@@ -31381,7 +31759,7 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
                 try mlx.check(mlx.mlx_eval(ev_v));
             }
             if (hc.hcSmallMNaxEnabled()) {
-                for ([_]c_int{ 64, 256, 512 }) |m_sm| {
+                for ([_]c_int{ 28, 40, 64, 256, 512 }) |m_sm| {
                     if (!tnx.qwen4.hc.canUseHcSmallMNax(hc_cnt, hidden_c, 256, m_sm)) continue;
                     var h_sm = try zeroArrMtp(&[_]c_int{ 1, m_sm, 4 * hidden_c }, .bfloat16, s);
                     defer cmm.freeArr(&h_sm);
@@ -31414,7 +31792,7 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
             if (mw.routed == .hint4l and moe_e == 256 and moe_topk == 8 and hidden_c == 2048 and moe_inter == 512) {
                 const h4 = &mw.routed.hint4l;
                 const fmt256: h8l.Format = .{ .h = 256, .scale = .block, .b = 256 };
-                for ([_]c_int{ 64, 256, 512 }) |m_b| {
+                for ([_]c_int{ 28, 40, 64, 256, 512 }) |m_b| {
                     var x_b = try zeroArrMtp(&[_]c_int{ m_b, hidden_c }, .bfloat16, s);
                     defer cmm.freeArr(&x_b);
                     var qx_b = try tnx.quantizeI8(x_b, fmt256, .x, s);
