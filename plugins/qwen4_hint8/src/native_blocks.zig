@@ -1782,28 +1782,30 @@ pub fn Blocks(
 
                 pub fn gdnRouteKernel(route: GdnRoute, tb: u32, vector_gate: bool) !mlx.mlx_fast_metal_kernel {
                     if (!isZeroMlx()) return raw_gk.gdnRouteKernel(route, tb, vector_gate);
-                    return switch (route) {
-                        .stock => getGdnKernel(vector_gate),
-                        .blocked => getGdnKernelBlocked(tb),
-                        .pipelined => getGdnKernelPipelined(),
-                    };
+                    if (route == .stock) return getGdnKernel(vector_gate);
+                    if (route == .blocked) return getGdnKernelBlocked(tb);
+                    return getGdnKernelPipelined();
                 }
 
                 pub fn gdnSetGrid(config: mlx.mlx_fast_metal_kernel_config, route: GdnRoute, dv: c_int, hv: c_int, batch: c_int) !void {
                     if (!isZeroMlx()) return raw_gk.gdnSetGrid(config, route, dv, hv, batch);
-                    switch (route) {
-                        .stock => {
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dv, batch * hv));
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
-                        },
-                        .blocked => {
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256 * @divExact(dv, 32), hv, batch));
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
-                        },
-                        .pipelined => {
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 128 * @divExact(dv, 16), hv, batch));
-                            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
-                        },
+                    if (route == .stock) {
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, dv, batch * hv));
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, 4, 1));
+                    } else if (route == .blocked) {
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 256 * @divExact(dv, 32), hv, batch));
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
+                    } else if (route == .pipelined) {
+                        if (comptime @hasField(GdnRoute, "pipelined_wide")) {
+                            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DB", 16));
+                        }
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 128 * @divExact(dv, 16), hv, batch));
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 128, 1, 1));
+                    } else {
+                        // Forward-compatible with newer kits' `.pipelined_wide` (DB=32).
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DB", 32));
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 8 * dv, hv, batch));
+                        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 256, 1, 1));
                     }
                 }
 

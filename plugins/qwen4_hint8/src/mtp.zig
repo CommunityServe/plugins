@@ -31019,7 +31019,7 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
 /// Does NOT call `mlx_clear_cache()`, preserving prewarmed 18K prefill slabs in `SlabPool`.
 fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) !void {
     const c = m.config;
-    const w_lim: usize = @min(@as(usize, @intCast(@max(max_w, 1))), 8);
+    const w_lim: usize = @min(@as(usize, @intCast(@max(max_w, 1))), 12);
     const hidden_c: c_int = @intCast(c.hidden_size);
     const q_gs = mlx.mlx_optional_int.some(64);
     const q4_bits = mlx.mlx_optional_int.some(4);
@@ -31034,42 +31034,47 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
         const win_pw: usize = @max(@as(usize, dcfg.sliding_window), 16);
 
         if (draft_overlap.enabled() and q_len_pw > 0 and q_len_pw <= dflash2_mod.max_block_size) {
-            const toks_pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
-            const pars_pw = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6 };
-            var w_v: usize = 2;
-            while (w_v <= w_lim) : (w_v += 1) {
-                var want_pw = try zeroArrMtp(&[_]c_int{@intCast(w_v)}, .int32, s);
-                defer cmm.freeArr(&want_pw);
-                var verdicts: [8]?draft_overlap.Verdict = @splat(null);
-                defer for (&verdicts) |*vo| {
-                    if (vo.*) |*vv| vv.deinit();
-                };
-                var v_ev: [8]Array = @splat(.{ .ctx = null });
-                var v_n: usize = 0;
-                var p_v: usize = 2;
-                while (p_v <= w_v) : (p_v += 1) {
-                    const vd = try draft_overlap.verdict(want_pw, toks_pw[0..w_v], pars_pw[0..w_v], &.{}, p_v, q_len_pw, .{
-                        .max_accept = p_v - 1,
-                        .vocab = @max(@as(usize, c.vocab_size), 16),
-                        .p0 = 0,
-                        .head = 0,
-                        .cap = win_pw + 32,
-                        .cur_ctx_len = 0,
-                        .skip = 1,
-                        .eff_ctx_len = @max(win_pw -| 1, 1),
-                        .kps = 48,
-                        .window = win_pw,
-                        .mask_token = dcfg.mask_token_id,
-                        .n_chains = p_v,
-                    }, s);
-                    verdicts[v_n] = vd;
-                    v_ev[v_n] = vd.info;
-                    v_n += 1;
-                }
-                if (v_n > 0) {
-                    const vv = mlx.mlx_vector_array_new_data(&v_ev, v_n);
-                    defer _ = mlx.mlx_vector_array_free(vv);
-                    try mlx.check(mlx.mlx_eval(vv));
+            const toks_pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            const pars_pw = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+            const q_lens_pw = [_]usize{ q_len_pw, 5 };
+            for (q_lens_pw, 0..) |q_v, qi_pw| {
+                if (q_v == 0 or q_v > dflash2_mod.max_block_size) continue;
+                if (qi_pw > 0 and q_v == q_len_pw) continue;
+                var w_v: usize = 2;
+                while (w_v <= w_lim) : (w_v += 1) {
+                    var want_pw = try zeroArrMtp(&[_]c_int{@intCast(w_v)}, .int32, s);
+                    defer cmm.freeArr(&want_pw);
+                    var verdicts: [12]?draft_overlap.Verdict = @splat(null);
+                    defer for (&verdicts) |*vo| {
+                        if (vo.*) |*vv| vv.deinit();
+                    };
+                    var v_ev: [12]Array = @splat(.{ .ctx = null });
+                    var v_n: usize = 0;
+                    var p_v: usize = 2;
+                    while (p_v <= @min(w_v, 12)) : (p_v += 1) {
+                        const vd = try draft_overlap.verdict(want_pw, toks_pw[0..w_v], pars_pw[0..w_v], &.{}, p_v, q_v, .{
+                            .max_accept = p_v - 1,
+                            .vocab = @max(@as(usize, c.vocab_size), 16),
+                            .p0 = 0,
+                            .head = 0,
+                            .cap = win_pw + 32,
+                            .cur_ctx_len = 0,
+                            .skip = 1,
+                            .eff_ctx_len = @max(win_pw -| 1, 1),
+                            .kps = 48,
+                            .window = win_pw,
+                            .mask_token = dcfg.mask_token_id,
+                            .n_chains = p_v,
+                        }, s);
+                        verdicts[v_n] = vd;
+                        v_ev[v_n] = vd.info;
+                        v_n += 1;
+                    }
+                    if (v_n > 0) {
+                        const vv = mlx.mlx_vector_array_new_data(&v_ev, v_n);
+                        defer _ = mlx.mlx_vector_array_free(vv);
+                        try mlx.check(mlx.mlx_eval(vv));
+                    }
                 }
             }
         }

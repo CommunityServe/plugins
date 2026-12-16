@@ -755,21 +755,35 @@ fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stre
     const pool_m: c_int = std.math.clamp(parsed, 0, 32768);
     if (pool_m < 4096) return;
 
-    // Hold full target slab concurrency simultaneously so SlabPool actually allocates the 2nd 512 MiB
-    // and 3rd/4th 384 MiB slabs on top of `attn.prewarmIfEnabled` (which returned 1x 512 MiB, 2x 384 MiB,
-    // 3x 192 MiB to the free buckets) rather than merely popping and returning the existing ones.
-    const SlabSpec = struct { sh: [3]c_int, dt: mlx.mlx_dtype };
-    const extra_slabs = [_]SlabSpec{
-        .{ .sh = .{ 1, pool_m, 12288 }, .dt = .bfloat16 }, // 1st 512 MiB class slab (reuses attn prewarm)
-        .{ .sh = .{ 1, pool_m, 12288 }, .dt = .bfloat16 }, // 2nd 512 MiB class slab (new)
-        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 1st 384 MiB class slab (reuses attn prewarm)
-        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 2nd 384 MiB class slab (reuses attn prewarm)
-        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 3rd 384 MiB class slab (new)
-        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 4th 384 MiB class slab (new)
-        .{ .sh = .{ 1, pool_m, 2048 }, .dt = .bfloat16 }, // 1st 96 MiB class slab (new)
-        .{ .sh = .{ 1, pool_m, 2048 }, .dt = .bfloat16 }, // 2nd 96 MiB class slab (new)
+    // Hold full target slab concurrency simultaneously so SlabPool allocates and faults in all
+    // Request #1 prefill transients + persistent KV/QSA/GDN/DFlash2 slabs during server boot
+    // (eliminating ~1,000+ mid-prefill newBuffer/OS page-fault stalls on Request #1).
+    const SlabSpec = struct { d1: ?c_int, d2: c_int, count: usize };
+    const specs = [_]SlabSpec{
+        // Large prefill transients (reuses attn.prewarmIfEnabled's 1x512 + 2x384 + 3x192 MiB)
+        .{ .d1 = null, .d2 = 12288, .count = 2 }, // 512 MiB class (d1 = pool_m)
+        .{ .d1 = null, .d2 = 10240, .count = 4 }, // 384 MiB class (d1 = pool_m)
+        .{ .d1 = null, .d2 = 2048, .count = 5 }, // 96 MiB class (2 prior + 3 Request #1)
+        .{ .d1 = 32768, .d2 = 1024, .count = 1 }, // 64 MiB class
+        .{ .d1 = 16384, .d2 = 1024, .count = 20 }, // 32 MiB class (10 full-attn K+V caches)
+        .{ .d1 = 12288, .d2 = 1024, .count = 1 }, // 24 MiB class
+        .{ .d1 = 6144, .d2 = 1024, .count = 23 }, // 12 MiB class (QSA kv_preq + DFlash2 caps)
+        .{ .d1 = 3072, .d2 = 1024, .count = 10 }, // 6 MiB class
+        .{ .d1 = 1536, .d2 = 1024, .count = 3 }, // 3 MiB class
+        .{ .d1 = 1024, .d2 = 1024, .count = 26 }, // 2 MiB class
+        .{ .d1 = 768, .d2 = 1024, .count = 12 }, // 1.5 MiB class
+        .{ .d1 = 512, .d2 = 1024, .count = 112 }, // 1 MiB class (30 GDN states + intermediates)
+        .{ .d1 = 384, .d2 = 1024, .count = 12 }, // 0.75 MiB class
+        .{ .d1 = 256, .d2 = 1024, .count = 12 }, // 0.5 MiB class
+        .{ .d1 = 128, .d2 = 1024, .count = 56 }, // 0.25 MiB class
+        .{ .d1 = 96, .d2 = 1024, .count = 68 }, // 0.1875 MiB class
     };
-    var bufs: [extra_slabs.len]mlx.mlx_array = @splat(.{ .ctx = null });
+    const max_slabs: usize = comptime blk_sum: {
+        var total: usize = 0;
+        for (specs) |sp| total += sp.count;
+        break :blk_sum total;
+    };
+    var bufs: [max_slabs]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (&bufs) |*b| {
         if (b.ctx != null) {
             _ = mlx.mlx_array_free(b.*);
@@ -777,20 +791,23 @@ fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stre
         }
     };
     var n_ok: usize = 0;
-    for (extra_slabs, 0..) |spec, si| {
-        var arr = mlx.mlx_array_new();
-        if (mlx.mlx_zeros(&arr, &spec.sh, 3, spec.dt, s) != 0) {
-            _ = mlx.mlx_array_free(arr);
-            break;
+    outer: for (specs) |sp| {
+        const sh = [3]c_int{ 1, sp.d1 orelse pool_m, sp.d2 };
+        for (0..sp.count) |_| {
+            var arr = mlx.mlx_array_new();
+            if (mlx.mlx_zeros(&arr, &sh, 3, .bfloat16, s) != 0) {
+                _ = mlx.mlx_array_free(arr);
+                break :outer;
+            }
+            bufs[n_ok] = arr;
+            n_ok += 1;
         }
-        bufs[si] = arr;
-        n_ok += 1;
     }
     if (n_ok > 0) {
         const ev = mlx.mlx_vector_array_new_data(&bufs, n_ok);
         defer _ = mlx.mlx_vector_array_free(ev);
         mlx.check(mlx.mlx_eval(ev)) catch {};
-        log.info("[qwen4_hint8] prewarmed {d} extra Zero-MLX SlabPool prefill slabs (M={d})\n", .{ n_ok, pool_m });
+        log.info("[qwen4_hint8] prewarmed {d} Zero-MLX SlabPool prefill slabs (M={d})\n", .{ n_ok, pool_m });
     }
 }
 
