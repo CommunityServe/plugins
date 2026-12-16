@@ -1219,6 +1219,14 @@ pub fn forward(
         var flat_ids = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat_ids);
         try mlx.check(mlx.mlx_reshape(&flat_ids, resolved.arr, &[_]c_int{seq_len}, 1, s));
+        if (kit.zeroMlxEnabled() and batch == 1) {
+            var fused_tiled = mlx.mlx_array_new();
+            const out_sh = [_]c_int{ batch, seq_len, hc_cnt * @as(c_int, @intCast(c.hidden_size)) };
+            if (mlx.mlx_embed_take_tile(&fused_tiled, m.embed_w, flat_ids, hc_cnt, &out_sh, 3, s) == 0) {
+                break :blk fused_tiled;
+            }
+            _ = mlx.mlx_array_free(fused_tiled);
+        }
         var emb = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(emb);
         try mlx.check(mlx.mlx_take_axis(&emb, m.embed_w, flat_ids, 0, s));

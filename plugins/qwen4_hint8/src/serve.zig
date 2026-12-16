@@ -861,6 +861,37 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         out.* = abi.Verdict.named(.failed, @errorName(e));
         return null;
     };
+    if (comptime kit.has_quicksilver) {
+        if (native_weights_opt) |nw| {
+            // Pre-fault clean read-only pages of `embed_tokens.weight` (1 byte per 16 KB page,
+            // zero extra memory) so Request #1's scattered vocab gather does not take OS page faults.
+            const embed_names = [_][]const u8{
+                "model.language_model.embed_tokens.weight",
+                "language_model.model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+            };
+            for (embed_names) |ename| {
+                if (nw.shards.getBytes(ename)) |eb| {
+                    var acc: u8 = 0;
+                    var off: usize = 0;
+                    while (off < eb.len) : (off += 16384) {
+                        acc ^= eb[off];
+                    }
+                    std.mem.doNotOptimizeAway(acc);
+                    break;
+                }
+            }
+            log.info("[qwen4_hint8] native_weights: cached={d} aligned={d} ({d:.1} MB in {d} slabs) max_mb={d} fails={d} err={s}\n", .{
+                nw.cachedCount(),
+                nw.aligned_arena.copied_tensor_count,
+                @as(f64, @floatFromInt(nw.aligned_arena.total_copied_bytes)) / (1024.0 * 1024.0),
+                nw.aligned_arena.slabs.items.len,
+                nw.align_max_bytes >> 20,
+                nw.align_fail_count,
+                nw.align_last_err orelse "none",
+            });
+        }
+    }
     if (std.c.getenv("MLX_SERVE_QWEN4_POOL_CAP_MB")) |raw| {
         const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         const cap_mb = std.fmt.parseInt(usize, trimmed, 10) catch 0;

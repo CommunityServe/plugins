@@ -34,6 +34,12 @@ fn makeResidentCb(queue_raw: ?*anyopaque, buf_raw: *anyopaque) void {
     }
 }
 
+fn evictResidentCb(queue_raw: ?*anyopaque, buf_raw: *anyopaque) void {
+    if (queue_raw) |q| {
+        qs.backend.metal.evictBufferResident(q, buf_raw);
+    }
+}
+
 /// Wrap a zero-copy borrowed `qs.Tensor` (backed by a shard `MTLBuffer` owned by `ctx.wraps`)
 /// into a non-owning Quicksilver `qs.mlx.mlx_array`.
 fn wrapBorrowedTensor(t: qs.Tensor) qs.Error!qs_mlx.mlx_array {
@@ -79,6 +85,10 @@ fn evictShardsFromContext(ctx: *qs.Context, shards: *const qs.ShardedSafetensors
 pub const NativeWeightSource = struct {
     allocator: Allocator,
     shards: qs.ShardedSafetensors,
+    aligned_arena: qs.AlignedWeightArena = .{ .allocator = std.heap.c_allocator },
+    align_max_bytes: usize = qs.AlignedWeightArena.DEFAULT_MAX_TENSOR_BYTES,
+    align_fail_count: usize = 0,
+    align_last_err: ?[]const u8 = null,
     cached_handles: std.StringHashMapUnmanaged(qs_mlx.mlx_array) = .empty,
     ctx: ?*qs.Context = null,
     pinned_alive: bool = false,
@@ -127,6 +137,8 @@ pub const NativeWeightSource = struct {
         self.* = .{
             .allocator = allocator,
             .shards = shards,
+            .aligned_arena = qs.AlignedWeightArena.init(allocator),
+            .align_max_bytes = qs.AlignedWeightArena.resolveMaxAlignCopyBytes(),
             .cached_handles = .empty,
             .ctx = ctx,
             .pinned_alive = true,
@@ -171,13 +183,21 @@ pub const NativeWeightSource = struct {
         self.cached_handles.deinit(self.allocator);
         self.cached_handles = .empty;
 
-        // 2. Evict shard buffers from Metal's `MTLResidencySet` + `ctx.wraps` and commit ONCE,
-        //    strictly BEFORE `shards.deinitWithWraps` unmaps the backing pages.
+        // 2. Evict shard buffers and aligned-weight slabs from Metal's `MTLResidencySet` + `ctx.wraps`
+        //    and commit ONCE, strictly BEFORE releasing slab buffers or unmapping the backing pages.
         if (self.ctx) |ctx| {
+            const evict_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.dev.info.backend == .metal)
+                &evictResidentCb
+            else
+                null;
+            const evicted_slabs = self.aligned_arena.evictFromResidency(ctx.queue.raw, evict_fn);
             evictShardsFromContext(ctx, &self.shards);
+            if (evicted_slabs) ctx.commitResidency();
+            self.aligned_arena.deinit();
             self.shards.deinitWithWraps(&ctx.wraps);
             self.ctx = null;
         } else {
+            self.aligned_arena.deinit();
             self.shards.deinit();
         }
         self.resident_chunk_count = 0;
@@ -226,7 +246,35 @@ pub const NativeWeightSource = struct {
         const meta = self.shards.getMeta(name) orelse return .{};
         const ctx = self.ctx orelse return .{};
 
-        const tensor = self.shards.wrapTensor(ctx.dev, &ctx.wraps, meta.name) catch return .{};
+        const raw_tensor = self.shards.wrapTensor(ctx.dev, &ctx.wraps, meta.name) catch return .{};
+        var tensor = raw_tensor;
+        const nbytes = raw_tensor.nbytes();
+        if (ctx.dev.info.has_unified_memory and
+            raw_tensor.host_ptr != null and
+            qs.AlignedWeightArena.needsAlignment(raw_tensor.byte_offset, nbytes, self.align_max_bytes))
+        {
+            const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.dev.info.backend == .metal)
+                &makeResidentCb
+            else
+                null;
+            const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.host_ptr.?))[0..nbytes];
+            if (self.aligned_arena.copyAligned(
+                ctx.dev,
+                src_bytes,
+                meta.shape[0..meta.ndim],
+                meta.dtype,
+                ctx.queue.raw,
+                resident_fn,
+            )) |aligned_t| {
+                tensor = aligned_t;
+                if (self.aligned_arena.takeResidencyDirty()) {
+                    ctx.commitResidency();
+                }
+            } else |e| {
+                self.align_fail_count += 1;
+                if (self.align_last_err == null) self.align_last_err = @errorName(e);
+            }
+        }
         const arr = wrapBorrowedTensor(tensor) catch return .{};
 
         self.cached_handles.put(self.allocator, meta.name, arr) catch {
@@ -407,6 +455,11 @@ test "gpu-q4h8: native_weights zero-copy Source get/cache/replace/release lifecy
     const data_ptr = qs_mlx.mlx_array_data_float32(w_arr) orelse return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), data_ptr[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), data_ptr[3], 1e-6);
+    // Unaligned safetensors header payload (8 + hdr.len not divisible by 128) is promoted to 128B alignment.
+    if (native.align_max_bytes >= 16) {
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(data_ptr) % qs.AlignedWeightArena.DEFAULT_ALIGNMENT);
+        try std.testing.expect(native.aligned_arena.copied_tensor_count >= 1);
+    }
 
     // Replace swaps cached handle and takes ownership of replacement.
     const repl_vals = [_]f32{ 9.0, 8.0, 7.0, 6.0 };
