@@ -755,9 +755,9 @@ fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stre
     const pool_m: c_int = std.math.clamp(parsed, 0, 32768);
     if (pool_m < 4096) return;
 
-    // Hold full target slab concurrency simultaneously so SlabPool allocates and faults in all
-    // Request #1 prefill transients + persistent KV/QSA/GDN/DFlash2 slabs during server boot
-    // (eliminating ~1,000+ mid-prefill newBuffer/OS page-fault stalls on Request #1).
+    // Hold full target slab concurrency simultaneously so SlabPool allocates, 16 KiB page-faults,
+    // and registers Metal residency for all Request #1 prefill transients + persistent KV/QSA/GDN/
+    // DFlash2 slabs during server boot (eliminating mid-prefill newBuffer/OS page-fault stalls).
     const SlabSpec = struct { d1: ?c_int, d2: c_int, count: usize };
     const specs = [_]SlabSpec{
         // Large prefill transients (reuses attn.prewarmIfEnabled's 1x512 + 2x384 + 3x192 MiB)
@@ -778,6 +778,27 @@ fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stre
         .{ .d1 = 128, .d2 = 1024, .count = 56 }, // 0.25 MiB class
         .{ .d1 = 96, .d2 = 1024, .count = 68 }, // 0.1875 MiB class
     };
+    if (comptime kit.has_quicksilver and @hasDecl(kit.qs.mlx, "topUpPoolSpecs")) {
+        var warm_specs: [specs.len]kit.qs.pool.WarmSpec = undefined;
+        var target_slabs: usize = 0;
+        for (specs, 0..) |sp, idx| {
+            const rows: usize = @intCast(sp.d1 orelse pool_m);
+            const cols: usize = @intCast(sp.d2);
+            warm_specs[idx] = .{
+                .bytes = rows * cols * 2, // bfloat16 = 2 bytes
+                .count = sp.count,
+            };
+            target_slabs += sp.count;
+        }
+        const st = kit.qs.mlx.topUpPoolSpecs(&warm_specs, 8 * 1024 * 1024 * 1024);
+        log.info("[qwen4_hint8] topped up {d}/{d} Zero-MLX SlabPool prefill slabs via topUpPoolSpecs ({d:.1} MB, M={d})\n", .{
+            st.slabs,
+            target_slabs,
+            @as(f64, @floatFromInt(st.bytes)) / (1024.0 * 1024.0),
+            pool_m,
+        });
+        return;
+    }
     const max_slabs: usize = comptime blk_sum: {
         var total: usize = 0;
         for (specs) |sp| total += sp.count;
@@ -910,9 +931,6 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         wide_reserve.acquireAndArmIfEnabled();
     }
     @import("attn.zig").prewarmIfEnabled(s);
-    if (zero_mlx) {
-        prewarmZeroMlxPrefillSlabsIfEnabled(c, s);
-    }
     @import("gdn.zig").prewarmIfEnabled(s);
     @import("hint8_moe.zig").prewarmIfEnabled(s);
     @import("hc.zig").prewarmIfEnabled(s);
@@ -953,6 +971,16 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     }
     @import("mtp.zig").prewarmVerifyDecodeIfEnabled(&sv.loaded, s);
     @import("model.zig").prewarmIfEnabled(&sv.loaded, s);
+    if (zero_mlx) {
+        // Synchronize all boot prewarms BEFORE prewarming prefill slabs and committing Metal
+        // residency once, so AlignedWeightArena slabs, 30 GiB expert cache, and all 371 prefill
+        // slabs are 100% wired in MTLResidencySet across the cool gate before Request #1 arrives.
+        mlx.check(mlx.mlx_synchronize(s)) catch {};
+        prewarmZeroMlxPrefillSlabsIfEnabled(c, s);
+        if (comptime kit.has_quicksilver and @hasDecl(kit.qs.mlx, "commitResidency")) {
+            kit.qs.mlx.commitResidency();
+        }
+    }
     out.* = .ok;
     return sv;
 }
