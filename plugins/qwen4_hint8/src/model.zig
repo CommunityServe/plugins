@@ -932,6 +932,20 @@ pub fn syncArr(arr: Array) void {
     const ev = mlx.mlx_vector_array_new_value(arr);
     defer _ = mlx.mlx_vector_array_free(ev);
     mlx.check(mlx.mlx_eval(ev)) catch {};
+    if (kit.zeroMlxEnabled()) {
+        mlx.check(mlx.mlx_synchronize(.{ .ctx = null })) catch {};
+    }
+}
+
+pub fn evalArrsNoSync(arrs: []const Array) void {
+    const ev = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev);
+    for (arrs) |a| {
+        if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, a);
+    }
+    if (mlx.mlx_vector_array_size(ev) > 0) {
+        mlx.check(mlx.mlx_eval(ev)) catch {};
+    }
 }
 
 pub fn syncArrs(arrs: []const Array) void {
@@ -940,7 +954,12 @@ pub fn syncArrs(arrs: []const Array) void {
     for (arrs) |a| {
         if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, a);
     }
-    if (mlx.mlx_vector_array_size(ev) > 0) mlx.check(mlx.mlx_eval(ev)) catch {};
+    if (mlx.mlx_vector_array_size(ev) > 0) {
+        mlx.check(mlx.mlx_eval(ev)) catch {};
+        if (kit.zeroMlxEnabled()) {
+            mlx.check(mlx.mlx_synchronize(.{ .ctx = null })) catch {};
+        }
+    }
 }
 
 fn savePrevMoeArrs(prev: *[7]Array, prev_n: *usize, moe_res: h8m.MoeForwardOut) !void {
@@ -1657,7 +1676,7 @@ pub fn forward(
                     try h8m.asyncEvalArrs(&.{h});
                 }
                 if (prev_moe_n[1] > 0) {
-                    syncArrs(prev_moe_arrs[1][0..prev_moe_n[1]]);
+                    evalArrsNoSync(prev_moe_arrs[1][0..prev_moe_n[1]]);
                     for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
                     prev_moe_n[1] = 0;
                 }
@@ -3736,7 +3755,7 @@ pub fn forwardPrefillGroup(
                 try h8m.asyncEvalArrs(&.{h});
             }
             if (prev_moe_n[1] > 0) {
-                syncArrs(prev_moe_arrs[1][0..prev_moe_n[1]]);
+                evalArrsNoSync(prev_moe_arrs[1][0..prev_moe_n[1]]);
                 for (prev_moe_arrs[1][0..prev_moe_n[1]]) |*pa| cmm.freeArr(pa);
                 prev_moe_n[1] = 0;
             }
