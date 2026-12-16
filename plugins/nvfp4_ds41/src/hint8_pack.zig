@@ -29,7 +29,7 @@ const A = mlx.mlx_array;
 /// macOS's clonefile(2): a copy-on-write clone of a file or a whole directory tree (APFS).
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
-pub const Error = error{ Hint8PackNotLevel5, Hint8PackExists, Hint8PackSourceStores, Hint8PackClone, Hint8PackSave };
+pub const Error = error{ Hint8PackNotLevel5, Hint8PackExists, Hint8PackSourceStores, Hint8PackClone, Hint8PackSave, Hint8PackPathRelative };
 
 /// Model `m`'s level-5 table as the side shard under `out_dir` (`hint8/trunk.safetensors`, with the marker's facts as
 /// its metadata); `out_dir` exists. The model's plan must be level 5's and built.
@@ -99,6 +99,11 @@ pub fn writeShardPlanted(gpa: std.mem.Allocator, io: std.Io, m: *const dsv41.Dsv
 /// The new pack `out` from the source pack `src` and model `m` (`src` loaded at level 5): every entry of `src` but
 /// config.json cloned, the side shard, then config.json with the marker.
 pub fn writePack(gpa: std.mem.Allocator, io: std.Io, src: []const u8, out: []const u8, m: *const dsv41.Dsv41Model) !void {
+    // Both paths absolute, checked before anything is read or cloned: clonefile and the opens below take them as given.
+    for ([_][]const u8{ src, out }) |p| if (!std.fs.path.isAbsolute(p)) {
+        std.debug.print("[dsv41-hint8-pack] REFUSED: {s} is a relative path; DSV41_HINT8_PACK and DSV41_HINT8_PACK_OUT take absolute paths\n", .{p});
+        return error.Hint8PackPathRelative;
+    };
     var sd = try std.Io.Dir.openDirAbsolute(io, src, .{ .iterate = true });
     defer sd.close(io);
     const cfg_text = try sd.readFileAlloc(io, "config.json", gpa, .limited(4 << 20));
@@ -133,6 +138,9 @@ pub fn writePack(gpa: std.mem.Allocator, io: std.Io, src: []const u8, out: []con
     const shard = try std.fmt.allocPrint(gpa, "{s}/" ++ marker.file, .{out});
     defer gpa.free(shard);
     try fsyncPath(gpa, shard);
+    const shard_dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ out, std.fs.path.dirname(marker.file).? });
+    defer gpa.free(shard_dir);
+    try fsyncPath(gpa, shard_dir);
     try verifyShard(gpa, io, m, out);
     const marked = try marker.withMarker(gpa, cfg_text, @intCast(m.trunk8.plan.layers));
     defer gpa.free(marked);
@@ -231,6 +239,13 @@ fn fsyncPath(gpa: std.mem.Allocator, path: []const u8) !void {
 
 fn getenv(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+}
+
+test "dsv41 hint8 pack: the converter mode refuses a relative source or output path by name before it reads or clones anything" {
+    const t = std.testing;
+    const m: *const dsv41.Dsv41Model = undefined;
+    try t.expectError(error.Hint8PackPathRelative, writePack(t.allocator, t.io, "/nonexistent-hint8-src", "rel/hint8-out", m));
+    try t.expectError(error.Hint8PackPathRelative, writePack(t.allocator, t.io, "rel/hint8-src", "/nonexistent-hint8-out", m));
 }
 
 test "dsv41 hint8 pack: write a converted pack's level-5 HINT8-RF trunk as a new pack beside it (DSV41_HINT8_PACK, DSV41_HINT8_PACK_OUT)" {
