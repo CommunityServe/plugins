@@ -4406,7 +4406,7 @@ pub fn hookQuantizedMatmul(
     }
     const gs = if (group_size.has_value) group_size.value else 64;
     const b = if (bits.has_value) bits.value else 4;
-    if (!transpose or gs != 64 or b != 4) {
+    if (!transpose or gs != 64 or (b != 4 and b != 2)) {
         if (logEnabled()) {
             raw_kit.log.info("[quicksilver-fail] hookQuantizedMatmul: unsupported transpose={any} gs={d} bits={d}\n", .{ transpose, gs, b });
         }
@@ -4417,6 +4417,9 @@ pub fn hookQuantizedMatmul(
     var st = resolveTensor(sess, scales) catch |err| return logFailErr("hookQuantizedMatmul.resolveScales", err);
     var bt = resolveTensor(sess, biases) catch |err| return logFailErr("hookQuantizedMatmul.resolveBiases", err);
     if (xt.ndim < 2 or wt.ndim != 2) return logFail("hookQuantizedMatmul", "unsupported ndim");
+    if (xt.dtype != .bfloat16 or st.dtype != .bfloat16 or bt.dtype != .bfloat16) {
+        return logFail("hookQuantizedMatmul", "unsupported non-bf16 dtype");
+    }
     if (!xt.isRowContiguous()) xt = ensureContiguousTensor(sess, xt) catch |err| return logFailErr("hookQuantizedMatmul.ensureContigX", err);
     if (!wt.isRowContiguous()) wt = ensureContiguousTensor(sess, wt) catch |err| return logFailErr("hookQuantizedMatmul.ensureContigW", err);
     if (!st.isRowContiguous()) st = ensureContiguousTensor(sess, st) catch |err| return logFailErr("hookQuantizedMatmul.ensureContigScales", err);
@@ -4424,7 +4427,32 @@ pub fn hookQuantizedMatmul(
     var out_dims = xt.shape;
     out_dims[xt.ndim - 1] = wt.shape[0];
     const dst = sess.allocArenaTensor(out_dims[0..xt.ndim], xt.dtype) catch |err| return logFailErr("hookQuantizedMatmul.allocTensor", err);
-    ext.ops.q4G64Gemm(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst) catch |err| return logFailErr("hookQuantizedMatmul.q4G64Gemm", err);
+
+    const bits_u: u32 = @intCast(b);
+    const pack_u: u32 = 32 / bits_u;
+    const N_u: u32 = @intCast(wt.shape[0]);
+    const K_u: u32 = @as(u32, @intCast(wt.shape[1])) * pack_u;
+    const M_u: u32 = if (K_u > 0) @intCast(xt.elemCount() / K_u) else 0;
+    const scratch_bytes = qs.mlx_nax_qmm.scratchBytesNeeded(
+        sess.ctx.dev,
+        M_u,
+        N_u,
+        K_u,
+        bits_u,
+        xt.byte_offset,
+        wt.byte_offset,
+        st.byte_offset,
+    );
+    var scratch_opt: ?ext.Tensor = null;
+    if (scratch_bytes > 0) {
+        const s_len = std.math.cast(i32, scratch_bytes) orelse return logFail("hookQuantizedMatmul", "scratch size overflow");
+        scratch_opt = sess.allocArenaTensor(&.{s_len}, .uint8) catch |err| return logFailErr("hookQuantizedMatmul.allocScratch", err);
+    }
+    if (b == 4) {
+        ext.ops.q4G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt) catch |err| return logFailErr("hookQuantizedMatmul.q4G64GemmWithScratch", err);
+    } else {
+        ext.ops.q2G64GemmWithScratch(sess.ctx.dev, &sess.ctx.pipelines, sess.enc, xt, wt, st, bt, dst, scratch_opt) catch |err| return logFailErr("hookQuantizedMatmul.q2G64GemmWithScratch", err);
+    }
     return assignSlot(sess, res, dst);
 }
 

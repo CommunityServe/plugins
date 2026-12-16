@@ -5665,7 +5665,9 @@ pub fn prewarmCompileDecode(m: *const load_mod.LoadedModel, s: Stream) void {
         };
         // Release temporary small decode buffers from MLX's BufferCache so the first 16K prefill starts
         // with the exact same clean cache state as `COMPILE_DECODE=0` (`wide_reserve` slabs are immune).
-        _ = mlx.mlx_clear_cache();
+        if (!kit.zeroMlxEnabled()) {
+            _ = mlx.mlx_clear_cache();
+        }
         const elapsed_ms = @as(f64, @floatFromInt(@max(@as(i64, 0), monoNs() - t0))) / 1e6;
         if (prewarm_all) {
             kit.log.info(

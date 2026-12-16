@@ -35407,3 +35407,7 @@ test "gpu-q4h8: Wave 31B HINT8 GEMV fast5 (x_smem) 0-ULP parity" {
 test "gpu-q4h8: Wave 31B HC B=1 wave-balance (L2 NSG4 + L1 BM2) 0-ULP parity" {
     try tnx.qwen4.hc.suiteWave31HcB1Parity();
 }
+
+comptime {
+    _ = @import("mlx_0ulp_oracle_test.zig");
+}

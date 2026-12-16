@@ -14,6 +14,10 @@ const mtp_mod = @import("mtp.zig");
 const dflash2_mod = @import("dflash2.zig");
 const hessian = @import("hessian.zig");
 const wide_reserve = @import("wide_reserve.zig");
+const native_cache_mod = @import("native_cache.zig");
+const native_weights_mod = if (kit.has_quicksilver) @import("native_weights.zig") else struct {
+    pub const NativeWeightSource = opaque {};
+};
 
 const gpa = std.heap.c_allocator;
 
@@ -317,6 +321,9 @@ fn totalRamBytes() u64 {
 pub const Served = struct {
     loaded: load_mod.LoadedModel,
     caps: abi.Caps,
+    zero_mlx: bool = false,
+    native_weights: ?*native_weights_mod.NativeWeightSource = null,
+    native_caches: std.AutoHashMapUnmanaged(u32, *native_cache_mod.NativeSlotCache) = .empty,
     slots: std.AutoHashMapUnmanaged(u32, *model_mod.SlotState) = .empty,
     mtp_slots: std.AutoHashMapUnmanaged(u32, *mtp_mod.MtpSlotState) = .empty,
     open_verify_slot: ?u32 = null,
@@ -326,6 +333,7 @@ pub const Served = struct {
     cb_limits: BatchCbLimits = .{},
 
     fn maybeRaiseWarmPoolCap(self: *Served, b_cnt: usize) void {
+        if (self.zero_mlx) return;
         if (b_cnt < 2 or !warmPoolCapsEnabled()) return;
         if (b_cnt <= self.pool_cap_checked_batch) return;
         if (b_cnt <= self.pool_cap_batch and self.pool_cap_held) return;
@@ -344,6 +352,14 @@ pub const Served = struct {
             if (b_cnt > self.pool_cap_batch) self.pool_cap_batch = b_cnt;
         }
         self.pool_cap_checked_batch = b_cnt;
+    }
+
+    fn nativeCacheFor(self: *Served, id: u32) !*native_cache_mod.NativeSlotCache {
+        if (self.native_caches.get(id)) |nc| return nc;
+        const nc = try native_cache_mod.NativeSlotCache.init(gpa, self.loaded.layers.len);
+        errdefer nc.deinit();
+        try self.native_caches.put(gpa, id, nc);
+        return nc;
     }
 
     fn slotFor(self: *Served, id: u32) !*model_mod.SlotState {
@@ -388,10 +404,13 @@ pub const Served = struct {
         // by another slot's next state, so drop every batched GDN state cache entry (ABA guard). Cheap
         // no-op beyond an epoch bump when the cache is disabled/empty.
         self.loaded.gdn_scratch.invalidateBatCache();
+        if (self.native_caches.fetchRemove(id)) |kv| {
+            kv.value.deinit();
+        }
     }
 
     fn deinit(self: *Served) void {
-        self.cb_limits.restore();
+        if (!self.zero_mlx) self.cb_limits.restore();
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&self.loaded));
         mtp_mod.clearPersistentGroupsForModel(@intFromPtr(&self.loaded));
         self.loaded.trunk_kv_pool.deinit();
@@ -407,12 +426,24 @@ pub const Served = struct {
             gpa.destroy(ms.*);
         }
         self.mtp_slots.deinit(gpa);
+        var ncit = self.native_caches.valueIterator();
+        while (ncit.next()) |nc| nc.*.deinit();
+        self.native_caches.deinit(gpa);
+        // Free `loaded` STRICTLY BEFORE `native_weights` so zero tensor handles outlive the mmap.
         self.loaded.deinit();
-        if (self.pool_cap_held) {
-            g_ssm_pool_caps.release(@intFromPtr(self));
-            self.pool_cap_held = false;
+        if (comptime kit.has_quicksilver) {
+            if (self.native_weights) |nw| {
+                nw.deinit();
+                self.native_weights = null;
+            }
         }
-        wide_reserve.releaseAndDisarmIfLast();
+        if (!self.zero_mlx) {
+            if (self.pool_cap_held) {
+                g_ssm_pool_caps.release(@intFromPtr(self));
+                self.pool_cap_held = false;
+            }
+            wide_reserve.releaseAndDisarmIfLast();
+        }
     }
 };
 
@@ -421,6 +452,7 @@ fn servedOf(mp: *anyopaque) *Served {
 }
 
 pub fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    if (kit.zeroMlxEnabled()) return false;
     return !ple_table.isUnusedModelKey(key.slice());
 }
 
@@ -461,19 +493,353 @@ fn rawHostOfLoadCtx(ctx: *const abi.LoadCtx) ?*const anyopaque {
     return ctx.host;
 }
 
+// ── Zero-MLX ABI Edge Marshalling Helpers ────────────────────────────────────
+
+fn copyForwardSafe(src: *const abi.Forward) abi.Forward {
+    var dst: abi.Forward = std.mem.zeroes(abi.Forward);
+    const n = if (src.size == 0) @sizeOf(abi.Forward) else @min(@as(usize, src.size), @sizeOf(abi.Forward));
+    @memcpy(@as([*]u8, @ptrCast(&dst))[0..n], @as([*]const u8, @ptrCast(src))[0..n]);
+    return dst;
+}
+
+const EdgeImports = struct {
+    ids: mlx.mlx_array = .{ .ctx = null },
+    suppress_mask: mlx.mlx_array = .{ .ctx = null },
+    hidden_in: mlx.mlx_array = .{ .ctx = null },
+    embeds: mlx.mlx_array = .{ .ctx = null },
+    mask_add: mlx.mlx_array = .{ .ctx = null },
+    key_mask: mlx.mlx_array = .{ .ctx = null },
+    media: mlx.mlx_array = .{ .ctx = null },
+    mrope: mlx.mlx_array = .{ .ctx = null },
+
+    fn deinit(self: *EdgeImports) void {
+        inline for (.{ "ids", "suppress_mask", "hidden_in", "embeds", "mask_add", "key_mask", "media", "mrope" }) |name| {
+            const p = &@field(self, name);
+            if (p.ctx != null) {
+                _ = mlx.mlx_array_free(p.*);
+                p.* = .{ .ctx = null };
+            }
+        }
+    }
+};
+
+fn importEdgeField(
+    comptime field_name: []const u8,
+    f_local: *abi.Forward,
+    src: *const abi.Forward,
+    dst_slot: *mlx.mlx_array,
+) !void {
+    if (!@hasField(abi.Forward, field_name)) return;
+    const fits = src.size == 0 or src.size >= @offsetOf(abi.Forward, field_name) + @sizeOf(abi.Array);
+    if (!fits) return;
+    const raw_a = @field(src, field_name);
+    if (raw_a.ctx == null) return;
+    const imported = try kit.importEdgeArray(.{ .ctx = raw_a.ctx });
+    dst_slot.* = imported;
+    @field(f_local, field_name) = .{ .ctx = imported.ctx };
+}
+
+fn importIntoForward(f_local: *abi.Forward, src: *const abi.Forward, imp: *EdgeImports) !void {
+    try importEdgeField("ids", f_local, src, &imp.ids);
+    if (src.size == 0 or src.size >= @offsetOf(abi.Forward, "suppress_mask") + @sizeOf(abi.Array)) {
+        if (src.suppress_mask.ctx != null) {
+            const imported = try kit.importEdgeSuppressMask(.{ .ctx = src.suppress_mask.ctx });
+            imp.suppress_mask = imported;
+            f_local.suppress_mask = .{ .ctx = imported.ctx };
+        }
+    }
+    try importEdgeField("hidden_in", f_local, src, &imp.hidden_in);
+    try importEdgeField("embeds", f_local, src, &imp.embeds);
+    try importEdgeField("mask_add", f_local, src, &imp.mask_add);
+    try importEdgeField("key_mask", f_local, src, &imp.key_mask);
+    try importEdgeField("media", f_local, src, &imp.media);
+    try importEdgeField("mrope", f_local, src, &imp.mrope);
+}
+
+const EdgeForwardGuard = struct {
+    f: abi.Forward = std.mem.zeroes(abi.Forward),
+    handles: [mtp_mod.max_group_lanes]abi.Handle = @splat(null),
+    n_handles: usize = 0,
+    imports: EdgeImports = .{},
+
+    fn initInPlace(self: *EdgeForwardGuard, sv: *Served, src: *const abi.Forward) !void {
+        self.* = .{};
+        self.f = copyForwardSafe(src);
+        errdefer self.deinit();
+
+        const n_caches: usize = if (src.mode == .batched_rows and src.positions.len > 1)
+            src.positions.len
+        else if (src.caches.len > 0)
+            src.caches.len
+        else if (src.slots.len > 0)
+            src.slots.len
+        else
+            1;
+        if (n_caches > self.handles.len) return error.TooManySlots;
+
+        for (0..n_caches) |i| {
+            const sid: u32 = if (src.slots.len > i) src.slots.slice()[i] else @intCast(i);
+            const nc = try sv.nativeCacheFor(sid);
+            if (src.positions.len > i) {
+                const pos_u: u64 = src.positions.slice()[i];
+                if (pos_u == 0) {
+                    nc.resetKeepCapacity();
+                } else {
+                    nc.truncate(pos_u);
+                }
+            }
+            self.handles[i] = nc.handle();
+        }
+        self.n_handles = n_caches;
+        self.f.cache_ops = &native_cache_mod.ops;
+        self.f.caches = abi.Span(abi.Handle).of(self.handles[0..n_caches]);
+
+        try importIntoForward(&self.f, src, &self.imports);
+    }
+
+    fn deinit(self: *EdgeForwardGuard) void {
+        self.imports.deinit();
+    }
+};
+
+const EdgeGroupGuard = struct {
+    fs: []abi.Forward = &.{},
+    handles: []abi.Handle = &.{},
+    imports: []EdgeImports = &.{},
+    init_n: usize = 0,
+
+    fn init(sv: *Served, srcs: []const abi.Forward) !EdgeGroupGuard {
+        const nu = srcs.len;
+        var g: EdgeGroupGuard = .{};
+        g.fs = try gpa.alloc(abi.Forward, nu);
+        errdefer gpa.free(g.fs);
+        g.handles = try gpa.alloc(abi.Handle, nu);
+        errdefer gpa.free(g.handles);
+        g.imports = try gpa.alloc(EdgeImports, nu);
+        errdefer gpa.free(g.imports);
+        @memset(g.handles, null);
+        @memset(g.imports, .{});
+        errdefer for (g.imports[0..g.init_n]) |*imp| imp.deinit();
+
+        for (srcs, 0..) |*src, k| {
+            g.fs[k] = copyForwardSafe(src);
+            const sid: u32 = if (src.slots.len > 0) src.slots.slice()[0] else @intCast(k);
+            const nc = try sv.nativeCacheFor(sid);
+            if (src.positions.len > 0) {
+                const pos_u: u64 = src.positions.slice()[0];
+                if (pos_u == 0) {
+                    nc.resetKeepCapacity();
+                } else {
+                    nc.truncate(pos_u);
+                }
+            }
+            g.handles[k] = nc.handle();
+            g.fs[k].cache_ops = &native_cache_mod.ops;
+            g.fs[k].caches = abi.Span(abi.Handle).of(g.handles[k .. k + 1]);
+            g.init_n = k + 1;
+            try importIntoForward(&g.fs[k], src, &g.imports[k]);
+        }
+        return g;
+    }
+
+    fn deinit(self: *EdgeGroupGuard) void {
+        for (self.imports[0..self.init_n]) |*imp| imp.deinit();
+        if (self.imports.len > 0) gpa.free(self.imports);
+        if (self.handles.len > 0) gpa.free(self.handles);
+        if (self.fs.len > 0) gpa.free(self.fs);
+        self.* = .{};
+    }
+};
+
+fn freeInternalForwardOut(out: *abi.ForwardOut, capture_len: usize) void {
+    if (out.logits.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        out.logits = .{};
+    }
+    if (out.hidden.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+        out.hidden = .{};
+    }
+    if (out.captured) |caps| {
+        for (0..capture_len) |ci| {
+            if (caps[ci].ctx != null) {
+                _ = mlx.mlx_array_free(.{ .ctx = caps[ci].ctx });
+                caps[ci] = .{};
+            }
+        }
+    }
+    if (@hasField(abi.ForwardOut, "draft_probs")) {
+        const has_dp = out.size == 0 or out.size >= @offsetOf(abi.ForwardOut, "draft_probs") + @sizeOf(abi.Array);
+        if (has_dp and out.draft_probs.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+            out.draft_probs = .{};
+        }
+    }
+}
+
+fn exportForwardOut(out: *abi.ForwardOut, capture_len: usize) !void {
+    errdefer freeInternalForwardOut(out, capture_len);
+
+    var exp_logits: mlx.mlx_array = .{ .ctx = null };
+    errdefer kit.freeEdgeArray(exp_logits);
+    if (out.logits.ctx != null) {
+        const internal: mlx.mlx_array = .{ .ctx = out.logits.ctx };
+        out.logits = .{};
+        defer _ = mlx.mlx_array_free(internal);
+        exp_logits = try kit.exportEdgeArray(internal);
+    }
+
+    var exp_hidden: mlx.mlx_array = .{ .ctx = null };
+    errdefer kit.freeEdgeArray(exp_hidden);
+    if (out.hidden.ctx != null) {
+        const internal: mlx.mlx_array = .{ .ctx = out.hidden.ctx };
+        out.hidden = .{};
+        defer _ = mlx.mlx_array_free(internal);
+        exp_hidden = try kit.exportEdgeArray(internal);
+    }
+
+    var exp_dp: mlx.mlx_array = .{ .ctx = null };
+    errdefer kit.freeEdgeArray(exp_dp);
+    const has_dp = @hasField(abi.ForwardOut, "draft_probs") and
+        (out.size == 0 or out.size >= @offsetOf(abi.ForwardOut, "draft_probs") + @sizeOf(abi.Array));
+    if (@hasField(abi.ForwardOut, "draft_probs")) {
+        if (has_dp and out.draft_probs.ctx != null) {
+            const internal: mlx.mlx_array = .{ .ctx = out.draft_probs.ctx };
+            out.draft_probs = .{};
+            defer _ = mlx.mlx_array_free(internal);
+            exp_dp = try kit.exportEdgeArray(internal);
+        }
+    }
+
+    var exp_caps_done: usize = 0;
+    errdefer if (out.captured) |caps| {
+        for (0..exp_caps_done) |ci| {
+            if (caps[ci].ctx != null) {
+                kit.freeEdgeArray(.{ .ctx = caps[ci].ctx });
+                caps[ci] = .{};
+            }
+        }
+    };
+    if (out.captured) |caps| {
+        for (0..capture_len) |ci| {
+            if (caps[ci].ctx != null) {
+                const internal: mlx.mlx_array = .{ .ctx = caps[ci].ctx };
+                caps[ci] = .{};
+                defer _ = mlx.mlx_array_free(internal);
+                const exported = try kit.exportEdgeArray(internal);
+                caps[ci] = .{ .ctx = exported.ctx };
+            }
+            exp_caps_done = ci + 1;
+        }
+    }
+
+    if (exp_logits.ctx != null) out.logits = .{ .ctx = exp_logits.ctx };
+    if (exp_hidden.ctx != null) out.hidden = .{ .ctx = exp_hidden.ctx };
+    if (@hasField(abi.ForwardOut, "draft_probs")) {
+        if (has_dp and exp_dp.ctx != null) out.draft_probs = .{ .ctx = exp_dp.ctx };
+    }
+}
+
+fn truncateNativeCacheToRoundPos(sv: *Served, slot_id: u32, round_pos: u64) void {
+    if (round_pos == 0) return;
+    if (sv.native_caches.get(slot_id)) |nc| {
+        nc.truncate(round_pos);
+    }
+}
+
+fn prewarmZeroMlxPrefillSlabsIfEnabled(c: *const cfg_mod.Config, s: mlx.mlx_stream) void {
+    if (!wide_reserve.isEnabled() or !mlx.streamIsGpu(s) or c.hidden_size < 2048) return;
+    const raw = std.c.getenv("MLX_SERVE_QWEN4_PREWARM_POOL_M") orelse return;
+    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    const parsed = std.fmt.parseInt(i32, trimmed, 10) catch 0;
+    const pool_m: c_int = std.math.clamp(parsed, 0, 32768);
+    if (pool_m < 4096) return;
+
+    // Hold full target slab concurrency simultaneously so SlabPool actually allocates the 2nd 512 MiB
+    // and 3rd/4th 384 MiB slabs on top of `attn.prewarmIfEnabled` (which returned 1x 512 MiB, 2x 384 MiB,
+    // 3x 192 MiB to the free buckets) rather than merely popping and returning the existing ones.
+    const SlabSpec = struct { sh: [3]c_int, dt: mlx.mlx_dtype };
+    const extra_slabs = [_]SlabSpec{
+        .{ .sh = .{ 1, pool_m, 12288 }, .dt = .bfloat16 }, // 1st 512 MiB class slab (reuses attn prewarm)
+        .{ .sh = .{ 1, pool_m, 12288 }, .dt = .bfloat16 }, // 2nd 512 MiB class slab (new)
+        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 1st 384 MiB class slab (reuses attn prewarm)
+        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 2nd 384 MiB class slab (reuses attn prewarm)
+        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 3rd 384 MiB class slab (new)
+        .{ .sh = .{ 1, pool_m, 10240 }, .dt = .bfloat16 }, // 4th 384 MiB class slab (new)
+        .{ .sh = .{ 1, pool_m, 2048 }, .dt = .bfloat16 }, // 1st 96 MiB class slab (new)
+        .{ .sh = .{ 1, pool_m, 2048 }, .dt = .bfloat16 }, // 2nd 96 MiB class slab (new)
+    };
+    var bufs: [extra_slabs.len]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (&bufs) |*b| {
+        if (b.ctx != null) {
+            _ = mlx.mlx_array_free(b.*);
+            b.* = .{ .ctx = null };
+        }
+    };
+    var n_ok: usize = 0;
+    for (extra_slabs, 0..) |spec, si| {
+        var arr = mlx.mlx_array_new();
+        if (mlx.mlx_zeros(&arr, &spec.sh, 3, spec.dt, s) != 0) {
+            _ = mlx.mlx_array_free(arr);
+            break;
+        }
+        bufs[si] = arr;
+        n_ok += 1;
+    }
+    if (n_ok > 0) {
+        const ev = mlx.mlx_vector_array_new_data(&bufs, n_ok);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        mlx.check(mlx.mlx_eval(ev)) catch {};
+        log.info("[qwen4_hint8] prewarmed {d} extra Zero-MLX SlabPool prefill slabs (M={d})\n", .{ n_ok, pool_m });
+    }
+}
+
 pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     const c = cfg_mod.of(ctx.parsed);
     env_file.loadDefaultsForPack(c.hint8.is_hint4l_experts);
-    // Bind `Host.kernel` + `HostGpu.launch` (`mlxlc`) BEFORE `load_mod.load` and any prewarm so
-    // 100% of custom Metal kernels from both `qwen4_hint8` and `turbonax` register with `mlxlc`.
-    _ = kit.metal_launch.bindHost(rawHostOfLoadCtx(ctx));
-    const src = ctx.weights orelse {
-        out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: LoadCtx.weights is null");
-        return null;
+    const zero_mlx = kit.zeroMlxEnabled();
+
+    var native_weights_opt: ?*native_weights_mod.NativeWeightSource = null;
+    var native_src_val: kit.abi.quant.Source = undefined;
+
+    const src: *const kit.abi.quant.Source = if (zero_mlx) blk_src: {
+        if (comptime kit.has_quicksilver) {
+            const nw = native_weights_mod.NativeWeightSource.openDir(gpa, ctx.model_dir.slice()) catch |e| {
+                log.err("[qwen4_hint8] ZERO-MLX NativeWeightSource.openDir failed: {s}\n", .{@errorName(e)});
+                out.* = abi.Verdict.named(.failed, @errorName(e));
+                return null;
+            };
+            native_weights_opt = nw;
+            native_src_val = nw.asSource();
+            break :blk_src &native_src_val;
+        } else {
+            unreachable;
+        }
+    } else blk_legacy: {
+        // Bind `Host.kernel` + `HostGpu.launch` (`mlxlc`) BEFORE `load_mod.load` and any prewarm so
+        // 100% of custom Metal kernels from both `qwen4_hint8` and `turbonax` register with `mlxlc`.
+        _ = kit.metal_launch.bindHost(rawHostOfLoadCtx(ctx));
+        break :blk_legacy ctx.weights orelse {
+            out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: LoadCtx.weights is null");
+            return null;
+        };
     };
-    const s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
+
+    const s: mlx.mlx_stream = if (zero_mlx)
+        mlx.gpuStream()
+    else if (ctx.stream.ctx != null)
+        .{ .ctx = ctx.stream.ctx }
+    else
+        mlx.gpuStream();
+
+    if (zero_mlx) {
+        log.info("[qwen4_hint8] ZERO-MLX Native Metal mode ACTIVE (0% libmlx weights/KV/compute)\n", .{});
+    }
 
     const loaded = load_mod.load(gpa, c, ctx.model_dir.slice(), src, s) catch |e| {
+        if (comptime kit.has_quicksilver) {
+            if (native_weights_opt) |nw| nw.deinit();
+        }
         log.err("[qwen4_hint8] load failed: {s}\n", .{@errorName(e)});
         out.* = abi.Verdict.named(.failed, @errorName(e));
         return null;
@@ -484,12 +850,21 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
         if (cap_mb > 0 and cap_mb <= 32768) {
             var prev_cap: usize = 0;
             if (mlx.mlx_set_cache_limit(&prev_cap, cap_mb * 1024 * 1024) == 0) {
-                log.info("[qwen4_hint8] MLX buffer-pool cap set to {d} MB (was {d} MB)\n", .{ cap_mb, prev_cap >> 20 });
+                log.info("[qwen4_hint8] {s} cap set to {d} MB (was {d} MB)\n", .{
+                    if (zero_mlx) "Quicksilver SlabPool" else "MLX buffer-pool",
+                    cap_mb,
+                    prev_cap >> 20,
+                });
             }
         }
     }
-    wide_reserve.acquireAndArmIfEnabled();
+    if (!zero_mlx) {
+        wide_reserve.acquireAndArmIfEnabled();
+    }
     @import("attn.zig").prewarmIfEnabled(s);
+    if (zero_mlx) {
+        prewarmZeroMlxPrefillSlabsIfEnabled(c, s);
+    }
     @import("gdn.zig").prewarmIfEnabled(s);
     @import("hint8_moe.zig").prewarmIfEnabled(s);
     @import("hc.zig").prewarmIfEnabled(s);
@@ -502,11 +877,20 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     const sv = gpa.create(Served) catch {
         var l = loaded;
         l.deinit();
-        wide_reserve.releaseAndDisarmIfLast();
+        if (comptime kit.has_quicksilver) {
+            if (native_weights_opt) |nw| nw.deinit();
+        }
+        if (!zero_mlx) wide_reserve.releaseAndDisarmIfLast();
         out.* = abi.Verdict.refuse(.failed, "qwen4_hint8: out of memory");
         return null;
     };
-    sv.* = .{ .loaded = loaded, .caps = ctx.parsed.caps, .cb_limits = BatchCbLimits.initFromLoadCtx(ctx) };
+    sv.* = .{
+        .loaded = loaded,
+        .caps = ctx.parsed.caps,
+        .zero_mlx = zero_mlx,
+        .native_weights = native_weights_opt,
+        .cb_limits = if (zero_mlx) .{} else BatchCbLimits.initFromLoadCtx(ctx),
+    };
     @import("gdn.zig").ensureScratch(c, &sv.loaded.gdn_scratch, s) catch {};
     if (sv.loaded.gdn_scratch.q_scale.ctx != null) {
         const sc_buf = [_]mlx.mlx_array{
@@ -526,6 +910,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
 }
 
 pub fn unload(mp: *anyopaque) callconv(.c) void {
+    kit.clearSuppressMaskCache();
     hessian.deinit();
     const sv = servedOf(mp);
     sv.deinit();
@@ -537,22 +922,32 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (!abi.declaresMode(sv.caps, f.mode)) {
         return abi.Verdict.refuse(.unsupported, "qwen4_hint8: forward mode not declared");
     }
-    if (f.mode == .batched_rows) {
-        if (f.rows != 1 or f.ids.ctx != null) {
+
+    var edge_guard: EdgeForwardGuard = .{};
+    defer if (sv.zero_mlx) edge_guard.deinit();
+    const f_eff: *const abi.Forward = if (sv.zero_mlx) blk_edge: {
+        edge_guard.initInPlace(sv, f) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_edge &edge_guard.f;
+    } else f;
+
+    if (f_eff.mode == .batched_rows) {
+        if (f_eff.rows != 1 or f_eff.ids.ctx != null) {
             return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows requires rows==1");
         }
-        const n_slots = f.positions.len;
+        const n_slots = f_eff.positions.len;
         if (n_slots == 0 or n_slots > mtp_mod.max_group_lanes) {
             return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..256 slots");
         }
         if (n_slots > 1) {
-            sv.maybeRaiseWarmPoolCap(n_slots);
-            sv.cb_limits.follow(batchCbLimitsEnabled());
+            if (!sv.zero_mlx) {
+                sv.maybeRaiseWarmPoolCap(n_slots);
+                sv.cb_limits.follow(batchCbLimitsEnabled());
+            }
             var slots_buf: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
             var mtp_buf: [mtp_mod.max_group_lanes]?*mtp_mod.MtpSlotState = undefined;
             const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
             for (0..n_slots) |si| {
-                const sid: u32 = if (f.slots.len > si) f.slots.slice()[si] else @intCast(si);
+                const sid: u32 = if (f_eff.slots.len > si) f_eff.slots.slice()[si] else @intCast(si);
                 slots_buf[si] = sv.slotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e));
                 mtp_buf[si] = if (has_mtp)
                     sv.mtpSlotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e))
@@ -560,32 +955,42 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
                     null;
             }
             mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
-            model_mod.forwardBatched(&sv.loaded, slots_buf[0..n_slots], mtp_buf[0..n_slots], f, out) catch |e| {
+            model_mod.forwardBatched(&sv.loaded, slots_buf[0..n_slots], mtp_buf[0..n_slots], f_eff, out) catch |e| {
+                if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
                 return abi.Verdict.named(.failed, @errorName(e));
             };
+            if (sv.zero_mlx) {
+                exportForwardOut(out, f_eff.capture_layers.len) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+            }
             return .ok;
         }
     }
-    sv.cb_limits.follow(false);
-    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
+    if (!sv.zero_mlx) sv.cb_limits.follow(false);
+    const slot_id: u32 = if (f_eff.slots.len > 0) f_eff.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const mtp_slot: ?*mtp_mod.MtpSlotState = if ((sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null)
         sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e))
     else
         null;
-    const pos0: u32 = if (f.positions.len > 0) f.positions.slice()[0] else 0;
+    const pos0: u32 = if (f_eff.positions.len > 0) f_eff.positions.slice()[0] else 0;
     // Let `model.forward` retain `slot.kv_pool_bound` across a short solo prompt's chunk -> final-token tail
     // call (or flush it when exceeding `kv_pool_cap`), while always flushing GDN/PLE persistent group bindings.
     if (pos0 > 0 and (slot.gdn_group_bound or slot.ple_group_bound)) {
-        if (f.cache_ops) |cops| {
-            if (f.caches.len > 0) {
-                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+        if (f_eff.cache_ops) |cops| {
+            if (f_eff.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f_eff.caches.slice()[0], cops) catch |e|
                     return abi.Verdict.named(.failed, @errorName(e));
             }
         }
     }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
-    model_mod.forward(&sv.loaded, slot, mtp_slot, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    model_mod.forward(&sv.loaded, slot, mtp_slot, f_eff, out) catch |e| {
+        if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
+    if (sv.zero_mlx) {
+        exportForwardOut(out, f_eff.capture_layers.len) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
     return .ok;
 }
 
@@ -604,31 +1009,43 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     if (nu == 1 or nu > mtp_mod.max_group_lanes) {
         return forwardGroupSerial(mp, fs, outs, nu);
     }
-    const cache_ops0 = fs[0].cache_ops orelse return forwardGroupSerial(mp, fs, outs, nu);
+    const cache_ops0 = if (sv.zero_mlx) &native_cache_mod.ops else (fs[0].cache_ops orelse return forwardGroupSerial(mp, fs, outs, nu));
     for (0..nu) |k| {
         const fk = &fs[k];
         if (!abi.declaresMode(sv.caps, fk.mode)) return forwardGroupSerial(mp, fs, outs, nu);
         if (fk.mode == .batched_rows or fk.mode == .verify) return forwardGroupSerial(mp, fs, outs, nu);
-        if (fk.rows == 0 or fk.caches.len == 0 or fk.cache_ops == null) return forwardGroupSerial(mp, fs, outs, nu);
-        if (fk.cache_ops.? != cache_ops0) return forwardGroupSerial(mp, fs, outs, nu);
+        if (fk.rows == 0) return forwardGroupSerial(mp, fs, outs, nu);
+        if (!sv.zero_mlx) {
+            if (fk.caches.len == 0 or fk.cache_ops == null) return forwardGroupSerial(mp, fs, outs, nu);
+            if (fk.cache_ops.? != cache_ops0) return forwardGroupSerial(mp, fs, outs, nu);
+        }
         if (fk.slots.len == 0) return forwardGroupSerial(mp, fs, outs, nu);
         const sid_k = fk.slots.slice()[0];
-        const cache_k = fk.caches.slice()[0];
+        const cache_k: abi.Handle = if (!sv.zero_mlx) fk.caches.slice()[0] else null;
         for (0..k) |j| {
-            if (fs[j].slots.slice()[0] == sid_k or fs[j].caches.slice()[0] == cache_k) {
+            if (fs[j].slots.slice()[0] == sid_k or (!sv.zero_mlx and fs[j].caches.slice()[0] == cache_k)) {
                 return forwardGroupSerial(mp, fs, outs, nu);
             }
         }
     }
-    sv.maybeRaiseWarmPoolCap(nu);
-    sv.cb_limits.follow(batchCbLimitsEnabled());
+    if (!sv.zero_mlx) {
+        sv.maybeRaiseWarmPoolCap(nu);
+        sv.cb_limits.follow(batchCbLimitsEnabled());
+    }
+    var grp_guard: EdgeGroupGuard = .{};
+    defer if (sv.zero_mlx) grp_guard.deinit();
+    const fs_eff: []const abi.Forward = if (sv.zero_mlx) blk_g: {
+        grp_guard = EdgeGroupGuard.init(sv, fs[0..nu]) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_g grp_guard.fs;
+    } else fs[0..nu];
+
     const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
     const slots = gpa.alloc(*model_mod.SlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     defer gpa.free(slots);
     const mtp_slots = gpa.alloc(?*mtp_mod.MtpSlotState, nu) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     defer gpa.free(mtp_slots);
     for (0..nu) |k| {
-        const sid = fs[k].slots.slice()[0];
+        const sid = fs_eff[k].slots.slice()[0];
         slots[k] = sv.slotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = if (has_mtp)
             sv.mtpSlotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e))
@@ -640,9 +1057,20 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         sv.open_verify_slot = null;
     }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
-    model_mod.forwardPrefillGroup(&sv.loaded, slots, mtp_slots, fs[0..nu], outs[0..nu]) catch |e| {
+    model_mod.forwardPrefillGroup(&sv.loaded, slots, mtp_slots, fs_eff, outs[0..nu]) catch |e| {
+        if (sv.zero_mlx) {
+            for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
+        }
         return abi.Verdict.named(.failed, @errorName(e));
     };
+    if (sv.zero_mlx) {
+        for (0..nu) |k| {
+            exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
+                for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
+                return abi.Verdict.named(.failed, @errorName(e));
+            };
+        }
+    }
     return .ok;
 }
 
@@ -657,36 +1085,59 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
 
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (!sv.zero_mlx) sv.cb_limits.follow(soloCbLimitsEnabled());
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
-    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
+
+    var edge_guard: EdgeForwardGuard = .{};
+    defer if (sv.zero_mlx) edge_guard.deinit();
+    const f_eff: *const abi.Forward = if (sv.zero_mlx) blk_edge: {
+        edge_guard.initInPlace(sv, f) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_edge &edge_guard.f;
+    } else f;
+
+    const slot_id: u32 = if (f_eff.slots.len > 0) f_eff.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     if (slot.gdn_group_bound or slot.ple_group_bound) {
-        if (f.cache_ops) |cops| {
-            if (f.caches.len > 0) {
-                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+        if (f_eff.cache_ops) |cops| {
+            if (f_eff.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f_eff.caches.slice()[0], cops) catch |e|
                     return abi.Verdict.named(.failed, @errorName(e));
             }
         }
     }
-    mtp_mod.draftStep(&sv.loaded, mw_opt, slot, ms, f, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    mtp_mod.draftStep(&sv.loaded, mw_opt, slot, ms, f_eff, out) catch |e| {
+        if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
+    if (sv.zero_mlx) {
+        truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
+        exportForwardOut(out, f_eff.capture_layers.len) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
     return .ok;
 }
 
 pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (!sv.zero_mlx) sv.cb_limits.follow(soloCbLimitsEnabled());
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
-    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
+
+    var edge_guard: EdgeForwardGuard = .{};
+    defer if (sv.zero_mlx) edge_guard.deinit();
+    const f_eff: *const abi.Forward = if (sv.zero_mlx) blk_edge: {
+        edge_guard.initInPlace(sv, f) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_edge &edge_guard.f;
+    } else f;
+
+    const slot_id: u32 = if (f_eff.slots.len > 0) f_eff.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     if (slot.gdn_group_bound or slot.ple_group_bound) {
-        if (f.cache_ops) |cops| {
-            if (f.caches.len > 0) {
-                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f.caches.slice()[0], cops) catch |e|
+        if (f_eff.cache_ops) |cops| {
+            if (f_eff.caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, slot, f_eff.caches.slice()[0], cops) catch |e|
                     return abi.Verdict.named(.failed, @errorName(e));
             }
         }
@@ -700,10 +1151,17 @@ pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) 
         }
     }
     sv.open_verify_slot = slot_id;
-    mtp_mod.draftVerify(&sv.loaded, mw_opt, slot, ms, f, out) catch |e| {
+    mtp_mod.draftVerify(&sv.loaded, mw_opt, slot, ms, f_eff, out) catch |e| {
         sv.open_verify_slot = null;
+        if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
+    if (sv.zero_mlx) {
+        exportForwardOut(out, f_eff.capture_layers.len) catch |e| {
+            sv.open_verify_slot = null;
+            return abi.Verdict.named(.failed, @errorName(e));
+        };
+    }
     return .ok;
 }
 
@@ -715,7 +1173,14 @@ pub fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv
     sv.open_verify_slot = null;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const ms = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-    mtp_mod.draftFinish(&sv.loaded, mw_opt, slot, ms, accepted, out) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    mtp_mod.draftFinish(&sv.loaded, mw_opt, slot, ms, accepted, out) catch |e| {
+        if (sv.zero_mlx) freeInternalForwardOut(out, 0);
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
+    if (sv.zero_mlx) {
+        truncateNativeCacheToRoundPos(sv, slot_id, out.round.position);
+        exportForwardOut(out, 0) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
     return .ok;
 }
 
@@ -736,29 +1201,57 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
-    if (nu >= 2) {
-        sv.maybeRaiseWarmPoolCap(nu);
-        sv.cb_limits.follow(batchCbLimitsEnabled());
-    } else {
-        sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (!sv.zero_mlx) {
+        if (nu >= 2) {
+            sv.maybeRaiseWarmPoolCap(nu);
+            sv.cb_limits.follow(batchCbLimitsEnabled());
+        } else {
+            sv.cb_limits.follow(soloCbLimitsEnabled());
+        }
     }
+    var grp_guard: EdgeGroupGuard = .{};
+    defer if (sv.zero_mlx) grp_guard.deinit();
+    const fs_eff: []const abi.Forward = if (sv.zero_mlx) blk_g: {
+        grp_guard = EdgeGroupGuard.init(sv, fs[0..nu]) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_g grp_guard.fs;
+    } else fs[0..nu];
+
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
-        const slot_id: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else 0;
+        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else 0;
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
     if (nu == 1 and (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound)) {
-        if (fs[0].cache_ops) |cops| {
-            if (fs[0].caches.len > 0) {
-                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
+        if (fs_eff[0].cache_ops) |cops| {
+            if (fs_eff[0].caches.len > 0) {
+                mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs_eff[0].caches.slice()[0], cops) catch |e|
                     return abi.Verdict.named(.failed, @errorName(e));
             }
         }
     }
-    return mtp_mod.draftStepGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs[0..nu], outs[0..nu]) catch |e|
-        abi.Verdict.named(.failed, @errorName(e));
+    const v = mtp_mod.draftStepGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs_eff, outs[0..nu]) catch |e| {
+        if (sv.zero_mlx) {
+            for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
+        }
+        return abi.Verdict.named(.failed, @errorName(e));
+    };
+    if (sv.zero_mlx) {
+        if (!v.isOk()) {
+            for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
+            return v;
+        }
+        for (0..nu) |k| {
+            const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else @intCast(k);
+            truncateNativeCacheToRoundPos(sv, slot_id, outs[k].round.position);
+            exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
+                for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
+                return abi.Verdict.named(.failed, @errorName(e));
+            };
+        }
+    }
+    return v;
 }
 
 pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
@@ -772,35 +1265,56 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
-    if (nu >= 2) {
-        sv.maybeRaiseWarmPoolCap(nu);
-        sv.cb_limits.follow(batchCbLimitsEnabled());
-    } else {
-        sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (!sv.zero_mlx) {
+        if (nu >= 2) {
+            sv.maybeRaiseWarmPoolCap(nu);
+            sv.cb_limits.follow(batchCbLimitsEnabled());
+        } else {
+            sv.cb_limits.follow(soloCbLimitsEnabled());
+        }
     }
+    var grp_guard: EdgeGroupGuard = .{};
+    defer if (sv.zero_mlx) grp_guard.deinit();
+    const fs_eff: []const abi.Forward = if (sv.zero_mlx) blk_g: {
+        grp_guard = EdgeGroupGuard.init(sv, fs[0..nu]) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        break :blk_g grp_guard.fs;
+    } else fs[0..nu];
+
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
-        const slot_id: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else 0;
+        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else 0;
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
     if (nu == 1) {
         if (trunk_slots[0].gdn_group_bound or trunk_slots[0].ple_group_bound) {
-            if (fs[0].cache_ops) |cops| {
-                if (fs[0].caches.len > 0) {
-                    mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs[0].caches.slice()[0], cops) catch |e|
+            if (fs_eff[0].cache_ops) |cops| {
+                if (fs_eff[0].caches.len > 0) {
+                    mtp_mod.flushSlotFromPersistentGroup(&sv.loaded, trunk_slots[0], fs_eff[0].caches.slice()[0], cops) catch |e|
                         return abi.Verdict.named(.failed, @errorName(e));
                 }
             }
         }
-        const slot_id: u32 = if (fs[0].slots.len > 0) fs[0].slots.slice()[0] else 0;
+        const slot_id: u32 = if (fs_eff[0].slots.len > 0) fs_eff[0].slots.slice()[0] else 0;
         sv.open_verify_slot = slot_id;
     }
-    mtp_mod.draftVerifyGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs[0..nu], outs[0..nu]) catch |e| {
+    mtp_mod.draftVerifyGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], fs_eff, outs[0..nu]) catch |e| {
         sv.open_verify_slot = null;
+        if (sv.zero_mlx) {
+            for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
+        }
         return abi.Verdict.named(.failed, @errorName(e));
     };
+    if (sv.zero_mlx) {
+        for (0..nu) |k| {
+            exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
+                sv.open_verify_slot = null;
+                for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
+                return abi.Verdict.named(.failed, @errorName(e));
+            };
+        }
+    }
     return .ok;
 }
 
@@ -819,8 +1333,21 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
-    mtp_mod.draftFinishGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], accepted[0..nu], outs[0..nu]) catch |e|
+    mtp_mod.draftFinishGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], accepted[0..nu], outs[0..nu]) catch |e| {
+        if (sv.zero_mlx) {
+            for (0..nu) |k| freeInternalForwardOut(&outs[k], 0);
+        }
         return abi.Verdict.named(.failed, @errorName(e));
+    };
+    if (sv.zero_mlx) {
+        for (0..nu) |k| {
+            truncateNativeCacheToRoundPos(sv, slots[k], outs[k].round.position);
+            exportForwardOut(&outs[k], 0) catch |e| {
+                for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], 0);
+                return abi.Verdict.named(.failed, @errorName(e));
+            };
+        }
+    }
     return .ok;
 }
 

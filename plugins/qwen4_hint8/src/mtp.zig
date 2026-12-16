@@ -7857,7 +7857,7 @@ pub fn flushSoloLazyGdn(
 }
 
 const SoloSegBuildCtx = struct {
-    m: *load_mod.LoadedModel,
+    m: *const load_mod.LoadedModel,
     sc_ver: *gdn.GdnScratch,
     seg_idx: usize,
     n_full: usize,
@@ -9352,6 +9352,143 @@ fn tryTrunkVerifyForwardSoloDense1Graph(
     return .engaged;
 }
 
+fn soloModelFingerprint(m: *const load_mod.LoadedModel) precompiled_graph.ModelFingerprint {
+    return .{
+        .layers_ptr = @intFromPtr(m.layers.ptr),
+        .layers_len = m.layers.len,
+        .embed_ctx = m.embed_w.ctx,
+        .s_ctx = m.s.ctx,
+        .layer0_norm_ctx = m.layers[0].hc_attn.norm_w.ctx,
+    };
+}
+
+fn soloSegBaseFlagsA(m: *const load_mod.LoadedModel, is_linear: bool) u32 {
+    const c = m.config;
+    var base_flags_a: u32 = 0;
+    if (is_linear) base_flags_a |= (1 << 0);
+    if (c.ssm_state_f32) base_flags_a |= (1 << 1);
+    if (gdnStateFastCommitEnabled()) base_flags_a |= (1 << 2);
+    if (gdn.gdnDecode1DispEnabled()) base_flags_a |= (1 << 3);
+    if (gdnVerifySuperfuseEnabled()) base_flags_a |= (1 << 4);
+    if (gdnStridedVerifyEnabled()) base_flags_a |= (1 << 5);
+    if (treeVerifyV2Enabled()) base_flags_a |= (1 << 6);
+    if (m.dflash2 != null) base_flags_a |= (1 << 7);
+    if (gemvFuseRotEnabled()) base_flags_a |= (1 << 8);
+    if (h8l.xrotF32Enabled()) base_flags_a |= (1 << 9);
+    if (gdn.gdnRotAbEnabled()) base_flags_a |= (1 << 10);
+    if (g_force_gdn_rotab_strided_for_test) base_flags_a |= (1 << 11);
+    return base_flags_a;
+}
+
+fn computeSoloSegStrideTag(inputs: []const Array, seg_idx: usize) u32 {
+    // Fold non-unit-dim input strides into `flags_a` bits 21..28 using avalanche mixing
+    // (never low-byte blind to 256B-aligned strides). Never read `mlx_array_strides` on
+    // unmaterialized arrays (e.g. GPU-gathered `pre_ple_emb` or gathered `angles` under
+    // `HYBRID_KICK=1` / `LAZY=0`): skip `cur_attn_out` (already keyed via `prev_attn_layout`)
+    // and fold canonical row-major strides from `sh_in` for `!is_avail` inputs.
+    var stride_h64: u64 = 0xcbf29ce484222325;
+    for (inputs, 0..) |in_a, in_i| {
+        if (in_a.ctx == null) continue;
+        if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
+        const nd_in = mlx.mlx_array_ndim(in_a);
+        const sh_in = mlx.getShape(in_a);
+        var in_avail = false;
+        const is_avail = (mlx._mlx_array_is_available(&in_avail, in_a) == 0 and in_avail);
+        var eff_st: [8]i64 = @splat(1);
+        const lim_d = @min(nd_in, eff_st.len);
+        if (is_avail) {
+            const st_in = mlx.mlx_array_strides(in_a);
+            for (0..lim_d) |di| eff_st[di] = @intCast(st_in[di]);
+        } else if (nd_in > 0 and nd_in <= eff_st.len) {
+            var run_st: i64 = 1;
+            var ri: usize = nd_in;
+            while (ri > 0) {
+                ri -= 1;
+                eff_st[ri] = run_st;
+                run_st *= @as(i64, @intCast(sh_in[ri]));
+            }
+        }
+        for (0..lim_d) |di| {
+            if (sh_in[di] > 1) {
+                const s_u64: u64 = @bitCast(eff_st[di]);
+                stride_h64 ^= s_u64 +% 0x9e3779b97f4a7c15;
+                stride_h64 = (stride_h64 ^ (stride_h64 >> 30)) *% 0xbf58476d1ce4e5b9;
+                stride_h64 = (stride_h64 ^ (stride_h64 >> 27)) *% 0x94d049bb133111eb;
+            }
+        }
+    }
+    return @truncate((stride_h64 ^ (stride_h64 >> 31)) & 0xFF);
+}
+
+const SoloSegKeyParams = struct {
+    base_flags_a: u32,
+    prev_attn_layout: u8,
+    seg_has_ple: bool,
+    has_prev_ple: bool,
+    is_final: bool,
+    greedy_only: bool,
+    has_sm: bool,
+    stride_tag: u32,
+    seg_lazy_mode: bool,
+    seg_use_solo_lazy_gdn: bool,
+    ids_dt_u8: u8,
+    ids_nd_u8: u8,
+    gdn_conv_dt: u8,
+    gdn_ssm_dt: u8,
+    df2_tap_mode: dflash2_mod.TapMode,
+    gdn_prev_pk_dt: u8,
+    attn_dt_u8: u8,
+    ang_dt_u8: u8,
+    sm_dt_u8: u8,
+    sm_nd_u8: u8,
+    sm_dim0_u16: u16,
+    early_kick_ops: c_int,
+    seg_idx: usize,
+    seq_len: c_int,
+    qsa_mode: u8,
+};
+
+fn buildSoloSegKey(m: *const load_mod.LoadedModel, p: SoloSegKeyParams) precompiled_graph.SegmentKey {
+    var flags_a = p.base_flags_a;
+    flags_a |= (@as(u32, p.prev_attn_layout & 0xF) << 12);
+    if (p.seg_has_ple) flags_a |= (1 << 16);
+    if (p.has_prev_ple) flags_a |= (1 << 17);
+    if (p.is_final and p.greedy_only) flags_a |= (1 << 18);
+    if (p.has_sm) flags_a |= (1 << 19);
+    if (p.is_final and p.greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
+    flags_a |= (p.stride_tag << 21);
+    if (p.seg_lazy_mode) flags_a |= (1 << 29);
+    if (p.seg_use_solo_lazy_gdn) {
+        flags_a |= (1 << 30);
+        if (tnx.qwen4.epilogue.gdnPreworkBf16Enabled()) flags_a |= (1 << 31);
+    }
+
+    const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(p.df2_tap_mode) else 0;
+    const flags_b: u32 = (@as(u32, p.ids_dt_u8)) |
+        (@as(u32, p.ids_nd_u8) << 6) |
+        (@as(u32, p.gdn_conv_dt) << 10) |
+        (@as(u32, p.gdn_ssm_dt) << 16) |
+        (@as(u32, df2_tm_u8 & 0x7) << 22) |
+        (@as(u32, p.gdn_prev_pk_dt & 0x3F) << 25);
+    const extra_key: u64 = (@as(u64, p.attn_dt_u8)) |
+        (@as(u64, p.ang_dt_u8) << 8) |
+        (@as(u64, p.sm_dt_u8) << 16) |
+        (@as(u64, p.sm_nd_u8 & 0xF) << 24) |
+        (@as(u64, p.sm_dim0_u16) << 28) |
+        (@as(u64, @intCast(@max(p.early_kick_ops, 0))) << 44);
+
+    return .{
+        .extra = extra_key,
+        .flags_a = flags_a,
+        .flags_b = flags_b,
+        .seg_idx = @intCast(p.seg_idx),
+        .batch_rows = 1,
+        .w_rows = @intCast(p.seq_len),
+        .kind = 0,
+        .qsa_mode = p.qsa_mode,
+    };
+}
+
 fn tryTrunkVerifyForwardPrecompiled(
     m: *load_mod.LoadedModel,
     trunk_slot: *model_mod.SlotState,
@@ -9446,13 +9583,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     }
     if (n_full == 0 or n_ple_layers > 1) return false;
 
-    const fp: precompiled_graph.ModelFingerprint = .{
-        .layers_ptr = @intFromPtr(m.layers.ptr),
-        .layers_len = m.layers.len,
-        .embed_ctx = m.embed_w.ctx,
-        .s_ctx = m.s.ctx,
-        .layer0_norm_ctx = m.layers[0].hc_attn.norm_w.ctx,
-    };
+    const fp = soloModelFingerprint(m);
     const model_cache = try precompiled_graph.getOrCreateModelCache(@intFromPtr(m), fp);
 
     // Flush deferred writes from the previous round's commit once up front so state arrays are scheduled
@@ -9555,19 +9686,7 @@ fn tryTrunkVerifyForwardPrecompiled(
     }
 
     // Base static-env topology flags shared across segments.
-    var base_flags_a: u32 = 0;
-    if (is_linear) base_flags_a |= (1 << 0);
-    if (c.ssm_state_f32) base_flags_a |= (1 << 1);
-    if (gdnStateFastCommitEnabled()) base_flags_a |= (1 << 2);
-    if (gdn.gdnDecode1DispEnabled()) base_flags_a |= (1 << 3);
-    if (gdnVerifySuperfuseEnabled()) base_flags_a |= (1 << 4);
-    if (gdnStridedVerifyEnabled()) base_flags_a |= (1 << 5);
-    if (treeVerifyV2Enabled()) base_flags_a |= (1 << 6);
-    if (m.dflash2 != null) base_flags_a |= (1 << 7);
-    if (gemvFuseRotEnabled()) base_flags_a |= (1 << 8);
-    if (h8l.xrotF32Enabled()) base_flags_a |= (1 << 9);
-    if (gdn.gdnRotAbEnabled()) base_flags_a |= (1 << 10);
-    if (g_force_gdn_rotab_strided_for_test) base_flags_a |= (1 << 11);
+    const base_flags_a: u32 = soloSegBaseFlagsA(m, is_linear);
 
     var cur_h: Array = .{ .ctx = null };
     defer cmm.freeArr(&cur_h);
@@ -9963,44 +10082,7 @@ fn tryTrunkVerifyForwardPrecompiled(
         if (!seg_lazy_mode) {
             ensureInputsScheduled(inputs[0..n_in]);
             inputs_scheduled = true;
-
-            // Fold non-unit-dim input strides into `flags_a` bits 21..28 using avalanche mixing
-            // (never low-byte blind to 256B-aligned strides). Never read `mlx_array_strides` on
-            // unmaterialized arrays (e.g. GPU-gathered `pre_ple_emb` or gathered `angles` under
-            // `HYBRID_KICK=1` / `LAZY=0`): skip `cur_attn_out` (already keyed via `prev_attn_layout`)
-            // and fold canonical row-major strides from `sh_in` for `!is_avail` inputs.
-            var stride_h64: u64 = 0xcbf29ce484222325;
-            for (inputs[0..n_in], 0..) |in_a, in_i| {
-                if (in_a.ctx == null) continue;
-                if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
-                const nd_in = mlx.mlx_array_ndim(in_a);
-                const sh_in = mlx.getShape(in_a);
-                var in_avail = false;
-                const is_avail = (mlx._mlx_array_is_available(&in_avail, in_a) == 0 and in_avail);
-                var eff_st: [8]i64 = @splat(1);
-                const lim_d = @min(nd_in, eff_st.len);
-                if (is_avail) {
-                    const st_in = mlx.mlx_array_strides(in_a);
-                    for (0..lim_d) |di| eff_st[di] = @intCast(st_in[di]);
-                } else if (nd_in > 0 and nd_in <= eff_st.len) {
-                    var run_st: i64 = 1;
-                    var ri: usize = nd_in;
-                    while (ri > 0) {
-                        ri -= 1;
-                        eff_st[ri] = run_st;
-                        run_st *= @as(i64, @intCast(sh_in[ri]));
-                    }
-                }
-                for (0..lim_d) |di| {
-                    if (sh_in[di] > 1) {
-                        const s_u64: u64 = @bitCast(eff_st[di]);
-                        stride_h64 ^= s_u64 +% 0x9e3779b97f4a7c15;
-                        stride_h64 = (stride_h64 ^ (stride_h64 >> 30)) *% 0xbf58476d1ce4e5b9;
-                        stride_h64 = (stride_h64 ^ (stride_h64 >> 27)) *% 0x94d049bb133111eb;
-                    }
-                }
-            }
-            stride_tag = @truncate((stride_h64 ^ (stride_h64 >> 31)) & 0xFF);
+            stride_tag = computeSoloSegStrideTag(inputs[0..n_in], seg_idx);
         } else {
             for (inputs[0..n_in], 0..) |in_a, in_i| {
                 if (seg_idx > 0 and in_i == 3) continue; // `cur_attn_out` layout is keyed via `prev_attn_layout`
@@ -10013,20 +10095,6 @@ fn tryTrunkVerifyForwardPrecompiled(
                     return false;
                 }
             }
-        }
-
-        var flags_a = base_flags_a;
-        flags_a |= (@as(u32, prev_attn_layout & 0xF) << 12);
-        if (seg_has_ple) flags_a |= (1 << 16);
-        if (has_prev_ple) flags_a |= (1 << 17);
-        if (is_final and greedy_only) flags_a |= (1 << 18);
-        if (has_sm) flags_a |= (1 << 19);
-        if (is_final and greedy_only and verifyLmQ2Enabled() and m.draft_lm_head_q2 != null) flags_a |= (1 << 20);
-        flags_a |= (stride_tag << 21);
-        if (seg_lazy_mode) flags_a |= (1 << 29);
-        if (seg_use_solo_lazy_gdn) {
-            flags_a |= (1 << 30);
-            if (tnx.qwen4.epilogue.gdnPreworkBf16Enabled()) flags_a |= (1 << 31);
         }
 
         const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
@@ -10056,31 +10124,34 @@ fn tryTrunkVerifyForwardPrecompiled(
                 sm_dim0_u16 = @intCast(sm_d0);
             }
         }
-        const df2_tm_u8: u8 = if (m.dflash2 != null) @intFromEnum(df2_tap_mode) else 0;
 
-        const flags_b: u32 = (@as(u32, ids_dt_u8)) |
-            (@as(u32, ids_nd_u8) << 6) |
-            (@as(u32, gdn_conv_dt) << 10) |
-            (@as(u32, gdn_ssm_dt) << 16) |
-            (@as(u32, df2_tm_u8 & 0x7) << 22) |
-            (@as(u32, gdn_prev_pk_dt & 0x3F) << 25);
-        const extra_key: u64 = (@as(u64, attn_dt_u8)) |
-            (@as(u64, ang_dt_u8) << 8) |
-            (@as(u64, sm_dt_u8) << 16) |
-            (@as(u64, sm_nd_u8 & 0xF) << 24) |
-            (@as(u64, sm_dim0_u16) << 28) |
-            (@as(u64, @intCast(@max(early_kick_ops, 0))) << 44);
-
-        const seg_key: precompiled_graph.SegmentKey = .{
-            .extra = extra_key,
-            .flags_a = flags_a,
-            .flags_b = flags_b,
-            .seg_idx = @intCast(seg_idx),
-            .batch_rows = 1,
-            .w_rows = @intCast(seq_len),
-            .kind = 0,
+        const seg_key = buildSoloSegKey(m, .{
+            .base_flags_a = base_flags_a,
+            .prev_attn_layout = prev_attn_layout,
+            .seg_has_ple = seg_has_ple,
+            .has_prev_ple = has_prev_ple,
+            .is_final = is_final,
+            .greedy_only = greedy_only,
+            .has_sm = has_sm,
+            .stride_tag = stride_tag,
+            .seg_lazy_mode = seg_lazy_mode,
+            .seg_use_solo_lazy_gdn = seg_use_solo_lazy_gdn,
+            .ids_dt_u8 = ids_dt_u8,
+            .ids_nd_u8 = ids_nd_u8,
+            .gdn_conv_dt = gdn_conv_dt,
+            .gdn_ssm_dt = gdn_ssm_dt,
+            .df2_tap_mode = df2_tap_mode,
+            .gdn_prev_pk_dt = gdn_prev_pk_dt,
+            .attn_dt_u8 = attn_dt_u8,
+            .ang_dt_u8 = ang_dt_u8,
+            .sm_dt_u8 = sm_dt_u8,
+            .sm_nd_u8 = sm_nd_u8,
+            .sm_dim0_u16 = sm_dim0_u16,
+            .early_kick_ops = early_kick_ops,
+            .seg_idx = seg_idx,
+            .seq_len = seq_len,
             .qsa_mode = qsa_mode,
-        };
+        });
 
         var out_buf: [precompiled_graph.max_seg_outputs]Array = @splat(.{ .ctx = null });
         var n_out: usize = 0;
@@ -17072,13 +17143,7 @@ fn tryTrunkVerifyForwardGroupPrecompiled(
     }
     if (n_full == 0 or n_ple_layers > 1 or n_lin_total > max_verify_lin or n_lin_total != c.linearLayerCount()) return false;
 
-    const fp: precompiled_graph.ModelFingerprint = .{
-        .layers_ptr = @intFromPtr(m.layers.ptr),
-        .layers_len = m.layers.len,
-        .embed_ctx = m.embed_w.ctx,
-        .s_ctx = m.s.ctx,
-        .layer0_norm_ctx = m.layers[0].hc_attn.norm_w.ctx,
-    };
+    const fp = soloModelFingerprint(m);
     const model_cache = try precompiled_graph.getOrCreateModelCache(@intFromPtr(m), fp);
     const batch_shape_key: u64 =
         (@as(u64, @intCast(n_lanes)) << 32) |
@@ -30574,9 +30639,10 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
     const can_attn = aw_opt != null and hd == 256 and rope_dims == 64 and n_idx == 4 and idx_hd == 128 and ratio > 0;
     var pv_hist_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, 64, idx_hd }, .bfloat16, s) else .{ .ctx = null };
     defer cmm.freeArr(&pv_hist_pw);
-    var hist_k_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{ .ctx = null };
+    const sdpa_hist_len: c_int = if (kit.zeroMlxEnabled()) @max(@as(c_int, 2048), @max(64 * ratio, topk * ratio)) else 256;
+    var hist_k_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, sdpa_hist_len, hd }, .bfloat16, s) else .{ .ctx = null };
     defer cmm.freeArr(&hist_k_pw);
-    var hist_v_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, 256, hd }, .bfloat16, s) else .{ .ctx = null };
+    var hist_v_pw: Array = if (can_attn) try zeroArrMtp(&[_]c_int{ 1, kv_h, sdpa_hist_len, hd }, .bfloat16, s) else .{ .ctx = null };
     defer cmm.freeArr(&hist_v_pw);
 
     const fuse_qsa = qsaFuseDecEnabled();
@@ -30600,11 +30666,11 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             c.hidden_size <= 4096 and hw.down.hint8.rows == 256);
     };
 
-    var m_w: c_int = 2;
+    var m_w: c_int = 1;
     while (m_w <= max_w) : (m_w += 1) {
-        var ev_buf: [64]Array = @splat(.{ .ctx = null });
+        var ev_buf: [96]Array = @splat(.{ .ctx = null });
         var ev_n: usize = 0;
-        var owned_buf: [96]Array = @splat(.{ .ctx = null });
+        var owned_buf: [128]Array = @splat(.{ .ctx = null });
         var owned_n: usize = 0;
         defer for (owned_buf[0..owned_n]) |*arr| cmm.freeArr(arr);
 
@@ -30686,7 +30752,7 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             ev_buf[ev_n] = r1.x_rot;
             ev_n += 1;
 
-            {
+            if (m_w >= 2) {
                 const r2 = try tnx.qwen4.epilogue.gdnVerifyTreeSingleDispatch(j_gdn, x_gdn, gw.joined_ab.?.bf16, conv_in_pw, ssm_in_pw, gw.conv1d_w, a_log_use, gw.dt_bias, q_scale_pw, k_scale_pw, tree_tab, gw.norm_w, c.rms_norm_eps, hk, hv, dk, dv, m_w, false, xrot_dt, s);
                 inline for (.{ r2.x_rot, r2.k, r2.v, r2.gb, r2.conv_input }) |arr| {
                     owned_buf[owned_n] = arr;
@@ -30777,6 +30843,24 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
                 owned_n += 1;
                 ev_buf[ev_n] = sc_ex;
                 ev_n += 1;
+                if (kit.zeroMlxEnabled() and m_w <= 8) {
+                    // Warm n_extra=1 so v_arr length == m_w <= 8 compiles the constant-space
+                    // (`int32_tc`) Metal specialization used on 16K sparse decode rounds.
+                    const cand_raw1 = try zeroArrMtp(&[_]c_int{ 1, ratio, idx_hd }, .bfloat16, s);
+                    owned_buf[owned_n] = cand_raw1;
+                    owned_n += 1;
+                    const g_arr_pw1 = try zeroArrMtp(&[_]c_int{m_w * ratio}, .int32, s);
+                    owned_buf[owned_n] = g_arr_pw1;
+                    owned_n += 1;
+                    const v_arr_pw1 = try zeroArrMtp(&[_]c_int{m_w}, .int32, s);
+                    owned_buf[owned_n] = v_arr_pw1;
+                    owned_n += 1;
+                    const sc_ex1 = try tnx.qsa.qsaScoreDecodeWithExtra(q_idx_pw, pv_hist_pw, null, cand_raw1, aw.idx_k_norm, g_arr_pw1, v_arr_pw1, m_w, 64, 1, ratio, 0, rope_dims, 64 * ratio, c.rope_theta, c.rms_norm_eps, s);
+                    owned_buf[owned_n] = sc_ex1;
+                    owned_n += 1;
+                    ev_buf[ev_n] = sc_ex1;
+                    ev_n += 1;
+                }
             }
 
             var anc_vals: [16]u32 = undefined;
@@ -30784,11 +30868,29 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             const anc_pw = mlx.mlx_array_new_data(&anc_vals, &[_]c_int{m_w}, 1, .uint32);
             owned_buf[owned_n] = anc_pw;
             owned_n += 1;
-            const sdpa_o = try tnx.qsa.qsaGatherSdpaTreeExact(p1.q_rope, hist_k_pw, hist_v_pw, p1.k_rope, p1.v_t, top_blk, anc_pw, 256, ratio, attn_scale, 0, s);
+            const sdpa_blk = if (kit.zeroMlxEnabled() and topk > 64) blk_sb: {
+                // Full-budget block table (kb = topk = 512, all 0s in-bounds of sdpa_hist_len)
+                // so m_w=1 prewarms NSPLITS=65 (`tnx_qsa_tree_decode_parts`) and m_w=2..12
+                // prewarms NSPLITS=40 (`tnx_qsa_tree_dec_solo_multiq`) for both uint32_tc & uint32_t.
+                const tb = try zeroArrMtp(&[_]c_int{ 1, m_w, topk }, .int32, s);
+                owned_buf[owned_n] = tb;
+                owned_n += 1;
+                break :blk_sb tb;
+            } else top_blk;
+            const sdpa_o = try tnx.qsa.qsaGatherSdpaTreeExact(p1.q_rope, hist_k_pw, hist_v_pw, p1.k_rope, p1.v_t, sdpa_blk, anc_pw, sdpa_hist_len, ratio, attn_scale, 0, s);
             owned_buf[owned_n] = sdpa_o;
             owned_n += 1;
             ev_buf[ev_n] = sdpa_o;
             ev_n += 1;
+            if (kit.zeroMlxEnabled() and m_w >= 2 and m_w <= 8) {
+                // Also prewarm linear-chain (`anc_mask = null` -> 1-elem dummy `uint32_tc`)
+                // at full-budget NSPLITS=40 so m_w=8 (where anc_pw is `uint32_t`) also warms `uint32_tc`.
+                const sdpa_o_lin = try tnx.qsa.qsaGatherSdpaTreeExact(p1.q_rope, hist_k_pw, hist_v_pw, p1.k_rope, p1.v_t, sdpa_blk, null, sdpa_hist_len, ratio, attn_scale, 0, s);
+                owned_buf[owned_n] = sdpa_o_lin;
+                owned_n += 1;
+                ev_buf[ev_n] = sdpa_o_lin;
+                ev_n += 1;
+            }
 
             if (m_w == 1 or m_w == max_w) {
                 const sc_sp_pw = try zeroArrMtp(&[_]c_int{ 1, m_w, 24576 }, .float32, s);
@@ -30852,6 +30954,20 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             }
         }
 
+        if (kit.zeroMlxEnabled() and m_w <= 2 and c.vocab_size > 0) {
+            if (m.draft_lm_head_q2) |*q2w| {
+                const lm_x_pw = try zeroArrMtp(&[_]c_int{ 1, m_w, hidden }, .bfloat16, s);
+                owned_buf[owned_n] = lm_x_pw;
+                owned_n += 1;
+                if (try h8l.greedyArgmaxQ2G64RerankHint8(lm_x_pw, q2w, &m.lm_head, @intCast(c.vocab_size), null, s)) |lm_pick| {
+                    owned_buf[owned_n] = lm_pick;
+                    owned_n += 1;
+                    ev_buf[ev_n] = lm_pick;
+                    ev_n += 1;
+                }
+            }
+        }
+
         if (ev_n > 0) {
             const ev = mlx.mlx_vector_array_new_data(&ev_buf, ev_n);
             defer _ = mlx.mlx_vector_array_free(ev);
@@ -30887,8 +31003,741 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
             }
         }
     }
-    _ = mlx.mlx_clear_cache();
-    log.info("[qwen4_hint8] prewarmed verify decode PSOs (M=2..{d}, qsa_fuse={}, gdn_fast={}, hc={})\n", .{ max_w, fuse_qsa, fast_gdn, prewarm_hc });
+    if (kit.zeroMlxEnabled()) {
+        prewarmQuicksilverDecodePsos(m, max_w, s) catch |e| {
+            log.warn("[qwen4_hint8] Quicksilver decode PSO prewarm skipped: {s}\n", .{@errorName(e)});
+        };
+    } else {
+        _ = mlx.mlx_clear_cache();
+    }
+    log.info("[qwen4_hint8] prewarmed verify decode PSOs (M=1..{d}, qsa_fuse={}, gdn_fast={}, hc={}, zero_mlx={})\n", .{ max_w, fuse_qsa, fast_gdn, prewarm_hc, kit.zeroMlxEnabled() });
+}
+
+/// Under `ZERO_MLX=1`, pre-compile every Quicksilver Metal decode/draft PSO into `g_lib_cache` +
+/// `PipelineCache` before Request #1 arrives so live decode rounds `1..200` incur zero cold shader
+/// JIT compilation stalls (`verdict`, `paddedContextRows`, Q4-G64, Q2-G64, BF16 dot/gemv/gemv_wide).
+/// Does NOT call `mlx_clear_cache()`, preserving prewarmed 18K prefill slabs in `SlabPool`.
+fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) !void {
+    const c = m.config;
+    const w_lim: usize = @min(@as(usize, @intCast(@max(max_w, 1))), 8);
+    const hidden_c: c_int = @intCast(c.hidden_size);
+    const q_gs = mlx.mlx_optional_int.some(64);
+    const q4_bits = mlx.mlx_optional_int.some(4);
+    const q2_bits = mlx.mlx_optional_int.some(2);
+
+    // 1. DFlash2 `draft_overlap.verdict` (W=2..8, P=2..W) + `paddedContextRows` (M=1..8) + Q4-G64 real weights.
+    if (m.dflash2) |*dw| {
+        const dcfg = &dw.config;
+        const tw_pw = dflash2_mod.treeWidth();
+        const eff_pw = @min(dflash2_mod.maxDraftTokens(dcfg.draftCount()), if (tw_pw > 1) tw_pw - 1 else 1);
+        const q_len_pw: usize = if (dflash2_mod.causalEnabled(dcfg.is_causal)) 1 + eff_pw else dcfg.block_size;
+        const win_pw: usize = @max(@as(usize, dcfg.sliding_window), 16);
+
+        if (draft_overlap.enabled() and q_len_pw > 0 and q_len_pw <= dflash2_mod.max_block_size) {
+            const toks_pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            const pars_pw = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6 };
+            var w_v: usize = 2;
+            while (w_v <= w_lim) : (w_v += 1) {
+                var want_pw = try zeroArrMtp(&[_]c_int{@intCast(w_v)}, .int32, s);
+                defer cmm.freeArr(&want_pw);
+                var verdicts: [8]?draft_overlap.Verdict = @splat(null);
+                defer for (&verdicts) |*vo| {
+                    if (vo.*) |*vv| vv.deinit();
+                };
+                var v_ev: [8]Array = @splat(.{ .ctx = null });
+                var v_n: usize = 0;
+                var p_v: usize = 2;
+                while (p_v <= w_v) : (p_v += 1) {
+                    const vd = try draft_overlap.verdict(want_pw, toks_pw[0..w_v], pars_pw[0..w_v], &.{}, p_v, q_len_pw, .{
+                        .max_accept = p_v - 1,
+                        .vocab = @max(@as(usize, c.vocab_size), 16),
+                        .p0 = 0,
+                        .head = 0,
+                        .cap = win_pw + 32,
+                        .cur_ctx_len = 0,
+                        .skip = 1,
+                        .eff_ctx_len = @max(win_pw -| 1, 1),
+                        .kps = 48,
+                        .window = win_pw,
+                        .mask_token = dcfg.mask_token_id,
+                        .n_chains = p_v,
+                    }, s);
+                    verdicts[v_n] = vd;
+                    v_ev[v_n] = vd.info;
+                    v_n += 1;
+                }
+                if (v_n > 0) {
+                    const vv = mlx.mlx_vector_array_new_data(&v_ev, v_n);
+                    defer _ = mlx.mlx_vector_array_free(vv);
+                    try mlx.check(mlx.mlx_eval(vv));
+                }
+            }
+        }
+
+        const n_caps_pw: usize = dcfg.num_target_layers;
+        const n_ly_pw: usize = dw.layers.len;
+        if (n_caps_pw >= 2 and n_caps_pw <= dflash2_mod.max_target_layers and n_ly_pw > 0 and n_ly_pw <= 16 and dcfg.hidden_size > 0) {
+            var caps_pw: [dflash2_mod.max_target_layers]Array = @splat(.{ .ctx = null });
+            defer for (caps_pw[0..n_caps_pw]) |*ca| cmm.freeArr(ca);
+            for (0..n_caps_pw) |ci| {
+                caps_pw[ci] = try zeroArrMtp(&[_]c_int{ 1, @intCast(w_lim), @intCast(dcfg.hidden_size) }, .bfloat16, s);
+            }
+            var path_pw = try zeroArrMtp(&[_]c_int{@intCast(w_lim)}, .int32, s);
+            defer cmm.freeArr(&path_pw);
+            var vidx_pw = try zeroArrMtp(&[_]c_int{1}, .int32, s);
+            defer cmm.freeArr(&vidx_pw);
+            var out_rows: [16]Array = @splat(.{ .ctx = null });
+            defer for (out_rows[0..n_ly_pw]) |*ra| cmm.freeArr(ra);
+            try draft_overlap.paddedContextRows(dw, caps_pw[0..n_caps_pw], path_pw, vidx_pw, w_lim, w_lim, 0, out_rows[0..n_ly_pw], s);
+            const rv = mlx.mlx_vector_array_new_data(&out_rows, n_ly_pw);
+            defer _ = mlx.mlx_vector_array_free(rv);
+            try mlx.check(mlx.mlx_eval(rv));
+        }
+
+        // Q4-G64 real-shape dispatches (`w.fc` M={1,4,8,16,26} -> qmv_fast, qmv_nax, qmm_splitk_nax;
+        // `kv_proj` M=26 -> qmv_wide nv7).
+        if (dw.fc == .q4 and dw.fc.q4.cols > 0) {
+            const fc_k: c_int = @intCast(dw.fc.q4.cols);
+            var q4_outs: [8]Array = @splat(.{ .ctx = null });
+            defer for (&q4_outs) |*oa| cmm.freeArr(oa);
+            var q4_n: usize = 0;
+            for ([_]c_int{ 1, 4, 8, 16, 26 }) |m_q4| {
+                var x_q4 = try zeroArrMtp(&[_]c_int{ m_q4, fc_k }, .bfloat16, s);
+                defer cmm.freeArr(&x_q4);
+                q4_outs[q4_n] = try h8l.matmul(x_q4, &dw.fc, null, s);
+                q4_n += 1;
+            }
+            if (dw.layers.len > 0 and dw.layers[0].kv_proj == .q4 and dw.layers[0].kv_proj.q4.cols > 0) {
+                const kv_k: c_int = @intCast(dw.layers[0].kv_proj.q4.cols);
+                var x_kv26 = try zeroArrMtp(&[_]c_int{ 26, kv_k }, .bfloat16, s);
+                defer cmm.freeArr(&x_kv26);
+                q4_outs[q4_n] = try h8l.matmul(x_kv26, &dw.layers[0].kv_proj, null, s);
+                q4_n += 1;
+            }
+            if (q4_n > 0) {
+                const qv = mlx.mlx_vector_array_new_data(&q4_outs, q4_n);
+                defer _ = mlx.mlx_vector_array_free(qv);
+                try mlx.check(mlx.mlx_eval(qv));
+            }
+        }
+    }
+
+    // 2. Synthetic Q4-G64 (`N=256, K=512`, M=1..8 -> qmv_fast + qmv_wide nv2..nv8) &
+    //    Synthetic Q2-G64 (M=1..8 qmv_fast/qmv_wide nv2..nv8, M=8 splitk_nax, M=12 qmm_nax_staged).
+    {
+        var w4_q = try zeroArrMtp(&[_]c_int{ 256, 64 }, .uint32, s);
+        defer cmm.freeArr(&w4_q);
+        var w4_s = try zeroArrMtp(&[_]c_int{ 256, 8 }, .bfloat16, s);
+        defer cmm.freeArr(&w4_s);
+        var w4_b = try zeroArrMtp(&[_]c_int{ 256, 8 }, .bfloat16, s);
+        defer cmm.freeArr(&w4_b);
+        var q4s_outs: [8]Array = @splat(.{ .ctx = null });
+        defer for (&q4s_outs) |*oa| cmm.freeArr(oa);
+        var q4s_n: usize = 0;
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_s4| {
+            var x_s4 = try zeroArrMtp(&[_]c_int{ m_s4, 512 }, .bfloat16, s);
+            defer cmm.freeArr(&x_s4);
+            var y_s4 = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&y_s4);
+            try mlx.check(mlx.mlx_quantized_matmul(&y_s4, x_s4, w4_q, w4_s, w4_b, true, q_gs, q4_bits, "affine", s));
+            q4s_outs[q4s_n] = y_s4;
+            q4s_n += 1;
+        }
+        const q4s_ev = mlx.mlx_vector_array_new_data(&q4s_outs, q4s_n);
+        defer _ = mlx.mlx_vector_array_free(q4s_ev);
+        try mlx.check(mlx.mlx_eval(q4s_ev));
+    }
+
+    {
+        // Q2-G64: N=1024, K=2048 -> M=1 (qmv_fast), M=2..8 (qmv_wide nv2..nv8)
+        var w2a_q = try zeroArrMtp(&[_]c_int{ 1024, 128 }, .uint32, s);
+        defer cmm.freeArr(&w2a_q);
+        var w2a_s = try zeroArrMtp(&[_]c_int{ 1024, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2a_s);
+        var w2a_b = try zeroArrMtp(&[_]c_int{ 1024, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2a_b);
+        // Q2-G64: N=4096, K=2048 -> M=8 (qmm_splitk_nax + splitk_accum)
+        var w2b_q = try zeroArrMtp(&[_]c_int{ 4096, 128 }, .uint32, s);
+        defer cmm.freeArr(&w2b_q);
+        var w2b_s = try zeroArrMtp(&[_]c_int{ 4096, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2b_s);
+        var w2b_b = try zeroArrMtp(&[_]c_int{ 4096, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2b_b);
+        // Q2-G64: N=16384, K=2048 -> M=12 (qmm_nax_staged)
+        var w2c_q = try zeroArrMtp(&[_]c_int{ 16384, 128 }, .uint32, s);
+        defer cmm.freeArr(&w2c_q);
+        var w2c_s = try zeroArrMtp(&[_]c_int{ 16384, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2c_s);
+        var w2c_b = try zeroArrMtp(&[_]c_int{ 16384, 32 }, .bfloat16, s);
+        defer cmm.freeArr(&w2c_b);
+
+        var q2s_outs: [12]Array = @splat(.{ .ctx = null });
+        defer for (&q2s_outs) |*oa| cmm.freeArr(oa);
+        var q2s_n: usize = 0;
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_s2| {
+            var x_s2 = try zeroArrMtp(&[_]c_int{ m_s2, 2048 }, .bfloat16, s);
+            defer cmm.freeArr(&x_s2);
+            var y_s2 = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&y_s2);
+            try mlx.check(mlx.mlx_quantized_matmul(&y_s2, x_s2, w2a_q, w2a_s, w2a_b, true, q_gs, q2_bits, "affine", s));
+            q2s_outs[q2s_n] = y_s2;
+            q2s_n += 1;
+        }
+        {
+            var x_sk = try zeroArrMtp(&[_]c_int{ 8, 2048 }, .bfloat16, s);
+            defer cmm.freeArr(&x_sk);
+            var y_sk = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&y_sk);
+            try mlx.check(mlx.mlx_quantized_matmul(&y_sk, x_sk, w2b_q, w2b_s, w2b_b, true, q_gs, q2_bits, "affine", s));
+            q2s_outs[q2s_n] = y_sk;
+            q2s_n += 1;
+        }
+        {
+            var x_st = try zeroArrMtp(&[_]c_int{ 12, 2048 }, .bfloat16, s);
+            defer cmm.freeArr(&x_st);
+            var y_st = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&y_st);
+            try mlx.check(mlx.mlx_quantized_matmul(&y_st, x_st, w2c_q, w2c_s, w2c_b, true, q_gs, q2_bits, "affine", s));
+            q2s_outs[q2s_n] = y_st;
+            q2s_n += 1;
+        }
+        const q2s_ev = mlx.mlx_vector_array_new_data(&q2s_outs, q2s_n);
+        defer _ = mlx.mlx_vector_array_free(q2s_ev);
+        try mlx.check(mlx.mlx_eval(q2s_ev));
+    }
+
+    // 3. Real TurboNAX Q2-G64 + HINT8 rerank LM-head decode PSOs (`M=1..8` greedy + `M={1,4,7,8}` top-16).
+    if (m.draft_lm_head_q2) |*q2w| {
+        if (m.lm_head == .hint8 and c.vocab_size > 0 and hidden_c > 0) {
+            const vocab_c: c_int = @intCast(c.vocab_size);
+            var lm_outs: [16]Array = @splat(.{ .ctx = null });
+            defer for (&lm_outs) |*oa| cmm.freeArr(oa);
+            var lm_n: usize = 0;
+            for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_lm| {
+                var x_lm = try zeroArrMtp(&[_]c_int{ 1, m_lm, hidden_c }, .bfloat16, s);
+                defer cmm.freeArr(&x_lm);
+                if (try h8l.greedyArgmaxQ2G64RerankHint8(x_lm, q2w, &m.lm_head, vocab_c, null, s)) |pick_lm| {
+                    lm_outs[lm_n] = pick_lm;
+                    lm_n += 1;
+                }
+            }
+            for ([_]c_int{ 1, 4, 7, 8 }) |m_tk| {
+                var x_tk = try zeroArrMtp(&[_]c_int{ 1, m_tk, hidden_c }, .bfloat16, s);
+                defer cmm.freeArr(&x_tk);
+                if (try h8l.topKQ2G64RerankHint8(x_tk, q2w, &m.lm_head, vocab_c, 16, null, s)) |tk_lm| {
+                    lm_outs[lm_n] = tk_lm.ids;
+                    lm_n += 1;
+                    lm_outs[lm_n] = tk_lm.logprobs;
+                    lm_n += 1;
+                }
+            }
+            if (lm_n > 0) {
+                const lv = mlx.mlx_vector_array_new_data(&lm_outs, lm_n);
+                defer _ = mlx.mlx_vector_array_free(lv);
+                try mlx.check(mlx.mlx_eval(lv));
+            }
+        }
+    }
+
+    // 4. BF16 `dot_product`, `gemv` (NT & NN), `gemv_wide` (nv2..5_kl32, nv3..4_kl16), and `bf16GemmMlxNax`
+    //    across `M = 1, 2, 3, 4, 5, 6, 7, 8`.
+    {
+        const k_bf: c_int = if (hidden_c >= 256 and @rem(hidden_c, 64) == 0) hidden_c else 2048;
+        var w_n1 = try zeroArrMtp(&[_]c_int{ k_bf, 1 }, .bfloat16, s);
+        defer cmm.freeArr(&w_n1);
+
+        var w_n64 = try zeroArrMtp(&[_]c_int{ 64, k_bf }, .bfloat16, s);
+        defer cmm.freeArr(&w_n64);
+        var w_n64_t = mlx.mlx_array_new();
+        defer cmm.freeArr(&w_n64_t);
+        try mlx.check(mlx.mlx_swapaxes(&w_n64_t, w_n64, 0, 1, s));
+
+        var w_n256 = try zeroArrMtp(&[_]c_int{ 256, k_bf }, .bfloat16, s);
+        defer cmm.freeArr(&w_n256);
+        var w_n256_t = mlx.mlx_array_new();
+        defer cmm.freeArr(&w_n256_t);
+        try mlx.check(mlx.mlx_swapaxes(&w_n256_t, w_n256, 0, 1, s));
+
+        var w_n4096 = try zeroArrMtp(&[_]c_int{ 4096, k_bf }, .bfloat16, s);
+        defer cmm.freeArr(&w_n4096);
+        var w_n4096_t = mlx.mlx_array_new();
+        defer cmm.freeArr(&w_n4096_t);
+        try mlx.check(mlx.mlx_swapaxes(&w_n4096_t, w_n4096, 0, 1, s));
+
+        var w_nn256 = try zeroArrMtp(&[_]c_int{ k_bf, 256 }, .bfloat16, s);
+        defer cmm.freeArr(&w_nn256);
+
+        var bf_outs: [32]Array = @splat(.{ .ctx = null });
+        defer for (&bf_outs) |*oa| cmm.freeArr(oa);
+        var bf_n: usize = 0;
+
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_bf| {
+            var x_bf = try zeroArrMtp(&[_]c_int{ m_bf, k_bf }, .bfloat16, s);
+            defer cmm.freeArr(&x_bf);
+
+            var y_256 = mlx.mlx_array_new();
+            errdefer cmm.freeArr(&y_256);
+            try mlx.check(mlx.mlx_matmul(&y_256, x_bf, w_n256_t, s));
+            bf_outs[bf_n] = y_256;
+            y_256 = .{ .ctx = null };
+            bf_n += 1;
+
+            if (m_bf == 1 or m_bf == 3 or m_bf == 4 or m_bf == 8) {
+                var y_n1 = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&y_n1);
+                try mlx.check(mlx.mlx_matmul(&y_n1, x_bf, w_n1, s));
+                bf_outs[bf_n] = y_n1;
+                bf_n += 1;
+            }
+            if (m_bf == 1 or m_bf == 6 or m_bf == 8) {
+                var y_64 = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&y_64);
+                try mlx.check(mlx.mlx_matmul(&y_64, x_bf, w_n64_t, s));
+                bf_outs[bf_n] = y_64;
+                bf_n += 1;
+            }
+            if (m_bf == 1) {
+                var y_4096 = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&y_4096);
+                try mlx.check(mlx.mlx_matmul(&y_4096, x_bf, w_n4096_t, s));
+                bf_outs[bf_n] = y_4096;
+                bf_n += 1;
+            }
+            if (m_bf == 1 or m_bf == 4 or m_bf == 8) {
+                var y_nn = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&y_nn);
+                try mlx.check(mlx.mlx_matmul(&y_nn, x_bf, w_nn256, s));
+                bf_outs[bf_n] = y_nn;
+                bf_n += 1;
+            }
+        }
+        const bfv = mlx.mlx_vector_array_new_data(&bf_outs, bf_n);
+        defer _ = mlx.mlx_vector_array_free(bfv);
+        try mlx.check(mlx.mlx_eval(bfv));
+    }
+
+    _ = mlx.mlx_synchronize(s);
+}
+
+fn prewarmSparseGraphsEnabled() bool {
+    if (!kit.zeroMlxEnabled()) return false;
+    return precompiled_graph.parseBoolEnvDefaultOn(
+        if (std.c.getenv("MLX_SERVE_QWEN4_PREWARM_SPARSE_GRAPHS")) |raw| std.mem.span(raw) else null,
+    );
+}
+
+/// Under `ZERO_MLX=1`, pre-capture Sparse-QSA (`qsa_mode=1`, `prev_attn_layout=1`) Solo Verify
+/// `NativeGraph`s for `W = 3..min(max_w, 12)` across `is_linear in { true, false }` (and both
+/// `has_sm in { false, true }` on the final segment) into `ModelGraphCache`.
+fn prewarmQuicksilverSparseVerifyGraphs(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) !void {
+    if (!prewarmSparseGraphsEnabled()) return;
+    if (!precompiled_graph.isEnabled() or !precompiled_graph.isAvailableFor(.trunk)) return;
+    if (kit.quicksilver_bridge.directEnabled()) return;
+    if (soloLazyGdnEnabled()) return;
+    if (cmm.inMultiStreamGroup() or hessian.isActive() or moeUstatsEnvActive()) return;
+
+    const ms = m.s;
+    const c = m.config;
+    if (!mlx.streamIsGpu(ms) or !mlx.streamIsGpu(s)) return;
+    if (m.layers.len == 0 or mlx.mlx_array_dtype(m.embed_w) != .bfloat16) return;
+    if (!attnJoinedFastEnabled()) return;
+    const rope_dims: c_int = @intCast(c.rotaryDims());
+    if (c.head_dim != 256 or (rope_dims != 32 and rope_dims != 64 and rope_dims != 128 and rope_dims != 256)) return;
+    if (c.linear_conv_kernel_dim != 4) return;
+
+    const w_hi: c_int = @min(max_w, 12);
+    if (w_hi < 3) return;
+
+    const hc_cnt: c_int = @intCast(c.hc_count);
+    const hidden: c_int = @intCast(c.hidden_size);
+    const h_count: c_int = @intCast(c.num_attention_heads);
+    const hd: c_int = @intCast(c.head_dim);
+    const hk: c_int = @intCast(c.linear_num_key_heads);
+    const hv: c_int = @intCast(c.linear_num_value_heads);
+    const dk: c_int = @intCast(c.linear_key_head_dim);
+    const dv: c_int = @intCast(c.linear_value_head_dim);
+    const conv_dim: c_int = (hk * dk) * 2 + hv * dv;
+    const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
+    const n_idx: c_int = @intCast(c.indexer_n_heads);
+    const idx_hd: c_int = @intCast(c.indexer_head_dim);
+
+    var full_idxs: [max_verify_full]usize = @splat(0);
+    var n_full: usize = 0;
+    var n_ple_layers: usize = 0;
+    var seg_lin_cnt: usize = 0;
+    for (m.layers, 0..) |*ly, li| {
+        if (ly.ple != null) n_ple_layers += 1;
+        switch (ly.attn) {
+            .linear => {
+                seg_lin_cnt += 1;
+                if (seg_lin_cnt > precompiled_graph.max_seg_lin_layers) return;
+            },
+            .full => |*aw| {
+                if (n_full >= max_verify_full) return;
+                if (aw.joined_qkvi == null) return;
+                full_idxs[n_full] = li;
+                n_full += 1;
+                seg_lin_cnt = 0;
+            },
+        }
+    }
+    if (n_full == 0 or n_ple_layers > 1) return;
+
+    const has_ple = (n_ple_layers > 0);
+    if (has_ple) {
+        if (!ple.pleFusedEnabled()) return;
+        if (@rem(hidden, 256) != 0 or hidden < 256 or hidden > 4096 or hc_cnt < 1 or hc_cnt > 8) return;
+        if (c.ple_conv_kernel < 1 or c.ple_conv_kernel > 8) return;
+    }
+    const ple_emb_dim: c_int = if (has_ple) @intCast(@as(usize, m.ple_table.dim) * @as(usize, m.ple_hash.n_heads)) else 0;
+    if (has_ple and ple_emb_dim <= 0) return;
+    const k_size_p: c_int = @intCast(c.ple_conv_kernel);
+    const dilation_p: c_int = @intCast(c.ngram_size);
+    const ple_state_len: c_int = if (has_ple) (k_size_p - 1) * dilation_p else 0;
+    if (has_ple and ple_state_len <= 0) return;
+
+    var qs_0d_owned: Array = .{ .ctx = null };
+    var ks_0d_owned: Array = .{ .ctx = null };
+    defer cmm.freeArr(&qs_0d_owned);
+    defer cmm.freeArr(&ks_0d_owned);
+    var sc_ver: gdn.GdnScratch = .{
+        .q_scale = m.gdn_scratch.q_scale,
+        .k_scale = m.gdn_scratch.k_scale,
+        .ones_dk = m.gdn_scratch.ones_dk,
+        .eps_arr = m.gdn_scratch.eps_arr,
+        .conv_zero_init = m.gdn_scratch.conv_zero_init,
+        .ssm_zero_init = m.gdn_scratch.ssm_zero_init,
+    };
+    if (sc_ver.q_scale.ctx == null or sc_ver.k_scale.ctx == null) return;
+    if (mlx.mlx_array_ndim(sc_ver.q_scale) != 0) {
+        qs_0d_owned = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&qs_0d_owned, sc_ver.q_scale, ms));
+        sc_ver.q_scale = qs_0d_owned;
+    }
+    if (mlx.mlx_array_ndim(sc_ver.k_scale) != 0) {
+        ks_0d_owned = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_squeeze(&ks_0d_owned, sc_ver.k_scale, ms));
+        sc_ver.k_scale = ks_0d_owned;
+    }
+    ensureConstantEvaluated(sc_ver.q_scale);
+    ensureConstantEvaluated(sc_ver.k_scale);
+    ensureConstantEvaluated(m.ones_hidden);
+
+    const fp = soloModelFingerprint(m);
+    const model_cache = try precompiled_graph.getOrCreateModelCache(@intFromPtr(m), fp);
+    const early_kick_ops = precompiled_graph.earlyKickOps();
+    const lazy_mode = precompiled_graph.isLazyAvailableFor(.trunk);
+    const hybrid_kick = lazy_mode and precompiled_graph.isHybridKickEnabled();
+    const df2_tap_mode = if (m.dflash2 != null) dflash2_mod.tapMode() else .mean;
+    const can_lazy_ple = !has_ple or m.layers[0].ple == null;
+    const ids_dt: mlx.mlx_dtype = if (m.dflash2 != null or !lazyDraftEnabled() or !can_lazy_ple) .uint32 else .int32;
+
+    var conv_zero = try zeroArrMtp(&[_]c_int{ 1, 3, conv_dim }, .bfloat16, ms);
+    defer cmm.freeArr(&conv_zero);
+    var ssm_zero = try zeroArrMtp(&[_]c_int{ 1, hv, dv, dk }, state_dt, ms);
+    defer cmm.freeArr(&ssm_zero);
+    var ple_conv_zero: Array = if (has_ple)
+        try zeroArrMtp(&[_]c_int{ 1, ple_state_len, hc_cnt * hidden }, .bfloat16, ms)
+    else
+        .{ .ctx = null };
+    defer cmm.freeArr(&ple_conv_zero);
+    var sm_zero = try zeroArrMtp(&[_]c_int{@intCast(c.vocab_size)}, .bool_, ms);
+    defer cmm.freeArr(&sm_zero);
+
+    const t0_ns = precompiled_graph.monoNs();
+    var compiled_total: usize = 0;
+
+    var seq_len: c_int = 3;
+    prewarm_w: while (seq_len <= w_hi) : (seq_len += 1) {
+        if (!model_cache.hasHeadroomFor(n_full + 2)) break :prewarm_w;
+        var w_ok = true;
+        for (m.layers) |*ly_chk| {
+            if (h8m.canAsyncUnpackHint4l(c, &ly_chk.moe, 1, seq_len, ms)) {
+                w_ok = false;
+                break;
+            }
+            if (ly_chk.moe.routed == .hint4l) {
+                if (ly_chk.moe.routed.hint4l.cache) |cp| {
+                    const need_i8_cache = (seq_len <= h8m.moeDecodeMaxM() and h8m.h4lI8CacheDecodeEnabled()) or seq_len >= h8m.h4lI8CacheMinM();
+                    if (need_i8_cache and !cp.ready.load(.acquire)) {
+                        w_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ly_chk.attn == .full) {
+                if (!h8l.preRotatedEligible(&ly_chk.attn.full.o_proj, seq_len, ms)) {
+                    w_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!w_ok) continue;
+
+        const w_u: usize = @intCast(seq_len);
+        var ids_arr = try zeroArrMtp(&[_]c_int{seq_len}, ids_dt, ms);
+        defer cmm.freeArr(&ids_arr);
+        var cur_h = try zeroArrMtp(&[_]c_int{ 1, seq_len, hc_cnt * hidden }, .bfloat16, ms);
+        defer cmm.freeArr(&cur_h);
+        var cur_pre_a_inj = try zeroArrMtp(&[_]c_int{ 1, seq_len, hc_cnt, 1 }, .bfloat16, ms);
+        defer cmm.freeArr(&cur_pre_a_inj);
+        var cur_attn_out = try zeroArrMtp(&[_]c_int{ 1, h_count, seq_len, hd }, .bfloat16, ms);
+        defer cmm.freeArr(&cur_attn_out);
+        var angles = try zeroArrMtp(&[_]c_int{seq_len * rope_dims}, .float32, ms);
+        defer cmm.freeArr(&angles);
+        var pre_ple_emb: Array = if (has_ple)
+            try zeroArrMtp(&[_]c_int{ 1, seq_len, ple_emb_dim }, .bfloat16, ms)
+        else
+            .{ .ctx = null };
+        defer cmm.freeArr(&pre_ple_emb);
+
+        // Synthetic valid branching tree of width `w_u >= 3` for `!is_linear` (`0 -> {1, 2}`, chain thereafter).
+        const allow_branch = !has_ple or precompiled_graph.isBranchTreeEnabled();
+        var branch_table_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&branch_table_arr);
+        var ple_tap_idx_arr: Array = .{ .ctx = null };
+        defer cmm.freeArr(&ple_tap_idx_arr);
+        if (allow_branch) {
+            var b_parents: [max_tree_nodes]i32 = @splat(0);
+            var b_depths: [max_tree_nodes]c_int = @splat(0);
+            b_parents[0] = -1;
+            b_depths[0] = 0;
+            b_parents[1] = 0;
+            b_depths[1] = 1;
+            b_parents[2] = 0;
+            b_depths[2] = 1;
+            var bi: usize = 3;
+            while (bi < w_u) : (bi += 1) {
+                b_parents[bi] = @intCast(bi - 1);
+                b_depths[bi] = b_depths[bi - 1] + 1;
+            }
+            var table_buf: [6 * max_tree_nodes]i32 = undefined;
+            gdn_dec.treeTable(b_parents[0..w_u], table_buf[0 .. 6 * w_u]);
+            branch_table_arr = mlx.mlx_array_new_data(&table_buf, &[_]c_int{@intCast(6 * w_u)}, 1, .int32);
+            if (has_ple) {
+                const ku_p: usize = @intCast(k_size_p);
+                var tap_buf: [max_tree_nodes * 8]i32 = undefined;
+                ple.fillPleTreeTapIdx(b_depths[0..w_u], b_parents[0..w_u], k_size_p, dilation_p, tap_buf[0 .. w_u * ku_p]);
+                ple_tap_idx_arr = mlx.mlx_array_new_data(&tap_buf, &[_]c_int{ seq_len, k_size_p }, 2, .int32);
+            }
+        }
+
+        var cached_j_rows: c_int = 0;
+        var cached_j_fast: Array = .{ .ctx = null };
+        defer cmm.freeArr(&cached_j_fast);
+
+        // Synchronize stream before freeing per-width sample arrays.
+        defer _ = mlx.mlx_synchronize(ms);
+
+        for ([_]bool{ true, false }) |is_linear| {
+            if (!is_linear and !allow_branch) continue;
+            if (!model_cache.hasHeadroomFor(n_full + 2)) break :prewarm_w;
+
+            const base_flags_a = soloSegBaseFlagsA(m, is_linear);
+            const tree_table_arr: Array = if (is_linear) getLinearTreeArrays(w_u).table else branch_table_arr;
+
+            for (0..n_full + 1) |seg_idx| {
+                const seg_lazy_mode = lazy_mode and !(hybrid_kick and seg_idx == 0);
+                const is_final = (seg_idx == n_full);
+                const lin_start_li: usize = if (seg_idx == 0) 0 else full_idxs[seg_idx - 1] + 1;
+                const lin_end_li: usize = if (!is_final) full_idxs[seg_idx] else m.layers.len;
+                const n_seg_lin = lin_end_li - lin_start_li;
+                const end_full_li: usize = if (!is_final) full_idxs[seg_idx] else 0;
+                const prev_full_li: usize = if (seg_idx > 0) full_idxs[seg_idx - 1] else 0;
+                const prev_attn_layout: u8 = if (seg_idx == 0) 0 else 1;
+
+                var seg_has_ple = false;
+                if (has_ple) {
+                    var li_chk = lin_start_li;
+                    while (li_chk < lin_end_li) : (li_chk += 1) {
+                        if (m.layers[li_chk].ple != null) seg_has_ple = true;
+                    }
+                    if (!is_final and m.layers[end_full_li].ple != null) seg_has_ple = true;
+                }
+                const has_prev_ple = seg_has_ple;
+
+                var qsa_mode: u8 = 0;
+                if (!is_final) {
+                    const aw_end = &m.layers[end_full_li].attn.full;
+                    const idx_q_dt = mlx.mlx_array_dtype(aw_end.idx_q_norm);
+                    const fuse_idx_q = qsaFuseDecEnabled() and (is_linear or treeVerifyV2Enabled()) and rope_dims == 64 and
+                        n_idx == 4 and idx_hd == 128 and
+                        (idx_q_dt == .bfloat16 or idx_q_dt == .float16 or idx_q_dt == .float32);
+                    qsa_mode = if (fuse_idx_q) 1 else 2;
+                }
+
+                if (seg_idx > 0) {
+                    const jq_prev = &(m.layers[prev_full_li].attn.full.joined_qkvi orelse continue);
+                    const j_rows_prev: c_int = switch (jq_prev.*) {
+                        .hint8 => |hw| @intCast(hw.rows),
+                        .q4 => |qw| @intCast(qw.rows),
+                        .bf16 => |bw| mlx.getShape(bw)[1],
+                    };
+                    if (cached_j_fast.ctx == null or cached_j_rows != j_rows_prev) {
+                        cmm.freeArr(&cached_j_fast);
+                        cached_j_fast = try zeroArrMtp(&[_]c_int{ seq_len, j_rows_prev }, .bfloat16, ms);
+                        cached_j_rows = j_rows_prev;
+                    }
+                }
+
+                const n_sm_passes: usize = if (is_final) 2 else 1;
+                for (0..n_sm_passes) |sm_pass| {
+                    const has_sm = is_final and (sm_pass == 1);
+
+                    var inputs: [precompiled_graph.max_seg_inputs]Array = @splat(.{ .ctx = null });
+                    var n_in: usize = 0;
+
+                    if (seg_idx == 0) {
+                        inputs[n_in] = ids_arr;
+                        n_in += 1;
+                    } else {
+                        inputs[n_in] = cur_h;
+                        n_in += 1;
+                        inputs[n_in] = cur_pre_a_inj;
+                        n_in += 1;
+                        inputs[n_in] = cached_j_fast;
+                        n_in += 1;
+                        inputs[n_in] = cur_attn_out;
+                        n_in += 1;
+                    }
+
+                    var gdn_conv_dt: u8 = 0;
+                    var gdn_ssm_dt: u8 = 0;
+                    if (n_seg_lin > 0) {
+                        inputs[n_in] = tree_table_arr;
+                        n_in += 1;
+                        gdn_conv_dt = @intCast(@intFromEnum(mlx.mlx_array_dtype(conv_zero)));
+                        gdn_ssm_dt = @intCast(@intFromEnum(mlx.mlx_array_dtype(ssm_zero)));
+                        for (0..n_seg_lin) |_| {
+                            inputs[n_in] = conv_zero;
+                            n_in += 1;
+                            inputs[n_in] = ssm_zero;
+                            n_in += 1;
+                        }
+                    }
+
+                    if (seg_has_ple) {
+                        inputs[n_in] = pre_ple_emb;
+                        n_in += 1;
+                        if (has_prev_ple) {
+                            inputs[n_in] = ple_conv_zero;
+                            n_in += 1;
+                        }
+                        if (!is_linear) {
+                            inputs[n_in] = ple_tap_idx_arr;
+                            n_in += 1;
+                        }
+                    }
+
+                    if (!is_final) {
+                        inputs[n_in] = angles;
+                        n_in += 1;
+                    }
+
+                    if (has_sm) {
+                        inputs[n_in] = sm_zero;
+                        n_in += 1;
+                    }
+
+                    const stride_tag: u32 = if (!seg_lazy_mode)
+                        computeSoloSegStrideTag(inputs[0..n_in], seg_idx)
+                    else
+                        0;
+
+                    const ids_dt_u8: u8 = if (seg_idx == 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(ids_arr))) else 0;
+                    const ids_nd_u8: u8 = if (seg_idx == 0) @intCast(mlx.mlx_array_ndim(ids_arr)) else 0;
+                    const attn_dt_u8: u8 = if (seg_idx > 0) @intCast(@intFromEnum(mlx.mlx_array_dtype(cur_attn_out))) else 0;
+                    const ang_dt_u8: u8 = if (!is_final) @intCast(@intFromEnum(mlx.mlx_array_dtype(angles))) else 0;
+                    const sm_dt_u8: u8 = if (has_sm) @intCast(@intFromEnum(mlx.mlx_array_dtype(sm_zero))) else 0;
+                    const sm_nd_u8: u8 = if (has_sm) @intCast(mlx.mlx_array_ndim(sm_zero)) else 0;
+
+                    const seg_key = buildSoloSegKey(m, .{
+                        .base_flags_a = base_flags_a,
+                        .prev_attn_layout = prev_attn_layout,
+                        .seg_has_ple = seg_has_ple,
+                        .has_prev_ple = has_prev_ple,
+                        .is_final = is_final,
+                        .greedy_only = true,
+                        .has_sm = has_sm,
+                        .stride_tag = stride_tag,
+                        .seg_lazy_mode = seg_lazy_mode,
+                        .seg_use_solo_lazy_gdn = false,
+                        .ids_dt_u8 = ids_dt_u8,
+                        .ids_nd_u8 = ids_nd_u8,
+                        .gdn_conv_dt = gdn_conv_dt,
+                        .gdn_ssm_dt = gdn_ssm_dt,
+                        .df2_tap_mode = df2_tap_mode,
+                        .gdn_prev_pk_dt = 0,
+                        .attn_dt_u8 = attn_dt_u8,
+                        .ang_dt_u8 = ang_dt_u8,
+                        .sm_dt_u8 = sm_dt_u8,
+                        .sm_nd_u8 = sm_nd_u8,
+                        .sm_dim0_u16 = 0,
+                        .early_kick_ops = early_kick_ops,
+                        .seg_idx = seg_idx,
+                        .seq_len = seq_len,
+                        .qsa_mode = qsa_mode,
+                    });
+
+                    if (model_cache.lookup(seg_key) != .miss) continue;
+
+                    var bctx: SoloSegBuildCtx = .{
+                        .m = m,
+                        .sc_ver = &sc_ver,
+                        .seg_idx = seg_idx,
+                        .n_full = n_full,
+                        .prev_full_li = prev_full_li,
+                        .end_full_li = end_full_li,
+                        .lin_start_li = lin_start_li,
+                        .lin_end_li = lin_end_li,
+                        .n_seg_lin = n_seg_lin,
+                        .seg_has_ple = seg_has_ple,
+                        .has_prev_ple = has_prev_ple,
+                        .seq_len = seq_len,
+                        .is_linear = is_linear,
+                        .qsa_mode = qsa_mode,
+                        .greedy_only = true,
+                        .has_suppress_mask = has_sm,
+                        .df2_tap_mode = df2_tap_mode,
+                        .use_solo_lazy_gdn = false,
+                    };
+                    const t_cap0 = if (precompiled_graph.logEnabled()) precompiled_graph.monoNs() else 0;
+                    var compiled_g = precompiled_graph.compileFor(
+                        .trunk,
+                        SoloSegBuildCtx,
+                        &bctx,
+                        buildSoloSegOutputs,
+                        inputs[0..n_in],
+                        ms,
+                        early_kick_ops,
+                    ) catch |err| {
+                        if (precompiled_graph.logEnabled()) {
+                            log.info("[qwen4_hint8] sparse-QSA prewarm skipped seg={d} W={d} lin={}: {s}\n", .{
+                                seg_idx, seq_len, is_linear, @errorName(err),
+                            });
+                        }
+                        continue;
+                    };
+                    if (precompiled_graph.logEnabled()) {
+                        const cap_ns = precompiled_graph.monoNs() - t_cap0;
+                        const st = compiled_g.stats() catch precompiled_graph.Stats{};
+                        precompiled_graph.logCaptureStats(@intCast(seg_idx), @intCast(seq_len), st, cap_ns);
+                    }
+                    _ = model_cache.putCompiled(seg_key, compiled_g, bctx.layout) catch |err| {
+                        compiled_g.deinit();
+                        if (err == error.PrecompiledGraphCacheFull) return;
+                        return err;
+                    };
+                    compiled_total += 1;
+                }
+            }
+        }
+    }
+
+    const elapsed_ms = @as(f64, @floatFromInt(precompiled_graph.monoNs() -| t0_ns)) / 1e6;
+    log.info("[qwen4_hint8] prewarmed sparse-QSA solo verify NativeGraphs (W=3..{d}, compiled={d}, {d:.1} ms)\n", .{
+        w_hi, compiled_total, elapsed_ms,
+    });
 }
 
 /// Prewarm dynamic tree-verify decode PSOs (`M = 2..TREE_W`, `GDN`, `Attn`, `QSA`) at model load
@@ -30897,13 +31746,27 @@ pub fn prewarmVerifyDecodeIfEnabled(m: *const load_mod.LoadedModel, s: Stream) v
     if (!mlx.streamIsGpu(s) or !tnx.nax()) return;
     if (m.dflash2 == null and (m.mtp == null or configuredDraftDepth() == 0)) return;
     if (m.dflash2 == null and !qsaFuseDecEnabled() and !gdnStateFastCommitEnabled() and !prewarmQsaDecEnvEnabled() and !sampledFastVerifyEnabled()) return;
-    if (g_mtp_verify_dec_prewarmed.swap(true, .acq_rel)) return;
     const tw_base = dflash2_mod.treeWidth();
     const tw = if (tw_base > 1) @max(tw_base, dflash2_mod.treeWidthDense()) else tw_base;
     const max_w: c_int = @intCast(@min(@max(tw, 8), 16));
-    prewarmVerifyDecode(m, max_w, s) catch |e| {
-        log.warn("[qwen4_hint8] MTP verify decode prewarm failed: {s}\n", .{@errorName(e)});
-    };
+    if (!g_mtp_verify_dec_prewarmed.swap(true, .acq_rel)) {
+        prewarmVerifyDecode(m, max_w, s) catch |e| {
+            log.warn("[qwen4_hint8] MTP verify decode prewarm failed: {s}\n", .{@errorName(e)});
+        };
+    }
+    // Per-model NativeGraph prewarm runs outside `g_mtp_verify_dec_prewarmed` so unload+reload
+    // populates the new model's caches (existing keys short-circuit via `lookup != .miss`).
+    if (kit.zeroMlxEnabled() and prewarmSparseGraphsEnabled()) {
+        prewarmQuicksilverSparseVerifyGraphs(m, max_w, s) catch |e| {
+            log.warn("[qwen4_hint8] sparse-QSA solo verify NativeGraph prewarm skipped: {s}\n", .{@errorName(e)});
+        };
+        if (m.dflash2) |*dw_pg| {
+            const q2_opt: ?*const tnx.hint8_decode.Q2G64Weight = if (m.draft_lm_head_q2) |*q2| q2 else null;
+            _ = dflash2_mod.prewarmSoloDraftGraphs(dw_pg, m.embed_w, &m.lm_head, q2_opt, s) catch |e| {
+                log.warn("[qwen4_hint8] DFlash2 solo draft NativeGraph prewarm skipped: {s}\n", .{@errorName(e)});
+            };
+        }
+    }
 }
 
 /// Focused copy-draft regression coverage, exposed for the dedicated GPU test filter.

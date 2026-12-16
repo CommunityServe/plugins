@@ -492,9 +492,58 @@ pub fn leadingRowsEqual(a: Array, b: Array, l: usize, s: Stream) !bool {
     return r;
 }
 
+fn totalRows(arr: Array) i64 {
+    const sh = mlx.getShape(arr);
+    if (sh.len < 2) return 0;
+    var m_tot: i64 = 1;
+    for (sh[0 .. sh.len - 1]) |dim| {
+        if (dim <= 0) return 0;
+        const prod = @mulWithOverflow(m_tot, @as(i64, dim));
+        if (prod[1] != 0) return 0;
+        m_tot = prod[0];
+    }
+    return m_tot;
+}
+
+fn matmulQ4RowInv(x: Array, lw: *const h8l.LinearWeight, max_m: i64, s: Stream) !Array {
+    if (lw.* == .q4 and mlx.streamIsGpu(s)) {
+        const qw = &lw.q4;
+        if (qw.bits == 4 and qw.group_size == 64) {
+            const m_tot = totalRows(x);
+            if (m_tot >= 1 and m_tot <= max_m and
+                tnx.qwen4.q4_gemv.refusalQ4G64RowInvariant(x, qw.w, qw.scales, qw.biases, mlx.mlx_array_dtype(x)) == null)
+            {
+                return try tnx.qwen4.q4_gemv.gemvQ4G64RowInvariant(x, qw.w, qw.scales, qw.biases, s);
+            }
+        }
+    }
+    return try h8l.matmul(x, lw, null, s);
+}
+
+fn matmulContextLinear(x: Array, lw: *const h8l.LinearWeight, s: Stream) !Array {
+    if (dflash2.q4RowInvEnabled()) return matmulQ4RowInv(x, lw, 64, s);
+    return h8l.matmul(x, lw, null, s);
+}
+
+fn toDtypeLike(x: Array, like: Array, s: Stream) !Array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    const dt = mlx.mlx_array_dtype(like);
+    if (mlx.mlx_array_dtype(x) == dt) {
+        try mlx.check(mlx.mlx_array_set(&out, x));
+    } else {
+        try mlx.check(mlx.mlx_astype(&out, x, dt, s));
+    }
+    return out;
+}
+
 /// The context rows of the accepted path for every reachable L, as `[2, HKV, P, D]` per drafter layer: chain m
 /// (1..n_chains) is `contextKvRows` over the first m rows of the padded path (exactly the serial commit's computation for
 /// L = m), padded to P rows; the chain for L is taken on the GPU (`vidx` = L - 1).
+///
+/// Scheduled breadth-first across `0..n_chains` and `0..n_layers` (~9 concurrent waves instead of ~144 serial barriers)
+/// while keeping every wave's intermediate buffers alive until after the full wave encodes so LIFO slab pools never
+/// recycle a dirty buffer mid-wave (zero false WAR barriers, 100% 0-ULP bit-exact with depth-first `contextKvRows`).
 pub fn paddedContextRows(
     w: *const Dflash2Weights,
     caps_full: []const Array, // [1, W, hidden] per target layer: the verify's taps
@@ -544,21 +593,28 @@ pub fn paddedContextRows(
     }
 
     const alloc = std.heap.c_allocator;
-    const per = try alloc.alloc(Array, n_chains * n_layers);
-    @memset(per, .{ .ctx = null });
-    defer {
-        for (per) |*a| cmm.freeArr(a);
-        alloc.free(per);
-    }
-    const kv_h: c_int = @intCast(w.config.num_key_value_heads);
-    const hd: c_int = @intCast(w.config.head_dim);
+    const cfg = &w.config;
+    const n_caps = caps_full.len;
+    const n_total = n_chains * n_layers;
+    const kv_h: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const kv_dim: c_int = @intCast(cfg.num_key_value_heads * cfg.head_dim);
+    const use_fused_ctx_kv = dflash2.fusedCtxKvEnabled() and mlx.streamIsGpu(s) and cfg.head_dim % 2 == 0;
+    const st3 = [_]c_int{ 1, 1, 1 };
+    const st4 = [_]c_int{ 1, 1, 1, 1 };
+
+    // ── Wave 0: gather/slice per-chain target taps ──
     // With >= 2 taps, gather `[1, p_rows, hidden]` once per tap and slice `[0..m)` per chain:
-    // `contextKvRows` concatenates the >= 2 taps into a fresh contiguous `[1, m, n_caps * hidden]` tensor,
-    // guaranteeing 0-ULP byte- and layout-identity with per-chain `take_axis` while eliminating
-    // `(n_chains - 1) * n_caps` redundant gather launches (55 launches saved at W=12).
-    const hoist_gather = caps_full.len >= 2;
+    // Wave 1 concatenates the >= 2 taps into a fresh contiguous `[1, m, n_caps * hidden]` tensor,
+    // guaranteeing 0-ULP byte- and layout-identity with per-chain `take_axis`.
+    const hoist_gather = n_caps >= 2;
     var gathered: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
     defer for (&gathered) |*a| cmm.freeArr(a);
+    var sub: [max_rows][dflash2.max_target_layers]Array = @splat(@splat(.{ .ctx = null }));
+    defer for (0..n_chains) |ci| {
+        for (0..n_caps) |ti| cmm.freeArr(&sub[ci][ti]);
+    };
+
     if (hoist_gather) {
         var idx_full_owned: Array = .{ .ctx = null };
         defer cmm.freeArr(&idx_full_owned);
@@ -573,82 +629,263 @@ pub fn paddedContextRows(
             gathered[ti] = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_take_axis(&gathered[ti], cf, idx_full, 1, s));
         }
+        for (0..n_chains) |ci| {
+            const m = ci + 1;
+            const m_c: c_int = @intCast(m);
+            for (0..n_caps) |ti| {
+                if (m == p_rows) {
+                    sub[ci][ti] = try cmm.cloneArr(gathered[ti]);
+                } else {
+                    const gsh = mlx.getShape(gathered[ti]);
+                    sub[ci][ti] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&sub[ci][ti], gathered[ti], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ gsh[0], m_c, gsh[2] }, 3, &st3, 3, s));
+                }
+            }
+        }
+    } else {
+        var idxs: [max_rows]Array = @splat(.{ .ctx = null });
+        defer for (0..n_chains) |ci| cmm.freeArr(&idxs[ci]);
+        for (0..n_chains) |ci| {
+            idxs[ci] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&idxs[ci], path, &[_]c_int{0}, 1, &[_]c_int{@intCast(ci + 1)}, 1, &[_]c_int{1}, 1, s));
+        }
+        for (0..n_chains) |ci| {
+            sub[ci][0] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_take_axis(&sub[ci][0], caps_full[0], idxs[ci], 1, s));
+        }
+        for (0..n_chains) |ci| cmm.freeArr(&idxs[ci]);
+    }
+
+    // ── Wave 1: all `n_chains` tap concatenations + dtype match ──
+    var cats: [max_rows]Array = @splat(.{ .ctx = null });
+    defer for (0..n_chains) |ci| cmm.freeArr(&cats[ci]);
+    for (0..n_chains) |ci| {
+        const vec = mlx.mlx_vector_array_new_data(&sub[ci], n_caps);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        cats[ci] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&cats[ci], vec, 2, s));
+    }
+    for (0..n_chains) |ci| {
+        for (0..n_caps) |ti| cmm.freeArr(&sub[ci][ti]);
+    }
+    for (0..n_caps) |ti| cmm.freeArr(&gathered[ti]);
+
+    var cat_bfs: [max_rows]Array = @splat(.{ .ctx = null });
+    defer for (0..n_chains) |ci| cmm.freeArr(&cat_bfs[ci]);
+    for (0..n_chains) |ci| {
+        cat_bfs[ci] = try toDtypeLike(cats[ci], w.hidden_norm, s);
+    }
+    for (0..n_chains) |ci| cmm.freeArr(&cats[ci]);
+
+    // ── Wave 2: all `n_chains` `w.fc` projections (Q4-G64 GEMM/QMV) ──
+    var projected: [max_rows]Array = @splat(.{ .ctx = null });
+    defer for (0..n_chains) |ci| cmm.freeArr(&projected[ci]);
+    for (0..n_chains) |ci| {
+        projected[ci] = try matmulContextLinear(cat_bfs[ci], &w.fc, s);
+    }
+    for (0..n_chains) |ci| cmm.freeArr(&cat_bfs[ci]);
+
+    // ── Wave 3: all `n_chains` `hidden_norm` RMSNorms ──
+    var encs: [max_rows]Array = @splat(.{ .ctx = null });
+    defer for (0..n_chains) |ci| cmm.freeArr(&encs[ci]);
+    for (0..n_chains) |ci| {
+        encs[ci] = try cmm.rmsNorm(projected[ci], w.hidden_norm, cfg.rms_norm_eps, s);
+    }
+    for (0..n_chains) |ci| cmm.freeArr(&projected[ci]);
+    const dt = mlx.mlx_array_dtype(encs[0]);
+
+    // ── Wave 4: all `n_chains * n_layers` `kv_proj`s (layer-outer for SLC weight reuse) + `z_max` zeros ──
+    const kv_projs = try alloc.alloc(Array, n_total);
+    @memset(kv_projs, .{ .ctx = null });
+    defer {
+        for (kv_projs) |*a| cmm.freeArr(a);
+        alloc.free(kv_projs);
+    }
+    for (w.layers, 0..) |*lw, li| {
+        for (0..n_chains) |ci| {
+            kv_projs[ci * n_layers + li] = try matmulContextLinear(encs[ci], &lw.kv_proj, s);
+        }
     }
     var z_max: Array = .{ .ctx = null };
     defer cmm.freeArr(&z_max);
-    const st3 = [_]c_int{ 1, 1, 1 };
-    const st4 = [_]c_int{ 1, 1, 1, 1 };
-    for (0..n_chains) |ci| {
-        const m = ci + 1;
-        var sub: [dflash2.max_target_layers]Array = @splat(.{ .ctx = null });
-        defer for (&sub) |*a| cmm.freeArr(a);
-        if (hoist_gather) {
-            const m_c: c_int = @intCast(m);
-            for (0..caps_full.len) |ti| {
-                if (m == p_rows) {
-                    sub[ti] = try cmm.cloneArr(gathered[ti]);
-                } else {
-                    const gsh = mlx.getShape(gathered[ti]);
-                    sub[ti] = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_slice(&sub[ti], gathered[ti], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ gsh[0], m_c, gsh[2] }, 3, &st3, 3, s));
-                }
-            }
-        } else {
-            var idx = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(idx);
-            try mlx.check(mlx.mlx_slice(&idx, path, &[_]c_int{0}, 1, &[_]c_int{@intCast(m)}, 1, &[_]c_int{1}, 1, s));
-            for (caps_full, 0..) |cf, ti| {
-                sub[ti] = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_take_axis(&sub[ti], cf, idx, 1, s));
-            }
-        }
-        const dt = try dflash2.contextKvRows(w, sub[0..caps_full.len], first_pos, per[ci * n_layers .. (ci + 1) * n_layers], s);
-        if (m < p_rows) {
-            if (z_max.ctx == null) {
-                z_max = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_zeros(&z_max, &[_]c_int{ 2, kv_h, @intCast(p_rows - 1), hd }, 4, dt, s));
-            }
-            const pad_rows: c_int = @intCast(p_rows - m);
-            var z_sl_owned: Array = .{ .ctx = null };
-            defer cmm.freeArr(&z_sl_owned);
-            const z_use = if (pad_rows == @as(c_int, @intCast(p_rows - 1)))
-                z_max
-            else blk_z: {
-                z_sl_owned = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_slice(&z_sl_owned, z_max, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, pad_rows, hd }, 4, &st4, 4, s));
-                break :blk_z z_sl_owned;
-            };
-            for (0..n_layers) |li| {
-                const pair = [_]Array{ per[ci * n_layers + li], z_use };
-                const pv = mlx.mlx_vector_array_new_data(&pair, 2);
-                defer _ = mlx.mlx_vector_array_free(pv);
-                var padded = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(padded);
-                try mlx.check(mlx.mlx_concatenate_axis(&padded, pv, 2, s));
-                _ = mlx.mlx_array_free(per[ci * n_layers + li]);
-                per[ci * n_layers + li] = padded;
+    if (p_rows > 1) {
+        // Dispatched after `kv_projs[0]` so it overlaps concurrently inside Wave 4 with zero extra barrier.
+        z_max = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&z_max, &[_]c_int{ 2, kv_h, @intCast(p_rows - 1), hd }, 4, dt, s));
+    }
+    for (0..n_chains) |ci| cmm.freeArr(&encs[ci]);
+
+    // ── Wave 5: all `n_chains * n_layers` K norm + RoPE & V transpose ──
+    const k_fulls = try alloc.alloc(Array, n_total);
+    @memset(k_fulls, .{ .ctx = null });
+    defer {
+        for (k_fulls) |*a| cmm.freeArr(a);
+        alloc.free(k_fulls);
+    }
+    const v_fulls = try alloc.alloc(Array, n_total);
+    @memset(v_fulls, .{ .ctx = null });
+    defer {
+        for (v_fulls) |*a| cmm.freeArr(a);
+        alloc.free(v_fulls);
+    }
+    for (w.layers, 0..) |*lw, li| {
+        const used_fused = use_fused_ctx_kv and lw.k_norm.ctx != null;
+        for (0..n_chains) |ci| {
+            const idx = ci * n_layers + li;
+            if (used_fused) {
+                const kv_fused = try dflash2.dflashKvNormRopeFused(
+                    kv_projs[idx],
+                    lw.k_norm,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                    first_pos,
+                    cfg.rope_traditional,
+                    s,
+                );
+                k_fulls[idx] = kv_fused.k;
+                v_fulls[idx] = kv_fused.v;
+            } else {
+                const k_raw = try dflash2.sliceLastAxis(kv_projs[idx], 0, kv_dim, s);
+                defer _ = mlx.mlx_array_free(k_raw);
+                const v_raw = try dflash2.sliceLastAxis(kv_projs[idx], kv_dim, 2 * kv_dim, s);
+                defer _ = mlx.mlx_array_free(v_raw);
+                k_fulls[idx] = try dflash2.normAndRopeHeads(
+                    k_raw,
+                    lw.k_norm,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                    first_pos,
+                    true,
+                    cfg.rope_traditional,
+                    s,
+                );
+                v_fulls[idx] = try dflash2.normAndRopeHeads(
+                    v_raw,
+                    null,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                    cfg.rope_theta,
+                    0,
+                    false,
+                    false,
+                    s,
+                );
             }
         }
     }
-    errdefer for (out) |*a| cmm.freeArr(a);
+    for (kv_projs) |*a| cmm.freeArr(a);
+
+    // ── Wave 6: all `n_chains * n_layers` K/V concatenations along axis 0 ──
+    const per = try alloc.alloc(Array, n_total);
+    @memset(per, .{ .ctx = null });
+    defer {
+        for (per) |*a| cmm.freeArr(a);
+        alloc.free(per);
+    }
     for (0..n_layers) |li| {
-        if (n_chains == 1) {
-            out[li] = per[li];
-            per[li] = .{ .ctx = null };
-            continue;
+        for (0..n_chains) |ci| {
+            const idx = ci * n_layers + li;
+            const kv_pair = [_]Array{ k_fulls[idx], v_fulls[idx] };
+            const kv_vec = mlx.mlx_vector_array_new_data(&kv_pair, 2);
+            defer _ = mlx.mlx_vector_array_free(kv_vec);
+            per[idx] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&per[idx], kv_vec, 0, s));
         }
+    }
+    for (k_fulls) |*a| cmm.freeArr(a);
+    for (v_fulls) |*a| cmm.freeArr(a);
+
+    // ── Wave 7: all pad concatenations along axis 2 for chains with m < p_rows ──
+    const padded_per = try alloc.alloc(Array, n_total);
+    @memset(padded_per, .{ .ctx = null });
+    defer {
+        for (padded_per) |*a| cmm.freeArr(a);
+        alloc.free(padded_per);
+    }
+    var z_slices: [max_rows]Array = @splat(.{ .ctx = null });
+    defer for (0..n_chains) |ci| cmm.freeArr(&z_slices[ci]);
+    for (0..n_chains) |ci| {
+        const m = ci + 1;
+        if (m < p_rows) {
+            const pad_rows: c_int = @intCast(p_rows - m);
+            if (pad_rows != @as(c_int, @intCast(p_rows - 1))) {
+                z_slices[ci] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&z_slices[ci], z_max, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, pad_rows, hd }, 4, &st4, 4, s));
+            }
+        }
+    }
+    for (0..n_chains) |ci| {
+        const m = ci + 1;
+        if (m < p_rows) {
+            const z_use = if (z_slices[ci].ctx != null) z_slices[ci] else z_max;
+            for (0..n_layers) |li| {
+                const idx = ci * n_layers + li;
+                const pair = [_]Array{ per[idx], z_use };
+                const pv = mlx.mlx_vector_array_new_data(&pair, 2);
+                defer _ = mlx.mlx_vector_array_free(pv);
+                padded_per[idx] = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_concatenate_axis(&padded_per[idx], pv, 2, s));
+            }
+        } else {
+            for (0..n_layers) |li| {
+                const idx = ci * n_layers + li;
+                padded_per[idx] = per[idx];
+                per[idx] = .{ .ctx = null };
+            }
+        }
+    }
+    for (per) |*a| cmm.freeArr(a);
+    for (0..n_chains) |ci| cmm.freeArr(&z_slices[ci]);
+    cmm.freeArr(&z_max);
+
+    @memset(out, .{ .ctx = null });
+    errdefer for (out) |*a| cmm.freeArr(a);
+    if (n_chains == 1) {
+        for (0..n_layers) |li| {
+            out[li] = padded_per[li];
+            padded_per[li] = .{ .ctx = null };
+        }
+        return;
+    }
+
+    // ── Wave 8: all `n_layers` stack_axis along axis 0 ──
+    const stacked = try alloc.alloc(Array, n_layers);
+    @memset(stacked, .{ .ctx = null });
+    defer {
+        for (stacked) |*a| cmm.freeArr(a);
+        alloc.free(stacked);
+    }
+    for (0..n_layers) |li| {
         var parts: [max_rows]Array = undefined;
-        for (0..n_chains) |ci| parts[ci] = per[ci * n_layers + li];
+        for (0..n_chains) |ci| parts[ci] = padded_per[ci * n_layers + li];
         const pv = mlx.mlx_vector_array_new_data(&parts, n_chains);
         defer _ = mlx.mlx_vector_array_free(pv);
-        var stacked = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(stacked);
-        try mlx.check(mlx.mlx_stack_axis(&stacked, pv, 0, s));
-        var picked = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(picked);
-        try mlx.check(mlx.mlx_take_axis(&picked, stacked, vidx, 0, s));
+        stacked[li] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_stack_axis(&stacked[li], pv, 0, s));
+    }
+    for (padded_per) |*a| cmm.freeArr(a);
+
+    // ── Wave 9: all `n_layers` take_axis(vidx) + reshape ──
+    const picked = try alloc.alloc(Array, n_layers);
+    @memset(picked, .{ .ctx = null });
+    defer {
+        for (picked) |*a| cmm.freeArr(a);
+        alloc.free(picked);
+    }
+    for (0..n_layers) |li| {
+        picked[li] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_take_axis(&picked[li], stacked[li], vidx, 0, s));
+    }
+    for (stacked) |*a| cmm.freeArr(a);
+
+    for (0..n_layers) |li| {
         out[li] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&out[li], picked, &[_]c_int{ 2, kv_h, @intCast(p_rows), hd }, 4, s));
+        try mlx.check(mlx.mlx_reshape(&out[li], picked[li], &[_]c_int{ 2, kv_h, p_rows_c, hd }, 4, s));
     }
 }
 

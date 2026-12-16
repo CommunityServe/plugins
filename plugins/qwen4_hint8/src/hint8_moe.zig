@@ -4127,16 +4127,77 @@ fn forwardAtLayer(
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
     blk_sd: {
+        // Breadth-first Branch A (shared expert) / Branch B (router + topk) interleaving at M >= 4
+        // so both ActiveStream and NativeGraph overlap independent waves cleanly with 0-ULP identical math:
+        //   Wave 1: shared gate_up || router GEMM (or fused moeRouterTopKGate)
+        //   Wave 2: shared swiglu_rot (or swfus down) || router splitk pass 2 / routeTopK
+        //   Wave 3: shared down || routeTopK / routed MoE launch
+        const interleave_ab = (m >= 4 and inds_use.ctx == null);
+        const can_fused_rt_sd = interleave_ab and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+            x_dt == .bfloat16 and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+            topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
+            (mw.routed == .hint8 or mw.routed == .hint4l);
+
         const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
         defer _ = mlx.mlx_array_free(s_gu);
+
+        var r_logits_sd: Array = .{ .ctx = null };
+        defer cmm.freeArr(&r_logits_sd);
+        if (interleave_ab) {
+            if (can_fused_rt_sd) {
+                if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                }
+                const rt_fus = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                inds_use = rt_fus.inds_u32;
+                scores_use = rt_fus.scores;
+                sg_raw = rt_fus.sg_logit;
+            } else {
+                r_logits_sd = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+            }
+        }
+
         const dn_hw = &mw.shared_down.hint8;
         if (sharedSwfusEnabled() and m >= 1 and m <= 4 and dn_hw.cols == 512 and c.shared_expert_intermediate_size == 512) {
-            break :blk_sd try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
+            const sd_swfus = try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
+            errdefer _ = mlx.mlx_array_free(sd_swfus);
+            if (r_logits_sd.ctx != null) {
+                const rgate_sd: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                    .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                    .hint8, .q4 => null,
+                };
+                const routed_sd = try routeTopK(r_logits_sd, topk, out_dt, rgate_sd, s);
+                inds_use = routed_sd.inds;
+                scores_use = routed_sd.scores;
+                if (routed_sd.gate_logit.ctx != null) {
+                    sg_raw = routed_sd.gate_logit;
+                } else {
+                    sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+                }
+            }
+            break :blk_sd sd_swfus;
         }
+
         const use_dn_q4 = (dn_hw.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)));
         const xrot_dt: mlx.mlx_dtype = if (use_dn_q4) .bfloat16 else if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
         const s_act_rot = try tnx.hint8_moe_fused.swigluRotHint8(s_gu, xrot_dt, s);
         defer _ = mlx.mlx_array_free(s_act_rot);
+
+        if (r_logits_sd.ctx != null) {
+            const rgate_sd: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                .hint8, .q4 => null,
+            };
+            const routed_sd = try routeTopK(r_logits_sd, topk, out_dt, rgate_sd, s);
+            inds_use = routed_sd.inds;
+            scores_use = routed_sd.scores;
+            if (routed_sd.gate_logit.ctx != null) {
+                sg_raw = routed_sd.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
+        }
+
         if (use_dn_q4) {
             break :blk_sd try h8l.matmulWithPreRotated2d(s_act_rot, &mw.shared_down, 1, m, out_dt, s);
         }
@@ -4144,9 +4205,30 @@ fn forwardAtLayer(
         break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, nsg, s);
     } else blk_su: {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
+        const interleave_su = (m >= 4 and m <= tnx.hint8_gemv.max_m and inds_use.ctx == null);
+        const can_fused_rt_su = interleave_su and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+            x_dt == .bfloat16 and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+            topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
+            (mw.routed == .hint8 or mw.routed == .hint4l);
+
+        var r_logits_su: Array = .{ .ctx = null };
+        defer cmm.freeArr(&r_logits_su);
         const s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
             const s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
+            if (interleave_su) {
+                if (can_fused_rt_su) {
+                    if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                    }
+                    const rt_fus_su = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                    inds_use = rt_fus_su.inds_u32;
+                    scores_use = rt_fus_su.scores;
+                    sg_raw = rt_fus_su.sg_logit;
+                } else {
+                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                }
+            }
             const s_inter: c_int = @intCast(c.shared_expert_intermediate_size);
             break :blk_sgu try splitAndSwiglu2D(s_gu, m, s_inter, s);
         } else blk_sep: {
@@ -4154,9 +4236,38 @@ fn forwardAtLayer(
             defer _ = mlx.mlx_array_free(s_gate);
             const s_up = try h8l.matmul(x_2d, &mw.shared_up, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_up);
+            if (interleave_su) {
+                if (can_fused_rt_su) {
+                    if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                    }
+                    const rt_fus_su = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                    inds_use = rt_fus_su.inds_u32;
+                    scores_use = rt_fus_su.scores;
+                    sg_raw = rt_fus_su.sg_logit;
+                } else {
+                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                }
+            }
             break :blk_sep try swigluUnclamped(s_gate, s_up, s);
         };
         defer _ = mlx.mlx_array_free(s_act);
+
+        if (r_logits_su.ctx != null) {
+            const rgate_su: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                .hint8, .q4 => null,
+            };
+            const routed_su = try routeTopK(r_logits_su, topk, out_dt, rgate_su, s);
+            inds_use = routed_su.inds;
+            scores_use = routed_su.scores;
+            if (routed_su.gate_logit.ctx != null) {
+                sg_raw = routed_su.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
+        }
+
         break :blk_su try h8l.matmul(s_act, &mw.shared_down, null, s);
     };
     defer cmm.freeArr(&s_down);
