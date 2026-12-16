@@ -50,13 +50,14 @@ Use Zig 0.17.1 and build the server and kit from the **same checkout and staged 
 - All packs need the [Qwen4 trunk hook, #1803](https://github.com/ddalcu/mlx-serve/pull/1803)
   at `bc7a83dae`. That head includes [#1820](https://github.com/ddalcu/mlx-serve/pull/1820),
   the merged fix for the FP32 scale on the NVFP4 pack's FP8 table.
-- NVFP4 also needs the ModelOpt loader fix on `pr/modelopt-stacked-dense-experts`. It keeps
-  the dense MTP expert tensors so Qwen4 can split them after renaming. Without it the pack fails to load.
+- NVFP4 also needs the ModelOpt loader fix that keeps the dense MTP expert tensors so Qwen4 can
+  split them after renaming (an upstream PR is in preparation). Without it the pack fails to load.
 - On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The hook includes
   [Linux plugin support, #1780](https://github.com/ddalcu/mlx-serve/pull/1780).
 
-The `thoro/mlx-serve-plugins` pin in `MLX_SERVE_REF` is temporarily a **local** commit
-(`3acbc1e45`, the hook plus the ModelOpt fix). It will move to upstream main when both PRs merge.
+The `thoro/mlx-serve-plugins` pin in `MLX_SERVE_REF` is `3acbc1e45` on the
+[`clef2-plugin-base`](https://github.com/thoro/mlx-serve/tree/clef2-plugin-base) branch of thoro/mlx-serve:
+the hook plus the ModelOpt fix. It will move to upstream main when both merge.
 CommunityServe's shared pin (`7fbc9abe`) lacks the hook. Its setup script labels a supplied kit
 with that pin and `KIT_VERSION` (26.12.3) and can reuse a cached kit. Start with a fresh checkout
 and point `MLX_SERVE_KIT` at the matching server build.
