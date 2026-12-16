@@ -1459,7 +1459,9 @@ pub const Dflash2Weights = struct {
             for (eval_list.items) |arr| _ = mlx.mlx_vector_array_append_value(ev, arr);
             try mlx.check(mlx.mlx_eval(ev));
         }
-        _ = mlx.mlx_clear_cache();
+        if (!kit.zeroMlxEnabled()) {
+            _ = mlx.mlx_clear_cache();
+        }
 
         var out: Dflash2Weights = .{
             .allocator = allocator,

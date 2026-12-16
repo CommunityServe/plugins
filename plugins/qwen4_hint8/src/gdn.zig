@@ -1386,20 +1386,9 @@ pub fn projectGdnInputs(
         ps.pre_b_off = hv;
         ps.pre_b_stride = 2 * hv;
     } else {
-        if (gw.joined_qkvz) |*jq| {
-            ps.j_all = try h8l.matmul(x, jq, &ac, s);
-            ps.pre_qkv = ps.j_all;
-            ps.pre_qkv_off = 0;
-            ps.pre_qkv_stride = conv_dim + value_dim;
-            ps.pre_z = ps.j_all;
-            ps.pre_z_off = conv_dim;
-            ps.pre_z_stride = conv_dim + value_dim;
-        } else {
-            ps.qkv_owned = try h8l.matmul(x, &gw.in_proj_qkv, &ac, s);
-            ps.z_owned = try h8l.matmul(x, &gw.in_proj_z, &ac, s);
-            ps.pre_qkv = ps.qkv_owned;
-            ps.pre_z = ps.z_owned;
-        }
+        // Encode small `joined_ab` (`N=64`) BEFORE large `joined_qkvz` (`N=12288`) so
+        // `qs_mlx_gemm_thin_nax` launches first and overlaps 100% inside `turbonax_gemm_fold_m2`
+        // under concurrent compute encoding (0-ULP bit-exact, both only read `x`).
         if (gw.joined_ab) |*jab| {
             if (gdnAbNaxEnabled() and jab.* == .bf16 and batch == 1 and seq_len > tnx.hint8_gemv.max_m and
                 mlx.streamIsGpu(s) and tnx.nax() and 2 * hv <= 64 and @rem(c.hidden_size, 64) == 0 and
@@ -1430,6 +1419,20 @@ pub fn projectGdnInputs(
             ps.b_owned = try h8l.matmul(x, &gw.in_proj_b, &ac, s);
             ps.pre_a = ps.a_owned;
             ps.pre_b = ps.b_owned;
+        }
+        if (gw.joined_qkvz) |*jq| {
+            ps.j_all = try h8l.matmul(x, jq, &ac, s);
+            ps.pre_qkv = ps.j_all;
+            ps.pre_qkv_off = 0;
+            ps.pre_qkv_stride = conv_dim + value_dim;
+            ps.pre_z = ps.j_all;
+            ps.pre_z_off = conv_dim;
+            ps.pre_z_stride = conv_dim + value_dim;
+        } else {
+            ps.qkv_owned = try h8l.matmul(x, &gw.in_proj_qkv, &ac, s);
+            ps.z_owned = try h8l.matmul(x, &gw.in_proj_z, &ac, s);
+            ps.pre_qkv = ps.qkv_owned;
+            ps.pre_z = ps.z_owned;
         }
     }
     return ps;
