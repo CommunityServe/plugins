@@ -644,6 +644,22 @@ pub fn parseInto(c: *Config, dir: ?*const abi.PackDir, config_json: []const u8, 
     _ = dir;
 }
 
+/// Returns true iff `MLX_SERVE_DIAG` contains a comma-delimited `prompt-logits-dump=<val>`
+/// token with a non-empty value that is neither `"0"` nor `"false"` (case-insensitive).
+pub fn diagPromptLogitsDumpActive(raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (!std.mem.startsWith(u8, tok, "prompt-logits-dump=")) continue;
+        const val = std.mem.trim(u8, tok["prompt-logits-dump=".len..], " \t\r\n");
+        if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn facts(c: *Config) abi.Parsed {
     var p: abi.Parsed = .{ .private = c };
     p.caps = .{
@@ -663,7 +679,10 @@ pub fn facts(c: *Config) abi.Parsed {
         const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         break :blk_z std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
     };
-    if (@hasField(abi.Caps, "slot_state") and (zero_mlx_cap or (groupKvPoolEnabled() and !c.isFullLayer(0)))) {
+    const diag_prompt_dump: bool = diagPromptLogitsDumpActive(
+        if (std.c.getenv("MLX_SERVE_DIAG")) |raw| std.mem.span(raw) else null,
+    );
+    if (@hasField(abi.Caps, "slot_state") and !diag_prompt_dump and (zero_mlx_cap or (groupKvPoolEnabled() and !c.isFullLayer(0)))) {
         // Pool-bound batched slots and ZERO-MLX `NativeSlotCache` store KV/SSM natively without
         // populating host `KVCache.entries`, so `settleNativeRound` skips them cleanly while
         // `owns_decode_state + slot_state` lets the host track per-slot `cache.step` in
@@ -1094,5 +1113,32 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
     if (@hasField(abi.Caps, "slot_state")) {
         try std.testing.expect(!p_full0.caps.owns_decode_state);
         try std.testing.expect(!p_full0.caps.slot_state);
+    }
+
+    // Diagnostic prompt-logits-dump disables owns_decode_state/slot_state only when active with a non-empty, non-zero value.
+    _ = unsetenv("MLX_SERVE_DIAG");
+    defer _ = unsetenv("MLX_SERVE_DIAG");
+    try std.testing.expect(!diagPromptLogitsDumpActive(null));
+    try std.testing.expect(!diagPromptLogitsDumpActive(""));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump="));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump=0"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump=FALSE"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("foo-prompt-logits-dump=/tmp/d.bin"));
+    try std.testing.expect(diagPromptLogitsDumpActive("prompt-logits-dump=/tmp/d.bin"));
+    try std.testing.expect(diagPromptLogitsDumpActive("foo, prompt-logits-dump=/tmp/d.bin ,bar"));
+    try std.testing.expect(diagPromptLogitsDumpActive("prompt-logits-dump=0,prompt-logits-dump=/tmp/d.bin"));
+
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_DIAG", "prompt-logits-dump=0", 1));
+    const p_diag_off = facts(&c);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(p_diag_off.caps.owns_decode_state);
+        try std.testing.expect(p_diag_off.caps.slot_state);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_DIAG", "foo,prompt-logits-dump=/tmp/d.bin", 1));
+    const p_diag_on = facts(&c);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(!p_diag_on.caps.owns_decode_state);
+        try std.testing.expect(!p_diag_on.caps.slot_state);
     }
 }

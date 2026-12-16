@@ -11,5 +11,5 @@
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "load_env.sh" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "qwen4_hint4l_fast.env", "load_env.sh" },
 }
