@@ -38,6 +38,8 @@ const streamed = @import("mlx_serve").streamed;
 const dkern = @import("decode/decode.zig");
 const device = @import("mlx_serve").mlx_device;
 const world = @import("../testing/world.zig");
+/// The one entry for an in-process load of a claimed pack (the real-pack tests below).
+const plugin_load = @import("../load.zig");
 /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
 const outside = @import("mlx_serve").quant.outside;
 /// the embed_pread.zig (the embedding pread): the embedding table read from the pack per lookup.
@@ -100,10 +102,15 @@ const idx_nax = @import("prompt/idx_nax.zig");
 const fp4gemm = @import("prompt/fp4_gemm.zig");
 /// pf_int8.zig: a wide pass's trunk projections on int8 tensor ops (`NVFP4_DS41_PF_INT8`, not lossless).
 const pfint8 = @import("prompt/pf_int8.zig");
+/// hint8_epi.zig: NVFP4_DS41_PF_INT8=5's producer epilogues (the rows' HINT8-RF codes beside the words).
+const hepi = @import("prompt/hint8_epi.zig");
 /// launch fusions, each behind its own default-off switch (`Dsv41Model.fuse`).
 const fusion = @import("fuse.zig");
 /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
 const abl = @import("ablation.zig");
+/// `MLX_SERVE_DIAG=dsv41-phase` (this plugin's src/phase_prof.zig): every call site is behind `pp.on()`, the one flag
+/// latched at load.
+const pp = @import("../phase_prof.zig");
 const Shard = @import("mlx_serve").weights.shard.Shard;
 const array_util = @import("mlx_serve").mlx_array;
 
@@ -437,6 +444,15 @@ pub const Bank = struct {
 /// `scale`: an NVFP4 bank's ModelOpt per-expert globals (`expertScales`), each `[E]` bf16: the gate's on the gate
 /// output before the SiLU, the up's on the up output before the clamp, the down's on the routing weight.
 pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, ext: ?[3]outside.Weight = null, scale: [3]?A = .{ null, null, null } };
+
+/// The routed experts' bank the load serves: `gu` where gate and up are fused at load (then `gate` is unset), else `gate`;
+/// null where no in-memory bank was loaded (a streamed bank, an outside quant plugin's weights). Its `qp` is the experts'
+/// format.
+pub fn routedBank(ex: *const Experts) ?Bank {
+    const b = ex.gu orelse ex.gate;
+    return if (b.w.ctx != null) b else null;
+}
+
 pub const Layer = struct {
     attn_norm: A,
     ffn_norm: A,
@@ -1341,6 +1357,14 @@ fn exactMxfp8(s: S, w: A) !?[2]A {
 
 /// `l` (dense) as affine `bits` over groups of `gs`, the dense weight released.
 fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
+    const q = try quantizedLin(m, l, bits, gs);
+    release(m, w, l.w);
+    return q;
+}
+
+/// Dense linear `l` quantized affine at `bits` and group `gs` (HEAD8's requantization), its arrays owned by the model;
+/// `l` is kept. The KLD test's candidate head (src/kld_test.zig).
+pub fn quantizedLin(m: *Dsv41Model, l: Lin, bits: u32, gs: u32) !Lin {
     var qv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(qv);
     try mlx.check(mlx.mlx_quantize(&qv, l.w, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", none, m.s));
@@ -1351,7 +1375,6 @@ fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
         a.* = try m.own(o);
     }
     try evalAll(&t);
-    release(m, w, l.w);
     return .{ .w = t[0], .s = t[1], .b = t[2], .qp = .{ .bits = bits, .group_size = gs } };
 }
 
@@ -2635,9 +2658,31 @@ pub const InitOpts = struct {
     quant: ?*const outside.Format = null,
     /// A pair worker exact serves (`Dsv41Model.exact_pair_ok`): the gate's single-process worker.
     exact_pair_ok: bool = false,
+    /// The plugin's load that builds this model (the runner's `loadModel` sets it). A pack the plugin claims loads only
+    /// with it: see `outsideTheLoad`.
+    load: ?*const cache_abi.LoadCtx = null,
 };
 
+/// Whether `opts` is a hand-assembled load of a pack this plugin claims: `pack_dir` holds the converter's side shard
+/// (config.zig `marker_file`, which the claim requires) and no plugin load is named. Such a load skips what the
+/// plugin's parse and load decide (the hint8_trunk marker, `configureLoad`, the served options), so it would run another
+/// composition than the server's; a test or tool opens the pack through src/load.zig instead. Known limits, two ways
+/// past the check: a caller can fill a `LoadCtx` by hand and pass it as `load` (that takes a `PackDir` and the plugin's
+/// own parse, more work than src/load.zig and plain in review), and a caller can load a claimed pack's weights by hand
+/// with `pack_dir` null (the check has no directory to look in). The synthetic fixtures and the Tiny oracle packs hold
+/// no side shard.
+fn outsideTheLoad(opts: InitOpts) bool {
+    if (opts.load != null) return false;
+    const dir = opts.pack_dir orelse return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, @import("../../config.zig").marker_file }) catch return false;
+    std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), p, .{}) catch return false;
+    return true;
+}
+
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
+    // Before anything is read: a claimed pack loads only through the plugin's own load.
+    if (outsideTheLoad(opts)) return error.Dsv41PackOutsideTheLoad;
     var sliced = whole.*;
     // A streamed bank reads whole experts and only rank 0 opens one; a split's ranks hold half of each.
     if (opts.tp != null and opts.streamed_experts) return error.Dsv41TpStreamedExperts;
@@ -2857,12 +2902,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     if (dkern.fp8Fold() == 1) log.info(lev.line(.FP8_FOLD) ++ " (NVFP4_DS41_FP8_FOLD)\n", .{});
     if (m.layers.len > 0) {
         const ex = &m.layers[0].experts;
-        const b = ex.gu orelse ex.gate;
-        if (b.w.ctx != null) log.info("deepseek_v41: routed experts {t} bits={d} group={d}, per-expert scales gate={} up={} down={}\n", .{ b.qp.mode, b.qp.bits, b.qp.group_size, ex.scale[0] != null, ex.scale[1] != null, ex.scale[2] != null });
+        if (routedBank(ex)) |b| log.info("deepseek_v41: routed experts {t} bits={d} group={d}, per-expert scales gate={} up={} down={}\n", .{ b.qp.mode, b.qp.bits, b.qp.group_size, ex.scale[0] != null, ex.scale[1] != null, ex.scale[2] != null });
     }
     m.view.report();
     // NVFP4_DS41_PF_INT8: its plan's int8 trunk weights now; no prompt makes one
-    try pfint8.trunkLoad(gpa, m);
+    try pfint8.trunkLoad(gpa, m, opts.pack_dir);
     return m;
 }
 
@@ -4031,6 +4075,9 @@ pub fn hcCollapse(sc: *Scope, x: A, pre: A) !A {
 /// The logits `[L, vocab]` f32 of the final hidden rows `h` [L, dim]: the head over the final norm, a verify's
 /// (`verify`) each as its plain step's one row, or under a vocabulary split this rank's part gathered with every other
 /// rank's (every rank gathers, so the split goes first). A rank that holds no head has `h` stand in.
+/// Head calls by the head's form: [0] dense (bf16, as shipped), [1] requantized (HEAD8): a test's proof of which ran.
+pub var head_calls: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
+
 pub fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A, verify: bool) !A {
     const eps = m.cfg.rms_norm_eps;
     if (m.head_part) |*p| {
@@ -4039,6 +4086,7 @@ pub fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A, verify: bool) !A {
         return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), p.size, m.vocab), .float32);
     }
     if (!m.hasHead()) return sc.astype(h, .float32);
+    _ = head_calls[@intFromBool(m.head.s.ctx != null)].fetchAdd(1, .monotonic);
     if (dim(h, 0) > 1 and kernelAt(m, .head, dim(h, 0), verify) == .one_row) return headRows(sc, m, h);
     return sc.astype(try m.head.apply(sc, try sc.rms(h, m.norm, eps)), .float32);
 }
@@ -4127,14 +4175,20 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         keys_w = if (prev.ctx != null) try sc.concat(&.{ prev, kv }, 0) else kv;
         try ls.win.write(kv, p0, sc.s);
     }
+    if (pp.on()) {
+        if (pre == null) pp.mark(.qkv_proj, &.{ q, kv, qr });
+        pp.mark(.kv_write, &.{ ls.win.buf, keys_w });
+    }
 
     const comp_rows, const topk = try compressed(sc, m, st, li, x, qr, p0, sh);
 
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     if (compiled) {
         const o = try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, ropeFor(m, li).inv);
+        if (pp.on()) pp.mark(.attn_core, &.{o});
         var y: [1]A = undefined;
         try runRegion(sc, m, li, .attn_out, &.{o}, &y);
+        if (pp.on()) pp.mark(.region_attn_out, &y);
         return if (m.tp != null) tpSum(sc, m, y[0]) else y[0];
     }
     const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
@@ -4151,6 +4205,7 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         .f16 => try attnWide(sc, m, ly.sink, q, keys_w, wp, comp_rows, topk, scale, m.act),
         .f32 => try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act),
     };
+    if (pp.on()) pp.mark(.attn_core, &.{o});
     if (m.trace) |t| {
         try t.put("sa_q_{d}", .{li}, q);
         try t.put("sa_kv_{d}", .{li}, keys_w);
@@ -4162,6 +4217,7 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         return o;
     }
     const y = if (grouped) try ly.wo_b.apply(sc, try attnOutA(sc, m, ly, o, null)) else try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
+    if (pp.on()) pp.mark(.wo_b, &.{y});
     return if (m.tp != null) tpSum(sc, m, y) else y;
 }
 
@@ -4203,14 +4259,24 @@ pub fn attnCore(m: *const Dsv41Model, s: mlx.mlx_stream, q: A, keys_w: A, comp_r
     return if (m.attn_f16 and f16_ok) .f16 else .f32;
 }
 
+/// `pp.mark(.compressor)` on a layer's compressor state.
+fn markComp(ls: *const LState) void {
+    const xs = [_]A{ if (ls.comp) |r| r.buf else none, if (ls.idx_k) |r| r.buf else none, ls.pend_kv, ls.pend_gate };
+    pp.mark(.compressor, &xs);
+}
+
 /// The compressed rows the rows at [p0, p0 + L) attend and the indexer's picks among them (none at ratio 0): the
 /// compressor and the indexer run first.
 fn compressed(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, qr: A, p0: usize, sh: *Shared) ![2]A {
     const ly = &m.layers[li];
     if (ly.ratio == 0) return .{ none, none };
     const clen = (p0 + dim(x, 0)) / ly.ratio;
-    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) try compress(sc, m, st, li, cw, x, p0);
+    if (ly.comp) |*cw| if (sh.floor == null and !sh.compressed) {
+        try compress(sc, m, st, li, cw, x, p0);
+        if (pp.on()) markComp(&st.layers[li]);
+    };
     if (ly.idx) |*iw| sh.topk = if (clen == 0) none else if (sh.idx_q.ctx != null) try indexerQ(sc, m, st, li, sh.idx_w, sh.idx_q, p0, sh) else try indexer(sc, m, st, li, iw, x, qr, p0, sh);
+    if (pp.on() and ly.idx != null) pp.mark(.indexer, &.{ sh.topk, sh.cand });
     if (clen == 0 or sh.topk.ctx == null) return .{ none, sh.topk };
     return .{ try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)), sh.topk };
 }
@@ -4807,9 +4873,13 @@ pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
         const n = dim(y, -1);
         break :blk .{ try sc.slice(y, -1, 0, n - c.head_dim), try sc.slice(y, -1, n - c.head_dim, n) };
     } else .{ try ly.wq_a.apply(sc, x), try ly.wkv.apply(sc, x) };
-    const qr = (try rmsRows(sc, qa, ly.q_norm, c.rms_norm_eps)) orelse try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
+    // NVFP4_DS41_PF_INT8=5: q_norm's rows with their HINT8-RF codes from rms_rows' epilogue (the same words).
+    const qrq = if (hepi.wants(m, ly, .wq_b, dim(qa, 0))) try hepi.rmsRowsRq(sc, qa, ly.q_norm, c.rms_norm_eps) else null;
+    const qr = if (qrq) |r| r.y else (try rmsRows(sc, qa, ly.q_norm, c.rms_norm_eps)) orelse try sc.rms(qa, ly.q_norm, c.rms_norm_eps);
     try trunkDump(sc, "qkv_in", x);
     try trunkDump(sc, "wq_b_in", qr);
+    pfint8.offer(.wq_b, qr, if (qrq) |r| r.c else null);
+    defer pfint8.withdraw(.wq_b);
     const qb = (try pfint8.trunk(sc, m, ly, .wq_b, qr, "wq_b")) orelse try ly.wq_b.apply(sc, qr);
     return .{ .q = try sc.reshape(qb, &.{ ci(dim(x, 0)), -1, ci(c.head_dim) }), .kv = kv, .qr = qr };
 }
@@ -4819,11 +4889,9 @@ pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
 /// first; the same words. Null where it declines (the switch off, decode widths, another dtype or rank, rows wider
 /// than MLX's single-row kernel takes).
 pub fn rmsRows(sc: *Scope, x: A, w: A, eps: f32) !?A {
-    if (!lev.onUnlessZero(.PF_RMS_ROWS) or !mlx.streamIsGpu(sc.s)) return null;
+    if (!rmsRowsServes(sc, x, w)) return null;
     const sh = mlx.getShape(x);
-    if (sh.len != 2 or sh[0] < 64 or sh[1] < 4 or sh[1] > 4096) return null;
     const dt = mlx.mlx_array_dtype(x);
-    if (dt != mlx.mlx_array_dtype(w) or (dt != .bfloat16 and dt != .float16 and dt != .float32) or mlx.getShape(w).len != 1) return null;
     const n: usize = @intCast(sh[1]);
     const tg = ((n + 3) / 4 + 31) / 32 * 32;
     if (rms_rows_k == null) {
@@ -4853,6 +4921,16 @@ pub fn rmsRows(sc: *Scope, x: A, w: A, eps: f32) !?A {
     var o = mlx.mlx_array_new();
     return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
+/// Whether `rmsRows` takes `x` [rows, n] under `w` (and so the PF_INT8=5 epilogue variant, `hint8_epi.rmsRowsRq`):
+/// the switch on, a GPU stream, at least 64 rows, n from 4 to 4,096, `w` 1-D of `x`'s float dtype.
+pub fn rmsRowsServes(sc: *const Scope, x: A, w: A) bool {
+    if (!lev.onUnlessZero(.PF_RMS_ROWS) or !mlx.streamIsGpu(sc.s)) return false;
+    const sh = mlx.getShape(x);
+    if (sh.len != 2 or sh[0] < 64 or sh[1] < 4 or sh[1] > 4096) return false;
+    const dt = mlx.mlx_array_dtype(x);
+    return dt == mlx.mlx_array_dtype(w) and (dt == .bfloat16 or dt == .float16 or dt == .float32) and mlx.getShape(w).len == 1;
+}
+
 pub const rms_rows_source = kernelSource("plugins/deepseek_v41/kernels/rms_rows.metal");
 var rms_rows_k: ?mlx.mlx_fast_metal_kernel = null;
 var rms_rows_logged = std.atomic.Value(bool).init(false);
@@ -5386,8 +5464,13 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
     const sgu = ly.shared_gu orelse return null;
     const dn = &ly.experts.down;
     const sdn = &ly.shared[2];
-    if (fp4Decode(m)) |kf| if (try fp4Up(sc, m, kf, ly, h, idx, wts)) |act|
-        if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
+    if (fp4Decode(m)) |kf| if (try fp4Up(sc, m, kf, ly, h, idx, wts)) |act| {
+        if (pp.on()) pp.mark(.dec_moe_up, &.{act});
+        if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| {
+            if (pp.on()) pp.mark(.dec_moe_down, &.{y});
+            return y;
+        }
+    };
     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
         if (try dkern.moe_down.moeDown(sc, kd, m.dec.moe_down_rb, &v[1], sdn, act, idx, x1, sp)) |y| return y;
     if (dim(h, 0) != 1 or mlx.mlx_array_dtype(h) == .float32 or !mlx.streamIsGpu(sc.s)) return null;
@@ -5914,6 +5997,7 @@ pub fn moePrefillParts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A,
     const sidx = sp.sidx;
     const x3 = try sc.reshape(x, &.{ ci(L), 1, ci(d) });
     const w_sorted = sp.w;
+    if (pp.on()) pp.mark(.moe_sort, &.{ inv, rows, sidx, w_sorted });
     if (env.get(.DSV41_ROUTE_DUMP)) |path| if (env.on(.DSV41_ROUTE_DUMP_WIDE) or n < 4 * dim(e.down.w, 0)) try dumpRoute(sc, path, L, k, dim(e.down.w, 0), sidx, rows);
     // The paired gate/up (`mpair.act`, the one owner): the routing weight rides the paired kernel's epilogue.
     const act = if (try mpair.act(sc, m, e, x3, rows, sidx, w_sorted)) |a| a else blk: {
@@ -5924,11 +6008,14 @@ pub fn moePrefillParts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A,
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
     };
+    if (pp.on()) pp.mark(.moe_up_gate, &.{act});
     // NVFP4_DS41_PF_DOWN_TOKORD: the staged down writes each row to its pair's slot, so the combine reads in place.
     if (fp4gemm.on() and lev.onUnlessZero(.PF_DOWN_TOKORD)) if (try fp4gemm.downTok(sc, &e.down, act, sidx, rows, flat, k)) |tokdn| {
+        if (pp.on()) pp.mark(.moe_down, &.{tokdn});
         return .{ .dn = try sc.reshape(tokdn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt), .tok = true };
     };
     const dn = (if (fp4gemm.on()) try fp4gemm.down(sc, &e.down, act, sidx) else null) orelse try sortedBank(sc, act, null, &e.down, sidx); // [n, 1, d]
+    if (pp.on()) pp.mark(.moe_down, &.{dn});
     return .{ .dn = try sc.reshape(dn, &.{ ci(n), ci(d) }), .inv = inv, .sh = try sc.astype(sh, dt) };
 }
 
@@ -6093,9 +6180,14 @@ pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
         const L = dim(y, 0);
         const n = dim(y, -1) / 2;
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
-        const act = try flatKernel(sc, m.moe_act_kernel, &.{ y, try sc.ones(&.{ci(L)}, .float32), lim }, &.{ ci(L), ci(n) }, m.act, L * n, &.{.{ .name = "N", .v = ci(n) }});
+        const wts = try sc.ones(&.{ci(L)}, .float32);
+        // NVFP4_DS41_PF_INT8=5: the SwiGLU as a row kernel (moe_act's words) with the rows' HINT8-RF codes.
+        const arq = if (hepi.wants(m, ly, .shared_down, L)) try hepi.sharedActRq(sc, y, wts, lim, m.act) else null;
+        const act = if (arq) |r| r.y else try flatKernel(sc, m.moe_act_kernel, &.{ y, wts, lim }, &.{ ci(L), ci(n) }, m.act, L * n, &.{.{ .name = "N", .v = ci(n) }});
         try trunkDump(sc, "shared_in", x);
         try trunkDump(sc, "shared_down_in", act);
+        pfint8.offer(.shared_down, act, if (arq) |r| r.c else null);
+        defer pfint8.withdraw(.shared_down);
         return (try pfint8.trunk(sc, m, ly, .shared_down, act, "shared down")) orelse ly.shared[2].apply(sc, act);
     };
     // An outside plugin's shared expert in one dispatch where it takes the call.
@@ -6411,6 +6503,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     if (sh.floor == null and sh.img.ctx == null and li < m.regions.len and compiledAt(m, dim(x, 0)) and fetchServes(m, dim(x, 0))) {
         var a: [4]A = undefined; // the attention's pre, post, comb; its input
         try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
+        if (pp.on()) pp.mark(.hc_attn, &a);
         const ao = try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null));
         if (m.streamed) |src| {
             var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
@@ -6449,9 +6542,12 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
             return abl.ablateExpanded(sc, m, p[0], y[0], p[3]);
         }
         if (m.tp != null) return tpFfn(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
-        return ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
+        const y = try ffnStretch(sc, m, li, x, ao, &.{ .pre = a[0], .post = a[1], .comb = a[2] }, pre);
+        if (pp.on()) pp.mark(.region_ffn, &.{ y, pre.* });
+        return y;
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
+    if (pp.on()) pp.mark(.hc_ffn, &.{ mid.x1, mid.h, mid.sf.pre, mid.sf.post, mid.sf.comb });
     // the replaying chunk's last decoder layer routes its last row only.
     const y = try abl.ablate(sc, m, if (sh.last_row and li < m.n_layers) try moeLast(sc, m, li, mid.h, sh.img) else try moe(sc, m, li, mid.h, sh.img));
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
@@ -6472,16 +6568,21 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     // The owner's plans (`decode/plan.zig`): these launches serve the call's rows; another answer declines the layer.
     if (!rowsServe(m, .in_proj, L, verify) or !rowsServe(m, .wq_b, L, verify)) return null;
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
+    if (pp.on()) pp.mark(.dec_in_proj, &.{ a.h, a.qa, a.kv, a.iw orelse none, a.comp orelse none, a.z });
     const pos = try dkern.wq_b.rowsAt(sc, p0, L);
     // `NVFP4_DS41_FUSE_WQB_RING=1`: wq_b returns the window ring with these rows written (no slice_update launch).
     const kr = m.dec.wq_b_ring;
     const wr = if (kr != null and dkern.wq_b.ringOn()) try dkern.wq_b.runRing(sc, m, kq, ly, li, a.qa, a.kv, a.z, pos, .{ .kern = kr.?, .buf = ls.win.buf }) else null;
     const w = wr orelse try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, pos) orelse return null;
+    if (pp.on()) pp.mark(.dec_wq_b, &.{ w.q, w.q_idx orelse none, w.kv_row, w.ring, w.sa.pre, w.sa.post, w.sa.comb });
     if (w.ring.ctx != null) {
         engaged(m, 0, lev.line(.FUSE_WQB_RING));
         _ = mlx.mlx_array_free(ls.win.buf);
         ls.win.buf = sc.out(w.ring);
-    } else try ls.win.write(w.kv_row, p0, sc.s);
+    } else {
+        try ls.win.write(w.kv_row, p0, sc.s);
+        if (pp.on()) pp.mark(.kv_write, &.{ls.win.buf});
+    }
     var comp_rows = none;
     var topk = none;
     if (ly.ratio > 0) {
@@ -6490,7 +6591,9 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
             exactMissAt(m, li, .compressor, verify, L);
             try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
         };
+        if (pp.on()) markComp(ls);
         if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
+        if (pp.on()) pp.mark(.indexer, &.{ sh.topk, sh.cand });
         topk = sh.topk;
         if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
     }
@@ -6512,6 +6615,7 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     // The owner's kernels (`decode/plan.zig`): the fused attention and wo_a serve its answer for the call's rows (wo_a
     // `one_row`: WOA_PLAIN's GEMV, else wo_a's vector units, the plain step's at any row count).
     if (rowsServe(m, .attention, L, verify)) if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try attnPartials(sc, m, ka, q, ls.win, comp_rows, topk, p0, scale)) |p| {
+        if (pp.on()) pp.mark(.attn_core, &.{ p.acc, p.m, p.l });
         const meta = try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0);
         const woa_k = kernelAt(m, .wo_a, L, verify);
         // `NVFP4_DS41_WOA_PLAIN=1`: the splits merged once, wo_a a plain grouped GEMV over the merged heads.
@@ -6521,11 +6625,13 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
             oa = v;
         };
         if (oa == null) oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, meta, p.acc, p.m, p.l, woa_k);
+        if (pp.on()) pp.mark(.wo_a, &.{oa orelse none});
     };
     if (oa == null) exactMissAt(m, li, .attention, verify, L);
     // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
     if (m.tp == null and m.ablation == null and rowsServe(m, .ffn_in, L, verify) and rowsServe(m, .wo_b, L, verify)) if (oa) |v| if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
         if (f.sink) logOnce(&ffn_sink_logged, lev.line(.FFN_IN_SINK) ++ ": ffn_in launch 2's mix tail in its own launch, beside the MoE up\n");
+        if (pp.on()) pp.experts(li, f.idx, sc.s);
         pre.* = f.sf.pre;
         if (rowsServe(m, .moe, L, verify)) {
             // `fuse.down_scale`: the fused fp4 launches put the down scale on the routes themselves.
@@ -6538,9 +6644,16 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     };
     if (oa != null) exactMissAt(m, li, .ffn_in, verify, L);
     var ao: [1]A = undefined;
-    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
+    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else {
+        const core = try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv);
+        if (pp.on()) pp.mark(.attn_core, &.{core});
+        try runRegion(sc, m, li, .attn_out, &.{core}, &ao);
+    }
+    if (pp.on()) pp.mark(if (oa != null) .wo_b else .region_attn_out, &ao);
     if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
-    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
+    const y = try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
+    if (pp.on()) pp.mark(.region_ffn, &.{ y, pre.* });
+    return y;
 }
 
 /// The fused decode attention's split partials: `NVFP4_DS41_ATTN_DEC` (on by default) on the shape-cut kernel where it serves, else
@@ -6973,6 +7086,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     const p0 = st.n;
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
+    const pp_unit = pp.on() and pp.begin(if (st.verify != null) .round else if (L == 1 and want == .last) .step else .chunk, L, p0, m.s);
+    defer if (pp_unit) pp.end(m.s);
     var rank0_tok: A = none;
     defer if (rank0_tok.ctx != null) {
         _ = mlx.mlx_array_free(rank0_tok);
@@ -7096,6 +7211,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(hc), ci(d) }));
             hold(&sp.pres[k], try onehotPre(&sc, m, hi - lo));
         }
+        if (pp.on()) pp.mark(.embed, sp.xs);
     }
 
     // The chunk's Engram rows come off the SSD on a thread while the layers before them run (a
@@ -7132,6 +7248,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
             sp.eng_plan = kvc_plan;
             engaged(m, 7, lev.line(.ENGRAM_KV_CACHE));
         };
+        if (pp.on()) pp.mark(.engram, &.{ gpu_ids, kvc_plan });
     };
     if (ids == .gpu and m.engrams.len > 0 and gpu_ids.ctx == null) {
         var first = m.n_layers;
@@ -7198,6 +7315,12 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (st.verify) |*v| {
             v.mh = sc.out(all);
         } else try commitMain(&sc, m, st, all, sp.p0);
+        if (pp.on()) {
+            var dsx: [8]A = @splat(none);
+            for (st.ds[0..@min(st.ds.len, 7)], 0..) |r, i| dsx[i] = r.buf;
+            dsx[7] = if (st.verify) |v| v.mh else st.mh;
+            pp.mark(.dspark_commit, &dsx);
+        }
     }
     if (want == .replay) {
         var ev: std.ArrayList(A) = .empty;
@@ -7227,6 +7350,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     }
     // A tensor rank's logits are its rows of the head gathered with every rank's, a rank without a head its stream.
     const logits = try headLogits(&sc, m, h, want == .all and st.verify != null);
+    if (pp.on()) pp.mark(.head, &.{logits});
     // ced_lazy.zig: a replay that another replaying chunk of the prompt follows is left to its first reader: the
     // logits, the decoder layers' window rings and the DSpark rows stay unevaluated.
     const lazy = tail != null and ced_lazy.on() and m.tp == null and m.streamed == null and ids == .host and
@@ -7296,10 +7420,12 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
             var x = try spanInAt(&sc, m, gpa, sp, li, k, st.verify != null);
+            if (pp.on()) for (m.engrams) |e| if (e.layer == li) pp.mark(.engram, &.{x});
             const a, const b = sp.bounds(k);
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .img = try sp.imgSlice(&sc, a, b), .last_row = sp.floor != null and li + 1 == m.n_layers and k + 1 == n_spans and m.trace == null };
             var pre = sp.pres[k];
             x = try block(&sc, m, st, li, x, &pre, sp.p0 + k * sp.span, &sh);
+            if (pp.on()) pp.mark(.block_other, &.{ x, pre });
             if (m.trace) |t| try t.put("stream_{d}", .{li}, x);
             hold(&sp.xs[k], x);
             hold(&sp.pres[k], pre);
@@ -7625,6 +7751,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     if (!try engramPass(&sc, m, gpa, sp, li, parts)) {
         for (parts, 0..) |*p, k| p.* = try spanIn(&sc, m, gpa, sp, li, k);
     }
+    if (pp.on()) for (m.engrams) |e| if (e.layer == li) pp.mark(.engram, parts);
     // The last wide layer's whole stream and mix when every span still holds its rows of them (this layer writes no
     // Engram rows, and nothing replaced a span since): the same words, no copy.
     const whole = sp.whole.len == 2 and sp.whole[0].ctx != null and (for (parts, sp.xs) |p, sx| {
@@ -7650,13 +7777,26 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     if (ra_own) if (m.streamed) |src| if (src.read_ahead_fn) |ra| try readAhead(&sc, m, ly, li, hp, sp.img, ra, src.ctx);
     // hc_v2.zig: the layer before's tail made this side for this stream, else one pass over it.
     const v2 = !fused and hv2.serves(m) and m.ablation == null;
-    if (v2) pa = if (try hv2.take(&sc, li, x)) |r| r.n else (try hv2.attn(&sc, m, x, pres, &ly.hc_attn, ly.attn_norm)).n;
+    // NVFP4_DS41_PF_INT8=5: the attention side's normed rows come with their HINT8-RF codes (hc_v2_fin's epilogue, here or
+    // in the layer before's tail), offered to wq_a+wkv.
+    var pa_q8: ?pfint8.Codes = null;
+    if (v2) {
+        const r = (try hv2.take(&sc, li, x)) orelse try hv2.attnWith(&sc, m, x, pres, &ly.hc_attn, ly.attn_norm, hepi.wants(m, ly, .q_kv, sp.L));
+        pa = r.n;
+        pa_q8 = r.q8;
+    }
     if (!fused and !v2) pa = (try attnHcWide(&sc, m, x, pres, ly, null)).pa;
+    if (pp.on()) pp.mark(.hc_attn, &.{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb });
     const pos = try sc.i(ci(sp.p0));
     // The heads unroped and their roped tail apart, where the gather reads them (a trace keeps the whole roped heads it
     // records).
     const q_tail = m.attn_gather != null and m.trace == null and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
-    const pj = try qkvProjWith(&sc, m, ly, ropeFor(m, li).fwd, pa.h, pos, q_tail);
+    pfint8.offer(.q_kv, pa.h, pa_q8);
+    const pj = blk: {
+        defer pfint8.withdraw(.q_kv);
+        break :blk try qkvProjWith(&sc, m, ly, ropeFor(m, li).fwd, pa.h, pos, q_tail);
+    };
+    if (pp.on()) pp.mark(.qkv_proj, &.{ pj.q, pj.kv, pj.qr, pj.qt });
     const heads = try gpa.alloc(A, n_spans);
     defer gpa.free(heads);
     var n_heads: usize = 0;
@@ -7700,6 +7840,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         else
             try compress(&csc, m, st, li, &ly.comp.?, try csc.slice(pa.h, 0, lo, hi), sp.p0 + lo);
     };
+    if (pp.on() and comp_first) markComp(&st.layers[li]);
     // scratch_attn.zig: a full run's grouped heads straight into a run region (`[rows, og, in]`), its `wo_a` reading
     // the region: no join, no transpose (with an EXL3 `wo_a`).
     const heads_b = run > 1 and m.act == .bfloat16 and try sat.headsLayerBegin(ly.wo_a.ext != null, run * sp.span, m.cfg.dsv4_o_groups, @as(usize, m.cfg.num_attention_heads) / m.cfg.dsv4_o_groups * m.cfg.head_dim, m.act);
@@ -7715,6 +7856,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         _ = idx_pass_count.fetchAdd(1, .monotonic);
         if (!idx_pass_logged.swap(true, .monotonic)) log.info(lev.line(.PF_IDX_PASS) ++ " (layer {d}, {d} rows)\n", .{ li, sp.L });
     };
+    if (pp.on()) pp.mark(.indexer, &.{ idx_q, idx_w });
     for (0..n_spans) |k| {
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
@@ -7751,6 +7893,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                     try sc.keep(try attnOutARun(&run_scope.?, m, ly, r_region.?))
                 else
                     try sc.keep(try woaRun(&run_scope.?, m, ly, run_heads[0..in_run]));
+                if (pp.on()) pp.mark(.wo_a, heads[n_heads..][0..1]);
                 if (r_region != null) try sat.headsReleased(heads[n_heads]);
                 n_heads += 1;
                 in_run = 0;
@@ -7761,6 +7904,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             if (woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
             const wd: ?A = if (woa_dense.ctx != null) woa_dense else null;
             const oa = if (woa_join) try attnOutAGroups(&ssc, m, ly, o_k, wd) else try attnOutA(&ssc, m, ly, o_k, wd);
+            if (pp.on()) pp.mark(.wo_a, &.{oa});
             // A tensor split sums each span's wo_b on the CPU stream while the GPU runs the next span's attention.
             heads[n_heads] = try sc.keep(ssc.out(if (m.tp != null) try tpSum(&ssc, m, try ly.wo_b.apply(&ssc, oa)) else oa));
             n_heads += 1;
@@ -7782,14 +7926,20 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const wo_in = if (woa_join) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;
     if (m.tp == null) try trunkDump(&sc, "wo_b_in", wo_in);
     const y = try abl.ablate(&sc, m, if (m.tp != null) joined else (try pfint8.trunk(&sc, m, ly, .wo_b, wo_in, "wo_b")) orelse try ly.wo_b.apply(&sc, wo_in));
+    if (pp.on()) pp.mark(.wo_b, &.{y});
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
     const x1_scratch = m.streamed != null and sp.L >= scratch_rows and mlx.streamIsGpu(m.s) and m.ablation == null;
+    // NVFP4_DS41_PF_INT8=5: the FFN side's normed rows come with their HINT8-RF codes (hc_v2_fin's epilogue), offered to
+    // each MoE group's shared gate+up over its rows.
+    var pf_q8: ?pfint8.Codes = null;
     const pf: Staged = if (v2) blk: {
-        const r = try hv2.ffn(&sc, m, x, y, &pa.sp, &ly.hc_ffn, ly.ffn_norm);
+        const r = try hv2.ffnWith(&sc, m, x, y, &pa.sp, &ly.hc_ffn, ly.ffn_norm, hepi.wants(m, ly, .shared_gu, sp.L));
+        pf_q8 = r.q8;
         break :blk .{ .x1 = none, .sp = r.n.sp, .h = r.n.h, .z = r.z };
     } else if (x1_scratch) try hcExpandPreNormScratch(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm) else try hcExpandPreNorm(&sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    if (pp.on()) pp.mark(.hc_ffn, &.{ pf.x1, pf.h, pf.z, pf.sp.pre, pf.sp.post, pf.sp.comb });
     // A streamed bank reads each layer's experts once per call: one MoE over all of its rows.
     const group = if (m.streamed != null) n_spans else @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
@@ -7800,6 +7950,8 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         var gsc = Scope.init(gpa, m.s);
         defer gsc.deinit();
         const hg = try gsc.slice(pf.h, 0, lo, hi);
+        pfint8.offer(.shared_gu, hg, if (pf_q8) |c| .{ .q = try gsc.slice(c.q, 0, lo, hi), .s = try gsc.slice(c.s, 0, lo, hi) } else null);
+        defer pfint8.withdraw(.shared_gu);
         const img = try sp.imgSlice(&gsc, lo, hi);
         const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
         const x1g = if (v2) none else try gsc.slice(pf.x1, 0, lo, hi);
@@ -7821,6 +7973,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         // its own) the next layer's attention side.
         const v2t: ?hv2.Tail = if (v2) try v2Tail(&gsc, m, sp, li, x, y, &pa.sp, lo, hi, hg, img, &sf, next_wide and k0 == 0 and k1 == n_spans) else null;
         const xg = if (v2t) |t| t.x2 else if (try moeExpand(&gsc, m, li, hg, img, if (into) pf.x1 else x1g, &sf, .{ .next = next_ids, .ls = &st.layers[li] }, into)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else if (try mtail.tail(&gsc, m, li, hg, img, x1g, &sf)) |v| try abl.ablateExpanded(&gsc, m, x1g, v, sf.comb) else try hcExpand(&gsc, x1g, try abl.ablate(&gsc, m, try moe(&gsc, m, li, hg, img)), &sf);
+        if (pp.on()) pp.mark(if (v2t != null) .moe_combine else .moe_other, &.{xg});
         // scratch_x1.zig: the region's next writer waits for this, its last reader.
         if (x1_scratch and k1 == n_spans) try sx1.ps().x1.released(xg);
         for (k0..k1) |k| {
@@ -7857,11 +8010,17 @@ fn v2Tail(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, li: usize, x: A, y
     const engram_next = for (m.engrams) |e| {
         if (e.layer == li + 1) break true;
     } else false;
-    const next: ?hv2.Next = if (fold and sp.whole.len == 2 and li + 1 < m.n_layers and !engram_next) .{ .hc = &m.layers[li + 1].hc_attn, .norm_w = m.layers[li + 1].attn_norm } else null;
+    const next: ?hv2.Next = if (fold and sp.whole.len == 2 and li + 1 < m.n_layers and !engram_next) .{ .hc = &m.layers[li + 1].hc_attn, .norm_w = m.layers[li + 1].attn_norm, .rq = hepi.wants(m, &m.layers[li + 1], .q_kv, hi - lo) } else null;
     const ly = &m.layers[li];
     const y2: hv2.Moe = if (ly.experts.ext == null and mlx.mlx_array_dtype(h) == m.act) blk: {
         const r = try route(sc, m, ly, h, img);
-        break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, try shared(sc, m, ly, h)) };
+        if (pp.on()) {
+            pp.mark(.router, &.{ r.idx, r.wts });
+            pp.experts(li, r.idx, sc.s);
+        }
+        const shy = try shared(sc, m, ly, h);
+        if (pp.on()) pp.mark(.shared_expert, &.{shy});
+        break :blk .{ .parts = try moePrefillParts(sc, m, ly, h, r.idx, r.wts, shy) };
     } else .{ .rows = try moe(sc, m, li, h, img) };
     return hv2.tail(sc, m, xr, yr, &rs, y2, sf, next);
 }
@@ -8198,6 +8357,8 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
     };
     const r = &m.regions[li];
     const f = r.fns[@backingInt(kind)];
+    if (pp.on()) pp.quietBegin();
+    defer if (pp.on()) pp.quietEnd();
     // A stretch left uncompiled (`compileRegions`): its body, eager, sets `res` to its outputs.
     if (f.ctx == null) {
         _ = mlx.mlx_vector_array_free(res);
@@ -8985,6 +9146,8 @@ pub fn extendBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const N = chunks.len;
     if (N == 0 or N > region_rows or states.len != N or gens.len != N) return error.Dsv41BatchUnsupported;
     for (states, 0..) |st, k| for (states[0..k]) |o| if (o == st) return error.Dsv41BatchUnsupported;
+    const pp_unit = pp.on() and pp.begin(.batch, N, 0, m.s);
+    defer if (pp_unit) pp.end(m.s);
     if (agreed(states)) return extendBatchedUnder(m, gpa, states, gens, chunks, verify, states[0].ablation);
     // States under different ablations run one at a time, each under its own: the same rows' logits, state by state.
     const parts = try gpa.alloc(A, N);
@@ -9100,7 +9263,11 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         }
     }
     for (0..m.n_layers) |li| {
-        try batchedLayer(m, gpa, states, &sp, li);
+        if (pp.on()) pp.quietBegin();
+        const r = batchedLayer(m, gpa, states, &sp, li);
+        if (pp.on()) pp.quietEnd();
+        try r;
+        if (pp.on()) pp.mark(.batch_layer, held);
         if (li + 1 == m.n_layers) break;
         // As a solo decode step: hand each layer to the GPU as it is built.
         var ev: std.ArrayList(A) = .empty;
@@ -9296,6 +9463,7 @@ pub const DsparkPhases = dsv4.DsparkPhases;
 /// bigram bias chained position by position on the GPU (greedy), and the
 /// confidence head's logit per position; it truncates the block only when a threshold is set.
 pub fn dsparkDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32) !DsparkDraft {
+    if (pp.on()) pp.beginRound(st.n, m.s);
     // `NVFP4_DS41_SPEC_SYNC`: the draft the last round queued, when it is this one.
     if (m.ds_next) |*a| {
         if (a.st == st and draftAheadFits(m, st, a, t1)) {
@@ -9382,7 +9550,7 @@ fn engAheadWhyNot(m: *const Dsv41Model) ?[]const u8 {
     if (m.engram_ids == null) return "no GPU hash constants (NVFP4_DS41_ENGRAM_GPU_IDS off at load)";
     if (kernelAt(m, .engram, 2, true) != .rows) return "the exact verify (each row's plain-step Engram write)";
     if (m.act != .bfloat16 or !mlx.streamIsGpu(m.s)) return "not bf16 on the GPU";
-    for (m.engrams) |*e| if (e.gpu == null or e.wkv.ext != null or (e.table.bits != 4 and e.table.bits != 8)) return "an Engram table not wrapped on the GPU, or its wkv not resident";
+    for (m.engrams) |*e| if (e.gpu == null or e.wkv.ext != null or dkern.engram_kv.tableOf(&e.table) == null) return "an Engram table not wrapped on the GPU, or its wkv not resident";
     return null;
 }
 
@@ -9401,15 +9569,13 @@ fn engAheadLaunch(sc: *Scope, m: *Dsv41Model, st: *const State, a: *DraftAhead, 
     const R = mlx.mlx_array_size(toks);
     const ids = try dkern.engram_ids.rowsMany(sc, &m.hash.?, ctx, st.hist.items, toks, 0);
     const nc = m.hash.?.cols();
-    const page = std.heap.pageSize();
     for (m.engrams, 0..) |*e, ek| {
         const g = e.gpu.?;
         const tb = &e.table;
-        const geo: dkern.engram_kv.Geo = .{ .w_base = tb.w_off % page, .w_stride = tb.w_stride, .s_base = tb.s_off % page, .s_stride = tb.s_stride };
-        const gw = geo.words();
+        const gw = dkern.engram_kv.geoOf(tb).words();
         const ga = try sc.keep(mlx.mlx_array_new_data(&gw, &[_]c_int{6}, 1, .uint32));
         const mine = try sc.reshape(try sc.slice(ids, 1, ek * nc, (ek + 1) * nc), &.{ci(R * nc)});
-        const rows = (try dkern.engram_kv.gatherRows(sc, .{ .hd = tb.head_dim, .tb = tb.bits }, g[0], g[1], mine, ga)) orelse return;
+        const rows = (try dkern.engram_kv.gatherRows(sc, dkern.engram_kv.tableOf(tb) orelse return, g[0], g[1], mine, ga)) orelse return;
         hold(&a.eng[ek], try engramWkv(sc, e, try sc.reshape(rows, &.{ ci(R), -1 })));
     }
     a.eng_rows = R;
@@ -9452,7 +9618,9 @@ pub fn dsparkDraftCollect(m: *Dsv41Model, gpa: std.mem.Allocator, a: *DraftAhead
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     try evalAll(&a.ev);
-    return draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
+    const d = try draftRead(&sc, m, gpa, a.t1, &a.ev, a.want_conf, false);
+    if (pp.on()) pp.mark(.draft_read, &.{});
+    return d;
 }
 /// `keep_logits` also copies the Markov-biased rows to the host. A sharded draft names its state to the other ranks
 /// by its gen: only the module's own state drafts alone.
@@ -9468,7 +9636,9 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     const g = try draftGraph(&sc, m, st, t1, keep_logits, null, null);
     var ev = g.ev;
     try evalAll(&ev);
-    return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
+    const d = try draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
+    if (pp.on()) pp.mark(.draft_read, &.{});
+    return d;
 }
 /// A sampled draft (`NVFP4_DS41_DRAFT_SAMPLE`): the draft and its proposal `q` (f32 [B, vocab], each row
 /// softmax(biased row / T), the distribution its token was drawn from; the caller frees it).
@@ -9536,6 +9706,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     const emb = try abl.ablate(sc, m, if (at) |g| try m.embed.rows(sc, try sc.concat(&.{ g.t1, try sc.ints(ids[1..B], &.{ci(B - 1)}) }, 0), m.act) else try embedIds(m, sc, uids[0..B], m.act));
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(hc), ci(d) });
     var pre = try onehotPre(sc, m, B);
+    if (pp.on()) pp.mark(.draft_embed, &.{ x, pre });
     var at1 = at;
     if (at1) |*g| if (lev.onUnlessZero(.DRAFT_POS_ONCE) and st.ds.len > 0) {
         const cap = st.ds[0].cap;
@@ -9550,12 +9721,25 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
             logOnce(&draft_pos_once_logged, lev.line(.DRAFT_POS_ONCE) ++ ": a draft's ring slots and row positions made once for every stage\n");
         }
     };
-    for (0..m.n_mtp) |si| x = try stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B, at1);
+    for (0..m.n_mtp) |si| {
+        // A stage is timed whole: the trunk kernels it shares keep their marks quiet.
+        if (pp.on()) pp.quietBegin();
+        const y = stageBlock(sc, m, &.{st}, m.n_layers + si, x, &pre, B, at1);
+        if (pp.on()) pp.quietEnd();
+        x = try y;
+        if (pp.on()) {
+            const stage: usize = @min(si, 3);
+            pp.mark(@enumFromInt(@intFromEnum(pp.Phase.draft_stage0) + stage), &.{ x, pre });
+        }
+    }
     const hout = try hcCollapse(sc, x, pre);
     const logits = try draftLogits(sc, m, ds, st, try sc.rms(hout, ds.norm, c.rms_norm_eps));
+    if (pp.on()) pp.mark(.draft_head, &.{ hout, logits });
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
     const t1a = if (at) |g| g.t1 else try sc.ints(ids[0..1], &.{1});
-    return .{ .ev = try draftChain(sc, ds, draftSetOf(ds, st), m.act, logits, hout, t1a, B, want_conf, keep_logits, sample), .want_conf = want_conf };
+    const ev = try draftChain(sc, ds, draftSetOf(ds, st), m.act, logits, hout, t1a, B, want_conf, keep_logits, sample);
+    if (pp.on()) pp.mark(.draft_markov, &ev);
+    return .{ .ev = ev, .want_conf = want_conf };
 }
 
 /// A draft's Markov chain from the head's f32 logits [B, scored ids] and the last stage's collapse `hout` [B, dim], `t1`
@@ -9665,6 +9849,13 @@ pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []cons
     if (m.draft_shard and states.len > region_rows) return error.Dsv41BatchUnsupported;
     if (m.draft_shard and keep_logits) return error.Dsv41DraftShardLogits;
     for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    const pp_unit = pp.on() and pp.begin(.batch, states.len, 0, m.s);
+    defer if (pp_unit) pp.end(m.s);
+    if (pp.on()) pp.quietBegin();
+    defer if (pp.on()) {
+        pp.quietEnd();
+        pp.mark(.draft_batched, &.{});
+    };
     if (agreed(states)) return draftBatchedUnder(m, gpa, states, gens, t1s, keep_logits, out, states[0].ablation);
     // States under different ablations draft one at a time, each under its own.
     var made: usize = 0;
@@ -10030,6 +10221,7 @@ pub fn dsparkBeginWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     const b = d.len;
     if (b > VERIFY_MAX_DRAFTS) return error.TooManyDrafts;
     if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    if (pp.on()) _ = pp.begin(.round, b + 1, st.n, m.s);
     try armVerify(st, m.n_layers);
     var ids: [16]u32 = undefined;
     ids[0] = t1;
@@ -10096,8 +10288,15 @@ pub fn dsparkFinish(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending:
 
 fn dsparkFinishWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *DsparkPending, accepted: usize, next_token: u32, committed: bool) !DsparkRound {
     const keep_n = accepted + 1;
+    if (pp.on() and !committed) pp.mark(.accept_host, &.{});
     const t0 = monoUs();
     try finishVerifyWith(m, gpa, st, keep_n, committed);
+    if (pp.on()) {
+        var rb: [8]A = @splat(none);
+        for (st.ds[0..@min(st.ds.len, 7)], 0..) |r, i| rb[i] = r.buf;
+        rb[7] = st.mh;
+        pp.mark(.rollback, &rb);
+    }
     const t1 = monoUs();
     const tokens = try gpa.alloc(u32, keep_n);
     @memcpy(tokens, pending.verify[0..keep_n]);
@@ -10132,6 +10331,7 @@ fn finishVerifyWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: 
 }
 
 pub fn dsparkObserve(m: *Dsv41Model, ph: DsparkPhases) void {
+    if (pp.on()) pp.endRound(ph.submitted, ph.accepted, m.s);
     if (m.ds_prof) |*p| {
         p.observe(ph);
         if (p.rounds % 16 == 0) p.report();
@@ -10193,6 +10393,7 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     }
     const am32 = try greedyRows(pending.vl_g, if (m.exact.argmax) m.suppress else none, m.s);
     defer _ = mlx.mlx_array_free(am32);
+    if (pp.on()) pp.mark(.accept, &.{am32});
     const best = mlx.mlx_array_data_int32(am32) orelse return error.NoData;
     var accepted: usize = 0;
     while (accepted < pending.b and @as(u32, @intCast(best[accepted])) == d.ids[accepted + 1]) accepted += 1;
@@ -10290,7 +10491,13 @@ fn syncRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *Dspar
     const acc = ag.acc;
     const next = ag.next;
     const n_gpu = ag.n;
+    if (pp.on()) pp.mark(.accept, &.{ acc, next, n_gpu });
     try commitRows(&sc, m, st, v.mh, n0);
+    if (pp.on()) {
+        var cr: [8]A = @splat(none);
+        for (st.ds[0..@min(st.ds.len, 8)], 0..) |ring, j| cr[j] = ring.buf;
+        pp.mark(.dspark_commit, &cr);
+    }
     const t_launch = monoUs();
     const g = try draftGraph(&sc, m, st, 0, false, .{ .t1 = next, .n = n_gpu, .window = m.cfg.sliding_window }, null);
     var ahead: DraftAhead = .{ .t1 = 0, .n = 0, .gen = m.state_gen, .want_conf = g.want_conf, .st = st };
@@ -10306,7 +10513,10 @@ fn syncRound(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, pending: *Dspar
     ahead.t1 = next_token;
     ahead.n = n0 + accepted + 1;
     const r = try dsparkFinishWith(m, gpa, st, pending, accepted, next_token, true);
-    if (engAheadOn() and engAheadServes(m)) try engAheadLaunch(&sc, m, st, &ahead, next_token);
+    if (engAheadOn() and engAheadServes(m)) {
+        try engAheadLaunch(&sc, m, st, &ahead, next_token);
+        if (pp.on()) pp.mark(.engram_ahead, &ahead.eng);
+    }
     m.ds_shift_ns += @intCast(ahead.launch_ns);
     m.ds_next = ahead;
     _ = sync_rounds.fetchAdd(1, .monotonic);
@@ -10341,7 +10551,7 @@ const Tiny = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         const dir = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, pack });
         errdefer gpa.free(dir);
-        const cfg = try testConfig(io, dir);
+        const cfg = try @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
         var w = try loadPack(io, gpa, dir, false);
         errdefer w.deinit();
         var fx = try resident.loadWeightsFile(gpa, dir, fixture);
@@ -10919,19 +11129,18 @@ test "dsv41 fixture: the QAT round-trips are bit-exact with the reference's, mid
 
 test "dsv41 perplexity: non-overlapping windows of a token corpus through extend (DSV41_PPL)" {
     // DSV41_PPL = a pack dir, DSV41_PPL_TEXT = the corpus text (wikitext-2-raw test,
-    // rows joined as stored). The head is dense unless NVFP4_DS41_HEAD8 is set to a value that does not start
-    // with 0 (then 8-bit, as the server serves it). PipeNetwork's method: windows of 2048 tokens from the start, each scored
-    // on its own 2047 next-token predictions.
+    // rows joined as stored). The pack loads as the server loads it (src/load.zig), DSpark off: its served head
+    // (bf16 on a pack with the hint8_trunk marker, else 8-bit unless NVFP4_DS41_HEAD8=0), flash attention and trunk
+    // level. PipeNetwork's method: windows of 2048 tokens from the start, each scored on its own 2047 next-token
+    // predictions.
     const dir = std.mem.span(std.c.getenv("DSV41_PPL") orelse return error.SkipZigTest);
     const text_path = std.mem.span(std.c.getenv("DSV41_PPL_TEXT") orelse return error.SkipZigTest);
     const max_win = if (std.c.getenv("DSV41_PPL_WINDOWS")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else std.math.maxInt(usize);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = if (env.get(.NVFP4_DS41_HEAD8)) |v| v[0] != '0' else false });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     var tok = try @import("mlx_serve").tokenizer.loadTokenizer(io, gpa, dir);
     defer tok.deinit();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, text_path, gpa, .limited(64 << 20));
@@ -12347,11 +12556,9 @@ test "dsv41 prefill: chunk time against depth (DSV41_PREFILL)" {
     const chunk = if (std.c.getenv("DSV41_PREFILL_CHUNK")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 8192;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = std.c.getenv("DSV41_PREFILL_DSPARK") != null });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (std.c.getenv("DSV41_PREFILL_DSPARK") != null) "{\"mtp\":true}" else "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     if (std.c.getenv("DSV41_PREFILL_MOE_ROWS")) |v| m.moe_rows = try std.fmt.parseInt(usize, std.mem.span(v), 10);
     // As the server runs after a load: the 8 GB buffer-pool cap and the weights wired resident.
     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
@@ -12589,16 +12796,9 @@ test "dsv41 pass size: on a real pack the pass plan's prefill (near-equal passes
     const greedy: usize = if (std.c.getenv("DSV41_PASS_EQ_GREEDY")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 4;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const was = env.override(.NVFP4_DS41_PF_PASS_SIZE, "1");
-    const m = init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = false }) catch |e| {
-        was.restore();
-        return e;
-    };
-    defer m.deinit();
-    was.restore();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.PF_PASS_SIZE, "1")} });
+    defer ld.close();
+    const m = ld.model();
     @import("mlx_serve").mlx_state.applyMlxCacheLimit();
     _ = mlx.applyWiredPolicy();
     // The switch engaged at load: one MoE call a pass, and (the tables held on a box that holds them) no lead.
@@ -12722,13 +12922,9 @@ test "dsv41 engram gpu ids: steps whose token stays on the GPU decode as with th
     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
-    defer ov.restore();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1")} });
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(m.engram_ids != null);
     const prompt = try gpa.alloc(u32, 1024);
     defer gpa.free(prompt);
@@ -12771,17 +12967,9 @@ test "dsv41 engram kv cache: GPU-id steps through the cache decode as the slot k
     const dir = std.mem.span(std.c.getenv("DSV41_STEP") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    var ov = env.override(.NVFP4_DS41_ENGRAM_GPU_IDS, "1");
-    defer ov.restore();
-    var ov_s = env.override(.NVFP4_DS41_ENGRAM_KV_SLOTS, "1");
-    defer ov_s.restore();
-    var ov_c = env.override(.NVFP4_DS41_ENGRAM_KV_CACHE, "1");
-    defer ov_c.restore();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}", .levers = &.{ plugin_load.Lever.of(.ENGRAM_GPU_IDS, "1"), plugin_load.Lever.of(.ENGRAM_KV_SLOTS, "1"), plugin_load.Lever.of(.ENGRAM_KV_CACHE, "1") } });
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(m.engram_ids != null and m.kvc != null);
     const prompt = try gpa.alloc(u32, 1024);
     defer gpa.free(prompt);
@@ -12835,11 +13023,9 @@ test "dsv41 decode step: serial one-token steps as the server pipelines them (DS
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -12884,11 +13070,9 @@ test "dsv41 DSpark round: draft, verify and finish timed apart, greedy (DSV41_RO
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13043,11 +13227,9 @@ test "dsv41 spec sync: GPU-accept rounds keep the host rounds' tokens, accepts a
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 1024;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     try testing.expect(ctx + 1 >= m.cfg.sliding_window);
     try commitRowsInvariance(m, gpa);
     const prompt = try gpa.alloc(u32, ctx);
@@ -13120,11 +13302,9 @@ test "dsv41 spec engram ahead: on the pack's Engram tables the verify write from
     const dir = std.mem.span(std.c.getenv("DSV41_SPEC_SYNC") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     if (engAheadWhyNot(m)) |why| std.debug.print("[engram-ahead pack] the switch declines: {s}\n", .{why});
     try testing.expect(engAheadServes(m));
     const s = m.s;
@@ -13222,11 +13402,9 @@ test "dsv41 verify width: time of a verify block per draft count (DSV41_VERIFY_R
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 2048;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13306,16 +13484,12 @@ test "dsv41 verify exact: on a real pack, every verify row's logits are its plai
     // logits hash; DSV41_VERIFY_EXACT_NODSPARK the stages left unloaded, plain steps only (two runs' dumps compare).
     const dir = std.mem.span(std.c.getenv("DSV41_VERIFY_EXACT") orelse return error.SkipZigTest);
     const stages = std.c.getenv("DSV41_VERIFY_EXACT_NODSPARK") == null;
-    const xv = env.override(.NVFP4_DS41_EXACT, "1");
-    defer xv.restore();
     const ctx = if (std.c.getenv("DSV41_STEP_CTX")) |v| try std.fmt.parseInt(usize, std.mem.span(v), 10) else 17639;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = stages });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{ .settings_json = if (stages) "{\"mtp\":true}" else "{\"mtp\":false}", .levers = &.{plugin_load.Lever.of(.EXACT, "1")} });
+    defer ld.close();
+    const m = ld.model();
     const prompt = try gpa.alloc(u32, ctx);
     defer gpa.free(prompt);
     for (prompt, 0..) |*t, k| t.* = @intCast((k * 7919 + 13) % @min(m.vocab, 100000));
@@ -13433,11 +13607,9 @@ test "dsv41 group: greedy DSpark group rounds against batched plain steps, by st
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("mlx_serve").util.io_util;
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true, .dspark = true });
-    defer m.deinit();
+    const ld = try plugin_load.open(io, gpa, dir, .{});
+    defer ld.close();
+    const m = ld.model();
     const max_n = 4;
     var sts: [max_n]State = undefined;
     var ptrs: [max_n]*State = undefined;
@@ -14441,84 +14613,6 @@ test "dsv41 clampedSwiglu: the SDK clamped SwiGLU in f32 gives the bytes the plu
         const gb = @as([*]const u8, @ptrCast(mlx.mlx_array_data_bfloat16(got).?))[0 .. 2 * 64 * 96];
         try std.testing.expectEqual(want, std.hash.Wyhash.hash(0, gb));
     }
-}
-
-pub fn testConfig(io: std.Io, dir: []const u8) !Config {
-    return @import("mlx_serve").testing.pack_config.packConfig(@import("config.zig"), io, dir);
-}
-
-test "dsv41 prefill quality: the prompt pass's next-token distributions against an f32-attention reference (DSV41_KLD)" {
-    // DSV41_KLD = a pack dir, DSV41_KLD_WINDOWS = token windows (u32 count, then u32 length + ids each). Each window runs
-    // as one full forward (every row's logits) twice: the reference (the f32 attention chain, `attnWideF32`) and the
-    // shipped path; per row the shipped path's KL divergence from the reference, and argmax agreement.
-    const dir = std.mem.span(std.c.getenv("DSV41_KLD") orelse return error.SkipZigTest);
-    const path = std.mem.span(std.c.getenv("DSV41_KLD_WINDOWS") orelse return error.SkipZigTest);
-    const gpa = testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
-    defer gpa.free(raw);
-    const cfg = try testConfig(io, dir);
-    var w = try loadPack(io, gpa, dir, false);
-    defer w.deinit();
-    const m = try init(gpa, &cfg, &w, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
-    const gather = m.attn_gather;
-    const f16_at = m.attn_f16;
-    defer {
-        m.attn_gather = gather;
-        m.attn_f16 = f16_at;
-    }
-    const n_win = std.mem.readInt(u32, raw[0..4], .little);
-    var off: usize = 4;
-    var kld_sum: f64 = 0;
-    var kld_max: f64 = 0;
-    var agree: usize = 0;
-    var rows: usize = 0;
-    for (0..n_win) |wi| {
-        const len = std.mem.readInt(u32, raw[off..][0..4], .little);
-        off += 4;
-        const ids = try gpa.alloc(u32, len);
-        defer gpa.free(ids);
-        for (ids, 0..) |*t, i| t.* = std.mem.readInt(u32, raw[off + 4 * i ..][0..4], .little);
-        off += 4 * len;
-        var arms: [2]A = .{ none, none };
-        defer for (arms) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        for (&arms, 0..) |*o, arm| {
-            m.attn_gather = if (arm == 0) null else gather;
-            m.attn_f16 = arm != 0 and f16_at;
-            var st = try initState(m, gpa);
-            defer st.deinit();
-            o.* = try extend(m, gpa, &st, ids, .all);
-            try mlx.check(mlx.mlx_array_eval(o.*));
-            _ = mlx.mlx_clear_cache();
-        }
-        var sc = Scope.init(gpa, m.s);
-        defer sc.deinit();
-        var lp: [2]A = undefined;
-        var am: [2]A = undefined;
-        for (arms, &lp, &am) |a, *o, *x| {
-            var lse = mlx.mlx_array_new();
-            o.* = try sc.sub(a, try sc.res(mlx.mlx_logsumexp_axis(&lse, a, -1, true, sc.s), &lse));
-            var r = mlx.mlx_array_new();
-            x.* = try sc.res(mlx.mlx_argmax_axis(&r, a, -1, false, sc.s), &r);
-        }
-        const kld = try hostF32(try sc.sum(try sc.mul(try sc.op1(mlx.mlx_exp, lp[0]), try sc.sub(lp[0], lp[1])), -1, false));
-        defer gpa.free(kld);
-        const same = try hostF32(try sc.astype(try sc.op2(mlx.mlx_equal, am[0], am[1]), .float32));
-        defer gpa.free(same);
-        var wsum: f64 = 0;
-        for (kld, same) |v, a| {
-            wsum += v;
-            kld_max = @max(kld_max, v);
-            agree += @intFromFloat(a);
-        }
-        kld_sum += wsum;
-        rows += len;
-        std.debug.print("[dsv41-kld] window {d}: mean KLD {e:.3}\n", .{ wi, wsum / @as(f64, @floatFromInt(kld.len)) });
-    }
-    std.debug.print("[dsv41-kld] {d} rows, mean KLD {e:.4}, max {e:.3}, top-1 agreement {d:.3}%\n", .{ rows, kld_sum / @as(f64, @floatFromInt(rows)), kld_max, 100.0 * @as(f64, @floatFromInt(agree)) / @as(f64, @floatFromInt(rows)) });
 }
 
 test "dsv41 tp: a tensor split refuses streamed experts by name before it reads a weight" {

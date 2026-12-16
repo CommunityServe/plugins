@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """dsv41_long_kld.py: how far an opt-in prompt-pass switch moves DeepSeek-V4.1-Flash's next-token distributions after a
-16K-token prompt, against the exact server. Three arms, each its own mlx-serve server on one build:
+16K-token prompt, against the server at its default environment. Three arms, each its own mlx-serve server on one
+build:
 
-  E  the exact server (default env);
+  E  the server at its default environment (no NVFP4_DS41_ variable): exact on a pack without the hint8_trunk marker;
+     a pack with the marker serves level 5 (HINT8-RF) and its bf16 head, so E is not exact there;
   I  the opt-in switch under test: NVFP4_DS41_PF_INT8=3 (the trunk's wq_b and wo_b on int8 in the wide prompt
      pass) or =4 (also the shared expert and wq_a+wkv);
   F  the floor: NVFP4_DS41_FLASH_ATTN=0, an already-shipped rounding-class switch, so I's distance from E reads

@@ -5914,7 +5914,7 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     {
         const r = try ours(HcV2Fin, a, &hc_v2_fin_l, .{}, .{ .rows = 70, .n = DIM, .k = 20 });
         const hc: v41.Hc = .{ .fn_w = none, .scale = r.c.args[2], .base = r.c.args[3] };
-        const f = try hv2.finLaunch(&sc, r.c.args[0], r.c.args[1], &hc, r.c.args[4], r.c.args[5], 20, ITERS);
+        const f = try hv2.finLaunch(&sc, r.c.args[0], r.c.args[1], &hc, r.c.args[4], r.c.args[5], 20, ITERS, false);
         try Expect.same(r.c, r.bytes, &.{ f.z, f.n.sp.pre, f.n.sp.post, f.n.sp.comb, f.n.h });
     }
     {

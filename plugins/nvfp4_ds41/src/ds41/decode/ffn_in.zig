@@ -11,6 +11,7 @@ const kc = @import("mlx_serve").testing.kernel_contract;
 const kernelSource = @import("../../kernel_text.zig").source;
 const kit = @import("../../v4/contract_kit.zig");
 const dsv41 = @import("../deepseek_v41.zig");
+const pp = @import("../../phase_prof.zig");
 const contract = @import("../contract.zig");
 const decode = @import("decode.zig");
 
@@ -289,8 +290,10 @@ fn sinkTargs(p: Dims) [5]TArg {
 pub fn launch(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, sa: *const dsv41.Split, eps: A, scal: A) !?Out {
     if (!serves(p)) return null;
     const a = try launchA(sc, ks, p, w, oa, x, sa);
+    if (pp.on()) pp.mark(.dec_ffn_in_a, &.{ a.x1, a.hv, a.ctr, a.parts, a.logits });
     const apart = sinkOn();
     const b = if (apart) try launchBApart(sc, ks, p, w, a, eps, scal) else try launchB(sc, ks, p, w, a, eps, scal);
+    if (pp.on()) pp.mark(.dec_ffn_in_b, &.{ b.h2, b.sf.pre, b.sf.post, b.sf.comb, b.idx, b.wts });
     return .{ .x1 = a.x1, .h2 = b.h2, .sf = b.sf, .idx = b.idx, .wts = b.wts, .sink = apart };
 }
 

@@ -146,10 +146,20 @@ pub const Fixture = struct {
     /// at ratio 1 from its own source (the split), an index source and a reader. `vocab` rows of embedding and head.
     /// Its state is `m.dec_state`, as the plugin serves it.
     pub fn initFull(gpa: std.mem.Allocator, experts: u32, vocab: u32, seed: u64) !*Fixture {
+        return initFullWith(gpa, experts, vocab, seed, .{});
+    }
+
+    /// `initFull`'s model as a pack that stores level 5's HINT8-RF trunk over `hint8.layers` wide layers would load:
+    /// its config marked (`dsv41_hint8_trunk`) and the load reading the side shard from `hint8.dir`.
+    pub const Stored = struct { dir: ?[]const u8 = null, layers: u32 = 0 };
+
+    pub fn initFullWith(gpa: std.mem.Allocator, experts: u32, vocab: u32, seed: u64, hint8: Stored) !*Fixture {
         mlx.installErrorHandler();
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
-        const cfg = try fullConfig(experts, vocab);
+        var cfg = try fullConfig(experts, vocab);
+        cfg.dsv41_hint8_trunk = hint8.dir != null;
+        cfg.dsv41_hint8_layers = hint8.layers;
         fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = seed };
         errdefer fx.w.deinit();
         const d: c_int = @intCast(cfg.hidden_size);
@@ -157,7 +167,7 @@ pub const Fixture = struct {
         try fx.putLin("head", .{}, &.{ @intCast(vocab), d }, .bf16);
         try fx.putVec("norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
         for (0..full_ratios.len) |li| try fx.putLayer(&cfg, "layers.{d}.", li, experts, true, null);
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{});
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pack_dir = hint8.dir });
         errdefer fx.m.deinit();
         if (fx.m.dec_state == null) fx.m.dec_state = try dsv41.initState(fx.m, gpa);
         return fx;

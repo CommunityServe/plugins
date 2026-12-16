@@ -5,6 +5,11 @@
 // or rows already copied out of it. They are dequantized in the launch into threadgroup memory CH inputs at a time;
 // W is mxfp8 (e4m3 words, an e8m0 exponent per 32). A threadgroup is SG simdgroups of RT output rows each; a lane
 // takes 16 weights of a row per 512 inputs, decoded once and applied to every row of x.
+// With H4XL the table rows are HINT4XL records (engram_hint4xl.zig): `codes` holds them at `geo`'s first base and
+// stride, each read whole by `dsv41_h4xl_16` (its codes, selectors and scale); `tsc` is not read.
+#if H4XL
+static_assert(HD == 256 && TB == 4, "a HINT4XL record is 256 four-bit values");
+#endif
 constexpr int SG = 8;
 constexpr int RT = 2;
 constexpr int CH = 1024;
@@ -33,9 +38,14 @@ for (int c = 0; c < K; c += CH) {
     const int k = c + s * 16;
     const ulong id = ulong(ids[r * (K / HD) + k / HD]);
     const int p = k % HD;
-    const float e = mlxserve_fp4_e8m0(uint(sb[sbase + id * sstride + p / 32]));
     const device uchar* rc = cb + wbase + id * wstride;
     float v[16];
+#if H4XL
+    bfloat hv[16];
+    dsv41_h4xl_16(rc, p, hv);
+    for (int i = 0; i < 16; ++i) v[i] = float(hv[i]);
+#else
+    const float e = mlxserve_fp4_e8m0(uint(sb[sbase + id * sstride + p / 32]));
     if constexpr (TB == 4) {
       const uint2 cw = *(const device uint2*)(rc + p / 2);
       for (int i = 0; i < 8; ++i) {
@@ -54,6 +64,7 @@ for (int c = 0; c < K; c += CH) {
         v[4 * i + 3] = (hi.y * 256.0f) * e;
       }
     }
+#endif
     threadgroup float* dst = xs + r * CH + (s / 32) * 512 + (s % 32);
     for (int i = 0; i < 16; ++i) dst[i * 32] = v[i];
   }

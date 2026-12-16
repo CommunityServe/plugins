@@ -10,6 +10,9 @@
 //! The kit's expert stream (the copied runner reads a streamed bank through it) compiles its read pool in; the runner
 //! and the stream reach MLX's internals through the process's host table (`Host.process()`): the server's in a served
 //! load, the kit's `testHost` in gpu-test.
+//! TurboNAX (build.zig.zon, by URL and hash; `-Dturbonax=<dir>` a local checkout instead) over the kit's root as its
+//! `sdk`: `NVFP4_DS41_PF_INT8=5`'s HINT8-RF trunk kernels and the HINT4XL Engram table's level table
+//! (`src/engram_hint4xl.zig`).
 
 const std = @import("std");
 const kit_build = @import("mlx_serve_kit");
@@ -18,6 +21,18 @@ pub fn build(b: *std.Build) void {
     const lib = kit_build.plugin(b, .{ .name = "nvfp4_ds41" });
     const root = lib.root_module.import_table.get("plugin").?;
     const slow = b.option(bool, "slow-tests", "The wide tests at the release's 384 experts (gpu-test)") orelse false;
+    const kit = root.import_table.get("mlx_serve").?;
+    const nax_root: std.Build.LazyPath = if (b.option([]const u8, "turbonax", "A TurboNAX checkout to build against in place of the pinned one")) |dir|
+        .{ .cwd_relative = b.pathJoin(&.{ dir, "src/root.zig" }) }
+    else if (b.lazyDependency("turbonax", .{})) |dep| dep.path("src/root.zig") else return;
+    const nax = b.createModule(.{
+        .root_source_file = nax_root,
+        .target = root.resolved_target,
+        .optimize = root.optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "sdk", .module = kit }},
+    });
+    root.addImport("turbonax", nax);
     wire(b, root, slow);
 
     const tests = b.addTest(.{ .name = "mlx-free-test", .root_module = root, .filters = &mlx_free_filters });
@@ -25,6 +40,11 @@ pub fn build(b: *std.Build) void {
     const mlx_free = b.step("mlx-free-test", "Run the MLX-free tests: the kit's and the copied runner's levers");
     mlx_free.dependOn(&b.top_level_steps.get("test").?.step);
     mlx_free.dependOn(&b.addRunArtifact(tests).step);
+    // The pack converter's own tests (CPU): the python3 first on PATH, with numpy (the table modes need it).
+    const pack_tests = b.addSystemCommand(&.{ "python3", "-m", "unittest", "discover", "-s" });
+    pack_tests.addDirectoryArg(b.path("scripts"));
+    pack_tests.addArgs(&.{ "-p", "test_*.py" });
+    mlx_free.dependOn(&pack_tests.step);
 
     const check = b.step("check", "Analyse the dylib's root and the GPU tests, emitting nothing");
     check.dependOn(&b.addLibrary(.{ .name = "nvfp4_ds41-check", .linkage = .dynamic, .root_module = lib.root_module }).step);
@@ -40,6 +60,8 @@ fn wire(b: *std.Build, m: *std.Build.Module, slow: bool) void {
     m.addImport("mlx_steel_sources", m.import_table.get("mlx_serve").?.import_table.get("mlx_steel_sources").?);
     const opts = b.addOptions();
     opts.addOption(bool, "slow_tests", slow);
+    // The pack converter, which src/pack_test.zig runs on a tiny checkpoint.
+    opts.addOptionPath("pack_script", b.path("scripts/dsv41_nvfp4_pack.py"));
     m.addOptions("build_options", opts);
 }
 
@@ -57,6 +79,7 @@ fn gpuModule(b: *std.Build, root: *std.Build.Module, mlx_lib: ?[]const u8, slow:
         .imports = &.{
             .{ .name = "mlx_serve", .module = root.import_table.get("mlx_serve").? },
             .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
+            .{ .name = "turbonax", .module = root.import_table.get("turbonax").? },
         },
     });
     wire(b, mod, slow);

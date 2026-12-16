@@ -1,6 +1,7 @@
-//! nvfp4_ds41: DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint (converted by scripts/dsv41_nvfp4_pack.py), on the
-//! runner of mlx-serve PR 1256 copied into src/ds41/ (scripts/sync-ds41.sh, NOTICE). The table is the copied runner's
-//! with this plugin's name, claim and parse (config.zig), DSpark behind the engine's served-drafter seam
+//! nvfp4_ds41: DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint or DeepSeek's own 1214 release (converted by
+//! scripts/dsv41_nvfp4_pack.py), on the runner of mlx-serve PR 1256 copied into src/ds41/ (scripts/sync-ds41.sh,
+//! NOTICE). The table is the copied runner's with this plugin's name, claim and parse (config.zig), DSpark behind the
+//! engine's served-drafter seam
 //! (src/drafter.zig: solo and group rounds, the round policy, the prompt's draft vocabulary, the lossy typical pair),
 //! the prompt passes it sizes and cuts itself (src/passes.zig, `abi.PassHooks`), and the server's GPU internals reached
 //! through the process's host table (`Host.process()`). The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>`
@@ -16,7 +17,7 @@ const drafter = @import("src/drafter.zig");
 const passes = @import("src/passes.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.1.0";
+pub const version = "0.3.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "nvfp4_ds41",
@@ -139,8 +140,21 @@ pub const conformanceFixture = runner.conformanceFixture;
 test {
     _ = config;
     _ = runner;
+    _ = @import("src/kld_test.zig");
+    _ = @import("src/load.zig");
+    _ = @import("src/composition.zig");
+    _ = @import("src/pack_dir.zig");
     _ = drafter;
     _ = passes;
+    _ = @import("src/pack_test.zig");
+    _ = @import("src/phase_prof.zig");
+    _ = @import("src/ds41/prompt/pf_int8_plan_test.zig");
+    _ = @import("src/ds41/prompt/hint8_trunk_test.zig");
+    _ = @import("src/ds41/prompt/hint8_epi_test.zig");
+    _ = @import("src/hint8_pack.zig");
+    _ = @import("src/hint8_pack_test.zig");
+    _ = @import("src/engram_hint4xl.zig");
+    _ = @import("src/engram_hint4xl_gpu_test.zig");
     _ = @import("src/nax/root.zig");
     _ = @import("src/fp/fp4.zig");
 }

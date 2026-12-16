@@ -64,13 +64,11 @@ pub fn billBytes(f: Facts) u64 {
     return if (allocates(f)) cap_bytes else 0;
 }
 
-/// Whether the GPU ids path and the slot kernel read table `t`: separate mxfp4 or mxfp8 code and scale regions,
-/// `slot_hd` wide, the codes aligned to the kernels' loads (`fuse.wrapHeld`, `fuse.kvServes`, `engram_kv.launchSlots`).
+/// Whether the GPU ids path and the slot kernel read table `t`: a table the Engram kernels read (`engram_kv.tableOf`),
+/// `slot_hd` wide.
 pub fn tableReads(t: *const engram.Table) bool {
-    if (!((t.mode == .mxfp4 and t.bits == 4) or (t.mode == .mxfp8 and t.bits == 8)) or t.group_size != 32) return false;
-    if (t.records() or t.head_dim != engram_kv.slot_hd or t.wlen != t.head_dim * t.bits / 8 or t.slen != t.head_dim / 32) return false;
-    const al: u64 = if (t.bits == 4) 8 else 16;
-    return (t.w_off % std.heap.pageSize()) % al == 0 and t.w_stride % al == 0;
+    const kt = engram_kv.tableOf(t) orelse return false;
+    return kt.hd == engram_kv.slot_hd;
 }
 
 /// Sets a table for `nt` tables of `n`-wide partials within `cap_bytes`, at most `max_sets` (each step's look-up

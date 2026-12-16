@@ -509,11 +509,10 @@ test "dsv41 dec wo_a plain (NVFP4_DS41_WOA_PLAIN, DSV41_SPEC_SYNC pack): the pac
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const cfg = try dsv41.testConfig(io, dir);
-    var wts = try dsv41.loadPack(io, gpa, dir, false);
-    defer wts.deinit();
-    const m = try dsv41.init(gpa, &cfg, &wts, mlx.gpuStream(), .{ .pack_dir = dir, .head_8bit = true });
-    defer m.deinit();
+    // The pack as the server loads it (src/load.zig), DSpark off.
+    const ld = try @import("../../load.zig").open(io, gpa, dir, .{ .settings_json = "{\"mtp\":false}" });
+    defer ld.close();
+    const m = ld.model();
     const k = try build();
     defer k.deinit();
     const plant = try buildPlant();
