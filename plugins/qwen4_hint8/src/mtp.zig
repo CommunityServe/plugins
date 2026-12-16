@@ -31036,10 +31036,17 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
         if (draft_overlap.enabled() and q_len_pw > 0 and q_len_pw <= dflash2_mod.max_block_size) {
             const toks_pw = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
             const pars_pw = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-            const q_lens_pw = [_]usize{ q_len_pw, 5 };
+            const q_lens_pw = [_]usize{ q_len_pw, 2, 3, 4, 5 };
             for (q_lens_pw, 0..) |q_v, qi_pw| {
                 if (q_v == 0 or q_v > dflash2_mod.max_block_size) continue;
-                if (qi_pw > 0 and q_v == q_len_pw) continue;
+                var seen_q = false;
+                for (q_lens_pw[0..qi_pw]) |prev_q| {
+                    if (prev_q == q_v) {
+                        seen_q = true;
+                        break;
+                    }
+                }
+                if (seen_q) continue;
                 var w_v: usize = 2;
                 while (w_v <= w_lim) : (w_v += 1) {
                     var want_pw = try zeroArrMtp(&[_]c_int{@intCast(w_v)}, .int32, s);

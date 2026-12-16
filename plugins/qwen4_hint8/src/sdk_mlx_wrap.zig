@@ -1882,6 +1882,31 @@ pub const mlx = struct {
         return base.mlx_take_axis(res, a, indices, axis, s);
     }
 
+    pub fn mlx_embed_take_tile(
+        res: *base.mlx_array,
+        table: base.mlx_array,
+        indices: base.mlx_array,
+        tile_copies: c_int,
+        out_dims: [*]const c_int,
+        out_ndim: usize,
+        s: base.mlx_stream,
+    ) c_int {
+        if (comptime has_quicksilver) {
+            if (zeroMlxEnabled()) {
+                return qs.mlx.mlx_embed_take_tile(
+                    toQsArrPtr(res),
+                    toQsArr(table),
+                    toQsArr(indices),
+                    tile_copies,
+                    out_dims,
+                    out_ndim,
+                    toQsStream(s),
+                );
+            }
+        }
+        return -1;
+    }
+
     pub fn mlx_tile(res: *base.mlx_array, a: base.mlx_array, reps: [*]const c_int, reps_num: usize, s: base.mlx_stream) c_int {
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) return qs.mlx.mlx_tile(toQsArrPtr(res), toQsArr(a), reps, reps_num, toQsStream(s));
