@@ -27,6 +27,7 @@ log says `[plugin] sushi_ds41 serves ...`. Details: [docs/using-plugins.md](docs
 
 | Plugin | Kind | Serves | Needs mlx-serve |
 |---|---|---|---|
+| [`ema`](plugins/ema) | media | Turkish TTS packs on `/v1/audio/speech`: EMA Lightning (8.6M, f32), one voice, numbers, times, dates and amounts read aloud | see [`plugins.json`](plugins.json) |
 | [`hy_mt2_sherry`](plugins/hy_mt2_sherry) | model | Hy-MT2-1.8B 1.25-bit translation packs: `hunyuan_v1_dense` with Sherry/STQ1_0 projections and a 6-bit affine embedding | see [`plugins.json`](plugins.json) |
 | [`nvfp4_ds41`](plugins/nvfp4_ds41) | model | DeepSeek-V4.1-Flash converted header-only from NVIDIA's 1017 NVFP4 checkpoint or DeepSeek's own 1214 release (512 GiB Macs): DSpark, the tuned runner of mlx-serve PR 1256 | see [`plugins.json`](plugins.json) |
 | [`sushi_ds41`](plugins/sushi_ds41) | model | DeepSeek-V4.1-Flash STQ packs on sushi's model code: DSpark (greedy and sampled), prefix cache, images | see [`plugins.json`](plugins.json) |
