@@ -31218,35 +31218,38 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
         try mlx.check(mlx.mlx_eval(q2s_ev));
     }
 
-    // 3. Real TurboNAX Q2-G64 + HINT8 rerank LM-head decode PSOs (`M=1..8` greedy + `M={1,4,7,8}` top-16).
+    // 3. Real TurboNAX Q2-G64 + HINT8 rerank LM-head decode PSOs (`M=1..8` greedy + `M=1..8` top-16),
+    //    covering both unsuppressed (`HAS_MASK=0`) and suppress-masked (`HAS_MASK=1`) shader specializations so neither
+    //    startup calibration nor live suppressed/card decode triggers runtime Metal shader compiles.
     if (m.draft_lm_head_q2) |*q2w| {
         if (m.lm_head == .hint8 and c.vocab_size > 0 and hidden_c > 0) {
             const vocab_c: c_int = @intCast(c.vocab_size);
-            var lm_outs: [16]Array = @splat(.{ .ctx = null });
-            defer for (&lm_outs) |*oa| cmm.freeArr(oa);
-            var lm_n: usize = 0;
-            for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_lm| {
-                var x_lm = try zeroArrMtp(&[_]c_int{ 1, m_lm, hidden_c }, .bfloat16, s);
-                defer cmm.freeArr(&x_lm);
-                if (try h8l.greedyArgmaxQ2G64RerankHint8(x_lm, q2w, &m.lm_head, vocab_c, null, s)) |pick_lm| {
-                    lm_outs[lm_n] = pick_lm;
-                    lm_n += 1;
+            var sm_pw = try zeroArrMtp(&[_]c_int{vocab_c}, .bool_, s);
+            defer cmm.freeArr(&sm_pw);
+            const sm_variants = [_]?Array{ null, sm_pw };
+            for (sm_variants) |sm_opt| {
+                var lm_outs: [24]Array = @splat(.{ .ctx = null });
+                defer for (&lm_outs) |*oa| cmm.freeArr(oa);
+                var lm_n: usize = 0;
+                for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |m_lm| {
+                    var x_lm = try zeroArrMtp(&[_]c_int{ 1, m_lm, hidden_c }, .bfloat16, s);
+                    defer cmm.freeArr(&x_lm);
+                    if (try h8l.greedyArgmaxQ2G64RerankHint8(x_lm, q2w, &m.lm_head, vocab_c, sm_opt, s)) |pick_lm| {
+                        lm_outs[lm_n] = pick_lm;
+                        lm_n += 1;
+                    }
+                    if (try h8l.topKQ2G64RerankHint8(x_lm, q2w, &m.lm_head, vocab_c, 16, sm_opt, s)) |tk_lm| {
+                        lm_outs[lm_n] = tk_lm.ids;
+                        lm_n += 1;
+                        lm_outs[lm_n] = tk_lm.logprobs;
+                        lm_n += 1;
+                    }
                 }
-            }
-            for ([_]c_int{ 1, 4, 7, 8 }) |m_tk| {
-                var x_tk = try zeroArrMtp(&[_]c_int{ 1, m_tk, hidden_c }, .bfloat16, s);
-                defer cmm.freeArr(&x_tk);
-                if (try h8l.topKQ2G64RerankHint8(x_tk, q2w, &m.lm_head, vocab_c, 16, null, s)) |tk_lm| {
-                    lm_outs[lm_n] = tk_lm.ids;
-                    lm_n += 1;
-                    lm_outs[lm_n] = tk_lm.logprobs;
-                    lm_n += 1;
+                if (lm_n > 0) {
+                    const lv = mlx.mlx_vector_array_new_data(&lm_outs, lm_n);
+                    defer _ = mlx.mlx_vector_array_free(lv);
+                    try mlx.check(mlx.mlx_eval(lv));
                 }
-            }
-            if (lm_n > 0) {
-                const lv = mlx.mlx_vector_array_new_data(&lm_outs, lm_n);
-                defer _ = mlx.mlx_vector_array_free(lv);
-                try mlx.check(mlx.mlx_eval(lv));
             }
         }
     }
