@@ -280,6 +280,20 @@ def write(path, data):
     with open(full, 'wb') as f:
         f.write(data)
 
+def created_by_patch():
+    """The paths scripts/ds41_edits.patch creates: a file whose first hunk starts at line 0 of an empty file."""
+    out, cur = [], None
+    with open(os.path.join(PLUGIN, PATCH), encoding='utf-8', errors='replace') as f:
+        for line in f:
+            if line.startswith('+++ b/'):
+                cur = line[len('+++ b/'):].split('\t')[0].rstrip('\n')
+            elif cur is not None and line.startswith('@@ -0,0 '):
+                out.append(cur)
+                cur = None
+            elif line.startswith('@@'):
+                cur = None
+    return out
+
 def sync(repo, rev):
     sha = git(repo, 'rev-parse', rev).decode().strip()
     misses = set()
@@ -325,6 +339,11 @@ def sync(repo, rev):
                                  'src/plugins/deepseek_v41/README.md by scripts/sync_ds41.py, the levers renamed `NVFP4_DS41_<NAME>`.\n\n'
                                  + '\n'.join(blocks)).encode())
     write('src/env.zig', env_file(repo, sha, '\n'.join(corpus)).encode())
+    # The files the patch creates (the plugin's own files in the copy) come from the patch alone: a copy left from an
+    # earlier sync goes first, so the patch applies to a tree that has them and to one that does not.
+    for p in created_by_patch():
+        if os.path.lexists(os.path.join(PLUGIN, p)):
+            os.remove(os.path.join(PLUGIN, p))
     if subprocess.run(['patch', '-p1', '-s', '-N', '-F', '0', '-i', PATCH], cwd=PLUGIN).returncode != 0:
         sys.exit(f'sync-ds41: {PATCH} does not apply to the copy at {sha[:9]}: redo the edits')
     write('src/ds41/DS41_COMMIT', (sha + '\n').encode())
