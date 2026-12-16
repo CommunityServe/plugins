@@ -1186,6 +1186,7 @@ pub fn releaseSlot(mp: *anyopaque, slot_id: u32) callconv(.c) void {
 
 pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
     const sv = servedOf(mp);
+    if (sv.zero_mlx and !sv.caps.owns_decode_state) return false;
     return (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
 }
 

@@ -1509,6 +1509,36 @@ pub fn asyncEvalArrs(arrs: []const Array) !void {
     }
 }
 
+var g_fast_topk_env: std.atomic.Value(i32) = .init(-1); // -1=uninit, 0=off (exact), >0=parsed topk
+
+/// Pure parser for `MLX_SERVE_QWEN4_FAST_TOPK`. Returns `0` when unset, empty,
+/// non-positive, non-numeric, or overflowing `i32` (meaning exact model top-K).
+pub fn parseFastTopKEnv(raw_opt: ?[]const u8) i32 {
+    const raw = raw_opt orelse return 0;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const parsed = std.fmt.parseInt(i32, s, 10) catch return 0;
+    return if (parsed > 0) parsed else 0;
+}
+
+/// Clamps parsed `MLX_SERVE_QWEN4_FAST_TOPK` (`<= 0` = disabled) against `model_k`.
+pub fn clampFastTopK(env_v: i32, model_k: c_int) c_int {
+    if (env_v <= 0) return model_k;
+    return @min(model_k, @as(c_int, @intCast(env_v)));
+}
+
+/// Opt-in deterministic MoE Top-K pruning (`MLX_SERVE_QWEN4_FAST_TOPK`, default `0` = exact
+/// `c.num_experts_per_tok`). When `1 <= v < c.num_experts_per_tok`, routes strictly to the top-`v`
+/// experts with exact router weight renormalization (shared expert untouched, 100% repeat-exact).
+pub fn effectiveTopK(c: *const cfg_mod.Config) c_int {
+    const model_k: c_int = @intCast(c.num_experts_per_tok);
+    var v = g_fast_topk_env.load(.acquire);
+    if (v < 0) {
+        v = parseFastTopKEnv(if (std.c.getenv("MLX_SERVE_QWEN4_FAST_TOPK")) |raw| std.mem.span(raw) else null);
+        g_fast_topk_env.store(v, .release);
+    }
+    return clampFastTopK(v, model_k);
+}
+
 pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
     const async_m = h4lAsyncUnpackMode();
     if (!h4lAsyncUnpackEnabled() or (h4lUnpackSplit2Enabled() and async_m < 6) or h4lUnpackStripSize() > 0 or !mlx.streamIsGpu(s)) return false;
@@ -1522,7 +1552,7 @@ pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, bat
     }
     const m = batch * seq_len;
     if (cmm.inMultiStreamGroup() and ((moeH4lRegDirectEnabled() and m >= 16) or (moeH4l2PassEnabled() and m >= 64)) and m <= 512 and
-        m * @as(c_int, @intCast(c.num_experts_per_tok)) <= 8192 and
+        m * effectiveTopK(c) <= 8192 and
         mw.routed.hint4l.group_size == 16 and hint4lNLut(&mw.routed.hint4l) == 16)
     {
         return false;
@@ -3451,7 +3481,8 @@ pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: 
     if (sgu_hw.cols != c.hidden_size or sgu_hw.rows != 2 * c.shared_expert_intermediate_size or sdn_hw.cols != c.shared_expert_intermediate_size) return false;
     if (tnx.blockConfigFor(sdn_hw.fmt, seq_len, @intCast(sdn_hw.rows), @intCast(sdn_hw.cols)) == null) return false;
     if (!moeRouterI8Enabled() or mw.router_q.ctx == null or mw.router_s.ctx == null or mw.sg_rot_f32.ctx == null) return false;
-    if (c.num_experts > 256 or c.num_experts_per_tok < 1 or c.num_experts_per_tok > 16 or c.num_experts < c.num_experts_per_tok) return false;
+    const topk: c_int = effectiveTopK(c);
+    if (c.num_experts > 256 or topk < 1 or topk > 16 or c.num_experts < @as(usize, @intCast(topk))) return false;
     return switch (mw.routed) {
         .hint8 => true,
         .hint4l => |*h4| h4.cache != null and seq_len >= h4lI8CacheMinM() and c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0,
@@ -3475,7 +3506,7 @@ fn forwardAtLayer(
     const k: c_int = @intCast(c.hidden_size);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const e: c_int = @intCast(c.num_experts);
-    const topk: c_int = @intCast(c.num_experts_per_tok);
+    const topk: c_int = effectiveTopK(c);
     const b: c_int = if (x.ctx != null) mlx.getShape(x)[0] else 1;
     const seq: c_int = if (x.ctx != null) mlx.getShape(x)[1] else blk_seq: {
         const xq = x_q_opt orelse return error.MissingPreQuantizedInput;
@@ -5397,4 +5428,24 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
             );
         }
     }
+}
+
+test "qwen4_hint8: parseFastTopKEnv and clampFastTopK handle defaults and edge cases" {
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv(null));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv(""));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("   "));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("0"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("-1"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("abc"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("9999999999999"));
+    try std.testing.expectEqual(@as(i32, 6), parseFastTopKEnv("6"));
+    try std.testing.expectEqual(@as(i32, 7), parseFastTopKEnv(" 7\n"));
+    try std.testing.expectEqual(@as(i32, 99), parseFastTopKEnv("99"));
+
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(0, 8));
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(-1, 8));
+    try std.testing.expectEqual(@as(c_int, 6), clampFastTopK(6, 8));
+    try std.testing.expectEqual(@as(c_int, 7), clampFastTopK(7, 8));
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(99, 8));
+    try std.testing.expectEqual(@as(c_int, 1), clampFastTopK(1, 8));
 }

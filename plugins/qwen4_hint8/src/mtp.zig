@@ -31044,7 +31044,7 @@ fn prewarmVerifyDecode(m: *const load_mod.LoadedModel, max_w: c_int, s: Stream) 
     const moe_gmode = h8m.groupedMoeMode();
     const moe_gmin = h8m.groupedMinM();
     const moe_e: c_int = @intCast(c.num_experts);
-    const moe_topk: c_int = @intCast(c.num_experts_per_tok);
+    const moe_topk: c_int = h8m.effectiveTopK(c);
     const moe_inter: c_int = @intCast(c.moe_intermediate_size);
     const moe_hw_opt: ?*const @FieldType(h8m.RoutedExperts, "hint8") = if (m.layers.len > 0 and m.layers[0].moe.routed == .hint8)
         &m.layers[0].moe.routed.hint8
@@ -31787,9 +31787,9 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
         {
             const mw = &l0.moe;
             const moe_e: c_int = @intCast(c.num_experts);
-            const moe_topk: c_int = @intCast(c.num_experts_per_tok);
+            const moe_topk: c_int = h8m.effectiveTopK(c);
             const moe_inter: c_int = @intCast(c.moe_intermediate_size);
-            if (mw.routed == .hint4l and moe_e == 256 and moe_topk == 8 and hidden_c == 2048 and moe_inter == 512) {
+            if (mw.routed == .hint4l and moe_e == 256 and moe_topk >= 1 and moe_topk <= 8 and hidden_c == 2048 and moe_inter == 512) {
                 const h4 = &mw.routed.hint4l;
                 const fmt256: h8l.Format = .{ .h = 256, .scale = .block, .b = 256 };
                 for ([_]c_int{ 28, 40, 64, 256, 512 }) |m_b| {
