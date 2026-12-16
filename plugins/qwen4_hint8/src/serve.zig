@@ -394,6 +394,7 @@ pub const Served = struct {
     }
 
     fn releaseSlot(self: *Served, id: u32) void {
+        mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&self.loaded));
         if (self.slots.fetchRemove(id)) |kv| {
             // O(1) tombstone in persistent batched GDN/PLE groups (ZERO GPU ops).
             mtp_mod.tombstoneSlotInPersistentGroup(&self.loaded, kv.value);
@@ -1011,6 +1012,7 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
 
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     if (!abi.declaresMode(sv.caps, f.mode)) {
         return abi.Verdict.refuse(.unsupported, "qwen4_hint8: forward mode not declared");
     }
@@ -1049,6 +1051,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
                     null;
             }
             mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+            mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
             model_mod.forwardBatched(&sv.loaded, slots_buf[0..n_slots], mtp_buf[0..n_slots], f_eff, out) catch |e| {
                 if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
                 return abi.Verdict.named(.failed, @errorName(e));
@@ -1082,6 +1085,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         }
     }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     model_mod.forward(&sv.loaded, slot, mtp_slot, f_eff, out) catch |e| {
         if (sv.zero_mlx) freeInternalForwardOut(out, f_eff.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
@@ -1103,6 +1107,7 @@ fn forwardGroupSerial(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
 pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     if (n == 0) return .ok;
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     const nu: usize = @intCast(n);
     if (nu == 1 or nu > mtp_mod.max_group_lanes) {
         return forwardGroupSerial(mp, fs, outs, nu);
@@ -1157,6 +1162,7 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         sv.open_verify_slot = null;
     }
     mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     model_mod.forwardPrefillGroup(&sv.loaded, slots, mtp_slots, fs_eff, outs[0..nu]) catch |e| {
         if (sv.zero_mlx) {
             for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
@@ -1185,6 +1191,7 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
 
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     if (sv.zero_mlx) {
         sv.followZeroMlxCbDispatches(false);
     } else {
@@ -1224,6 +1231,7 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
 
 pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     if (sv.zero_mlx) {
         sv.followZeroMlxCbDispatches(false);
     } else {
@@ -1275,6 +1283,7 @@ pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) 
 
 pub fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     const slot_id = sv.open_verify_slot orelse return abi.Verdict.named(.failed, "MtpNoOpenVerify");
@@ -1366,6 +1375,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
 
 pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     if (n == 0) return .ok;
@@ -1432,6 +1442,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
 
 pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     if (n == 0) return .ok;

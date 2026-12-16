@@ -3246,6 +3246,7 @@ pub const Dflash2State = struct {
             cmm.freeArr(&pool.sync[li]);
             pool.sync[li] = next_sync;
         }
+        pool.write_epoch +%= 1;
 
         for (0..states.len) |k| {
             const row_idx = row_map[k];
@@ -11190,6 +11191,7 @@ pub const Dflash2GroupKvPool = struct {
     hd: c_int = 0,
     dt: mlx.mlx_dtype = .bfloat16,
     active_count: usize = 0,
+    write_epoch: u64 = 0,
 
     pub fn slotKey(st: *const Dflash2State) usize {
         return @intFromPtr(st);
@@ -11250,6 +11252,7 @@ pub const Dflash2GroupKvPool = struct {
         self.ring_cap = 0;
         self.hd = 0;
         self.active_count = 0;
+        self.write_epoch +%= 1;
     }
 
     /// Tiny `[1]` int32 `SYNC` handles for `eval_batch` or `round_writes` (5 handles vs 320!).
@@ -11285,6 +11288,7 @@ pub const Dflash2GroupKvPool = struct {
         self.free_rows[self.free_top] = @intCast(row);
         self.free_top += 1;
         self.active_count -= 1;
+        self.write_epoch +%= 1;
     }
 
     fn ensureCapacity(
@@ -11323,6 +11327,7 @@ pub const Dflash2GroupKvPool = struct {
             self.hd = hd;
             self.dt = dt;
             self.active_count = 0;
+            self.write_epoch +%= 1;
             self.free_top = 0;
             var r: usize = want_cap;
             while (r > 0) {
@@ -11399,6 +11404,7 @@ pub const Dflash2GroupKvPool = struct {
             self.free_top += 1;
         }
         self.cap = new_cap;
+        self.write_epoch +%= 1;
     }
 
     fn ensureSlotBound(self: *Dflash2GroupKvPool, st: *const Dflash2State, s: Stream) !usize {
@@ -11479,6 +11485,7 @@ pub const Dflash2GroupKvPool = struct {
             };
             self.htInsert(key, row);
         }
+        self.write_epoch +%= 1;
         return row;
     }
 
