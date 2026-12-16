@@ -338,6 +338,23 @@ class Pack(unittest.TestCase):
             self.assertIn(pack.SIDE_PARTIAL, str(e.exception))
             self.assertFalse(os.path.lexists(os.path.join(td, "b")))
 
+    def test_a_dst_on_another_volume_stops_by_name_unless_full_copies_are_accepted(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, mx, _, _ = mx_pack(td)
+            dst = os.path.join(td, "h4")
+            real = pack.volume_of
+            # MX_DIR's files on another device than DST's folder (the test has one volume; the converter reads it here).
+            pack.volume_of = lambda p: real(p) + (1 if os.path.realpath(p).startswith(os.path.realpath(mx) + os.sep) else 0)
+            try:
+                with self.assertRaises(SystemExit) as e:
+                    pack.main([mx, dst, "--engram-hint4xl"])
+                self.assertIn("not on the volume of", str(e.exception.code))
+                self.assertFalse(os.path.lexists(dst))
+                pack.main([mx, dst, "--engram-hint4xl", "--copy-across-volumes"])
+                self.assertTrue(os.path.isfile(os.path.join(dst, pack.SIDE)))
+            finally:
+                pack.volume_of = real
+
     def test_a_table_that_is_not_256_wide_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             mxp = load("mx4_tests", os.path.join(HERE, "test_dsv41_engram_mxfp4.py"))

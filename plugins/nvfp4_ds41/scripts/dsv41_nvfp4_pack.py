@@ -832,7 +832,7 @@ def _nocache(fd):
 # table row per 16-group, the least-squares scale, its start-scale search), formats/block_lut.py
 # (`nearest_level_tables`, `_get_sym_pos_tables`), formats/block_lm16.py (`LM16_SIGMA_SCALE`), formats/common.py
 # (`bf16_round`); the 256-row table src/hint4l/lut_g16_m8_v1.npy (g16-m8-v1, tools/quantize/hint_spec.py), its bytes
-# below. The comparison that chose HINT4XL (box job ds41-1214-engram-fmtcmp) quantized with these.
+# below. HINT4XL was chosen by comparing these table formats' KLD on the release.
 
 H4XL_ROW = 148  # 128 bytes of codes, 16 selectors, an f32 scale (src/engram_hint4xl.zig)
 H4XL_LUT_SHA256 = "5cce5a5b38e18face23b78ce6d3c4cdc6789b6e736924a7b72293bfc9fdccafc"
@@ -1240,7 +1240,7 @@ def _run_gpu(jobs, ahead=8):
     return out
 
 
-def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO):
+def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, across=False):
     chunk_rows = chunk_rows or fmt.chunk_rows
     tables = own_tables(mx)
     if not os.path.isfile(os.path.join(mx, SIDE)) or os.path.lexists(os.path.join(mx, SIDE_PARTIAL)):
@@ -1255,6 +1255,18 @@ def convert_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO)
     for layer, shard, wk, sk in tables:
         n, h = read_header(os.path.join(mx, shard))
         plans[shard] = (n, h, wk, sk) + table_shard_plan(h, layer, wk, sk, fmt)
+    # Every other regular file of MX_DIR is an APFS clone (the marker too, by `publish`): across volumes `cp -c` copies
+    # it whole, as in the base mode.
+    if not across:
+        dvol = volume_of(nearest_dir(dst))
+        for e in sorted(os.listdir(mx)):
+            sp = os.path.join(mx, e)
+            if e.startswith(".") or e in shards or os.path.islink(sp) or not os.path.isfile(sp):
+                continue
+            if volume_of(sp) != dvol:
+                raise SystemExit(f"{dst}: not on the volume of {sp}; every other file of {mx} is an APFS clone, and across "
+                                 "volumes `cp -c` copies it whole (hundreds of GB). Put DST on MX_DIR's volume, or pass "
+                                 "--copy-across-volumes to accept the full copies")
     os.makedirs(dst)
     # Every other entry: an APFS clone, or the same link. The marker comes last, after the check (`run_table_mode`).
     for e in sorted(os.listdir(mx)):
@@ -1445,9 +1457,9 @@ def check_engram(mx, dst, fmt, workers=WORKERS, chunk_rows=None, limit=MAX_IO, s
           f"{n_clone} entries cloned, {n_link} links kept; config.json and the index right")
 
 
-def run_table_mode(mx, dst, fmt, workers=WORKERS):
+def run_table_mode(mx, dst, fmt, workers=WORKERS, across=False):
     """A table mode as the CLI runs it: convert, check, then the marker (MX_DIR's) placed last by `publish`."""
-    convert_engram(mx, dst, fmt, workers=workers)
+    convert_engram(mx, dst, fmt, workers=workers, across=across)
     check_engram(mx, dst, fmt, workers=workers)
     publish(dst, side_src=os.path.join(mx, SIDE))
 
@@ -1643,7 +1655,7 @@ def main(argv):
                 raise SystemExit("--gpu rounds HINT4XL rows; --engram-mxfp4 has no GPU path")
             print(f"HINT4XL rows rounded on the GPU: TurboNAX {gpu[0]}/formats/gpu_lut.py sha256 {use_gpu(gpu[0])}", flush=True)
         if "--check" not in flags:
-            run_table_mode(args[0], args[1], table_modes[0])
+            run_table_mode(args[0], args[1], table_modes[0], across="--copy-across-volumes" in flags)
             return
         if not os.path.isfile(os.path.join(args[1], SIDE)):
             raise SystemExit(f"{args[1]}: no {SIDE}: its conversion did not finish or its check failed. Convert again")
