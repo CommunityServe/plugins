@@ -949,7 +949,7 @@ pub fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque
     }
     @import("attn.zig").prewarmIfEnabled(s);
     @import("gdn.zig").prewarmIfEnabled(s);
-    @import("hint8_moe.zig").prewarmIfEnabled(s);
+    @import("hint8_moe.zig").prewarmIfEnabledForConfig(c, s);
     @import("hc.zig").prewarmIfEnabled(s);
     @import("ple.zig").prewarmIfEnabled(s);
     @import("mtp.zig").prewarmIfEnabled(s);
