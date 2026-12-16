@@ -121,7 +121,32 @@ pub fn parseEarlyKick(raw_opt: ?[]const u8) c_int {
     return @intCast(parsed);
 }
 
+pub const has_native_graph: bool = kit.has_quicksilver and @hasDecl(kit.qs.mlx, "NativeGraph");
+pub const has_native_direct: bool = kit.has_quicksilver and @hasDecl(kit.qs.mlx, "NativeDirectSession");
+
+fn parseEnvOptBool(name: [*:0]const u8) ?bool {
+    const raw = std.c.getenv(name) orelse return null;
+    const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true")) return true;
+    if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false")) return false;
+    return null;
+}
+
 pub fn isEnabled() bool {
+    if (kit.zeroMlxEnabled()) {
+        const cached_z = g_enabled_flag.load(.monotonic);
+        if (cached_z != 0) return cached_z == 2;
+        if (parseEnvOptBool("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH")) |explicit| {
+            g_enabled_flag.store(if (explicit) 2 else 1, .monotonic);
+            return explicit;
+        }
+        // Under ZERO_MLX=1, auto-engage wave-scheduled NativeGraph replay by default
+        // (explicit `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0` still disables it above).
+        const auto_on = isAvailableFor(.trunk);
+        g_enabled_flag.store(if (auto_on) 2 else 1, .monotonic);
+        return auto_on;
+    }
     if (qs_b.enabledTrunk()) return true;
     const cached = g_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -140,6 +165,19 @@ pub fn setOverrideForTest(val: u8) u8 {
 }
 
 pub fn isBatchEnabled() bool {
+    if (kit.zeroMlxEnabled()) {
+        const cached_z = g_batch_enabled_flag.load(.monotonic);
+        if (cached_z != 0) return cached_z == 2;
+        if (parseEnvOptBool("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_BATCH")) |explicit| {
+            g_batch_enabled_flag.store(if (explicit) 2 else 1, .monotonic);
+            return explicit;
+        }
+        // Under ZERO_MLX=1, auto-engage wave-scheduled NativeGraph replay by default
+        // (explicit `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH=0` still disables it above).
+        const auto_on = isAvailableFor(.trunk);
+        g_batch_enabled_flag.store(if (auto_on) 2 else 1, .monotonic);
+        return auto_on;
+    }
     if (qs_b.enabledTrunk()) return true;
     const cached = g_batch_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -158,6 +196,19 @@ pub fn setBatchOverrideForTest(val: u8) u8 {
 }
 
 pub fn isDflash2Enabled() bool {
+    if (kit.zeroMlxEnabled()) {
+        const cached_z = g_df2_enabled_flag.load(.monotonic);
+        if (cached_z != 0) return cached_z == 2;
+        if (parseEnvOptBool("MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_DFLASH2")) |explicit| {
+            g_df2_enabled_flag.store(if (explicit) 2 else 1, .monotonic);
+            return explicit;
+        }
+        const auto_on = isAvailableFor(.df2) and
+            ((parseEnvOptBool("MLX_SERVE_QWEN4_QUICKSILVER") orelse false) or
+                (parseEnvOptBool("MLX_SERVE_QWEN4_QUICKSILVER_DF2") orelse false));
+        g_df2_enabled_flag.store(if (auto_on) 2 else 1, .monotonic);
+        return auto_on;
+    }
     if (qs_b.enabledDf2()) return true;
     const cached = g_df2_enabled_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
@@ -317,6 +368,8 @@ fn lookupMacSym(name: [*:0]const u8) ?*anyopaque {
 }
 
 fn getSymbols() ?*const Symbols {
+    // Under Zero-MLX, never dlopen libmlxc or touch host libmlx precompiled-graph hooks.
+    if (kit.zeroMlxEnabled()) return null;
     const st = g_sym_state.load(.acquire);
     if (st == 2) return &g_syms;
     if (st == 1) return null;
@@ -370,8 +423,15 @@ fn qsActiveFor(kind: GraphKind) bool {
     };
 }
 
-/// Returns true iff Quicksilver direct Metal is enabled for `kind` OR the 6 base `mlx_precompiled_graph*` symbols are resolved.
+/// Returns true iff native Zero-MLX Quicksilver graph/direct execution is available for `kind`
+/// (when `kit.zeroMlxEnabled()`), OR legacy Quicksilver bridge / `mlx_precompiled_graph*` symbols are resolved.
 pub fn isAvailableFor(kind: GraphKind) bool {
+    if (kit.zeroMlxEnabled()) {
+        return switch (kind) {
+            .trunk => has_native_graph or (has_native_direct and qs_b.directEnabled()),
+            .df2, .generic => has_native_graph,
+        };
+    }
     if (qsActiveFor(kind)) return true;
     return getSymbols() != null;
 }
@@ -381,10 +441,17 @@ pub fn isAvailable() bool {
     return isAvailableFor(.generic);
 }
 
-/// Returns true iff `mlx_precompiled_graph_run_lazy` is resolved in `libmlxc` AND
-/// `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY` is not `"0"` / `"false"` (default ON),
-/// and Quicksilver direct Metal is not handling `kind`.
+/// Returns true iff coalesced-CB lazy replay is available and enabled for `kind`:
+/// - Under Zero-MLX (`kit.zeroMlxEnabled()`): true when `NativeGraph` is compiled in and
+///   `MLX_SERVE_QWEN4_PRECOMPILED_GRAPH_LAZY` is not `"0"` / `"false"` (replays directly into
+///   `ActiveStream`'s open concurrent encoder via `replayIntoOpenStream`).
+/// - Under Stock MLX: true iff `mlx_precompiled_graph_run_lazy` is resolved in `libmlxc`,
+///   Quicksilver bridge is not handling `kind`, and `isLazyEnabled()` is true.
 pub fn isLazyAvailableFor(kind: GraphKind) bool {
+    if (kit.zeroMlxEnabled()) {
+        if (comptime !has_native_graph) return false;
+        return isLazyEnabled();
+    }
     if (qsActiveFor(kind)) return false;
     const syms = getSymbols() orelse return false;
     if (syms.run_lazy_fn == null) return false;
@@ -395,16 +462,145 @@ pub fn isLazyAvailable() bool {
     return isLazyAvailableFor(.generic);
 }
 
+const NativeGraphHandle = if (has_native_graph) struct {
+    const Ng = kit.qs.mlx.NativeGraph;
+    ptr: *Ng,
+
+    fn compile(
+        comptime CtxType: type,
+        ctx_ptr: *CtxType,
+        comptime build_fn: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+        sample_inputs: []const mlx.mlx_array,
+        _: mlx.mlx_stream,
+    ) !@This() {
+        const alloc = std.heap.c_allocator;
+        const ng = try alloc.create(Ng);
+        ng.* = Ng.init(alloc);
+        errdefer {
+            ng.deinit();
+            alloc.destroy(ng);
+        }
+
+        try ng.beginCaptureDefault();
+        errdefer ng.abortCapture();
+
+        const bound_ins = try alloc.alloc(kit.qs.mlx.mlx_array, sample_inputs.len);
+        defer alloc.free(bound_ins);
+        @memset(bound_ins, .{ .ctx = null });
+        defer for (bound_ins) |a| {
+            if (a.ctx != null) _ = kit.qs.mlx.mlx_array_free(a);
+        };
+
+        for (sample_inputs, 0..) |sa, i| {
+            bound_ins[i] = try ng.bindDynamic(.{ .ctx = sa.ctx });
+        }
+
+        const raw_ins: []const mlx.mlx_array = @ptrCast(bound_ins);
+        const outs = try build_fn(ctx_ptr, raw_ins);
+        defer {
+            for (outs) |a| {
+                if (a.ctx != null) _ = mlx.mlx_array_free(a);
+            }
+            alloc.free(outs);
+        }
+
+        const qs_outs: []const kit.qs.mlx.mlx_array = @ptrCast(outs);
+        try ng.finalizeCapture(qs_outs);
+        return .{ .ptr = ng };
+    }
+
+    fn deinit(self: @This()) void {
+        self.ptr.deinit();
+        std.heap.c_allocator.destroy(self.ptr);
+    }
+
+    fn stats(self: @This()) Stats {
+        return .{
+            .num_ops = self.ptr.cmdCount(),
+            .arena_bytes = self.ptr.compactedArenaBytes(),
+            .num_inputs = self.ptr.in_count,
+            .num_outputs = self.ptr.out_specs.items.len,
+        };
+    }
+
+    fn numOutputs(self: @This()) usize {
+        return self.ptr.out_specs.items.len;
+    }
+
+    fn runIntoBuf(
+        self: @This(),
+        inputs: []const mlx.mlx_array,
+        out_buf: []mlx.mlx_array,
+        async_run: bool,
+        _: mlx.mlx_stream,
+    ) !usize {
+        const n_out = self.ptr.out_specs.items.len;
+        if (out_buf.len < n_out) return error.OutputBufferTooSmall;
+        const qs_ins: []const kit.qs.mlx.mlx_array = @ptrCast(inputs);
+        const qs_outs: []kit.qs.mlx.mlx_array = @ptrCast(out_buf[0..n_out]);
+        if (!async_run) {
+            _ = try self.ptr.replayAndWait(qs_ins, qs_outs);
+        } else if (isHybridKickEnabled()) {
+            _ = try self.ptr.replayIntoOpenStreamAndFlush(qs_ins, qs_outs);
+        } else {
+            _ = try self.ptr.replayIntoOpenStream(qs_ins, qs_outs);
+        }
+        return n_out;
+    }
+
+    fn runLazyIntoBuf(
+        self: @This(),
+        inputs: []const mlx.mlx_array,
+        out_buf: []mlx.mlx_array,
+        _: mlx.mlx_stream,
+    ) !usize {
+        const n_out = self.ptr.out_specs.items.len;
+        if (out_buf.len < n_out) return error.OutputBufferTooSmall;
+        const qs_ins: []const kit.qs.mlx.mlx_array = @ptrCast(inputs);
+        const qs_outs: []kit.qs.mlx.mlx_array = @ptrCast(out_buf[0..n_out]);
+        _ = try self.ptr.replayIntoOpenStream(qs_ins, qs_outs);
+        return n_out;
+    }
+} else struct {
+    fn compile(
+        comptime CtxType: type,
+        _: *CtxType,
+        comptime _: fn (*CtxType, []const mlx.mlx_array) anyerror![]mlx.mlx_array,
+        _: []const mlx.mlx_array,
+        _: mlx.mlx_stream,
+    ) !@This() {
+        return error.PrecompiledGraphUnavailable;
+    }
+    fn deinit(_: @This()) void {}
+    fn stats(_: @This()) Stats {
+        return .{};
+    }
+    fn numOutputs(_: @This()) usize {
+        return 0;
+    }
+    fn runIntoBuf(_: @This(), _: []const mlx.mlx_array, _: []mlx.mlx_array, _: bool, _: mlx.mlx_stream) !usize {
+        return error.PrecompiledGraphUnavailable;
+    }
+    fn runLazyIntoBuf(_: @This(), _: []const mlx.mlx_array, _: []mlx.mlx_array, _: mlx.mlx_stream) !usize {
+        return error.PrecompiledGraphUnavailable;
+    }
+};
+
 pub const Graph = struct {
     raw: MlxPrecompiledGraph = .{ .ctx = null },
     qs_graph: ?*qs_b.QsGraph = null,
+    native_graph: ?NativeGraphHandle = null,
     qs_stream: mlx.mlx_stream = .{ .ctx = null },
 
     pub fn isValid(self: Graph) bool {
-        return self.qs_graph != null or self.raw.ctx != null;
+        return self.native_graph != null or self.qs_graph != null or self.raw.ctx != null;
     }
 
     pub fn deinit(self: *Graph) void {
+        if (self.native_graph) |ng| {
+            ng.deinit();
+            self.native_graph = null;
+        }
         if (self.qs_graph) |qg| {
             qg.deinit();
             self.qs_graph = null;
@@ -418,6 +614,9 @@ pub const Graph = struct {
     }
 
     pub fn stats(self: Graph) !Stats {
+        if (self.native_graph) |ng| {
+            return ng.stats();
+        }
         if (self.qs_graph) |qg| {
             return .{
                 .num_ops = qg.cmdCount(),
@@ -426,6 +625,7 @@ pub const Graph = struct {
                 .num_outputs = qg.numOutputs(),
             };
         }
+        if (kit.zeroMlxEnabled()) return error.InvalidPrecompiledGraph;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
         var out: Stats = .{};
@@ -447,9 +647,13 @@ pub const Graph = struct {
         out_buf: []mlx.mlx_array,
         async_run: bool,
     ) !usize {
+        if (self.native_graph) |ng| {
+            return ng.runIntoBuf(inputs, out_buf, async_run, self.qs_stream);
+        }
         if (self.qs_graph) |qg| {
             return qg.runIntoBuf(inputs, out_buf, self.qs_stream);
         }
+        if (kit.zeroMlxEnabled()) return error.PrecompiledGraphUnavailable;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -495,9 +699,13 @@ pub const Graph = struct {
         inputs: []const mlx.mlx_array,
         out_buf: []mlx.mlx_array,
     ) !usize {
+        if (self.native_graph) |ng| {
+            return ng.runLazyIntoBuf(inputs, out_buf, self.qs_stream);
+        }
         if (self.qs_graph) |qg| {
             return qg.runIntoBuf(inputs, out_buf, self.qs_stream);
         }
+        if (kit.zeroMlxEnabled()) return error.PrecompiledGraphUnavailable;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
         const lazy_fn = syms.run_lazy_fn orelse return self.runIntoBuf(inputs, out_buf, true);
@@ -545,6 +753,19 @@ pub const Graph = struct {
         inputs: []const mlx.mlx_array,
         async_run: bool,
     ) ![]mlx.mlx_array {
+        if (self.native_graph) |ng| {
+            const n = ng.numOutputs();
+            const out_slice = try alloc.alloc(mlx.mlx_array, n);
+            @memset(out_slice, .{ .ctx = null });
+            errdefer {
+                for (out_slice) |a| {
+                    if (a.ctx != null) _ = mlx.mlx_array_free(a);
+                }
+                alloc.free(out_slice);
+            }
+            _ = try ng.runIntoBuf(inputs, out_slice, async_run, self.qs_stream);
+            return out_slice;
+        }
         if (self.qs_graph) |qg| {
             const n = qg.numOutputs();
             const out_slice = try alloc.alloc(mlx.mlx_array, n);
@@ -558,6 +779,7 @@ pub const Graph = struct {
             _ = try qg.runIntoBuf(inputs, out_slice, self.qs_stream);
             return out_slice;
         }
+        if (kit.zeroMlxEnabled()) return error.PrecompiledGraphUnavailable;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -598,7 +820,7 @@ pub const Graph = struct {
         outputs: []const mlx.mlx_array,
         async_run: bool,
     ) !void {
-        if (self.qs_graph != null) return error.PrecompiledGraphUnavailable;
+        if (self.native_graph != null or self.qs_graph != null or kit.zeroMlxEnabled()) return error.PrecompiledGraphUnavailable;
         const syms = getSymbols() orelse return error.PrecompiledGraphUnavailable;
         if (self.raw.ctx == null) return error.InvalidPrecompiledGraph;
 
@@ -668,6 +890,13 @@ pub fn compileWithOptsFor(
     allow_fusion: bool,
     early_kick_ops: c_int,
 ) !Graph {
+    if (kit.zeroMlxEnabled()) {
+        if (comptime has_native_graph) {
+            const ng = try NativeGraphHandle.compile(CtxType, ctx_ptr, build_fn, sample_inputs, s);
+            return .{ .native_graph = ng, .qs_stream = s };
+        }
+        return error.PrecompiledGraphUnavailable;
+    }
     if (qsActiveFor(kind)) {
         const domain: qs_b.ArenaDomain = if (kind == .df2) .df2 else .trunk;
         const qg = try qs_b.compileGraph(CtxType, ctx_ptr, build_fn, sample_inputs, s, domain);
@@ -873,7 +1102,7 @@ pub const LookupResult = union(enum) {
     miss: void,
 };
 
-pub const max_model_entries: usize = 256;
+pub const max_model_entries: usize = 768;
 pub const max_df2_entries: usize = 256;
 pub const max_batch_hits: usize = 4096;
 pub const max_blocked_entries: usize = 512;
@@ -1099,6 +1328,7 @@ pub fn isRowContiguous(arr: mlx.mlx_array) bool {
 /// Returns true if `arr` is either unevaluated (no materialized strides yet) or row-contiguous.
 pub fn isRowContiguousIfAvailable(arr: mlx.mlx_array) bool {
     if (arr.ctx == null) return true;
+    if (kit.zeroMlxEnabled()) return isRowContiguous(arr);
     var avail = false;
     if (mlx._mlx_array_is_available(&avail, arr) != 0 or !avail) return true;
     return isRowContiguous(arr);
@@ -1107,6 +1337,7 @@ pub fn isRowContiguousIfAvailable(arr: mlx.mlx_array) bool {
 /// Asynchronously schedules any unevaluated input arrays on their MLX stream before
 /// `compile` or `runIntoBuf` so external input buffers are ready without blocking the CPU.
 pub fn ensureInputsScheduled(inputs: []const mlx.mlx_array) void {
+    if (kit.zeroMlxEnabled()) return;
     var pend_buf: [max_seg_inputs]mlx.mlx_array = undefined;
     var n_pend: usize = 0;
     for (inputs) |a| {
@@ -1240,6 +1471,12 @@ pub const Dflash2GraphCache = struct {
         }
         self.batch_hits.put(std.heap.c_allocator, key, 1) catch return false;
         return 1 >= min_hits;
+    }
+
+    pub fn entryCount(self: *Dflash2GraphCache) usize {
+        _ = std.c.pthread_mutex_lock(&self.mu);
+        defer _ = std.c.pthread_mutex_unlock(&self.mu);
+        return self.map.count();
     }
 
     pub fn lookup(self: *Dflash2GraphCache, key: Dflash2Key) Dflash2LookupResult {

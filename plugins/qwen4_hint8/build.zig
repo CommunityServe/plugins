@@ -41,10 +41,20 @@ pub fn build(b: *std.Build) void {
     const mlx_c = tc.createModule();
 
     const qs_opt = b.option([]const u8, "quicksilver", "Local Quicksilver checkout path (offline build, zero network fetch)");
-    const qs_bridge_mod = buildQuicksilverBridge(b, qs_opt, mlx_serve_raw, mlx_c, target, optimize);
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "AOT precompile static Metal shaders into embedded .metallib (default: true on macOS when xcrun metal is available)",
+    ) orelse (target.result.os.tag == .macos);
+    const qs_options = b.addOptions();
+    qs_options.addOption(bool, "has_quicksilver", qs_opt != null);
+    const qs_opts_mod = qs_options.createModule();
+    const qs_mods = buildQuicksilverModules(b, qs_opt, precompile_metal, mlx_serve_raw, mlx_c, target, optimize);
+    const qs_mod = qs_mods.qs_mod;
+    const qs_bridge_mod = qs_mods.bridge_mod;
 
     // Single-seam wrapper over `mlx_serve_raw` routing custom Metal kernels
-    // through Host.kernel/mlxlc and through Quicksilver direct Metal when enabled.
+    // through Host.kernel/mlxlc, Quicksilver bridge, and 100% Native Metal (Zero-MLX) when enabled.
     const mlx_serve = b.createModule(.{
         .root_source_file = b.path("src/sdk_mlx_wrap.zig"),
         .target = target,
@@ -54,6 +64,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "quicksilver_bridge", .module = qs_bridge_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
 
@@ -69,6 +81,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mlx_serve", .module = mlx_serve },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
 
@@ -122,26 +136,94 @@ pub fn build(b: *std.Build) void {
     mlx_free.dependOn(test_step);
     mlx_free.dependOn(&b.addRunArtifact(mlx_free_tests).step);
 
-    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod);
+    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod, qs_mod, qs_opts_mod);
 }
 
-/// Quicksilver bridge module: real `src/quicksilver_bridge.zig` when `-Dquicksilver=<path>` is
-/// supplied; clean zero-overhead `src/quicksilver_bridge_noop.zig` fallback otherwise.
-fn buildQuicksilverBridge(
+const QuicksilverModules = struct {
+    qs_mod: *std.Build.Module,
+    bridge_mod: *std.Build.Module,
+};
+
+const qs_precompiled_metal_shaders = [_][]const u8{
+    "src/metal/qs_ops.metal",
+    "src/metal/qs_elem_ops.metal",
+    "src/metal/qs_llm.metal",
+    "src/metal/qs_nax_ops.metal",
+    "src/metal/qs_mlx_nax_qmm.metal",
+    "src/metal/qs_mlx_nax_sdpa.metal",
+    "src/metal/qs_mlx_nax_gemm_thin.metal",
+};
+
+fn attachPrecompiledMetallibs(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    qs_root: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    precompile_metal: bool,
+) void {
+    if (precompile_metal and target.result.os.tag == .macos) {
+        const cmd = b.addSystemCommand(&.{"bash"});
+        cmd.setName("precompile-metallibs");
+        cmd.addFileArg(qs_root.path(b, "scripts/precompile_metallibs.sh"));
+        const out_dir = cmd.addOutputDirectoryArg2("precompiled_metallibs", .{});
+        for (qs_precompiled_metal_shaders) |rel_path| {
+            cmd.addFileArg(qs_root.path(b, rel_path));
+        }
+        const precompiled_mod = b.createModule(.{
+            .root_source_file = out_dir.path(b, "precompiled_metallibs.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod.addImport("precompiled_metallibs", precompiled_mod);
+        return;
+    }
+    const wf = b.addWriteFiles();
+    const stub = wf.add("precompiled_metallibs.zig",
+        \\pub const Entry = struct {
+        \\    name: []const u8,
+        \\    source_sha256: [32]u8,
+        \\    lang_ver: u32,
+        \\    math_mode: c_int,
+        \\    metallib: []const u8,
+        \\};
+        \\pub const entries: []const Entry = &.{};
+        \\
+    );
+    const precompiled_mod = b.createModule(.{
+        .root_source_file = stub,
+        .target = target,
+        .optimize = optimize,
+    });
+    mod.addImport("precompiled_metallibs", precompiled_mod);
+}
+
+/// Quicksilver runtime + bridge modules: real `quicksilver` + `src/quicksilver_bridge.zig` when
+/// `-Dquicksilver=<path>` is supplied; clean zero-overhead stub + `src/quicksilver_bridge_noop.zig` otherwise.
+fn buildQuicksilverModules(
     b: *std.Build,
     qs_opt: ?[]const u8,
+    precompile_metal: bool,
     mlx_serve_raw: *std.Build.Module,
     mlx_c: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
+) QuicksilverModules {
     const qp = qs_opt orelse {
-        return b.createModule(.{
+        const wf_qs = b.addWriteFiles();
+        const stub_src = wf_qs.add("quicksilver_stub.zig", "pub const has_quicksilver: bool = false;\n");
+        const stub_mod = b.createModule(.{
+            .root_source_file = stub_src,
+            .target = target,
+            .optimize = optimize,
+        });
+        const bridge = b.createModule(.{
             .root_source_file = b.path("src/quicksilver_bridge_noop.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "mlx_serve_raw", .module = mlx_serve_raw }},
         });
+        return .{ .qs_mod = stub_mod, .bridge_mod = bridge };
     };
     const qs_root: std.Build.LazyPath = .{ .cwd_relative = qp };
     const qs_mod = b.createModule(.{
@@ -159,7 +241,8 @@ fn buildQuicksilverBridge(
         qs_mod.linkFramework("Metal", .{});
         qs_mod.linkFramework("Foundation", .{});
     }
-    return b.createModule(.{
+    attachPrecompiledMetallibs(b, qs_mod, qs_root, target, optimize, precompile_metal);
+    const bridge = b.createModule(.{
         .root_source_file = b.path("src/quicksilver_bridge.zig"),
         .target = target,
         .optimize = optimize,
@@ -170,6 +253,7 @@ fn buildQuicksilverBridge(
             .{ .name = "quicksilver", .module = qs_mod },
         },
     });
+    return .{ .qs_mod = qs_mod, .bridge_mod = bridge };
 }
 
 /// TurboNAX: `-Dturbonax=<path>` first, then the URL + hash pin in `build.zig.zon`.
@@ -210,6 +294,8 @@ fn addGpuTests(
     mlx_serve: *std.Build.Module,
     mlx_c: *std.Build.Module,
     turbonax_mod: *std.Build.Module,
+    qs_mod: *std.Build.Module,
+    qs_opts_mod: *std.Build.Module,
 ) void {
     const run_step = b.step("gpu-test", "Run HINT8 GPU tests against server MLX: -Dmlx-lib=<dir>");
     const build_step = b.step("gpu-test-build", "Compile HINT8 GPU tests: -Dmlx-lib=<dir>");
@@ -228,6 +314,8 @@ fn addGpuTests(
             .{ .name = "mlx_serve", .module = mlx_serve },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
     mod.addLibraryPath(.{ .cwd_relative = mlx_lib });

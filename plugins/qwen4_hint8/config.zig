@@ -658,14 +658,19 @@ pub fn facts(c: *Config) abi.Parsed {
             p.caps.batches_prefill = true;
         }
     }
-    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled() and !c.isFullLayer(0)) {
-        // Pool-bound batched slots store full-attention KV directly in `TrunkGroupKvPool` without
+    const zero_mlx_cap: bool = if (@hasDecl(kit, "zeroMlxEnabled")) kit.zeroMlxEnabled() else blk_z: {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_ZERO_MLX") orelse break :blk_z false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_z std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    if (@hasField(abi.Caps, "slot_state") and (zero_mlx_cap or (groupKvPoolEnabled() and !c.isFullLayer(0)))) {
+        // Pool-bound batched slots and ZERO-MLX `NativeSlotCache` store KV/SSM natively without
         // populating host `KVCache.entries`, so `settleNativeRound` skips them cleanly while
         // `owns_decode_state + slot_state` lets the host track per-slot `cache.step` in
-        // `settleRow`/`forwardBatched` with full concurrent batching. Gating on `!c.isFullLayer(0)`
-        // guarantees every full-attention layer has `li > 0`, so `attn.kvCacheLayerIdx(c, qi, li)`
-        // never collides and never writes to layer 0 (preventing `KVCache.update` from
-        // double-incrementing `cache.step` on solo fallback or pool export).
+        // `forward`/`settleRow`/`forwardBatched` with full concurrent batching. Gating the non-zero-MLX
+        // pool path on `!c.isFullLayer(0)` guarantees every full-attention layer has `li > 0`, so
+        // `attn.kvCacheLayerIdx(c, qi, li)` never collides and never writes to layer 0 (preventing
+        // `KVCache.update` from double-incrementing `cache.step` on solo fallback or pool export).
         p.caps.owns_decode_state = true;
         p.caps.slot_state = true;
     }

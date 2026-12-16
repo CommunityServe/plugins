@@ -21,8 +21,6 @@ const precision_line = @import("precision_line.zig");
 
 const Source = kit.abi.quant.Source;
 
-extern "c" fn mlx_array_data_int64(arr: mlx.mlx_array) ?[*]const i64;
-
 const Array = cmm.Array;
 const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
@@ -600,7 +598,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.layer_multipliers", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.ngram_size);
             for (0..n) |i| hash.multipliers[i] = ptr[i];
         }
@@ -608,7 +606,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.ngram_heads_offsets", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.n_heads);
             for (0..n) |i| hash.offsets[i] = ptr[i];
         }
@@ -616,7 +614,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.ngram_heads_vocab_sizes", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.n_heads);
             for (0..n) |i| hash.vocab[i] = ptr[i];
         }

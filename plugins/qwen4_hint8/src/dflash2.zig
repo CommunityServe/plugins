@@ -2213,23 +2213,52 @@ pub const Dflash2State = struct {
                 }
                 const keep_c: c_int = @intCast(geom.old_keep);
 
-                var nkv2 = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv2);
-                try mlx.check(mlx.mlx_slice_update(&nkv2, nkv, prev_kv, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, keep_c, hd }, 4, &st4, 4, s));
-                cmm.freeArr(&nkv);
-                nkv = nkv2;
-                nkv2 = .{ .ctx = null };
+                if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+                    if (mlx.hasSliceUpdateInplace()) {
+                        try mlx.check(mlx.mlx_slice_update_inplace(nkv, prev_kv, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, keep_c, hd }, 4, &st4, 4, s));
+                    } else {
+                        var nkv2 = mlx.mlx_array_new();
+                        errdefer cmm.freeArr(&nkv2);
+                        try mlx.check(mlx.mlx_slice_update(&nkv2, nkv, prev_kv, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, keep_c, hd }, 4, &st4, 4, s));
+                        cmm.freeArr(&nkv);
+                        nkv = nkv2;
+                        nkv2 = .{ .ctx = null };
+                    }
+                } else {
+                    var nkv2 = mlx.mlx_array_new();
+                    errdefer cmm.freeArr(&nkv2);
+                    try mlx.check(mlx.mlx_slice_update(&nkv2, nkv, prev_kv, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, keep_c, hd }, 4, &st4, 4, s));
+                    cmm.freeArr(&nkv);
+                    nkv = nkv2;
+                    nkv2 = .{ .ctx = null };
+                }
             }
 
             const dst_lo: c_int = @intCast(geom.old_keep);
             const dst_hi: c_int = @intCast(geom.old_keep + write_n);
-            var nkv_fin = mlx.mlx_array_new();
-            errdefer cmm.freeArr(&nkv_fin);
-            try mlx.check(mlx.mlx_slice_update(&nkv_fin, nkv, kv_in.*, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-            cmm.freeArr(&nkv);
+            if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+                if (mlx.hasSliceUpdateInplace()) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(nkv, kv_in.*, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                    out.kv_buf = nkv;
+                    nkv = .{ .ctx = null };
+                } else {
+                    var nkv_fin = mlx.mlx_array_new();
+                    errdefer cmm.freeArr(&nkv_fin);
+                    try mlx.check(mlx.mlx_slice_update(&nkv_fin, nkv, kv_in.*, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                    cmm.freeArr(&nkv);
 
-            out.kv_buf = nkv_fin;
-            nkv_fin = .{ .ctx = null };
+                    out.kv_buf = nkv_fin;
+                    nkv_fin = .{ .ctx = null };
+                }
+            } else {
+                var nkv_fin = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&nkv_fin);
+                try mlx.check(mlx.mlx_slice_update(&nkv_fin, nkv, kv_in.*, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                cmm.freeArr(&nkv);
+
+                out.kv_buf = nkv_fin;
+                nkv_fin = .{ .ctx = null };
+            }
         } else {
             const write_start: usize = (self.head + self.ctx_len) % self.cap;
             out.kv_buf = try ringWrite(lkv.kv_buf, kv_in.*, write_start, write_n, self.cap, kv_h, hd, s);
@@ -2413,33 +2442,38 @@ pub const Dflash2State = struct {
             }
             if (inp_ok) {
                 // One-time materialization if kv_buf/k_buf/v_buf came lazily from prefill/appendContext.
-                // Once evaluated on the first overlap round, `avail == true` on every subsequent round (0 host syncs).
-                const eval_vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(eval_vec);
-                var need_eval = false;
-                for (self.layers) |*lkv_ev| {
-                    var avail_kv = false;
-                    if (mlx._mlx_array_is_available(&avail_kv, lkv_ev.kv_buf) != 0 or !avail_kv) {
-                        _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.kv_buf);
-                        need_eval = true;
-                    }
-                    if (lkv_ev.k_buf.ctx != null) {
-                        var avail_k = false;
-                        if (mlx._mlx_array_is_available(&avail_k, lkv_ev.k_buf) != 0 or !avail_k) {
-                            _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.k_buf);
+                // Under ZERO_MLX=1, arrays already own materialized MTLBuffers with valid strides on creation;
+                // calling `_mlx_array_is_available` checks `isEpochCompleted`, which would trigger a full
+                // synchronous CPU-GPU wait mid-`draft_overlap.dispatch` whenever the prior round's ring write
+                // is still in flight on the serial queue.
+                if (!kit.zeroMlxEnabled()) {
+                    const eval_vec = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(eval_vec);
+                    var need_eval = false;
+                    for (self.layers) |*lkv_ev| {
+                        var avail_kv = false;
+                        if (mlx._mlx_array_is_available(&avail_kv, lkv_ev.kv_buf) != 0 or !avail_kv) {
+                            _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.kv_buf);
                             need_eval = true;
                         }
-                    }
-                    if (lkv_ev.v_buf.ctx != null) {
-                        var avail_v = false;
-                        if (mlx._mlx_array_is_available(&avail_v, lkv_ev.v_buf) != 0 or !avail_v) {
-                            _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.v_buf);
-                            need_eval = true;
+                        if (lkv_ev.k_buf.ctx != null) {
+                            var avail_k = false;
+                            if (mlx._mlx_array_is_available(&avail_k, lkv_ev.k_buf) != 0 or !avail_k) {
+                                _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.k_buf);
+                                need_eval = true;
+                            }
+                        }
+                        if (lkv_ev.v_buf.ctx != null) {
+                            var avail_v = false;
+                            if (mlx._mlx_array_is_available(&avail_v, lkv_ev.v_buf) != 0 or !avail_v) {
+                                _ = mlx.mlx_vector_array_append_value(eval_vec, lkv_ev.v_buf);
+                                need_eval = true;
+                            }
                         }
                     }
-                }
-                if (need_eval) {
-                    try mlx.check(mlx.mlx_eval(eval_vec));
+                    if (need_eval) {
+                        try mlx.check(mlx.mlx_eval(eval_vec));
+                    }
                 }
 
                 // Verify strict row-major contiguity on every backing `kv_buf` so MLX passes the
@@ -3767,7 +3801,7 @@ pub const Dflash2State = struct {
                 );
                 _ = mlx.mlx_array_free(x);
                 x = h_next;
-                if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{x}, &lp_t);
+            if (do_lp) prof_l0.?.fm_ns += df2Mark(&[_]Array{x}, &lp_t);
             }
         }
 
@@ -4473,6 +4507,7 @@ pub const Dflash2State = struct {
             q2_draft_head,
             suppress_mask,
             eff_drafts,
+            false,
         );
     }
 
@@ -4494,6 +4529,7 @@ pub const Dflash2State = struct {
         q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
         suppress_mask: ?Array,
         eff_drafts: usize,
+        capture_only: bool,
     ) !?DraftCandidates {
         if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return null;
         const s = w.s;
@@ -4649,7 +4685,7 @@ pub const Dflash2State = struct {
         const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), dflash2Fingerprint(w));
         const cached: precompiled_graph.Dflash2CachedEntry = switch (df2_cache.lookup(key)) {
             .unsupported, .cache_full => return null,
-            .hit => |entry| entry,
+            .hit => |entry| if (capture_only) return null else entry,
             .miss => blk_compile: {
                 precompiled_graph.ensureInputsScheduled(inputs[0..n_in]);
                 var bctx: SoloDf2PgBuildCtx = .{
@@ -4679,10 +4715,16 @@ pub const Dflash2State = struct {
                     s,
                     early_kick_ops,
                 ) catch |err| {
-                    df2_cache.markUnsupported(key);
-                    if (!g_df2_pg_solo_fallback_logged.swap(true, .monotonic)) {
-                        log.info("[qwen4_hint8] PrecompiledGraph DFlash2 solo fallback to eager (Q={d}, splits={d}): {s}\n", .{
-                            q_len, splits, @errorName(err),
+                    if (!capture_only) {
+                        df2_cache.markUnsupported(key);
+                        if (!g_df2_pg_solo_fallback_logged.swap(true, .monotonic)) {
+                            log.info("[qwen4_hint8] PrecompiledGraph DFlash2 solo fallback to eager (Q={d}, splits={d}): {s}\n", .{
+                                q_len, splits, @errorName(err),
+                            });
+                        }
+                    } else if (precompiled_graph.logEnabled()) {
+                        log.info("[qwen4_hint8] DFlash2 solo prewarm skipped (Q={d}, splits={d}, ring_dep={}): {s}\n", .{
+                            q_len, splits, has_ring_dep, @errorName(err),
                         });
                     }
                     return null;
@@ -4697,6 +4739,7 @@ pub const Dflash2State = struct {
                     if (err == error.PrecompiledGraphCacheFull) return null;
                     return err;
                 };
+                if (capture_only) return null;
                 break :blk_compile put_entry;
             },
         };
@@ -4880,6 +4923,7 @@ pub const Dflash2State = struct {
             q2_draft_head,
             suppress_mask,
             eff_drafts,
+            false,
         );
     }
 
@@ -8650,6 +8694,15 @@ fn ringWrite(kv_buf: Array, kv_in: Array, write_start: usize, write_n: usize, ca
     if (write_start + write_n <= cap) {
         const dst_lo: c_int = @intCast(write_start);
         const dst_hi: c_int = @intCast(write_start + write_n);
+        if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+            if (mlx.hasSliceUpdateInplace()) {
+                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_in, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
+                var nkv_in = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&nkv_in);
+                try mlx.check(mlx.mlx_array_set(&nkv_in, kv_buf));
+                return nkv_in;
+            }
+        }
         var nkv = mlx.mlx_array_new();
         errdefer cmm.freeArr(&nkv);
         try mlx.check(mlx.mlx_slice_update(&nkv, kv_buf, kv_in, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
@@ -8668,6 +8721,16 @@ fn ringWrite(kv_buf: Array, kv_in: Array, write_start: usize, write_n: usize, ca
         var kv_p2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(kv_p2);
         try mlx.check(mlx.mlx_slice(&kv_p2, kv_in, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 2, kv_h, wn_c, hd }, 4, &st4, 4, s));
+        if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+            if (mlx.hasSliceUpdateInplace()) {
+                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
+                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, sec_c, hd }, 4, &st4, 4, s));
+                var nkv_in = mlx.mlx_array_new();
+                errdefer cmm.freeArr(&nkv_in);
+                try mlx.check(mlx.mlx_array_set(&nkv_in, kv_buf));
+                return nkv_in;
+            }
+        }
         var nkv1 = mlx.mlx_array_new();
         errdefer cmm.freeArr(&nkv1);
         try mlx.check(mlx.mlx_slice_update(&nkv1, kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
@@ -10058,7 +10121,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\const int pool_row = max(0, meta[bi * 6 + 5]);
         \\const device bfloat* kv_lane = pool_kv + size_t(pool_row) * size_t(2 * HKV) * size_t(cap) * size_t(D);
         \\const int head = kvh * G + sg;
-        \\device bfloat* q_head = (device bfloat*)q + (size_t(bi) * HQ + size_t(head)) * size_t(Q_LEN) * D;
+        \\const device bfloat* q_head = q + (size_t(bi) * HQ + size_t(head)) * size_t(Q_LEN) * D;
         \\const device bfloat* k_ring = kv_lane + size_t(kvh) * cap * D;
         \\const device bfloat* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
         \\const device bfloat* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
@@ -10102,7 +10165,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\  default: kv_lane = kv0; break;
         \\}
         \\const int head = kvh * G + sg;
-        \\device bfloat* q_head = (device bfloat*)q + (size_t(bi) * HQ + size_t(head)) * size_t(Q_LEN) * D;
+        \\const device bfloat* q_head = q + (size_t(bi) * HQ + size_t(head)) * size_t(Q_LEN) * D;
         \\const device bfloat* k_ring = kv_lane + size_t(kvh) * cap * D;
         \\const device bfloat* v_ring = kv_lane + (size_t(HKV) + size_t(kvh)) * cap * D;
         \\const device bfloat* k_own = kb + (size_t(bi) * HKV + size_t(kvh)) * Q_LEN * D;
@@ -10125,7 +10188,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\const int kps = meta[3];
         \\const int window = meta[4];
         \\const int head = kvh * G + sg;
-        \\device bfloat* q_head = (device bfloat*)q + size_t(head) * size_t(Q_LEN) * D;
+        \\const device bfloat* q_head = q + size_t(head) * size_t(Q_LEN) * D;
         \\const device bfloat* k_ring = k_ctx + size_t(kvh) * cap * D;
         \\const device bfloat* v_ring = v_ctx + size_t(kvh) * cap * D;
         \\const device bfloat* k_own = kb + size_t(kvh) * Q_LEN * D;
@@ -10145,7 +10208,7 @@ fn dflashAttnNaxPartSource(comptime single_pass: bool, comptime mode: AttnSource
         \\threadgroup float* Ss_sg = Ss + size_t(sg) * (MAX_Q * BK);
         \\threadgroup bfloat* Ps_sg = Ps + size_t(sg) * (MAX_Q * BK);
         \\tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ(
-        \\    q_head,
+        \\    (device bfloat*)q_head,
         \\    dextents<int32_t, 2>(D, Q_LEN),
         \\    array<int32_t, 2>({1, D}));
         \\tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tK(
@@ -15050,6 +15113,143 @@ fn makePrewarmZeros(shape: []const c_int, dt: mlx.mlx_dtype, s: Stream) !Array {
     return out;
 }
 
+/// Under `ZERO_MLX=1`, pre-capture DFlash2 long-context (`cap = capLimit()`, e.g. `2080`, `splits = 43`,
+/// `Q = 8`, `eff_drafts = 7`) Solo Draft `NativeGraph`s into `Dflash2GraphCache` for both
+/// `has_ring_dep in { false, true }` and `has_sm in { false, true }`, so live decode rounds incur
+/// zero cold draft `NativeGraph` capture spikes.
+pub fn prewarmSoloDraftGraphs(
+    w: *const Dflash2Weights,
+    embed_w: Array,
+    lm_head: *const LinearWeight,
+    q2_draft_head: ?*const tnx.hint8_decode.Q2G64Weight,
+    s: Stream,
+) !usize {
+    if (!kit.zeroMlxEnabled()) return 0;
+    if (!precompiled_graph.isDflash2Enabled() or !precompiled_graph.isAvailableFor(.df2)) return 0;
+    const ws = w.s;
+    if (!mlx.streamIsGpu(ws) or w.selector == null or noSelectorEnabled()) return 0;
+    const cfg = &w.config;
+    const n_layers = w.layers.len;
+    if (n_layers == 0 or n_layers > Dflash2GroupKvPool.max_pool_layers) return 0;
+    if (cfg.sliding_window == 0 or cfg.num_key_value_heads == 0 or cfg.head_dim == 0 or cfg.vocab_size == 0) return 0;
+
+    const base_drafts = maxDraftTokens(cfg.draftCount());
+    const tw_base = treeWidth();
+    const eff_drafts: usize = if (tw_base > 1) @min(base_drafts, tw_base -| 1) else base_drafts;
+    if (eff_drafts == 0) return 0;
+    const is_causal = causalEnabled(cfg.is_causal);
+    const q_len: u32 = if (is_causal) @intCast(1 + eff_drafts) else cfg.block_size;
+    if (q_len == 0 or q_len > max_block_size) return 0;
+    if (!fusedAttnSupportedForQ(w, q_len, ws) or !fusedQkvRopeEnabled() or cfg.head_dim % 2 != 0) return 0;
+
+    const t0_ns = precompiled_graph.monoNs();
+    const df2_cache = try precompiled_graph.getOrCreateDflash2Cache(@intFromPtr(w), Dflash2State.dflash2Fingerprint(w));
+    const count_before = df2_cache.entryCount();
+
+    var tmp_state = try Dflash2State.init(std.heap.c_allocator, w);
+    defer tmp_state.deinit();
+
+    const cap = tmp_state.capLimit();
+    if (cap == 0 or cap > std.math.maxInt(u32)) return 0;
+    const kv_h_c: c_int = @intCast(cfg.num_key_value_heads);
+    const hd_c: c_int = @intCast(cfg.head_dim);
+    const cap_c: c_int = @intCast(cap);
+    const kv_dt = mlx.mlx_array_dtype(w.hidden_norm);
+
+    tmp_state.cap = cap;
+    tmp_state.ctx_len = tmp_state.sliding_window;
+    tmp_state.head = 0;
+    tmp_state.base_pos = 0;
+    for (0..n_layers) |li| {
+        tmp_state.layers[li].kv_buf = try makePrewarmZeros(&[_]c_int{ 2, kv_h_c, cap_c, hd_c }, kv_dt, ws);
+    }
+
+    const skip: usize = if (tmp_state.ctx_len >= tmp_state.sliding_window) 1 else 0;
+    const eff_ctx_len: usize = tmp_state.ctx_len - skip;
+    if (eff_ctx_len == 0) return 0;
+    const ctx_start: usize = (tmp_state.head + skip) % cap;
+
+    var blk_ids: [max_block_size]i32 = @splat(0);
+    blk_ids[0] = 0;
+    const q_len_u: usize = @intCast(q_len);
+    for (1..q_len_u) |bi| blk_ids[bi] = @intCast(cfg.mask_token_id);
+    const ids_arr = mlx.mlx_array_new_data(blk_ids[0..q_len_u].ptr, &[_]c_int{@intCast(q_len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(ids_arr);
+
+    const aid_i32: i32 = 0;
+    const anchor_id_arr = mlx.mlx_array_new_data(&aid_i32, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(anchor_id_arr);
+
+    const pos_i32: i32 = @intCast(tmp_state.sliding_window);
+    const pos_arr = mlx.mlx_array_new_data(&pos_i32, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(pos_arr);
+
+    const hoisted_attn = computeAttnSplitsAndMeta(
+        ctx_start,
+        eff_ctx_len,
+        cap_c,
+        @intCast(q_len),
+        kv_h_c,
+        cfg.sliding_window,
+        attnSplitsCfg(),
+    );
+    defer if (hoisted_attn.meta_arr.ctx != null) {
+        _ = mlx.mlx_array_free(hoisted_attn.meta_arr);
+    };
+
+    const sm_arr = try makePrewarmZeros(&[_]c_int{@intCast(cfg.vocab_size)}, .bool_, ws);
+    defer _ = mlx.mlx_array_free(sm_arr);
+
+    // Ensure any queued lazy replay finishes before defer frees temporary inputs & `tmp_state`.
+    defer {
+        _ = mlx.mlx_synchronize(ws);
+        if (s.ctx != ws.ctx) _ = mlx.mlx_synchronize(s);
+    }
+
+    const ring_dep_zero: i32 = 0;
+    const prewarm_ring_dep = df2InplaceRingWriteEnabled();
+    for ([_]bool{ false, true }) |with_ring_dep| {
+        if (with_ring_dep and !prewarm_ring_dep) continue;
+        if (with_ring_dep) {
+            for (0..n_layers) |li| {
+                cmm.freeArr(&tmp_state.layers[li].ring_dep);
+                tmp_state.layers[li].ring_dep = mlx.mlx_array_new_data(&ring_dep_zero, &[_]c_int{1}, 1, .int32);
+            }
+        }
+        for ([_]?Array{ null, sm_arr }) |sm_case| {
+            _ = try tmp_state.trySoloCandidatesPrecompiledWithPrefix(
+                w,
+                ids_arr,
+                anchor_id_arr,
+                pos_arr,
+                hoisted_attn.meta_arr,
+                hoisted_attn.splits,
+                q_len,
+                1,
+                0,
+                0,
+                eff_ctx_len,
+                embed_w,
+                lm_head,
+                q2_draft_head,
+                sm_case,
+                eff_drafts,
+                true,
+            );
+        }
+    }
+
+    const count_after = df2_cache.entryCount();
+    const compiled = count_after -| count_before;
+    const elapsed_ms = @as(f64, @floatFromInt(precompiled_graph.monoNs() -| t0_ns)) / 1e6;
+    if (compiled > 0) {
+        log.info("[qwen4_hint8] prewarmed DFlash2 solo draft NativeGraphs (cap={d}, splits={d}, Q={d}, eff_drafts={d}, compiled={d}, {d:.1} ms)\n", .{
+            cap, hoisted_attn.splits, q_len, eff_drafts, compiled, elapsed_ms,
+        });
+    }
+    return compiled;
+}
+
 fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelector, s: Stream) !void {
     if (!mlx.streamIsGpu(s)) return;
     const base_drafts = maxDraftTokens(cfg.draftCount());
@@ -15103,7 +15303,9 @@ fn prewarmDflash2Psos(cfg: *const Dflash2Config, sel_opt: ?*const CandidateSelec
             try mlx.check(mlx.mlx_array_eval(dep_out_pw));
         }
     }
-    _ = mlx.mlx_clear_cache();
+    if (!kit.zeroMlxEnabled()) {
+        _ = mlx.mlx_clear_cache();
+    }
 }
 
 fn prewarmDflash2PsosForWidth(
@@ -15122,12 +15324,12 @@ fn prewarmDflash2PsosForWidth(
     const inter: c_int = @intCast(cfg.intermediate_size);
     const dt: mlx.mlx_dtype = .bfloat16;
 
-    var free_list: [64]Array = @splat(.{ .ctx = null });
+    var free_list: [96]Array = @splat(.{ .ctx = null });
     var free_n: usize = 0;
     defer for (free_list[0..free_n]) |arr| {
         if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
     };
-    var eval_list: [32]Array = @splat(.{ .ctx = null });
+    var eval_list: [64]Array = @splat(.{ .ctx = null });
     var eval_n: usize = 0;
 
     if ((fusedConvEnabled() or fusedConvNormEnabled()) and cfg.conv_kernel_size > 0) {
@@ -15264,6 +15466,32 @@ fn prewarmDflash2PsosForWidth(
                 free_n += 1;
                 eval_list[eval_n] = a_dep_sp;
                 eval_n += 1;
+            }
+        }
+        if (kit.zeroMlxEnabled() and (use_nax_pw or (fusedAttnEnabled() and q_len <= 8))) {
+            const full_ctx: c_int = @intCast(if (cfg.sliding_window > 1) cfg.sliding_window - 1 else 1);
+            const full_sk = computeSplitsAndKps(full_ctx + q_len, hkv, attnSplitsCfg());
+            if (full_sk.splits > 2) {
+                const meta_full_vals = [_]i32{ 0, 32, 64, full_sk.kps, @intCast(cfg.sliding_window) };
+                const meta_full_pw = mlx.mlx_array_new_data(&meta_full_vals, &[_]c_int{5}, 1, .int32);
+                free_list[free_n] = meta_full_pw;
+                free_n += 1;
+                const a_full = try dflashAttnWithMetaSplitsDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, meta_full_pw, full_sk.splits, attn_mask_mode, use_nax_pw, null, s);
+                free_list[free_n] = a_full;
+                free_n += 1;
+                eval_list[eval_n] = a_full;
+                eval_n += 1;
+                if (df2InplaceRingWriteEnabled()) {
+                    const dep_zero_f: i32 = 0;
+                    const dep_full_pw = mlx.mlx_array_new_data(&dep_zero_f, &[_]c_int{1}, 1, .int32);
+                    free_list[free_n] = dep_full_pw;
+                    free_n += 1;
+                    const a_full_dep = try dflashAttnWithMetaSplitsDepMode(q_pw, kb_pw, kb_pw, kc_pw, kc_pw, meta_full_pw, full_sk.splits, attn_mask_mode, use_nax_pw, dep_full_pw, s);
+                    free_list[free_n] = a_full_dep;
+                    free_n += 1;
+                    eval_list[eval_n] = a_full_dep;
+                    eval_n += 1;
+                }
             }
         }
     }

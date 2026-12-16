@@ -373,6 +373,14 @@ pub const QsaSlotLayer = struct {
             _ = mlx.mlx_array_free(pq[0]);
             _ = mlx.mlx_array_free(pq[1]);
         }
+        if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+            if (mlx.hasSliceUpdateInplace()) {
+                try mlx.check(mlx.mlx_slice_update_inplace(self.pooled_q_buf, pq[0], &[_]c_int{ 0, lo, 0 }, 3, &[_]c_int{ 1, hi, idx_hd }, 3, &st3, 3, s));
+                try mlx.check(mlx.mlx_slice_update_inplace(self.pooled_s_buf, pq[1], &[_]c_int{lo}, 1, &[_]c_int{hi}, 1, &st1, 1, s));
+                self.pooled_q_len = hi;
+                return;
+            }
+        }
         var qupd = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(qupd);
         var supd = mlx.mlx_array_new();
@@ -533,11 +541,23 @@ pub const QsaSlotLayer = struct {
         {
             // Scoped so `upd`'s errdefer ends once ownership moves into `self.pooled_buf`
             // (later fallible calls must not free the handle `self` now owns).
-            var upd = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(upd);
-            try mlx.check(mlx.mlx_slice_update(&upd, self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
-            _ = mlx.mlx_array_free(self.pooled_buf);
-            self.pooled_buf = upd;
+            if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+                if (mlx.hasSliceUpdateInplace()) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                } else {
+                    var upd = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(upd);
+                    try mlx.check(mlx.mlx_slice_update(&upd, self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                    _ = mlx.mlx_array_free(self.pooled_buf);
+                    self.pooled_buf = upd;
+                }
+            } else {
+                var upd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(upd);
+                try mlx.check(mlx.mlx_slice_update(&upd, self.pooled_buf, new_pooled, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ batch, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                _ = mlx.mlx_array_free(self.pooled_buf);
+                self.pooled_buf = upd;
+            }
         }
         if (cache_q and self.pooled_q_buf.ctx != null and self.pooled_s_buf.ctx != null and pre_q_opt != null and pre_s_opt != null) {
             // A wide pass's fused INT8 rows: bring the cache up to the rows before them, then write them.
@@ -552,16 +572,34 @@ pub const QsaSlotLayer = struct {
                 try mlx.check(mlx.mlx_reshape(&s_reshaped, ps_in, &[_]c_int{add}, 1, s));
                 break :blk_ps s_reshaped;
             };
-            var qupd = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(qupd);
-            var supd = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(supd);
-            try mlx.check(mlx.mlx_slice_update(&qupd, self.pooled_q_buf, q_add, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ 1, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
-            try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
-            _ = mlx.mlx_array_free(self.pooled_q_buf);
-            self.pooled_q_buf = qupd;
-            _ = mlx.mlx_array_free(self.pooled_s_buf);
-            self.pooled_s_buf = supd;
+            if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
+                if (mlx.hasSliceUpdateInplace()) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(self.pooled_q_buf, q_add, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ 1, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice_update_inplace(self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
+                } else {
+                    var qupd = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(qupd);
+                    var supd = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(supd);
+                    try mlx.check(mlx.mlx_slice_update(&qupd, self.pooled_q_buf, q_add, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ 1, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                    try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
+                    _ = mlx.mlx_array_free(self.pooled_q_buf);
+                    self.pooled_q_buf = qupd;
+                    _ = mlx.mlx_array_free(self.pooled_s_buf);
+                    self.pooled_s_buf = supd;
+                }
+            } else {
+                var qupd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(qupd);
+                var supd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(supd);
+                try mlx.check(mlx.mlx_slice_update(&qupd, self.pooled_q_buf, q_add, &[_]c_int{ 0, self.pooled_len, 0 }, 3, &[_]c_int{ 1, self.pooled_len + add, idx_hd }, 3, &st3, 3, s));
+                try mlx.check(mlx.mlx_slice_update(&supd, self.pooled_s_buf, s_add, &[_]c_int{self.pooled_len}, 1, &[_]c_int{self.pooled_len + add}, 1, &st1, 1, s));
+                _ = mlx.mlx_array_free(self.pooled_q_buf);
+                self.pooled_q_buf = qupd;
+                _ = mlx.mlx_array_free(self.pooled_s_buf);
+                self.pooled_s_buf = supd;
+            }
             self.pooled_q_len = self.pooled_len + add;
         }
         self.pooled_len += add;
@@ -3111,7 +3149,8 @@ fn forwardCoreFromProjSlice(
             @divExact(h_count, kv_h) <= 16 and mlx.mlx_array_dtype(q_proj) == .bfloat16 and
             mlx.mlx_array_dtype(k_proj) == .bfloat16 and mlx.mlx_array_dtype(v_proj) == .bfloat16;
         const proj_dt = mlx.mlx_array_dtype(q_proj);
-        const use_dense_i8_preq = qsa_blocks.ctx == null and seq_len >= 4096 and offset >= 0 and
+        const k27_min_seq: c_int = 4096;
+        const use_dense_i8_preq = qsa_blocks.ctx == null and seq_len >= k27_min_seq and offset >= 0 and
             tnx.nax() and (proj_dt == .bfloat16 or proj_dt == .float16) and
             mlx.mlx_array_dtype(k_proj) == proj_dt and mlx.mlx_array_dtype(v_proj) == proj_dt and
             kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and
@@ -3333,7 +3372,8 @@ fn forwardCoreFromProjSlice(
     } else if (is_prefill) {
         qsa.kv_preq.deinit();
         if (seq_len >= 64) {
-            const dense_i8_opt = if (seq_len >= 4096 and batch == 1 and hd == 256 and kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and attnDenseInt8Gqa8Enabled())
+            const k27_min_seq: c_int = 4096;
+            const dense_i8_opt = if (seq_len >= k27_min_seq and batch == 1 and hd == 256 and kv_h > 0 and @rem(h_count, kv_h) == 0 and @divExact(h_count, kv_h) == 8 and attnDenseInt8Gqa8Enabled())
                 (if (prequant_q)
                     try tnx.qsa.denseCausalSdpaPrefillI8Prequant(q_q, q_s, full_k, full_v, offset, attn_scale, s)
                 else
