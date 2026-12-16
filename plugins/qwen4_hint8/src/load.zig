@@ -145,6 +145,10 @@ const Reader = struct {
     }
 
     fn loadLinear(self: *Reader, base: []const u8, scale_mul: ?f32) !LinearWeight {
+        return self.loadLinearWithLayout(base, scale_mul, true);
+    }
+
+    fn loadLinearWithLayout(self: *Reader, base: []const u8, scale_mul: ?f32, allow_col_major: bool) !LinearWeight {
         var nb: [320]u8 = undefined;
         const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
         const w = try self.need(w_name);
@@ -203,13 +207,14 @@ const Reader = struct {
             _ = mlx.mlx_array_free(w_use);
             w_use = scaled_bf;
         }
-        var wt = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
         var wt_c = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(wt_c);
-        try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, self.s));
-        _ = mlx.mlx_array_free(wt);
+        {
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
+            try mlx.check(mlx.mlx_contiguous(&wt_c, wt, allow_col_major, self.s));
+        }
         try self.track(wt_c);
         self.bf16_linears += 1;
         return .{ .bf16 = wt_c };
@@ -305,8 +310,11 @@ const Reader = struct {
         errdefer if (!out_owned) down.deinit();
         var up = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}), null);
         errdefer if (!out_owned) up.deinit();
+        // `block_inject_weight` (`[hc*hidden, hc]`) is consumed exclusively by TurboNAX HC custom
+        // Metal kernels (`ensure_row_contiguous = true`); materialize row-major ONCE at model load
+        // instead of re-transposing via 80x `qs_copy_strided_2d_u16` on every forward pass (0-ULP exact).
         const inject: ?LinearWeight = if (with_inject)
-            try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc)
+            try self.loadLinearWithLayout(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc, false)
         else
             null;
         var out = hc.HcWeights{ .norm_w = norm_w, .down = down, .up = up, .inject = inject };
