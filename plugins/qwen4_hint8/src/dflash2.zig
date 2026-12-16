@@ -11346,26 +11346,42 @@ pub const Dflash2GroupKvPool = struct {
         const st5 = [_]c_int{ 1, 1, 1, 1, 1 };
         var new_kvs: [max_pool_layers]Array = @splat(.{ .ctx = null });
         errdefer for (0..n_layers) |li| cmm.freeArr(&new_kvs[li]);
+        const use_inplace_grow = (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) and mlx.hasSliceUpdateInplace();
         for (0..n_layers) |li| {
             var z = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(z);
             try mlx.check(mlx.mlx_zeros(&z, &shape5, 5, dt, s));
-            var upd = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(upd);
-            try mlx.check(mlx.mlx_slice_update(
-                &upd,
-                z,
-                self.kv[li],
-                &[_]c_int{ 0, 0, 0, 0, 0 },
-                5,
-                &[_]c_int{ @intCast(old_cap), 2, hkv, @intCast(ring_cap), hd },
-                5,
-                &st5,
-                5,
-                s,
-            ));
-            _ = mlx.mlx_array_free(z);
-            new_kvs[li] = upd;
+            if (use_inplace_grow) {
+                try mlx.check(mlx.mlx_slice_update_inplace(
+                    z,
+                    self.kv[li],
+                    &[_]c_int{ 0, 0, 0, 0, 0 },
+                    5,
+                    &[_]c_int{ @intCast(old_cap), 2, hkv, @intCast(ring_cap), hd },
+                    5,
+                    &st5,
+                    5,
+                    s,
+                ));
+                new_kvs[li] = z;
+            } else {
+                var upd = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(upd);
+                try mlx.check(mlx.mlx_slice_update(
+                    &upd,
+                    z,
+                    self.kv[li],
+                    &[_]c_int{ 0, 0, 0, 0, 0 },
+                    5,
+                    &[_]c_int{ @intCast(old_cap), 2, hkv, @intCast(ring_cap), hd },
+                    5,
+                    &st5,
+                    5,
+                    s,
+                ));
+                _ = mlx.mlx_array_free(z);
+                new_kvs[li] = upd;
+            }
         }
         const ev = mlx.mlx_vector_array_new_data(&new_kvs, n_layers);
         defer _ = mlx.mlx_vector_array_free(ev);

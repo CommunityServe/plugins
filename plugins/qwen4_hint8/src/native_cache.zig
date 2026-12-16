@@ -26,13 +26,17 @@ pub const state_slot_count: usize = blk: {
 
 /// Minimum pre-allocated KV token capacity per full-attention layer.
 pub const min_kv_cap: u64 = 256;
-/// Above 64K tokens, grow linearly in 64K-token steps so 1M context never overshoots to 2M.
-pub const linear_growth_threshold: u64 = 65_536;
-pub const linear_growth_step: u64 = 65_536;
+/// Above 256K tokens, grow linearly in 256K-token steps (4× fewer copies to 1M vs 64K steps,
+/// and exact `1_048_576` still fits cleanly with zero overshoot).
+pub const linear_growth_threshold: u64 = 262_144;
+pub const linear_growth_step: u64 = 262_144;
+/// Decode headroom tokens reserved when growing at or above 64K so exact power-of-2 / 256K
+/// prompts (e.g. 64K, 256K, 512K) never stall Decode Token #1 with a multi-GiB KV reallocation.
+pub const long_ctx_decode_headroom: u64 = 4096;
 
 /// Compute next KV axis-2 capacity for a requested length `need`.
-/// - Geometric power-of-2 doubling from `256` up to `65_536`.
-/// - Linear `65_536`-token increments above `65_536` (so `1_048_576` fits cleanly with zero overshoot).
+/// - Geometric power-of-2 doubling from `256` up to `262_144`.
+/// - Linear `262_144`-token increments above `262_144` (so `1_048_576` fits cleanly with zero overshoot).
 pub fn nextCapacity(cur_cap: u64, need: u64) u64 {
     if (need <= cur_cap) return cur_cap;
     if (need <= linear_growth_threshold) {
@@ -273,23 +277,42 @@ fn ensureCapacity(
             lay.cap = 0;
         }
     }
-    if (lay.k_buf.ctx != null and need <= lay.cap) return;
+    // Reserve decode headroom at/above 64K (capped at 1M when `need <= 1M` so exact 1M stays
+    // in the 1 GiB pooled slab class) so exact 64K/128K/256K/512K prompts grow during prefill
+    // instead of stalling Decode Token #1 with a multi-GiB KV copy.
+    const eff_need: u64 = if (cap_limit == 0 and need >= 65_536 and need <= 1_048_576)
+        @min(@as(u64, 1_048_576), need + long_ctx_decode_headroom)
+    else
+        need;
+    if (lay.k_buf.ctx != null and eff_need <= lay.cap) return;
 
-    var new_cap = nextCapacity(lay.cap, need);
+    var new_cap = nextCapacity(lay.cap, eff_need);
     if (cap_limit > 0 and new_cap > cap_limit and cap_limit >= need) {
         new_cap = cap_limit;
     }
     const cap_c = std.math.cast(c_int, new_cap) orelse return error.KvCapacityOverflow;
 
+    // `buildView` strictly slices `[0..lay.stored]` and `appendDense`/`appendRingInto` overwrite
+    // `[lay.stored..new_stored]` before advancing `stored`, so uninitialized `mlx_empty` avoids
+    // redundant multi-GiB GPU zero-fills on long-context KV growth (falls back to `mlx_zeros`
+    // when running on Stock MLX).
     const k_shape = [_]c_int{ 1, kv_h, cap_c, k_hd };
     var new_k = mlx.mlx_array_new();
     errdefer cmm.freeArr(&new_k);
-    try mlx.check(mlx.mlx_zeros(&new_k, &k_shape, 4, k_dt, s));
+    if (comptime @hasDecl(mlx, "mlx_empty")) {
+        try mlx.check(mlx.mlx_empty(&new_k, &k_shape, 4, k_dt, s));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&new_k, &k_shape, 4, k_dt, s));
+    }
 
     const v_shape = [_]c_int{ 1, kv_h, cap_c, v_hd };
     var new_v = mlx.mlx_array_new();
     errdefer cmm.freeArr(&new_v);
-    try mlx.check(mlx.mlx_zeros(&new_v, &v_shape, 4, v_dt, s));
+    if (comptime @hasDecl(mlx, "mlx_empty")) {
+        try mlx.check(mlx.mlx_empty(&new_v, &v_shape, 4, v_dt, s));
+    } else {
+        try mlx.check(mlx.mlx_zeros(&new_v, &v_shape, 4, v_dt, s));
+    }
 
     if (lay.stored > 0 and lay.k_buf.ctx != null and lay.v_buf.ctx != null) {
         const stored_c = std.math.cast(c_int, lay.stored) orelse return error.KvCapacityOverflow;
@@ -947,7 +970,7 @@ fn opSetStateRows(
 
 // ── MLX-free unit tests ─────────────────────────────────────────────────────
 
-test "native_cache: nextCapacity geometric doubling up to 64K and linear 64K steps to 1M" {
+test "native_cache: nextCapacity geometric doubling up to 256K and linear 256K steps to 1M" {
     try std.testing.expectEqual(@as(u64, 0), nextCapacity(0, 0));
     try std.testing.expectEqual(@as(u64, 256), nextCapacity(0, 1));
     try std.testing.expectEqual(@as(u64, 256), nextCapacity(0, 256));
@@ -956,8 +979,11 @@ test "native_cache: nextCapacity geometric doubling up to 64K and linear 64K ste
     try std.testing.expectEqual(@as(u64, 32_768), nextCapacity(16_384, 16_385));
     try std.testing.expectEqual(@as(u64, 65_536), nextCapacity(0, 65_536));
     try std.testing.expectEqual(@as(u64, 131_072), nextCapacity(65_536, 65_537));
+    try std.testing.expectEqual(@as(u64, 262_144), nextCapacity(131_072, 131_073));
+    try std.testing.expectEqual(@as(u64, 524_288), nextCapacity(262_144, 262_145));
+    try std.testing.expectEqual(@as(u64, 786_432), nextCapacity(524_288, 524_289));
     try std.testing.expectEqual(@as(u64, 1_048_576), nextCapacity(0, 1_048_576));
-    try std.testing.expectEqual(@as(u64, 1_114_112), nextCapacity(1_048_576, 1_048_577));
+    try std.testing.expectEqual(@as(u64, 1_310_720), nextCapacity(1_048_576, 1_048_577));
     try std.testing.expectEqual(@as(u64, 512), nextCapacity(512, 300));
 }
 
