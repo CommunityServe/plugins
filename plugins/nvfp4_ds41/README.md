@@ -26,8 +26,9 @@ runs the tuned runner of mlx-serve pull request 1256 (its levers, NVFP4 and MXFP
 
    The converter checks its result and ends with `check:` lines and `model-mxfp8-scales.safetensors: in place (the
    check passed)`; a check that fails stops it with an error and leaves no `model-mxfp8-scales.safetensors`, so the
-   plugin does not claim that DST. A pack converted by nvfp4_ds41 0.1.0 from DeepSeek's checkpoint is refused at the
-   claim (its `config.json` names no Engram tables): convert it again. The trunk's
+   plugin does not claim that DST. A pack whose Engram tables this build does not read (for example one converted by
+   nvfp4_ds41 0.1.0 from DeepSeek's checkpoint) is refused when the server loads it; the log names the layer and why:
+   convert it again. The trunk's
    fp8 linears gain MXFP8 row scales in a side shard (`model-mxfp8-scales.safetensors`, also the claim's marker), the
    routed experts are read as MLX mxfp4 as stored, and the two fp8 Engram tables keep DeepSeek's bytes and dtypes:
    `config.json` is written (DeepSeek's plus an `omlx_deepseek_v41.engram_tables` entry per table) so the runner reads
@@ -79,11 +80,22 @@ The runner's switches are this plugin's options, `NVFP4_DS41_<NAME>` (mlx-serve'
 `MLX_SERVE_DSV41_<NAME>`; the names never collide). The manifest declares each one, so the app's plugin page lists
 them; a shell variable works the same.
 
-- `NVFP4_DS41_PRECISION`: `lossless` (default) or `lossy`. Lossy adds the LOSSY switches (PF_INT8=4, the f16
+- `NVFP4_DS41_PRECISION`: `lossless` (default) or `lossy`. Lossy adds the LOSSY switches (PF_INT8=5, the f16
   attention core without NAX) and typical acceptance for sampled DSpark rounds (delta 0.3, eps 0.09): the plugin
   names the pair (`NativeDrafter.default_typical`) and the engine applies it where the request, the model's settings
   and the launch set no acceptance of their own; drafts copied from the context keep the exact rule.
 - `NVFP4_DS41_STACK_<PREFILL|ATTENTION|DECODE|SPEC|MEMORY>=0`: one stack's default-on switches take their `=0` path.
+- A pack that stores level 5's HINT8-RF trunk (config.json's `hint8_trunk`, `hint8/trunk.safetensors`; written by the
+  converter mode in `src/hint8_pack.zig`) serves level 5 and its bf16 LM head with no switch set; `NVFP4_DS41_PF_INT8`,
+  `NVFP4_DS41_HEAD8` or `NVFP4_DS41_PRECISION` set chooses instead. That trunk passed the KLD rule (at most 0.0010 more
+  mean KLD than the f32-attention control, at the 95% bound). Its Engram tables are whatever its source pack holds (the
+  converter clones them): from a `--engram-hint4xl` pack, HINT4XL tables, held where they fit. The HINT4XL tables do not
+  pass that KLD rule; they are served as an accepted exception. The load logs one `nvfp4_ds41: composition:` line
+  naming the trunk, head, Engram tables, routed experts and fusions it serves.
+- Pack names: the native layout is the converter's output (fp8 trunk and n-gram tables, MXFP4 experts as shipped);
+  FP8-E4-N4 is the native layout with `--engram-hint4xl` (HINT4XL n-gram tables); HINT8-E4-N4, the pack this plugin
+  ships, is FP8-E4-N4 with the stored HINT8-RF trunk (`src/hint8_pack.zig`): HINT8 trunk, MXFP4 experts, HINT4XL
+  n-gram tables, the bf16 head.
 - Every switch, its class (EXACT, REORDER, TF32, DRAFT-ONLY, REQUANT, LOSSY), default and evidence:
   [src/ds41/LEVERS.md](src/ds41/LEVERS.md), rendered from `src/ds41/levers.zig` (a test holds the two together).
 - `MLX_SERVE_DIAG=dsv41-phase=<dir>` (diag, off by default): GPU time per forward phase, a synchronize at each, per

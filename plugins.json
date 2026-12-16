@@ -151,11 +151,12 @@
       "name": "nvfp4_ds41",
       "title": "DeepSeek 4.1 Flash - NVIDIA NVFP4 and DeepSeek 1214",
       "kind": "model",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "summary": "DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint or DeepSeek's own 1214 release, converted header-only and served with DSpark on M5-class Macs with 512 GiB: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
       "models": [
         "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)",
-        "deepseek_v41 converted from deepseek-ai/DeepSeek-V4.1-Flash-1214 (DeepSeek's own: fp8 trunk, MXFP4 routed experts, fp8 Engram tables read from the drive) by scripts/dsv41_nvfp4_pack.py; DeepSeek's own -1017 has the same format and is untested"
+        "deepseek_v41 converted from deepseek-ai/DeepSeek-V4.1-Flash-1214 (DeepSeek's own: fp8 trunk, MXFP4 routed experts, fp8 Engram tables read from the drive) by scripts/dsv41_nvfp4_pack.py; DeepSeek's own -1017 has the same format and is untested",
+        "deepseek_v41 HINT8-E4-N4: DeepSeek-V4.1-Flash-1214 converted, its n-gram tables as HINT4XL rows (--engram-hint4xl), then its trunk stored as HINT8-RF (src/hint8_pack.zig); served at that composition with no variable set"
       ],
       "requires_mlx_serve": ">=26.12.3",
       "fixture": "none",

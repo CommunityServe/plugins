@@ -132,7 +132,7 @@ pub const rows = [_]Row{
     .{ .name = "ATTN_F16", .stack = .attention, .class = .lossy, .kind = .off, .lossless = .{ .value = "0" }, .lossy = .site, .off = .{ .value = "0" }, .engage = .{ .none = "the core_calls meter counts its calls" }, .class_text = "LOSSY (measured, not gated)", .what = "f16 attention core: under precision=lossy on without NAX, off on NAX; off under lossless", .evidence = "printed float64 measurement, served-route tests" },
     .{ .name = "ENGRAM_LRU_MB", .stack = .loader, .class = .exact, .kind = .setting, .off = null, .engage = .{ .none = "a memory size" }, .class_text = "EXACT", .what = "The Engram LRU's size in MiB", .evidence = "bill test" },
     .{ .name = "ENGRAM_RESIDENT", .stack = .loader, .class = .reorder, .kind = .setting, .off = null, .engage = .{ .none = "a load-time residency choice; the load logs it" }, .class_text = "REORDER", .what = "The Engram tables held in memory at load (auto, wired, 0)", .evidence = "load log" },
-    .{ .name = "PF_INT8", .stack = .prefill, .class = .lossy, .kind = .off, .lossless = .{ .value = "0" }, .lossy = .{ .value = "4" }, .off = .{ .value = "0" }, .engage = .canonical, .class_text = "LOSSY", .what = "A resident wide pass's trunk projections on w8a8's rotated int8 GEMM (3: wq_b, wo_b; 4: also the shared expert and wq_a+wkv)", .evidence = "float64 tests, the real-pack quality test, the 16K continuation KLD tool" },
+    .{ .name = "PF_INT8", .stack = .prefill, .class = .lossy, .kind = .off, .lossless = .{ .value = "0" }, .lossy = .{ .value = "5" }, .off = .{ .value = "0" }, .engage = .canonical, .class_text = "LOSSY", .what = "A resident wide pass's trunk projections on int8 (3: wq_b, wo_b; 4: also the shared expert and wq_a+wkv, both on w8a8's rotated int8 GEMM; 5: level 4's sites on conforming HINT8-RF, TurboNAX)", .evidence = "float64 tests, the real-pack quality test, the 16K continuation KLD tool" },
     .{ .name = "MXFP4_VIEW", .stack = .loader, .class = .reorder, .kind = .off, .off = null, .engage = .{ .line = "deepseek_v41: NVFP4 routed experts served as MXFP4" }, .accepted = false, .class_text = "REORDER", .what = "An NVFP4 bank whose every 32-value span is one power of two served as MXFP4 (the experts_mxfp4 view)", .evidence = "test (value-identical banks only)" },
     .{ .name = "EXACT", .stack = .spec, .class = .reorder, .kind = .off, .off = null, .engage = .{ .none = "an opt-in mode; the load logs it" }, .class_text = "EXACT to plain decode", .what = "Greedy DSpark text equal to plain decode's bytes, one request at a time (1 or solo); decode/plan.zig gives each verify row its plain step's kernels", .evidence = "the real-pack DSV41_VERIFY_EXACT test at the levers.zig defaults: 0 verify rows differ from the plain step at widths 1-6; served EXACT=1 DSpark text equals plain decode text (edcff8fe3ea19d9f); the exact rows tests hold each multi-row plan to its one-row launch" },
     .{ .name = "FLASH_PSUM", .stack = .attention, .class = .reorder, .kind = .off, .off = null, .parent = "FLASH_ATTN", .engage = .canonical, .accepted = false, .class_text = "REORDER", .what = "FLASH_ATTN's row sum over the f16 P the accumulator takes; nearer float64, measured no faster", .evidence = "test (no farther from float64 than FLASH_ATTN)" },
@@ -289,6 +289,16 @@ pub fn int(comptime name: @EnumLiteral(), comptime T: type, default: T) T {
     return env.intValue(T, get(name), default);
 }
 
+/// Whether the environment chooses `name`'s value: its own variable set, `NVFP4_DS41_PRECISION` set (`lossless` too),
+/// or its stack's switch off. A pack's own default for the lever (`pf_int8.levelOf`) yields to any of them.
+pub fn chosen(comptime name: @EnumLiteral()) bool {
+    const r = comptime row(name);
+    if (ownOf(r) != null) return true;
+    if (env.named(prefix ++ "PRECISION")) |v| if (std.mem.trim(u8, std.mem.span(v), " ").len > 0) return true;
+    if (comptime r.off != null) if (bits() & stackBit(r.stack) != 0) return true;
+    return false;
+}
+
 /// The line `name` logs when it serves (the caller adds its details and the newline).
 pub fn line(comptime name: @EnumLiteral()) []const u8 {
     const r = comptime row(name);
@@ -329,9 +339,18 @@ pub fn lossyKey() ?u64 {
 // ── the startup line ──
 
 /// One line a load prints: the precision, the stacks switched off, every lever variable set, and the acceptance.
-pub fn settingsLine(buf: []u8) []const u8 {
+/// What the loaded pack chooses beside the environment: `pf_int8` the level its marker serves (`pf_int8.markerLevel`;
+/// null: the pack chooses none).
+pub const Pack = struct { pf_int8: ?u32 = null };
+
+/// The load's startup line: the precision served, the stacks off and each lever the environment set. A pack whose marker
+/// serves a lossy level with no precision set reads `precision=lossy` and names the marker; the acceptance stays
+/// the environment's.
+pub fn settingsLine(buf: []u8, pack: Pack) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    w.print("[dsv41] settings: precision={t}", .{precision()}) catch {};
+    if (pack.pf_int8 != null and precision() == .lossless) {
+        w.print("[dsv41] settings: precision=lossy (the pack's hint8_trunk marker: PF_INT8={d})", .{pack.pf_int8.?}) catch {};
+    } else w.print("[dsv41] settings: precision={t}", .{precision()}) catch {};
     w.writeAll(" stacks_off=") catch {};
     var n: usize = 0;
     inline for (stacks) |s| if (!stackOn(s)) {
@@ -352,9 +371,9 @@ pub fn settingsLine(buf: []u8) []const u8 {
     return w.buffered();
 }
 
-pub fn logSettings() void {
+pub fn logSettings(pack: Pack) void {
     var buf: [4096]u8 = undefined;
-    log.info("{s}\n", .{settingsLine(&buf)});
+    log.info("{s}\n", .{settingsLine(&buf, pack)});
 }
 
 // ── the rendered docs and the harness check list ──
@@ -656,7 +675,7 @@ test "deepseek_v41 levers: each stack switch turns off its stack's default-on sw
     try testing.expect(onUnlessZero(.FLASH_ATTN));
 }
 
-test "deepseek_v41 levers: precision lossy picks PF_INT8=4 and the site's ATTN_F16, a stack off wins over it, and an unknown precision refuses" {
+test "deepseek_v41 levers: precision lossy picks PF_INT8=5 (HINT8-RF) and the site's ATTN_F16, a stack off wins over it, and an unknown precision refuses" {
     clearControls();
     clearLeverVars();
     defer clearControls();
@@ -665,7 +684,7 @@ test "deepseek_v41 levers: precision lossy picks PF_INT8=4 and the site's ATTN_F
     refresh();
     try testing.expectEqual(Precision.lossy, precision());
     try check();
-    try testing.expectEqual(@as(u32, 4), int(.PF_INT8, u32, 0));
+    try testing.expectEqual(@as(u32, 5), int(.PF_INT8, u32, 0));
     try testing.expect(get(.ATTN_F16) == null);
     try testing.expectEqual(@as(f32, 0.3), lossyTypical().?.delta);
     try testing.expectEqual(@as(f32, 0.09), lossyTypical().?.eps);
@@ -681,6 +700,29 @@ test "deepseek_v41 levers: precision lossy picks PF_INT8=4 and the site's ATTN_F
     try check();
 }
 
+test "deepseek_v41 levers: PF_INT8 is chosen by its own variable, by the precision (lossless too) or by the prefill stack off, and by nothing else" {
+    clearControls();
+    clearLeverVars();
+    defer clearControls();
+    try testing.expect(!chosen(.PF_INT8));
+    _ = env.setForeign("NVFP4_DS41_PF_GU_SEG", "0");
+    refresh();
+    try testing.expect(!chosen(.PF_INT8));
+    env.unsetForeign("NVFP4_DS41_PF_GU_SEG");
+    for ([_][2][:0]const u8{ .{ "NVFP4_DS41_PF_INT8", "0" }, .{ "NVFP4_DS41_PRECISION", "lossless" }, .{ "NVFP4_DS41_PRECISION", "lossy" }, .{ "NVFP4_DS41_STACK_PREFILL", "0" } }) |kv| {
+        _ = env.setForeign(kv[0].ptr, kv[1].ptr);
+        refresh();
+        try testing.expect(chosen(.PF_INT8));
+        env.unsetForeign(kv[0].ptr);
+        refresh();
+        try testing.expect(!chosen(.PF_INT8));
+    }
+    // Another stack off leaves it the pack's.
+    _ = env.setForeign("NVFP4_DS41_STACK_SPEC", "0");
+    refresh();
+    try testing.expect(!chosen(.PF_INT8));
+}
+
 test "deepseek_v41 levers: the startup line names the precision, the stacks off and each lever set" {
     clearControls();
     clearLeverVars();
@@ -690,7 +732,7 @@ test "deepseek_v41 levers: the startup line names the precision, the stacks off 
     _ = env.setForeign("NVFP4_DS41_PF_GU_SEG", "0");
     defer env.unsetForeign("NVFP4_DS41_PF_GU_SEG");
     refresh();
-    try testing.expectEqualStrings("[dsv41] settings: precision=lossless stacks_off=spec changed=PF_GU_SEG=0 accept=exact", settingsLine(&buf));
+    try testing.expectEqualStrings("[dsv41] settings: precision=lossless stacks_off=spec changed=PF_GU_SEG=0 accept=exact", settingsLine(&buf, .{}));
 }
 
 fn block(doc: []const u8, comptime tag: []const u8) ?[]const u8 {

@@ -9,7 +9,11 @@
 // With KVC (the contribution cache, decode/engram_kvc.zig) `plan[s]` names slot s's entry in `vals` (f32 [entries, N]):
 // bit 31 set, the partial is read from it and the slot's weights are never loaded; clear, it is computed and stored
 // there. `vals` is bound as an input and written through a cast: `plan` (the look-up's output) orders this behind it.
+// With H4XL the table rows are HINT4XL records, read as `dec_engram_kv.metal` reads them (`dsv41_h4xl_16`).
 static_assert(HD == 256, "half a simdgroup is one table row");
+#if H4XL
+static_assert(TB == 4, "a HINT4XL record is 256 four-bit values");
+#endif
 static_assert(K % 512 == 0 && K <= 8192, "a lane's 16 inputs per 512 cover two slots; the stack holds 16 pairs");
 constexpr int SG = 8;
 constexpr int RT = 4;
@@ -33,9 +37,14 @@ for (int q = int(tid); q < K / 16; q += SG * 32) {
   const int k = q * 16;
   const ulong id = ulong(ids[k / HD]);
   const int p = k % HD;
-  const float e = mlxserve_fp4_e8m0(uint(sb[sbase + id * sstride + p / 32]));
   const device uchar* rc = cb + wbase + id * wstride;
   float v[16];
+#if H4XL
+  bfloat hv[16];
+  dsv41_h4xl_16(rc, p, hv);
+  for (int i = 0; i < 16; ++i) v[i] = float(hv[i]);
+#else
+  const float e = mlxserve_fp4_e8m0(uint(sb[sbase + id * sstride + p / 32]));
   if constexpr (TB == 4) {
     const uint2 cw = *(const device uint2*)(rc + p / 2);
     for (int i = 0; i < 8; ++i) {
@@ -54,6 +63,7 @@ for (int q = int(tid); q < K / 16; q += SG * 32) {
       v[4 * i + 3] = (hi.y * 256.0f) * e;
     }
   }
+#endif
   threadgroup bfloat* dst = xs + (q / 32) * 512 + (q % 32);
   for (int i = 0; i < 16; ++i) dst[i * 32] = bfloat(v[i]);
 }

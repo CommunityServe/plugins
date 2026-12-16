@@ -260,10 +260,9 @@ pub fn lossyTypical() ?@import("mlx_serve").spec.mtp_acceptance.Typical {
 }
 
 /// the gather's).
-fn configureLoad(c: *const config.Config) !void {
-    _ = c;
+pub fn configureLoad(c: *const config.Config) !void {
     try lev.check();
-    lev.logSettings();
+    lev.logSettings(.{ .pf_int8 = @import("prompt/pf_int8.zig").markerLevel(c) });
     engram_decode.ps().lru_mb = try engram_decode.parseMb(lev.span(.ENGRAM_LRU_MB));
     flash_attn.ps().mode = .off;
     flash_attn.ps().explicit = false;
@@ -299,6 +298,14 @@ pub fn tapDir(setting: []const u8) ?[]const u8 {
     return setting;
 }
 
+/// One line naming the composition the load serves: the record src/composition.zig reads from the model, each part
+/// from its owner. A test that loads a pack in-process (src/load.zig) reads the same record and compares it with this
+/// line.
+fn logComposition(m: *const dsv41.Dsv41Model) void {
+    const comp = @import("../composition.zig");
+    std.log.info(comp.tag ++ "{f}", .{comp.of(m)});
+}
+
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const c = config.of(ctx.parsed);
@@ -322,7 +329,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice())), .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = @import("prompt/pf_int8.zig").head8Of(&m.cfg), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant, .load = ctx });
     errdefer m.mdl.deinit();
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain (no draft vocabulary either).
@@ -332,6 +339,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         try dsv41.warmDraftVocab(m.mdl, dsv41.draftSampleOn());
     };
     try dsv41.syncWarm(m.mdl);
+    logComposition(m.mdl);
     phase_prof.arm(m.mdl.n_layers, m.cfg.num_experts);
     m.bank = null;
     m.bank_streams = false;

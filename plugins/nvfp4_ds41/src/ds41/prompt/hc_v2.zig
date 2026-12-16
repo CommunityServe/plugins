@@ -22,6 +22,8 @@ const log = @import("mlx_serve").log;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const gather_nax = @import("../../nax/root.zig").gather;
+const pfint8 = @import("pf_int8.zig");
+const hepi = @import("hint8_epi.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -121,7 +123,7 @@ inline fn ps() *State {
 
 /// A wide layer's attention-side hc, made by the layer before's tail: the layer, the handle of the stream it belongs
 /// to (the spans' own, compared, never owned), the mixes, the split and the normed collapse (handles this slot owns).
-const Slot = struct { li: usize = 0, x: ?*anyopaque = null, z: A = none, pre: A = none, post: A = none, comb: A = none, h: A = none };
+const Slot = struct { li: usize = 0, x: ?*anyopaque = null, z: A = none, pre: A = none, post: A = none, comb: A = none, h: A = none, hq: A = none, hs: A = none };
 
 /// Whether the switch serves this model's wide layers: the resident trunk on a NAX GPU, bf16, the release's hc shapes.
 /// NAX only: the kernels' M1/M2 thread limits cannot be compiled offline (every requested build differs), so an older
@@ -227,11 +229,12 @@ pub fn nOuts(p: Pro) usize {
     return (if (isTail(p)) @as(usize, 1) else 0) + (if (mixes(p)) @as(usize, 2) else 0);
 }
 
-pub const Res = struct { z: A, n: dsv41.Normed };
+/// `q8`: the normed rows' HINT8-RF codes, where the fin kernel ran with its epilogue (`rq`, NVFP4_DS41_PF_INT8=5).
+pub const Res = struct { z: A, n: dsv41.Normed, q8: ?pfint8.Codes = null };
 
 /// The fin kernel: the slices' partials `part` and the raw collapse `hraw` into the mixes, the split and the normed
-/// collapse.
-pub fn finLaunch(sc: *dsv41.Scope, part: A, hraw: A, hc: *const dsv41.Hc, norm_w: A, eps: A, S: usize, iters: u32) !Res {
+/// collapse; with `rq`, also the normed rows' HINT8-RF codes (hint8_epi.zig's epilogue variant, the same words).
+pub fn finLaunch(sc: *dsv41.Scope, part: A, hraw: A, hc: *const dsv41.Hc, norm_w: A, eps: A, S: usize, iters: u32, rq: bool) !Res {
     const L = rows(hraw);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -240,6 +243,10 @@ pub fn finLaunch(sc: *dsv41.Scope, part: A, hraw: A, hc: *const dsv41.Hc, norm_w
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), HC }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), HC, HC }, 3, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), D }, 2, .bfloat16));
+    if (rq) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), D }, 2, .int8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(L)}, 1, .float32));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, FIN_TG, ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, FIN_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
@@ -252,13 +259,14 @@ pub fn finLaunch(sc: *dsv41.Scope, part: A, hraw: A, hc: *const dsv41.Hc, norm_w
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try finKernel(), iv, cfg, sc.s));
-    var o: [5]A = undefined;
-    for (&o, 0..) |*x, k| {
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (rq) try hepi.finKernel() else try finKernel(), iv, cfg, sc.s));
+    var o: [7]A = undefined;
+    for (o[0..if (rq) 7 else 5], 0..) |*x, k| {
         var a = mlx.mlx_array_new();
         x.* = try sc.res(mlx.mlx_vector_array_get(&a, ov, k), &a);
     }
-    return .{ .z = o[0], .n = .{ .sp = .{ .pre = o[1], .post = o[2], .comb = o[3] }, .h = o[4] } };
+    if (rq) _ = hepi.rows_written.fetchAdd(L, .monotonic);
+    return .{ .z = o[0], .n = .{ .sp = .{ .pre = o[1], .post = o[2], .comb = o[3] }, .h = o[4] }, .q8 = if (rq) .{ .q = o[5], .s = o[6] } else null };
 }
 
 fn bf16(sc: *dsv41.Scope, x: A) !A {
@@ -268,27 +276,37 @@ fn bf16(sc: *dsv41.Scope, x: A) !A {
 /// The attention side of stream `x` `[L, 4, D]`: its mixes under `hc`, split, and its collapse with `cpre` rms-normed
 /// by `norm_w` (`attnHcWide`'s words).
 pub fn attn(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, cpre: A, hc: *const dsv41.Hc, norm_w: A) !Res {
+    return attnWith(sc, m, x, cpre, hc, norm_w, false);
+}
+
+/// `attn`; with `rq`, the normed rows' HINT8-RF codes too (`Res.q8`).
+pub fn attnWith(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, cpre: A, hc: *const dsv41.Hc, norm_w: A, rq: bool) !Res {
     const L = rows(x);
     const S = slicesFor(L);
     engaged(L);
     const eps = try dsv41.hcEps(sc, m);
     const o = try mixLaunch(sc, .plain, &.{ x, cpre, hc.fn_w }, L, S);
-    return finLaunch(sc, o[1], o[0], hc, norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters);
+    return finLaunch(sc, o[1], o[0], hc, norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters, rq);
 }
 
 /// The FFN side: x1 = post y + comb^T x (`sa`), its mixes under `hc`, split, and its collapse with `sa.pre` rms-normed
 /// by `norm_w` (`hcExpandPreNorm`'s words; x1 itself is not made).
 pub fn ffn(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, y: A, sa: *const dsv41.Split, hc: *const dsv41.Hc, norm_w: A) !Res {
+    return ffnWith(sc, m, x, y, sa, hc, norm_w, false);
+}
+
+/// `ffn`; with `rq`, the normed rows' HINT8-RF codes too (`Res.q8`).
+pub fn ffnWith(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, y: A, sa: *const dsv41.Split, hc: *const dsv41.Hc, norm_w: A, rq: bool) !Res {
     const L = rows(x);
     const S = slicesFor(L);
     engaged(L);
     const eps = try dsv41.hcEps(sc, m);
     const o = try mixLaunch(sc, .ffn, &.{ x, try bf16(sc, y), sa.post, sa.comb, sa.pre, hc.fn_w }, L, S);
-    return finLaunch(sc, o[1], o[0], hc, norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters);
+    return finLaunch(sc, o[1], o[0], hc, norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters, rq);
 }
 
-/// The next layer's attention side, made in the tail: its mix weights and norm.
-pub const Next = struct { hc: *const dsv41.Hc, norm_w: A };
+/// The next layer's attention side, made in the tail: its mix weights and norm; `rq`: its normed rows' HINT8-RF codes too.
+pub const Next = struct { hc: *const dsv41.Hc, norm_w: A, rq: bool = false };
 pub const Tail = struct { x2: A, next: ?Res };
 /// The MoE's output for the tail: its rows `[L, D]`, or its down rows, unsort and shared rows (`moePrefillParts`) for
 /// the kernel to combine.
@@ -332,7 +350,7 @@ pub fn tail(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, y: A, sa: *const
     n_in += 2;
     const eps = try dsv41.hcEps(sc, m);
     const o = try mixLaunchTo(sc, if (c) .tail_c else .tail, in[0..n_in], L, S, tok);
-    return .{ .x2 = o[0], .next = try finLaunch(sc, o[2], o[1], n.hc, n.norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters) };
+    return .{ .x2 = o[0], .next = try finLaunch(sc, o[2], o[1], n.hc, n.norm_w, eps, S, m.cfg.dsv4_hc_sinkhorn_iters, n.rq) };
 }
 
 fn own(dst: *A, x: A) void {
@@ -355,6 +373,8 @@ pub fn put(li: usize, x: A, r: Res) void {
     own(&s.post, r.n.sp.post);
     own(&s.comb, r.n.sp.comb);
     own(&s.h, r.n.h);
+    own(&s.hq, if (r.q8) |c| c.q else none);
+    own(&s.hs, if (r.q8) |c| c.s else none);
 }
 
 /// Layer `li`'s attention side when the slot holds it for stream `x` (the handles move into `sc`); any other slot is
@@ -366,14 +386,15 @@ pub fn take(sc: *dsv41.Scope, li: usize, x: A) !?Res {
         drop();
         return null;
     }
-    const r: Res = .{ .z = try sc.keep(s.z), .n = .{ .sp = .{ .pre = try sc.keep(s.pre), .post = try sc.keep(s.post), .comb = try sc.keep(s.comb) }, .h = try sc.keep(s.h) } };
+    const q8: ?pfint8.Codes = if (s.hq.ctx != null) .{ .q = try sc.keep(s.hq), .s = try sc.keep(s.hs) } else null;
+    const r: Res = .{ .z = try sc.keep(s.z), .n = .{ .sp = .{ .pre = try sc.keep(s.pre), .post = try sc.keep(s.post), .comb = try sc.keep(s.comb) }, .h = try sc.keep(s.h) }, .q8 = q8 };
     s.* = .{};
     return r;
 }
 
 pub fn drop() void {
     const s = &ps().slot;
-    for ([_]A{ s.z, s.pre, s.post, s.comb, s.h }) |a| if (a.ctx != null) {
+    for ([_]A{ s.z, s.pre, s.post, s.comb, s.h, s.hq, s.hs }) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
     s.* = .{};
