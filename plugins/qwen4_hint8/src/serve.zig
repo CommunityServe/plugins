@@ -331,6 +331,18 @@ pub const Served = struct {
     pool_cap_batch: usize = 0,
     pool_cap_checked_batch: usize = 0,
     cb_limits: BatchCbLimits = .{},
+    qs_batch_cb_active: bool = false,
+
+    /// Lift Quicksilver's eager CB dispatch threshold (`48 -> 512`) during `B >= 2` batched
+    /// rounds so eager warmup & drain rounds are not chopped into ~15 tiny command buffers,
+    /// and restore the startup/env default (`0`) for solo `B = 1` decode.
+    fn followZeroMlxCbDispatches(self: *Served, batched: bool) void {
+        if (!self.zero_mlx or self.qs_batch_cb_active == batched) return;
+        self.qs_batch_cb_active = batched;
+        if (comptime kit.has_quicksilver and @hasDecl(kit.qs.mlx, "setStreamCbDispatches")) {
+            _ = kit.qs.mlx.setStreamCbDispatches(if (batched) 512 else 0);
+        }
+    }
 
     fn maybeRaiseWarmPoolCap(self: *Served, b_cnt: usize) void {
         if (self.zero_mlx) return;
@@ -410,7 +422,11 @@ pub const Served = struct {
     }
 
     fn deinit(self: *Served) void {
-        if (!self.zero_mlx) self.cb_limits.restore();
+        if (self.zero_mlx) {
+            self.followZeroMlxCbDispatches(false);
+        } else {
+            self.cb_limits.restore();
+        }
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&self.loaded));
         mtp_mod.clearPersistentGroupsForModel(@intFromPtr(&self.loaded));
         self.loaded.trunk_kv_pool.deinit();
@@ -1015,7 +1031,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..256 slots");
         }
         if (n_slots > 1) {
-            if (!sv.zero_mlx) {
+            if (sv.zero_mlx) {
+                sv.followZeroMlxCbDispatches(true);
+            } else {
                 sv.maybeRaiseWarmPoolCap(n_slots);
                 sv.cb_limits.follow(batchCbLimitsEnabled());
             }
@@ -1041,7 +1059,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return .ok;
         }
     }
-    if (!sv.zero_mlx) sv.cb_limits.follow(false);
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(false);
+    } else {
+        sv.cb_limits.follow(false);
+    }
     const slot_id: u32 = if (f_eff.slots.len > 0) f_eff.slots.slice()[0] else 0;
     const slot = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     const mtp_slot: ?*mtp_mod.MtpSlotState = if ((sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null)
@@ -1104,7 +1126,9 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
             }
         }
     }
-    if (!sv.zero_mlx) {
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(true);
+    } else {
         sv.maybeRaiseWarmPoolCap(nu);
         sv.cb_limits.follow(batchCbLimitsEnabled());
     }
@@ -1161,7 +1185,11 @@ pub fn draftActive(mp: *anyopaque) callconv(.c) bool {
 
 pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    if (!sv.zero_mlx) sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(false);
+    } else {
+        sv.cb_limits.follow(soloCbLimitsEnabled());
+    }
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
 
@@ -1196,7 +1224,11 @@ pub fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) ca
 
 pub fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
-    if (!sv.zero_mlx) sv.cb_limits.follow(soloCbLimitsEnabled());
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(false);
+    } else {
+        sv.cb_limits.follow(soloCbLimitsEnabled());
+    }
     const mw_opt: ?*const mtp_mod.MtpWeights = if (sv.loaded.mtp) |*m| m else null;
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
 
@@ -1277,7 +1309,9 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
-    if (!sv.zero_mlx) {
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(nu >= 2);
+    } else {
         if (nu >= 2) {
             sv.maybeRaiseWarmPoolCap(nu);
             sv.cb_limits.follow(batchCbLimitsEnabled());
@@ -1341,7 +1375,9 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         sv.open_verify_slot = null;
     }
     const nu: usize = @intCast(n);
-    if (!sv.zero_mlx) {
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(nu >= 2);
+    } else {
         if (nu >= 2) {
             sv.maybeRaiseWarmPoolCap(nu);
             sv.cb_limits.follow(batchCbLimitsEnabled());

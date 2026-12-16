@@ -1979,6 +1979,13 @@ pub const mlx = struct {
         return base.mlx_astype(res, a, dtype, s);
     }
 
+    pub fn mlx_empty(res: *base.mlx_array, shape: [*]const c_int, shape_num: usize, dtype: base.mlx_dtype, s: base.mlx_stream) c_int {
+        if (comptime has_quicksilver and @hasDecl(qs.mlx, "mlx_empty")) {
+            if (zeroMlxEnabled()) return qs.mlx.mlx_empty(toQsArrPtr(res), shape, shape_num, toQsDtype(dtype), toQsStream(s));
+        }
+        return mlx_zeros(res, shape, shape_num, dtype, s);
+    }
+
     pub fn mlx_zeros(res: *base.mlx_array, shape: [*]const c_int, shape_num: usize, dtype: base.mlx_dtype, s: base.mlx_stream) c_int {
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) return qs.mlx.mlx_zeros(toQsArrPtr(res), shape, shape_num, toQsDtype(dtype), toQsStream(s));

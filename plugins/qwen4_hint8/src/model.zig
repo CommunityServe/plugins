@@ -1892,6 +1892,7 @@ pub fn forward(
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                    if (kit.zeroMlxEnabled()) try mlx.check(mlx.mlx_synchronize(s));
                 } else {
                     try mlx.check(mlx.mlx_async_eval(ev));
                 }
@@ -1900,6 +1901,7 @@ pub fn forward(
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                    if (kit.zeroMlxEnabled()) try mlx.check(mlx.mlx_synchronize(s));
                 } else {
                     try mlx.check(mlx.mlx_async_eval(ev));
                 }
@@ -1925,6 +1927,7 @@ pub fn forward(
                 }
                 if (mlx.mlx_vector_array_size(ev_sync) > 0) {
                     mlx.check(mlx.mlx_eval(ev_sync)) catch {};
+                    if (kit.zeroMlxEnabled()) mlx.check(mlx.mlx_synchronize(s)) catch {};
                 }
                 for (0..sync_cnt) |si| {
                     for (prev_moe_arrs[si][0..prev_moe_n[si]]) |*pa| cmm.freeArr(pa);
@@ -3909,6 +3912,7 @@ pub fn forwardPrefillGroup(
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                    if (kit.zeroMlxEnabled()) try mlx.check(mlx.mlx_synchronize(s));
                 } else {
                     try mlx.check(mlx.mlx_async_eval(ev));
                 }
@@ -3917,6 +3921,7 @@ pub fn forwardPrefillGroup(
                 defer _ = mlx.mlx_vector_array_free(ev);
                 if (do_sync_eval) {
                     try mlx.check(mlx.mlx_eval(ev));
+                    if (kit.zeroMlxEnabled()) try mlx.check(mlx.mlx_synchronize(s));
                 } else {
                     try mlx.check(mlx.mlx_async_eval(ev));
                 }
@@ -3942,6 +3947,7 @@ pub fn forwardPrefillGroup(
                 }
                 if (mlx.mlx_vector_array_size(ev_sync) > 0) {
                     mlx.check(mlx.mlx_eval(ev_sync)) catch {};
+                    if (kit.zeroMlxEnabled()) mlx.check(mlx.mlx_synchronize(s)) catch {};
                 }
                 for (0..sync_cnt) |si| {
                     for (prev_moe_arrs[si][0..prev_moe_n[si]]) |*pa| cmm.freeArr(pa);
@@ -3988,7 +3994,7 @@ pub fn forwardPrefillGroup(
         var did_batched_df2 = false;
         if (fast_grp and
             dflash2_mod.df2GroupKvPoolEnabled() and
-            dflash2_mod.q4RowInvEnabled() and
+            (dflash2_mod.q4RowInvEnabled() or kit.zeroMlxEnabled()) and
             mlx.streamIsGpu(s) and
             n_caps == 5 and
             dw.config.num_target_layers == 5 and
@@ -4049,31 +4055,59 @@ pub fn forwardPrefillGroup(
                 total_df2_rows += keep_n;
                 n_df2 += 1;
             }
-            if (batch_df2_ok and n_df2 >= 2 and total_df2_rows > 0 and total_df2_rows <= 64 and
+            const max_chunk_rows: usize = if (dflash2_mod.q4RowInvEnabled()) 64 else 2048;
+            if (batch_df2_ok and n_df2 >= 2 and total_df2_rows > 0 and
+                (!dflash2_mod.q4RowInvEnabled() or total_df2_rows <= 64) and
                 m.df2_kv_pool.active_count + need_new_df2 <= dflash2_mod.Dflash2GroupKvPool.max_pool_cap)
             {
+                // Chunk large B=64/128 prefill batches into <= 2048-row pooled appends so
+                // `dflashGatherAcceptedTaps5` stays bounded (~40 MB temp) while writing directly
+                // into `m.df2_kv_pool` (zero per-slot DFlash2 KV buffers or Round-1 pool imports).
                 const src_rows = try alloc.alloc(i32, total_df2_rows);
                 defer alloc.free(src_rows);
-                var pos_r: usize = 0;
-                for (0..n_df2) |bi| {
-                    const k = df2_ms_idx[bi];
-                    const keep_c: c_int = @intCast(df2_write_ns[bi]);
-                    const sl_beg: c_int = starts[k] + (seqs[k] - keep_c);
-                    for (0..df2_write_ns[bi]) |ri| {
-                        src_rows[pos_r] = @intCast(sl_beg + @as(c_int, @intCast(ri)));
-                        pos_r += 1;
+                var any_used_pool = false;
+                var any_used_fb = false;
+                var ci_beg: usize = 0;
+                while (ci_beg < n_df2) {
+                    var ci_end: usize = ci_beg;
+                    var chunk_rows: usize = 0;
+                    while (ci_end < n_df2) {
+                        const add_r = df2_write_ns[ci_end];
+                        if (ci_end > ci_beg and chunk_rows + add_r > max_chunk_rows) break;
+                        chunk_rows += add_r;
+                        ci_end += 1;
                     }
+                    // Ensure pooled path gets >= 2 slots in both current and tail chunks when possible
+                    // (only steal from current chunk if it keeps >= 2 slots AND the last 2 fit in one chunk).
+                    if (ci_end + 1 == n_df2 and ci_end - ci_beg >= 3 and
+                        df2_write_ns[ci_end - 1] + df2_write_ns[n_df2 - 1] <= max_chunk_rows)
+                    {
+                        ci_end -= 1;
+                        chunk_rows -= df2_write_ns[ci_end];
+                    }
+                    var pos_r: usize = 0;
+                    for (ci_beg..ci_end) |bi| {
+                        const k = df2_ms_idx[bi];
+                        const keep_c: c_int = @intCast(df2_write_ns[bi]);
+                        const sl_beg: c_int = starts[k] + (seqs[k] - keep_c);
+                        for (0..df2_write_ns[bi]) |ri| {
+                            src_rows[pos_r] = @intCast(sl_beg + @as(c_int, @intCast(ri)));
+                            pos_r += 1;
+                        }
+                    }
+                    const used_pool = try dflash2_mod.Dflash2State.appendContextBatchFromTapsPooled(
+                        &m.df2_kv_pool,
+                        df2_states_buf[ci_beg..ci_end],
+                        dw,
+                        df2_caps_all[0..5],
+                        src_rows[0..pos_r],
+                        df2_write_ns[ci_beg..ci_end],
+                        df2_p0s[ci_beg..ci_end],
+                        s,
+                    );
+                    if (used_pool) any_used_pool = true else any_used_fb = true;
+                    ci_beg = ci_end;
                 }
-                const used_pool = try dflash2_mod.Dflash2State.appendContextBatchFromTapsPooled(
-                    &m.df2_kv_pool,
-                    df2_states_buf[0..n_df2],
-                    dw,
-                    df2_caps_all[0..5],
-                    src_rows,
-                    df2_write_ns[0..n_df2],
-                    df2_p0s[0..n_df2],
-                    s,
-                );
                 for (0..n_df2) |bi| {
                     const k = df2_ms_idx[bi];
                     const ms = mtp_slots[k].?;
@@ -4083,14 +4117,15 @@ pub fn forwardPrefillGroup(
                     }
                     ms.suffix_ring.pushSlice(host_ids[k]);
                 }
-                if (used_pool) {
+                if (any_used_pool) {
                     const sync_arrs = m.df2_kv_pool.syncArrays();
                     if (sync_arrs.len > 0) {
                         const ev_df_p = mlx.mlx_vector_array_new_data(sync_arrs.ptr, sync_arrs.len);
                         defer _ = mlx.mlx_vector_array_free(ev_df_p);
                         try mlx.check(mlx.mlx_async_eval(ev_df_p));
                     }
-                } else {
+                }
+                if (any_used_fb) {
                     const ev_df_fb = mlx.mlx_vector_array_new();
                     defer _ = mlx.mlx_vector_array_free(ev_df_fb);
                     for (0..n_df2) |bi| df2_states_buf[bi].appendEvalArrays(ev_df_fb);

@@ -26670,6 +26670,8 @@ fn publishPersistGdnCommit(
     var det_old: DetachedPersistGdn = .{};
     defer freeDetachedPersistGdn(&det_old);
     var need_flush_old = false;
+    var clear_layers: [max_verify_lin]u32 = undefined;
+    var clear_n_lin: usize = 0;
     {
         _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
         defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
@@ -26733,6 +26735,9 @@ fn publishPersistGdnCommit(
             g_persist_gdn.uses_path_packs = uses_path_packs;
             g_persist_gdn.layers = layers_ptr;
             staged_ptr.* = null;
+            const n_clr = @min(n_lin, clear_layers.len);
+            for (0..n_clr) |gi| clear_layers[gi] = layers_ptr[gi].layer_u32;
+            clear_n_lin = n_clr;
             for (0..n_lanes) |k| {
                 const sr: usize = @intCast(persist_rows[k]);
                 g_persist_gdn.alive[sr] = true;
@@ -26743,6 +26748,17 @@ fn publishPersistGdnCommit(
                 trunk_slots[k].gdn_group_gen = new_gen;
             }
             g_persist_gdn_active.store(true, .release);
+        }
+    }
+    // Release per-slot `.ssm`/`.conv` buffers now owned by `g_persist_gdn` (matching
+    // `commitGroupPleBatched`) so B*30 1 MiB / prefill root-slice buffers return to SlabPool
+    // immediately instead of staying zombie-pinned for the entire request lifetime.
+    if (clear_n_lin > 0) {
+        for (0..n_lanes) |k| {
+            for (0..clear_n_lin) |gi| {
+                _ = cache_ops.set_state(caches[k], clear_layers[gi], .ssm, .{});
+                _ = cache_ops.set_state(caches[k], clear_layers[gi], .conv, .{});
+            }
         }
     }
     if (need_flush_old) {
@@ -26764,7 +26780,7 @@ fn tryMatchPersistPle(
     _ = std.c.pthread_mutex_lock(&g_persist_ple.mu);
     defer _ = std.c.pthread_mutex_unlock(&g_persist_ple.mu);
     if (!g_persist_ple.active or g_persist_ple.model_ptr != model_ptr or g_persist_ple.conv_state.ctx == null) return false;
-    if (n_lanes != g_persist_ple.n_live or n_lanes > g_persist_ple.cap or n_lanes * 2 <= g_persist_ple.cap) return false;
+    if (n_lanes != g_persist_ple.n_live or n_lanes > g_persist_ple.cap or n_lanes * persistGdnRepackDiv() <= g_persist_ple.cap) return false;
     var identity = (n_lanes == g_persist_ple.cap);
     for (trunk_slots, 0..) |sl, k| {
         if (!sl.ple_group_bound or sl.ple_group_gen != g_persist_ple.gen) return false;
@@ -31329,6 +31345,277 @@ fn prewarmQuicksilverDecodePsos(m: *const load_mod.LoadedModel, max_w: c_int, s:
         const bfv = mlx.mlx_vector_array_new_data(&bf_outs, bf_n);
         defer _ = mlx.mlx_vector_array_free(bfv);
         try mlx.check(mlx.mlx_eval(bfv));
+    }
+
+    // 5. Wave 21 batched B=64/128 decode & `GROUP_KV_POOL=1` PSOs: prewarm `hcSmallMNax`,
+    //    `hcNormRotDown(inj=null / M=16)`, HINT4L `moeRegDirectH4lForward`, split-N router,
+    //    shared SwiGLU+Quant (`M=64, 256, 512`), and pooled QSA/KV kernels (`B=4` `int32_tc`
+    //    and `B=16` `int32_t`) so live batched traffic incurs zero post-`/health` Metal compiles.
+    if (m.layers.len > 0 and kit.mlx_device.naxAvailable()) {
+        const l0 = &m.layers[0];
+        const hc_cnt: c_int = @intCast(c.hc_count);
+
+        // 5a. HC `hcNormRotDown` (with `inj=null` & `M=16`) + `hcSmallMNax` (`M=64, 256, 512`).
+        if (hc.hcSplitMode() == 2 and l0.hc_attn.down == .hint8 and l0.hc_attn.up == .hint8 and
+            l0.hc_attn.inject != null and l0.hc_attn.inject.? == .bf16 and
+            c.hc_count == 4 and c.hidden_size <= 4096 and l0.hc_attn.down.hint8.rows == 256)
+        {
+            const hw = &l0.hc_attn;
+            // `hcNormRotDown` M=16 (drain B=4 W=4) with/without pout and with/without inject.
+            {
+                var h16 = try zeroArrMtp(&[_]c_int{ 1, 16, 4 * hidden_c }, .bfloat16, s);
+                defer cmm.freeArr(&h16);
+                var po16 = try zeroArrMtp(&[_]c_int{ 1, 16, hidden_c }, .bfloat16, s);
+                defer cmm.freeArr(&po16);
+                var pi16 = try zeroArrMtp(&[_]c_int{ 1, 16, 4, 1 }, .bfloat16, s);
+                defer cmm.freeArr(&pi16);
+                var nrd_a = try tnx.qwen4.hc.hcNormRotDown(h16, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, hw.inject.?.bf16, po16, pi16, hc_cnt, hidden_c, 256, 16, c.rms_norm_eps, s);
+                defer nrd_a.deinit();
+                var nrd_b = try tnx.qwen4.hc.hcNormRotDown(h16, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, hw.inject.?.bf16, null, null, hc_cnt, hidden_c, 256, 16, c.rms_norm_eps, s);
+                defer nrd_b.deinit();
+                var nrd_c = try tnx.qwen4.hc.hcNormRotDown(h16, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, null, null, null, hc_cnt, hidden_c, 256, 16, c.rms_norm_eps, s);
+                defer nrd_c.deinit();
+                const ev_nrd = [_]Array{ nrd_a.down_part, nrd_b.down_part, nrd_c.down_part };
+                const ev_v = mlx.mlx_vector_array_new_data(&ev_nrd, ev_nrd.len);
+                defer _ = mlx.mlx_vector_array_free(ev_v);
+                try mlx.check(mlx.mlx_eval(ev_v));
+            }
+            if (hc.hcSmallMNaxEnabled()) {
+                for ([_]c_int{ 64, 256, 512 }) |m_sm| {
+                    if (!tnx.qwen4.hc.canUseHcSmallMNax(hc_cnt, hidden_c, 256, m_sm)) continue;
+                    var h_sm = try zeroArrMtp(&[_]c_int{ 1, m_sm, 4 * hidden_c }, .bfloat16, s);
+                    defer cmm.freeArr(&h_sm);
+                    var po_sm = try zeroArrMtp(&[_]c_int{ 1, m_sm, hidden_c }, .bfloat16, s);
+                    defer cmm.freeArr(&po_sm);
+                    var pi_sm = try zeroArrMtp(&[_]c_int{ 1, m_sm, 4, 1 }, .bfloat16, s);
+                    defer cmm.freeArr(&pi_sm);
+
+                    var sm_wi = try tnx.qwen4.hc.hcSmallMNax(h_sm, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, hw.up.hint8.q, hw.up.hint8.s, hw.inject.?.bf16, po_sm, pi_sm, hc_cnt, hidden_c, 256, m_sm, c.rms_norm_eps, s);
+                    defer sm_wi.deinit();
+                    var sm_ni = try tnx.qwen4.hc.hcSmallMNax(h_sm, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, hw.up.hint8.q, hw.up.hint8.s, hw.inject.?.bf16, null, null, hc_cnt, hidden_c, 256, m_sm, c.rms_norm_eps, s);
+                    defer sm_ni.deinit();
+                    var sm_fin = try tnx.qwen4.hc.hcSmallMNax(h_sm, hw.norm_w, hw.down.hint8.q, hw.down.hint8.s, hw.up.hint8.q, hw.up.hint8.s, null, po_sm, pi_sm, hc_cnt, hidden_c, 256, m_sm, c.rms_norm_eps, s);
+                    defer sm_fin.deinit();
+                    const ev_sm = [_]Array{ sm_wi.mixed, sm_ni.mixed, sm_fin.mixed };
+                    const ev_v = mlx.mlx_vector_array_new_data(&ev_sm, ev_sm.len);
+                    defer _ = mlx.mlx_vector_array_free(ev_v);
+                    try mlx.check(mlx.mlx_eval(ev_v));
+                }
+            }
+        }
+
+        // 5b. Batched HINT4L MoE (`moeRegDirectH4lForward` M=64, 256, 512), split-N router,
+        //     and shared SwiGLU+Quant (`M=64, 256, 512`).
+        {
+            const mw = &l0.moe;
+            const moe_e: c_int = @intCast(c.num_experts);
+            const moe_topk: c_int = @intCast(c.num_experts_per_tok);
+            const moe_inter: c_int = @intCast(c.moe_intermediate_size);
+            if (mw.routed == .hint4l and moe_e == 256 and moe_topk == 8 and hidden_c == 2048 and moe_inter == 512) {
+                const h4 = &mw.routed.hint4l;
+                const fmt256: h8l.Format = .{ .h = 256, .scale = .block, .b = 256 };
+                for ([_]c_int{ 64, 256, 512 }) |m_b| {
+                    var x_b = try zeroArrMtp(&[_]c_int{ m_b, hidden_c }, .bfloat16, s);
+                    defer cmm.freeArr(&x_b);
+                    var qx_b = try tnx.quantizeI8(x_b, fmt256, .x, s);
+                    defer qx_b.deinit();
+
+                    // Split-N i8 router (`allow_splitn = true`)
+                    var rt_b: ?@TypeOf(try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(qx_b.q, qx_b.s, mw.router_q, mw.router_s, mw.sg_rot_f32, moe_topk, .bfloat16, true, s)) = null;
+                    if (mw.router_q.ctx != null and mw.router_s.ctx != null and mw.sg_rot_f32.ctx != null) {
+                        rt_b = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(qx_b.q, qx_b.s, mw.router_q, mw.router_s, mw.sg_rot_f32, moe_topk, .bfloat16, true, s);
+                    }
+                    defer if (rt_b) |*rb| {
+                        cmm.freeArr(&rb.inds_u32);
+                        cmm.freeArr(&rb.scores);
+                        cmm.freeArr(&rb.sg_logit);
+                    };
+
+                    var inds_b: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&inds_b);
+                    var scores_b: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&scores_b);
+                    var sg_b: Array = .{ .ctx = null };
+                    defer cmm.freeArr(&sg_b);
+                    const inds_use = if (rt_b) |rb| rb.inds_u32 else blk_i: {
+                        inds_b = try zeroArrMtp(&[_]c_int{ m_b, moe_topk }, .uint32, s);
+                        break :blk_i inds_b;
+                    };
+                    const scores_use = if (rt_b) |rb| rb.scores else blk_sc: {
+                        scores_b = try zeroArrMtp(&[_]c_int{ m_b, moe_topk }, .bfloat16, s);
+                        break :blk_sc scores_b;
+                    };
+                    const sg_use = if (rt_b) |rb| rb.sg_logit else blk_sg: {
+                        sg_b = try zeroArrMtp(&[_]c_int{m_b}, .bfloat16, s);
+                        break :blk_sg sg_b;
+                    };
+                    var sh_b = try zeroArrMtp(&[_]c_int{ m_b, hidden_c }, .bfloat16, s);
+                    defer cmm.freeArr(&sh_b);
+
+                    var y_rd = try tnx.hint4l.moe.moeRegDirectH4lForward(
+                        qx_b.q,
+                        qx_b.s,
+                        inds_use,
+                        scores_use,
+                        h4.gate_up_q,
+                        h4.gate_up_m,
+                        h4.gate_up_s,
+                        h4.down_q,
+                        h4.down_m,
+                        h4.down_s,
+                        sh_b,
+                        sg_use,
+                        m_b,
+                        hidden_c,
+                        moe_inter,
+                        moe_e,
+                        moe_topk,
+                        .bfloat16,
+                        s,
+                    );
+                    defer cmm.freeArr(&y_rd);
+                    try mlx.check(mlx.mlx_array_eval(y_rd));
+
+                    // Shared SwiGLU+Quant variants: M=64 (`swigluQuantHint8`), M=256 (`swigluQuantHint8FromSplitKExactBf16`), M=512 (`gemmI8BlockSwigluQuant`)
+                    if (mw.shared_gate_up != null and mw.shared_gate_up.? == .hint8 and mw.shared_down == .hint8) {
+                        const sgu_hw = &mw.shared_gate_up.?.hint8;
+                        const dn_hw = &mw.shared_down.hint8;
+                        if (m_b == 512 and sgu_hw.fmt.scale == .block and sgu_hw.fmt.h == 256 and sgu_hw.fmt.b == 256 and
+                            sgu_hw.cols == @as(u32, @intCast(hidden_c)) and sgu_hw.rows >= 512 and @rem(sgu_hw.rows, 512) == 0)
+                        {
+                            var qa512 = try tnx.hint8_moe_fused.gemmI8BlockSwigluQuant(qx_b.q, sgu_hw.q, qx_b.s, sgu_hw.s, s);
+                            defer qa512.deinit();
+                            try mlx.check(mlx.mlx_array_eval(qa512.q));
+                        } else if (m_b == 256) {
+                            if (h8l.blockConfigForHint8(sgu_hw.fmt, m_b, @intCast(sgu_hw.rows), @intCast(sgu_hw.cols))) |sgu_cfg| {
+                                if (sgu_cfg.split > 1 and sgu_cfg.split <= 16 and tnx.refusalBlock(sgu_cfg, qx_b.q, sgu_hw.q, qx_b.s, sgu_hw.s, .bfloat16) == null) {
+                                    var sp = try tnx.gemmI8BlockSplitPartials(qx_b.q, sgu_hw.q, qx_b.s, sgu_hw.s, sgu_cfg, .bfloat16, s);
+                                    defer sp.deinit();
+                                    const ws_opt: ?Array = if (sgu_cfg.wrow) sgu_hw.s else null;
+                                    var qa256 = try tnx.hint8_moe_fused.swigluQuantHint8FromSplitKExactBf16(sp.partials, ws_opt, sp.split, dn_hw.fmt, s);
+                                    defer qa256.deinit();
+                                    try mlx.check(mlx.mlx_array_eval(qa256.q));
+                                }
+                            }
+                        } else if (m_b == 64) {
+                            var s_gu64 = try zeroArrMtp(&[_]c_int{ m_b, @intCast(sgu_hw.rows) }, .bfloat16, s);
+                            defer cmm.freeArr(&s_gu64);
+                            var qa64 = try tnx.hint8_moe_fused.swigluQuantHint8(s_gu64, dn_hw.fmt, s);
+                            defer qa64.deinit();
+                            try mlx.check(mlx.mlx_array_eval(qa64.q));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5c. `GROUP_KV_POOL=1` pooled QSA/KV kernels at both `B=4` (`int32_tc`, len<=8) and
+        //     `B=16` (`int32_t`, len>8), covering normal & PathPack variants + pooled multi-Q SDPA.
+        if (attn.groupKvPoolActiveFor(c)) {
+            var aw_opt_p: ?*const attn.FullAttnWeights = null;
+            for (m.layers) |*ly| {
+                switch (ly.attn) {
+                    .full => |*fa| {
+                        aw_opt_p = fa;
+                        break;
+                    },
+                    .linear => {},
+                }
+            }
+            if (aw_opt_p) |aw_p| {
+                const h_count_p: c_int = @intCast(c.num_attention_heads);
+                const kv_h_p: c_int = @intCast(c.num_key_value_heads);
+                const hd_p: c_int = @intCast(c.head_dim);
+                const ratio_p: c_int = @intCast(c.indexer_compress_ratio);
+                const rope_dims_p: c_int = @intCast(c.rotaryDims());
+                const attn_scale_p: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(c.query_pre_attn_scalar)));
+                if (kv_h_p > 0 and hd_p == 256 and ratio_p > 0) {
+                    var kv_pool_pw = try zeroArrMtp(&[_]c_int{ 16, 2, kv_h_p, 64, 256 }, .bfloat16, s);
+                    defer cmm.freeArr(&kv_pool_pw);
+                    var tail_pool_pw = try zeroArrMtp(&[_]c_int{ 16, 3, 128 }, .bfloat16, s);
+                    defer cmm.freeArr(&tail_pool_pw);
+                    var pk_pool_pw = try zeroArrMtp(&[_]c_int{ 16, 16, 128 }, .bfloat16, s);
+                    defer cmm.freeArr(&pk_pool_pw);
+                    var kv_dep_pw = try zeroArrMtp(&[_]c_int{1}, .int32, s);
+                    defer cmm.freeArr(&kv_dep_pw);
+                    var qsa_dep_pw = try zeroArrMtp(&[_]c_int{1}, .int32, s);
+                    defer cmm.freeArr(&qsa_dep_pw);
+
+                    for ([_]usize{ 4, 16 }) |b_pw| {
+                        const b_c: c_int = @intCast(b_pw);
+                        const w_pw: c_int = 4;
+                        const m_pw: c_int = b_c * w_pw;
+                        var sr_h: [16]i32 = @splat(0);
+                        var dst_h: [16]i32 = @splat(4);
+                        var src_h: [16]i32 = @splat(0);
+                        var len_h: [16]i32 = @splat(2);
+                        var ot_h: [16]i32 = @splat(0);
+                        var db_h: [16]i32 = @splat(1);
+                        var packs_h: [16]i32 = @splat(0);
+                        var lanes_pw: [16]tnx.qsa.QsaPooledTreeLane = undefined;
+                        for (0..b_pw) |bi| {
+                            sr_h[bi] = @intCast(bi);
+                            src_h[bi] = @intCast(bi * 4);
+                            // 1D bitpacked PathPack entry: L=2 | (n0=0 << 4) | (n1=1 << 6)
+                            packs_h[bi] = 2 | (0 << 4) | (1 << 6);
+                            lanes_pw[bi] = .{
+                                .row_off = @intCast(bi * 4),
+                                .q_len = w_pw,
+                                .p0 = 4,
+                                .kb = 0,
+                                .nb_blk_limit = 0,
+                                .tree_mode = true,
+                            };
+                        }
+                        var sr_a = mlx.mlx_array_new_data(&sr_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&sr_a);
+                        var dst_a = mlx.mlx_array_new_data(&dst_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&dst_a);
+                        var src_a = mlx.mlx_array_new_data(&src_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&src_a);
+                        var len_a = mlx.mlx_array_new_data(&len_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&len_a);
+                        var ot_a = mlx.mlx_array_new_data(&ot_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&ot_a);
+                        var db_a = mlx.mlx_array_new_data(&db_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&db_a);
+                        var packs_a = mlx.mlx_array_new_data(&packs_h, &[_]c_int{b_c}, 1, .int32);
+                        defer cmm.freeArr(&packs_a);
+
+                        var q_pw = try zeroArrMtp(&[_]c_int{ 1, h_count_p, m_pw, hd_p }, .bfloat16, s);
+                        defer cmm.freeArr(&q_pw);
+                        var k_pw = try zeroArrMtp(&[_]c_int{ 1, kv_h_p, m_pw, hd_p }, .bfloat16, s);
+                        defer cmm.freeArr(&k_pw);
+                        var v_pw = try zeroArrMtp(&[_]c_int{ 1, kv_h_p, m_pw, hd_p }, .bfloat16, s);
+                        defer cmm.freeArr(&v_pw);
+                        var rk_pw = try zeroArrMtp(&[_]c_int{ 1, m_pw, 128 }, .bfloat16, s);
+                        defer cmm.freeArr(&rk_pw);
+                        var anc_pw = try zeroArrMtp(&[_]c_int{m_pw}, .uint32, s);
+                        defer cmm.freeArr(&anc_pw);
+
+                        var sdpa_pw = try tnx.qsa.qsaGatherSdpaTreePooled(q_pw, k_pw, v_pw, kv_pool_pw, sr_a, dst_a, null, anc_pw, kv_dep_pw, lanes_pw[0..b_pw], ratio_p, attn_scale_p, s);
+                        defer cmm.freeArr(&sdpa_pw);
+                        const kd1 = try tnx.qsa.qsaKvPoolAppendBatch(kv_pool_pw, k_pw, v_pw, sr_a, dst_a, src_a, len_a, kv_dep_pw, b_c, 2, s);
+                        cmm.freeArr(&kv_dep_pw);
+                        kv_dep_pw = kd1;
+                        const kd2 = try tnx.qsa.qsaKvPoolAppendBatchPathPack(kv_pool_pw, k_pw, v_pw, sr_a, dst_a, src_a, packs_a, kv_dep_pw, b_c, 2, s);
+                        cmm.freeArr(&kv_dep_pw);
+                        kv_dep_pw = kd2;
+                        const qd1 = try tnx.qsa.qsaPoolCommitTailsAndBlocks(tail_pool_pw, pk_pool_pw, rk_pw, aw_p.idx_k_norm, sr_a, src_a, len_a, ot_a, db_a, qsa_dep_pw, b_c, rope_dims_p, c.rope_theta, c.rms_norm_eps, s);
+                        cmm.freeArr(&qsa_dep_pw);
+                        qsa_dep_pw = qd1;
+                        const qd2 = try tnx.qsa.qsaPoolCommitTailsAndBlocksPathPack(tail_pool_pw, pk_pool_pw, rk_pw, aw_p.idx_k_norm, sr_a, src_a, packs_a, ot_a, db_a, qsa_dep_pw, b_c, rope_dims_p, c.rope_theta, c.rms_norm_eps, s);
+                        cmm.freeArr(&qsa_dep_pw);
+                        qsa_dep_pw = qd2;
+
+                        const ev_qp = [_]Array{ sdpa_pw, kv_dep_pw, qsa_dep_pw };
+                        const ev_v = mlx.mlx_vector_array_new_data(&ev_qp, ev_qp.len);
+                        defer _ = mlx.mlx_vector_array_free(ev_v);
+                        try mlx.check(mlx.mlx_eval(ev_v));
+                    }
+                }
+            }
+        }
     }
 
     _ = mlx.mlx_synchronize(s);

@@ -4014,39 +4014,64 @@ pub const TrunkGroupKvPool = struct {
         };
         var ev_buf: [max_pool_layers * 3]Array = @splat(.{ .ctx = null });
         var ev_n: usize = 0;
+        const use_inplace_grow = (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) and mlx.hasSliceUpdateInplace();
         for (0..n_layers) |qi| {
             {
                 var z = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(z);
+                errdefer cmm.freeArr(&z);
                 try mlx.check(mlx.mlx_zeros(&z, &kv_sh, 5, .bfloat16, s));
-                var upd = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(upd);
-                try mlx.check(mlx.mlx_slice_update(&upd, z, self.kv_pool[qi], &[_]c_int{ 0, 0, 0, 0, 0 }, 5, &[_]c_int{ @intCast(old_cap), 2, hkv, kv_cap, 256 }, 5, &st5, 5, s));
-                new_kvs[qi] = upd;
-                ev_buf[ev_n] = upd;
-                ev_n += 1;
+                if (use_inplace_grow) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(z, self.kv_pool[qi], &[_]c_int{ 0, 0, 0, 0, 0 }, 5, &[_]c_int{ @intCast(old_cap), 2, hkv, kv_cap, 256 }, 5, &st5, 5, s));
+                    new_kvs[qi] = z;
+                    ev_buf[ev_n] = z;
+                    ev_n += 1;
+                } else {
+                    defer cmm.freeArr(&z);
+                    var upd = mlx.mlx_array_new();
+                    errdefer cmm.freeArr(&upd);
+                    try mlx.check(mlx.mlx_slice_update(&upd, z, self.kv_pool[qi], &[_]c_int{ 0, 0, 0, 0, 0 }, 5, &[_]c_int{ @intCast(old_cap), 2, hkv, kv_cap, 256 }, 5, &st5, 5, s));
+                    new_kvs[qi] = upd;
+                    ev_buf[ev_n] = upd;
+                    ev_n += 1;
+                }
             }
             {
                 var z = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(z);
+                errdefer cmm.freeArr(&z);
                 try mlx.check(mlx.mlx_zeros(&z, &tail_sh, 3, .bfloat16, s));
-                var upd = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(upd);
-                try mlx.check(mlx.mlx_slice_update(&upd, z, self.raw_tail_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), 3, 128 }, 3, &st3, 3, s));
-                new_tails[qi] = upd;
-                ev_buf[ev_n] = upd;
-                ev_n += 1;
+                if (use_inplace_grow) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(z, self.raw_tail_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), 3, 128 }, 3, &st3, 3, s));
+                    new_tails[qi] = z;
+                    ev_buf[ev_n] = z;
+                    ev_n += 1;
+                } else {
+                    defer cmm.freeArr(&z);
+                    var upd = mlx.mlx_array_new();
+                    errdefer cmm.freeArr(&upd);
+                    try mlx.check(mlx.mlx_slice_update(&upd, z, self.raw_tail_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), 3, 128 }, 3, &st3, 3, s));
+                    new_tails[qi] = upd;
+                    ev_buf[ev_n] = upd;
+                    ev_n += 1;
+                }
             }
             {
                 var z = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(z);
+                errdefer cmm.freeArr(&z);
                 try mlx.check(mlx.mlx_zeros(&z, &pool_sh, 3, .bfloat16, s));
-                var upd = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(upd);
-                try mlx.check(mlx.mlx_slice_update(&upd, z, self.pooled_k_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), max_nb, 128 }, 3, &st3, 3, s));
-                new_pooled[qi] = upd;
-                ev_buf[ev_n] = upd;
-                ev_n += 1;
+                if (use_inplace_grow) {
+                    try mlx.check(mlx.mlx_slice_update_inplace(z, self.pooled_k_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), max_nb, 128 }, 3, &st3, 3, s));
+                    new_pooled[qi] = z;
+                    ev_buf[ev_n] = z;
+                    ev_n += 1;
+                } else {
+                    defer cmm.freeArr(&z);
+                    var upd = mlx.mlx_array_new();
+                    errdefer cmm.freeArr(&upd);
+                    try mlx.check(mlx.mlx_slice_update(&upd, z, self.pooled_k_pool[qi], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ @intCast(old_cap), max_nb, 128 }, 3, &st3, 3, s));
+                    new_pooled[qi] = upd;
+                    ev_buf[ev_n] = upd;
+                    ev_n += 1;
+                }
             }
         }
         const ev = mlx.mlx_vector_array_new_data(&ev_buf, ev_n);
