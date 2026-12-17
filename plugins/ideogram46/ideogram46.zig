@@ -90,6 +90,13 @@ pub fn tmpDropAll() void {
     for (tmp_list.items) |it| _ = c.mlx_array_free(it);
     tmp_list.clearRetainingCapacity();
 }
+/// Frees an owned mlx_array handle and nulls it (safe on empty handles).
+pub fn freeOwned(p: *A) void {
+    if (p.ctx != null) {
+        _ = c.mlx_array_free(p.*);
+        p.* = .{};
+    }
+}
 
 // ── mlx primitives (C API) ──
 
@@ -202,16 +209,19 @@ fn negA(x: A, s: S) !A {
     return track(o);
 }
 pub fn siluA(x: A, s: S) !A {
-    // x * expit(x) = x / (1 + exp(-x))
-    const nx = try negA(x, s);
-    const e = try expA(nx, s);
-    free(nx);
-    const one = try scalarA(1, s);
-    const d = try addA(one, e, s);
-    free(e);
-    const r = try divA(x, d, s);
-    free(d);
-    return r;
+    // x * sigmoid(x), dtype-preserving (no f32 scalar promotion).
+    var sg = c.mlx_array_new();
+    try chk(c.mlx_sigmoid(&sg, x, s));
+    _ = track(sg);
+    return mulA(x, sg, s);
+}
+/// A scalar in `x`'s dtype (avoid bf16 + f32 promotion).
+pub fn scalarLike(x: A, v: f32, s: S) !A {
+    const f = c.mlx_array_new_float(v);
+    defer free(f);
+    var o = c.mlx_array_new();
+    try chk(c.mlx_astype(&o, f, c.mlx_array_dtype(x), s));
+    return track(o);
 }
 fn divA(a: A, b: A, s: S) !A {
     var o = c.mlx_array_new();
@@ -391,30 +401,47 @@ const Deq = struct { a: A, owned: bool };
 fn dequantFp8(w: *const Weights, key: []const u8, s: S) !Deq {
     _ = s;
     const v = try w.need(key);
-    const sk = try std.fmt.allocPrint(std.heap.c_allocator, "{s}_scale", .{key});
-    defer std.heap.c_allocator.free(sk);
-    const scale = w.get(sk) orelse return .{ .a = v, .owned = false };
-    _ = c.mlx_array_eval(v);
-    _ = c.mlx_array_eval(scale);
     const nd = c.mlx_array_ndim(v);
+    if (nd < 1 or nd > 8) return error.UnsupportedFp8Layout;
     const sh = c.mlx_array_shape(v);
     var dims: [8]c_int = undefined;
     var n: usize = 1;
     for (0..nd) |i| {
+        if (sh[i] <= 0) return error.UnsupportedFp8Layout;
         dims[i] = sh[i];
-        n *= @intCast(sh[i]);
+        n = std.math.mul(usize, n, @intCast(sh[i])) catch return error.UnsupportedFp8Layout;
     }
-    const rows: usize = if (nd > 0) @intCast(sh[0]) else 1;
-    const cols = n / @max(rows, 1);
+    const rows: usize = @intCast(sh[0]);
+    if (rows == 0 or n == 0 or n % rows != 0) return error.UnsupportedFp8Layout;
+    const cols = n / rows;
+    if (c.mlx_array_size(v) != n) return error.UnsupportedFp8Layout;
     const isz = c.mlx_array_itemsize(v);
+    if (isz != 1 and isz != 2) return error.UnsupportedFp8Layout;
+
+    const sk = try std.fmt.allocPrint(std.heap.c_allocator, "{s}_scale", .{key});
+    defer std.heap.c_allocator.free(sk);
+    const scale = w.get(sk) orelse {
+        // A non-fp8 (e.g. bf16) tensor without a scale is used as-is.
+        if (isz == 2) return .{ .a = v, .owned = false };
+        return error.UnsupportedScaleLayout;
+    };
     if (isz != 1) return error.UnsupportedFp8Layout;
-    const src = c.mlx_array_data_uint8(v) orelse return error.NoData;
-    // scale: f32 (4 bytes) or bf16 (2 bytes)
+    _ = c.mlx_array_eval(v);
+    _ = c.mlx_array_eval(scale);
+    const sdt = c.mlx_array_dtype(scale);
+    if (c.mlx_array_ndim(scale) != 1) return error.UnsupportedScaleLayout;
+    const ssh = c.mlx_array_shape(scale);
+    if (@as(usize, @intCast(ssh[0])) != rows) return error.UnsupportedScaleLayout;
+    if (c.mlx_array_size(scale) != rows) return error.UnsupportedScaleLayout;
     const ssz = c.mlx_array_itemsize(scale);
+    if (sdt != DT_F32 and sdt != DT_BF16) return error.UnsupportedScaleLayout;
+    if ((sdt == DT_F32 and ssz != 4) or (sdt == DT_BF16 and ssz != 2)) return error.UnsupportedScaleLayout;
+
+    const src = c.mlx_array_data_uint8(v) orelse return error.NoData;
     const tbl = e4m3Table();
     const out = try std.heap.c_allocator.alloc(u16, n);
     errdefer std.heap.c_allocator.free(out);
-    if (ssz == 4) {
+    if (sdt == DT_F32) {
         const sp = c.mlx_array_data_float32(scale) orelse return error.NoData;
         for (0..rows) |r| {
             const sc = sp[r];
@@ -440,12 +467,14 @@ fn dequantFp8(w: *const Weights, key: []const u8, s: S) !Deq {
 /// Dequantize an fp8 linear weight and materialize it transposed to (in, out)
 /// once at load time, so forward passes need no per-call weight transpose.
 pub fn dequantT(w: *const Weights, key: []const u8, s: S) !A {
-    const dq = try dequantFp8(w, key, s);
+    var dq = try dequantFp8(w, key, s);
+    errdefer if (dq.owned) freeOwned(&dq.a);
     var o = c.mlx_array_new();
+    errdefer freeOwned(&o);
     const ax = [_]c_int{ 1, 0 };
     try chk(c.mlx_transpose_axes(&o, dq.a, &ax, 2, s));
     _ = c.mlx_array_eval(o);
-    if (dq.owned) tmpFree(dq.a);
+    if (dq.owned) freeOwned(&dq.a);
     return o;
 }
 
@@ -457,12 +486,71 @@ fn takeA(table: A, idx: A, s: S) !A {
 
 // ── DiT ──
 
+const QWeight = struct { wq: A, scales: A, biases: A };
+
+fn emptyQ() QWeight {
+    return .{ .wq = .{}, .scales = .{}, .biases = .{} };
+}
+fn freeQ(q: *QWeight) void {
+    freeOwned(&q.wq);
+    freeOwned(&q.scales);
+    freeOwned(&q.biases);
+}
+
+/// Dequantize an fp8 linear weight and quantize it to MLX affine int8 (group 64),
+/// matching the reference MLX transformer's bits=8 quantization of layers.*.
+fn dequantQ(w: *const Weights, key: []const u8, s: S) !QWeight {
+    var dq = try dequantFp8(w, key, s);
+    errdefer if (dq.owned) freeOwned(&dq.a);
+    var qv = c.mlx_vector_array_new();
+    defer _ = c.mlx_vector_array_free(qv);
+    const none = A{ .ctx = null };
+    try chk(c.mlx_quantize(&qv, dq.a, .{ .value = 64, .has_value = true }, .{ .value = 8, .has_value = true }, "affine", none, s));
+    var q = emptyQ();
+    errdefer freeQ(&q);
+    try chk(c.mlx_vector_array_get(&q.wq, qv, 0));
+    try chk(c.mlx_vector_array_get(&q.scales, qv, 1));
+    try chk(c.mlx_vector_array_get(&q.biases, qv, 2));
+    _ = c.mlx_array_eval(q.wq);
+    _ = c.mlx_array_eval(q.scales);
+    _ = c.mlx_array_eval(q.biases);
+    if (dq.owned) freeOwned(&dq.a);
+    return q;
+}
+
+fn linearWQ(x: A, q: QWeight, b: ?A, s: S) !A {
+    var o = c.mlx_array_new();
+    try chk(c.mlx_quantized_matmul(&o, x, q.wq, q.scales, q.biases, true, .{ .value = 64, .has_value = true }, .{ .value = 8, .has_value = true }, "affine", s));
+    _ = track(o);
+    if (b) |bb| return addA(o, bb, s);
+    return o;
+}
+
 const Block = struct {
-    qkv_w: A, o_w: A, nq_w: A, nk_w: A,
-    w1: A, w2: A, w3: A,
+    qkv_w: QWeight, o_w: QWeight, nq_w: A, nk_w: A,
+    w1: QWeight, w2: QWeight, w3: QWeight,
     an1: A, fn1: A, an2: A, fn2: A,
-    ada_w: A, ada_b: A,
+    ada_w: QWeight, ada_b: A,
 };
+
+fn emptyBlock() Block {
+    return .{
+        .qkv_w = emptyQ(), .o_w = emptyQ(), .nq_w = .{}, .nk_w = .{},
+        .w1 = emptyQ(), .w2 = emptyQ(), .w3 = emptyQ(),
+        .an1 = .{}, .fn1 = .{}, .an2 = .{}, .fn2 = .{},
+        .ada_w = emptyQ(), .ada_b = .{},
+    };
+}
+/// Frees only the arrays this plugin owns (dequantized/quantized weights);
+/// borrowed handles are left to the weight maps.
+fn freeBlock(b: *Block) void {
+    freeQ(&b.qkv_w);
+    freeQ(&b.o_w);
+    freeQ(&b.w1);
+    freeQ(&b.w2);
+    freeQ(&b.w3);
+    freeQ(&b.ada_w);
+}
 
 pub const Dit = struct {
     input_proj_w: A, input_proj_b: A,
@@ -474,83 +562,124 @@ pub const Dit = struct {
     blocks: []Block,
     fin_lin_w: A, fin_lin_b: A, fin_ada_w: A, fin_ada_b: A,
 
-    pub fn load(w: *const Weights, s: S) !Dit {
-        const a = std.heap.c_allocator;
-        const blocks = try a.alloc(Block, LAYERS);
-        for (blocks, 0..) |*b, i| {
-            const p = try std.fmt.allocPrint(a, "layers.{d}.", .{i});
-            defer a.free(p);
-            b.* = .{
-                .qkv_w = try dequantT(w, try std.fmt.allocPrint(a, "{s}attention.qkv.weight", .{p}), s),
-                .o_w = try dequantT(w, try std.fmt.allocPrint(a, "{s}attention.o.weight", .{p}), s),
-                .nq_w = try w.need(try std.fmt.allocPrint(a, "{s}attention.norm_q.weight", .{p})),
-                .nk_w = try w.need(try std.fmt.allocPrint(a, "{s}attention.norm_k.weight", .{p})),
-                .w1 = try dequantT(w, try std.fmt.allocPrint(a, "{s}feed_forward.w1.weight", .{p}), s),
-                .w2 = try dequantT(w, try std.fmt.allocPrint(a, "{s}feed_forward.w2.weight", .{p}), s),
-                .w3 = try dequantT(w, try std.fmt.allocPrint(a, "{s}feed_forward.w3.weight", .{p}), s),
-                .an1 = try w.need(try std.fmt.allocPrint(a, "{s}attention_norm1.weight", .{p})),
-                .fn1 = try w.need(try std.fmt.allocPrint(a, "{s}ffn_norm1.weight", .{p})),
-                .an2 = try w.need(try std.fmt.allocPrint(a, "{s}attention_norm2.weight", .{p})),
-                .fn2 = try w.need(try std.fmt.allocPrint(a, "{s}ffn_norm2.weight", .{p})),
-                .ada_w = try dequantT(w, try std.fmt.allocPrint(a, "{s}adaln_modulation.weight", .{p}), s),
-                .ada_b = try w.need(try std.fmt.allocPrint(a, "{s}adaln_modulation.bias", .{p})),
-            };
-        }
+    fn empty(blocks: []Block) Dit {
         return .{
-            .input_proj_w = try dequantT(w, "input_proj.weight", s),
-            .input_proj_b = try w.need("input_proj.bias"),
-            .ref_proj_w = try dequantT(w, "ref_latent_proj.weight", s),
-            .ref_proj_b = try w.need("ref_latent_proj.bias"),
-            .llm_norm_w = try w.need("llm_cond_norm.weight"),
-            .llm_proj_w = try dequantT(w, "llm_cond_proj.weight", s),
-            .llm_proj_b = try w.need("llm_cond_proj.bias"),
-            .te_in_w = try dequantT(w, "t_embedding.mlp_in.weight", s),
-            .te_in_b = try w.need("t_embedding.mlp_in.bias"),
-            .te_out_w = try dequantT(w, "t_embedding.mlp_out.weight", s),
-            .te_out_b = try w.need("t_embedding.mlp_out.bias"),
-            .adaln_w = try dequantT(w, "adaln_proj.weight", s),
-            .adaln_b = try w.need("adaln_proj.bias"),
-            .img_ind_w = try w.need("embed_image_indicator.weight"),
-            .ref_ind_w = try w.need("reference_latent_indicator.weight"),
+            .input_proj_w = .{}, .input_proj_b = .{},
+            .ref_proj_w = .{}, .ref_proj_b = .{},
+            .llm_norm_w = .{}, .llm_proj_w = .{}, .llm_proj_b = .{},
+            .te_in_w = .{}, .te_in_b = .{}, .te_out_w = .{}, .te_out_b = .{},
+            .adaln_w = .{}, .adaln_b = .{},
+            .img_ind_w = .{}, .ref_ind_w = .{},
             .blocks = blocks,
-            .fin_lin_w = try dequantT(w, "final_layer.linear.weight", s),
-            .fin_lin_b = try w.need("final_layer.linear.bias"),
-            .fin_ada_w = try dequantT(w, "final_layer.adaln_modulation.weight", s),
-            .fin_ada_b = try w.need("final_layer.adaln_modulation.bias"),
+            .fin_lin_w = .{}, .fin_lin_b = .{}, .fin_ada_w = .{}, .fin_ada_b = .{},
         };
     }
 
+    pub fn deinit(self: *Dit) void {
+        for (self.blocks) |*b| freeBlock(b);
+        if (self.blocks.len > 0) std.heap.c_allocator.free(self.blocks);
+        self.blocks = &.{};
+        freeOwned(&self.input_proj_w);
+        freeOwned(&self.ref_proj_w);
+        freeOwned(&self.llm_proj_w);
+        freeOwned(&self.te_in_w);
+        freeOwned(&self.te_out_w);
+        freeOwned(&self.adaln_w);
+        freeOwned(&self.fin_lin_w);
+        freeOwned(&self.fin_ada_w);
+    }
+
+    pub fn load(w: *const Weights, s: S) !Dit {
+        const a = std.heap.c_allocator;
+        const blocks = try a.alloc(Block, LAYERS);
+        for (blocks) |*b| b.* = emptyBlock();
+        var d = Dit.empty(blocks);
+        errdefer d.deinit();
+        for (blocks, 0..) |*b, i| {
+            const p = try std.fmt.allocPrint(a, "layers.{d}.", .{i});
+            defer a.free(p);
+            const k = struct {
+                fn get(ww: *const Weights, aa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !A {
+                    const key = try std.fmt.allocPrint(aa, fmt, args);
+                    defer aa.free(key);
+                    return ww.need(key);
+                }
+                fn dequant(ww: *const Weights, ss: S, aa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !A {
+                    const key = try std.fmt.allocPrint(aa, fmt, args);
+                    defer aa.free(key);
+                    return dequantT(ww, key, ss);
+                }
+                fn quant(ww: *const Weights, ss: S, aa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !QWeight {
+                    const key = try std.fmt.allocPrint(aa, fmt, args);
+                    defer aa.free(key);
+                    return dequantQ(ww, key, ss);
+                }
+            };
+            b.qkv_w = try k.quant(w, s, a, "{s}attention.qkv.weight", .{p});
+            b.o_w = try k.quant(w, s, a, "{s}attention.o.weight", .{p});
+            b.nq_w = try k.get(w, a, "{s}attention.norm_q.weight", .{p});
+            b.nk_w = try k.get(w, a, "{s}attention.norm_k.weight", .{p});
+            b.w1 = try k.quant(w, s, a, "{s}feed_forward.w1.weight", .{p});
+            b.w2 = try k.quant(w, s, a, "{s}feed_forward.w2.weight", .{p});
+            b.w3 = try k.quant(w, s, a, "{s}feed_forward.w3.weight", .{p});
+            b.an1 = try k.get(w, a, "{s}attention_norm1.weight", .{p});
+            b.fn1 = try k.get(w, a, "{s}ffn_norm1.weight", .{p});
+            b.an2 = try k.get(w, a, "{s}attention_norm2.weight", .{p});
+            b.fn2 = try k.get(w, a, "{s}ffn_norm2.weight", .{p});
+            b.ada_w = try k.quant(w, s, a, "{s}adaln_modulation.weight", .{p});
+            b.ada_b = try k.get(w, a, "{s}adaln_modulation.bias", .{p});
+        }
+        d.input_proj_w = try dequantT(w, "input_proj.weight", s);
+        d.input_proj_b = try w.need("input_proj.bias");
+        d.ref_proj_w = try dequantT(w, "ref_latent_proj.weight", s);
+        d.ref_proj_b = try w.need("ref_latent_proj.bias");
+        d.llm_norm_w = try w.need("llm_cond_norm.weight");
+        d.llm_proj_w = try dequantT(w, "llm_cond_proj.weight", s);
+        d.llm_proj_b = try w.need("llm_cond_proj.bias");
+        d.te_in_w = try dequantT(w, "t_embedding.mlp_in.weight", s);
+        d.te_in_b = try w.need("t_embedding.mlp_in.bias");
+        d.te_out_w = try dequantT(w, "t_embedding.mlp_out.weight", s);
+        d.te_out_b = try w.need("t_embedding.mlp_out.bias");
+        d.adaln_w = try dequantT(w, "adaln_proj.weight", s);
+        d.adaln_b = try w.need("adaln_proj.bias");
+        d.img_ind_w = try w.need("embed_image_indicator.weight");
+        d.ref_ind_w = try w.need("reference_latent_indicator.weight");
+        d.fin_lin_w = try dequantT(w, "final_layer.linear.weight", s);
+        d.fin_lin_b = try w.need("final_layer.linear.bias");
+        d.fin_ada_w = try dequantT(w, "final_layer.adaln_modulation.weight", s);
+        d.fin_ada_b = try w.need("final_layer.adaln_modulation.bias");
+        return d;
+    }
+
     /// static_part: everything independent of x and t, once per image.
-    /// llm: (1, total, 53248) zero-padded outside text positions; ind: (total,) i32.
+    /// llm: (1, L, 53248) text-only features (text tokens are the prefix); ind: (total,) i32.
     pub fn staticPart(self: *const Dit, llm: A, ind: A, s: S) !struct { h: A, m_out: A } {
         var shb: [8]c_int = undefined;
         _ = shapeOf(ind, &shb);
-        const L = shb[0];
-        const dims3 = [_]c_int{ 1, L, 1 };
-        const m_llm = try eqA(ind, intA(LLM_TOK), s);
-        const m_llm_b = try astype(try reshape(m_llm, &dims3, s), DT_BF16, s);
-        free(m_llm);
-        const m_out = try eqA(ind, intA(OUT_IMG), s);
-        const m_ref = try eqA(ind, intA(REF_LAT), s);
-        const m_ref_b = try astype(try reshape(m_ref, &dims3, s), DT_BF16, s);
-        const m_out_b = try astype(try reshape(m_out, &dims3, s), DT_BF16, s);
-        const llm_m = try mulA(llm, m_llm_b, s);
-        const normed = try rmsNorm(llm_m, self.llm_norm_w, 1e-6, s);
-        var h = try linearW(normed, self.llm_proj_w, self.llm_proj_b, s);
-        h = try mulA(h, m_llm_b, s);
-        const zsh = [_]c_int{ 1, L, REF_IN_CH };
+        const total: c_int = shb[0];
+        _ = shapeOf(llm, &shb);
+        const L: c_int = shb[1];
+        const n_img: c_int = total - L;
+        // Project only the text rows; image positions are exactly zero before indicators,
+        // instead of projecting the zero-padded image rows too.
+        const normed = try rmsNorm(llm, self.llm_norm_w, 1e-6, s);
+        const h_text = try linearW(normed, self.llm_proj_w, self.llm_proj_b, s);
+        const zsh = [_]c_int{ 1, n_img, EMB };
         var zero: A = c.mlx_array_new();
         try chk(c.mlx_zeros(&zero, &zsh, 3, DT_BF16, s));
         _ = track(zero);
-        const ref_t = try linearW(zero, self.ref_proj_w, self.ref_proj_b, s);
+        var h = try concat(&.{ h_text, zero }, 1, s);
         free(zero);
-        h = try addA(h, try mulA(try mulA(ref_t, m_ref_b, s), m_ref_b, s), s);
+        const dims3 = [_]c_int{ 1, total, 1 };
+        const m_out = try eqA(ind, intA(OUT_IMG), s);
+        const m_ref = try eqA(ind, intA(REF_LAT), s);
         const m_out_i = try astype(m_out, DT_I32, s);
         const m_ref_i = try astype(m_ref, DT_I32, s);
-        const dsh = [_]c_int{ 1, L, EMB };
+        const dsh = [_]c_int{ 1, total, EMB };
         const h1 = try addA(h, try reshape(try gatherA(self.img_ind_w, m_out_i, s), &dsh, s), s);
         h = try addA(h1, try reshape(try gatherA(self.ref_ind_w, m_ref_i, s), &dsh, s), s);
-        free(m_llm_b); free(m_ref_b); free(m_out_b); free(m_out_i); free(m_ref_i);
+        free(m_out_i);
+        free(m_ref_i);
         const m_out_ret = try astype(try reshape(m_out, &dims3, s), DT_BF16, s);
         free(m_out);
         _ = c.mlx_array_eval(h);
@@ -566,11 +695,11 @@ pub const Dit = struct {
         const te = try embedScalar(t, self, s);
         const ada_raw = try linearW(te, self.adaln_w, self.adaln_b, s);
         const ada = try siluA(ada_raw, s);
-        _ = c.mlx_array_eval(h);
+        // Build the whole 34-layer graph lazily, releasing block handles as we go,
+        // and evaluate once per step like the reference MLX transformer.
         tmpKeepEval(&.{ h, ada });
         for (self.blocks) |*b| {
             const nh = try blockFwd(b, h, cos, sin, ada, s);
-            _ = c.mlx_array_eval(nh);
             tmpKeepEval(&.{ nh, ada });
             tmpFree(h);
             h = nh;
@@ -581,8 +710,8 @@ pub const Dit = struct {
         const mod = try addA(one, fmod, s);
         const out = try linearW(try mulA(ln, mod, s), self.fin_lin_w, self.fin_lin_b, s);
         const outf = try astype(out, DT_F32, s);
-        _ = c.mlx_array_eval(outf);
         tmpKeepEval(&.{outf});
+        _ = c.mlx_array_eval(outf);
         tmpFree(h);
         tmpFree(ada);
         return outf;
@@ -620,7 +749,7 @@ fn embedScalar(t: A, d: *const Dit, s: S) !A {
 }
 
 fn blockFwd(b: *const Block, x: A, cos: A, sin: A, ada: A, s: S) !A {
-    const mod = try linearW(ada, b.ada_w, b.ada_b, s);
+    const mod = try linearWQ(ada, b.ada_w, b.ada_b, s);
     const q: c_int = @intCast(EMB);
     const s_msa = try sliceLast(mod, 0, q, s);
     const g_msa = try sliceLast(mod, q, 2 * q, s);
@@ -641,7 +770,7 @@ fn blockFwd(b: *const Block, x: A, cos: A, sin: A, ada: A, s: S) !A {
 fn attnPart(b: *const Block, x: A, cos: A, sin: A, s: S) !A {
     var shb: [8]c_int = undefined; const nsh = shapeOf(x, &shb); const sh = shb[0..nsh];
     const L = sh[1];
-    const qkv = try linearW(x, b.qkv_w, null, s);
+    const qkv = try linearWQ(x, b.qkv_w, null, s);
     const r = try reshape(qkv, &.{ 1, @intCast(L), 3, @intCast(HEADS), @intCast(HEAD_DIM) }, s);
     const d4 = [_]c_int{ 1, @intCast(L), @intCast(HEADS), @intCast(HEAD_DIM) };
     const q = try transpose(try reshape(try sliceAxis(r, 2, 0, 1, s), &d4, s), &.{ 0, 2, 1, 3 }, s);
@@ -653,13 +782,13 @@ fn attnPart(b: *const Block, x: A, cos: A, sin: A, s: S) !A {
     const kr = try addA(try mulA(kn, cos, s), try mulA(try rotHalf(kn, s), sin, s), s);
     const out = try sdpa(qr, kr, v, 0.0625, s);
     const back = try reshape(try transpose(out, &.{ 0, 2, 1, 3 }, s), &.{ 1, @intCast(L), @intCast(EMB) }, s);
-    return linearW(back, b.o_w, null, s);
+    return linearWQ(back, b.o_w, null, s);
 }
 
 fn mlpPart(b: *const Block, x: A, s: S) !A {
-    const g = try siluA(try linearW(x, b.w1, null, s), s);
-    const u = try linearW(x, b.w3, null, s);
-    return linearW(try mulA(g, u, s), b.w2, null, s);
+    const g = try siluA(try linearWQ(x, b.w1, null, s), s);
+    const u = try linearWQ(x, b.w3, null, s);
+    return linearWQ(try mulA(g, u, s), b.w2, null, s);
 }
 
 // ── rope (mrope: 3 axes, sections 24/20/20 of head_dim/2) ──
@@ -696,8 +825,9 @@ pub fn ropeCosSin(pos: A, s: S) !struct { cos: A, sin: A } {
     const emb = try concat(&.{ ft, ft }, 2, s); // (1,L,256)
     const cs = try cosA(emb, s);
     const sn = try sinA(emb, s);
-    const rcos = try reshape(cs, &.{ 1, 1, @intCast(L), @intCast(HEAD_DIM) }, s);
-    const rsin = try reshape(sn, &.{ 1, 1, @intCast(L), @intCast(HEAD_DIM) }, s);
+    // Reference casts the f32 rotary table to bf16 before attention.
+    const rcos = try astype(try reshape(cs, &.{ 1, 1, @intCast(L), @intCast(HEAD_DIM) }, s), DT_BF16, s);
+    const rsin = try astype(try reshape(sn, &.{ 1, 1, @intCast(L), @intCast(HEAD_DIM) }, s), DT_BF16, s);
     _ = c.mlx_array_eval(rcos);
     _ = c.mlx_array_eval(rsin);
     tmpKeepEval(&.{ rcos, rsin });

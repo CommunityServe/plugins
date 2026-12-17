@@ -3,7 +3,7 @@
   "title": "Ideogram 4.6 dev - Text to Image",
   "kind": "media",
   "version": "0.1.0",
-  "summary": "Ideogram 4.6 dev text-to-image on /v1/images/generations: Qwen3-VL text encoder, 34-layer adaLN DiT and Flux2 VAE decoder, 12-step turbo sampler, fp8 packs.",
+  "summary": "Ideogram 4.6 dev text-to-image on /v1/images/generations: Qwen3-VL text encoder, int8-quantized 34-layer adaLN DiT and Flux2 VAE decoder, 12-step turbo sampler, fp8 packs.",
   "models": [
     "Ideogram-4.6-dev-fp8 (model_index Ideogram46Pipeline, model_type ideogram46)"
   ],

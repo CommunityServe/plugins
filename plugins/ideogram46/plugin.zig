@@ -44,89 +44,144 @@ const Engine = struct {
 fn billLoad(_: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64 {
     return config.billLoad();
 }
-fn billRequest(_: *const abi.PackDir, _: *const abi.Machine, _: abi.Str) callconv(.c) u64 {
-    return config.billRequest();
+fn billRequest(_: *const abi.PackDir, _: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
+    return config.billRequestBytes(body.slice());
 }
 
-fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+const LoadError = error{
+    TransformerMissing,
+    TransformerLoad,
+    TextEncoderLoad,
+    VaeLoad,
+    TokenizerMissing,
+    TokenizerParse,
+    UnsupportedFp8Layout,
+    UnsupportedScaleLayout,
+    MissingWeight,
+    OutOfMemory,
+};
+
+fn loadEngine(ctx: *const abi.LoadCtx) LoadError!*Engine {
     const s: c.mlx_stream = .{ .ctx = ctx.stream.ctx };
     const cpu = c.mlx_default_cpu_stream_new();
     defer _ = c.mlx_stream_free(cpu);
-    const wmap = ig.loadSafetensors(ctx.model_dir.slice(), "transformer", cpu) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: transformer weights missing");
-        return null;
-    };
+    var wmap = ig.loadSafetensors(ctx.model_dir.slice(), "transformer", cpu) catch
+        return error.TransformerMissing;
     const w = gpa.create(ig.Weights) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: oom");
-        return null;
+        wmap.deinit();
+        return error.OutOfMemory;
     };
     w.* = wmap;
-    const dit = ig.Dit.load(w, s) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: transformer load failed");
-        return null;
+    errdefer {
+        w.deinit();
+        gpa.destroy(w);
+    }
+    var dit = ig.Dit.load(w, s) catch |err| return switch (err) {
+        error.UnsupportedFp8Layout => error.UnsupportedFp8Layout,
+        error.UnsupportedScaleLayout => error.UnsupportedScaleLayout,
+        error.MissingWeight => error.MissingWeight,
+        else => error.TransformerLoad,
     };
-    const te = te_mod.TextEncoder.load(w, s) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: text encoder load failed");
-        return null;
+    errdefer dit.deinit();
+    var te = te_mod.TextEncoder.load(w, s) catch |err| return switch (err) {
+        error.UnsupportedFp8Layout => error.UnsupportedFp8Layout,
+        error.UnsupportedScaleLayout => error.UnsupportedScaleLayout,
+        error.MissingWeight => error.MissingWeight,
+        else => error.TextEncoderLoad,
     };
-    const vae = vae_mod.Vae.load(w, s) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: vae load failed");
-        return null;
-    };
-    const tj_buf = gpa.alloc(u8, 32 << 20) catch return null;
+    errdefer te.deinit();
+    const vae = vae_mod.Vae.load(w, s) catch return error.VaeLoad;
+    const tj_buf = gpa.alloc(u8, 32 << 20) catch return error.OutOfMemory;
     defer gpa.free(tj_buf);
     var tj_len: usize = 0;
-    if (ctx.dir.read(ctx.dir.ctx, abi.Str.of("tokenizer/tokenizer.json"), tj_buf.ptr, tj_buf.len, &tj_len).code != .ok) {
-        out.* = Verdict.refuse(.failed, "ideogram46: tokenizer missing");
-        return null;
-    }
-    const tok = gpa.create(tok_mod.Tokenizer) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: oom");
-        return null;
-    };
-    tok.* = tok_mod.Tokenizer.load(gpa, tj_buf[0..tj_len]) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: tokenizer parse failed");
-        return null;
-    };
-    const e = gpa.create(Engine) catch {
-        out.* = Verdict.refuse(.failed, "ideogram46: out of memory");
-        return null;
-    };
+    if (ctx.dir.read(ctx.dir.ctx, abi.Str.of("tokenizer/tokenizer.json"), tj_buf.ptr, tj_buf.len, &tj_len).code != .ok)
+        return error.TokenizerMissing;
+    const tok = gpa.create(tok_mod.Tokenizer) catch return error.OutOfMemory;
+    errdefer gpa.destroy(tok);
+    tok.* = tok_mod.Tokenizer.load(gpa, tj_buf[0..tj_len]) catch return error.TokenizerParse;
+    errdefer tok.deinit();
+    const e = gpa.create(Engine) catch return error.OutOfMemory;
     e.* = .{ .s = s, .w = w, .dit = dit, .te = te, .vae = vae, .tok = tok };
+    return e;
+}
+
+fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+    const e = loadEngine(ctx) catch |err| {
+        kit.log.err("ideogram46: load failed: {s}\n", .{@errorName(err)});
+        out.* = switch (err) {
+            error.TransformerMissing => Verdict.refuse(.failed, "ideogram46: transformer weights missing"),
+            error.TransformerLoad => Verdict.refuse(.failed, "ideogram46: transformer load failed"),
+            error.TextEncoderLoad => Verdict.refuse(.failed, "ideogram46: text encoder load failed"),
+            error.VaeLoad => Verdict.refuse(.failed, "ideogram46: vae load failed"),
+            error.TokenizerMissing => Verdict.refuse(.failed, "ideogram46: tokenizer missing"),
+            error.TokenizerParse => Verdict.refuse(.failed, "ideogram46: tokenizer parse failed"),
+            error.UnsupportedFp8Layout => Verdict.refuse(.unsupported, "ideogram46: unsupported fp8 weight layout"),
+            error.UnsupportedScaleLayout => Verdict.refuse(.unsupported, "ideogram46: unsupported fp8 scale layout"),
+            error.MissingWeight => Verdict.refuse(.failed, "ideogram46: pack is missing a required weight"),
+            error.OutOfMemory => Verdict.refuse(.failed, "ideogram46: out of memory"),
+        };
+        return null;
+    };
     return e;
 }
 
 fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
-    gpa.free(e.png_bytes);
+    if (e.png_bytes.len > 0) gpa.free(e.png_bytes);
+    e.dit.deinit();
+    e.te.deinit();
+    e.tok.deinit();
+    gpa.destroy(e.tok);
     e.w.deinit();
     gpa.destroy(e.w);
-    gpa.free(e.dit.blocks);
-    gpa.free(e.te.layers);
     gpa.destroy(e);
 }
 
 fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {
     const e: *Engine = @ptrCast(@alignCast(ep));
+    ig.trackOn();
+    defer ig.tmpDropAll();
     const body = req.body.slice();
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch
         return Verdict.refuse(.unsupported, "invalid JSON body");
     defer parsed.deinit();
+    if (parsed.value != .object) return Verdict.refuse(.unsupported, "body must be a JSON object");
     const obj = parsed.value.object;
-    const prompt = (obj.get("prompt") orelse return Verdict.refuse(.unsupported, "missing 'prompt'")).string;
-    const w: u32 = if (obj.get("width")) |v| @intCast(v.integer) else 1024;
-    const h: u32 = if (obj.get("height")) |v| @intCast(v.integer) else 1024;
-    const seed: u32 = if (obj.get("seed")) |v| @intCast(v.integer) else 0;
-    if (w % ig.PX_PER_TOKEN != 0 or h % ig.PX_PER_TOKEN != 0)
-        return Verdict.refuse(.unsupported, "width/height must be multiples of 16");
-    if (w > config.max_dim or h > config.max_dim)
+    const prompt = switch (obj.get("prompt") orelse return Verdict.refuse(.unsupported, "missing 'prompt'")) {
+        .string => |sv| sv,
+        else => return Verdict.refuse(.unsupported, "prompt must be a string"),
+    };
+    if (prompt.len == 0) return Verdict.refuse(.unsupported, "prompt must not be empty");
+    if (prompt.len > config.MAX_PROMPT_BYTES) return Verdict.refuse(.too_large, "prompt exceeds the byte cap");
+    const w_i: i64 = if (obj.get("width")) |v| switch (v) {
+        .integer => |iv| iv,
+        else => return Verdict.refuse(.unsupported, "width must be an integer"),
+    } else 1024;
+    const h_i: i64 = if (obj.get("height")) |v| switch (v) {
+        .integer => |iv| iv,
+        else => return Verdict.refuse(.unsupported, "height must be an integer"),
+    } else 1024;
+    const seed_i: i64 = if (obj.get("seed")) |v| switch (v) {
+        .integer => |iv| iv,
+        else => return Verdict.refuse(.unsupported, "seed must be an integer"),
+    } else 0;
+    if (w_i <= 0 or h_i <= 0)
+        return Verdict.refuse(.unsupported, "width/height must be positive");
+    if (w_i > config.max_dim or h_i > config.max_dim)
         return Verdict.refuse(.unsupported, "width/height exceed the 2048 px cap");
+    if (@mod(w_i, @as(i64, ig.PX_PER_TOKEN)) != 0 or @mod(h_i, @as(i64, ig.PX_PER_TOKEN)) != 0)
+        return Verdict.refuse(.unsupported, "width/height must be multiples of 16");
+    if (seed_i < 0 or seed_i > std.math.maxInt(u32))
+        return Verdict.refuse(.unsupported, "seed must fit in an unsigned 32-bit integer");
+    const w: u32 = @intCast(w_i);
+    const h: u32 = @intCast(h_i);
+    const seed: u32 = @intCast(seed_i);
 
     const s = e.s;
-    ig.trackOn();
     // caption JSON + chat wrapper, as server.py / pipeline._tokenize
     const caption = tok_mod.buildCaption(gpa, prompt) catch return Verdict.refuse(.failed, "caption failed");
     defer gpa.free(caption);
+    if (caption.len > config.MAX_PROMPT_BYTES * 8) return Verdict.refuse(.too_large, "prompt exceeds the byte cap");
     const chat = tok_mod.wrapChat(gpa, caption) catch return Verdict.refuse(.failed, "caption failed");
     defer gpa.free(chat);
     const ids = e.tok.encode(chat) catch return Verdict.refuse(.failed, "tokenize failed");
@@ -134,6 +189,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const L: i64 = @intCast(ids.len);
     if (L > config.MAX_PROMPT_TOKENS) return Verdict.refuse(.unsupported, "prompt exceeds 2048 tokens");
     var id_buf = gpa.alloc(c_int, @intCast(L)) catch return Verdict.refuse(.failed, "oom");
+    defer gpa.free(id_buf);
     for (ids, 0..) |id, i| id_buf[i] = @intCast(id);
     const ids_arr = i32Arr(id_buf.ptr, @intCast(L));
     defer _ = c.mlx_array_free(ids_arr);
@@ -148,25 +204,20 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     defer _ = c.mlx_array_free(llm);
 
     // full packed indicator: text tokens LLM_TOK, image tokens OUT_IMG
-    const ind_buf = gpa.alloc(i32, @intCast(total)) catch return Verdict.refuse(.failed, "oom");
+    var ind_buf = gpa.alloc(i32, @intCast(total)) catch return Verdict.refuse(.failed, "oom");
+    defer gpa.free(ind_buf);
     for (0..@intCast(L)) |i| ind_buf[i] = ig.LLM_TOK;
     for (@intCast(L)..@intCast(total)) |i| ind_buf[i] = ig.OUT_IMG;
     const ind_arr = i32Arr(ind_buf.ptr, @intCast(total));
     defer _ = c.mlx_array_free(ind_arr);
 
-    // pad llm features with zeros over the image positions -> (1, total, 53248)
-    const zpad_sh = [_]c_int{ 1, @intCast(n_img), @intCast(ig.LLM_DIM) };
-    var zpad = c.mlx_array_new();
-    if (c.mlx_zeros(&zpad, &zpad_sh, 3, ig.DT_BF16, s) != 0) return Verdict.refuse(.failed, "llm pad zeros");
-    const llm_pad = concatArr2(llm, zpad, s) catch return Verdict.refuse(.failed, "llm pad concat");
-    defer _ = c.mlx_array_free(llm_pad); defer _ = c.mlx_array_free(zpad);
-
-    const st = e.dit.staticPart(llm_pad, ind_arr, s) catch return Verdict.refuse(.failed, "static part failed");
+    const st = e.dit.staticPart(llm, ind_arr, s) catch return Verdict.refuse(.failed, "static part failed");
     defer _ = c.mlx_array_free(st.h);
     defer _ = c.mlx_array_free(st.m_out);
 
     // positions: text (p,p,p); images (OFF, h+OFF, w+OFF), row-major h then w
     var pos_buf = gpa.alloc(i32, @as(usize, @intCast(total)) * 3) catch return Verdict.refuse(.failed, "oom");
+    defer gpa.free(pos_buf);
     for (0..@intCast(L)) |i| {
         pos_buf[i * 3] = @intCast(i);
         pos_buf[i * 3 + 1] = @intCast(i);
@@ -180,17 +231,22 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         pos_buf[off * 3 + 1] = hi + ig.IMG_POS_OFFSET;
         pos_buf[off * 3 + 2] = wi + ig.IMG_POS_OFFSET;
     }
-    var pos_arr = i32Arr(pos_buf.ptr, @as(usize, @intCast(total)) * 3);
+    const pos_raw = i32Arr(pos_buf.ptr, @as(usize, @intCast(total)) * 3);
+    defer _ = c.mlx_array_free(pos_raw);
+    const pos_arr = reshape3(pos_raw, total, s) catch return Verdict.refuse(.failed, "reshape pos");
     defer _ = c.mlx_array_free(pos_arr);
-    pos_arr = reshape3(pos_arr, total, s) catch return Verdict.refuse(.failed, "reshape pos");
     const rs = ig.ropeCosSin(pos_arr, s) catch return Verdict.refuse(.failed, "rope failed");
     defer _ = c.mlx_array_free(rs.cos);
     defer _ = c.mlx_array_free(rs.sin);
 
     // image latents: (1, n_img, 128)
     var z = randomLatents(n_img, seed, s) catch return Verdict.refuse(.failed, "latents failed");
+    defer if (z.ctx != null) {
+        _ = c.mlx_array_free(z);
+    };
 
     const ts = gpa.alloc(f32, ig.NUM_STEPS * 2) catch return Verdict.refuse(.failed, "oom");
+    defer gpa.free(ts);
     ig.stepTs(w, h, ig.NUM_STEPS, ts);
     // The pipeline walks i = num_steps-1 down to 0 (t: 0 = noise, 1 = clean).
     for (0..ig.NUM_STEPS) |step_i| {
@@ -203,8 +259,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         const zsh2 = [_]c_int{ 1, @intCast(L), @intCast(ig.IN_CH) };
         var zl = c.mlx_array_new();
         if (c.mlx_zeros(&zl, &zsh2, 3, ig.DT_BF16, s) != 0) return Verdict.refuse(.failed, "zeros");
-        const pk = concatArr(&.{ zl, z }, s) catch return Verdict.refuse(.failed, "concat");
-        defer _ = c.mlx_array_free(pk); defer _ = c.mlx_array_free(zl);
+        defer _ = c.mlx_array_free(zl);
+        // Reference MLXBridge casts x to bf16 for each forward pass; z itself stays f32.
+        var z_bf = c.mlx_array_new();
+        if (c.mlx_astype(&z_bf, z, ig.DT_BF16, s) != 0) return Verdict.refuse(.failed, "z cast");
+        defer _ = c.mlx_array_free(z_bf);
+        const pk = concatArr(&.{ zl, z_bf }, s) catch return Verdict.refuse(.failed, "concat");
+        defer _ = c.mlx_array_free(pk);
         const out = e.dit.forward(pk, t_arr, st.h, st.m_out, rs.cos, rs.sin, s) catch
             return Verdict.refuse(.failed, "dit forward failed");
         defer _ = c.mlx_array_free(out);
@@ -217,7 +278,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         _ = c.mlx_array_eval(z);
         if (step_i + 1 < ig.NUM_STEPS) _ = progress.report(progress.ctx, .of("denoise"), @intCast(step_i + 1), ig.NUM_STEPS);
     }
-    return finishImage(e, z, gh, gw, w, h, s);
+    const verdict = finishImage(e, z, gh, gw, w, h, s);
+    z = .{};
+    return verdict;
 }
 
 /// Takes ownership of z: latent denorm, unpatchify, VAE decode, PNG encode.
@@ -237,10 +300,13 @@ fn finishImage(e: *Engine, z_in: c.mlx_array, gh: u32, gw: u32, w: u32, h: u32, 
         _ = c.mlx_array_free(z);
         z = zn;
     }
-    // unpatchify: (1, n_img, 128) -> (1, 32, gh*2, gw*2), denorm, decode
+    // unpatchify: (1, n_img, 128) -> (1, 32, gh*2, gw*2); decoder runs in bf16 as in the reference.
     const zc = unpatchify(z, gh, gw, s) catch return Verdict.refuse(.failed, "unpatchify failed");
     defer _ = c.mlx_array_free(zc);
-    const pixels_bf = e.vae.decode(zc, s) catch return Verdict.refuse(.failed, "vae decode failed");
+    var zc_bf = c.mlx_array_new();
+    if (c.mlx_astype(&zc_bf, zc, ig.DT_BF16, s) != 0) return Verdict.refuse(.failed, "vae input cast");
+    defer _ = c.mlx_array_free(zc_bf);
+    const pixels_bf = e.vae.decode(zc_bf, s) catch return Verdict.refuse(.failed, "vae decode failed");
     defer _ = c.mlx_array_free(pixels_bf);
     var pixels = c.mlx_array_new();
     if (c.mlx_astype(&pixels, pixels_bf, ig.DT_F32, s) != 0) return Verdict.refuse(.failed, "cast pixels");
@@ -288,7 +354,7 @@ fn randomLatents(n: i64, seed: u32, s: c.mlx_stream) !c.mlx_array {
     defer _ = c.mlx_array_free(key);
     var o = c.mlx_array_new();
     const sh = [_]c_int{ 1, @intCast(n), @intCast(ig.IN_CH) };
-    if (c.mlx_random_normal(&o, &sh, 3, ig.DT_BF16, 0, 1, key, s) != 0) return error.Mlx;
+    if (c.mlx_random_normal(&o, &sh, 3, ig.DT_F32, 0, 1, key, s) != 0) return error.Mlx;
     return o;
 }
 fn sliceTokens(x: c.mlx_array, L: i64, s: c.mlx_stream) !c.mlx_array {

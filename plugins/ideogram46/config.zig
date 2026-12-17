@@ -20,6 +20,8 @@ pub const required_file = "";
 /// The Flux2 VAE downsamples /16 (4 down blocks of /2).
 pub const VAE_DOWNSAMPLE: u32 = 16;
 pub const MAX_PROMPT_TOKENS: u64 = 2048;
+/// Byte bound before tokenizing (any valid 2048-token prompt fits comfortably).
+pub const MAX_PROMPT_BYTES: usize = 16384;
 pub const max_dim = 2048;
 /// The turbo preset runs 12 steps; the pipeline ignores a requested step count.
 pub const STEPS: u32 = 12;
@@ -28,10 +30,15 @@ pub fn claims(model_type: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Cla
     const mt = model_type.slice();
     if (std.mem.eql(u8, mt, "ideogram46")) return .by_type;
     if (mt.len == 0) {
-        var buf: [4096]u8 = undefined;
+        var buf: [16384]u8 = undefined;
         var len: usize = 0;
-        if (dir.read(dir.ctx, abi.Str.of("model_index.json"), &buf, buf.len, &len).code == .ok and
-            std.mem.indexOf(u8, buf[0..len], "Ideogram46Pipeline") != null) return .by_marker;
+        if (dir.read(dir.ctx, abi.Str.of("model_index.json"), &buf, buf.len, &len).code != .ok) return .no;
+        const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, buf[0..@min(len, buf.len)], .{}) catch return .no;
+        defer parsed.deinit();
+        if (parsed.value != .object) return .no;
+        const cls = parsed.value.object.get("_class_name") orelse return .no;
+        if (cls != .string) return .no;
+        if (std.mem.eql(u8, cls.string, "Ideogram46Pipeline")) return .by_marker;
     }
     return .no;
 }
@@ -65,13 +72,29 @@ pub fn genTransientBytes(width: u32, height: u32) u64 {
 pub const GEN_TRANSIENT_BYTES: u64 = genTransientBytes(1024, 1024);
 
 pub fn billLoad() callconv(.c) u64 {
-    // fp8 transformer dequantized to bf16 (~18.6 GB) + Qwen3-VL encoder bf16 (~16 GB)
-    // + Flux2 VAE + working set; measured RSS after load 46.1 GB on a 512 GB Mac.
-    return 48 << 30;
+    // Qwen3-VL encoder bf16 (~16 GB) + DiT block linears int8 affine (~5 GB) + other
+    // DiT weights bf16 + Flux2 VAE + working set; measured peak RSS 30.2 GB on a 512 GB Mac.
+    return 36 << 30;
 }
 
-pub fn billRequest() callconv(.c) u64 {
-    return GEN_TRANSIENT_BYTES;
+fn requestDim(v: ?std.json.Value) u32 {
+    const val = v orelse return 1024;
+    return switch (val) {
+        .integer => |i| if (i > 0 and i <= max_dim) @intCast(i) else max_dim,
+        else => max_dim,
+    };
+}
+
+/// Bills the requested dimensions, falling back to the 2048 px cap for missing/invalid sizes.
+pub fn billRequestBytes(body: []const u8) u64 {
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, body, .{}) catch
+        return genTransientBytes(max_dim, max_dim);
+    defer parsed.deinit();
+    if (parsed.value != .object) return genTransientBytes(max_dim, max_dim);
+    const obj = parsed.value.object;
+    const w = requestDim(obj.get("width"));
+    const h = requestDim(obj.get("height"));
+    return genTransientBytes(w, h);
 }
 
 test "claims by model type and refuses other families" {
@@ -89,8 +112,14 @@ test "caps are text-to-image only with the 2048 px cap" {
 }
 
 test "bills bound the measured load and scale with resolution" {
-    try std.testing.expect(billLoad() >= 40 << 30);
-    try std.testing.expectEqual(genTransientBytes(1024, 1024), billRequest());
+    try std.testing.expect(billLoad() >= 30 << 30);
+    try std.testing.expectEqual(genTransientBytes(1024, 1024), GEN_TRANSIENT_BYTES);
+    try std.testing.expectEqual(genTransientBytes(1024, 1024), billRequestBytes("{}"));
+    try std.testing.expectEqual(genTransientBytes(1024, 1024), billRequestBytes("{\"width\":1024,\"height\":1024}"));
+    try std.testing.expectEqual(genTransientBytes(512, 512), billRequestBytes("{\"prompt\":\"x\",\"width\":512,\"height\":512}"));
+    try std.testing.expectEqual(genTransientBytes(max_dim, max_dim), billRequestBytes("{\"width\":2048,\"height\":2048}"));
+    try std.testing.expectEqual(genTransientBytes(max_dim, 1024), billRequestBytes("{\"width\":-16}"));
+    try std.testing.expectEqual(genTransientBytes(max_dim, max_dim), billRequestBytes("not json"));
     try std.testing.expect(genTransientBytes(512, 512) < genTransientBytes(1024, 1024));
 }
 

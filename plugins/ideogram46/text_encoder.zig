@@ -95,38 +95,72 @@ const Layer = struct {
     gw: A, uw: A, dw: A,
 };
 
+fn emptyLayer() Layer {
+    return .{
+        .in_g = .{}, .post_g = .{},
+        .qw = .{}, .kw = .{}, .vw = .{}, .ow = .{},
+        .qn = .{}, .kn = .{},
+        .gw = .{}, .uw = .{}, .dw = .{},
+    };
+}
+fn freeLayer(l: *Layer) void {
+    ig.freeOwned(&l.qw);
+    ig.freeOwned(&l.kw);
+    ig.freeOwned(&l.vw);
+    ig.freeOwned(&l.ow);
+    ig.freeOwned(&l.gw);
+    ig.freeOwned(&l.uw);
+    ig.freeOwned(&l.dw);
+}
+
 pub const TextEncoder = struct {
     w: *const ig.Weights,
     embed: A,
     final_norm: A,
     layers: []Layer,
 
+    pub fn deinit(self: *TextEncoder) void {
+        for (self.layers) |*l| freeLayer(l);
+        if (self.layers.len > 0) std.heap.c_allocator.free(self.layers);
+        self.layers = &.{};
+    }
+
     pub fn load(w: *const ig.Weights, s: S) !TextEncoder {
         const a = std.heap.c_allocator;
         const layers = try a.alloc(Layer, NLAYERS);
+        for (layers) |*l| l.* = emptyLayer();
+        var t = TextEncoder{ .w = w, .embed = .{}, .final_norm = .{}, .layers = layers };
+        errdefer t.deinit();
+        const H = struct {
+            fn get(ww: *const ig.Weights, aa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !A {
+                const key = try std.fmt.allocPrint(aa, fmt, args);
+                defer aa.free(key);
+                return ww.need(key);
+            }
+            fn dequant(ww: *const ig.Weights, ss: S, aa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !A {
+                const key = try std.fmt.allocPrint(aa, fmt, args);
+                defer aa.free(key);
+                return ig.dequantT(ww, key, ss);
+            }
+        };
         for (layers, 0..) |*l, i| {
             const p = try std.fmt.allocPrint(a, "language_model.layers.{d}.", .{i});
             defer a.free(p);
-            l.* = .{
-                .in_g = try w.need(try std.fmt.allocPrint(a, "{s}input_layernorm.weight", .{p})),
-                .post_g = try w.need(try std.fmt.allocPrint(a, "{s}post_attention_layernorm.weight", .{p})),
-                .qw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.q_proj.weight", .{p}), s),
-                .kw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.k_proj.weight", .{p}), s),
-                .vw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.v_proj.weight", .{p}), s),
-                .ow = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}self_attn.o_proj.weight", .{p}), s),
-                .qn = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.q_norm.weight", .{p})),
-                .kn = try w.need(try std.fmt.allocPrint(a, "{s}self_attn.k_norm.weight", .{p})),
-                .gw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.gate_proj.weight", .{p}), s),
-                .uw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.up_proj.weight", .{p}), s),
-                .dw = try ig.dequantT(w, try std.fmt.allocPrint(a, "{s}mlp.down_proj.weight", .{p}), s),
-            };
+            l.in_g = try H.get(w, a, "{s}input_layernorm.weight", .{p});
+            l.post_g = try H.get(w, a, "{s}post_attention_layernorm.weight", .{p});
+            l.qw = try H.dequant(w, s, a, "{s}self_attn.q_proj.weight", .{p});
+            l.kw = try H.dequant(w, s, a, "{s}self_attn.k_proj.weight", .{p});
+            l.vw = try H.dequant(w, s, a, "{s}self_attn.v_proj.weight", .{p});
+            l.ow = try H.dequant(w, s, a, "{s}self_attn.o_proj.weight", .{p});
+            l.qn = try H.get(w, a, "{s}self_attn.q_norm.weight", .{p});
+            l.kn = try H.get(w, a, "{s}self_attn.k_norm.weight", .{p});
+            l.gw = try H.dequant(w, s, a, "{s}mlp.gate_proj.weight", .{p});
+            l.uw = try H.dequant(w, s, a, "{s}mlp.up_proj.weight", .{p});
+            l.dw = try H.dequant(w, s, a, "{s}mlp.down_proj.weight", .{p});
         }
-        return .{
-            .w = w,
-            .embed = try w.need("language_model.embed_tokens.weight"),
-            .final_norm = try w.need("language_model.norm.weight"),
-            .layers = layers,
-        };
+        t.embed = try w.need("language_model.embed_tokens.weight");
+        t.final_norm = try w.need("language_model.norm.weight");
+        return t;
     }
 
     /// ids: (L,) i32. Returns (1, L, 53248) bf16: the 13 tap stacks concatenated.

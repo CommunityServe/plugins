@@ -59,10 +59,6 @@ inline fn subA(a: A, b: A, s: S) !A {
     try chk(c.mlx_subtract(&o, a, b, s));
     return tr(o);
 }
-fn scalarA(v: f32, s: S) !A {
-    _ = s;
-    return tr(c.mlx_array_new_float(v));
-}
 fn groupNorm(x: A, g: A, b: ?A, s: S) !A {
     // x: (N, C, H, W); g, b: (C,). Manual group norm: no mlx_group_norm in the C API.
     var shb: [8]c_int = undefined; const nsh = ig.shapeOf(x, &shb); const sh = shb[0..nsh];
@@ -78,7 +74,7 @@ fn groupNorm(x: A, g: A, b: ?A, s: S) !A {
     const x2 = try mulA(xc, xc, s);
     var v = c.mlx_array_new();
     try chk(c.mlx_mean_axes(&v, x2, &axes, 3, true, s));
-    const eps = try scalarA(EPS, s);
+    const eps = try ig.scalarLike(x, EPS, s);
     const ve = try addA(v, eps, s);
     free(eps);
     var r = c.mlx_array_new();
