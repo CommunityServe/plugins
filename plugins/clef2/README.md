@@ -46,21 +46,20 @@ measure image throughput or live Metal performance.
 ## Build and check
 
 Use Zig 0.17.1 and build the server and kit from the **same checkout and staged MLX**.
+The [`clef2-plugin-base-2`](https://github.com/thoro/mlx-serve/tree/clef2-plugin-base-2) branch
+combines upstream main `cc30694fa` with the pending [Qwen4 trunk hook, #1803](https://github.com/ddalcu/mlx-serve/pull/1803)
+at `4eff53ed9`. All four packs need that hook. The `thoro/mlx-serve-plugins` repository pins
+`MLX_SERVE_REF` to [`69687073774dc7d5c3cfcada579b9a3ee5882581`](https://github.com/thoro/mlx-serve/commit/69687073774dc7d5c3cfcada579b9a3ee5882581).
 
-- All packs need the [Qwen4 trunk hook, #1803](https://github.com/ddalcu/mlx-serve/pull/1803)
-  at `bc7a83dae`. That head includes [#1820](https://github.com/ddalcu/mlx-serve/pull/1820),
-  the merged fix for the FP32 scale on the NVFP4 pack's FP8 table.
-- NVFP4 also needs the ModelOpt loader fix that keeps the dense MTP expert tensors so Qwen4 can
-  split them after renaming (an upstream PR is in preparation). Without it the pack fails to load.
-- On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The hook includes
-  [Linux plugin support, #1780](https://github.com/ddalcu/mlx-serve/pull/1780).
+Upstream has merged [Linux plugin support, #1780](https://github.com/ddalcu/mlx-serve/pull/1780).
+On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The NVFP4 loader fixes have also landed.
+[#1820](https://github.com/ddalcu/mlx-serve/pull/1820) accepts the FP32 scale on the FP8 n-gram table.
+[#1836](https://github.com/ddalcu/mlx-serve/pull/1836) and [#1844](https://github.com/ddalcu/mlx-serve/pull/1844)
+preserve stacked dense experts under both Qwen4 MTP prefixes.
 
-The `thoro/mlx-serve-plugins` pin in `MLX_SERVE_REF` is `3acbc1e45` on the
-[`clef2-plugin-base`](https://github.com/thoro/mlx-serve/tree/clef2-plugin-base) branch of thoro/mlx-serve:
-the hook plus the ModelOpt fix. It will move to upstream main when both merge.
-CommunityServe's shared pin (`7fbc9abe`) lacks the hook. Its setup script labels a supplied kit
-with that pin and `KIT_VERSION` (26.12.3) and can reuse a cached kit. Start with a fresh checkout
-and point `MLX_SERVE_KIT` at the matching server build.
+**CommunityServe** still pins `7fbc9abe` and kit version `26.12.3`, which lack the hook.
+To try Clef-2, set `MLX_SERVE_KIT` to the kit built below and use a fresh plugins checkout.
+CommunityServe checks its cache first and labels a supplied kit with the shared pin and version.
 
 ```sh
 # In the server checkout, with its platform dependencies staged
@@ -97,7 +96,9 @@ install the plugin, load the fixture as `clef2`, and run
 
 Run `mlx-serve plugin install "$lib"`. Set `"enabled": true` in `~/.mlx-serve/plugins.json` and restart the
 server. Reinstall after rebuilding. The library installs as `clef2` with receipt `clef2.json`. It claims
-the `qwen4_moe` layouts above with a joint head. Clef-1 keeps the built-in `clef` backend.
+the supported `qwen4_moe` packs by their joint head marker. Check that `/v1/models` shows
+`"plugin": "clef2"` for the pack. A built-in plugin wins an equal marker claim.
+Clef-1 keeps the built-in `clef` backend.
 
 Keep each pack's files together under its model ID in the server's model directory. The plugin
 gathers n-grams on the host and declines extra W8A8 banks for this load only. A missing shard size

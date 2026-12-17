@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "summary": "Joint decisions over text and images on the registered Qwen4 MoE trunk.",
   "models": ["Cloudflare/clef-2", "mlx-community/clef-2-4bit", "mlx-community/clef-2-8bit", "Xylolabs/clef-2-NVFP4"],
-  "requires_mlx_serve": "Qwen4 trunk hook (#1803). NVFP4 also needs #1820 and the ModelOpt stacked dense expert fix (see README).",
+  "requires_mlx_serve": "Pending Qwen4 trunk hook #1803 (thoro/mlx-serve clef2-plugin-base-2 at 696870737). Linux support #1780 and NVFP4 fixes #1820, #1836 and #1844 have merged.",
   "fixture": "kit",
   "test_step": "test",
   "maintainers": ["thoro"],
