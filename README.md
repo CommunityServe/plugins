@@ -27,9 +27,16 @@ log says `[plugin] sushi_ds41 serves ...`. Details: [docs/using-plugins.md](docs
 
 | Plugin | Kind | Serves | Needs mlx-serve |
 |---|---|---|---|
+| [`clef2`](plugins/clef2) | media | Cloudflare Clef-2 text and image decisions with BF16, affine 4/8-bit or ModelOpt NVFP4 weights | [Matching server and kit](plugins/clef2#build-and-check) with the pending Qwen4 hook [#1803](https://github.com/ddalcu/mlx-serve/pull/1803) |
 | [`hy_mt2_sherry`](plugins/hy_mt2_sherry) | model | Hy-MT2-1.8B 1.25-bit translation packs: `hunyuan_v1_dense` with Sherry/STQ1_0 projections and a 6-bit affine embedding | see [`plugins.json`](plugins.json) |
 | [`nvfp4_ds41`](plugins/nvfp4_ds41) | model | DeepSeek-V4.1-Flash converted header-only from NVIDIA's 1017 NVFP4 checkpoint or DeepSeek's own 1214 release (512 GiB Macs): DSpark, the tuned runner of mlx-serve PR 1256 | see [`plugins.json`](plugins.json) |
 | [`sushi_ds41`](plugins/sushi_ds41) | model | DeepSeek-V4.1-Flash STQ packs on sushi's model code: DSpark (greedy and sampled), prefix cache, images | see [`plugins.json`](plugins.json) |
+
+The shared server pin (`7fbc9abe`) and kit version (`26.12.3`) lack the Qwen4 hook. To try Clef-2, use the
+[temporary server pin](https://github.com/thoro/mlx-serve/tree/clef2-plugin-base-2) and its kit
+in a fresh checkout. Upstream has merged Linux plugin support [#1780](https://github.com/ddalcu/mlx-serve/pull/1780)
+and the NVFP4 fixes [#1820](https://github.com/ddalcu/mlx-serve/pull/1820),
+[#1836](https://github.com/ddalcu/mlx-serve/pull/1836) and [#1844](https://github.com/ddalcu/mlx-serve/pull/1844).
 
 `plugins.json` is the machine-readable index (generated from each plugin's `plugin.json`).
 
