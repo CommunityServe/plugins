@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const raw = @import("mlx_serve_raw");
+const mlx_c = @import("mlx_c");
 const qs_options = @import("qs_options");
 
 pub const has_quicksilver: bool = qs_options.has_quicksilver;
@@ -289,13 +290,24 @@ pub fn zeroMlxEnabled() bool {
     return on;
 }
 
-/// Raw `libmlxc` C symbols not wrapped by `mlx_serve_raw.mlx` (used ONLY when `!zeroMlxEnabled()`
+/// Kit `mlx_c` C-ABI helpers not wrapped by `mlx_serve_raw.mlx` (used ONLY when `!zeroMlxEnabled()`
 /// or inside `importEdgeArray` at the host ABI boundary).
 const raw_extern = struct {
-    extern "c" fn mlx_array_data_int8(arr: raw.mlx.mlx_array) ?[*]const i8;
-    extern "c" fn mlx_array_data_int16(arr: raw.mlx.mlx_array) ?[*]const i16;
-    extern "c" fn mlx_array_data_int64(arr: raw.mlx.mlx_array) ?[*]const i64;
-    extern "c" fn _mlx_array_is_row_contiguous(res: *bool, arr: raw.mlx.mlx_array) c_int;
+    inline fn toC(arr: raw.mlx.mlx_array) mlx_c.mlx_array {
+        return .{ .ctx = arr.ctx };
+    }
+    inline fn mlx_array_data_int8(arr: raw.mlx.mlx_array) ?[*]const i8 {
+        return mlx_c.mlx_array_data_int8(toC(arr));
+    }
+    inline fn mlx_array_data_int16(arr: raw.mlx.mlx_array) ?[*]const i16 {
+        return mlx_c.mlx_array_data_int16(toC(arr));
+    }
+    inline fn mlx_array_data_int64(arr: raw.mlx.mlx_array) ?[*]const i64 {
+        return mlx_c.mlx_array_data_int64(toC(arr));
+    }
+    inline fn _mlx_array_is_row_contiguous(res: *bool, arr: raw.mlx.mlx_array) c_int {
+        return mlx_c._mlx_array_is_row_contiguous(res, toC(arr));
+    }
 };
 
 // Re-export the plugin kit top-level namespaces verbatim (identical Zig types & modules).
@@ -3106,10 +3118,7 @@ pub const mlx = struct {
         if (zeroMlxEnabled()) return false;
         return base.cudaIntegrated();
     }
-    pub fn mlx_load_safetensors(res_0: *base.mlx_map_string_to_array, res_1: *base.mlx_map_string_to_string, file: [*:0]const u8, s: base.mlx_stream) c_int {
-        if (zeroMlxEnabled()) return -1;
-        return base.mlx_load_safetensors(res_0, res_1, file, s);
-    }
+    pub const mlx_load_safetensors = base.mlx_load_safetensors;
 
     // Passthrough re-exports of `raw.mlx` (types, constants, and pure non-MLX helpers only).
     pub const DtypeStep = base.DtypeStep;
