@@ -109,7 +109,7 @@ for d in sorted((root / "plugins").glob("*/")):
     # The host reads the version from the dylib's manifest (`plugin.zig`), not plugin.json, so the two must agree.
     root_zig = d / "plugin.zig"
     if root_zig.exists():
-        m = re.search(r'(?m)^\s*pub const version\b[^=]*=\s*"([^"]+)"\s*;', root_zig.read_text())
+        m = re.search(r'(?m)^pub const version\b[^=]*=\s*"([^"]+)"\s*;', root_zig.read_text())
         if not m:
             bad.append(f"plugins/{n}/plugin.zig: missing non-empty pub const version matching plugin.json")
         elif m.group(1) != p.get("version"):
