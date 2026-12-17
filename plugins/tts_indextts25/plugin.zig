@@ -14,6 +14,9 @@ const ref_audio_mod = @import("ref_audio.zig");
 const fixture = @import("fixture.zig");
 pub const config = @import("config.zig");
 
+/// Shown at install and in Settings.
+pub const version = "0.1.0";
+
 // The tests `mlx-free-test` runs are in the files below, which build.zig names. A file's tests are collected
 // only when the plugin root references the file's namespace.
 comptime {
