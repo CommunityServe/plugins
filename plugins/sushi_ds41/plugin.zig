@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1-Flash on sushi's own model code (`src/sushi/`, vendored): its STQ trunk, its rate-grouped experts
-//! streamed from the pack's shards, and its layer pipeline. The plugin loads its own tensors (the host keeps none), so
-//! the speed is sushi's. One request's state at a time; the host's table is the only seam.
+//! streamed from the pack's shards, and its layer pipeline. The plugin loads its own tensors (the host reads only one
+//! seed tensor), so the speed is sushi's. One request's state at a time; the host's table is the only seam.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -53,7 +53,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes, .aux = &aux_hooks },
     .spec = &.{ .native_drafter = &native_drafter },
     .media = &.{ .tower = &mediaTower, .prepare = &mediaPrepare, .placeholder_rows = &placeholderRows },
-    .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
+    .weights = &.{ .keep_key = &keepHostSeed, .resident_bytes = &residentBytes },
 };
 
 const gpa = std.heap.c_allocator;
@@ -138,10 +138,14 @@ fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCa
 
 // ── weights ──
 
-fn keepNone(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+/// One tensor in the first trunk shard (`model-trunk-00.safetensors`) is the host's load seed: a `keep_key` that rejects
+/// every key makes mlx-serve's `loadWith` fail with `NoWeightFiles` when `load_vision` passes an empty tower map. The
+/// plugin reads every tensor itself and ignores `LoadCtx.weights`.
+const host_seed_key = "layers.0.attn.kv_norm.weight";
+
+fn keepHostSeed(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     _ = p;
-    _ = key;
-    return false;
+    return std.mem.eql(u8, key.slice(), host_seed_key);
 }
 
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
@@ -554,6 +558,14 @@ test {
     _ = @import("src/all_resident_test.zig");
     _ = ablation;
     _ = tap_files;
+}
+
+test "sushi_ds41 host load keeps one seed tensor, not the pack" {
+    var p: abi.Parsed = .{};
+    try std.testing.expect(keepHostSeed(&p, abi.Str.of(host_seed_key)));
+    try std.testing.expect(!keepHostSeed(&p, abi.Str.of("layers.0.attn.q_norm.weight")));
+    try std.testing.expect(!keepHostSeed(&p, abi.Str.of("norm.weight")));
+    try std.testing.expect(!keepHostSeed(&p, abi.Str.of("layers.1.attn.kv_norm.weight")));
 }
 
 test "sushi_ds41 prefill pipeline: SUSHI_DS41_PREFILL_PIPELINE parses to layers in flight, only 0 is off, junk keeps the default, capped" {
