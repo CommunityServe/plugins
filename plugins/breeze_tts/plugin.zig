@@ -11,6 +11,10 @@ const wav = @import("mlx_serve").wav;
 const mlx = @import("mlx_serve").mlx;
 const engine = @import("engine.zig");
 pub const config = @import("config.zig");
+
+/// Shown at install and in Settings.
+pub const version = "0.1.0";
+
 // build.zig names the tests that `mlx-free-test` runs, and nine of the ten live in engine.zig. Zig
 // collects a file's tests only when the plugin root references the file's namespace.
 comptime {

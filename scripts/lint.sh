@@ -106,6 +106,14 @@ for d in sorted((root / "plugins").glob("*/")):
     for k in ("title", "version", "summary", "models", "requires_mlx_serve", "fixture", "license", "maintainers"):
         if k not in p:
             bad.append(f"plugins/{n}/plugin.json: missing {k}")
+    # The host reads the version from the dylib's manifest (`plugin.zig`), not plugin.json, so the two must agree.
+    root_zig = d / "plugin.zig"
+    if root_zig.exists():
+        m = re.search(r'(?m)^pub const version\b[^=]*=\s*"([^"]+)"\s*;', root_zig.read_text())
+        if not m:
+            bad.append(f"plugins/{n}/plugin.zig: missing non-empty pub const version matching plugin.json")
+        elif m.group(1) != p.get("version"):
+            bad.append(f"plugins/{n}/plugin.zig: version {m.group(1)!r} does not match plugin.json {p.get('version')!r}")
     if p.get("fixture") == "none" and not p.get("fixture_reason"):
         bad.append(f"plugins/{n}/plugin.json: fixture none needs a fixture_reason")
     title = p.get("title")
