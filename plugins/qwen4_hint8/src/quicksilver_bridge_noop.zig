@@ -1,4 +1,4 @@
-//! No-op fallback bridge when `qwen4_hint8` is built without `-Dquicksilver=<path>`.
+//! No-op fallback bridge when `qwen4_hint8` is built without `-Dquicksilver=true`.
 //! Guarantees `zig build` / `zig build test` / `mlx-free-test` / `gpu-test` work cleanly offline
 //! even when the Quicksilver sibling repo is not supplied.
 

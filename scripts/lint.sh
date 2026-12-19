@@ -175,18 +175,24 @@ for f in sorted(DECLS_DEBT - set(tracked)):
 
 # Quicksilver module-graph rule: plugins must take Quicksilver via a build.zig.zon lazyDependency
 # (`b.lazyDependency("quicksilver", ...).module("quicksilver")`) and `--fork=<relative path>` for local
-# checkouts. Refused in plugins/*/build.zig: a cwd_relative Quicksilver path, or any module / C source /
-# precompile script rooted in a Quicksilver source file outside the dependency.
+# checkouts. Refused in plugins/*/build.zig: a cwd_relative Quicksilver path, a string literal naming a
+# `quicksilver/` path segment or known Quicksilver source/header/script path, or any `.path(...)` call on a
+# Quicksilver dependency/root handle. Note: this is a text-level lint, so it cannot catch string concatenation
+# (e.g. `"quick" ++ "silver"`) or a renamed option.
 QS_SRC_RE = re.compile(
-    r'"(?:[^"\\]*/)?(?:'
+    r'"(?:'
+    r'(?:[^"\\]*/)?quicksilver/[^"\\]*|'
+    r'[^"\\]+/quicksilver|'
+    r'(?:[^"\\]*/)?(?:'
     r'src/c/qs_metal\.[mh]|'
     r'src/metal/qs_[^"\\]*\.metal|'
     r'src/op_contract/[^"\\]*|'
     r'scripts/precompile_metallibs\.sh|'
     r'scripts/read_depfile\.zig|'
     r'packages/(?:fsopen|qsenv|qsyaml|quickdevice|quickformats|quickpack|groups)/[^"\\]*'
-    r')"'
+    r'))"'
 )
+QS_NAME_RE = re.compile(r'\b(?:qs_root|qs_path|qs_dir|quicksilver_root|quicksilver_path|quicksilver_dir)\b')
 STR_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 def strip_comments_keep_strings(line):
@@ -212,15 +218,23 @@ for f in tracked:
         continue
     raw_lines = (root / f).read_text(errors="replace").split("\n")
     clean_lines = [strip_comments_keep_strings(l) for l in raw_lines]
-    # Track identifiers bound to the `-Dquicksilver` option or a `quicksilver` dependency/root
-    # (match across line breaks up to `;` so multiline `b.option(...)` / `b.lazyDependency(...)` calls are tracked).
+    # Track identifiers bound to the `-Dquicksilver` option, a `quicksilver` dependency/root,
+    # a Quicksilver path literal, or a qs_root-style variable name (matched across line breaks up to `;`).
     clean_text = "\n".join(clean_lines)
     qs_vars = set()
     for m in re.finditer(r'\b(?:const|var)\s+(\w+)\b[^;]*\bb\.option\s*\([^;)]*"quicksilver"', clean_text):
         qs_vars.add(m.group(1))
     for m in re.finditer(r'\b(?:const|var)\s+(\w+)\b[^;]*\bb\.(?:lazyD|d)ependency\s*\(\s*"quicksilver"', clean_text):
         qs_vars.add(m.group(1))
-    # Propagate simple unwrap/alias bindings from qs_vars (e.g. `const qp = qs_opt orelse`, `if (qs_opt) |qp|`),
+    for m in re.finditer(r'\b(?:const|var)\s+(qs_root|qs_path|qs_dir|quicksilver_root|quicksilver_path|quicksilver_dir)\b', clean_text):
+        qs_vars.add(m.group(1))
+    for stmt in clean_text.split(";"):
+        if "=" in stmt and QS_SRC_RE.search(stmt):
+            lhs, _ = stmt.split("=", 1)
+            m = re.search(r"\b(?:const|var)\s+(\w+)\b", lhs)
+            if m:
+                qs_vars.add(m.group(1))
+    # Propagate unwrap/alias/cwd_relative bindings from qs_vars (e.g. `const qp = qs_opt orelse`, `if (qs_opt) |qp|`),
     # skipping boolean checks and module/artifact builders so non-path values never taint unrelated `.cwd_relative` lines.
     changed = True
     while changed and qs_vars:
@@ -236,19 +250,22 @@ for f in tracked:
             for m in re.finditer(r"\bif\s*\(\s*(\w+)\s*\)\s*\|\s*(\w+)\s*\|", stmt):
                 if m.group(1) in qs_vars and m.group(2) not in qs_vars:
                     qs_vars.add(m.group(2)); changed = True
-    # Check each line for:
-    # (1) direct Quicksilver source/header/script paths
+    # Check for:
+    # (1) direct Quicksilver path segment or source/header/script path literal
     # (2) cwd_relative Quicksilver path
-    # (3) `.root_source_file = <qs_var>.path(...)` (hand-building a module from Quicksilver sources)
+    # (3) any `<qs_var>.path(` call anywhere in the file (multi-line safe), which reaches into Quicksilver files
+    #     instead of taking `dep.module("quicksilver")`
     qs_pat = "|".join(re.escape(v) for v in sorted(qs_vars)) if qs_vars else None
     for n, l in enumerate(clean_lines, 1):
         for m in QS_SRC_RE.finditer(l):
             bad.append(f"{f}:{n}: references Quicksilver source {m.group(0)}: consume Quicksilver via build.zig.zon lazyDependency and dep.module(\"quicksilver\")")
         if ".cwd_relative" in l:
-            if (qs_pat and re.search(rf'\b(?:{qs_pat})\b', l)) or re.search(r'"quicksilver"|\b(?:qs_root|qs_path|qs_dir|quicksilver_root|quicksilver_path|quicksilver_dir)\b', l):
+            if (qs_pat and re.search(rf'\b(?:{qs_pat})\b', l)) or QS_NAME_RE.search(l) or '"quicksilver"' in l or QS_SRC_RE.search(l):
                 bad.append(f"{f}:{n}: cwd_relative Quicksilver path is forbidden: use build.zig.zon lazyDependency(\"quicksilver\", ...) with --fork=<relative path>")
-        if qs_pat and re.search(rf'\.root_source_file\s*=\s*(?:{qs_pat})\.path\s*\(', l):
-            bad.append(f"{f}:{n}: hand-built module rooted in a Quicksilver source file: use dep.module(\"quicksilver\") instead")
+    if qs_pat:
+        for m in re.finditer(rf'\b({qs_pat})\s*\.\s*path\s*\(', clean_text):
+            line_no = clean_text.count("\n", 0, m.start()) + 1
+            bad.append(f"{f}:{line_no}: reaches into Quicksilver via {m.group(1)}.path(...): use dep.module(\"quicksilver\") instead")
 
 if bad:
     print("\n".join(bad), file=sys.stderr); sys.exit(1)

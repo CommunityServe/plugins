@@ -7,7 +7,7 @@
 //! Offline / Quicksilver options:
 //! - `-Dquicksilver=true`: build against the pinned Quicksilver package in `build.zig.zon`.
 //! - `--fork=<relative path> -Dquicksilver=true`: override the Quicksilver dependency with a local checkout
-//!   (zero network fetch; the `--fork` path must be relative to `plugins/qwen4_hint8`, e.g. `realpath --relative-to=. <qs>`).
+//!   (zero network fetch; Zig resolves `--fork` against the current working directory, e.g. `realpath --relative-to="$PWD" <qs>`).
 //! - `-Dprecompile-metal=<bool>`: optional override forwarded to Quicksilver only when set (otherwise uses Quicksilver's default).
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
 //!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
@@ -49,6 +49,12 @@ pub fn build(b: *std.Build) void {
         "quicksilver",
         "Enable Quicksilver backend (true|false; for a local checkout use --fork=<relative path> -Dquicksilver=true)",
     );
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "Override Quicksilver's AOT Metal shader precompilation (forwarded only when set)",
+    );
+    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
     const has_quicksilver: bool = if (qs_opt) |raw| blk: {
         if (std.mem.eql(u8, raw, "true")) break :blk true;
         if (std.mem.eql(u8, raw, "false")) break :blk false;
@@ -56,11 +62,6 @@ pub fn build(b: *std.Build) void {
         b.invalid_user_input = true;
         return;
     } else false;
-    const precompile_metal = b.option(
-        bool,
-        "precompile-metal",
-        "Override Quicksilver's AOT Metal shader precompilation (forwarded only when set)",
-    );
     const qs_options = b.addOptions();
     qs_options.addOption(bool, "has_quicksilver", has_quicksilver);
     const qs_opts_mod = qs_options.createModule();
@@ -84,7 +85,6 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
     const turbonax_mod = resolveTurbonax(b, tnx_opt, mlx_serve, target, optimize) orelse return;
 
     const root = b.createModule(.{
