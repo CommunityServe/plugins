@@ -81,6 +81,9 @@ comptime {
         _ = precompiled_graph;
         _ = group_planner;
         _ = ple_gpu_gather;
+        if (@import("qs_options").has_quicksilver) {
+            _ = @import("src/native_weights.zig");
+        }
     }
     _ = @import("src/gpu_tests.zig");
 }
