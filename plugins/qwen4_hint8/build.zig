@@ -269,6 +269,17 @@ fn buildQuicksilverModules(
         .optimize = optimize,
         .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
     });
+    const kg_hdr_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/common/header.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kg_llm_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
+    });
     const qs_metal_c_tc = b.addTranslateC(.{
         .root_source_file = qs_root.path(b, "src/c/qs_metal.h"),
         .target = target,
@@ -286,6 +297,8 @@ fn buildQuicksilverModules(
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
             .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_hdr_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_tc.createModule() },
         },
     });
