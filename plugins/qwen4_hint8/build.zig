@@ -226,13 +226,84 @@ fn buildQuicksilverModules(
         return .{ .qs_mod = stub_mod, .bridge_mod = bridge };
     };
     const qs_root: std.Build.LazyPath = .{ .cwd_relative = qp };
+    // Mirrors `quicksilver/build.zig:createModule` (Zig does not allow importing an external
+    // `build.zig` from a runtime `-Dquicksilver=<path>` option). Keep in sync with
+    // `CORE_SHARED_SPECS` + `attachMetalHeader(..., false)`.
+    const fsopen_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qsenv_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/qsenv/src/qsenv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qf_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
+    });
+    const cabi_error_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const op_contract_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "src/op_contract/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const qsyaml_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const devmatch_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
+    });
+    const kg_hdr_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/common/header.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const kg_llm_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/groups/llm/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "quickgroup_common_header", .module = kg_hdr_mod }},
+    });
+    const qs_metal_c_tc = b.addTranslateC(.{
+        .root_source_file = qs_root.path(b, "src/c/qs_metal.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const qs_mod = b.createModule(.{
         .root_source_file = qs_root.path(b, "src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "devmatch", .module = devmatch_mod },
+            .{ .name = "quickgroup_common_header", .module = kg_hdr_mod },
+            .{ .name = "quickgroup_llm", .module = kg_llm_mod },
+            .{ .name = "qs_metal_c", .module = qs_metal_c_tc.createModule() },
+        },
     });
     qs_mod.addIncludePath(qs_root.path(b, "src/c"));
+    qs_mod.addIncludePath(qs_root.path(b, "packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
         qs_mod.addCSourceFile(.{
             .file = qs_root.path(b, "src/c/qs_metal.m"),
