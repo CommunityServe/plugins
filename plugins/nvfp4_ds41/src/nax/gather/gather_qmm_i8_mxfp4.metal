@@ -17,11 +17,17 @@ const int row = int(threadgroup_position_in_grid.y) * 8 + int(thread_position_in
 const int r_safe = min(row, M - 1);
 
 const device bfloat16_t* xr = x + size_t(r_safe) * size_t(K) + size_t(blk) * 256 + size_t(lane16) * 16;
-const vec<bfloat16_t, 4> v0 = *(const device vec<bfloat16_t, 4>*)(xr + 0);
-const vec<bfloat16_t, 4> v1 = *(const device vec<bfloat16_t, 4>*)(xr + 4);
-const vec<bfloat16_t, 4> v2 = *(const device vec<bfloat16_t, 4>*)(xr + 8);
-const vec<bfloat16_t, 4> v3 = *(const device vec<bfloat16_t, 4>*)(xr + 12);
-const float4 f0 = float4(v0), f1 = float4(v1), f2 = float4(v2), f3 = float4(v3);
+// Coalesced 16-byte uint4 loads (2x uint4 = 16 bf16) instead of 4x 8-byte loads.
+const uint4 w01 = *(const device uint4*)(xr + 0);
+const uint4 w23 = *(const device uint4*)(xr + 8);
+const float4 f0 = float4(as_type<float>(w01.x << 16), as_type<float>(w01.x & 0xffff0000u),
+                         as_type<float>(w01.y << 16), as_type<float>(w01.y & 0xffff0000u));
+const float4 f1 = float4(as_type<float>(w01.z << 16), as_type<float>(w01.z & 0xffff0000u),
+                         as_type<float>(w01.w << 16), as_type<float>(w01.w & 0xffff0000u));
+const float4 f2 = float4(as_type<float>(w23.x << 16), as_type<float>(w23.x & 0xffff0000u),
+                         as_type<float>(w23.y << 16), as_type<float>(w23.y & 0xffff0000u));
+const float4 f3 = float4(as_type<float>(w23.z << 16), as_type<float>(w23.z & 0xffff0000u),
+                         as_type<float>(w23.w << 16), as_type<float>(w23.w & 0xffff0000u));
 const float4 a01 = metal::max(metal::abs(f0), metal::abs(f1));
 const float4 a23 = metal::max(metal::abs(f2), metal::abs(f3));
 const float4 am = metal::max(a01, a23);
@@ -703,8 +709,8 @@ if constexpr (PAIR != 0) {
           float gf = float(g);
           float uf = float(u);
           if (lim > 0.0f) {
-            gf = metal::min(gf, lim);
-            uf = metal::clamp(uf, -lim, lim);
+            if ((as_type<uint>(gf) & 0x7fffffffu) <= 0x7f800000u) gf = metal::min(gf, lim);
+            if ((as_type<uint>(uf) & 0x7fffffffu) <= 0x7f800000u) uf = metal::clamp(uf, -lim, lim);
           }
           const float h = metal::precise::exp(-0.5f * metal::abs(gf));
           const float q = h * h;

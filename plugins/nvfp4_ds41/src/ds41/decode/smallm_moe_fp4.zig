@@ -115,7 +115,7 @@ pub fn runSorted(
 
     const ks = try kernels();
     if (!g_logged.swap(true, .monotonic)) {
-        log.info("[dsv41] NVFP4_DS41_BATCH_MOE_MODE=3 engaged (smallm_moe_fp4 BM={d}, NSG={d}, L={d}, P={d}, K={d}, N={d})\n", .{ BM, NSG, L, P, K, N });
+        log.info("[dsv41] smallm_moe_fp4 engaged (BM={d}, NSG={d}, L={d}, P={d}, K={d}, N={d})\n", .{ BM, NSG, L, P, K, N });
     }
 
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));

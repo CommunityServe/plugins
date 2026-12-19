@@ -293,6 +293,10 @@ fn probeOnce(gpa: std.mem.Allocator, k: *const Kernels, s: mlx.mlx_stream) !void
         .{ .n = route_ept * tg, .made = false },
         .{ .n = wholeBlocks(g.k + 1, tg) * g.bs, .made = false },
         .{ .n = wholeBlocks(g.kb, tg) * g.bs, .made = true },
+        .{ .n = 8192 * g.bs, .made = false },
+        .{ .n = 16384 * g.bs, .made = false },
+        .{ .n = 32768 * g.bs, .made = false },
+        .{ .n = 65536 * g.bs, .made = false },
         .{ .n = max_chunks * chunk_blocks_cand * g.bs, .made = true },
         .{ .n = max_chunks * chunk_blocks_cand * g.bs, .made = false },
     }) |c| {

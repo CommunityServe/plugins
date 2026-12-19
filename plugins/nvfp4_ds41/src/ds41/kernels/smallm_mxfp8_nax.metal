@@ -51,7 +51,9 @@ for (short i = 0; i < 2; ++i) xr[i] = x_g + size_t(metal::min(r0 + fm + 8 * i, L
 
 const device uint2* wr[2][2];
 const device uint8_t* sr[2][2];
+#pragma clang loop unroll(full)
 for (short tn = 0; tn < 2; ++tn) {
+#pragma clang loop unroll(full)
   for (short i = 0; i < 2; ++i) {
     const size_t w_row = size_t(n0 + 16 * tn + fm + 8 * i);
     wr[tn][i] = (const device uint2*)(w_g + w_row * size_t(KD / 4) + size_t(k0 / 4));
@@ -98,9 +100,13 @@ for (int gi = 0; gi < NG; ++gi) {
   }
   op.run(a, b, ca);
 
+#pragma clang loop unroll(full)
   for (short tn = 0; tn < 2; ++tn)
+#pragma clang loop unroll(full)
     for (short i = 0; i < 2; ++i)
+#pragma clang loop unroll(full)
       for (short j = 0; j < 4; ++j) b[tn * 8 + i * 4 + j] = wv_hi[tn][i][j];
+#pragma clang loop unroll(full)
   for (short j = 0; j < 4; ++j) {
     a[j] = xv[0][4 + j];
     a[4 + j] = xv[1][4 + j];
@@ -108,9 +114,13 @@ for (int gi = 0; gi < NG; ++gi) {
   op.run(a, b, cb);
 }
 
+// XOR-swizzle column index by ((row & 7) << 2) to halve write-phase SMEM bank conflicts (8-way -> 4-way) with 0 extra SMEM bytes.
+#pragma clang loop unroll(full)
 for (short e = 0; e < 16; ++e) {
   const short tn = e >> 3, i = (e >> 2) & 1, j = e & 3;
-  part[sg][fm + 8 * i][16 * tn + fn + j] = ca[e] + cb[e];
+  const short r_loc = fm + 8 * i;
+  const short c_loc = 16 * tn + fn + j;
+  part[sg][r_loc][c_loc ^ ((r_loc & 7) << 2)] = ca[e] + cb[e];
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -123,7 +133,7 @@ if (t < 128u) {
     metal::vec<OT, 4> o;
 #pragma unroll
     for (short k = 0; k < 4; ++k) {
-      const int h = h0 + k;
+      const int h = (h0 + k) ^ ((rr & 7) << 2);
       float s0 = (part[0][rr][h] + part[1][rr][h]) + (part[2][rr][h] + part[3][rr][h]);
       if constexpr (NSG == 8) {
         const float s1 = (part[4][rr][h] + part[5][rr][h]) + (part[6][rr][h] + part[7][rr][h]);
