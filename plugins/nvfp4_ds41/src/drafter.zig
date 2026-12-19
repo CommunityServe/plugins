@@ -351,9 +351,34 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
         return failed(err);
     };
     const rows = pend.b + 1;
+    var dp_opt: mlx.mlx_array = .{ .ctx = null };
+    if (p.q.ctx != null and pend.b > 0) {
+        dp_opt = rowsOf(p.q, 0, pend.b, e.mdl.s) catch |err| {
+            _ = mlx.mlx_array_free(logits);
+            if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
+                var kept = r;
+                kept.deinit(gpa);
+            } else |_| {}
+            pend.deinit();
+            return failed(err);
+        };
+    }
     if (kit.zeroMlxEnabled()) {
+        // Single batched GPU sync for both logits and draft_probs (eliminates back-to-back blocking evals).
+        const eval_arrs = [_]mlx.mlx_array{ logits, dp_opt };
+        kit.nativeEvalBatch(if (dp_opt.ctx != null) eval_arrs[0..2] else eval_arrs[0..1]) catch |err| {
+            _ = mlx.mlx_array_free(logits);
+            if (dp_opt.ctx != null) _ = mlx.mlx_array_free(dp_opt);
+            if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
+                var kept = r;
+                kept.deinit(gpa);
+            } else |_| {}
+            pend.deinit();
+            return failed(err);
+        };
         const host_logits = kit.nativeArrayToHost(logits) catch |err| {
             _ = mlx.mlx_array_free(logits);
+            if (dp_opt.ctx != null) _ = mlx.mlx_array_free(dp_opt);
             if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
                 var kept = r;
                 kept.deinit(gpa);
@@ -363,21 +388,9 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
         };
         _ = mlx.mlx_array_free(logits);
         out.logits = .{ .ctx = host_logits.ctx };
-    } else out.logits = .{ .ctx = logits.ctx };
-    if (p.q.ctx != null and pend.b > 0) {
-        const dp = rowsOf(p.q, 0, pend.b, e.mdl.s) catch |err| {
-            if (kit.zeroMlxEnabled()) kit.freeEdgeArray(.{ .ctx = out.logits.ctx }) else _ = mlx.mlx_array_free(logits);
-            out.logits = .{};
-            if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
-                var kept = r;
-                kept.deinit(gpa);
-            } else |_| {}
-            pend.deinit();
-            return failed(err);
-        };
-        if (kit.zeroMlxEnabled()) {
-            const host_dp = kit.nativeArrayToHost(dp) catch |err| {
-                _ = mlx.mlx_array_free(dp);
+        if (dp_opt.ctx != null) {
+            const host_dp = kit.nativeArrayToHost(dp_opt) catch |err| {
+                _ = mlx.mlx_array_free(dp_opt);
                 kit.freeEdgeArray(.{ .ctx = out.logits.ctx });
                 out.logits = .{};
                 if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
@@ -387,9 +400,12 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
                 pend.deinit();
                 return failed(err);
             };
-            _ = mlx.mlx_array_free(dp);
+            _ = mlx.mlx_array_free(dp_opt);
             out.draft_probs = .{ .ctx = host_dp.ctx };
-        } else out.draft_probs = .{ .ctx = dp.ctx };
+        }
+    } else {
+        out.logits = .{ .ctx = logits.ctx };
+        if (dp_opt.ctx != null) out.draft_probs = .{ .ctx = dp_opt.ctx };
     }
     out.round.n = @intCast(rows);
     out.round.rows = @intCast(rows);
@@ -559,6 +575,10 @@ fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut
     }
     // Open from here: a failure below leaves it to the next round's `closeStale`.
     group = g;
+    // Under Zero-MLX, evaluate `logits` ONCE before slicing `0..count` (1 GPU sync instead of up to 16).
+    if (kit.zeroMlxEnabled()) {
+        kit.nativeEvalBatch(&.{logits}) catch |err| return failed(err);
+    }
     var off: usize = 0;
     var done: usize = 0;
     for (chunks[0..count], outs[0..count]) |ch, *o| {

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // PF_RMS_ROWS (deepseek_v41.zig `rmsRows`): MLX's rms_single_row (mlx/backend/metal/kernels/rms_norm.metal, MLX 0.32)
 // over rows `x_strides[0]` apart, so a row slice of a wider projection (the query latent of q_kv's output) is normed
 // where it lies instead of after MLX's contiguous copy. MLX's statements, its threadgroup (AX / 4 threads rounded up to

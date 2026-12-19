@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const int l = threadgroup_position_in_grid.y;
 const uint lane = thread_index_in_threadgroup;
 constexpr int MIX = (2 + HC) * HC;

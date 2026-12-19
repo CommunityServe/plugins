@@ -145,6 +145,7 @@ var fin_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rms_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var act_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var woa_join_rq_k: ?mlx.mlx_fast_metal_kernel = null;
+var woa_join_rq_into_k: ?mlx.mlx_fast_metal_kernel = null;
 var woa_cat_rq_k: ?mlx.mlx_fast_metal_kernel = null;
 var eng_h4xl_rq_k: ?mlx.mlx_fast_metal_kernel = null;
 /// Rows whose codes an epilogue wrote (a test's proof the producers served).
@@ -153,6 +154,16 @@ pub var rows_written: std.atomic.Value(usize) = .init(0);
 /// `NVFP4_DS41_WOA_JOIN_RQ`: fuse `wo_a` 8-group concat + HINT8-RF H256 quantize for `wo_b` (0-ULP, -23 GB DRAM; default ON under ZERO_MLX=1).
 pub fn woaJoinRqOn() bool {
     if (std.c.getenv("NVFP4_DS41_WOA_JOIN_RQ")) |raw| {
+        return raw[0] == '1' and raw[1] == 0;
+    }
+    return @import("mlx_serve").zeroMlxEnabled();
+}
+
+/// `NVFP4_DS41_WOA_JOIN_INTO`: write each wave's `woaJoinRq8` directly into preallocated `[L, 8*GN]` / `[L]`
+/// uninitialized buffers via `qsAllocUninit`, eliminating cross-wave `wo_q`/`wo_s` `concat` copies (-5.8 GB DRAM,
+/// -40 launches per 16K prefill, 0-ULP; default ON under ZERO_MLX=1).
+pub fn woaJoinIntoOn() bool {
+    if (std.c.getenv("NVFP4_DS41_WOA_JOIN_INTO")) |raw| {
         return raw[0] == '1' and raw[1] == 0;
     }
     return @import("mlx_serve").zeroMlxEnabled();
@@ -447,6 +458,96 @@ pub fn woaJoinRq8(sc: *dsv41.Scope, ys: [8]A) !pfint8.Codes {
     const os = try sc.res(mlx.mlx_vector_array_get(&os_raw, ov, 1), &os_raw);
     _ = rows_written.fetchAdd(@intCast(rows), .monotonic);
     return .{ .q = oq, .s = os };
+}
+
+const WOA_JOIN_RQ_INTO_HEADER: [:0]const u8 = "// @qs_write_inputs: dst_q, dst_s\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER;
+
+const WOA_JOIN_RQ_INTO_SRC =
+    \\const uint row = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\static_assert(GN % 256 == 0, "whole H256 blocks per wo_a group");
+    \\constexpr int NB = GN / 256;
+    \\const device bfloat16_t* src =
+    \\    (sg == 0u) ? y0 : (sg == 1u) ? y1 : (sg == 2u) ? y2 : (sg == 3u) ? y3 :
+    \\    (sg == 4u) ? y4 : (sg == 5u) ? y5 : (sg == 6u) ? y6 : y7;
+    \\const device bfloat16_t* srow = src + size_t(row) * size_t(GN);
+    \\float rq_v[NB][8];
+    \\float rq_am = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  const uint col = sg * uint(GN) + uint(c_loc);
+    \\  const uint4 w4 = *(const device uint4*)(srow + c_loc);
+    \\#pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 8; ++p) {
+    \\    const uint u = w4[p >> 1];
+    \\    const float fv = as_type<float>((p & 1) ? (u & 0xffff0000u) : (u << 16));
+    \\    rq_v[j][p] = fv * msv_rq_sign(col + uint(p));
+    \\  }
+    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+    \\}
+    \\threadgroup float rq_max[8];
+    \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, 8u);
+    \\const float rq_s = msv_rq_scale(rq_amax);
+    \\const size_t dst_row = size_t(row_off[0]) + size_t(row);
+    \\device int8_t* oq_dst = (device int8_t*)dst_q;
+    \\device float* os_dst = (device float*)dst_s;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  msv_rq_store(rq_v[j], rq_s, oq_dst + dst_row * size_t(8 * GN) + size_t(sg) * size_t(GN) + size_t(c_loc));
+    \\}
+    \\if (tid == 0u) os_dst[dst_row] = rq_s;
+    \\
+;
+
+var woa_join_into_logged: std.atomic.Value(bool) = .init(false);
+
+fn woaJoinRqIntoKernel() !mlx.mlx_fast_metal_kernel {
+    if (woa_join_rq_into_k) |k| return k;
+    const k = try dsv41.buildKernel(
+        "dsv41_woa_join_rq8_into",
+        &.{ "y0", "y1", "y2", "y3", "y4", "y5", "y6", "y7", "dst_q", "dst_s", "row_off" },
+        &.{"dummy"},
+        WOA_JOIN_RQ_INTO_SRC,
+        WOA_JOIN_RQ_INTO_HEADER.ptr,
+    );
+    woa_join_rq_into_k = k;
+    return k;
+}
+
+/// Fused 8-group `wo_a` join + HINT8-RF H256 quantize written directly into `[row_off .. row_off + rows)`
+/// of preallocated `(dst_q [L, 8*GN] int8, dst_s [L] f32)` (skips cross-wave `concat`, 0-ULP identical).
+pub fn woaJoinRq8Into(sc: *dsv41.Scope, ys: [8]A, dst_q: A, dst_s: A, row_off: usize) !void {
+    const sh = mlx.getShape(ys[0]);
+    const rows: c_int = sh[0];
+    const gn: c_int = sh[1];
+    if (!woa_join_into_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_JOIN_INTO=1 engaged (direct-slice wo_a join+H256 quantize, skipping cross-wave concat, K={d})\n", .{8 * gn});
+    }
+    const ro_val: [1]c_int = .{@intCast(row_off)};
+    const ro = try sc.keep(mlx.mlx_array_new_data(&ro_val, &[_]c_int{1}, 1, .int32));
+    var in_arrs: [11]A = undefined;
+    for (0..8) |i| in_arrs[i] = ys[i];
+    in_arrs[8] = dst_q;
+    in_arrs[9] = dst_s;
+    in_arrs[10] = ro;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GN", gn));
+    const iv = mlx.mlx_vector_array_new_data(&in_arrs, in_arrs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try woaJoinRqIntoKernel(), iv, cfg, sc.s));
+    var dum_raw = mlx.mlx_array_new();
+    _ = try sc.res(mlx.mlx_vector_array_get(&dum_raw, ov, 0), &dum_raw);
+    _ = rows_written.fetchAdd(@intCast(rows), .monotonic);
 }
 
 /// hc_v2_fin with the epilogue (`hv2.finLaunch` with `rq`), the current plant's variant.

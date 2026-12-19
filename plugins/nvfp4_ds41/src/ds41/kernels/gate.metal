@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const uint lane = thread_index_in_simdgroup;
 const int e = threadgroup_position_in_grid.x * SGS + simdgroup_index_in_threadgroup;
 const int l = threadgroup_position_in_grid.y;

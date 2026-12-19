@@ -8605,6 +8605,19 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const woa_join_rq = hepi.woaJoinRqOn() and woa_wave_h8 != null and
         woa_wave_h8.?.len == 8 and woa_wave_h8.?[0].n == 1024 and hepi.wants(m, ly, .wo_b, sp.L) and
         m.tp == null and m.act == .bfloat16 and trunk_dump_li == null;
+    const woa_join_into = woa_join_rq and hepi.woaJoinIntoOn() and @import("mlx_serve").zeroMlxEnabled();
+    var woa_dst_q: A = none;
+    var woa_dst_s: A = none;
+    if (woa_join_into) {
+        var dq = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(dq);
+        try mlx.check(@import("mlx_serve").qsAllocUninit(&dq, &[_]c_int{ ci(sp.L), 8 * 1024 }, 2, .int8));
+        woa_dst_q = try sc.keep(dq);
+        var ds = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ds);
+        try mlx.check(@import("mlx_serve").qsAllocUninit(&ds, &[_]c_int{ci(sp.L)}, 1, .float32));
+        woa_dst_s = try sc.keep(ds);
+    }
     if (batch_spans) {
         if (woa_wave_h8 == null and woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
         const wd: ?A = if (woa_dense.ctx != null) woa_dense else null;
@@ -8821,6 +8834,8 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                     wb: *const WaveBuf,
                     wgs: []const pfint8.Hint8,
                     join_rq: bool,
+                    dst_q: A,
+                    dst_s: A,
                 ) ![2]A {
                     var wsc = Scope.init(gpa_, m_.s);
                     defer wsc.deinit();
@@ -8850,6 +8865,11 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                             y_gs[g] = try wsc.keep(try tnx.gemmI8(q_g, s_g, wgs[g].q, wgs[g].s, m_.act, wsc.s));
                         }
                     }
+                    if (dst_q.ctx != null) {
+                        try hepi.woaJoinRq8Into(&wsc, y_gs[0..8].*, dst_q, dst_s, wb.slots[0].lo);
+                        if (pp.on()) pp.mark(.wo_a, &.{ dst_q, dst_s });
+                        return .{ none, none };
+                    }
                     if (join_rq) {
                         const codes = try hepi.woaJoinRq8(&wsc, y_gs[0..8].*);
                         if (pp.on()) pp.mark(.wo_a, &.{ codes.q, codes.s });
@@ -8874,7 +8894,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                 if (w > 0) {
                     const prev = &bufs[(w - 1) % 3];
                     if (woa_wave_h8) |wgs| {
-                        const wr = try runWoaWaveH8(&sc, gpa, m, prev, wgs, woa_join_rq);
+                        const wr = try runWoaWaveH8(&sc, gpa, m, prev, wgs, woa_join_rq, woa_dst_q, woa_dst_s);
                         heads[n_heads] = wr[0];
                         head_scales[n_heads] = wr[1];
                         n_heads += 1;
@@ -8906,7 +8926,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             // Epilogue: `wo_a` for the final wave `n_waves - 1`.
             const last_wb = &bufs[(n_waves - 1) % 3];
             if (woa_wave_h8) |wgs| {
-                const wr = try runWoaWaveH8(&sc, gpa, m, last_wb, wgs, woa_join_rq);
+                const wr = try runWoaWaveH8(&sc, gpa, m, last_wb, wgs, woa_join_rq, woa_dst_q, woa_dst_s);
                 heads[n_heads] = wr[0];
                 head_scales[n_heads] = wr[1];
                 n_heads += 1;
@@ -8936,7 +8956,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                     if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
                     if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
                 }
-                try evalAll(ig_ev.items);
+                if (@import("mlx_serve").zeroMlxEnabled()) try asyncEvalAll(ig_ev.items) else try evalAll(ig_ev.items);
                 ig_start = k_last + 1;
             }
             k_grp_start = k_grp_end;
@@ -9002,11 +9022,13 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                 if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
                 if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
             }
-            try evalAll(ig_ev.items);
+            if (@import("mlx_serve").zeroMlxEnabled()) try asyncEvalAll(ig_ev.items) else try evalAll(ig_ev.items);
             ig_start = k + 1;
         }
     }
-    const y = if (woa_join_rq) blk_jrq: {
+    const y = if (woa_join_into) blk_jinto: {
+        break :blk_jinto try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = woa_dst_q, .s = woa_dst_s }, "wo_b")).?);
+    } else if (woa_join_rq) blk_jrq: {
         const wo_q = if (n_heads == 1) heads[0] else try sc.concat(heads[0..n_heads], 0);
         const wo_s = if (n_heads == 1) head_scales[0] else try sc.concat(head_scales[0..n_heads], 0);
         break :blk_jrq try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = wo_q, .s = wo_s }, "wo_b")).?);

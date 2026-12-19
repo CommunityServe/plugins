@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // A wide prompt span's indexer scores sum_h w_h relu(q_h . key_n) on NAX (NVFP4_DS41_PF_IDX_NAX), cut to the
 // release's shapes: 32 heads of 128 channels, bf16 keys and queries (the fp4 round trip's output, exact in bf16).
 // dec_idx_score.metal's tile op (a 16 x 32 x 16 matmul: 16 keys x 16 channels against the row's 32 heads, the heads'

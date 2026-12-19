@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // gemv_twin (decode/gemv_twin.zig): MLX's GEMVKernel<T, BM, BN, SM, SN, TM, TN>::run (gemv.h, MLX 64ea011), NR rows of x a threadgroup.
 const int in_vec_size = int(x_shape[1]);
 const int out_vec_size = int(w_shape[0]);

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // rope_tail.metal's roped channels alone (the last RD of each D-wide vector,
 // no round trip), one output element a thread, `out` [rows, HH, RD]: the same arithmetic on the same pairs, so the same
 // words as rope_tail's output there.

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_engram_kv: an Engram layer's wkv over R decode rows read straight from the table's codes, kv[R, N] = x . W^T.
 // Row r of x is its K / HD table rows: ids[r * K / HD + j] picks table row j's codes and scales out of `codes` and
 // `tsc` (bytes: e2m1 nibbles at TB 4 or e4m3 bytes at TB 8, an e8m0 scale per 32, MLX's reads; `geo` the byte offset

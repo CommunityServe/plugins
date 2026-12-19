@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const int m0 = threadgroup_position_in_grid.x * M, l0 = threadgroup_position_in_grid.y * R;
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int N = fn_shape[1], MIX = fn_shape[0], L = x_shape[0];

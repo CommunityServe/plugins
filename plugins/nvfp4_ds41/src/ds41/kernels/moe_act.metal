@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const uint i = thread_position_in_grid.x;
 const uint row = i / N, c = i % N;
 if (row >= uint(y_shape[0])) return;

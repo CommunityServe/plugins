@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_engram_kvc_plan: the Engram contribution cache's look-up for one decode row (decode/engram_kvc.zig). Each of
 // the NT tables (an Engram layer's slot) keeps S sets of W ways; way e's key is its table row id + 1 (0: empty), its
 // age the step that last used it. Thread (t, s) owns set s of table t and writes it into the new keys and ages; where

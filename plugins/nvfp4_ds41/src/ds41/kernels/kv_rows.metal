@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // NVFP4_DS41_PF_KV_ROWS: kv_row.metal's rms, rope and fp8 / 32 round trip with one simdgroup a row, NSG rows a
 // threadgroup, and D (the row width) and RD compiled in. Lane `lane` holds element g * 32 + lane of each 32-wide group
 // g, so every sum and max runs over the same 32 elements as kv_row's simdgroups: the squares' simd_sum a group, the

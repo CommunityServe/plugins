@@ -215,6 +215,34 @@ pub fn hostArrayToNative(host_arr: raw.mlx.mlx_array) !raw.mlx.mlx_array {
 
 /// Exports a Quicksilver native array into a fresh host `libmlxc` `raw.mlx.mlx_array`
 /// for `mlx-serve` to consume (e.g. logits, draft_probs, vision rows, aux snapshot tensors).
+/// Evaluates a batch of native arrays in a single GPU synchronization so subsequent
+/// `nativeArrayToHost` calls pay zero extra GPU waits (used by sampled `verify` and batched `verifyGroup`).
+pub fn nativeEvalBatch(arrs: []const raw.mlx.mlx_array) !void {
+    if (comptime has_quicksilver) {
+        if (!zeroMlxEnabled() or arrs.len == 0) return;
+        var qs_buf: [32]qs.mlx.mlx_array = undefined;
+        var n: usize = 0;
+        for (arrs) |a| {
+            if (a.ctx == null) continue;
+            if (n < qs_buf.len) {
+                qs_buf[n] = .{ .ctx = a.ctx };
+                n += 1;
+            } else {
+                const v = qs.mlx.mlx_vector_array_new_data(&qs_buf, n);
+                defer _ = qs.mlx.mlx_vector_array_free(v);
+                if (qs.mlx.mlx_eval(v) != 0) return error.MlxError;
+                qs_buf[0] = .{ .ctx = a.ctx };
+                n = 1;
+            }
+        }
+        if (n > 0) {
+            const v = qs.mlx.mlx_vector_array_new_data(&qs_buf, n);
+            defer _ = qs.mlx.mlx_vector_array_free(v);
+            if (qs.mlx.mlx_eval(v) != 0) return error.MlxError;
+        }
+    }
+}
+
 /// Synchronizes GPU writes before reading back. Borrows `nat_arr`; caller frees `nat_arr`.
 pub fn nativeArrayToHost(nat_arr: raw.mlx.mlx_array) !raw.mlx.mlx_array {
     if (nat_arr.ctx == null) return .{ .ctx = null };
