@@ -10,6 +10,11 @@
             .hash = "turbonax-0.1.0-1X9VxNVbiACevfXJQ6R5i9FqbifzHVMs46UnkSGt8F-C",
             .lazy = true,
         },
+        .quicksilver = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/2701a4bae7838ae0c952727839c259daeee2aa7c.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSMxEjwwAoB2VLLvghJlWqwaGFIsmhu6xbLE_zpI0c",
+            .lazy = true,
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "qwen4_hint4l_fast.env", "load_env.sh" },
 }

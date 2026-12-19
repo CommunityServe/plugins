@@ -172,6 +172,84 @@ for f in tracked:
     bad += found
 for f in sorted(DECLS_DEBT - set(tracked)):
     bad.append(f"{f}: in lint.sh's DECLS_DEBT but not in the repository: take it off the list")
+
+# Quicksilver module-graph rule: plugins must take Quicksilver via a build.zig.zon lazyDependency
+# (`b.lazyDependency("quicksilver", ...).module("quicksilver")`) and `--fork=<relative path>` for local
+# checkouts. Refused in plugins/*/build.zig: a cwd_relative Quicksilver path, or any module / C source /
+# precompile script rooted in a Quicksilver source file outside the dependency.
+QS_SRC_RE = re.compile(
+    r'"(?:[^"\\]*/)?(?:'
+    r'src/c/qs_metal\.[mh]|'
+    r'src/metal/qs_[^"\\]*\.metal|'
+    r'src/op_contract/[^"\\]*|'
+    r'scripts/precompile_metallibs\.sh|'
+    r'scripts/read_depfile\.zig|'
+    r'packages/(?:fsopen|qsenv|qsyaml|quickdevice|quickformats|quickpack|groups)/[^"\\]*'
+    r')"'
+)
+STR_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+
+def strip_comments_keep_strings(line):
+    """Strip // comments while preserving string literals intact (and blank \\\\ multiline strings)."""
+    if line.lstrip().startswith("\\\\"):
+        return ""
+    out, i = [], 0
+    while i < len(line):
+        if line.startswith("//", i):
+            break
+        m = STR_LIT_RE.match(line, i)
+        if m:
+            out.append(m.group(0)); i = m.end(); continue
+        if line[i] == "'":
+            m2 = re.match(r"'(?:\\.|[^'\\])*'", line[i:])
+            if m2:
+                out.append(m2.group(0)); i += len(m2.group(0)); continue
+        out.append(line[i]); i += 1
+    return "".join(out)
+
+for f in tracked:
+    if not re.fullmatch(r"plugins/[^/]+/build\.zig", f):
+        continue
+    raw_lines = (root / f).read_text(errors="replace").split("\n")
+    clean_lines = [strip_comments_keep_strings(l) for l in raw_lines]
+    # Track identifiers bound to the `-Dquicksilver` option or a `quicksilver` dependency/root
+    # (match across line breaks up to `;` so multiline `b.option(...)` / `b.lazyDependency(...)` calls are tracked).
+    clean_text = "\n".join(clean_lines)
+    qs_vars = set()
+    for m in re.finditer(r'\b(?:const|var)\s+(\w+)\b[^;]*\bb\.option\s*\([^;)]*"quicksilver"', clean_text):
+        qs_vars.add(m.group(1))
+    for m in re.finditer(r'\b(?:const|var)\s+(\w+)\b[^;]*\bb\.(?:lazyD|d)ependency\s*\(\s*"quicksilver"', clean_text):
+        qs_vars.add(m.group(1))
+    # Propagate simple unwrap/alias bindings from qs_vars (e.g. `const qp = qs_opt orelse`, `if (qs_opt) |qp|`),
+    # skipping boolean checks and module/artifact builders so non-path values never taint unrelated `.cwd_relative` lines.
+    changed = True
+    while changed and qs_vars:
+        changed = False
+        qs_re = re.compile(r"\b(?:" + "|".join(re.escape(v) for v in sorted(qs_vars)) + r")\b")
+        for stmt in clean_text.split(";"):
+            if "=" in stmt and not re.search(r"\.(?:module|createModule|addOptions|addTest|addLibrary|addTranslateC)\s*\(", stmt):
+                lhs, rhs = stmt.split("=", 1)
+                if not re.search(r":\s*\??\s*bool\b", lhs):
+                    m = re.search(r"\b(?:const|var)\s+(\w+)\b", lhs)
+                    if m and m.group(1) not in qs_vars and qs_re.search(rhs):
+                        qs_vars.add(m.group(1)); changed = True
+            for m in re.finditer(r"\bif\s*\(\s*(\w+)\s*\)\s*\|\s*(\w+)\s*\|", stmt):
+                if m.group(1) in qs_vars and m.group(2) not in qs_vars:
+                    qs_vars.add(m.group(2)); changed = True
+    # Check each line for:
+    # (1) direct Quicksilver source/header/script paths
+    # (2) cwd_relative Quicksilver path
+    # (3) `.root_source_file = <qs_var>.path(...)` (hand-building a module from Quicksilver sources)
+    qs_pat = "|".join(re.escape(v) for v in sorted(qs_vars)) if qs_vars else None
+    for n, l in enumerate(clean_lines, 1):
+        for m in QS_SRC_RE.finditer(l):
+            bad.append(f"{f}:{n}: references Quicksilver source {m.group(0)}: consume Quicksilver via build.zig.zon lazyDependency and dep.module(\"quicksilver\")")
+        if ".cwd_relative" in l:
+            if (qs_pat and re.search(rf'\b(?:{qs_pat})\b', l)) or re.search(r'"quicksilver"|\b(?:qs_root|qs_path|qs_dir|quicksilver_root|quicksilver_path|quicksilver_dir)\b', l):
+                bad.append(f"{f}:{n}: cwd_relative Quicksilver path is forbidden: use build.zig.zon lazyDependency(\"quicksilver\", ...) with --fork=<relative path>")
+        if qs_pat and re.search(rf'\.root_source_file\s*=\s*(?:{qs_pat})\.path\s*\(', l):
+            bad.append(f"{f}:{n}: hand-built module rooted in a Quicksilver source file: use dep.module(\"quicksilver\") instead")
+
 if bad:
     print("\n".join(bad), file=sys.stderr); sys.exit(1)
 print("lint: ok")
