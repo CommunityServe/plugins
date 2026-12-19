@@ -26,6 +26,7 @@ pub const TreeGatherLane = struct {
 };
 
 var g_ple_gpu_gather_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
+var g_ple_gpu_solo_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=enabled('1'), 2=disabled(default)
 
 /// Whether `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1` is enabled (default `false` OFF until remote A/B verified).
 pub fn pleGpuGatherEnabled() bool {
@@ -42,6 +43,23 @@ pub fn pleGpuGatherEnabled() bool {
 /// Test-only override for `g_ple_gpu_gather_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
 pub fn setPleGpuGatherOverrideForTest(val: u8) u8 {
     return g_ple_gpu_gather_flag.swap(val, .monotonic);
+}
+
+/// Whether `MLX_SERVE_QWEN4_PLE_GPU_SOLO=1` is enabled for `B=1` solo GPU PLE gather (default `false` OFF).
+pub fn pleGpuSoloEnabled() bool {
+    const cached = g_ple_gpu_solo_flag.load(.monotonic);
+    if (cached != 0) return cached == 1;
+    const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_PLE_GPU_SOLO")) |v| blk_s: {
+        const trimmed = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        break :blk_s std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true");
+    } else false;
+    g_ple_gpu_solo_flag.store(if (enabled) 1 else 2, .monotonic);
+    return enabled;
+}
+
+/// Test-only override for `g_ple_gpu_solo_flag` (`0`=unset, `1`=on, `2`=off); returns previous raw state.
+pub fn setPleGpuSoloOverrideForTest(val: u8) u8 {
+    return g_ple_gpu_solo_flag.swap(val, .monotonic);
 }
 
 const WRAP_ROW_BYTES: usize = 4096;
@@ -669,7 +687,8 @@ fn formatCode(fmt: ple_table.RowFormat) i64 {
     };
 }
 
-/// Core batched GPU PLE gather (`lanes.len >= 2` enforced by caller; `bypass_flag` used by parity test).
+/// Core batched/solo GPU PLE gather (`lanes.len >= 2` gated by `pleGpuGatherEnabled()`,
+/// `lanes.len == 1` gated by `pleGpuSoloEnabled()`; `bypass_flag` used by parity test).
 pub fn gatherBatchGpuImpl(
     allocator: std.mem.Allocator,
     hash: *const ple_table.NgramHash,
@@ -678,8 +697,14 @@ pub fn gatherBatchGpuImpl(
     bypass_flag: bool,
     s: Stream,
 ) !?Array {
-    if (!bypass_flag and !pleGpuGatherEnabled()) return null;
-    if (lanes.len < 2 or !mlx.streamIsGpu(s)) return null;
+    if (lanes.len == 0 or !mlx.streamIsGpu(s)) return null;
+    if (!bypass_flag) {
+        if (lanes.len == 1) {
+            if (!pleGpuSoloEnabled()) return null;
+        } else {
+            if (!pleGpuGatherEnabled()) return null;
+        }
+    }
     if (!table.isHeld() or table.dim == 0) return null;
 
     const ngram_sz: usize = hash.ngram_size;
@@ -770,7 +795,8 @@ pub fn gatherBatchGpuImpl(
     return out_arr;
 }
 
-/// Batched GPU zero-copy PLE table gather across `lanes.len >= 2` lanes (gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`).
+/// Batched/solo GPU zero-copy PLE table gather (`lanes.len >= 2` gated on `MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`;
+/// `lanes.len == 1` gated on `MLX_SERVE_QWEN4_PLE_GPU_SOLO=1`).
 /// Returns `[1, sum_k lanes[k].ids.len, n_heads * dim]` bf16, or `null` to fall back to CPU gather.
 pub fn gatherBatchGpu(
     allocator: std.mem.Allocator,
@@ -1160,4 +1186,136 @@ pub fn runWave12PleGpuGatherParity(s: Stream) !void {
             }
         }
     }
+}
+
+/// Self-contained GPU parity test verifying `gatherBatchGpu(lanes.len=1)` matches CPU `ple.gatherEmbeddingTree`
+/// 0-ULP bit-for-bit across all 3 resident table formats (`bf16`, `hint4l_g16_b128f`, `hint4xl_g16m8_b128f`),
+/// `W = 1, 4, 8, 12`, both fresh (`prev_valid=false`) and populated (`prev_valid=true`) histories,
+/// and branching tree topologies, while confirming `MLX_SERVE_QWEN4_PLE_GPU_SOLO` gating.
+pub fn runWave26SoloPleGpuGatherParity(s: Stream) !void {
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    const ple_mod = @import("ple.zig");
+
+    const vocab_sz: u32 = 248_320;
+    const eos_id: u32 = 248_044;
+    const ngram_sz: u32 = 3;
+    const hpn: u32 = 4; // n_heads = 8, dim = 128 -> emb_dim = 1024
+    const dim: u32 = 128;
+    const hash = try ple_table.NgramHash.init(vocab_sz, ngram_sz, hpn, 1024, 16, 26001, 0, eos_id);
+    const emb_dim: usize = @as(usize, hash.n_heads) * dim;
+
+    const prev_solo_flag = setPleGpuSoloOverrideForTest(2); // force OFF
+    defer _ = setPleGpuSoloOverrideForTest(prev_solo_flag);
+
+    const formats = [_]ple_table.RowFormat{ .bf16, .hint4l_g16_b128f, .hint4xl_g16m8_b128f };
+    const widths = [_]usize{ 1, 4, 8, 12 };
+
+    for (formats, 0..) |fmt, fi| {
+        var tbl = try makeSyntheticHeldTable(alloc, hash.total_rows, dim, fmt, 0x26B0_0001 + @as(u64, fi) * 101);
+        defer {
+            releaseGpuTableWrap(&tbl);
+            if (tbl.held.len > 0) std.posix.munmap(tbl.held);
+            tbl.held = &.{};
+        }
+
+        var prng = std.Random.DefaultPrng.init(0x26B1_0007 + @as(u64, fi) * 37);
+        const rng = prng.random();
+
+        for (widths) |w_sz| {
+            for ([_]bool{ false, true }) |prev_valid| {
+                var st_lane: ple_mod.PleSlotState = .{ .prev_valid = prev_valid };
+                if (prev_valid) {
+                    for (0..ngram_sz - 1) |pi| {
+                        st_lane.prev[pi] = if (pi == 0 and w_sz == 8) eos_id else rng.uintLessThan(u32, vocab_sz);
+                    }
+                }
+                var ids_buf: [16]u32 = @splat(0);
+                var pars_buf: [16]i32 = @splat(-1);
+                for (0..w_sz) |wi| {
+                    ids_buf[wi] = if (wi == 3) eos_id else rng.uintLessThan(u32, vocab_sz);
+                    pars_buf[wi] = switch (wi) {
+                        0 => -1,
+                        1 => 0,
+                        2 => 0, // fork at depth 1
+                        3 => 1,
+                        4 => 2,
+                        5 => 3,
+                        6 => 1, // fork at depth 2
+                        7 => 5,
+                        8 => 7,
+                        9 => 8,
+                        10 => 4,
+                        else => @intCast(wi - 1),
+                    };
+                }
+                const lane = [_]TreeGatherLane{.{
+                    .prev = st_lane.prev,
+                    .prev_valid = st_lane.prev_valid,
+                    .ids = ids_buf[0..w_sz],
+                    .parents = pars_buf[0..w_sz],
+                }};
+
+                // Verify opt-in gating: when solo flag is OFF, gatherBatchGpu returns null for lanes.len == 1.
+                _ = setPleGpuSoloOverrideForTest(2);
+                const off_res = try gatherBatchGpu(alloc, &hash, &tbl, &lane, s);
+                if (off_res != null) {
+                    _ = mlx.mlx_array_free(off_res.?);
+                    return error.PleGpuGatherParityFailed;
+                }
+
+                // Enable solo flag and verify 0-ULP bit-for-bit parity vs CPU gatherEmbeddingTree.
+                _ = setPleGpuSoloOverrideForTest(1);
+                const cpu_arr = try ple_mod.gatherEmbeddingTree(
+                    alloc,
+                    &hash,
+                    &tbl,
+                    &st_lane,
+                    ids_buf[0..w_sz],
+                    pars_buf[0..w_sz],
+                    @intCast(w_sz),
+                );
+                defer _ = mlx.mlx_array_free(cpu_arr);
+
+                const gpu_arr = (try gatherBatchGpu(alloc, &hash, &tbl, &lane, s)) orelse
+                    return error.PleGpuGatherUnavailable;
+                defer _ = mlx.mlx_array_free(gpu_arr);
+
+                const ev_pair = [_]Array{ cpu_arr, gpu_arr };
+                const ev = mlx.mlx_vector_array_new_data(&ev_pair, ev_pair.len);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+
+                const want_elems: usize = w_sz * emb_dim;
+                if (mlx.mlx_array_size(cpu_arr) != want_elems or mlx.mlx_array_size(gpu_arr) != want_elems) {
+                    return error.PleGpuGatherShapeMismatch;
+                }
+                const cpu_u16 = mlx.mlx_array_data_bfloat16(cpu_arr) orelse return error.MlxArrayDataNull;
+                const gpu_u16 = mlx.mlx_array_data_bfloat16(gpu_arr) orelse return error.MlxArrayDataNull;
+
+                var bit_diffs: usize = 0;
+                for (0..want_elems) |ei| {
+                    if (cpu_u16[ei] != gpu_u16[ei]) bit_diffs += 1;
+                }
+                std.debug.print(
+                    "  [wave26 solo-ple-gpu fmt={s} W={d} prev_valid={}] elems={d} bit_diffs={d}\n",
+                    .{ fmt.label(), w_sz, prev_valid, want_elems, bit_diffs },
+                );
+                if (bit_diffs != 0) return error.PleGpuGatherParityFailed;
+            }
+        }
+    }
+}
+
+test "qwen4_hint8: pleGpuSoloEnabled defaults OFF and honors test override" {
+    const testing = std.testing;
+    const prev = setPleGpuSoloOverrideForTest(0);
+    defer _ = setPleGpuSoloOverrideForTest(prev);
+    if (std.c.getenv("MLX_SERVE_QWEN4_PLE_GPU_SOLO") == null) {
+        try testing.expect(!pleGpuSoloEnabled());
+    }
+    _ = setPleGpuSoloOverrideForTest(1);
+    try testing.expect(pleGpuSoloEnabled());
+    _ = setPleGpuSoloOverrideForTest(2);
+    try testing.expect(!pleGpuSoloEnabled());
 }

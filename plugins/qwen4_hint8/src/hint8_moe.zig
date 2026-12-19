@@ -385,6 +385,7 @@ var g_moe_1exp_view_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=on(defa
 
 /// Whether decode GEMV paths bind zero-copy `[1, ...]` axis-0 views over `[E, ...]` expert banks (`MLX_SERVE_QWEN4_MOE_1EXP_VIEW`, default `true`).
 pub fn moe1ExpViewEnabled() bool {
+    if (kit.quicksilver_bridge.inSession()) return false;
     const cached = g_moe_1exp_view_flag.load(.monotonic);
     if (cached != 0) return cached == 1;
     const enabled = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_1EXP_VIEW")) |v| v[0] != '0' else true;
@@ -902,6 +903,7 @@ var g_h4l_grp_v2_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(defaul
 var g_h4l_grp_v2_logged: std.atomic.Value(bool) = .init(false);
 var g_h4l_m17_reglut_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s2_coalesce_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
+var g_moe_s2_coalesce_solo_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s2_coalesce_logged: std.atomic.Value(bool) = .init(false);
 var g_moe_s12_sorted_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off(default), 2=on('1')
 var g_moe_s12_sorted_logged: std.atomic.Value(bool) = .init(false);
@@ -1066,6 +1068,24 @@ pub fn moeS2CoalesceEnabled() bool {
     return on;
 }
 
+/// Opt-in Wave 23B solo `B=1` Constant-LUT MODE 17 S2 coalesced sorted output + `moeSumTopKWithSharedInv`
+/// (`MLX_SERVE_QWEN4_MOE_S2_COALESCE_SOLO=1`, default OFF; unlocks `use_h4l_m17_s2_coalesce` for `!in_ms_grp`, `M >= min_grouped_m`).
+pub fn moeS2CoalesceSoloEnabled() bool {
+    const cached = g_moe_s2_coalesce_solo_flag.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = if (std.c.getenv("MLX_SERVE_QWEN4_MOE_S2_COALESCE_SOLO")) |raw| blk: {
+        const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+    } else false;
+    g_moe_s2_coalesce_solo_flag.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Test-only override for `g_moe_s2_coalesce_solo_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setMoeS2CoalesceSoloOverrideForTest(val: u8) u8 {
+    return g_moe_s2_coalesce_solo_flag.swap(val, .monotonic);
+}
+
 /// Opt-in Wave 10C Constant-LUT MODE 17 coalesced S1_OUT_SORTED -> swigluRotHint8 -> S2_SORTED_IN_OUT + `moeSumTopK[WithShared]Inv` (`MLX_SERVE_QWEN4_MOE_S12_SORTED=1`, default OFF, B>=2 only).
 pub fn moeS12SortedEnabled() bool {
     const cached = g_moe_s12_sorted_flag.load(.monotonic);
@@ -1144,7 +1164,7 @@ pub fn moeDecodeMaxM() c_int {
 /// Effective MoE decode max-M cutoff for HINT4L experts: clamped to `< unpackPrefillMinM()`
 /// whenever `unpackPrefillMinM() > 0` so `m >= unpackPrefillMinM()` cleanly unpacks rather than
 /// being trapped in small-M decode paths when `MOE_DEC_MAX_M == H4L_UNPACK_MIN_M` (e.g. both `512`).
-fn effH4lDecodeMaxM() c_int {
+pub fn effH4lDecodeMaxM() c_int {
     const dec_max = moeDecodeMaxM();
     const min_unpack = unpackPrefillMinM();
     return if (min_unpack > 0 and dec_max >= min_unpack) min_unpack - 1 else dec_max;
@@ -1489,6 +1509,36 @@ pub fn asyncEvalArrs(arrs: []const Array) !void {
     }
 }
 
+var g_fast_topk_env: std.atomic.Value(i32) = .init(-1); // -1=uninit, 0=off (exact), >0=parsed topk
+
+/// Pure parser for `MLX_SERVE_QWEN4_FAST_TOPK`. Returns `0` when unset, empty,
+/// non-positive, non-numeric, or overflowing `i32` (meaning exact model top-K).
+pub fn parseFastTopKEnv(raw_opt: ?[]const u8) i32 {
+    const raw = raw_opt orelse return 0;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const parsed = std.fmt.parseInt(i32, s, 10) catch return 0;
+    return if (parsed > 0) parsed else 0;
+}
+
+/// Clamps parsed `MLX_SERVE_QWEN4_FAST_TOPK` (`<= 0` = disabled) against `model_k`.
+pub fn clampFastTopK(env_v: i32, model_k: c_int) c_int {
+    if (env_v <= 0) return model_k;
+    return @min(model_k, @as(c_int, @intCast(env_v)));
+}
+
+/// Opt-in deterministic MoE Top-K pruning (`MLX_SERVE_QWEN4_FAST_TOPK`, default `0` = exact
+/// `c.num_experts_per_tok`). When `1 <= v < c.num_experts_per_tok`, routes strictly to the top-`v`
+/// experts with exact router weight renormalization (shared expert untouched, 100% repeat-exact).
+pub fn effectiveTopK(c: *const cfg_mod.Config) c_int {
+    const model_k: c_int = @intCast(c.num_experts_per_tok);
+    var v = g_fast_topk_env.load(.acquire);
+    if (v < 0) {
+        v = parseFastTopKEnv(if (std.c.getenv("MLX_SERVE_QWEN4_FAST_TOPK")) |raw| std.mem.span(raw) else null);
+        g_fast_topk_env.store(v, .release);
+    }
+    return clampFastTopK(v, model_k);
+}
+
 pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: c_int, seq_len: c_int, s: Stream) bool {
     const async_m = h4lAsyncUnpackMode();
     if (!h4lAsyncUnpackEnabled() or (h4lUnpackSplit2Enabled() and async_m < 6) or h4lUnpackStripSize() > 0 or !mlx.streamIsGpu(s)) return false;
@@ -1502,7 +1552,7 @@ pub fn canAsyncUnpackHint4l(c: *const cfg_mod.Config, mw: *const MoeWeights, bat
     }
     const m = batch * seq_len;
     if (cmm.inMultiStreamGroup() and ((moeH4lRegDirectEnabled() and m >= 16) or (moeH4l2PassEnabled() and m >= 64)) and m <= 512 and
-        m * @as(c_int, @intCast(c.num_experts_per_tok)) <= 8192 and
+        m * effectiveTopK(c) <= 8192 and
         mw.routed.hint4l.group_size == 16 and hint4lNLut(&mw.routed.hint4l) == 16)
     {
         return false;
@@ -1735,6 +1785,333 @@ fn prewarmHint4lUnpack(s: Stream) !void {
     }
 }
 
+var g_moe_topk_prefill_prewarmed: std.atomic.Value(bool) = .init(false);
+
+fn prewarmCustomTopKPrefill(c: *const cfg_mod.Config, s: Stream, topk: c_int) !void {
+    if (c.num_experts == 0 or c.num_experts > 256) return;
+    if (c.hidden_size == 0 or @rem(c.hidden_size, 256) != 0) return;
+    if (c.moe_intermediate_size == 0 or @rem(c.moe_intermediate_size, 256) != 0) return;
+    if (topk < 1 or topk > 16 or @as(usize, @intCast(topk)) > c.num_experts) return;
+
+    const bm_tile = hint8PrefillBm();
+    const e_full: c_int = @intCast(c.num_experts);
+    const e_dummy: c_int = @min(e_full, 2);
+    const k_dim: c_int = @intCast(c.hidden_size);
+    const inter: c_int = @intCast(c.moe_intermediate_size);
+    const kg: c_int = @divExact(k_dim, 256);
+    const ig: c_int = @divExact(inter, 256);
+
+    const m_small: c_int = 8;
+    const pairs_small: c_int = m_small * topk;
+    const pairs_large: c_int = 8200; // > 8192 so MODE 8/9/10 parallel route sort PSO is compiled for `topk`
+
+    var inds_large = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_large);
+    try mlx.check(mlx.mlx_zeros(&inds_large, &[_]c_int{pairs_large}, 1, .uint32, s));
+    var rt_large = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_large, pairs_large, e_full, topk, bm_tile, s);
+    defer rt_large.deinit();
+
+    var inds_small = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inds_small);
+    try mlx.check(mlx.mlx_zeros(&inds_small, &[_]c_int{pairs_small}, 1, .uint32, s));
+    var rt_small = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_small, pairs_small, e_full, topk, bm_tile, s);
+    defer rt_small.deinit();
+
+    var xq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xq);
+    try mlx.check(mlx.mlx_zeros(&xq, &[_]c_int{ m_small, k_dim }, 2, .int8, s));
+    var xs = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xs);
+    try mlx.check(mlx.mlx_zeros(&xs, &[_]c_int{ kg, m_small }, 2, .float32, s));
+    var w_gu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_gu);
+    try mlx.check(mlx.mlx_zeros(&w_gu, &[_]c_int{ e_dummy, 2 * inter, k_dim }, 3, .int8, s));
+    var ws_gu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_gu);
+    try mlx.check(mlx.mlx_zeros(&ws_gu, &[_]c_int{ e_dummy, 2 * inter, kg }, 3, .float32, s));
+    var w_dn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_dn);
+    try mlx.check(mlx.mlx_zeros(&w_dn, &[_]c_int{ e_dummy, k_dim, inter }, 3, .int8, s));
+    var ws_dn = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ws_dn);
+    try mlx.check(mlx.mlx_zeros(&ws_dn, &[_]c_int{ e_dummy, k_dim, ig }, 3, .float32, s));
+    var scores = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scores);
+    try mlx.check(mlx.mlx_zeros(&scores, &[_]c_int{ m_small, topk }, 2, .bfloat16, s));
+    var sh_down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sh_down);
+    try mlx.check(mlx.mlx_zeros(&sh_down, &[_]c_int{ m_small, k_dim }, 2, .bfloat16, s));
+    var gate_1d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gate_1d);
+    try mlx.check(mlx.mlx_zeros(&gate_1d, &[_]c_int{m_small}, 1, .bfloat16, s));
+
+    var q_act = try tnx.hint8_moe_fused.coopGemmStage1SwigluQuantB256Bm(
+        xq,
+        w_gu,
+        xs,
+        ws_gu,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.rmap,
+        pairs_small,
+        rt_small.max_tiles,
+        inter,
+        k_dim,
+        true,
+        bm_tile,
+        s,
+    );
+    defer q_act.deinit();
+
+    // Small-M (BM_S2=32) Stage-2 scatter PSOs for custom `topk`.
+    const y_s2_sm = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(
+        q_act.q,
+        w_dn,
+        q_act.s,
+        ws_dn,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.order,
+        scores,
+        pairs_small,
+        rt_small.max_tiles,
+        k_dim,
+        inter,
+        m_small,
+        topk,
+        .float32,
+        bm_tile,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(y_s2_sm);
+
+    const y_s2_sm_sh = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(
+        q_act.q,
+        w_dn,
+        q_act.s,
+        ws_dn,
+        rt_small.tiles,
+        rt_small.count,
+        rt_small.order,
+        scores,
+        sh_down,
+        gate_1d,
+        pairs_small,
+        rt_small.max_tiles,
+        k_dim,
+        inter,
+        m_small,
+        topk,
+        .bfloat16,
+        bm_tile,
+        s,
+    );
+    defer _ = mlx.mlx_array_free(y_s2_sm_sh);
+
+    var det5_sm: tnx.hint8_moe_fused.Det5Deferred = .{};
+    defer det5_sm.deinit();
+    if (tnx.hint8_moe_fused.isDet5Active()) {
+        det5_sm = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(
+            q_act.q,
+            w_dn,
+            q_act.s,
+            ws_dn,
+            rt_small.tiles,
+            rt_small.count,
+            rt_small.order,
+            scores,
+            pairs_small,
+            rt_small.max_tiles,
+            k_dim,
+            inter,
+            m_small,
+            topk,
+            bm_tile,
+            s,
+        );
+    }
+
+    // Large-M (BM_S2=64) Stage-2 scatter PSOs for custom `topk` (triggered when pairs >= TNX_MOE_S2_BM_MIN_PAIRS).
+    const min_pairs_bm64: c_int = blk_mp: {
+        if (std.c.getenv("TNX_MOE_S2_BM_MIN_PAIRS")) |raw| {
+            const sp = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseInt(c_int, sp, 10)) |v| {
+                if (v > 0) break :blk_mp v;
+            } else |_| {}
+        }
+        break :blk_mp 32768;
+    };
+    var y_s2_lg: Array = .{ .ctx = null };
+    defer cmm.freeArr(&y_s2_lg);
+    var y_s2_lg_sh: Array = .{ .ctx = null };
+    defer cmm.freeArr(&y_s2_lg_sh);
+    var det5_lg: tnx.hint8_moe_fused.Det5Deferred = .{};
+    defer det5_lg.deinit();
+    if (min_pairs_bm64 > pairs_small and min_pairs_bm64 <= 65536) {
+        const m_lg: c_int = @divTrunc(min_pairs_bm64 + topk - 1, topk);
+        const pairs_lg: c_int = m_lg * topk;
+        var inds_bm64 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inds_bm64);
+        try mlx.check(mlx.mlx_zeros(&inds_bm64, &[_]c_int{pairs_lg}, 1, .uint32, s));
+        var rt_bm64 = try tnx.hint8_moe_fused.moeRouteTilesB256Bm(inds_bm64, pairs_lg, e_full, topk, bm_tile, s);
+        defer rt_bm64.deinit();
+        var qa_q_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qa_q_lg);
+        try mlx.check(mlx.mlx_zeros(&qa_q_lg, &[_]c_int{ pairs_lg, inter }, 2, .int8, s));
+        var qa_s_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qa_s_lg);
+        try mlx.check(mlx.mlx_zeros(&qa_s_lg, &[_]c_int{ ig, pairs_lg }, 2, .float32, s));
+        var sc_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sc_lg);
+        try mlx.check(mlx.mlx_zeros(&sc_lg, &[_]c_int{ m_lg, topk }, 2, .bfloat16, s));
+        var sh_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sh_lg);
+        try mlx.check(mlx.mlx_zeros(&sh_lg, &[_]c_int{ m_lg, k_dim }, 2, .bfloat16, s));
+        var g_lg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g_lg);
+        try mlx.check(mlx.mlx_zeros(&g_lg, &[_]c_int{m_lg}, 1, .bfloat16, s));
+
+        y_s2_lg = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256Bm(
+            qa_q_lg,
+            w_dn,
+            qa_s_lg,
+            ws_dn,
+            rt_bm64.tiles,
+            rt_bm64.count,
+            rt_bm64.order,
+            sc_lg,
+            pairs_lg,
+            rt_bm64.max_tiles,
+            k_dim,
+            inter,
+            m_lg,
+            topk,
+            .float32,
+            bm_tile,
+            s,
+        );
+        y_s2_lg_sh = try tnx.hint8_moe_fused.coopGemmStage2ScatterB256BmWithShared(
+            qa_q_lg,
+            w_dn,
+            qa_s_lg,
+            ws_dn,
+            rt_bm64.tiles,
+            rt_bm64.count,
+            rt_bm64.order,
+            sc_lg,
+            sh_lg,
+            g_lg,
+            pairs_lg,
+            rt_bm64.max_tiles,
+            k_dim,
+            inter,
+            m_lg,
+            topk,
+            .bfloat16,
+            bm_tile,
+            s,
+        );
+        if (tnx.hint8_moe_fused.isDet5Active()) {
+            det5_lg = try tnx.hint8_moe_fused.coopGemmStage2Det5DeferredB256Bm(
+                qa_q_lg,
+                w_dn,
+                qa_s_lg,
+                ws_dn,
+                rt_bm64.tiles,
+                rt_bm64.count,
+                rt_bm64.order,
+                sc_lg,
+                pairs_lg,
+                rt_bm64.max_tiles,
+                k_dim,
+                inter,
+                m_lg,
+                topk,
+                bm_tile,
+                s,
+            );
+        }
+    }
+
+    // Fused INT8 prefill router PSOs for custom `topk` (both regular and split-N variants).
+    var r_nosplit: ?tnx.hint8_moe_fused.RouterTopKGateOut = null;
+    defer if (r_nosplit) |*ro| ro.deinit();
+    var r_split: ?tnx.hint8_moe_fused.RouterTopKGateOut = null;
+    defer if (r_split) |*ro| ro.deinit();
+    if (moeRouterI8Enabled()) {
+        const m_r: c_int = 32;
+        var xq_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xq_r);
+        try mlx.check(mlx.mlx_zeros(&xq_r, &[_]c_int{ m_r, k_dim }, 2, .int8, s));
+        var xs_r = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xs_r);
+        try mlx.check(mlx.mlx_zeros(&xs_r, &[_]c_int{ kg, m_r }, 2, .float32, s));
+        var wr_q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wr_q);
+        try mlx.check(mlx.mlx_zeros(&wr_q, &[_]c_int{ e_full, k_dim }, 2, .int8, s));
+        var wr_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wr_s);
+        try mlx.check(mlx.mlx_zeros(&wr_s, &[_]c_int{ kg, e_full }, 2, .float32, s));
+        var wsg_rot = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wsg_rot);
+        try mlx.check(mlx.mlx_zeros(&wsg_rot, &[_]c_int{k_dim}, 1, .float32, s));
+
+        r_nosplit = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(xq_r, xs_r, wr_q, wr_s, wsg_rot, topk, .bfloat16, false, s);
+        r_split = try tnx.hint8_moe_fused.moeRouterTopKGatePrefillI8Scoped(xq_r, xs_r, wr_q, wr_s, wsg_rot, topk, .bfloat16, true, s);
+    }
+
+    var evals: [12]Array = undefined;
+    var n_eval: usize = 0;
+    evals[n_eval] = rt_large.order;
+    n_eval += 1;
+    evals[n_eval] = y_s2_sm;
+    n_eval += 1;
+    evals[n_eval] = y_s2_sm_sh;
+    n_eval += 1;
+    if (det5_sm.y_acc.ctx != null) {
+        evals[n_eval] = det5_sm.y_acc;
+        n_eval += 1;
+    }
+    if (y_s2_lg.ctx != null) {
+        evals[n_eval] = y_s2_lg;
+        n_eval += 1;
+    }
+    if (y_s2_lg_sh.ctx != null) {
+        evals[n_eval] = y_s2_lg_sh;
+        n_eval += 1;
+    }
+    if (det5_lg.y_acc.ctx != null) {
+        evals[n_eval] = det5_lg.y_acc;
+        n_eval += 1;
+    }
+    if (r_nosplit) |ro| {
+        evals[n_eval] = ro.scores;
+        n_eval += 1;
+    }
+    if (r_split) |ro| {
+        evals[n_eval] = ro.scores;
+        n_eval += 1;
+    }
+    const ev = mlx.mlx_vector_array_new_data(&evals, n_eval);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+    log.info("[qwen4_hint8] prewarmed custom-topK MoE prefill PSOs (topk={d}, bm={d}, det5={})\n", .{ topk, bm_tile, tnx.hint8_moe_fused.isDet5Active() });
+}
+
+/// Config-aware prefill MoE prewarm: runs standard `prewarmIfEnabled(s)` plus custom-`topk`
+/// prefill PSO prewarm whenever `effectiveTopK(c) != 8` (e.g. `MLX_SERVE_QWEN4_FAST_TOPK=7`),
+/// avoiding cold Request #1 Metal shader compiles for opt-in fast-math Top-K pruning.
+pub fn prewarmIfEnabledForConfig(c: *const cfg_mod.Config, s: Stream) void {
+    prewarmIfEnabled(s);
+    if (!prefillPrewarmEnabled() or !mlx.streamIsGpu(s) or !kit.mlx_device.naxAvailable()) return;
+    const topk = effectiveTopK(c);
+    if (topk == 8) return;
+    if (g_moe_topk_prefill_prewarmed.swap(true, .acq_rel)) return;
+    prewarmCustomTopKPrefill(c, s, topk) catch |e| {
+        log.warn("[qwen4_hint8] custom-topK MoE prefill prewarm failed (topk={d}): {s}\n", .{ topk, @errorName(e) });
+    };
+}
+
 /// Prewarm MoE prefill PSOs (route sort `MODE 8/9/10`, Stage-1 `MODE 20` + `MODE 25/26` if split,
 /// Stage-2 `MODE 2` for both `BM=64` and `BM=32`, shared `gemmI8Block`, and HINT4 `unpackHint4lMoeToI8`
 /// for `K=2048` and `K=512` when `h4lI8CacheMode() != .eager`) when `MLX_SERVE_QWEN4_PREWARM_PREFILL=1`.
@@ -1764,7 +2141,9 @@ pub fn stats() struct { gemm: u64, gemv: u64 } {
 }
 
 pub fn swigluUnclamped(gate: Array, up: Array, s: Stream) !Array {
-    if (try fused_act.fusedSwiGLU(s, gate, up)) |fast| return fast;
+    if (!kit.quicksilver_bridge.inSession()) {
+        if (try fused_act.fusedSwiGLU(s, gate, up)) |fast| return fast;
+    }
     const act = try cmm.silu(gate, s);
     defer _ = mlx.mlx_array_free(act);
     var out = mlx.mlx_array_new();
@@ -1774,7 +2153,11 @@ pub fn swigluUnclamped(gate: Array, up: Array, s: Stream) !Array {
 }
 
 fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
-    if (try fused_act.swigluJoined(s, gate_up)) |fast| return fast;
+    if (kit.quicksilver_bridge.inSession()) {
+        if (kit.quicksilver_bridge.hookFusedSwigluJoined(gate_up)) |fast| return fast;
+    } else {
+        if (try fused_act.swigluJoined(s, gate_up)) |fast| return fast;
+    }
     const st = [_]c_int{ 1, 1 };
     var gate = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate);
@@ -1786,8 +2169,14 @@ fn splitAndSwiglu2D(gate_up: Array, m: c_int, inter: c_int, s: Stream) !Array {
 }
 
 pub fn routeTopK(logits: Array, k: c_int, dt: mlx.mlx_dtype, gate: ?router_kernel.RouterGate, s: Stream) !struct { inds: Array, scores: Array, gate_logit: Array } {
-    if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
-        return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
+    if (kit.quicksilver_bridge.inSession()) {
+        if (kit.quicksilver_bridge.hookMoeRouteTopK(logits, k, dt)) |rt| {
+            return .{ .inds = rt.inds, .scores = rt.scores, .gate_logit = .{ .ctx = null } };
+        }
+    } else {
+        if (try router_kernel.moeRouterTopK(s, logits, .{ .ctx = null }, k, .softmax, true, 1.0, dt, 0, 0, gate)) |rt| {
+            return .{ .inds = rt.inds, .scores = rt.norm_scores, .gate_logit = rt.gate_logit };
+        }
     }
 
     // Chain fallback: softmax(f32) -> argpartition top-k -> take_along_axis -> normalize
@@ -1904,6 +2293,7 @@ fn preparePrefillRoutingHint8(inds_u32: Array, total_pairs: c_int, e: c_int, top
         try mlx.check(mlx.mlx_astype(&rmap, quo, .uint32, s));
     }
 
+    if (kit.quicksilver_bridge.inSession()) return error.UnsupportedInSession;
     const tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_pairs, e, bm_tile, s);
     return .{ .order = order, .rmap = rmap, .tiles = tiles };
 }
@@ -2369,7 +2759,9 @@ fn forwardRoutedHint4lWithSharedDeferred(
     const use_h4l_hybrid_hot = (in_ms_grp or m <= 511) and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and hybrid_hot_t > 0 and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and kit.mlx_device.naxAvailable() and xrot_dt == .bfloat16 and inter == 512 and k >= 1024 and @rem(k, 256) == 0 and @rem(inter * 2, 64) == 0 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s12_sorted = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and moeS12SortedEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const use_h4l_m17_s1_swiglu = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and moeS1SwigluEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
-    const use_h4l_m17_s2_coalesce = in_ms_grp and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeS2CoalesceEnabled() and moeGroupS2FuseMode() == 0 and m >= 17 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
+    const use_h4l_m17_s2_coalesce_grp = in_ms_grp and moeS2CoalesceEnabled() and m >= 17;
+    const use_h4l_m17_s2_coalesce_solo = !in_ms_grp and moeS2CoalesceSoloEnabled() and groupedMoeEnabled() and m >= min_grouped_m;
+    const use_h4l_m17_s2_coalesce = (use_h4l_m17_s2_coalesce_grp or use_h4l_m17_s2_coalesce_solo) and !use_h4l_grp_v2 and !use_h4l_m17_reglut and !use_h4l_nax_v2 and !use_h4l_hybrid_hot and !use_h4l_m17_s12_sorted and !use_h4l_m17_s1_swiglu and moeGroupS2FuseMode() == 0 and mlx.streamIsGpu(s) and inter == 512 and k >= 1024 and w.group_size == 16 and hint4lNLut(w) == 16;
     const max_decode_pairs: c_int = if (in_ms_grp) 8192 else 4096;
     if (x_2d.ctx != null and ((groupedMoeEnabled() and m >= min_grouped_m) or use_h4l_grp_v2 or use_h4l_m17_reglut or use_h4l_nax_v2 or use_h4l_hybrid_hot or use_h4l_m17_s12_sorted or use_h4l_m17_s1_swiglu or use_h4l_m17_s2_coalesce) and m <= dec_max_m and e <= 256 and total_pairs <= max_decode_pairs and @rem(k, 256) == 0 and @rem(inter, 256) == 0) {
         const gu_q_dec = w.decodeGuQ();
@@ -2405,7 +2797,7 @@ fn forwardRoutedHint4lWithSharedDeferred(
             }
         } else if (use_h4l_m17_s2_coalesce) {
             if (!g_moe_s2_coalesce_logged.swap(true, .monotonic)) {
-                log.info("[qwen4_hint8] engaged Wave 8A Constant-LUT M17 coalesced S2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d})\n", .{ m, e, topk, inter, k });
+                log.info("[qwen4_hint8] engaged Constant-LUT M17 coalesced S2 HINT4 L4G16 MoE (M={d}, E={d}, topk={d}, I={d}, K={d}, solo={any})\n", .{ m, e, topk, inter, k, use_h4l_m17_s2_coalesce_solo });
             }
         } else if (!g_moe_hint4l_gemv_logged.swap(true, .monotonic)) {
             log.info("[qwen4_hint8] engaged expert-grouped HINT4 L4G{d} MoE decode GEMV (M={d}, E={d}, topk={d}, I={d})\n", .{ w.group_size, m, e, topk, inter });
@@ -3416,7 +3808,8 @@ pub fn canSkipBf16Mixed(c: *const cfg_mod.Config, mw: *const MoeWeights, batch: 
     if (sgu_hw.cols != c.hidden_size or sgu_hw.rows != 2 * c.shared_expert_intermediate_size or sdn_hw.cols != c.shared_expert_intermediate_size) return false;
     if (tnx.blockConfigFor(sdn_hw.fmt, seq_len, @intCast(sdn_hw.rows), @intCast(sdn_hw.cols)) == null) return false;
     if (!moeRouterI8Enabled() or mw.router_q.ctx == null or mw.router_s.ctx == null or mw.sg_rot_f32.ctx == null) return false;
-    if (c.num_experts > 256 or c.num_experts_per_tok < 1 or c.num_experts_per_tok > 16 or c.num_experts < c.num_experts_per_tok) return false;
+    const topk: c_int = effectiveTopK(c);
+    if (c.num_experts > 256 or topk < 1 or topk > 16 or c.num_experts < @as(usize, @intCast(topk))) return false;
     return switch (mw.routed) {
         .hint8 => true,
         .hint4l => |*h4| h4.cache != null and seq_len >= h4lI8CacheMinM() and c.moe_intermediate_size > 0 and @rem(c.moe_intermediate_size, 256) == 0,
@@ -3440,7 +3833,7 @@ fn forwardAtLayer(
     const k: c_int = @intCast(c.hidden_size);
     const inter: c_int = @intCast(c.moe_intermediate_size);
     const e: c_int = @intCast(c.num_experts);
-    const topk: c_int = @intCast(c.num_experts_per_tok);
+    const topk: c_int = effectiveTopK(c);
     const b: c_int = if (x.ctx != null) mlx.getShape(x)[0] else 1;
     const seq: c_int = if (x.ctx != null) mlx.getShape(x)[1] else blk_seq: {
         const xq = x_q_opt orelse return error.MissingPreQuantizedInput;
@@ -4092,16 +4485,77 @@ fn forwardAtLayer(
         mw.shared_down.hint8.fmt.scale == .block and @rem(mw.shared_down.hint8.cols, 256) == 0 and
         @rem(c.shared_expert_intermediate_size, 256) == 0)
     blk_sd: {
+        // Breadth-first Branch A (shared expert) / Branch B (router + topk) interleaving at M >= 4
+        // so both ActiveStream and NativeGraph overlap independent waves cleanly with 0-ULP identical math:
+        //   Wave 1: shared gate_up || router GEMM (or fused moeRouterTopKGate)
+        //   Wave 2: shared swiglu_rot (or swfus down) || router splitk pass 2 / routeTopK
+        //   Wave 3: shared down || routeTopK / routed MoE launch
+        const interleave_ab = (m >= 4 and inds_use.ctx == null);
+        const can_fused_rt_sd = interleave_ab and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+            x_dt == .bfloat16 and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+            topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
+            (mw.routed == .hint8 or mw.routed == .hint4l);
+
         const s_gu = try h8l.matmul(x_2d, &mw.shared_gate_up.?, &x_cache, s);
         defer _ = mlx.mlx_array_free(s_gu);
+
+        var r_logits_sd: Array = .{ .ctx = null };
+        defer cmm.freeArr(&r_logits_sd);
+        if (interleave_ab) {
+            if (can_fused_rt_sd) {
+                if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                    log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                }
+                const rt_fus = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                inds_use = rt_fus.inds_u32;
+                scores_use = rt_fus.scores;
+                sg_raw = rt_fus.sg_logit;
+            } else {
+                r_logits_sd = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+            }
+        }
+
         const dn_hw = &mw.shared_down.hint8;
         if (sharedSwfusEnabled() and m >= 1 and m <= 4 and dn_hw.cols == 512 and c.shared_expert_intermediate_size == 512) {
-            break :blk_sd try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
+            const sd_swfus = try tnx.hint8_decode.gemvHint8SwigluRotInput(s_gu, dn_hw.q, dn_hw.s, out_dt, s);
+            errdefer _ = mlx.mlx_array_free(sd_swfus);
+            if (r_logits_sd.ctx != null) {
+                const rgate_sd: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                    .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                    .hint8, .q4 => null,
+                };
+                const routed_sd = try routeTopK(r_logits_sd, topk, out_dt, rgate_sd, s);
+                inds_use = routed_sd.inds;
+                scores_use = routed_sd.scores;
+                if (routed_sd.gate_logit.ctx != null) {
+                    sg_raw = routed_sd.gate_logit;
+                } else {
+                    sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+                }
+            }
+            break :blk_sd sd_swfus;
         }
+
         const use_dn_q4 = (dn_hw.decode_q4 != null and h8l.decodeQ4Eligible(m, @intCast(dn_hw.rows), @intCast(dn_hw.cols)));
         const xrot_dt: mlx.mlx_dtype = if (use_dn_q4) .bfloat16 else if (h8l.xrotF32Enabled()) .float32 else .bfloat16;
         const s_act_rot = try tnx.hint8_moe_fused.swigluRotHint8(s_gu, xrot_dt, s);
         defer _ = mlx.mlx_array_free(s_act_rot);
+
+        if (r_logits_sd.ctx != null) {
+            const rgate_sd: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                .hint8, .q4 => null,
+            };
+            const routed_sd = try routeTopK(r_logits_sd, topk, out_dt, rgate_sd, s);
+            inds_use = routed_sd.inds;
+            scores_use = routed_sd.scores;
+            if (routed_sd.gate_logit.ctx != null) {
+                sg_raw = routed_sd.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
+        }
+
         if (use_dn_q4) {
             break :blk_sd try h8l.matmulWithPreRotated2d(s_act_rot, &mw.shared_down, 1, m, out_dt, s);
         }
@@ -4109,9 +4563,30 @@ fn forwardAtLayer(
         break :blk_sd try tnx.hint8_gemv.gemvHint8PreRotatedWithOptsNsg(s_act_rot, dn_hw.q, dn_hw.s, out_dt, nsg, s);
     } else blk_su: {
         if (x_2d.ctx == null) return error.MissingPreQuantizedInput;
+        const interleave_su = (m >= 4 and m <= tnx.hint8_gemv.max_m and inds_use.ctx == null);
+        const can_fused_rt_su = interleave_su and moeFusedRouterEnabled() and mlx.streamIsGpu(s) and
+            x_dt == .bfloat16 and mw.router == .bf16 and mw.shared_expert_gate == .bf16 and
+            topk >= 1 and topk <= 32 and e >= topk and e <= 2048 and
+            (mw.routed == .hint8 or mw.routed == .hint4l);
+
+        var r_logits_su: Array = .{ .ctx = null };
+        defer cmm.freeArr(&r_logits_su);
         const s_act = if (mw.shared_gate_up) |*sgu| blk_sgu: {
             const s_gu = try h8l.matmul(x_2d, sgu, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_gu);
+            if (interleave_su) {
+                if (can_fused_rt_su) {
+                    if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                    }
+                    const rt_fus_su = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                    inds_use = rt_fus_su.inds_u32;
+                    scores_use = rt_fus_su.scores;
+                    sg_raw = rt_fus_su.sg_logit;
+                } else {
+                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                }
+            }
             const s_inter: c_int = @intCast(c.shared_expert_intermediate_size);
             break :blk_sgu try splitAndSwiglu2D(s_gu, m, s_inter, s);
         } else blk_sep: {
@@ -4119,9 +4594,38 @@ fn forwardAtLayer(
             defer _ = mlx.mlx_array_free(s_gate);
             const s_up = try h8l.matmul(x_2d, &mw.shared_up, &x_cache, s);
             defer _ = mlx.mlx_array_free(s_up);
+            if (interleave_su) {
+                if (can_fused_rt_su) {
+                    if (!g_moe_fused_router_logged.swap(true, .monotonic)) {
+                        log.info("[qwen4_hint8] engaged fused moeRouterTopKGate (M={d}, E={d}, topk={d}, K={d})\n", .{ m, e, topk, k });
+                    }
+                    const rt_fus_su = try tnx.hint8_moe_fused.moeRouterTopKGate(x_2d, mw.router.bf16, mw.shared_expert_gate.bf16, topk, out_dt, s);
+                    inds_use = rt_fus_su.inds_u32;
+                    scores_use = rt_fus_su.scores;
+                    sg_raw = rt_fus_su.sg_logit;
+                } else {
+                    r_logits_su = try h8l.matmul(x_2d, &mw.router, &x_cache, s);
+                }
+            }
             break :blk_sep try swigluUnclamped(s_gate, s_up, s);
         };
         defer _ = mlx.mlx_array_free(s_act);
+
+        if (r_logits_su.ctx != null) {
+            const rgate_su: ?router_kernel.RouterGate = switch (mw.shared_expert_gate) {
+                .bf16 => |w_seg| .{ .x = x_2d, .w = w_seg },
+                .hint8, .q4 => null,
+            };
+            const routed_su = try routeTopK(r_logits_su, topk, out_dt, rgate_su, s);
+            inds_use = routed_su.inds;
+            scores_use = routed_su.scores;
+            if (routed_su.gate_logit.ctx != null) {
+                sg_raw = routed_su.gate_logit;
+            } else {
+                sg_raw = try h8l.matmul(x_2d, &mw.shared_expert_gate, &x_cache, s);
+            }
+        }
+
         break :blk_su try h8l.matmul(s_act, &mw.shared_down, null, s);
     };
     defer cmm.freeArr(&s_down);
@@ -4492,9 +4996,12 @@ fn forwardAtLayer(
     else blk_fb: {
         var shared_out: Array = .{ .ctx = null };
         defer cmm.freeArr(&shared_out);
-        if (try gates.fusedSigmoidGateMul(s, s_down, sg_for_fuse, 1)) |fast_sh| {
-            shared_out = fast_sh;
-        } else {
+        if (!kit.quicksilver_bridge.inSession()) {
+            if (try gates.fusedSigmoidGateMul(s, s_down, sg_for_fuse, 1)) |fast_sh| {
+                shared_out = fast_sh;
+            }
+        }
+        if (shared_out.ctx == null) {
             var sg_sig = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(sg_sig);
             try mlx.check(mlx.mlx_sigmoid(&sg_sig, sg_for_fuse, s));
@@ -5248,4 +5755,24 @@ test "gpu-q4h8: moeRouterTopKGate parity and 40L A/B microbench" {
             );
         }
     }
+}
+
+test "qwen4_hint8: parseFastTopKEnv and clampFastTopK handle defaults and edge cases" {
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv(null));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv(""));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("   "));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("0"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("-1"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("abc"));
+    try std.testing.expectEqual(@as(i32, 0), parseFastTopKEnv("9999999999999"));
+    try std.testing.expectEqual(@as(i32, 6), parseFastTopKEnv("6"));
+    try std.testing.expectEqual(@as(i32, 7), parseFastTopKEnv(" 7\n"));
+    try std.testing.expectEqual(@as(i32, 99), parseFastTopKEnv("99"));
+
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(0, 8));
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(-1, 8));
+    try std.testing.expectEqual(@as(c_int, 6), clampFastTopK(6, 8));
+    try std.testing.expectEqual(@as(c_int, 7), clampFastTopK(7, 8));
+    try std.testing.expectEqual(@as(c_int, 8), clampFastTopK(99, 8));
+    try std.testing.expectEqual(@as(c_int, 1), clampFastTopK(1, 8));
 }
