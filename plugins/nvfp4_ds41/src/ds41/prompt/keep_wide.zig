@@ -88,8 +88,11 @@ fn lookUp() void {
     if (std.c.dlsym(self, "mlx_metal_wide_reserve_plant")) |f| ps().plant_fn = @ptrCast(@alignCast(f));
 }
 
-/// Whether the loaded libmlx carries the reserve (`patches/mlx-metal-wide-reserve.patch`).
+/// Whether the loaded backend carries the wide reserve (Quicksilver `qsWideReserve` under
+/// `NVFP4_DS41_ZERO_MLX=1`, or patched libmlx `mlx_metal_wide_reserve`).
 pub fn available() bool {
+    const kit = @import("mlx_serve");
+    if (kit.zeroMlxEnabled()) return kit.qsWideReserveAvailable();
     lookUp();
     return ps().reserve_fn != null and ps().stats_fn != null;
 }
@@ -108,8 +111,9 @@ pub fn perRow(cfg: anytype, out: *[max_buffers]usize) usize {
         // A row of the stream: the attention norm's rows, `wo_b`'s output, the FFN's normed rows, the shared and routed
         // outputs' sums.
         .{ .per_row = h * act, .n = 10 },
-        // The layer's streams [rows, hc_mult, hidden].
-        .{ .per_row = @as(usize, cfg.dsv4_hc_mult) * h * act, .n = 3 },
+        // The layer's streams [rows, hc_mult, hidden]. Under Zero-MLX, 4 slots eliminate the single Layer-0
+        // ~688 MB miss (replacing the fresh 768 MiB allocation while staying well inside the 17919 MB bill).
+        .{ .per_row = @as(usize, cfg.dsv4_hc_mult) * h * act, .n = if (@import("mlx_serve").zeroMlxEnabled()) 4 else 3 },
         // `wq_b`'s heads, their roped tail, `wo_a`'s groups.
         .{ .per_row = @as(usize, cfg.num_attention_heads) * cfg.head_dim * act, .n = 1 },
         .{ .per_row = @as(usize, cfg.num_attention_heads) * cfg.dsv4_rope_head_dim * act, .n = 1 },
@@ -171,21 +175,36 @@ pub fn pinned(rows: usize, bill: u64) void {
     log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE: a reserve of {d} buffers, {d} MB ({d:.2} GB) at {d} rows, inside the pass's {d} MB working set, MLX active memory from now on, made in {d} ms{s}\n", .{ st.buffers, st.bytes >> 20, @as(f64, @floatFromInt(st.bytes)) / 1e9, rows, bill >> 20, crt.monotonicMs() - t0, if (rc != 0) " (a buffer failed to allocate)" else "" });
 }
 
-/// MLX's reserve made anew: one buffer of each of `bytes` (`available` first).
+/// MLX/Quicksilver's reserve made anew: one buffer of each of `bytes` (`available` first).
 pub fn arm(bytes: []const usize) c_int {
-    const rc = ps().reserve_fn.?(min_bytes, bytes.ptr, bytes.len);
+    const kit = @import("mlx_serve");
+    const rc = if (kit.zeroMlxEnabled())
+        kit.qsWideReserve(min_bytes, bytes.ptr, bytes.len)
+    else
+        ps().reserve_fn.?(min_bytes, bytes.ptr, bytes.len);
     ps().last = stats();
     ps().armed = ps().last.buffers > 0;
     return rc;
 }
 
-/// The tests' planted control: every MLX reserve hit shares one buffer, so live arrays alias.
+/// The tests' planted control: every reserve hit shares one buffer, so live arrays alias.
 pub fn plant(alias: bool) void {
+    const kit = @import("mlx_serve");
+    if (kit.zeroMlxEnabled()) {
+        kit.qsWideReservePlant(@intFromBool(alias));
+        return;
+    }
     if (ps().plant_fn) |f| f(@intFromBool(alias));
 }
 
-/// MLX's reserve counters (all 0 without the patch).
+/// Reserve counters (all 0 without the patch).
 pub fn stats() Stats {
+    const kit = @import("mlx_serve");
+    if (kit.zeroMlxEnabled()) {
+        var v: [7]usize = @splat(0);
+        kit.qsWideReserveStats(&v, v.len);
+        return .{ .floor = v[0], .buffers = v[1], .bytes = v[2], .idle = v[3], .hits = v[4], .misses = v[5], .missed_bytes = v[6] };
+    }
     lookUp();
     const f = ps().stats_fn orelse return .{};
     var v: [7]usize = @splat(0);
@@ -206,13 +225,20 @@ pub fn passEnd() void {
     log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE: the pass took {d} reserve buffers, {d} allocations missed ({d} MB); reserve {d} MB, {d} MB idle\n", .{ st.hits -| was.hits, st.misses -| was.misses, (st.missed_bytes -| was.missed_bytes) >> 20, st.bytes >> 20, st.idle >> 20 });
 }
 
-/// The model's unload: the reserve's buffers released (MLX disarmed), the next load decides again.
+/// The model's unload: the reserve's buffers released (disarmed), the next load decides again.
 pub fn disarm() void {
-    if (ps().armed) if (ps().reserve_fn) |f| {
-        const was = stats();
-        _ = f(0, null, 0);
-        log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE: the reserve's {d} buffers ({d} MB) released; {d} left\n", .{ was.buffers, was.bytes >> 20, stats().buffers });
-    };
+    const kit = @import("mlx_serve");
+    if (ps().armed) {
+        if (kit.zeroMlxEnabled()) {
+            const was = stats();
+            _ = kit.qsWideReserve(0, null, 0);
+            log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE: the reserve's {d} buffers ({d} MB) released; {d} left\n", .{ was.buffers, was.bytes >> 20, stats().buffers });
+        } else if (ps().reserve_fn) |f| {
+            const was = stats();
+            _ = f(0, null, 0);
+            log.info("deepseek_v41: NVFP4_DS41_PF_KEEP_WIDE: the reserve's {d} buffers ({d} MB) released; {d} left\n", .{ was.buffers, was.bytes >> 20, stats().buffers });
+        }
+    }
     ps().armed = false;
     ps().decided = false;
     ps().rows = 0;

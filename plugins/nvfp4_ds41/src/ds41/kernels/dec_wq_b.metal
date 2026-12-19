@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 constexpr int K = 1280, D = 512, IHD = 128, NT = SGS * 32, PI = 16 / SGS, RQ = SGS * 2, UI = NI / 32, UQ = NQ / RQ;
 const uint tg = threadgroup_position_in_grid.x;
 const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;

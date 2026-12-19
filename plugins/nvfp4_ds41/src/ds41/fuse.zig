@@ -373,7 +373,7 @@ pub fn heldWrite(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.E
 
 /// Span rows [lo, hi)'s Engram rows `[(hi - lo) * nc, hd]` bf16 gathered by host id out of the wrapped table and
 /// dequantized in one launch (`engram_kv.gatherRows`, the geometry the verify's kv made ahead reads it at).
-fn heldRows(sc: *dsv41.Scope, e: *const dsv41.EngramLayer, ids: []const u32, tables: usize, ek: usize, nc: usize, lo: usize, hi: usize) !?A {
+pub fn heldRows(sc: *dsv41.Scope, e: *const dsv41.EngramLayer, ids: []const u32, tables: usize, ek: usize, nc: usize, lo: usize, hi: usize) !?A {
     const g = e.gpu orelse return null;
     const t = &e.table;
     if (hi <= lo or hi * tables * nc > ids.len) return null;

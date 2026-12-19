@@ -17,6 +17,7 @@ const tnx = @import("turbonax");
 const dsv41 = @import("../deepseek_v41.zig");
 const hv2 = @import("hc_v2.zig");
 const pfint8 = @import("pf_int8.zig");
+const hint4xl = @import("../../engram_hint4xl.zig");
 
 const A = mlx.mlx_array;
 
@@ -35,9 +36,19 @@ pub fn wants(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, s: pfint8.Slot,
 }
 
 const headers = [3][:0]const u8{
-    "#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER,
-    "#define HINT8_RQ_PLANT 1\n" ++ tnx.RQ_HEADER,
-    "#define HINT8_RQ_PLANT 2\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_RQ_PLANT 1\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_RQ_PLANT 2\n" ++ tnx.RQ_HEADER,
+};
+const fin_headers = [3][:0]const u8{
+    "// @qs_write_inputs: none\n#define HINT8_FIN_RQ 1\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_FIN_RQ 1\n#define HINT8_RQ_PLANT 1\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_FIN_RQ 1\n#define HINT8_RQ_PLANT 2\n" ++ tnx.RQ_HEADER,
+};
+const rms_headers = [3][:0]const u8{
+    "// @qs_write_inputs: none\n#define HINT8_RMS_RQ 1\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_RMS_RQ 1\n#define HINT8_RQ_PLANT 1\n" ++ tnx.RQ_HEADER,
+    "// @qs_write_inputs: none\n#define HINT8_RMS_RQ 1\n#define HINT8_RQ_PLANT 2\n" ++ tnx.RQ_HEADER,
 };
 
 /// The row scale line every epilogue ends with (`rq_am`: the row's largest |rotated value| from `msv_rq_row_amax`).
@@ -50,25 +61,12 @@ const SCALE =
     \\
 ;
 
-/// hc_v2_fin's epilogue: TG / 32 SIMD groups take the row's D / 256 blocks in turn from the stored h; the rotated values
-/// wait in registers for the row's scale. Outputs hq [L, D] int8, hs [L] f32.
+/// hc_v2_fin's epilogue: rotated values are already in registers (`rq_v`, `rq_am`) directly from `hc_v2_fin`'s store
+/// loop (zero `mem_device` barrier, zero device re-read of `h`, 0-ULP identical). Outputs hq [L, D] int8, hs [L] f32.
 const FIN_TAIL =
     \\
-    \\// NVFP4_DS41_PF_INT8=5 (hint8_epi.zig): the row's HINT8-RF codes and scale from the stored h.
-    \\#if HINT8_RQ_PLANT == 1
-    \\if (tid == 0) h[size_t(l) * D] = T(float(h[size_t(l) * D]) * 2.0f + 1.0f);
-    \\#endif
-    \\static_assert(D % (256 * (TG / 32)) == 0, "whole blocks a SIMD group");
-    \\threadgroup_barrier(mem_flags::mem_device);
+    \\// NVFP4_DS41_PF_INT8=5 (hint8_epi.zig): the row's HINT8-RF codes and scale directly from register `rq_v`.
     \\threadgroup float rq_max[TG / 32];
-    \\float rq_v[D / 256 / (TG / 32)][8];
-    \\float rq_am = 0.0f;
-    \\for (int j = 0; j < D / 256 / (TG / 32); ++j) {
-    \\  const int k0 = (int(sg) + j * (TG / 32)) * 256 + 8 * int(lane);
-    \\  const device T* rq_src = h + size_t(l) * D + k0;
-    \\  for (int p = 0; p < 8; ++p) rq_v[j][p] = float(rq_src[p]) * msv_rq_sign(uint(k0 + p));
-    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
-    \\}
     \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, uint(TG / 32));
     \\
 ++ SCALE ++
@@ -78,24 +76,26 @@ const FIN_TAIL =
     \\
 ;
 
-/// rms_rows' epilogue: SIMD group g (g < AX / 256) takes block g of the stored row (AX / 128 groups a row, so every
-/// block has one); the others add nothing to the row's maximum. Outputs oq [rows, AX] int8, os [rows] f32.
+/// rms_rows' epilogue: reads the row from `smem_out` (zero `mem_device` barrier, zero device re-read, 0-ULP identical).
 const RMS_TAIL =
     \\
-    \\// NVFP4_DS41_PF_INT8=5 (hint8_epi.zig): the row's HINT8-RF codes and scale from the stored row.
+    \\// NVFP4_DS41_PF_INT8=5 (hint8_epi.zig): the row's HINT8-RF codes and scale from `smem_out`.
     \\#if HINT8_RQ_PLANT == 1
-    \\if (lid == 0) out[gid * size_t(axis_size)] = T(float(out[gid * size_t(axis_size)]) * 2.0f + 1.0f);
+    \\if (lid == 0) {
+    \\  const T pv = T(float(smem_out[0]) * 2.0f + 1.0f);
+    \\  out[gid * size_t(axis_size)] = pv;
+    \\  smem_out[0] = pv;
+    \\}
     \\#endif
     \\static_assert(AX % 256 == 0, "whole blocks");
-    \\threadgroup_barrier(mem_flags::mem_device);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\threadgroup float rq_max[SIMD_SIZE];
     \\float rq_v[8];
     \\float rq_am = 0.0f;
     \\const int rq_k0 = int(simd_group_id) * 256 + 8 * int(simd_lane_id);
     \\const bool rq_on = int(simd_group_id) < AX / 256;
     \\if (rq_on) {
-    \\  const device T* rq_src = out + gid * size_t(axis_size) + rq_k0;
-    \\  for (int p = 0; p < 8; ++p) rq_v[p] = float(rq_src[p]) * msv_rq_sign(uint(rq_k0 + p));
+    \\  for (int p = 0; p < 8; ++p) rq_v[p] = float(smem_out[rq_k0 + p]) * msv_rq_sign(uint(rq_k0 + p));
     \\  rq_am = msv_rq_rotate(rq_v, simd_lane_id);
     \\}
     \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, simd_group_id, simd_lane_id, uint(((AX + 3) / 4 + 31) / 32));
@@ -144,14 +144,435 @@ pub const fin_outs = hv2.fin_outs ++ [_][*:0]const u8{ "hq", "hs" };
 var fin_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rms_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var act_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
+var woa_join_rq_k: ?mlx.mlx_fast_metal_kernel = null;
+var woa_join_rq_into_k: ?mlx.mlx_fast_metal_kernel = null;
+var woa_cat_rq_k: ?mlx.mlx_fast_metal_kernel = null;
+var eng_h4xl_rq_k: ?mlx.mlx_fast_metal_kernel = null;
 /// Rows whose codes an epilogue wrote (a test's proof the producers served).
 pub var rows_written: std.atomic.Value(usize) = .init(0);
+
+/// `NVFP4_DS41_WOA_JOIN_RQ`: fuse `wo_a` 8-group concat + HINT8-RF H256 quantize for `wo_b` (0-ULP, -23 GB DRAM; default ON under ZERO_MLX=1).
+pub fn woaJoinRqOn() bool {
+    if (std.c.getenv("NVFP4_DS41_WOA_JOIN_RQ")) |raw| {
+        return raw[0] == '1' and raw[1] == 0;
+    }
+    return @import("mlx_serve").zeroMlxEnabled();
+}
+
+/// `NVFP4_DS41_WOA_JOIN_INTO`: write each wave's `woaJoinRq8` directly into preallocated `[L, 8*GN]` / `[L]`
+/// uninitialized buffers via `qsAllocUninit`, eliminating cross-wave `wo_q`/`wo_s` `concat` copies (-5.8 GB DRAM,
+/// -40 launches per 16K prefill, 0-ULP; default ON under ZERO_MLX=1).
+pub fn woaJoinIntoOn() bool {
+    if (std.c.getenv("NVFP4_DS41_WOA_JOIN_INTO")) |raw| {
+        return raw[0] == '1' and raw[1] == 0;
+    }
+    return @import("mlx_serve").zeroMlxEnabled();
+}
+
+/// `NVFP4_DS41_WOA_CAT_RQ`: fuse up to 12-span `o_k` concat + HINT8-RF H256 quantize for `wo_a` (0-ULP, -46 GB DRAM; default ON under ZERO_MLX=1).
+pub fn woaCatRqOn() bool {
+    if (std.c.getenv("NVFP4_DS41_WOA_CAT_RQ")) |raw| {
+        return raw[0] == '1' and raw[1] == 0;
+    }
+    return @import("mlx_serve").zeroMlxEnabled();
+}
+
+/// `NVFP4_DS41_ENGRAM_FUSED_RQ`: 0=off, 1=2-wave direct held HINT4XL gather+decode+quantize,
+/// 2=1-wave whole-chunk fused gather/decode/quantize + single whole-stream `engramGate` (0-ULP, -7 GB DRAM; default 2 under ZERO_MLX=1).
+pub fn engramFusedRqOn() u8 {
+    if (std.c.getenv("NVFP4_DS41_ENGRAM_FUSED_RQ")) |raw| {
+        if (raw[0] == '2' and raw[1] == 0) return 2;
+        if (raw[0] == '1' and raw[1] == 0) return 1;
+        return 0;
+    }
+    return if (@import("mlx_serve").zeroMlxEnabled()) 2 else 0;
+}
+
+const WOA_CAT_RQ12_SRC =
+    \\const uint tg_idx = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\static_assert(K % 2048 == 0, "K must be multiple of 8x256");
+    \\constexpr int NB = K / 2048;
+    \\const uint w_rows = uint(meta[1]);
+    \\const uint g = tg_idx / w_rows;
+    \\const uint r = tg_idx - g * w_rows;
+    \\const device bfloat16_t* srcs[12] = { o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11 };
+    \\uint prev_r = 0u;
+    \\uint span_idx = 11u;
+    \\uint span_end = w_rows;
+    \\#pragma clang loop unroll(full)
+    \\for (uint s = 0u; s < 11u; ++s) {
+    \\  const uint re = uint(meta[2u + s]);
+    \\  if (span_idx == 11u && r < re) {
+    \\    span_idx = s;
+    \\    span_end = re;
+    \\  } else if (span_idx == 11u) {
+    \\    prev_r = re;
+    \\  }
+    \\}
+    \\const uint loc_r = r - prev_r;
+    \\const uint span_rows = span_end - prev_r;
+    \\const device bfloat16_t* srow = srcs[span_idx] + (size_t(g) * size_t(span_rows) + size_t(loc_r)) * size_t(K);
+    \\float rq_v[NB][8];
+    \\float rq_am = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const uint col = (uint(j) * 8u + sg) * 256u + lane * 8u;
+    \\  const uint4 w4 = *(const device uint4*)(srow + col);
+    \\#pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 8; ++p) {
+    \\    const uint u = w4[p >> 1];
+    \\    const float fv = as_type<float>((p & 1) ? (u & 0xffff0000u) : (u << 16));
+    \\    rq_v[j][p] = fv * msv_rq_sign(col + uint(p));
+    \\  }
+    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+    \\}
+    \\threadgroup float rq_max[8];
+    \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, 8u);
+    \\const float rq_s = msv_rq_scale(rq_amax);
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const uint col = (uint(j) * 8u + sg) * 256u + lane * 8u;
+    \\  msv_rq_store(rq_v[j], rq_s, oq + size_t(tg_idx) * size_t(K) + size_t(col));
+    \\}
+    \\if (tid == 0u) os[tg_idx] = rq_s;
+    \\
+;
+
+fn woaCatRqKernel() !mlx.mlx_fast_metal_kernel {
+    if (woa_cat_rq_k) |k| return k;
+    const k = try dsv41.buildKernel(
+        "dsv41_woa_cat_rq12",
+        &.{ "o0", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "o8", "o9", "o10", "o11", "meta" },
+        &.{ "oq", "os" },
+        WOA_CAT_RQ12_SRC,
+        headers[0].ptr,
+    );
+    woa_cat_rq_k = k;
+    return k;
+}
+
+var woa_cat_rq_logged: std.atomic.Value(bool) = .init(false);
+
+/// Fused 1..12 span `o_k [G, rows_i, K]` concat + HINT8-RF H256 quantize into `(oq [G*w_rows, K], os [G*w_rows])`.
+pub fn woaCatRq12(sc: *dsv41.Scope, os: []const A) !?pfint8.Codes {
+    if (os.len == 0 or os.len > 12) return null;
+    const sh0 = mlx.getShape(os[0]);
+    if (sh0.len != 3 or @rem(sh0[2], 2048) != 0) return null;
+    if (!woa_cat_rq_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_CAT_RQ=1 engaged (fused {d}-span o_k concat + H256 quantize, G={d}, K={d})\n", .{ os.len, sh0[0], sh0[2] });
+    }
+    const g: c_int = sh0[0];
+    const k: c_int = sh0[2];
+    var meta_vals: [13]c_int = @splat(0);
+    var w_rows: c_int = 0;
+    for (0..12) |i| {
+        if (i < os.len) {
+            const shi = mlx.getShape(os[i]);
+            if (shi.len != 3 or shi[0] != g or shi[2] != k) return null;
+            w_rows += shi[1];
+        }
+        if (i < 11) meta_vals[2 + i] = w_rows;
+    }
+    meta_vals[0] = g;
+    meta_vals[1] = w_rows;
+    const meta = try sc.keep(mlx.mlx_array_new_data(&meta_vals, &[_]c_int{13}, 1, .int32));
+    var in_arrs: [13]A = undefined;
+    for (0..12) |i| in_arrs[i] = if (i < os.len) os[i] else os[0];
+    in_arrs[12] = meta;
+    const total_rows = g * w_rows;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ total_rows, k }, 2, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{total_rows}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, total_rows * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+    const iv = mlx.mlx_vector_array_new_data(&in_arrs, in_arrs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try woaCatRqKernel(), iv, cfg, sc.s));
+    var oq_raw = mlx.mlx_array_new();
+    var os_raw = mlx.mlx_array_new();
+    const oq = try sc.res(mlx.mlx_vector_array_get(&oq_raw, ov, 0), &oq_raw);
+    const osc = try sc.res(mlx.mlx_vector_array_get(&os_raw, ov, 1), &os_raw);
+    _ = rows_written.fetchAdd(@intCast(total_rows), .monotonic);
+    return .{ .q = oq, .s = osc };
+}
+
+const ENG_H4XL_RQ_HEADER: [:0]const u8 = "// @qs_write_inputs: none\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER ++ "\n" ++ hint4xl.metal_header;
+
+const ENG_H4XL_RQ_SRC =
+    \\const uint row = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\static_assert(NC % 8 == 0, "NC must be multiple of 8");
+    \\constexpr int NB = NC / 8;
+    \\float rq_v[NB][8];
+    \\float rq_am = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const uint blk = uint(j) * 8u + sg;
+    \\  const device uchar* rec = raw + (size_t(row) * size_t(NC) + size_t(blk)) * 148u;
+    \\  bfloat v16[16];
+    \\  dsv41_h4xl_16(rec, int(lane >> 1) * 16, v16);
+    \\  const int off = int(lane & 1u) * 8;
+    \\  const uint col = blk * 256u + lane * 8u;
+    \\#pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 8; ++p) {
+    \\    rq_v[j][p] = float(v16[off + p]) * msv_rq_sign(col + uint(p));
+    \\  }
+    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+    \\}
+    \\threadgroup float rq_max[8];
+    \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, 8u);
+    \\const float rq_s = msv_rq_scale(rq_amax);
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const uint blk = uint(j) * 8u + sg;
+    \\  const uint col = blk * 256u + lane * 8u;
+    \\  msv_rq_store(rq_v[j], rq_s, oq + size_t(row) * size_t(NC * 256) + size_t(col));
+    \\}
+    \\if (tid == 0u) os[row] = rq_s;
+    \\
+;
+
+fn engH4xlRqKernel() !mlx.mlx_fast_metal_kernel {
+    if (eng_h4xl_rq_k) |k| return k;
+    const k = try dsv41.buildKernel(
+        "dsv41_h4xl_to_h8_rq",
+        &.{"raw"},
+        &.{ "oq", "os" },
+        ENG_H4XL_RQ_SRC,
+        ENG_H4XL_RQ_HEADER.ptr,
+    );
+    eng_h4xl_rq_k = k;
+    return k;
+}
+
+var eng_h4xl_rq_logged: std.atomic.Value(bool) = .init(false);
+
+/// `NVFP4_DS41_ENGRAM_ZEROCOPY`: 0=off (heap alloc + memcpy), 1=page-aligned no-copy managed buffer
+/// (zero memcpy, zero GPU wait, 0-ULP; default under ZERO_MLX=1).
+pub fn engramZeroCopyMode() u8 {
+    if (std.c.getenv("NVFP4_DS41_ENGRAM_ZEROCOPY")) |raw| {
+        const s = std.mem.span(raw);
+        if (s.len > 0) {
+            if (std.mem.eql(u8, s, "0")) return 0;
+            if (std.mem.eql(u8, s, "1")) return 1;
+        }
+    }
+    return if (@import("mlx_serve").zeroMlxEnabled()) 1 else 0;
+}
+
+/// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize from an existing `[n_tok*nc, row_bytes] uint8` array.
+pub fn engramH4xlRqFromArr(sc: *dsv41.Scope, ra: A, n_tok: usize, nc: usize) !pfint8.Codes {
+    if (!eng_h4xl_rq_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_ENGRAM_FUSED_RQ={d} engaged (zerocopy={d}, direct held gather + fused HINT4XL->H256 quantize, n_tok={d}, nc={d})\n", .{ engramFusedRqOn(), engramZeroCopyMode(), n_tok, nc });
+    }
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(n_tok), @intCast(nc * 256) }, 2, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{@intCast(n_tok)}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n_tok * 256), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NC", @intCast(nc)));
+    const ins = [_]A{ra};
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try engH4xlRqKernel(), iv, cfg, sc.s));
+    var oq_raw = mlx.mlx_array_new();
+    var os_raw = mlx.mlx_array_new();
+    const oq = try sc.res(mlx.mlx_vector_array_get(&oq_raw, ov, 0), &oq_raw);
+    const osc = try sc.res(mlx.mlx_vector_array_get(&os_raw, ov, 1), &os_raw);
+    _ = rows_written.fetchAdd(n_tok, .monotonic);
+    return .{ .q = oq, .s = osc };
+}
+
+/// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize directly into `(oq [n_tok, nc*256] int8, os [n_tok] f32)`.
+pub fn engramH4xlRq(sc: *dsv41.Scope, raw_bytes: []const u8, n_tok: usize, nc: usize) !pfint8.Codes {
+    const ra = try sc.keep(mlx.mlx_array_new_data(raw_bytes.ptr, &[_]c_int{ @intCast(n_tok * nc), @intCast(hint4xl.row_bytes) }, 2, .uint8));
+    return engramH4xlRqFromArr(sc, ra, n_tok, nc);
+}
+
+const WOA_JOIN_RQ_SRC =
+    \\const uint row = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\static_assert(GN % 256 == 0, "whole H256 blocks per wo_a group");
+    \\constexpr int NB = GN / 256;
+    \\const device bfloat16_t* src =
+    \\    (sg == 0u) ? y0 : (sg == 1u) ? y1 : (sg == 2u) ? y2 : (sg == 3u) ? y3 :
+    \\    (sg == 4u) ? y4 : (sg == 5u) ? y5 : (sg == 6u) ? y6 : y7;
+    \\const device bfloat16_t* srow = src + size_t(row) * size_t(GN);
+    \\float rq_v[NB][8];
+    \\float rq_am = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  const uint col = sg * uint(GN) + uint(c_loc);
+    \\  const uint4 w4 = *(const device uint4*)(srow + c_loc);
+    \\#pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 8; ++p) {
+    \\    const uint u = w4[p >> 1];
+    \\    const float fv = as_type<float>((p & 1) ? (u & 0xffff0000u) : (u << 16));
+    \\    rq_v[j][p] = fv * msv_rq_sign(col + uint(p));
+    \\  }
+    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+    \\}
+    \\threadgroup float rq_max[8];
+    \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, 8u);
+    \\const float rq_s = msv_rq_scale(rq_amax);
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  msv_rq_store(rq_v[j], rq_s, oq + size_t(row) * size_t(8 * GN) + size_t(sg) * size_t(GN) + size_t(c_loc));
+    \\}
+    \\if (tid == 0u) os[row] = rq_s;
+    \\
+;
+
+fn woaJoinRqKernel() !mlx.mlx_fast_metal_kernel {
+    if (woa_join_rq_k) |k| return k;
+    const k = try dsv41.buildKernel(
+        "dsv41_woa_join_rq8",
+        &.{ "y0", "y1", "y2", "y3", "y4", "y5", "y6", "y7" },
+        &.{ "oq", "os" },
+        WOA_JOIN_RQ_SRC,
+        headers[0].ptr,
+    );
+    woa_join_rq_k = k;
+    return k;
+}
+
+/// Fused 8-group `wo_a` join + HINT8-RF H256 quantize into `(oq [L, 8*GN] int8, os [L] f32)` (0-ULP identical to
+/// `concat(ys, 1)` + `tnx.quantizeI8`).
+pub fn woaJoinRq8(sc: *dsv41.Scope, ys: [8]A) !pfint8.Codes {
+    const sh = mlx.getShape(ys[0]);
+    const rows: c_int = sh[0];
+    const gn: c_int = sh[1];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, 8 * gn }, 2, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{rows}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GN", gn));
+    const iv = mlx.mlx_vector_array_new_data(&ys, ys.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try woaJoinRqKernel(), iv, cfg, sc.s));
+    var oq_raw = mlx.mlx_array_new();
+    var os_raw = mlx.mlx_array_new();
+    const oq = try sc.res(mlx.mlx_vector_array_get(&oq_raw, ov, 0), &oq_raw);
+    const os = try sc.res(mlx.mlx_vector_array_get(&os_raw, ov, 1), &os_raw);
+    _ = rows_written.fetchAdd(@intCast(rows), .monotonic);
+    return .{ .q = oq, .s = os };
+}
+
+const WOA_JOIN_RQ_INTO_HEADER: [:0]const u8 = "// @qs_write_inputs: dst_q, dst_s\n#define HINT8_RQ_PLANT 0\n" ++ tnx.RQ_HEADER;
+
+const WOA_JOIN_RQ_INTO_SRC =
+    \\const uint row = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = thread_position_in_threadgroup.x;
+    \\static_assert(GN % 256 == 0, "whole H256 blocks per wo_a group");
+    \\constexpr int NB = GN / 256;
+    \\const device bfloat16_t* src =
+    \\    (sg == 0u) ? y0 : (sg == 1u) ? y1 : (sg == 2u) ? y2 : (sg == 3u) ? y3 :
+    \\    (sg == 4u) ? y4 : (sg == 5u) ? y5 : (sg == 6u) ? y6 : y7;
+    \\const device bfloat16_t* srow = src + size_t(row) * size_t(GN);
+    \\float rq_v[NB][8];
+    \\float rq_am = 0.0f;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  const uint col = sg * uint(GN) + uint(c_loc);
+    \\  const uint4 w4 = *(const device uint4*)(srow + c_loc);
+    \\#pragma clang loop unroll(full)
+    \\  for (int p = 0; p < 8; ++p) {
+    \\    const uint u = w4[p >> 1];
+    \\    const float fv = as_type<float>((p & 1) ? (u & 0xffff0000u) : (u << 16));
+    \\    rq_v[j][p] = fv * msv_rq_sign(col + uint(p));
+    \\  }
+    \\  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+    \\}
+    \\threadgroup float rq_max[8];
+    \\const float rq_amax = msv_rq_row_amax(rq_am, rq_max, sg, lane, 8u);
+    \\const float rq_s = msv_rq_scale(rq_amax);
+    \\const size_t dst_row = size_t(row_off[0]) + size_t(row);
+    \\device int8_t* oq_dst = (device int8_t*)dst_q;
+    \\device float* os_dst = (device float*)dst_s;
+    \\#pragma clang loop unroll(full)
+    \\for (int j = 0; j < NB; ++j) {
+    \\  const int c_loc = j * 256 + 8 * int(lane);
+    \\  msv_rq_store(rq_v[j], rq_s, oq_dst + dst_row * size_t(8 * GN) + size_t(sg) * size_t(GN) + size_t(c_loc));
+    \\}
+    \\if (tid == 0u) os_dst[dst_row] = rq_s;
+    \\
+;
+
+var woa_join_into_logged: std.atomic.Value(bool) = .init(false);
+
+fn woaJoinRqIntoKernel() !mlx.mlx_fast_metal_kernel {
+    if (woa_join_rq_into_k) |k| return k;
+    const k = try dsv41.buildKernel(
+        "dsv41_woa_join_rq8_into",
+        &.{ "y0", "y1", "y2", "y3", "y4", "y5", "y6", "y7", "dst_q", "dst_s", "row_off" },
+        &.{"dummy"},
+        WOA_JOIN_RQ_INTO_SRC,
+        WOA_JOIN_RQ_INTO_HEADER.ptr,
+    );
+    woa_join_rq_into_k = k;
+    return k;
+}
+
+/// Fused 8-group `wo_a` join + HINT8-RF H256 quantize written directly into `[row_off .. row_off + rows)`
+/// of preallocated `(dst_q [L, 8*GN] int8, dst_s [L] f32)` (skips cross-wave `concat`, 0-ULP identical).
+pub fn woaJoinRq8Into(sc: *dsv41.Scope, ys: [8]A, dst_q: A, dst_s: A, row_off: usize) !void {
+    const sh = mlx.getShape(ys[0]);
+    const rows: c_int = sh[0];
+    const gn: c_int = sh[1];
+    if (!woa_join_into_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_JOIN_INTO=1 engaged (direct-slice wo_a join+H256 quantize, skipping cross-wave concat, K={d})\n", .{8 * gn});
+    }
+    const ro_val: [1]c_int = .{@intCast(row_off)};
+    const ro = try sc.keep(mlx.mlx_array_new_data(&ro_val, &[_]c_int{1}, 1, .int32));
+    var in_arrs: [11]A = undefined;
+    for (0..8) |i| in_arrs[i] = ys[i];
+    in_arrs[8] = dst_q;
+    in_arrs[9] = dst_s;
+    in_arrs[10] = ro;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, rows * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GN", gn));
+    const iv = mlx.mlx_vector_array_new_data(&in_arrs, in_arrs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try woaJoinRqIntoKernel(), iv, cfg, sc.s));
+    var dum_raw = mlx.mlx_array_new();
+    _ = try sc.res(mlx.mlx_vector_array_get(&dum_raw, ov, 0), &dum_raw);
+    _ = rows_written.fetchAdd(@intCast(rows), .monotonic);
+}
 
 /// hc_v2_fin with the epilogue (`hv2.finLaunch` with `rq`), the current plant's variant.
 pub fn finKernel() !mlx.mlx_fast_metal_kernel {
     const p = @intFromEnum(plant);
     if (fin_k[p]) |k| return k;
-    const k = try dsv41.buildKernel("dsv41_hc_v2_fin_rq", &hv2.fin_ins, &fin_outs, hv2.fin_source ++ FIN_TAIL, headers[p].ptr);
+    const k = try dsv41.buildKernel("dsv41_hc_v2_fin_rq", &hv2.fin_ins, &fin_outs, hv2.fin_source ++ FIN_TAIL, fin_headers[p].ptr);
     fin_k[p] = k;
     return k;
 }
@@ -164,7 +585,7 @@ fn rmsKernel() !mlx.mlx_fast_metal_kernel {
     const ov = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{ "out", "oq", "os" }, 3);
     defer _ = mlx.mlx_vector_string_free(ov);
     // As rms_rows: the input read where its rows lie (`x_strides`), not made contiguous.
-    const k = mlx.mlx_fast_metal_kernel_new("dsv41_rms_rows_rq", iv, ov, dsv41.rms_rows_source ++ RMS_TAIL, headers[p].ptr, false, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_rms_rows_rq", iv, ov, dsv41.rms_rows_source ++ RMS_TAIL, rms_headers[p].ptr, false, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     rms_k[p] = k;
     return k;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// @qs_write_inputs: none
 using Q = metal::conditional_t<MX == 1, omlx_gqmm::Fp4Q<T, GS>, omlx_gqmm::AffineQ<T, GS, BITS>>;
 using G = omlx_gqmm::GeoS<BM, WM, WN, BN, BK>;
 using WT = typename Q::WT;

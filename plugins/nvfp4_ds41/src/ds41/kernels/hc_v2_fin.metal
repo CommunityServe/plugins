@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // PF_HC_V2 (prompt/hc_v2.zig): a row's hc stage from hc_v2_mix.metal's slice partials. Simdgroup 0 sums the slices'
 // dots and stream squares into the 24 mixes (hc_mix's z = dot * rsqrt(mean sq + eps) * scale + base), then the split
 // (hc_split.metal's statements: pre, post, the Sinkhorn comb), the mixes taken from the lanes that made them. Every
@@ -47,16 +48,50 @@ if (sg == 0) {
   }
   if (act) comb[l * HC * HC + lane] = v;
 }
+#ifdef HINT8_FIN_RQ
+static_assert(D % (256 * (TG / 32)) == 0, "whole blocks a SIMD group");
+float rq_v[D / 256 / (TG / 32)][8];
+float rq_am = 0.0f;
+for (int j = 0; j < D / 256 / (TG / 32); ++j) {
+  const int c8 = int(tid) + j * TG;
+  const int d = c8 * 8;
+  const uint4 w4 = *(const device uint4*)(hraw + size_t(l) * D + d);
+  T o[8];
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; ++k) {
+    const uint u = w4[k >> 1];
+    const float hv = as_type<float>((k & 1) ? (u & 0xffff0000u) : (u << 16));
+    o[k] = w[d + k] * T(hv * inv);
+  }
+#if HINT8_RQ_PLANT == 1
+  if (tid == 0 && j == 0) o[0] = T(float(o[0]) * 2.0f + 1.0f);
+#endif
+  device T* dst = h + size_t(l) * D + d;
+  *(device uint4*)dst = uint4(
+      as_type<uint>(vec<T, 2>(o[0], o[1])),
+      as_type<uint>(vec<T, 2>(o[2], o[3])),
+      as_type<uint>(vec<T, 2>(o[4], o[5])),
+      as_type<uint>(vec<T, 2>(o[6], o[7])));
+#pragma clang loop unroll(full)
+  for (int p = 0; p < 8; ++p) rq_v[j][p] = float(o[p]) * msv_rq_sign(uint(d + p));
+  rq_am = max(rq_am, msv_rq_rotate(rq_v[j], lane));
+}
+#else
 for (int c8 = int(tid); c8 < D / 8; c8 += TG) {
   const int d = c8 * 8;
   const uint4 w4 = *(const device uint4*)(hraw + size_t(l) * D + d);
   T o[8];
+#pragma clang loop unroll(full)
   for (int k = 0; k < 8; ++k) {
     const uint u = w4[k >> 1];
     const float hv = as_type<float>((k & 1) ? (u & 0xffff0000u) : (u << 16));
     o[k] = w[d + k] * T(hv * inv);
   }
   device T* dst = h + size_t(l) * D + d;
-  *(device vec<T, 4>*)dst = vec<T, 4>(o[0], o[1], o[2], o[3]);
-  *(device vec<T, 4>*)(dst + 4) = vec<T, 4>(o[4], o[5], o[6], o[7]);
+  *(device uint4*)dst = uint4(
+      as_type<uint>(vec<T, 2>(o[0], o[1])),
+      as_type<uint>(vec<T, 2>(o[2], o[3])),
+      as_type<uint>(vec<T, 2>(o[4], o[5])),
+      as_type<uint>(vec<T, 2>(o[6], o[7])));
 }
+#endif

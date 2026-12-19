@@ -188,7 +188,7 @@ pub const SLOTS_HEADER = HEADER ++
     \\
 ;
 /// The slot kernel reading and filling the contribution cache (`engram_kvc.zig`).
-pub const SLOTS_KVC_SOURCE = "#define KVC 1\n" ++ SLOTS_SOURCE;
+pub const SLOTS_KVC_SOURCE = "// @qs_write_inputs: vals\n#define KVC 1\n" ++ SLOTS_SOURCE;
 pub const SLOTS_KVC_INS = INS ++ [_][*:0]const u8{ "plan", "vals" };
 /// The slot kernel's output rows a threadgroup (SG x RT) and the table row it reads a half simdgroup at a time.
 pub const slot_cols = 32;

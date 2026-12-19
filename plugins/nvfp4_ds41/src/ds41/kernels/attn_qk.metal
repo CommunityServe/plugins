@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // One threadgroup: query row l against 64 of its keys (tile x): the window's (key c < W is keys_w row wp + l - W + 1 + c,
 // absent below 0) or the selected compressed rows (`picks`, absent below 0), all H heads. Four simdgroups of H / 4 heads
 // contract D in 64-deep steps on the tensor units, the keys staged in threadgroup memory a step ahead. Scores [L, H, NK]

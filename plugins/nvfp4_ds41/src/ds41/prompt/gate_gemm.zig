@@ -17,10 +17,109 @@
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
+const log = @import("mlx_serve").log;
 /// MLX's fused NAX GEMM at a tile of our own, its words MLX's (TurboNAX, build.zig.zon).
 const mg = @import("../../nax/root.zig").mlx_gemm;
 
 const A = mlx.mlx_array;
+
+const PF_ROUTER_NAX_HEADER: [*:0]const u8 =
+    "#include <metal_tensor>\n" ++
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n" ++
+    "using namespace metal;\n" ++
+    "using namespace mpp::tensor_ops;\n";
+const PF_ROUTER_NAX_BODY: [*:0]const u8 = @embedFile("../kernels/pf_router_nax.metal");
+
+var router_nax_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var router_nax_kern: ?mlx.mlx_fast_metal_kernel = null;
+var router_nax_logged: std.atomic.Value(bool) = .init(false);
+var comp_nax_logged: std.atomic.Value(bool) = .init(false);
+
+/// `NVFP4_DS41_PF_ROUTER_NAX`: 0=off, 1=BM32xBN384 NSG=12, 2=BM64xBN384 NSG=12 (shape-optimized single-pass `x` router GEMM; default 2 under ZERO_MLX=1).
+pub fn routerNaxMode() u8 {
+    if (std.c.getenv("NVFP4_DS41_PF_ROUTER_NAX")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1")) return 1;
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "0")) return 0;
+    }
+    return if (@import("mlx_serve").zeroMlxEnabled()) 2 else 0;
+}
+
+/// `NVFP4_DS41_PF_COMP_NAX`: 0=off, 1=BM32xBN512 NSG=16 KBLK=1, 2=BM32xBN1024 NSG=32 KBLK=1 (0-ULP blocked-K compressor GEMM; default 1 under ZERO_MLX=1).
+pub fn compNaxMode() u8 {
+    if (std.c.getenv("NVFP4_DS41_PF_COMP_NAX")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "1")) return 1;
+        if (std.mem.eql(u8, s, "2")) return 2;
+        if (std.mem.eql(u8, s, "0")) return 0;
+    }
+    return if (@import("mlx_serve").zeroMlxEnabled()) 1 else 0;
+}
+
+fn routerNaxKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&router_nax_mu);
+    defer _ = std.c.pthread_mutex_unlock(&router_nax_mu);
+    if (router_nax_kern) |k| return k;
+    const ins = [_][*:0]const u8{ "a", "b" };
+    const outs = [_][*:0]const u8{"y"};
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41_pf_router_nax", iv, ov, PF_ROUTER_NAX_BODY, PF_ROUTER_NAX_HEADER, true, false);
+    if (k.ctx == null) return error.RouterNaxKernelFailed;
+    router_nax_kern = k;
+    return k;
+}
+
+fn launchRouterNax(s: mlx.mlx_stream, x: A, w: A, mnk: [3]u32, bm: u32, bn: u32, kblk: bool, mode: u8) !A {
+    const m, const n, const kd = mnk;
+    const nsg: u32 = bn / 32;
+    const tg: c_int = @intCast(nsg * 32);
+    const m_tiles: c_int = @intCast((m + bm - 1) / bm);
+    const n_tiles: c_int = @intCast(n / bn);
+
+    var xc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xc);
+    try mlx.check(mlx.mlx_contiguous(&xc, x, false, s));
+    var wc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wc);
+    try mlx.check(mlx.mlx_contiguous(&wc, w, false, s));
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const ys = [_]c_int{ @intCast(m), @intCast(n) };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, m_tiles * tg, n_tiles, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_T", @intCast(bm)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N_T", @intCast(n)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BN_T", @intCast(bn)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K_T", @intCast(kd)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KBLK", @intFromBool(kblk)));
+
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ xc, wc }, 2);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try routerNaxKernel(), iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    mlx.check(mlx.mlx_vector_array_get(&y, ov, 0)) catch |e| {
+        _ = mlx.mlx_array_free(y);
+        return e;
+    };
+    if (!kblk) {
+        if (!router_nax_logged.swap(true, .monotonic)) {
+            log.info("[dsv41] NVFP4_DS41_PF_ROUTER_NAX={d} engaged (BM={d}, BN={d}, NSG={d}, M={d}, K={d})\n", .{ mode, bm, bn, nsg, m, kd });
+        }
+    } else {
+        if (!comp_nax_logged.swap(true, .monotonic)) {
+            log.info("[dsv41] NVFP4_DS41_PF_COMP_NAX={d} engaged (BM={d}, N={d}, BN={d}, NSG={d}, M={d}, K={d}, KBLK=1)\n", .{ mode, bm, n, bn, nsg, m, kd });
+        }
+    }
+    return y;
+}
 
 pub const Tile = mg.Tile;
 /// hgf3u's pick (w-hgf3u-20261103-1359): the widening launch at this tile.
@@ -59,6 +158,22 @@ pub fn bf16F32At(s: mlx.mlx_stream, x: A, w: A, nax: bool, t: Tile, sum: Sum) !?
     if (!nax or !mlx.streamIsGpu(s) or !admitted(t)) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
     const mnk = shapeOf(x, w) orelse return null;
+    if (sum == .single) {
+        const rm = routerNaxMode();
+        if (rm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and mnk[1] <= 512 and (mnk[1] % 32 == 0) and (mnk[2] % 32 == 0)) {
+            const bm: u32 = if (rm == 2) 64 else 32;
+            return try launchRouterNax(s, x, w, mnk, bm, mnk[1], false, rm);
+        }
+    } else if (!blocked_plant) {
+        const cm = compNaxMode();
+        if (cm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and (mnk[1] % 32 == 0) and (mnk[2] % 256 == 0)) {
+            const max_bn: u32 = if (cm == 2) 1024 else 512;
+            const bn: u32 = if (mnk[1] <= max_bn) mnk[1] else max_bn;
+            if (mnk[1] % bn == 0) {
+                return try launchRouterNax(s, x, w, mnk, 32, bn, true, cm);
+            }
+        }
+    }
     return try launch(s, x, w, .bfloat16, .float32, t, mnk, sum == .blocked and !blocked_plant);
 }
 /// The compressor float64 test's planted control: `.blocked` runs the single running sum.

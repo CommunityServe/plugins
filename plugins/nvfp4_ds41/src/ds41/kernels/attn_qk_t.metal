@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // attn_qk.metal with the query heads read in two parts: `q` [L, H, D] unroped
 // (wq_b's output as it is) for every 64-deep step but the last, and `qt` [L, H, 64] (the roped last 64 channels,
 // rope_tail_only.metal) for the last: the same bf16 operands in the same steps on the same tensor op, so the same scores.

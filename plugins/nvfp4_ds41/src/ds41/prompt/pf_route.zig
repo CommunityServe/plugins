@@ -128,9 +128,18 @@ pub fn routeRows(sc: *dsv41.Scope, logits: A, bias: A, scal: A, dsc: ?A, k: usiz
 /// `pf_route_scan`, `pf_route_scatter`.
 /// `plant` (tests) adds one to the first offset.
 pub fn packFast(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize, plant: bool) !?Sorted {
+    return packFastMin(sc, flat, wts, k, experts, plant, 33);
+}
+
+/// Same counting-sort pack for small-M batched decode (`L >= 2`, avoiding 24-launch `argsort` fallback).
+pub fn packSmallM(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize) !?Sorted {
+    return packFastMin(sc, flat, wts, k, experts, false, 2);
+}
+
+fn packFastMin(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize, plant: bool, min_rows: usize) !?Sorted {
     const n: usize = mlx.mlx_array_size(flat);
-    if (mlx.mlx_array_ndim(flat) != 1 or mlx.mlx_array_dtype(flat) != .uint32 or k == 0 or n % k != 0 or n / k <= 32) return null;
-    if (experts % 128 != 0 or experts > 1024) return null;
+    if (mlx.mlx_array_ndim(flat) != 1 or mlx.mlx_array_dtype(flat) != .uint32 or mlx.mlx_array_dtype(wts) != .float32 or k == 0 or n % k != 0 or n / k < min_rows) return null;
+    if (experts == 0 or experts % 128 != 0 or experts > 1024) return null;
     const nb = (n + block - 1) / block;
     const table = [_]c_int{ci(nb * experts)};
     const tmpl = [_]struct { [*:0]const u8, usize }{ .{ "E", experts }, .{ "TOPK", k } };

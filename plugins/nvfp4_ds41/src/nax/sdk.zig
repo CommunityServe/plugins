@@ -9,6 +9,8 @@ const kit = @import("mlx_serve");
 pub const mlx = kit.mlx;
 pub const log = kit.log;
 pub const mlx_device = kit.mlx_device;
+pub const zeroMlxEnabled = kit.zeroMlxEnabled;
+pub const qsGemmNtWiden = kit.qsGemmNtWiden;
 
 pub const nax_host = struct {
     pub const fp4_scale_header = @import("../fp/fp4.zig").SCALE_HEADER;

@@ -120,6 +120,42 @@ pub fn shapeOf(a: A, b: A) ?[3]u32 {
 /// widened, MLX's grid (tiles_n << swz by ceil(tiles_m >> swz) threadgroups) in MLX's threadgroup shape (32, WN, WM);
 /// lazy, the caller owns y.
 pub fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, out_r: mlx.mlx_dtype, t: Tile, mnk: [3]u32, blocked: bool) !A {
+    if (sdk.zeroMlxEnabled()) {
+        // Bypass `mlx_steel_sources` completely under Zero-MLX: 100% hand-written Quicksilver Metal 4 NAX.
+        // Honor `mma == .float32` when both operands share a lower float dtype (qsGemmNtWiden uses shared dtype's MMA).
+        var a_in = a;
+        var b_in = b;
+        var a_cast = mlx.mlx_array_new();
+        defer if (a_cast.ctx != null) {
+            _ = mlx.mlx_array_free(a_cast);
+        };
+        var b_cast = mlx.mlx_array_new();
+        defer if (b_cast.ctx != null) {
+            _ = mlx.mlx_array_free(b_cast);
+        };
+        const dt_a = mlx.mlx_array_dtype(a);
+        const dt_b = mlx.mlx_array_dtype(b);
+        if (mma == .float32 and dt_a == dt_b and dt_a != .float32) {
+            try mlx.check(mlx.mlx_astype(&a_cast, a, .float32, s));
+            try mlx.check(mlx.mlx_astype(&b_cast, b, .float32, s));
+            a_in = a_cast;
+            b_in = b_cast;
+        }
+        var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
+        try mlx.check(sdk.qsGemmNtWiden(&y, a_in, b_in, if (blocked) t.bk else 0, s));
+        if (out_r != .float32) {
+            var rounded = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rounded);
+            try mlx.check(mlx.mlx_astype(&rounded, y, out_r, s));
+            var widened = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(widened);
+            try mlx.check(mlx.mlx_astype(&widened, rounded, .float32, s));
+            _ = mlx.mlx_array_free(y);
+            return widened;
+        }
+        return y;
+    }
     const m, const n, const kd = mnk;
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
     const tiles_m = (m + t.bm - 1) / t.bm;

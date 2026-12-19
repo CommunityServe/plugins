@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_moe_fp4_down: the routed (fp4, groups of GS) and shared (mxfp8) down projections of one decode row, the combine
 // and the hc expand into the next stream. A threadgroup is NC adjacent output columns of one row r: simdgroup j < TOPK
 // is the row's j-th pick, simdgroup TOPK the shared expert; lane l sums column l % NC over units l / NC, + 32 / NC...

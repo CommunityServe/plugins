@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_topk_merge: a long row's chunks (their KBLK largest blocks each, in id order) to its candidate blocks and picks.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int row = threadgroup_position_in_grid.y, n = scores_shape[1];

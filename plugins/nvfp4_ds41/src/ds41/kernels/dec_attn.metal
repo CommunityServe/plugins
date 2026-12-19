@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_attn: decode attention partials on the tensor units. A threadgroup is one query row, one split and 16 heads: the
 // split's keys are the row's window slots, then its picks, cut into S runs of at most BK. Simdgroup j scores key
 // quarter j, then owns dims 128 j .. 128 j + 127 of P V. pacc is a run's unnormalised weighted keys, pm its max score

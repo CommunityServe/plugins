@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_topk_blocks: a row of up to TG * BPT blocks in one threadgroup: the candidate blocks (the newest group's block
 // pinned) and the picks inside them.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;

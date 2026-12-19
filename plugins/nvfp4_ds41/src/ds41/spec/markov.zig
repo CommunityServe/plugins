@@ -28,10 +28,14 @@ const A = mlx.mlx_array;
 pub const header = kernelSource("plugins/deepseek_v41/kernels/markov_header.metal");
 pub const step_source = kernelSource("plugins/deepseek_v41/kernels/markov_step.metal");
 pub const final_source = kernelSource("plugins/deepseek_v41/kernels/markov_final.metal");
+pub const step_batch_source = kernelSource("plugins/deepseek_v41/kernels/markov_step_batch.metal");
+pub const final_batch_source = kernelSource("plugins/deepseek_v41/kernels/markov_final_batch.metal");
 
 var step_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var step_sample_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var final_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var step_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var final_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// The confidence head whose weights were checked (`plan.exact16`) and the answer.
 var conf_seen: ?*anyopaque = null;
 var conf_exact: bool = false;
@@ -218,6 +222,124 @@ pub fn chain(s: mlx.mlx_stream, in: In) !?Out {
         defer _ = mlx.mlx_vector_array_free(vec);
         var r = mlx.mlx_array_new();
         mlx.check(mlx.mlx_stack_axis(&r, vec, 0, s)) catch |e| {
+            _ = mlx.mlx_array_free(r);
+            return e;
+        };
+        out.rows = r;
+    }
+    return out;
+}
+
+fn batchKernels() !struct { step: mlx.mlx_fast_metal_kernel, final: mlx.mlx_fast_metal_kernel } {
+    if (step_batch_kernel == null) step_batch_kernel = try buildKernel("dsv41_markov_step_batch", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, step_batch_source, header);
+    if (final_batch_kernel == null) final_batch_kernel = try buildKernel("dsv41_markov_final_batch", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, final_batch_source, header);
+    return .{ .step = step_batch_kernel.?, .final = final_batch_kernel.? };
+}
+
+/// Fused batched greedy Markov chain over `N` concurrent streams:
+/// `in.logits` `[N, B, V]` f32, `in.hout` `[N, B, D]`, `in.t1` `[N]` int32.
+/// Returns `toks` `[N, B]` int32, `conf` `[N, B]` f32 (when `want_conf && confFused`), `rows` `[N, B, V]` f32 (when `keep`).
+pub fn chainBatched(s: mlx.mlx_stream, in: In) !?Out {
+    if (in.sample != null or !mlx.streamIsGpu(s)) return null;
+    if (mlx.mlx_array_ndim(in.logits) != 3 or mlx.mlx_array_ndim(in.hout) != 3 or mlx.mlx_array_ndim(in.t1) != 1) return null;
+    const N = dimOf(in.logits, 0);
+    const B = dimOf(in.logits, 1);
+    const V = dimOf(in.logits, 2);
+    if (N == 0 or dimOf(in.hout, 0) != N or dimOf(in.hout, 1) != B or dimOf(in.t1, 0) != N) return null;
+    const sh: plan.Shape = .{
+        .act = dt(in.mh),
+        .embed = dt(in.emb),
+        .hout = dt(in.hout),
+        .vocab = dimOf(in.mh, 0),
+        .rank = dimOf(in.mh, 1),
+        .dim = dimOf(in.hout, 2),
+        .block = B,
+    };
+    if (plan.refusal(sh) != null) return null;
+    if (V != sh.vocab or dimOf(in.emb, 0) < sh.vocab or dimOf(in.emb, 1) != sh.rank) return null;
+    const k = try batchKernels();
+    const conf = in.want_conf and plan.confFused(sh, try confExact(in.cw));
+    const nt = plan.step_groups;
+    const act = mlx.mlx_array_dtype(in.mh);
+    const edt = mlx.mlx_array_dtype(in.emb);
+
+    var lg_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lg_c);
+    try mlx.check(mlx.mlx_contiguous(&lg_c, in.logits, false, s));
+    var hout_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hout_c);
+    try mlx.check(mlx.mlx_contiguous(&hout_c, in.hout, false, s));
+    var t1_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t1_c);
+    try mlx.check(mlx.mlx_contiguous(&t1_c, in.t1, false, s));
+
+    const zero8: [8]u32 = @splat(0);
+    var pin = mlx.mlx_array_new_data(&zero8, &[_]c_int{8}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(pin);
+    var rows: [plan.max_block]A = undefined;
+    var n_rows: usize = 0;
+    defer for (rows[0..n_rows]) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    for (0..B) |p| {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(N * (p + 1) * nt * 2)}, 1, .uint32));
+        if (in.keep) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(N), ci(V) }, 2, .float32));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(nt * plan.step_threads), ci(N), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(plan.step_threads), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", act));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "E", edt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(sh.rank)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", ci(V)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B_BLK", ci(B)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(p)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NT", ci(nt)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KEEP", if (in.keep) 1 else 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ZZ", 1));
+        var o: [2]A = undefined;
+        try apply(k.step, cfg, &.{ lg_c, in.emb, in.mh, t1_c, pin }, s, &o);
+        _ = mlx.mlx_array_free(pin);
+        pin = o[0];
+        if (in.keep) {
+            rows[n_rows] = o[1];
+            n_rows += 1;
+        } else _ = mlx.mlx_array_free(o[1]);
+    }
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(N), ci(B) }, 2, .int32));
+    if (conf) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(N), ci(B) }, 2, .float32));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
+    }
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(plan.final_threads), ci(B), ci(N)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(plan.final_threads), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "B", ci(B)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NT", ci(nt)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(sh.dim)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(sh.rank)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "H", mlx.mlx_array_dtype(in.hout)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "E", edt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "CONF", if (conf) 1 else 0));
+    var f: [2]A = undefined;
+    try apply(k.final, cfg, &.{ pin, t1_c, hout_c, in.emb, in.cw }, s, &f);
+    var out: Out = .{ .toks = f[0] };
+    errdefer {
+        _ = mlx.mlx_array_free(out.toks);
+        if (out.conf) |x| _ = mlx.mlx_array_free(x);
+    }
+    if (conf) out.conf = f[1] else _ = mlx.mlx_array_free(f[1]);
+    if (in.keep) {
+        const vec = mlx.mlx_vector_array_new_data(&rows, n_rows);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var r = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_stack_axis(&r, vec, 1, s)) catch |e| {
             _ = mlx.mlx_array_free(r);
             return e;
         };

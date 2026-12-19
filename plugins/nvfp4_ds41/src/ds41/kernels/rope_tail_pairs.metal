@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // PF_ROPE_PAIRS (deepseek_v41.zig `ropeTailOnly`): rope_tail_only.metal's output, a thread a (row, pair) over every head
 // of the row. The pair's angle, cosine and sine are the stock kernel's statements once a (row, pair), not once an
 // element; each head's two outputs are the stock kernel's expressions on the same two inputs, so the same words.

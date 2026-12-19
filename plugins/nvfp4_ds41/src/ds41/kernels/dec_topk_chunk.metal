@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_topk_chunk: chunk c of a long row, TG * BPT blocks: its KBLK largest blocks as (key, id) pairs in id order, for
 // dec_topk_merge to select from.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;

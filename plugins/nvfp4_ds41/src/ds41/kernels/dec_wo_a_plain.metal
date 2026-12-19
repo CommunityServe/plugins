@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_wo_a_plain (`NVFP4_DS41_WOA_PLAIN`): the grouped mxfp8 wo_a over heads already merged and inverse-roped
 // (`x` [R, H * 512] f32, `attn_merge`'s output), with no merge and no cross-threadgroup sum. A threadgroup owns TR outputs
 // of one wo_a group: simdgroup hh is head hh of the group, a lane 16 of its channels (one 16-byte load a weight row).

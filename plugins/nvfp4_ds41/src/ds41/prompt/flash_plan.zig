@@ -70,18 +70,36 @@ pub fn explicitOn(value: ?[]const u8) bool {
 /// Groups of 16 heads a threadgroup (the fa1u microbench's choice: fa4).
 pub const hgn: c_int = 4;
 
+/// NVFP4_DS41_FLASH_HGN: head-groups per threadgroup (`1`, `2`, or `4`; default `hgn = 4`).
+pub fn parseHgn(value: ?[]const u8) c_int {
+    const v = value orelse return hgn;
+    if (std.mem.eql(u8, v, "1")) return 1;
+    if (std.mem.eql(u8, v, "2")) return 2;
+    if (std.mem.eql(u8, v, "4")) return 4;
+    return hgn;
+}
+
 /// The kernel's text; its heads-region twin replaces the grouped store's address with the run region's row layout
 /// (`[rows, og, in]`, the span's first row `soff[1]`), as the heads pv twin does.
 pub const source = kernelSource("plugins/deepseek_v41/kernels/attn_flash.metal");
+pub const i8_source = kernelSource("plugins/deepseek_v41/kernels/attn_flash_i8.metal");
 pub const region_store = twins.Sub{
     .old = "  return o + (size_t(h / hgr) * L + l) * size_t(hgr * D) + size_t(h % hgr) * D + d;\n",
     .new = "  return o + (size_t(soff[1] + l) * G + size_t(h / hgr)) * size_t(hgr * D) + size_t(h % hgr) * D + d;\n",
 };
 
+pub const region_write_in = twins.Sub{
+    .old = "// @qs_write_inputs: none\n",
+    .new = "// @qs_write_inputs: o_dst\n",
+};
+
 /// The heads-region twin's text (the caller frees it): the region bound whole as `o_dst`, a carrier word, `dep`, `soff`
 /// and `dep2` added (attn_twins.zig).
 pub fn regionTwin(a: std.mem.Allocator, header: []const u8) ![:0]u8 {
-    return twins.deriveWith(a, source, header, &.{.{ .name = "o", .mtype = "OT", .off = null }}, &.{}, &.{region_store}, &.{"dep2"});
+    return twins.deriveWith(a, source, header, &.{.{ .name = "o", .mtype = "OT", .off = null }}, &.{}, &.{ region_store, region_write_in }, &.{"dep2"});
+}
+pub fn i8RegionTwin(a: std.mem.Allocator, header: []const u8) ![:0]u8 {
+    return twins.deriveWith(a, i8_source, header, &.{.{ .name = "o", .mtype = "OT", .off = null }}, &.{}, &.{ region_store, region_write_in }, &.{"dep2"});
 }
 
 // ── tests ──
@@ -117,4 +135,11 @@ test "flash_psum setting: off unset, empty or 0; 1 on; anything else refused by 
     for ([_]?[]const u8{ null, "", "0" }) |v| try testing.expect(!try parsePsum(v));
     try testing.expect(try parsePsum("1"));
     for ([_][]const u8{ "on", "2", "true", " 1" }) |v| try testing.expectError(error.FlashPsumSetting, parsePsum(v));
+}
+
+test "flash_hgn: HGN 1/2/4 parsed" {
+    try testing.expectEqual(@as(c_int, 1), parseHgn("1"));
+    try testing.expectEqual(@as(c_int, 2), parseHgn("2"));
+    try testing.expectEqual(@as(c_int, 4), parseHgn("4"));
+    for ([_]?[]const u8{ null, "", "0", "3", "8" }) |v| try testing.expectEqual(hgn, parseHgn(v));
 }

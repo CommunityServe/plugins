@@ -1,3 +1,4 @@
+// @qs_write_inputs: counter
 // dec_wo_a: the split merge, the inverse rope and the grouped mxfp8 wo_a in one dispatch. A threadgroup owns NT
 // outputs of one wo_a group and ONE head of its HPG: it merges that head's splits (the sink, the inverse rope) into
 // threadgroup memory, contracts its rows' 512 weights against every row's head and publishes the partial sums; the last

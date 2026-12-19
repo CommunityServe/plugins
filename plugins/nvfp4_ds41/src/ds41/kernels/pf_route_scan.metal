@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // pf_route_scan (NVFP4_DS41_PF_ROUTE_PACK): the prefill route pack's offsets, prefill_route_scan.metal's words
 // (kernels/moe) in one 1024-thread threadgroup: offsets[b * E + e] = (pairs of experts below e) + (pairs of expert e in
 // blocks below b), counts [NB, E] the per-256-pair-block histograms. That kernel walks each expert's NB blocks serially

@@ -15,6 +15,7 @@ const lev = @import("../levers.zig");
 const log = @import("mlx_serve").log;
 const mlx = @import("mlx_serve").mlx;
 const gather_nax = @import("../../nax/root.zig").gather;
+const gather_i8 = @import("../../nax/root.zig").gather_i8;
 const verify_qmm_nax = @import("mlx_serve").blocks.linear.verify_qmm_nax;
 const dsv41 = @import("../deepseek_v41.zig");
 const fp4_gemm = @import("fp4_gemm.zig");
@@ -25,6 +26,10 @@ const A = mlx.mlx_array;
 /// `sidx`, f32 routing weights `w_sorted`) on a fused gate/up bank; null where it does not serve: no fused bank,
 /// `MOE_PAIR_FP4` off, or the kernel declines.
 pub fn act(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.Experts, x3: A, rows: A, sidx: A, w_sorted: A) !?A {
+    return actWithTiles(sc, m, e, x3, rows, sidx, w_sorted, null);
+}
+
+pub fn actWithTiles(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.Experts, x3: A, rows: A, sidx: A, w_sorted: A, pre_tiles: ?gather_nax.Tiles) !?A {
     if (e.gu) |*gu| if (gu.qp.mode == .affine) return affine(sc, m, gu, x3, rows, sidx, w_sorted);
     if (!pairOn(lev.get(.MOE_PAIR_FP4))) return null;
     const name: []const u8 = "MOE_PAIR_FP4";
@@ -34,6 +39,12 @@ pub fn act(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, e: *const dsv41.Experts
     const gu = e.gu orelse return if (e.gate.qp.mode.isFp4()) decline(name, L, P, "the bank has no fused gate/up") else null;
     if (!gu.qp.mode.isFp4()) return null;
     const scales: gather_nax.ExpertScales = .{ .gate = e.scale[0], .up = e.scale[1] };
+    if (!m.trunk8.held and gather_i8.gateUpOn()) {
+        if (try gather_i8.sortedGateUpRoutedI8WithTiles(x3, rows, gu.w, gu.s, sidx, w_sorted, m.cfg.dsv4_swiglu_limit, scales, gu.qp.bits, gu.qp.group_size, gu.qp.mode == .mxfp4, verify_qmm_nax.verifyQmmNaxAvailable(), pre_tiles, sc.s)) |y_i8| {
+            if (!i8_engaged_logged.swap(true, .monotonic)) log.info("[dsv41] NVFP4_DS41_PF_MOE_I8 engaged for gate+up (mxfp4->i8 FB=256 NAX, rows {d}, pairs {d})\n", .{ L, P });
+            return try sc.keep(y_i8);
+        }
+    }
     const staged = if (fp4_gemm.on()) try fp4_gemm.gateUp(&gu, x3, rows, sidx, w_sorted, m.cfg.dsv4_swiglu_limit, scales, sc.s) else null;
     const y = staged orelse (try gather_nax.sortedGateUpRouted(x3, rows, gu.w, gu.s, gu.b, sidx, w_sorted, m.cfg.dsv4_swiglu_limit, scales, gu.qp.bits, gu.qp.group_size, true, verify_qmm_nax.verifyQmmNaxAvailable(), sc.s)) orelse return decline(name, L, P, gather_nax.routed_decline);
     if (!engaged_logged.swap(true, .monotonic)) log.info(lev.line(.MOE_PAIR_FP4) ++ " ({s}, rows {d}, pairs {d})\n", .{ @tagName(gu.qp.mode), L, P });
@@ -52,6 +63,7 @@ fn affine(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, gu: *const dsv41.Bank, x
 
 // One line a process on the switch's first use and one on its first decline; no per-call output.
 var engaged_logged: std.atomic.Value(bool) = .init(false);
+var i8_engaged_logged: std.atomic.Value(bool) = .init(false);
 var declined_logged: std.atomic.Value(bool) = .init(false);
 
 fn decline(name: []const u8, L: c_int, P: c_int, why: []const u8) ?A {

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const uint lane = thread_index_in_simdgroup;
 const int h = thread_position_in_grid.x / 32, l = thread_position_in_grid.y;
 const int H = sink_shape[1];

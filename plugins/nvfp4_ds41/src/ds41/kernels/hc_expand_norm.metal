@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // the hc expand (kernels/hc_expand_into.metal's loads, fmas and stores, a
 // column at a time) and hc_norm.metal's collapse of the new stream with `cpre` and its rms norm with `w`, one threadgroup
 // a row (hc_norm's): each thread expands its columns of every copy, then collapses them from its registers, so the new
