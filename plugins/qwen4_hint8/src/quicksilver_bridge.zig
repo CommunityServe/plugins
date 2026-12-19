@@ -218,7 +218,7 @@ fn getReusableCapArena(ctx: *qs.Context, domain: ArenaDomain, min_bytes: usize) 
     const slot = if (domain == .df2) &g_df2_cap_arena else &g_trunk_cap_arena;
     if (slot.*) |*existing| {
         if (existing.capacity() >= min_bytes) {
-            existing.reset();
+            try existing.reset();
             return existing;
         }
         existing.deinit();
@@ -231,7 +231,7 @@ fn getReusableCapArena(ctx: *qs.Context, domain: ArenaDomain, min_bytes: usize) 
 fn getReusableDirectConstArena(ctx: *qs.Context) ext.Error!*ext.Arena {
     // Caller MUST already hold `g_trunk_arena_mu`.
     if (g_direct_const_arena) |*existing| {
-        existing.reset();
+        try existing.reset();
         return existing;
     }
     g_direct_const_arena = try ctx.createArena(8 * 1024 * 1024);
@@ -2125,8 +2125,12 @@ pub const DirectSession = struct {
         self.owned_const_bufs.deinit(alloc);
         self.sess.deinit();
         self.replay.clear();
-        self.cap_arena.reset();
-        self.const_arena.reset();
+        self.cap_arena.reset() catch |err| {
+            if (err == error.Busy) @panic("DirectSession.cleanup: cap_arena still held by an uncommitted command buffer");
+        };
+        self.const_arena.reset() catch |err| {
+            if (err == error.Busy) @panic("DirectSession.cleanup: const_arena still held by an uncommitted command buffer");
+        };
         const mu = self.locked_mu;
         alloc.destroy(self);
         _ = std.c.pthread_mutex_unlock(mu);
@@ -2539,7 +2543,7 @@ pub fn compileGraph(
     const tc0 = if (logEnabled()) monoNs() else 0;
     const locked = try lockDomainArena(ctx, domain);
     defer _ = std.c.pthread_mutex_unlock(locked.mu);
-    locked.arena.reset();
+    try locked.arena.reset();
 
     // Reuse one persistent capture scratch arena per domain (sized lazily by input count) so
     // capturing ~150 segment/graph shapes NEVER allocates+frees 4 GiB MTLBuffers per capture!
