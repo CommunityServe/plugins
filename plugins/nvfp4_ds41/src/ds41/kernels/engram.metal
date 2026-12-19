@@ -8,16 +8,39 @@ threadgroup float part[3][32];
 threadgroup float gate_s;
 float sh = 0.0f, sk = 0.0f, sd = 0.0f;
 const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
-for (int b = 0; b <= blocks; ++b) {
-  const int c0 = b * TG * 4 + int(t) * 4;
-  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
-  for (int i = 0; i < n; ++i) {
-    const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
-    const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
-    const float p = hq * kk;
-    sh = h2 + sh;
-    sk = k2 + sk;
-    sd = p + sd;
+const bool vec_fast = (sizeof(OT) == 2) && ((D & 3) == 0) && (blocks <= 2);
+metal::vec<OT, 4> x_cache[3];
+if (vec_fast) {
+  for (int b = 0; b <= blocks; ++b) {
+    const int c0 = b * TG * 4 + int(t) * 4;
+    if (c0 < D) {
+      const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
+      const metal::vec<OT, 4> kv4 = *(const device metal::vec<OT, 4>*)(kv + ko + c0);
+      x_cache[b] = xv;
+      const size_t qo = size_t(j) * D + c0;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        const float hv = float(xv[i]), kk = float(kv4[i]);
+        const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[qo + i];
+        const float p = hq * kk;
+        sh = h2 + sh;
+        sk = k2 + sk;
+        sd = p + sd;
+      }
+    }
+  }
+} else {
+  for (int b = 0; b <= blocks; ++b) {
+    const int c0 = b * TG * 4 + int(t) * 4;
+    const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
+    for (int i = 0; i < n; ++i) {
+      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
+      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
+      const float p = hq * kk;
+      sh = h2 + sh;
+      sk = k2 + sk;
+      sd = p + sd;
+    }
   }
 }
 if (TG > 1) {
@@ -48,7 +71,24 @@ if (t == 0) {
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 const float g = gate_s;
-for (int c = t; c < D; c += TG) {
-  const float gv = g * float(kv[vo + c]);
-  out[xo + c] = OT(float(x[xo + c]) + gv);
+if (vec_fast) {
+  for (int b = 0; b <= blocks; ++b) {
+    const int c0 = b * TG * 4 + int(t) * 4;
+    if (c0 < D) {
+      const metal::vec<OT, 4> vv = *(const device metal::vec<OT, 4>*)(kv + vo + c0);
+      const metal::vec<OT, 4> xv = x_cache[b];
+      metal::vec<OT, 4> ov;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; ++i) {
+        const float gv = g * float(vv[i]);
+        ov[i] = OT(float(xv[i]) + gv);
+      }
+      *(device metal::vec<OT, 4>*)(out + xo + c0) = ov;
+    }
+  }
+} else {
+  for (int c = t; c < D; c += TG) {
+    const float gv = g * float(kv[vo + c]);
+    out[xo + c] = OT(float(x[xo + c]) + gv);
+  }
 }

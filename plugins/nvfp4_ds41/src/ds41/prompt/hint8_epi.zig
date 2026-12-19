@@ -356,12 +356,24 @@ fn engH4xlRqKernel() !mlx.mlx_fast_metal_kernel {
 
 var eng_h4xl_rq_logged: std.atomic.Value(bool) = .init(false);
 
-/// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize directly into `(oq [n_tok, nc*256] int8, os [n_tok] f32)`.
-pub fn engramH4xlRq(sc: *dsv41.Scope, raw_bytes: []const u8, n_tok: usize, nc: usize) !pfint8.Codes {
-    if (!eng_h4xl_rq_logged.swap(true, .monotonic)) {
-        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_ENGRAM_FUSED_RQ={d} engaged (direct held gather + fused HINT4XL->H256 quantize, n_tok={d}, nc={d})\n", .{ engramFusedRqOn(), n_tok, nc });
+/// `NVFP4_DS41_ENGRAM_ZEROCOPY`: 0=off (heap alloc + memcpy), 1=page-aligned no-copy managed buffer
+/// (zero memcpy, zero GPU wait, 0-ULP; default under ZERO_MLX=1).
+pub fn engramZeroCopyMode() u8 {
+    if (std.c.getenv("NVFP4_DS41_ENGRAM_ZEROCOPY")) |raw| {
+        const s = std.mem.span(raw);
+        if (s.len > 0) {
+            if (std.mem.eql(u8, s, "0")) return 0;
+            if (std.mem.eql(u8, s, "1")) return 1;
+        }
     }
-    const ra = try sc.keep(mlx.mlx_array_new_data(raw_bytes.ptr, &[_]c_int{ @intCast(n_tok * nc), @intCast(hint4xl.row_bytes) }, 2, .uint8));
+    return if (@import("mlx_serve").zeroMlxEnabled()) 1 else 0;
+}
+
+/// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize from an existing `[n_tok*nc, row_bytes] uint8` array.
+pub fn engramH4xlRqFromArr(sc: *dsv41.Scope, ra: A, n_tok: usize, nc: usize) !pfint8.Codes {
+    if (!eng_h4xl_rq_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_ENGRAM_FUSED_RQ={d} engaged (zerocopy={d}, direct held gather + fused HINT4XL->H256 quantize, n_tok={d}, nc={d})\n", .{ engramFusedRqOn(), engramZeroCopyMode(), n_tok, nc });
+    }
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(n_tok), @intCast(nc * 256) }, 2, .int8));
@@ -381,6 +393,12 @@ pub fn engramH4xlRq(sc: *dsv41.Scope, raw_bytes: []const u8, n_tok: usize, nc: u
     const osc = try sc.res(mlx.mlx_vector_array_get(&os_raw, ov, 1), &os_raw);
     _ = rows_written.fetchAdd(n_tok, .monotonic);
     return .{ .q = oq, .s = osc };
+}
+
+/// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize directly into `(oq [n_tok, nc*256] int8, os [n_tok] f32)`.
+pub fn engramH4xlRq(sc: *dsv41.Scope, raw_bytes: []const u8, n_tok: usize, nc: usize) !pfint8.Codes {
+    const ra = try sc.keep(mlx.mlx_array_new_data(raw_bytes.ptr, &[_]c_int{ @intCast(n_tok * nc), @intCast(hint4xl.row_bytes) }, 2, .uint8));
+    return engramH4xlRqFromArr(sc, ra, n_tok, nc);
 }
 
 const WOA_JOIN_RQ_SRC =

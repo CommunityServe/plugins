@@ -93,8 +93,41 @@ inline void dec_fp4_up_routed(const device uint32_t* w, const device uint8_t* sc
   for (uint k = 0; k < UPL; ++k) {
     const uint4 q0 = w0[32 * k], q1 = w1[32 * k];
     const device uint4* xu = (const device uint4*)x + (32 * k + lane) * 4;
-    acc[0] = dec_fp4_unit<GS, FR, DW>(q0, xu, s0 + 32 * SPU * k, acc[0]);
-    acc[1] = dec_fp4_unit<GS, FR, DW>(q1, xu, s1 + 32 * SPU * k, acc[1]);
+    if constexpr (GS == 32) {
+      float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const uint4 xq = xu[c];
+        const float xf[8] = {dec_up_bf(xq.x, 0), dec_up_bf(xq.x, 1), dec_up_bf(xq.y, 0), dec_up_bf(xq.y, 1), dec_up_bf(xq.z, 0), dec_up_bf(xq.z, 1), dec_up_bf(xq.w, 0), dec_up_bf(xq.w, 1)};
+        const uint a0 = c == 0 ? q0.x : c == 1 ? q0.y : c == 2 ? q0.z : q0.w;
+        const uint a1 = c == 0 ? q1.x : c == 1 ? q1.y : c == 2 ? q1.z : q1.w;
+        if constexpr (DW != 0) {
+          float wv0[8], wv1[8];
+          dec_fp4_word(a0, wv0);
+          dec_fp4_word(a1, wv1);
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            d0 = fma(xf[i], wv0[i], d0);
+            d1 = fma(xf[i], wv1[i], d1);
+          }
+        } else {
+#pragma unroll
+          for (int p = 0; p < 4; ++p) {
+            const float2 wv0 = dec_fp4_pair((a0 >> (8 * p)) & 0xFFu);
+            const float2 wv1 = dec_fp4_pair((a1 >> (8 * p)) & 0xFFu);
+            d0 = fma(xf[2 * p], wv0.x, d0);
+            d0 = fma(xf[2 * p + 1], wv0.y, d0);
+            d1 = fma(xf[2 * p], wv1.x, d1);
+            d1 = fma(xf[2 * p + 1], wv1.y, d1);
+          }
+        }
+      }
+      acc[0] = fma(mlxserve_fp4_scale_of<32>(uint(s0[32 * k])), d0 * 16384.0f, acc[0]);
+      acc[1] = fma(mlxserve_fp4_scale_of<32>(uint(s1[32 * k])), d1 * 16384.0f, acc[1]);
+    } else {
+      acc[0] = dec_fp4_unit<GS, FR, DW>(q0, xu, s0 + 32 * SPU * k, acc[0]);
+      acc[1] = dec_fp4_unit<GS, FR, DW>(q1, xu, s1 + 32 * SPU * k, acc[1]);
+    }
   }
   acc[0] = simd_sum(acc[0]);
   acc[1] = simd_sum(acc[1]);
@@ -112,9 +145,9 @@ inline void dec_fp4_up_shared_row(const device uint32_t* sw, const device uint8_
   for (int r = 0; r < R; ++r) acc[r] = 0.0f;
 #pragma unroll
   for (int k = 0; k < UPL; ++k) {
-    uint q[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) q[j] = sw[wo + k * 256 + j];
+    const device uint4* sw4 = (const device uint4*)(sw + wo + k * 256);
+    const uint4 qw0 = sw4[0], qw1 = sw4[1];
+    const uint q[8] = {qw0.x, qw0.y, qw0.z, qw0.w, qw1.x, qw1.y, qw1.z, qw1.w};
     const float2 f = dsv41_e8m0<0>(uint(ss[so + 32 * k]));
     float dq[R];
 #pragma unroll

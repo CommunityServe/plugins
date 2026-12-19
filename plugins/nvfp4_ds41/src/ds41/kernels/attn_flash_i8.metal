@@ -376,7 +376,11 @@ for (int b = 0; b < nb; ++b) {
           const short tn_full = half_k * 2 + tn;
           const short idx_full = tn_full * 8 + i * 4 + j;
           const short idx_loc = tn * 8 + i * 4 + j;
+#if FA_I8_EXP2
+          const float e = ok[tn_full][j] ? metal::exp2(sf[idx_full] - mnew[i]) : 0.0f;
+#else
           const float e = ok[tn_full][j] ? metal::exp(sf[idx_full] - mnew[i]) : 0.0f;
+#endif
           rs[i] += e;
           const float v0 = e * ksv0[tn_full][j];
           pt0[idx_loc] = v0;

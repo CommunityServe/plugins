@@ -16,21 +16,38 @@ const int row = int(thread_position_in_grid.y);
 if (row >= M) return;
 const uint sub = thread_position_in_threadgroup.x; // 0..3, each lane owns 32 contiguous dims of 128
 
-const device uint4* s4 = (const device uint4*)(x + size_t(row) * 128 + size_t(sub) * 32);
-const uint4 rs[4] = {s4[0], s4[1], s4[2], s4[3]};
 float v[32];
 float am = 0.0f;
+if constexpr (IS_F32 != 0) {
+  const device float4* s4 = (const device float4*)(x + size_t(row) * 128 + size_t(sub) * 32);
 #pragma clang loop unroll(full)
-for (short w = 0; w < 4; ++w) {
-  const uint words[4] = {rs[w].x, rs[w].y, rs[w].z, rs[w].w};
+  for (short w = 0; w < 8; ++w) {
+    const float4 q = s4[w];
+    const float f0 = float(bfloat(q.x));
+    const float f1 = float(bfloat(q.y));
+    const float f2 = float(bfloat(q.z));
+    const float f3 = float(bfloat(q.w));
+    v[w * 4 + 0] = f0;
+    v[w * 4 + 1] = f1;
+    v[w * 4 + 2] = f2;
+    v[w * 4 + 3] = f3;
+    am = metal::max(am, metal::max(metal::max(metal::fabs(f0), metal::fabs(f1)), metal::max(metal::fabs(f2), metal::fabs(f3))));
+  }
+} else {
+  const device uint4* s4 = (const device uint4*)(x + size_t(row) * 128 + size_t(sub) * 32);
+  const uint4 rs[4] = {s4[0], s4[1], s4[2], s4[3]};
 #pragma clang loop unroll(full)
-  for (short j = 0; j < 4; ++j) {
-    const bfloat2 bp = as_type<bfloat2>(words[j]);
-    const float f0 = float(bp.x);
-    const float f1 = float(bp.y);
-    v[w * 8 + j * 2 + 0] = f0;
-    v[w * 8 + j * 2 + 1] = f1;
-    am = metal::max(am, metal::max(metal::fabs(f0), metal::fabs(f1)));
+  for (short w = 0; w < 4; ++w) {
+    const uint words[4] = {rs[w].x, rs[w].y, rs[w].z, rs[w].w};
+#pragma clang loop unroll(full)
+    for (short j = 0; j < 4; ++j) {
+      const bfloat2 bp = as_type<bfloat2>(words[j]);
+      const float f0 = float(bp.x);
+      const float f1 = float(bp.y);
+      v[w * 8 + j * 2 + 0] = f0;
+      v[w * 8 + j * 2 + 1] = f1;
+      am = metal::max(am, metal::max(metal::fabs(f0), metal::fabs(f1)));
+    }
   }
 }
 am = metal::max(am, metal::simd_shuffle_xor(am, ushort(1)));

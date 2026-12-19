@@ -99,6 +99,7 @@ pub fn quantizeD128(sc: *dsv41.Scope, x_in: A, m: usize) ![2]A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(m)}, 1, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 4, @divTrunc(ci(m) + 31, 32) * 32, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 32, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IS_F32", @intFromBool(mlx.mlx_array_dtype(x_in) == .float32)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{x2}, 1);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

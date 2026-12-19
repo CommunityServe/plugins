@@ -8699,8 +8699,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
                         fi8_chunk.idx_k_s = own_ls.idx_k_s;
                     }
                 }
-                const iq_bf = try sc.astype(idx_q, .bfloat16);
-                const iqp = try idx_nax.quantizeD128(&sc, iq_bf, sp.L * idx_nax.heads);
+                const iqp = if (mlx.mlx_array_dtype(idx_q) == .float32)
+                    try idx_nax.quantizeD128(&sc, idx_q, sp.L * idx_nax.heads)
+                else
+                    try idx_nax.quantizeD128(&sc, try sc.astype(idx_q, .bfloat16), sp.L * idx_nax.heads);
                 fi8_chunk.idx_q_i8 = iqp[0];
                 fi8_chunk.idx_q_s = iqp[1];
             };
@@ -9368,6 +9370,12 @@ pub fn spanInAt(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const S
     return x;
 }
 
+extern "c" fn posix_memalign(memptr: *?*anyopaque, alignment: usize, size: usize) c_int;
+
+fn engramFreeManagedBuf(ptr: ?*anyopaque) callconv(.c) void {
+    if (ptr) |p| std.c.free(p);
+}
+
 /// Span rows [lo, hi)'s Engram rows of table `ek` gathered from the table (no prefetch).
 fn engramGathered(sc: *Scope, m: *const Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, e: *const EngramLayer, ek: usize, lo: usize, hi: usize) !A {
     const nc = sp.ncols;
@@ -9426,10 +9434,36 @@ fn engramPass(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spa
             const lo_run = sp.bounds(k0)[0];
             const hi_run = sp.bounds(k1 - 1)[1];
             const n_tok = hi_run - lo_run;
-            const raw_buf = try gpa.alignedAlloc(u8, .@"4", n_tok * sp.ncols * @import("../engram_hint4xl.zig").row_bytes);
-            defer gpa.free(raw_buf);
-            try e.table.copyHeldHint4xl(raw_buf, sp.eng_ids, m.engrams.len, ek, sp.ncols, lo_run, hi_run);
-            const codes = try hepi.engramH4xlRq(&csc, raw_buf, n_tok, sp.ncols);
+            const row_bytes = @import("../engram_hint4xl.zig").row_bytes;
+            const total_bytes = n_tok * sp.ncols * row_bytes;
+            const zc_mode = hepi.engramZeroCopyMode();
+            const codes = blk: {
+                if (zc_mode == 1) {
+                    const page_sz: usize = 16384;
+                    const aligned_len = (total_bytes + page_sz - 1) & ~(page_sz - 1);
+                    var raw_ptr: ?*anyopaque = null;
+                    if (posix_memalign(&raw_ptr, page_sz, aligned_len) == 0) {
+                        if (raw_ptr) |rp| {
+                            const raw_slice: []u8 = @as([*]u8, @ptrCast(rp))[0..total_bytes];
+                            e.table.copyHeldHint4xl(raw_slice, sp.eng_ids, m.engrams.len, ek, sp.ncols, lo_run, hi_run) catch |err| {
+                                std.c.free(rp);
+                                return err;
+                            };
+                            const shape_ra = [_]c_int{ @intCast(n_tok * sp.ncols), @intCast(row_bytes) };
+                            const ra_arr = mlx.mlx_array_new_data_managed_payload(rp, &shape_ra, 2, .uint8, rp, &engramFreeManagedBuf);
+                            if (ra_arr.ctx != null) {
+                                const ra = try csc.keep(ra_arr);
+                                break :blk try hepi.engramH4xlRqFromArr(&csc, ra, n_tok, sp.ncols);
+                            }
+                            std.c.free(rp);
+                        }
+                    }
+                }
+                const raw_buf = try gpa.alignedAlloc(u8, .@"4", total_bytes);
+                defer gpa.free(raw_buf);
+                try e.table.copyHeldHint4xl(raw_buf, sp.eng_ids, m.engrams.len, ek, sp.ncols, lo_run, hi_run);
+                break :blk try hepi.engramH4xlRq(&csc, raw_buf, n_tok, sp.ncols);
+            };
             const h8 = &e.wkv_h8.?;
             const kv = try csc.keep(try tnx.gemmI8(codes.q, codes.s, h8.q, h8.s, m.act, csc.s));
             if (fused_rq_mode == 2 and k0 == 0 and k1 == sp.xs.len and sp.img.ctx == null and
