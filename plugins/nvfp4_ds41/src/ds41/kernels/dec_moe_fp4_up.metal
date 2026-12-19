@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_moe_fp4_up: routed (fp4, groups of GS) and shared (mxfp8) gate and up, clamped SwiGLU times the routing weight.
 // ModelOpt's per-expert scales where their flags are set: GSCALE / USCALE on the gate / up sum before the clamp, DSCALE
 // (the down scale) on the routing weight. One simdgroup per (output column, slot): slots 0 .. TOPK * R - 1 are the

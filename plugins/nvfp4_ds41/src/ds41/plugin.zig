@@ -5,9 +5,10 @@
 //! a plain MLX pack's own shards (`sdk/weights/streamed.zig`).
 
 const std = @import("std");
-const abi = @import("mlx_serve").abi.plugin;
-const sdk = @import("mlx_serve").sdk;
-const mlx = @import("mlx_serve").mlx;
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const sdk = kit.sdk;
+const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const vision = @import("vision.zig");
 const media = @import("media.zig");
@@ -49,8 +50,26 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks },
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
-    .weights = &.{ .resident_bytes = &residentBytes },
+    .weights = &.{ .keep_key = &keepKey, .resident_bytes = &residentBytes },
 };
+
+/// Under `NVFP4_DS41_ZERO_MLX=1`:
+/// - On sharded packs (`model.safetensors.index.json` present), return `false` for all keys so
+///   host `mlx-serve`'s `keepsAny` skips `loadSplit` completely (zero shards opened in `libmlx`,
+///   saving a ~6 GB shard load); `loadModel` loads all weights natively via zero-copy `mmap`.
+/// - On unindexed single-file packs, keep only one tiny norm tensor so host `mlx-serve`'s
+///   non-empty shard check passes before `loadModel` loads natively.
+fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    if (@import("mlx_serve").zeroMlxEnabled()) {
+        if (p.private != null) {
+            const c = config.of(p);
+            if (c.dsv41_sharded and !c.dsv41_vision) return false;
+        }
+        const s = key.slice();
+        return std.mem.eql(u8, s, "norm.weight") or std.mem.eql(u8, s, "model.norm.weight") or std.mem.eql(u8, s, "language_model.norm.weight") or std.mem.eql(u8, s, "language_model.model.norm.weight");
+    }
+    return true;
+}
 
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
@@ -201,11 +220,13 @@ const Bank = if (streamed.built) union(enum) { outside: *outside.Bank, pack: str
 
 /// The trunk's embedding table or LM head as loaded (borrowed), for the DSpark drafter.
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
+    if (kit.zeroMlxEnabled()) return Verdict.refuse(.unsupported, "deepseek_v41: trunkWeight is unavailable under NVFP4_DS41_ZERO_MLX");
     const m: *Model = @ptrCast(@alignCast(mp));
     const l = switch (which) {
         .embed => &m.mdl.embed,
         .head => &m.mdl.head,
     };
+    if (l.w.ctx == null) return Verdict.refuse(.unsupported, "deepseek_v41: trunkWeight unavailable (weight released or converted to HINT8)");
     out.* = .{ .w = .{ .ctx = l.w.ctx }, .scales = .{ .ctx = l.s.ctx }, .biases = .{ .ctx = l.b.ctx }, .bits = @intCast(l.qp.bits), .group_size = l.qp.group_size };
     if (l.s.ctx != null) out.layout = @backingInt(switch (l.qp.mode) {
         .nvfp4 => Layout.nvfp4,
@@ -217,7 +238,16 @@ fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) c
 }
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
-    const s = gpuOf(.{ .ctx = ctx.stream.ctx }) orelse {
+    const s = if (kit.zeroMlxEnabled()) blk: {
+        if (!mlx.metalKernelsAvailable()) {
+            out.* = Verdict.refuse(.unsupported, "deepseek_v41: its kernels run on Metal only");
+            return null;
+        }
+        // Match Stock MLX's 8 GiB buffer-pool cap (`[mem] MLX buffer-pool cap 8192 MB`) cleanly.
+        var prev_cache: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&prev_cache, 8 * 1024 * 1024 * 1024);
+        break :blk mlx.mlx_default_gpu_stream_new();
+    } else gpuOf(.{ .ctx = ctx.stream.ctx }) orelse {
         out.* = Verdict.refuse(.unsupported, "deepseek_v41: its kernels run on Metal only");
         return null;
     };
@@ -264,10 +294,7 @@ pub fn configureLoad(c: *const config.Config) !void {
     try lev.check();
     lev.logSettings(.{ .pf_int8 = @import("prompt/pf_int8.zig").markerLevel(c) });
     engram_decode.ps().lru_mb = try engram_decode.parseMb(lev.span(.ENGRAM_LRU_MB));
-    flash_attn.ps().mode = .off;
-    flash_attn.ps().explicit = false;
-    flash_attn.ps().trim = false;
-    flash_attn.ps().psum = false;
+    flash_attn.ps().* = .{};
     try flash_attn.configure(lev.span(.FLASH_ATTN), try flash_attn.plan.parseTrim(lev.span(.FLASH_TRIM)), try flash_attn.plan.parsePsum(lev.span(.FLASH_PSUM)));
     scratch_attn.ps().ring_regions = flash_attn.ps().mode != .on;
 }
@@ -315,7 +342,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer gpa.destroy(m);
     m.cfg = c.*;
     // The driver's map never holds the vision tower (the engine's encoder reads it and hands its rows to `forward`).
-    const taken = if (ctx.weights) |w| Resident.take(w) else null;
+    const taken = if (!kit.zeroMlxEnabled()) (if (ctx.weights) |w| Resident.take(w) else null) else null;
     // the tower left on disk, read for each image (`media.tower`).
     const lazy_tower = c.dsv41_vision and taken == null;
     m.weights = taken orelse try dsv41.loadPack(io, gpa, ctx.model_dir.slice(), c.dsv41_vision and !lazy_tower);
@@ -325,7 +352,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.s = s;
     m.caps = ctx.parsed.caps;
     // The weights the pack stores in an outside quant plugin's format load and run through it.
-    const quant = try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
+    const quant = if (kit.zeroMlxEnabled()) null else try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
     defer if (quant) |q| q.close();
     // A pack an outside plugin reads has no tower reader here: its weights leave before the bank sizes its rows.
     if (quant != null) m.weights.dropPrefix("vision.");
@@ -339,6 +366,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         try dsv41.warmDraftVocab(m.mdl, dsv41.draftSampleOn());
     };
     try dsv41.syncWarm(m.mdl);
+    if (kit.zeroMlxEnabled()) _ = mlx.mlx_clear_cache();
     logComposition(m.mdl);
     phase_prof.arm(m.mdl.n_layers, m.cfg.num_experts);
     m.bank = null;
@@ -436,6 +464,7 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ctx_size: ?u64, wired_marg
 
 /// A standard MLX pack's routed experts streamed as downloaded, at the slot rows the `stream_experts` setting names.
 fn openPackBank(m: *Model, dir: []const u8, ctx_size: ?u64, settings_json: []const u8) !void {
+    if (kit.zeroMlxEnabled()) return error.StreamedWeightsUnsupported;
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const rows = (streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported).slotRows(m.cfg.num_experts);
     _ = mlx.mlx_synchronize(m.s);
@@ -492,6 +521,10 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     phase_prof.finish(m.s);
     m.mdl.deinit();
     m.weights.deinit();
+    if (kit.zeroMlxEnabled()) {
+        kit.clearSuppressMaskCache();
+        _ = mlx.mlx_clear_cache();
+    }
     gpa.destroy(m);
 }
 
@@ -504,7 +537,11 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (f.mode == .batched_rows) return forwardBatched(m, f, out);
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v41: one slot's rows at a time");
     var spec: ?ablation.Spec = null;
-    if (slotAblation(m, f, 0, &spec)) |refused| return refused;
+    var owned_abl_dir: mlx.mlx_array = .{ .ctx = null };
+    defer if (owned_abl_dir.ctx != null) {
+        _ = mlx.mlx_array_free(owned_abl_dir);
+    };
+    if (slotAblation(m, f, 0, &spec, &owned_abl_dir)) |refused| return refused;
     if (f.slots.len == 1) activate(m, f.slots.slice()[0]) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory parking a slot's state");
     const in = v4plugin.Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v41: the token ids do not read back");
     defer in.deinit();
@@ -514,27 +551,47 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     for (in.host) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
     if (m.bank != null and in.host.len > 1 and f.logits != .all_rows and pos + in.host.len > m.bank_context)
         return Verdict.refuse(.failed, "deepseek_v41: the prompt is longer than the streamed bank's billed context (ctx_size)");
-    const rows: ?dsv41.VisionRows = if (f.media.ctx != null) .{ .rows = .{ .ctx = f.media.ctx }, .offset = f.media_offset } else null;
+    const media_native: mlx.mlx_array = if (kit.zeroMlxEnabled() and f.media.ctx != null)
+        kit.hostArrayToNative(.{ .ctx = f.media.ctx }) catch return Verdict.refuse(.failed, "deepseek_v41: failed to import media rows")
+    else
+        .{ .ctx = f.media.ctx };
+    defer if (kit.zeroMlxEnabled() and media_native.ctx != null) {
+        _ = mlx.mlx_array_free(media_native);
+    };
+    const rows: ?dsv41.VisionRows = if (media_native.ctx != null) .{ .rows = media_native, .offset = f.media_offset } else null;
     const logits = run(m, in.host, pos, f.logits, rows, in.dev, spec, ablation.prefillPhase(f)) catch |e| {
         std.log.err("deepseek_v41: the forward failed: {s}", .{if (e == error.EngineFailed) @import("mlx_serve").util.err_name.last() else @errorName(e)});
         return Verdict.refuse(.failed, "deepseek_v41: the forward failed");
     };
     if (f.logits == .none) {
         if (logits.ctx != null) _ = mlx.mlx_array_free(logits);
+    } else if (kit.zeroMlxEnabled()) {
+        defer if (logits.ctx != null) {
+            _ = mlx.mlx_array_free(logits);
+        };
+        const host_logits = kit.nativeArrayToHost(logits) catch return Verdict.refuse(.failed, "deepseek_v41: failed to export logits");
+        out.logits = .{ .ctx = host_logits.ctx };
     } else out.logits = .{ .ctx = logits.ctx };
     return .ok;
 }
 
 /// Slot `k`'s ablation (`out`, null: none), or the refusal of a table this plugin does not run: a bad strength or slot
 /// count, directions that are not `[slots, hidden]` f32, or a model split across two Macs (the other Mac would run its
-/// layers unablated). Before any state moves.
-fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablation.Spec) ?Verdict {
+/// layers unablated). Before any state moves. Under Zero-MLX, imports the host directions table once into `owned_dir`.
+fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablation.Spec, owned_dir: *mlx.mlx_array) ?Verdict {
     out.* = ablation.ofSlot(f, k) catch |e| return switch (e) {
         error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, 1]"),
         error.AblationSlots => Verdict.refuse(.unsupported, "deepseek_v41: one ablation entry per slot"),
     };
-    const a = out.* orelse return null;
+    var a = out.* orelse return null;
     if (m.mdl.pair != null or m.mdl.tp != null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation does not run split across two Macs (the other Mac's layers would run unablated)");
+    if (kit.zeroMlxEnabled() and a.directions.ctx != null) {
+        if (owned_dir.ctx == null) {
+            owned_dir.* = kit.hostArrayToNative(.{ .ctx = a.directions.ctx }) catch return Verdict.refuse(.failed, "deepseek_v41: failed to import ablation directions");
+        }
+        a.directions = .{ .ctx = owned_dir.ctx };
+        out.* = a;
+    }
     if (!ablation.shapeOk(a, f.slots.len, m.cfg.hidden_size)) return Verdict.refuse(.unsupported, "deepseek_v41: ablation directions are not [slots, hidden] f32");
     return null;
 }
@@ -552,7 +609,11 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
         return Verdict.refuse(.unsupported, "deepseek_v41: a batch is one host token per slot");
     var specs: [max_batch]?ablation.Spec = undefined;
     for (&specs) |*sp| sp.* = null;
-    for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
+    var owned_abl_dir: mlx.mlx_array = .{ .ctx = null };
+    defer if (owned_abl_dir.ctx != null) {
+        _ = mlx.mlx_array_free(owned_abl_dir);
+    };
+    for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec, &owned_abl_dir)) |refused| return refused;
     var states: [max_batch]*dsv41.State = undefined;
     var gens: [max_batch]u64 = undefined;
     var alone = m.mdl.pair != null or m.mdl.streamed != null;
@@ -572,8 +633,12 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     var chunks: [max_batch][]const u32 = undefined;
     for (chunks[0..n], f.tokens.slice()) |*ch, *t| ch.* = t[0..1];
     if (!alone) for (states[0..n], specs[0..n]) |st, spec| ablation.stateArm(st, spec, m.cfg.hidden_size, m.s) catch return Verdict.refuse(.failed, "deepseek_v41: the ablation could not be armed");
-    const logits = if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false);
-    out.logits = .{ .ctx = (logits catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed")).ctx };
+    const logits = (if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false)) catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed");
+    if (kit.zeroMlxEnabled()) {
+        defer _ = mlx.mlx_array_free(logits);
+        const host_logits = kit.nativeArrayToHost(logits) catch return Verdict.refuse(.failed, "deepseek_v41: failed to export batched logits");
+        out.logits = .{ .ctx = host_logits.ctx };
+    } else out.logits = .{ .ctx = logits.ctx };
     return .ok;
 }
 
@@ -721,7 +786,14 @@ fn runPrompt(m: *Model, ids: []const u32, rows: ?dsv41.VisionRows, no_logits: bo
 /// and returns its length; a cold prompt, or a failed restore, resets the state and returns 0.
 pub fn resumePrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), media_rows: abi.Array) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
-    const rows: ?mlx.mlx_array = if (media_rows.ctx != null) .{ .ctx = media_rows.ctx } else null;
+    const native_rows: mlx.mlx_array = if (kit.zeroMlxEnabled() and media_rows.ctx != null)
+        kit.hostArrayToNative(.{ .ctx = media_rows.ctx }) catch return 0
+    else
+        .{ .ctx = media_rows.ctx };
+    defer if (kit.zeroMlxEnabled() and native_rows.ctx != null) {
+        _ = mlx.mlx_array_free(native_rows);
+    };
+    const rows: ?mlx.mlx_array = if (native_rows.ctx != null) native_rows else null;
     if (auxEnabled(mp)) return 0;
     // A parking failure leaves the other live slot untouched.
     activate(m, slot) catch return 0;
@@ -794,7 +866,14 @@ fn auxDescribe(_: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) cal
 
 fn auxPrefixKey(mp: *anyopaque, ids: abi.Span(u32), rows: abi.Array, out: *u64) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    out.* = dsv41.prefixKey(m.mdl, ids.slice(), if (rows.ctx != null) .{ .ctx = rows.ctx } else null) catch |e| return Verdict.named(.failed, @errorName(e));
+    const native_rows: mlx.mlx_array = if (kit.zeroMlxEnabled() and rows.ctx != null)
+        kit.hostArrayToNative(.{ .ctx = rows.ctx }) catch |e| return Verdict.named(.failed, @errorName(e))
+    else
+        .{ .ctx = rows.ctx };
+    defer if (kit.zeroMlxEnabled() and native_rows.ctx != null) {
+        _ = mlx.mlx_array_free(native_rows);
+    };
+    out.* = dsv41.prefixKey(m.mdl, ids.slice(), if (native_rows.ctx != null) native_rows else null) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 
@@ -809,7 +888,14 @@ fn auxBeginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), rows: abi.Ar
     if (restored_at == 0) {
         dsv41.reset(m.mdl, gpa) catch |e| return Verdict.named(.failed, @errorName(e));
     }
-    dsv41.armPrompt(m.mdl, prompt.slice(), if (rows.ctx != null) .{ .ctx = rows.ctx } else null, capture) catch |e| return Verdict.named(.failed, @errorName(e));
+    const native_rows: mlx.mlx_array = if (kit.zeroMlxEnabled() and rows.ctx != null)
+        kit.hostArrayToNative(.{ .ctx = rows.ctx }) catch |e| return Verdict.named(.failed, @errorName(e))
+    else
+        .{ .ctx = rows.ctx };
+    defer if (kit.zeroMlxEnabled() and native_rows.ctx != null) {
+        _ = mlx.mlx_array_free(native_rows);
+    };
+    dsv41.armPrompt(m.mdl, prompt.slice(), if (native_rows.ctx != null) native_rows else null, capture) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 
@@ -935,6 +1021,26 @@ fn auxExportArrays(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxExport) call
     const sn = snapOf(handle) orelse return Verdict.refuse(.failed, "deepseek_v41: no snapshot to export");
     const m: *Model = @ptrCast(@alignCast(mp));
     dsv41.exportSnapshot(m.mdl, sn, out) catch |e| return Verdict.named(.failed, @errorName(e));
+    if (kit.zeroMlxEnabled() and out.tensor_len > 0) {
+        const ts = out.tensors.?[0..out.tensor_len];
+        for (ts, 0..) |*t, i| {
+            const nat: mlx.mlx_array = .{ .ctx = t.array.ctx };
+            const host_arr = kit.nativeArrayToHost(nat) catch |e| {
+                for (ts[0..i]) |*done_t| {
+                    kit.freeEdgeArray(.{ .ctx = done_t.array.ctx });
+                    done_t.array = .{};
+                }
+                for (ts[i..]) |*rem_t| {
+                    if (rem_t.array.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = rem_t.array.ctx });
+                    rem_t.array = .{};
+                }
+                out.tensor_len = 0;
+                return Verdict.named(.failed, @errorName(e));
+            };
+            _ = mlx.mlx_array_free(nat);
+            t.array = .{ .ctx = host_arr.ctx };
+        }
+    }
     return .ok;
 }
 
@@ -942,7 +1048,29 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
     out.* = null;
     if (!auxEnabled(mp)) return Verdict.refuse(.unsupported, "deepseek_v41: auxiliary cache requires an unpaired instance");
     const m: *Model = @ptrCast(@alignCast(mp));
-    const sn = dsv41.importSnapshot(m.mdl, gpa, ids.slice(), header.slice(), arrays.slice()) catch |e| return Verdict.named(.failed, @errorName(e));
+    const in_slice = arrays.slice();
+    var native_buf: ?[]abi.AuxTensor = null;
+    var converted: usize = 0;
+    defer if (native_buf) |nb| {
+        for (nb[0..converted]) |t| {
+            if (t.array.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = t.array.ctx });
+        }
+        gpa.free(nb);
+    };
+    const import_slice: []const abi.AuxTensor = if (kit.zeroMlxEnabled() and in_slice.len > 0) blk_imp: {
+        const nb = gpa.alloc(abi.AuxTensor, in_slice.len) catch |e| return Verdict.named(.failed, @errorName(e));
+        native_buf = nb;
+        for (in_slice, nb) |src_t, *dst_t| {
+            dst_t.* = src_t;
+            if (src_t.array.ctx != null) {
+                const nat = kit.hostArrayToNative(.{ .ctx = src_t.array.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
+                dst_t.array = .{ .ctx = nat.ctx };
+            }
+            converted += 1;
+        }
+        break :blk_imp nb;
+    } else in_slice;
+    const sn = dsv41.importSnapshot(m.mdl, gpa, ids.slice(), header.slice(), import_slice) catch |e| return Verdict.named(.failed, @errorName(e));
     if (m.mdl.tp != null) {
         // Rank 0's snapshot holds the worker's cache too (`dsv41.tpLoadPlan`): it goes over under a new id.
         m.tp_snaps += 1;

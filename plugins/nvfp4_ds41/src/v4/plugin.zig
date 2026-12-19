@@ -1,8 +1,9 @@
 //! Cut from mlx-serve src/plugins/deepseek_v4/plugin.zig by scripts/sync_ds41.py: only what the runner names.
 
 const std = @import("std");
-const abi = @import("mlx_serve").abi.plugin;
-const mlx = @import("mlx_serve").mlx;
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const mlx = kit.mlx;
 const gpa = std.heap.c_allocator;
 
 /// A device token id as an int32 array of `shape` (lazy: nothing is evaluated).
@@ -22,11 +23,22 @@ pub const Ids = struct {
     host: []const u32,
     dev: mlx.mlx_array = .{ .ctx = null },
     owned: bool = false,
+    dev_owned: bool = false,
 
     pub fn of(f: *const abi.Forward) !Ids {
         if (f.ids.ctx == null) return if (f.tokens.len == f.rows) .{ .host = f.tokens.slice() } else error.RowsMismatch;
-        const dev: mlx.mlx_array = .{ .ctx = f.ids.ctx };
-        if (f.rows == 1 and f.logits != .all_rows) return .{ .host = &.{}, .dev = dev };
+        const dev: mlx.mlx_array = if (kit.zeroMlxEnabled())
+            try kit.hostArrayToNative(.{ .ctx = f.ids.ctx })
+        else
+            .{ .ctx = f.ids.ctx };
+        const dev_owned = kit.zeroMlxEnabled();
+        errdefer if (dev_owned and dev.ctx != null) {
+            _ = mlx.mlx_array_free(dev);
+        };
+        if (f.rows == 1 and f.logits != .all_rows) return .{ .host = &.{}, .dev = dev, .dev_owned = dev_owned };
+        defer if (dev_owned and dev.ctx != null) {
+            _ = mlx.mlx_array_free(dev);
+        };
         var i32s = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(i32s);
         try mlx.check(mlx.mlx_astype(&i32s, dev, .int32, mlx.gpuStream()));
@@ -41,6 +53,7 @@ pub const Ids = struct {
 
     pub fn deinit(in: Ids) void {
         if (in.owned) gpa.free(in.host);
+        if (in.dev_owned and in.dev.ctx != null) _ = mlx.mlx_array_free(in.dev);
     }
 };
 

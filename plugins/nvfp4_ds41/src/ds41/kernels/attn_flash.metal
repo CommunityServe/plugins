@@ -15,6 +15,7 @@
 // 8-byte store. FA_PSUM 1 (NVFP4_DS41_FLASH_PSUM): l sums the f16 P the accumulator takes, not the f32 exps
 // before their rounding, so a key that carries the row has its rounding cancel in O / l; alpha is 1 where the max
 // holds. FA_PLANT 1 (tests only): the window's keys a row late.
+// @qs_write_inputs: none
 #ifndef FA_TRIM
 #define FA_TRIM 0
 #endif

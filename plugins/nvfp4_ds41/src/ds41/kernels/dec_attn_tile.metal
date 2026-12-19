@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_attn_tile (`NVFP4_DS41_ATTN_DEC`): decode attention partials, `dec_attn`'s outputs and split bounds, cut for
 // the release's shapes (64 heads of 512, 128 window keys + 512 picks, rows 1..6). A threadgroup is one query row, 16
 // heads and one split of at most TK keys, taken 32 keys (a group) at a time. Simdgroup s owns channels DS s .. DS s +

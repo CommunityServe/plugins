@@ -106,7 +106,7 @@ pub fn of(m: *const dsv41.Dsv41Model) Composition {
     c.level = plan.level;
     c.int8 = m.trunk8.count();
     c.by_epilogue = m.trunk8.epilogueCount();
-    c.head = if (m.head.s.ctx == null) .bf16 else .@"8-bit";
+    c.head = if (m.head.s.ctx == null and m.head_h8 == null) .bf16 else .@"8-bit";
     const ex: ?dsv41.QuantParams = if (m.layers.len == 0) null else if (dsv41.routedBank(&m.layers[0].experts)) |b| b.qp else null;
     c.experts = if (ex) |q| .{ .bank = q.mode } else if (m.streamed_experts) .streamed else .outside;
     c.expert_bits = if (ex) |q| @intCast(q.bits) else 0;

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // engram_rows: a prompt chunk's Engram table rows gathered by id and dequantized to T, out[i, :] = row ids[i] of
 // `codes` / `tsc` (bytes where `geo` puts them, as dec_engram_kv reads them: e2m1 nibbles at TB 4 or e4m3 bytes at
 // TB 8, an e8m0 scale per 32, MLX's reads; with H4XL HINT4XL records in `codes`, `dsv41_h4xl_16`). A thread takes 16
@@ -9,6 +10,7 @@ const ulong wbase = ulong(geo[0]) | (ulong(geo[1]) << 32);
 const ulong sbase = ulong(geo[3]) | (ulong(geo[4]) << 32);
 const uint gid = thread_position_in_grid.x;
 const uint i = gid / uint(HD / 16);
+if (i >= uint(ids_shape[0])) return;
 const int p = int(gid % uint(HD / 16)) * 16;
 const ulong id = ulong(ids[i]);
 const device uchar* rc = (const device uchar*)codes + wbase + id * ulong(geo[2]);

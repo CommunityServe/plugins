@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 constexpr int WM = BM / 16;
 constexpr int WN = BN / 32;
 constexpr int NSG = WM * WN;

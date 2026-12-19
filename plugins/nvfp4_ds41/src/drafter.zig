@@ -160,7 +160,20 @@ fn closeStale(mp: *anyopaque, mdl: *dsv41.Dsv41Model) void {
 }
 
 /// What a round starts from: the module, its active state, `t1`, and the slot's lane.
-const Entry = struct { mdl: *dsv41.Dsv41Model, st: *dsv41.State, t1: u32, lane: *Lane };
+const Entry = struct {
+    mdl: *dsv41.Dsv41Model,
+    st: *dsv41.State,
+    t1: u32,
+    lane: *Lane,
+    owned_suppress: mlx.mlx_array = .{ .ctx = null },
+
+    fn deinit(e: Entry) void {
+        if (e.owned_suppress.ctx != null) {
+            e.mdl.suppress = .{ .ctx = null };
+            _ = mlx.mlx_array_free(e.owned_suppress);
+        }
+    }
+};
 
 fn enter(mp: *anyopaque, f: *const abi.Forward, out: *const abi.ForwardOut, greedy: bool) union(enum) { ok: Entry, no: Verdict } {
     if (out.size < @sizeOf(abi.ForwardOut)) return .{ .no = refuse("the host's ForwardOut has no round") };
@@ -183,8 +196,14 @@ fn enter(mp: *anyopaque, f: *const abi.Forward, out: *const abi.ForwardOut, gree
         lane.dropPrompt();
     }
     lane.rounds = true;
-    mdl.suppress = .{ .ctx = f.suppress_mask.ctx };
-    return .{ .ok = .{ .mdl = mdl, .st = st, .t1 = f.tokens.slice()[0], .lane = lane } };
+    var owned_suppress: mlx.mlx_array = .{ .ctx = null };
+    if (kit.zeroMlxEnabled() and f.suppress_mask.ctx != null) {
+        owned_suppress = kit.importEdgeSuppressMask(.{ .ctx = f.suppress_mask.ctx }) catch |err| return .{ .no = failed(err) };
+        mdl.suppress = owned_suppress;
+    } else {
+        mdl.suppress = .{ .ctx = f.suppress_mask.ctx };
+    }
+    return .{ .ok = .{ .mdl = mdl, .st = st, .t1 = f.tokens.slice()[0], .lane = lane, .owned_suppress = owned_suppress } };
 }
 
 /// A round's drafts, their law `q` when drawn, and what the policy learns from: the stages' drafts before its cut.
@@ -238,8 +257,17 @@ fn plan(e: Entry, f: *const abi.Forward, sample: bool) !Plan {
 }
 
 /// The policy's cut of a stage block: the drafts whose acceptance buys more than their rows cost.
+fn minDraftsOverride() usize {
+    const raw = std.c.getenv("NVFP4_DS41_DSPARK_MIN_DRAFTS") orelse return 0;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return 0;
+    return std.fmt.parseInt(usize, s, 10) catch 0;
+}
+
 fn cut(d: *dsv41.DsparkDraft, pol: *const policy2.Policy) void {
-    d.len = @min(d.len, pol.verifyDrafts(d.confidence[0..@min(d.len, d.confidence.len)], 1));
+    const want = pol.verifyDrafts(d.confidence[0..@min(d.len, d.confidence.len)], 1);
+    const floor_d = minDraftsOverride();
+    d.len = @min(d.len, @max(want, floor_d));
 }
 
 fn trim(d: *dsv41.DsparkDraft, f: *const abi.Forward, mdl: *const dsv41.Dsv41Model) void {
@@ -288,6 +316,7 @@ fn step(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
         .ok => |x| x,
         .no => |v| return v,
     };
+    defer e.deinit();
     var p = plan(e, f, false) catch |err| return failed(err);
     defer p.deinit();
     var r = dsv41.dsparkRoundWith(e.mdl, gpa, e.st, e.t1, &p.d, f.accept_cap) catch |err| return failed(err);
@@ -306,6 +335,7 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
         .ok => |x| x,
         .no => |v| return v,
     };
+    defer e.deinit();
     const sample = f.draft_temperature > 0 and dsv41.draftSampleServes(e.mdl);
     var p = plan(e, f, sample) catch |err| return failed(err);
     defer p.deinit();
@@ -321,10 +351,22 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
         return failed(err);
     };
     const rows = pend.b + 1;
-    out.logits = .{ .ctx = logits.ctx };
-    if (p.q.ctx != null and pend.b > 0) {
-        out.draft_probs = .{ .ctx = (rowsOf(p.q, 0, pend.b, e.mdl.s) catch |err| {
+    if (kit.zeroMlxEnabled()) {
+        const host_logits = kit.nativeArrayToHost(logits) catch |err| {
             _ = mlx.mlx_array_free(logits);
+            if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
+                var kept = r;
+                kept.deinit(gpa);
+            } else |_| {}
+            pend.deinit();
+            return failed(err);
+        };
+        _ = mlx.mlx_array_free(logits);
+        out.logits = .{ .ctx = host_logits.ctx };
+    } else out.logits = .{ .ctx = logits.ctx };
+    if (p.q.ctx != null and pend.b > 0) {
+        const dp = rowsOf(p.q, 0, pend.b, e.mdl.s) catch |err| {
+            if (kit.zeroMlxEnabled()) kit.freeEdgeArray(.{ .ctx = out.logits.ctx }) else _ = mlx.mlx_array_free(logits);
             out.logits = .{};
             if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
                 var kept = r;
@@ -332,7 +374,22 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
             } else |_| {}
             pend.deinit();
             return failed(err);
-        }).ctx };
+        };
+        if (kit.zeroMlxEnabled()) {
+            const host_dp = kit.nativeArrayToHost(dp) catch |err| {
+                _ = mlx.mlx_array_free(dp);
+                kit.freeEdgeArray(.{ .ctx = out.logits.ctx });
+                out.logits = .{};
+                if (dsv41.dsparkFinish(e.mdl, gpa, e.st, &pend, 0, 0)) |r| {
+                    var kept = r;
+                    kept.deinit(gpa);
+                } else |_| {}
+                pend.deinit();
+                return failed(err);
+            };
+            _ = mlx.mlx_array_free(dp);
+            out.draft_probs = .{ .ctx = host_dp.ctx };
+        } else out.draft_probs = .{ .ctx = dp.ctx };
     }
     out.round.n = @intCast(rows);
     out.round.rows = @intCast(rows);
@@ -507,12 +564,23 @@ fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut
     for (chunks[0..count], outs[0..count]) |ch, *o| {
         const lg = rowsOf(logits, off, ch.len, mdl.s) catch |err| {
             for (outs[0..done]) |*x| {
-                _ = mlx.mlx_array_free(.{ .ctx = x.logits.ctx });
+                if (kit.zeroMlxEnabled()) kit.freeEdgeArray(.{ .ctx = x.logits.ctx }) else _ = mlx.mlx_array_free(.{ .ctx = x.logits.ctx });
                 x.logits = .{};
             }
             return failed(err);
         };
-        o.logits = .{ .ctx = lg.ctx };
+        if (kit.zeroMlxEnabled()) {
+            const host_lg = kit.nativeArrayToHost(lg) catch |err| {
+                _ = mlx.mlx_array_free(lg);
+                for (outs[0..done]) |*x| {
+                    kit.freeEdgeArray(.{ .ctx = x.logits.ctx });
+                    x.logits = .{};
+                }
+                return failed(err);
+            };
+            _ = mlx.mlx_array_free(lg);
+            o.logits = .{ .ctx = host_lg.ctx };
+        } else o.logits = .{ .ctx = lg.ctx };
         o.round.n = @intCast(ch.len);
         o.round.rows = @intCast(ch.len);
         o.round.accepted = 0;

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // PF_HC_V2 (prompt/hc_v2.zig): one pass over a wide prompt layer's hc stream rows that forms each row's stream, stores
 // it where a later stage reads it, collapses it with `cpre` (rounded to T, its squares summed) and takes its 24 mixes
 // against `fn`, all from registers: the stream is read once and never read back. The header's PRO picks the row:

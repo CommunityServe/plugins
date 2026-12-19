@@ -540,11 +540,24 @@ pub const Table = struct {
 
     /// `n` HINT4XL rows of `raw` decoded on the host (the decode pool's threads): f32 `[n, 256]`, each value a bf16.
     fn hint4xlRows(raw: Raw, n: usize) !mlx.mlx_array {
+        const sh = [_]c_int{ @intCast(n), @intCast(hint4xl.width) };
+        if (@hasDecl(mlx, "qsArrayAllocUninitialized")) {
+            const arr = mlx.qsArrayAllocUninitialized(&sh, 2, .float32);
+            if (arr.ctx != null) {
+                if (mlx.mlx_array_data_float32(arr)) |dp| {
+                    const out: []f32 = @constCast(dp[0 .. n * hint4xl.width]);
+                    const job: hint4xl.Rows = .{ .src = raw.w[0 .. n * hint4xl.row_bytes], .dst = out, .n = n };
+                    edec.parallel(&job, job.chunks(), hint4xl.Rows.decodeChunk);
+                    return arr;
+                }
+                _ = mlx.mlx_array_free(arr);
+            }
+        }
         const out = try std.heap.page_allocator.alloc(f32, n * hint4xl.width);
         defer std.heap.page_allocator.free(out);
         const job: hint4xl.Rows = .{ .src = raw.w[0 .. n * hint4xl.row_bytes], .dst = out, .n = n };
         edec.parallel(&job, job.chunks(), hint4xl.Rows.decodeChunk);
-        return mlx.mlx_array_new_data(out.ptr, &[_]c_int{ @intCast(n), @intCast(hint4xl.width) }, 2, .float32);
+        return mlx.mlx_array_new_data(out.ptr, &sh, 2, .float32);
     }
 
     /// Rows `ids` as they sit on disk (host only, any thread).
@@ -730,9 +743,147 @@ pub const Table = struct {
         return self.mode == .mxfp4 or self.mode == .mxfp8;
     }
 
+    /// Parallel gather of packed 148-byte HINT4XL records directly from a resident (`isHeld`) table into `dst`
+    /// (`(hi - lo) * nc * 148` bytes), bypassing `Prefetch` single-thread sort/dedup/double-copy overhead.
+    pub fn copyHeldHint4xl(self: *const Table, dst: []u8, eng_ids: []const u32, n_engrams: usize, ek: usize, nc: usize, lo: usize, hi: usize) !void {
+        if (!self.hint4xl or !self.isHeld() or self.wlen != hint4xl.row_bytes) return error.EngramRead;
+        const n_tok = hi - lo;
+        const page: u64 = std.heap.pageSize();
+        const file_lo = self.w_off / page * page;
+        const base_off: usize = @intCast(self.w_off - file_lo);
+        const src_base = self.held[0][base_off..];
+        const stride: usize = @intCast(self.w_stride);
+        const Ctx = struct {
+            src_base: []const u8,
+            dst: []u8,
+            eng_ids: []const u32,
+            rows: u64,
+            stride: usize,
+            n_engrams: usize,
+            ek: usize,
+            nc: usize,
+            lo: usize,
+            n_tok: usize,
+            chunk: usize,
+            bad: *std.atomic.Value(bool),
+            fn work(raw_ctx: *const anyopaque, part: usize) void {
+                const c: *const @This() = @ptrCast(@alignCast(raw_ctx));
+                const t0 = part * c.chunk;
+                const t1 = @min(c.n_tok, t0 + c.chunk);
+                for (t0..t1) |dt| {
+                    const tok = c.lo + dt;
+                    const id_row = c.eng_ids[(tok * c.n_engrams + c.ek) * c.nc ..][0..c.nc];
+                    for (0..c.nc) |col| {
+                        const row_id: u64 = id_row[col];
+                        if (row_id >= c.rows) {
+                            c.bad.store(true, .release);
+                            return;
+                        }
+                        const dst_off = (dt * c.nc + col) * hint4xl.row_bytes;
+                        const src_off: usize = @intCast(row_id * c.stride);
+                        @memcpy(c.dst[dst_off..][0..hint4xl.row_bytes], c.src_base[src_off..][0..hint4xl.row_bytes]);
+                    }
+                }
+            }
+        };
+        const chunk: usize = 256;
+        const n_parts = (n_tok + chunk - 1) / chunk;
+        var bad = std.atomic.Value(bool).init(false);
+        var ctx: Ctx = .{
+            .src_base = src_base,
+            .dst = dst,
+            .eng_ids = eng_ids,
+            .rows = self.rows,
+            .stride = stride,
+            .n_engrams = n_engrams,
+            .ek = ek,
+            .nc = nc,
+            .lo = lo,
+            .n_tok = n_tok,
+            .chunk = chunk,
+            .bad = &bad,
+        };
+        if (n_parts <= 1) {
+            Ctx.work(&ctx, 0);
+        } else {
+            edec.parallel(&ctx, n_parts, Ctx.work);
+        }
+        if (bad.load(.acquire)) return error.EngramRead;
+    }
+
+    /// `NVFP4_DS41_ENGRAM_GPU_DECODE` (default ON under `NVFP4_DS41_ZERO_MLX=1`, override with `=0`):
+    /// decode pre-gathered compact 148-byte HINT4XL records on GPU directly to bf16 (0-ULP bit-identical).
+    pub fn gpuDecodeOn() bool {
+        if (std.c.getenv("NVFP4_DS41_ENGRAM_GPU_DECODE")) |raw| {
+            return raw[0] == '1' and raw[1] == 0;
+        }
+        return @import("mlx_serve").zeroMlxEnabled();
+    }
+
+    var h4xl_decode_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var h4xl_decode_kern: ?mlx.mlx_fast_metal_kernel = null;
+    var h4xl_decode_logged: std.atomic.Value(bool) = .init(false);
+
+    const H4XL_DECODE_SRC =
+        \\// @qs_write_inputs: none
+        \\const uint gid = thread_position_in_grid.x;
+        \\const uint i = gid >> 4;
+        \\const uint n_rows = uint(raw_shape[0]);
+        \\if (i >= n_rows) return;
+        \\const int p = int(gid & 15u) * 16;
+        \\const device uchar* rc = raw + size_t(i) * 148u;
+        \\bfloat v[16];
+        \\dsv41_h4xl_16(rc, p, v);
+        \\device bfloat* o = out + size_t(i) * 256u + p;
+        \\#pragma clang loop unroll(full)
+        \\for (int k = 0; k < 16; ++k) o[k] = v[k];
+        \\
+    ;
+
+    fn hint4xlDecodeKernel() !mlx.mlx_fast_metal_kernel {
+        _ = std.c.pthread_mutex_lock(&h4xl_decode_mu);
+        defer _ = std.c.pthread_mutex_unlock(&h4xl_decode_mu);
+        if (h4xl_decode_kern) |k| return k;
+        const ins = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{"raw"}, 1);
+        defer _ = mlx.mlx_vector_string_free(ins);
+        const outs = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{"out"}, 1);
+        defer _ = mlx.mlx_vector_string_free(outs);
+        const k = mlx.mlx_fast_metal_kernel_new("dsv41_h4xl_decode_packed", ins, outs, H4XL_DECODE_SRC, hint4xl.metal_header, true, false);
+        if (k.ctx == null) return error.KernelBuildFailed;
+        h4xl_decode_kern = k;
+        return k;
+    }
+
+    fn hint4xlRowsGpuBf16(raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        const ra = mlx.mlx_array_new_data(raw.w.ptr, &[_]c_int{ @intCast(n), @intCast(hint4xl.row_bytes) }, 2, .uint8);
+        defer _ = mlx.mlx_array_free(ra);
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(n), @intCast(hint4xl.width) }, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * 16), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ra}, 1);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try hint4xlDecodeKernel(), iv, cfg, s));
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+        if (!h4xl_decode_logged.swap(true, .monotonic)) {
+            log.info("[dsv41] NVFP4_DS41_ENGRAM_GPU_DECODE=1 engaged (GPU decode of packed 148B HINT4XL records -> bf16, n={d})\n", .{n});
+        }
+        return out;
+    }
+
     /// `dequant` into `dt` where `dequantsTo`, else f32.
     pub fn dequantTo(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
-        if (self.hint4xl) return hint4xlRows(raw, n);
+        if (self.hint4xl) {
+            if (gpuDecodeOn() and dt == .bfloat16 and mlx.streamIsGpu(s) and n > 0) {
+                return hint4xlRowsGpuBf16(raw, n, s);
+            }
+            return hint4xlRows(raw, n);
+        }
         if (self.mode == .gguf) {
             // IQ4_NL blocks in the kernels' split row layout.
             const kernels = gguf_root.kernels;

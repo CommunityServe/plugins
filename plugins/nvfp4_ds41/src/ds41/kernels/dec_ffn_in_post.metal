@@ -1,3 +1,4 @@
+// @qs_write_inputs: ctr, parts, logits
 // dec_ffn_in, launch 2: from the expanded stream x1 and its collapse hv, the FFN's 24 hc mixes (split-K over D, a slice
 // a threadgroup), h2 = rms-norm(hv) (rounded as MLX's rms_norm) and the router's score of one expert for two simdgroups
 // (a half of its row each), RG rows a threadgroup. The last mix threadgroup to finish reduces the slices into the Sinkhorn

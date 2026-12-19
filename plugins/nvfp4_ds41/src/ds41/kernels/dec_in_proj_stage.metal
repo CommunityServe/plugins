@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_in_proj_stage: h = rms(collapse(x, cpre), w) of one row a threadgroup of D / 8 threads, rounded to bf16 where hc_stage rounds it.
 constexpr int HC = 4, NT = D / 8, NSG = NT / 32;
 const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;

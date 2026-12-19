@@ -116,6 +116,8 @@ pub const Config = struct {
     /// (`dsv41_exl3_bank`), else from the MLX pack's own shards (the `stream_experts` setting).
     dsv41_streamed: bool = false,
     dsv41_exl3_bank: bool = false,
+    /// True when the pack carries `model.safetensors.index.json` (sharded safetensors pack).
+    dsv41_sharded: bool = false,
     /// nvfp4_ds41: the pack stores `NVFP4_DS41_PF_INT8=5`'s HINT8-RF trunk over this many wide layers (config.json's
     /// `hint8_trunk`, src/hint8_marker.zig; set by the plugin's parse): level 5 by default (`pf_int8.levelOf`), its
     /// weights read from the pack (`pf_int8.trunkLoad`).
@@ -370,6 +372,7 @@ const gpa = std.heap.c_allocator;
 /// Parses config.json (and, for a load, `generation_config.json`) into `out`; `v41` selects the release.
 pub fn parseInto(dir: *const abi.PackDir, config_json: abi.Str, stub: bool, v41: bool, stream_pack: bool, out: *abi.Parsed, extend: ?*const fn (*Config, Json) ParseError!void) abi.Verdict {
     const exl3_bank = v41 and dir.has("experts.bin");
+    const sharded = v41 and dir.has("model.safetensors.index.json");
     const tree = std.json.parseFromSlice(std.json.Value, gpa, config_json.slice(), .{}) catch
         return abi.Verdict.refuse(.failed, "deepseek: config.json does not parse");
     defer tree.deinit();
@@ -379,6 +382,7 @@ pub fn parseInto(dir: *const abi.PackDir, config_json: abi.Str, stub: bool, v41:
     parseShared(cfg, j, v41) catch |e| return refuseFree(cfg, e);
     cfg.dsv41_streamed = exl3_bank or (v41 and stream_pack);
     cfg.dsv41_exl3_bank = exl3_bank;
+    cfg.dsv41_sharded = sharded;
     if (extend) |f| f(cfg, j) catch |e| return refuseFree(cfg, e);
     if (!stub) {
         var buf: [64 * 1024]u8 = undefined;

@@ -106,6 +106,7 @@ pub const Facts = struct {
     tp: bool = false,
     nax: bool = true,
     gpu: bool = true,
+    zero_mlx: bool = false,
 };
 
 /// Which linears run int8 and on what: the level's slots in layers `[0, layers)`; `layers` 0 (with `inert` naming
@@ -119,7 +120,7 @@ pub const Plan = struct {
     /// every layer where the config has no split.
     pub fn of(lv: u32, wide: usize, f: Facts) Plan {
         if (lv != 3 and lv != 4 and lv != HINT8_LEVEL) return .{};
-        const why: ?[]const u8 = if (f.pair) "single-Mac only (a two-Mac pair runs the exact path)" else if (f.tp) "a tensor split runs the exact path" else if (f.streamed) "streamed weights run the exact path" else if (!f.nax) "it needs NAX (the M5 matrix units)" else if (!f.gpu) "it needs a GPU stream" else null;
+        const why: ?[]const u8 = if (f.zero_mlx and lv != HINT8_LEVEL) "NVFP4_DS41_ZERO_MLX=1 does not support PF_INT8=3 or 4 (raw dit.w8a8); use NVFP4_DS41_PF_INT8=5 or 0" else if (f.pair) "single-Mac only (a two-Mac pair runs the exact path)" else if (f.tp) "a tensor split runs the exact path" else if (f.streamed) "streamed weights run the exact path" else if (!f.nax) "it needs NAX (the M5 matrix units)" else if (!f.gpu) "it needs a GPU stream" else null;
         return .{ .level = lv, .layers = if (why == null) wide else 0, .inert = why };
     }
 
@@ -198,7 +199,7 @@ fn shape(c: anytype, s: Slot) [2]u64 {
 /// The facts the bill can see: the config's streamed bank and the device. A pair or a tensor split is not in them.
 pub fn factsOf(c: anytype) Facts {
     const T = @TypeOf(c.*);
-    var f: Facts = .{ .nax = device.naxAvailable() };
+    var f: Facts = .{ .nax = device.naxAvailable(), .zero_mlx = @import("mlx_serve").zeroMlxEnabled() };
     if (comptime @hasField(T, "dsv41_streamed")) f.streamed = c.dsv41_streamed;
     if (comptime @hasField(T, "plugin")) if (c.plugin) |b| {
         f.streamed = f.streamed or b.parsed.caps.streamed_weights;
@@ -373,6 +374,7 @@ fn loadFacts(m: *const dsv41.Dsv41Model) Facts {
         .tp = m.tp != null,
         .nax = device.naxAvailable(),
         .gpu = mlx.streamIsGpu(m.s),
+        .zero_mlx = @import("mlx_serve").zeroMlxEnabled(),
     };
 }
 
@@ -395,6 +397,10 @@ fn serves(l: *const dsv41.Lin) bool {
 /// The kit's int8 weight of linear `l` (levels 3 and 4) from its exact bf16 values (null where it cannot run int8).
 /// The caller owns it.
 pub fn weightOf(sc: *dsv41.Scope, l: *const dsv41.Lin) !?w8a8.Weight {
+    if (@import("mlx_serve").zeroMlxEnabled()) {
+        log.err("[dsv41] NVFP4_DS41_PF_INT8=3/4 (raw dit.w8a8) is unsupported under NVFP4_DS41_ZERO_MLX=1; use NVFP4_DS41_PF_INT8=5 or 0\n", .{});
+        return error.Dsv41Int8UnsupportedZeroMlx;
+    }
     if (!serves(l)) return null;
     var wt = try w8a8.Weight.fromDense(try l.dense(sc, .bfloat16), sc.s);
     errdefer wt.deinit();
@@ -604,6 +610,28 @@ pub fn trunk(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Laye
     };
 }
 
+/// Slot `s` of layer `ly` applied directly to pre-quantized HINT8-RF codes `c` (`[L, K]` int8 + `[L]` f32) without
+/// materializing a bf16 input buffer. Null where the table does not hold a HINT8-RF weight or shape does not fit.
+pub fn trunkReady(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, s: Slot, c: Codes, name: []const u8) !?A {
+    if (m.trunk8.w.len == 0 or m.trunk8.held) return null;
+    const li = layerIndex(m, ly) orelse return null;
+    const w = m.trunk8.get(li, s) orelse return null;
+    const h = switch (w.*) {
+        .hint8 => |*hv| hv,
+        .kit => return null,
+    };
+    const qs = mlx.getShape(c.q);
+    if (qs.len != 2 or @as(usize, @intCast(qs[0])) < TRUNK_ROWS or qs[1] != h.k or mlx.getShape(c.s)[0] != qs[0]) return null;
+    const L: usize = @intCast(qs[0]);
+    const q = try planted(sc, c.q);
+    const sv = if (!trunk_plant) c.s else try sc.concat(&.{ try sc.slice(c.s, 0, 1, L), try sc.slice(c.s, 0, 0, 1) }, 0);
+    const y = try sc.keep(try tnx.gemmI8(q, sv, h.q, h.s, m.act, sc.s));
+    engagedOnce(name, L);
+    _ = ready_calls.fetchAdd(1, .monotonic);
+    _ = trunk_calls.fetchAdd(1, .monotonic);
+    return y;
+}
+
 /// HINT8-RF weight `w` applied to `x` `[L, K]` on TurboNAX's `gemmI8` over the codes `c` its producer wrote, where the
 /// call is wide (`wideCall`) and `c` is `x`'s shape; null elsewhere. The tests' entry.
 pub fn applyReady(sc: *dsv41.Scope, w: *const Hint8, x: A, c: Codes, out_dt: mlx.mlx_dtype, name: []const u8) !?A {
@@ -642,6 +670,10 @@ fn planted(sc: *dsv41.Scope, x: A) !A {
 /// Weight `w` applied to `x` `[L, K]` on w8a8's int8 GEMM where the call is wide (`wideCall`); null elsewhere. The
 /// tests' entry.
 pub fn apply(sc: *dsv41.Scope, lv: u32, w: *const w8a8.Weight, x: A, out_dt: mlx.mlx_dtype, name: []const u8) !?A {
+    if (@import("mlx_serve").zeroMlxEnabled()) {
+        log.err("[dsv41] NVFP4_DS41_PF_INT8={d} (raw dit.w8a8) is unsupported under NVFP4_DS41_ZERO_MLX=1; use NVFP4_DS41_PF_INT8=5 or 0\n", .{lv});
+        return error.Dsv41Int8UnsupportedZeroMlx;
+    }
     if (!wideCall(x, w.k)) return null;
     const L: usize = @intCast(mlx.getShape(x)[0]);
     var x8 = try w8a8.quantize(try planted(sc, x), sc.s);

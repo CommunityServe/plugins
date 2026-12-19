@@ -40,8 +40,18 @@ const HD = 512;
 pub const counter_words = 1024;
 
 /// The arrival counter, zeroed once (by the model, beside its kernels).
+/// Allocated via `mlx_zeros` (dedicated GPU `SlabPool` buffer, not `MedConstRing`) so in-place
+/// atomic increments during decode never cause GPU-wide `MedConstRing` barrier storms.
 pub fn newCounter() A {
-    return mlx.mlx_array_new_data(&std.mem.zeroes([counter_words]u32), &[_]c_int{counter_words}, 1, .uint32);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var arr = mlx.mlx_array_new();
+    if (mlx.mlx_zeros(&arr, &[_]c_int{counter_words}, 1, .uint32, s) != 0) {
+        _ = mlx.mlx_array_free(arr);
+        return mlx.mlx_array_new_data(&std.mem.zeroes([counter_words]u32), &[_]c_int{counter_words}, 1, .uint32);
+    }
+    _ = mlx.mlx_array_eval(arr);
+    return arr;
 }
 
 fn ci(v: usize) c_int {

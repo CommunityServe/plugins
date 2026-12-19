@@ -105,8 +105,16 @@ pub const Region = struct {
         var out = mlx.mlx_array_new();
         // The bank pool: the pool's array when its shape is the one asked (a reference, nothing allocated).
         const pooled = r.pooled.ctx != null and r.pooled_shape.ndim == shape.len and std.mem.eql(c_int, r.pooled_shape.shape[0..shape.len], shape) and r.pooled_shape.dtype == dtype;
-        const g = try hostGpu();
-        if (if (pooled) mlx.mlx_array_set(&out, r.pooled) != 0 else !g.alloc_uninit(g.ctx, @ptrCast(shape.ptr), shape.len, @intFromEnum(dtype), @ptrCast(&out)).isOk()) {
+        const kit = @import("mlx_serve");
+        const alloc_ok = if (pooled)
+            mlx.mlx_array_set(&out, r.pooled) == 0
+        else if (kit.zeroMlxEnabled())
+            kit.qsAllocUninit(&out, shape.ptr, shape.len, dtype) == 0
+        else blk_alloc: {
+            const g = try hostGpu();
+            break :blk_alloc g.alloc_uninit(g.ctx, @ptrCast(shape.ptr), shape.len, @intFromEnum(dtype), @ptrCast(&out)).isOk();
+        };
+        if (!alloc_ok) {
             _ = mlx.mlx_array_free(out);
             return error.ScratchAlloc;
         }
@@ -155,6 +163,14 @@ pub const Region = struct {
     pub fn publish(r: *Region, s: mlx.mlx_stream) !A {
         if (comptime !shimmed) return error.ScratchUnwritten;
         if (r.arr.ctx == null or r.carrier.ctx == null) return error.ScratchUnwritten;
+        if (@import("mlx_serve").zeroMlxEnabled()) {
+            // Quicksilver tracks custom-kernel in-place writes directly on `r.arr`, so retain and
+            // return `r.arr` with zero `HostGpu.event_metal` and zero compute-pass splits.
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_set(&out, r.arr));
+            return out;
+        }
         const gated = [2]A{ r.arr, r.carrier };
         var outs = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
         defer _ = mlx.mlx_array_free(outs[1]);

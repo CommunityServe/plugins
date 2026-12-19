@@ -12,6 +12,9 @@ const uint axis_size = AX;
 
 threadgroup float local_inv_mean[1];
 threadgroup float local_sums[SIMD_SIZE];
+#ifdef HINT8_RMS_RQ
+threadgroup T smem_out[AX];
+#endif
 
 float acc = 0;
 float thread_x[N_READS];
@@ -47,12 +50,20 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 device T* o = out + gid * size_t(axis_size) + lid * N_READS;
 if (lid * N_READS + N_READS <= axis_size) {
   for (int i = 0; i < N_READS; i++) {
-    o[i] = wr[i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+    const T v = wr[i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+    o[i] = v;
+#ifdef HINT8_RMS_RQ
+    smem_out[lid * N_READS + i] = v;
+#endif
   }
 } else {
   for (int i = 0; i < N_READS; i++) {
     if ((lid * N_READS + i) < axis_size) {
-      o[i] = wr[i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      const T v = wr[i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
+      o[i] = v;
+#ifdef HINT8_RMS_RQ
+      smem_out[lid * N_READS + i] = v;
+#endif
     }
   }
 }

@@ -12,6 +12,7 @@
 //! `textName`).
 
 pub const gather = @import("gather/gather.zig");
+pub const gather_i8 = @import("gather/gather_i8_mxfp4.zig");
 pub const narrow = @import("narrow/narrow.zig");
 pub const mlx_gemm = @import("mlx_gemm/mlx_gemm.zig");
 

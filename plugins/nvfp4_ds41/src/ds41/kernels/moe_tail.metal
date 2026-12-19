@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // A wide layer's FFN tail in one launch (`NVFP4_DS41_MOE_TAIL`): moe_combine.metal's unsort, k-sum and shared add
 // (f32 in pair order, rounded once to T), then glm5_next/kernels/expand.metal's hc expand of the new stream from it, so
 // the combined rows never go to memory. Four columns a thread.
