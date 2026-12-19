@@ -48,4 +48,4 @@ jobs:
         run: |
           cd plugins/qwen4_hint8
           ../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true -Dprecompile-metal=false
-          ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true
+          ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true -Dprecompile-metal=false

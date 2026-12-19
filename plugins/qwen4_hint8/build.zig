@@ -6,8 +6,11 @@
 //!
 //! Offline / Quicksilver options:
 //! - `-Dquicksilver=true`: build against the pinned Quicksilver package in `build.zig.zon`.
-//! - `--fork=<relative path> -Dquicksilver=true`: override the Quicksilver dependency with a local checkout
+//! - `--fork=<cwd-relative path> -Dquicksilver=true`: override the Quicksilver dependency with a local checkout
 //!   (zero network fetch; Zig resolves `--fork` against the current working directory, e.g. `realpath --relative-to="$PWD" <qs>`).
+//!   Note: Zig resolves `--fork` across the whole package graph even when `-Dquicksilver=false` or unset (so a stale or
+//!   absolute `--fork` fails non-Quicksilver builds too), and `--fork` matches by package fingerprint/hash in `build.zig.zon`
+//!   (a mismatched `.hash` fails with "matched no quicksilver packages").
 //! - `-Dprecompile-metal=<bool>`: optional override forwarded to Quicksilver only when set (otherwise uses Quicksilver's default).
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
 //!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
@@ -47,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const qs_opt = b.option(
         []const u8,
         "quicksilver",
-        "Enable Quicksilver backend (true|false; for a local checkout use --fork=<relative path> -Dquicksilver=true)",
+        "Enable Quicksilver backend (true|false; for a local checkout use --fork=<cwd-relative path> -Dquicksilver=true)",
     );
     const precompile_metal = b.option(
         bool,
@@ -55,10 +58,12 @@ pub fn build(b: *std.Build) void {
         "Override Quicksilver's AOT Metal shader precompilation (forwarded only when set)",
     );
     const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
+    const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding libmlx.dylib and libmlxc.dylib");
+    const gpu_filter_opt = b.option([]const u8, "gpu-filter", "Override gpu-test filter substring (default: gpu-q4h8:)");
     const has_quicksilver: bool = if (qs_opt) |raw| blk: {
         if (std.mem.eql(u8, raw, "true")) break :blk true;
         if (std.mem.eql(u8, raw, "false")) break :blk false;
-        std.log.err("invalid -Dquicksilver='{s}': use --fork=<relative path> -Dquicksilver=true", .{raw});
+        std.log.err("invalid -Dquicksilver='{s}': use --fork=<cwd-relative path> -Dquicksilver=true", .{raw});
         b.invalid_user_input = true;
         return;
     } else false;
@@ -151,7 +156,7 @@ pub fn build(b: *std.Build) void {
     mlx_free.dependOn(test_step);
     mlx_free.dependOn(&b.addRunArtifact(mlx_free_tests).step);
 
-    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod, qs_mod, qs_opts_mod);
+    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod, qs_mod, qs_opts_mod, mlx_lib, gpu_filter_opt);
 }
 
 const QuicksilverModules = struct {
@@ -253,10 +258,12 @@ fn addGpuTests(
     turbonax_mod: *std.Build.Module,
     qs_mod: *std.Build.Module,
     qs_opts_mod: *std.Build.Module,
+    mlx_lib_opt: ?[]const u8,
+    gpu_filter_opt: ?[]const u8,
 ) void {
     const run_step = b.step("gpu-test", "Run HINT8 GPU tests against server MLX: -Dmlx-lib=<dir>");
     const build_step = b.step("gpu-test-build", "Compile HINT8 GPU tests: -Dmlx-lib=<dir>");
-    const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding libmlx.dylib and libmlxc.dylib") orelse {
+    const mlx_lib = mlx_lib_opt orelse {
         const fail = b.addFail("gpu-test needs -Dmlx-lib=<directory holding libmlx.dylib and libmlxc.dylib>");
         run_step.dependOn(&fail.step);
         build_step.dependOn(&fail.step);
@@ -282,7 +289,6 @@ fn addGpuTests(
     if (mod.resolved_target.?.result.os.tag == .macos) {
         for ([_][]const u8{ "CoreFoundation", "IOKit" }) |f| mod.linkFramework(f, .{});
     }
-    const gpu_filter_opt = b.option([]const u8, "gpu-filter", "Override gpu-test filter substring (default: gpu-q4h8:)");
     const active_filters: []const []const u8 = if (gpu_filter_opt) |f| blk: {
         const s = b.allocator.alloc([]const u8, 1) catch @panic("oom");
         s[0] = f;
