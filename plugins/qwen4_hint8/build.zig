@@ -258,6 +258,17 @@ fn buildQuicksilverModules(
         .target = target,
         .optimize = optimize,
     });
+    const qsyaml_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/qsyaml/src/qsyaml.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const devmatch_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickdevice/src/devmatch.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "qsyaml", .module = qsyaml_mod }},
+    });
     const qs_metal_c_tc = b.addTranslateC(.{
         .root_source_file = qs_root.path(b, "src/c/qs_metal.h"),
         .target = target,
@@ -274,10 +285,12 @@ fn buildQuicksilverModules(
             .{ .name = "quickformats", .module = qf_mod },
             .{ .name = "cabi_error", .module = cabi_error_mod },
             .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "devmatch", .module = devmatch_mod },
             .{ .name = "qs_metal_c", .module = qs_metal_c_tc.createModule() },
         },
     });
     qs_mod.addIncludePath(qs_root.path(b, "src/c"));
+    qs_mod.addIncludePath(qs_root.path(b, "packages/quickdevice/src/c"));
     if (target.result.os.tag == .macos) {
         qs_mod.addCSourceFile(.{
             .file = qs_root.path(b, "src/c/qs_metal.m"),
