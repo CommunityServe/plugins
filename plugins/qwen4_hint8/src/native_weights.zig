@@ -26,18 +26,43 @@ const Source = kit.abi.quant.Source;
 const Str = kit.abi.quant.Str;
 const AbiArray = kit.abi.quant.Array;
 
-/// Adapter bridging `ShardedSafetensors.makeAllShardsResident`'s optional queue pointer callback
-/// to Metal's non-optional `makeBufferResident(*anyopaque, *anyopaque)`.
-fn makeResidentCb(queue_raw: ?*anyopaque, buf_raw: *anyopaque) void {
-    if (queue_raw) |q| {
-        qs.backend.metal.makeBufferResident(q, buf_raw);
+/// Adapters bridging `ShardedSafetensors` / `AlignedWeightArena` / `WrapCache` residency
+/// callbacks to `qs.Context` (routing through `ctx.queue`'s vtable).
+fn makeResidentCb(ctx_raw: ?*anyopaque, buf_raw: *anyopaque) void {
+    if (ctx_raw) |p| {
+        const ctx: *qs.Context = @ptrCast(@alignCast(p));
+        ctx.makeBufferResident(buf_raw);
     }
 }
 
-fn evictResidentCb(queue_raw: ?*anyopaque, buf_raw: *anyopaque) void {
-    if (queue_raw) |q| {
-        qs.backend.metal.evictBufferResident(q, buf_raw);
+fn evictResidentCb(ctx_raw: ?*anyopaque, buf_raw: *anyopaque) void {
+    if (ctx_raw) |p| {
+        const ctx: *qs.Context = @ptrCast(@alignCast(p));
+        ctx.evictBufferResident(buf_raw);
     }
+}
+
+fn evictWrapCb(ctx_raw: *anyopaque, buf_raw: *anyopaque) void {
+    const ctx: *qs.Context = @ptrCast(@alignCast(ctx_raw));
+    ctx.evictBufferResident(buf_raw);
+}
+
+fn copyAlignedMeta(
+    arena: *qs.AlignedWeightArena,
+    ctx: *qs.Context,
+    src_bytes: []const u8,
+    meta: qs.weights.TensorMeta,
+    resident_fn: ?*const fn (?*anyopaque, *anyopaque) void,
+) !qs.Tensor {
+    const dt = meta.dtype orelse return error.UnsupportedDType;
+    return arena.copyAligned(
+        ctx.dev,
+        src_bytes,
+        meta.shape[0..meta.ndim],
+        dt,
+        @ptrCast(ctx),
+        resident_fn,
+    );
 }
 
 /// Wrap a zero-copy borrowed `qs.Tensor` (backed by a shard `MTLBuffer` owned by `ctx.wraps`)
@@ -52,16 +77,16 @@ fn wrapBorrowedTensor(t: qs.Tensor) qs.Error!qs_mlx.mlx_array {
 /// Evict every shard's wrapped `MTLBuffer` pages from Metal's `MTLResidencySet` and `ctx.wraps`,
 /// committing residency ONCE after all shards are evicted (always strictly before `munmap`).
 fn evictShardsFromContext(ctx: *qs.Context, shards: *const qs.ShardedSafetensors) void {
-    const is_metal = ctx.dev.info.backend == .metal;
+    const has_residency = ctx.queue.supportsResidency();
     var evicted_any = false;
     for (shards.shards) |*sf| {
         if (sf.data.len == 0) continue;
-        if (is_metal) {
+        if (has_residency) {
             ctx.wraps.invalidateRangeWithCallback(
                 @ptrCast(sf.data.ptr),
                 sf.data.len,
-                ctx.queue.raw,
-                qs.backend.metal.evictBufferResident,
+                @ptrCast(ctx),
+                evictWrapCb,
             );
         } else {
             ctx.wraps.invalidateRange(@ptrCast(sf.data.ptr), sf.data.len);
@@ -118,7 +143,7 @@ pub const NativeWeightSource = struct {
         errdefer shards.deinit();
 
         const ctx = try qs_mlx.getContext();
-        const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.dev.info.backend == .metal)
+        const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
             &makeResidentCb
         else
             null;
@@ -130,7 +155,7 @@ pub const NativeWeightSource = struct {
             evictShardsFromContext(ctx, &shards);
         };
         registered_any = true;
-        const chunks = try shards.makeAllShardsResident(ctx.dev, &ctx.wraps, ctx.queue.raw, resident_fn);
+        const chunks = try shards.makeAllShardsResident(ctx.dev, &ctx.wraps, @ptrCast(ctx), resident_fn);
         ctx.commitResidency();
 
         const self = try allocator.create(NativeWeightSource);
@@ -186,11 +211,11 @@ pub const NativeWeightSource = struct {
         // 2. Evict shard buffers and aligned-weight slabs from Metal's `MTLResidencySet` + `ctx.wraps`
         //    and commit ONCE, strictly BEFORE releasing slab buffers or unmapping the backing pages.
         if (self.ctx) |ctx| {
-            const evict_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.dev.info.backend == .metal)
+            const evict_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
                 &evictResidentCb
             else
                 null;
-            const evicted_slabs = self.aligned_arena.evictFromResidency(ctx.queue.raw, evict_fn);
+            const evicted_slabs = self.aligned_arena.evictFromResidency(@ptrCast(ctx), evict_fn);
             evictShardsFromContext(ctx, &self.shards);
             if (evicted_slabs) ctx.commitResidency();
             self.aligned_arena.deinit();
@@ -253,17 +278,16 @@ pub const NativeWeightSource = struct {
             raw_tensor.host_ptr != null and
             qs.AlignedWeightArena.needsAlignment(raw_tensor.byte_offset, nbytes, self.align_max_bytes))
         {
-            const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.dev.info.backend == .metal)
+            const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
                 &makeResidentCb
             else
                 null;
             const src_bytes: []const u8 = @as([*]const u8, @ptrCast(raw_tensor.host_ptr.?))[0..nbytes];
-            if (self.aligned_arena.copyAligned(
-                ctx.dev,
+            if (copyAlignedMeta(
+                &self.aligned_arena,
+                ctx,
                 src_bytes,
-                meta.shape[0..meta.ndim],
-                meta.dtype,
-                ctx.queue.raw,
+                meta,
                 resident_fn,
             )) |aligned_t| {
                 tensor = aligned_t;

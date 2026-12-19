@@ -460,6 +460,7 @@ const NativeSingleFileWeights = if (has_quicksilver) struct {
         var it = sf.entries.iterator();
         while (it.next()) |ent| {
             const tm = ent.value_ptr.*;
+            const dt = tm.dtype orelse return error.UnsupportedDType;
             const raw_bytes = sf.getBytes(tm.name) orelse return error.InvalidSafetensors;
             var sh: [8]c_int = @splat(0);
             for (0..tm.ndim) |i| sh[i] = @intCast(tm.shape[i]);
@@ -467,7 +468,7 @@ const NativeSingleFileWeights = if (has_quicksilver) struct {
                 if (raw_bytes.len > 0) @ptrCast(raw_bytes.ptr) else null,
                 &sh,
                 @intCast(tm.ndim),
-                qs.mlx.fromQsDType(tm.dtype),
+                qs.mlx.fromQsDType(dt),
             );
             if (q_arr.ctx == null) return error.OutOfMemory;
             errdefer _ = qs.mlx.mlx_array_free(q_arr);

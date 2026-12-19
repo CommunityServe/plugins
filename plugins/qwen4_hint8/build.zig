@@ -226,11 +226,56 @@ fn buildQuicksilverModules(
         return .{ .qs_mod = stub_mod, .bridge_mod = bridge };
     };
     const qs_root: std.Build.LazyPath = .{ .cwd_relative = qp };
+    // Mirrors `quicksilver/build.zig:createModule` (Zig does not allow importing an external
+    // `build.zig` from a runtime `-Dquicksilver=<path>` option). Keep in sync with
+    // `CORE_SHARED_SPECS` + `attachMetalHeader(..., false)`.
+    const fsopen_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/fsopen/src/fsopen.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qsenv_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/qsenv/src/qsenv.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const qf_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickformats/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "fsopen", .module = fsopen_mod }},
+    });
+    const cabi_error_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "packages/quickdevice/src/cabi_error.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const op_contract_mod = b.createModule(.{
+        .root_source_file = qs_root.path(b, "src/op_contract/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const qs_metal_c_tc = b.addTranslateC(.{
+        .root_source_file = qs_root.path(b, "src/c/qs_metal.h"),
+        .target = target,
+        .optimize = optimize,
+    });
     const qs_mod = b.createModule(.{
         .root_source_file = qs_root.path(b, "src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{
+            .{ .name = "fsopen", .module = fsopen_mod },
+            .{ .name = "qsenv", .module = qsenv_mod },
+            .{ .name = "quickformats", .module = qf_mod },
+            .{ .name = "cabi_error", .module = cabi_error_mod },
+            .{ .name = "op_contract", .module = op_contract_mod },
+            .{ .name = "qs_metal_c", .module = qs_metal_c_tc.createModule() },
+        },
     });
     qs_mod.addIncludePath(qs_root.path(b, "src/c"));
     if (target.result.os.tag == .macos) {
