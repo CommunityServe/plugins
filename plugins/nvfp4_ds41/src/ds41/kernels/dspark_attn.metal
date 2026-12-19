@@ -95,8 +95,16 @@ if (RD > 0 && d0 >= HEAD) {
   }
 }
 
+#if defined(DSPARK_ATTN_BF16)
+device metal::vec<bfloat16_t, 4>* op4 = (device metal::vec<bfloat16_t, 4>*)(out + (size_t(r) * H + h) * D + d0);
+op4[0] = metal::vec<bfloat16_t, 4>(bfloat16_t(acc[0]), bfloat16_t(acc[1]), bfloat16_t(acc[2]), bfloat16_t(acc[3]));
+op4[1] = metal::vec<bfloat16_t, 4>(bfloat16_t(acc[4]), bfloat16_t(acc[5]), bfloat16_t(acc[6]), bfloat16_t(acc[7]));
+op4[2] = metal::vec<bfloat16_t, 4>(bfloat16_t(acc[8]), bfloat16_t(acc[9]), bfloat16_t(acc[10]), bfloat16_t(acc[11]));
+op4[3] = metal::vec<bfloat16_t, 4>(bfloat16_t(acc[12]), bfloat16_t(acc[13]), bfloat16_t(acc[14]), bfloat16_t(acc[15]));
+#else
 device float4* op4 = (device float4*)(out + (size_t(r) * H + h) * D + d0);
 op4[0] = float4(acc[0], acc[1], acc[2], acc[3]);
 op4[1] = float4(acc[4], acc[5], acc[6], acc[7]);
 op4[2] = float4(acc[8], acc[9], acc[10], acc[11]);
 op4[3] = float4(acc[12], acc[13], acc[14], acc[15]);
+#endif

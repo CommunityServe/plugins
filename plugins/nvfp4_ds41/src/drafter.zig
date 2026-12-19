@@ -516,7 +516,7 @@ fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut
         if (f.draft_ids.len > 0) {
             drafts[k] = copied(t1, f.draft_ids.slice()) catch |err| return failed(err);
             kinds[k] = .copy;
-        } else if (f.accept_cap > 0 and count < max_group and l.policy.drafting.shouldDraft()) {
+        } else if (f.accept_cap > 0 and (dsv41.batchZeroMlxOn() or count < max_group) and l.policy.drafting.shouldDraft()) {
             drafts[k] = alone(t1) catch |err| return failed(err);
             kinds[k] = .staged;
             staged[n_stage] = k;
@@ -628,6 +628,17 @@ fn finishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs
     var states: [max_group]*dsv41.State = undefined;
     var gens: [max_group]u64 = undefined;
     if (!runner.slotStates(mp, g.slots[0..g.n], states[0..g.n], gens[0..g.n])) return refuse("a group slot's state is gone");
+    if (g.drafted and dsv41.batchZeroMlxOn() and g.n >= 2) {
+        var keeps: [max_group]usize = undefined;
+        for (accepted[0..g.n], keeps[0..g.n]) |a, *kn| kn.* = a + 1;
+        dsv41.finishVerifyGroup(mdl, gpa, states[0..g.n], keeps[0..g.n]) catch |err| return failed(err);
+        for (states[0..g.n], accepted[0..g.n], outs[0..g.n], g.slots[0..g.n], g.lanes[0..g.n]) |st, a, *o, slot, gl| {
+            o.round.position = st.n;
+            o.round.accepted = a;
+            if (lanes.getPtr(keyOf(mp, slot))) |l| learned(l, gl.kind, gl.conf[0..gl.drafted], gl.verified, a, a + 1, null);
+        }
+        return .ok;
+    }
     for (states[0..g.n], accepted[0..g.n], outs[0..g.n], g.slots[0..g.n], g.lanes[0..g.n]) |st, a, *o, slot, gl| {
         if (g.drafted) dsv41.finishVerify(mdl, gpa, st, a + 1) catch |err| return failed(err);
         o.round.position = st.n;
