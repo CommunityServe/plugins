@@ -19,11 +19,6 @@ const qs = if (has_quicksilver) @import("quicksilver") else struct {};
 /// `munmap` strictly follows every GPU buffer release.
 pub const MappedShard = if (has_quicksilver) struct {
     sf: qs.SafetensorsFile,
-    /// Whole-shard Metal `MTLBuffer` (1 buffer per shard instead of O(N_tensors) buffers).
-    shared_mtl_buf: ?*anyopaque = null,
-    shared_base: usize = 0,
-    shared_wrap_failed: bool = false,
-    shared_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     refcount: std.atomic.Value(u32) = .init(1),
 
     pub fn open(path: []const u8) !*MappedShard {
@@ -32,36 +27,9 @@ pub const MappedShard = if (has_quicksilver) struct {
         const self = try std.heap.c_allocator.create(MappedShard);
         self.* = .{
             .sf = sf,
-            .shared_mtl_buf = null,
-            .shared_base = 0,
-            .shared_wrap_failed = false,
-            .shared_mu = std.c.PTHREAD_MUTEX_INITIALIZER,
             .refcount = .init(1),
         };
         return self;
-    }
-
-    const SharedBufView = struct {
-        raw: *anyopaque,
-        base: usize,
-    };
-
-    fn ensureSharedBuf(self: *MappedShard) ?SharedBufView {
-        _ = std.c.pthread_mutex_lock(&self.shared_mu);
-        defer _ = std.c.pthread_mutex_unlock(&self.shared_mu);
-        if (self.shared_mtl_buf) |raw| return .{ .raw = raw, .base = self.shared_base };
-        if (self.shared_wrap_failed or self.sf.data.len == 0) return null;
-        const bounds = qs.ext.WrapCache.computePageBoundsChecked(@intFromPtr(self.sf.data.ptr), self.sf.data.len) catch {
-            self.shared_wrap_failed = true;
-            return null;
-        };
-        if (qs.mlx.qsWrapHostBuffer(@ptrFromInt(bounds.base), bounds.len)) |raw| {
-            self.shared_base = bounds.base;
-            self.shared_mtl_buf = raw;
-            return .{ .raw = raw, .base = bounds.base };
-        }
-        self.shared_wrap_failed = true;
-        return null;
     }
 
     pub fn retain(self: *MappedShard) void {
@@ -70,8 +38,6 @@ pub const MappedShard = if (has_quicksilver) struct {
 
     pub fn release(self: *MappedShard) void {
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
-            if (self.shared_mtl_buf) |raw| qs.mlx.qsReleaseHostBuffer(raw);
-            _ = std.c.pthread_mutex_destroy(&self.shared_mu);
             self.sf.deinit(null);
             std.heap.c_allocator.destroy(self);
         }
@@ -85,9 +51,9 @@ pub const MappedShard = if (has_quicksilver) struct {
 
     /// Wrap tensor `tm` into a Quicksilver `qs.mlx.mlx_array`.
     ///
-    /// Large aligned tensors view directly into `self.shared_mtl_buf` at their exact byte offset
-    /// (O(1) Metal buffers per shard = 49 total instead of 96,170). Tiny/unaligned tensors are
-    /// copied into Quicksilver's 256B-aligned GPU pool so vector loads never hit alignment faults.
+    /// Large aligned tensors view directly into the mmap'd shard via `qsArrayFromHostMmap`
+    /// (zero-copy Metal buffer wrapping). Tiny/unaligned tensors are copied into Quicksilver's
+    /// 256B-aligned GPU pool so vector loads never hit alignment faults.
     pub fn wrapTensor(self: *MappedShard, tm: qs.weights.TensorMeta, allow_host_mmap: bool) !qs.mlx.mlx_array {
         const raw_bytes = self.sf.getBytes(tm.name) orelse return error.InvalidSafetensors;
         var sh: [8]c_int = @splat(0);

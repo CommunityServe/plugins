@@ -243,9 +243,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
             out.* = Verdict.refuse(.unsupported, "deepseek_v41: its kernels run on Metal only");
             return null;
         }
-        // Match Stock MLX's 8 GiB buffer-pool cap (`[mem] MLX buffer-pool cap 8192 MB`) cleanly.
-        var prev_cache: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&prev_cache, 8 * 1024 * 1024 * 1024);
+        // Match Stock MLX's buffer-pool cap (8 GiB on >=128 GiB Macs, or `MLX_SERVE_CACHE_LIMIT` in bytes).
+        kit.mlx_state.applyMlxCacheLimit();
         break :blk mlx.mlx_default_gpu_stream_new();
     } else gpuOf(.{ .ctx = ctx.stream.ctx }) orelse {
         out.* = Verdict.refuse(.unsupported, "deepseek_v41: its kernels run on Metal only");

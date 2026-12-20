@@ -26,8 +26,7 @@ var g_logged: std.atomic.Value(bool) = .init(false);
 var g_b4_logged: std.atomic.Value(bool) = .init(false);
 
 pub fn on() bool {
-    const p = std.c.getenv("NVFP4_DS41_DSPARK_ATTN") orelse return true;
-    return !(p[0] == '0' and p[1] == 0);
+    return dsv41.envZeroMlxDefault("NVFP4_DS41_DSPARK_ATTN", true);
 }
 
 /// `NVFP4_DS41_BATCH_DSPARK_B4`: default ON under `batchZeroMlxOn()` (killable via `=0`); direct-ring 4-lane
@@ -101,6 +100,7 @@ pub fn runF32(
     if (kvsh.len != 2 or kvsh[0] != ci(B) or kvsh[1] != 512) return null;
     if (w_len > 0 and (dsh.len != 2 or @as(usize, @intCast(dsh[0])) < w_len or dsh[1] != 512)) return null;
     const has_slots = slots_opt != null and w_len > 0;
+    if (has_slots and mlx.mlx_array_size(slots_opt.?) < w_len) return null;
     const pos_raw = if (mlx.mlx_array_dtype(pos) == .int32) pos else try sc.astype(pos, .int32);
     const pos_i32 = if (mlx.getShape(pos_raw).len == 0) try sc.reshape(pos_raw, &.{1}) else pos_raw;
     const slots = if (has_slots) try sc.astype(slots_opt.?, .int32) else pos_i32;

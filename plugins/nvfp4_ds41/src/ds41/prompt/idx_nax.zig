@@ -48,11 +48,12 @@ pub fn ranges(rows: usize, nb: usize) usize {
 }
 
 const State = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     k: ?mlx.mlx_fast_metal_kernel = null,
     k_i8_q: ?mlx.mlx_fast_metal_kernel = null,
     k_i8: ?mlx.mlx_fast_metal_kernel = null,
-    logged: bool = false,
-    i8_logged: bool = false,
+    logged: std.atomic.Value(bool) = .init(false),
+    i8_logged: std.atomic.Value(bool) = .init(false),
 };
 pub var plugin_state: State = .{};
 inline fn ps() *State {
@@ -77,6 +78,8 @@ pub fn i8On() bool {
 }
 
 pub fn kernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
     if (ps().k) |k| return k;
     const k = try dsv41.buildKernel("dsv41_pf_idx_score", &ins, &.{"scores"}, source, header);
     ps().k = k;
@@ -84,6 +87,8 @@ pub fn kernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn i8QuantKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
     if (ps().k_i8_q) |k| return k;
     const k = try dsv41.buildKernel("dsv41_idx_quant_i8", &.{"x"}, &.{ "xq", "xs" }, i8_source, i8_quant_header);
     ps().k_i8_q = k;
@@ -91,6 +96,8 @@ fn i8QuantKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn i8ScoreKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
     if (ps().k_i8) |k| return k;
     const k = try dsv41.buildKernel("dsv41_pf_idx_score_i8", &i8_ins, &.{"scores"}, i8_source, header);
     ps().k_i8 = k;
@@ -194,15 +201,13 @@ pub fn scoresWithPreQuant(sc: *dsv41.Scope, q: A, keys: A, pre_q: ?[2]A, pre_k: 
     if (mlx.getShape(keys).len != 2 or dim(keys, 1) != channels or dim(keys, 0) == 0 or mlx.mlx_array_dtype(keys) != .bfloat16) return null;
     if (mlx.getShape(weights).len != 2 or dim(weights, 0) != dim(q, 0) or dim(weights, 1) != heads or mlx.mlx_array_dtype(weights) != .bfloat16) return null;
     if (i8On()) {
-        if (!ps().i8_logged) {
-            ps().i8_logged = true;
+        if (!ps().i8_logged.swap(true, .monotonic)) {
             log.info("[dsv41] NVFP4_DS41_PF_IDX_I8=1 engaged (16x32x32 INT8 NAX indexer, rows {d}, keys {d}, ranges {d}, cached_q={}, cached_k={})\n", .{ dim(q, 0), dim(keys, 0), ranges(dim(q, 0), dim(keys, 0)), pre_q != null, pre_k != null });
         }
         const q_bf = if (pre_q != null) q else try sc.astype(q, .bfloat16);
         return try launchI8(sc, q_bf, keys, pre_q, pre_k, weights, wscale, p0, ratio);
     }
-    if (!ps().logged) {
-        ps().logged = true;
+    if (!ps().logged.swap(true, .monotonic)) {
         log.info(lev.line(.PF_IDX_NAX) ++ " (rows {d}, keys {d}, ranges {d})\n", .{ dim(q, 0), dim(keys, 0), ranges(dim(q, 0), dim(keys, 0)) });
     }
     const in = try inputs(sc, q, keys, weights, wscale, p0, ratio);

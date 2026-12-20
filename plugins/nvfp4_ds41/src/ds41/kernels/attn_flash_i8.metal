@@ -168,6 +168,10 @@ auto qa = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>(
 auto kb = qk_op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
 auto sc0 = qk_op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(qa)>, metal::remove_addrspace_t<decltype(kb)>, int>();
+#if FA_I8_BK256 && FA_I8_SPLIT_ROPE
+#error "FA_I8_BK256 and FA_I8_SPLIT_ROPE cannot both be enabled"
+#endif
+
 #if FA_I8_BK256
 auto sc0_b = qk_op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(qa)>, metal::remove_addrspace_t<decltype(kb)>, int>();

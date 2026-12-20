@@ -33,8 +33,13 @@ pub fn zeroMlxEnabled() bool {
     if (comptime !has_quicksilver) return false;
     const cached = g_zero_mlx_flag.load(.monotonic);
     if (cached != 0) return cached == 2;
-    const on = parseEnvBool(std.c.getenv("NVFP4_DS41_ZERO_MLX")) or
-        parseEnvBool(std.c.getenv("DS41_ZERO_MLX"));
+    const on = blk: {
+        if (std.c.getenv("NVFP4_DS41_ZERO_MLX")) |raw_v| {
+            const sp = std.mem.trim(u8, std.mem.span(raw_v), " \t\r\n");
+            if (sp.len > 0) break :blk parseEnvBool(raw_v);
+        }
+        break :blk parseEnvBool(std.c.getenv("DS41_ZERO_MLX"));
+    };
     g_zero_mlx_flag.store(if (on) 2 else 1, .monotonic);
     return on;
 }
@@ -674,8 +679,9 @@ pub const mlx_state = struct {
 
     pub fn applyMlxCacheLimit() void {
         if (zeroMlxEnabled()) {
-            const cap = raw_st.mlxCacheLimitFromEnv(null, raw.system.getTotalMemBytes());
-            if (cap == 0) return;
+            const raw_env: ?[]const u8 = if (std.c.getenv("MLX_SERVE_CACHE_LIMIT")) |p| std.mem.span(p) else null;
+            const cap = raw_st.mlxCacheLimitFromEnv(raw_env, raw.system.getTotalMemBytes());
+            if (cap == 0 and raw_env == null) return;
             var prev: usize = 0;
             _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
             return;
@@ -1419,24 +1425,24 @@ pub const weights = struct {
 
         fn foldCarrier(arena: std.mem.Allocator, car: *Carriers, e: HeaderEntry, shard_name: []const u8, owners: *const Owners) void {
             const k = e.key;
-            const gce = car.getOrPut(arena, k) catch return;
-            if (!gce.found_existing) {
-                gce.key_ptr.* = arena.dupe(u8, k) catch return;
-                gce.value_ptr.* = arena.dupe(u8, shard_name) catch return;
+            if (car.getPtr(k)) |vp| {
+                if (vp.* == null) return;
+                const prior = vp.*.?;
+                if (std.mem.eql(u8, prior, shard_name)) return;
+                if (owners.get(k)) |own| {
+                    vp.* = if (std.mem.eql(u8, own, shard_name) or std.mem.eql(u8, prior, own)) own else null;
+                    return;
+                }
+                if (e.is_packed) {
+                    vp.* = arena.dupe(u8, shard_name) catch return;
+                    return;
+                }
+                vp.* = prior;
                 return;
             }
-            if (gce.value_ptr.* == null) return;
-            const prior = gce.value_ptr.*.?;
-            if (std.mem.eql(u8, prior, shard_name)) return;
-            if (owners.get(k)) |own| {
-                gce.value_ptr.* = if (std.mem.eql(u8, own, shard_name) or std.mem.eql(u8, prior, own)) own else null;
-                return;
-            }
-            if (e.is_packed) {
-                gce.value_ptr.* = arena.dupe(u8, shard_name) catch return;
-                return;
-            }
-            gce.value_ptr.* = prior;
+            const dup_k = arena.dupe(u8, k) catch return;
+            const dup_shard = arena.dupe(u8, shard_name) catch return;
+            car.put(arena, dup_k, dup_shard) catch return;
         }
 
         pub fn viewByteAffineWeights(w: *Weights, s: mlx.mlx_stream) !void {
@@ -1629,8 +1635,8 @@ pub const weights = struct {
             try mlx.check(mlx.mlx_array_eval(d));
             try owned.append(allocator, d);
             w.* = d;
-            sc.* = mlx.mlx_array_new();
-            bi.* = mlx.mlx_array_new();
+            sc.* = .{ .ctx = null };
+            bi.* = .{ .ctx = null };
         }
     };
 };
@@ -3608,7 +3614,7 @@ pub const mlx = struct {
                 }
             }
         }
-        return base.mlx_slice_update(res, src, update, start, start_num, stop, stop_num, strides, strides_num, s);
+        return mlx_slice_update(res, src, update, start, start_num, stop, stop_num, strides, strides_num, s);
     }
     /// Unconditional in-place slice update for append-only buffers whose written range `[start..stop)`
     /// is strictly disjoint from any live prefix views (e.g. `Rows.append`).
@@ -3620,13 +3626,13 @@ pub const mlx = struct {
                 }
             }
         }
-        var up = base.mlx_array_new();
-        const rc = base.mlx_slice_update(&up, dst.*, update, start, start_num, stop, stop_num, strides, strides_num, s);
+        var up = mlx_array_new();
+        const rc = mlx_slice_update(&up, dst.*, update, start, start_num, stop, stop_num, strides, strides_num, s);
         if (rc != 0) {
-            _ = base.mlx_array_free(up);
+            _ = mlx_array_free(up);
             return rc;
         }
-        _ = base.mlx_array_free(dst.*);
+        _ = mlx_array_free(dst.*);
         dst.* = up;
         return 0;
     }
@@ -4159,12 +4165,14 @@ pub const mlx = struct {
     }
     pub fn mlx_load_safetensors(res_0: *base.mlx_map_string_to_array, res_1: *base.mlx_map_string_to_string, file: [*:0]const u8, s: base.mlx_stream) c_int {
         if (zeroMlxEnabled()) return -1;
-        return base.mlx_load_safetensors(res_0, res_1, file, s);
+        const load_fn = base.mlx_load_safetensors;
+        return load_fn(res_0, res_1, file, s);
     }
 
     pub fn mlx_load_safetensors_reader(res_0: *base.mlx_map_string_to_array, res_1: *base.mlx_map_string_to_string, in_stream: base.mlx_io_reader, s: base.mlx_stream) c_int {
         if (zeroMlxEnabled()) return -1;
-        return base.mlx_load_safetensors_reader(res_0, res_1, in_stream, s);
+        const load_fn = base.mlx_load_safetensors_reader;
+        return load_fn(res_0, res_1, in_stream, s);
     }
 
     const WIRED_SLACK_BYTES: usize = 64 << 20;
@@ -4335,6 +4343,7 @@ pub const mlx = struct {
         if (comptime has_quicksilver and @hasDecl(qs.mlx, "takeErrorIf")) {
             if (zeroMlxEnabled()) return qs.mlx.takeErrorIf(needle);
         }
+        if (zeroMlxEnabled()) return false;
         return base.takeErrorIf(needle);
     }
     pub const weightLoadOnGpu = base.weightLoadOnGpu;

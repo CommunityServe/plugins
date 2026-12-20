@@ -8541,9 +8541,18 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     if (!fused and !v2) pa = (try attnHcWide(&sc, m, x, pres, ly, null)).pa;
     if (pp.on()) pp.mark(.hc_attn, &.{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb });
     const pos = try sc.i(ci(sp.p0));
+    // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
+    // (`woaRun`); a run of one span is the span-by-span path.
+    const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
+    // Pre-check whether `batch_spans` will take the wave-batched Flash-I8 path BEFORE `qkvProj` so `fuse_q_rope`
+    // never skips `ropeTailOnly` on a path that falls back to non-batched spans (where `pj.qt` is required).
+    const batch_spans_elig = run == 1 and m.tp == null and m.trace == null and !core_plant and mlx.streamIsGpu(sc.s) and
+        m.act == .bfloat16 and mlx.mlx_array_dtype(st.layers[li].win.buf) == .bfloat16 and
+        m.cfg.dsv4_o_groups > 0 and m.cfg.num_attention_heads % m.cfg.dsv4_o_groups == 0 and
+        gatherShape(m.cfg.sliding_window, m.cfg.num_attention_heads, m.cfg.head_dim, if (ly.ratio > 0) m.cfg.dsv4_index_topk else 0);
     // The heads unroped and their roped tail apart, where the gather reads them (a trace keeps the whole roped heads it
     // records). Under NVFP4_DS41_FLASH_I8_ROPE=1, skip `ropeTailOnly` and fuse RoPE into `quantAttnD512Rope` (-5.74 GB)!
-    const fuse_q_rope = fa.i8RopeOn() and m.trace == null and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim == 512 and m.act == .bfloat16 and
+    const fuse_q_rope = batch_spans_elig and fa.i8RopeOn() and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim == 512 and
         (if (m.attn_gather) |ag| ag.flash_i8_mode != 0 and ag.flash_i8_quant != null else false);
     const q_tail = m.attn_gather != null and m.trace == null and m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
     pfint8.offer(.q_kv, pa.h, pa_q8);
@@ -8565,9 +8574,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
     var woa_dense = none;
-    // woa_rows.zig: an EXL3 `wo_a` over runs of `woa.spansPer` spans' grouped heads, one grouped linear a run
-    // (`woaRun`); a run of one span is the span-by-span path.
-    const run: usize = if (ly.wo_a.ext != null) @min(n_spans, woa.spansPer(sp.span)) else 1;
     // The span-by-span `wo_a` hands its rows' groups as views, joined once below (`attnOutAGroups`).
     const woa_join = run == 1 and m.tp == null and lev.onUnlessZero(.WOA_JOIN);
     if (woa_join and !woa_join_logged.swap(true, .monotonic)) log.info(lev.line(.WOA_JOIN) ++ " (layer {d}, spans {d})\n", .{ li, n_spans });
@@ -8628,21 +8634,27 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const batch_spans = run == 1 and m.tp == null and !heads_b and m.trace == null and
         mlx.mlx_array_dtype(pj.kv) == mlx.mlx_array_dtype(st.layers[li].win.buf);
     const woa_wave_h8: ?[]const pfint8.Hint8 = if (batch_spans and !m.trunk8.held and li < m.woa_h8.len) m.woa_h8[li] else null;
-    const woa_join_rq = hepi.woaJoinRqOn() and woa_wave_h8 != null and
-        woa_wave_h8.?.len == 8 and woa_wave_h8.?[0].n == 1024 and hepi.wants(m, ly, .wo_b, sp.L) and
+    const woa_join_gn: usize = blk_wgn: {
+        const ws = woa_wave_h8 orelse break :blk_wgn 0;
+        if (ws.len != 8 or ws[0].n <= 0 or @rem(ws[0].n, 256) != 0) break :blk_wgn 0;
+        for (ws[1..]) |wg| if (wg.n != ws[0].n) break :blk_wgn 0;
+        const wb = m.trunk8.get(li, .wo_b) orelse break :blk_wgn 0;
+        switch (wb.*) {
+            .hint8 => |*h| if (h.k != 8 * ws[0].n) break :blk_wgn 0,
+            .kit => break :blk_wgn 0,
+        }
+        break :blk_wgn @intCast(ws[0].n);
+    };
+    const woa_join_rq = hepi.woaJoinRqOn() and woa_join_gn > 0 and hepi.wants(m, ly, .wo_b, sp.L) and
         m.tp == null and m.act == .bfloat16 and trunk_dump_li == null;
     const woa_join_into = woa_join_rq and hepi.woaJoinIntoOn() and @import("mlx_serve").zeroMlxEnabled();
     var woa_dst_q: A = none;
     var woa_dst_s: A = none;
     if (woa_join_into) {
         var dq = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(dq);
-        try mlx.check(@import("mlx_serve").qsAllocUninit(&dq, &[_]c_int{ ci(sp.L), 8 * 1024 }, 2, .int8));
-        woa_dst_q = try sc.keep(dq);
+        woa_dst_q = try sc.res(@import("mlx_serve").qsAllocUninit(&dq, &[_]c_int{ ci(sp.L), ci(8 * woa_join_gn) }, 2, .int8), &dq);
         var ds = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(ds);
-        try mlx.check(@import("mlx_serve").qsAllocUninit(&ds, &[_]c_int{ci(sp.L)}, 1, .float32));
-        woa_dst_s = try sc.keep(ds);
+        woa_dst_s = try sc.res(@import("mlx_serve").qsAllocUninit(&ds, &[_]c_int{ci(sp.L)}, 1, .float32), &ds);
     }
     if (batch_spans) {
         if (woa_wave_h8 == null and woa_dense.ctx == null and ly.wo_a.s.ctx != null and ly.wo_a.denseAt(sp.L)) woa_dense = try ly.wo_a.dense(&sc, m.act);
@@ -9055,11 +9067,11 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         }
     }
     const y = if (woa_join_into) blk_jinto: {
-        break :blk_jinto try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = woa_dst_q, .s = woa_dst_s }, "wo_b")).?);
+        break :blk_jinto try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = woa_dst_q, .s = woa_dst_s }, "wo_b")) orelse return error.WoaTrunkReadyFailed);
     } else if (woa_join_rq) blk_jrq: {
         const wo_q = if (n_heads == 1) heads[0] else try sc.concat(heads[0..n_heads], 0);
         const wo_s = if (n_heads == 1) head_scales[0] else try sc.concat(head_scales[0..n_heads], 0);
-        break :blk_jrq try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = wo_q, .s = wo_s }, "wo_b")).?);
+        break :blk_jrq try abl.ablate(&sc, m, (try pfint8.trunkReady(&sc, m, ly, .wo_b, .{ .q = wo_q, .s = wo_s }, "wo_b")) orelse return error.WoaTrunkReadyFailed);
     } else blk_def: {
         const joined = if (n_heads == 1) heads[0] else try sc.concat(heads[0..n_heads], 0);
         const wo_in = if (woa_wave_h8 != null) joined else if (woa_join) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;

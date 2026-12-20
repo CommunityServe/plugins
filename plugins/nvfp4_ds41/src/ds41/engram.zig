@@ -747,12 +747,22 @@ pub const Table = struct {
     /// (`(hi - lo) * nc * 148` bytes), bypassing `Prefetch` single-thread sort/dedup/double-copy overhead.
     pub fn copyHeldHint4xl(self: *const Table, dst: []u8, eng_ids: []const u32, n_engrams: usize, ek: usize, nc: usize, lo: usize, hi: usize) !void {
         if (!self.hint4xl or !self.isHeld() or self.wlen != hint4xl.row_bytes) return error.EngramRead;
+        if (hi < lo or n_engrams == 0 or ek >= n_engrams or nc == 0) return error.EngramRead;
         const n_tok = hi - lo;
+        if (n_tok == 0) return;
+        const need_ids = std.math.mul(usize, (hi - 1) * n_engrams + ek + 1, nc) catch return error.EngramRead;
+        const need_dst = std.math.mul(usize, std.math.mul(usize, n_tok, nc) catch return error.EngramRead, hint4xl.row_bytes) catch return error.EngramRead;
+        if (eng_ids.len < need_ids or dst.len < need_dst) return error.EngramRead;
         const page: u64 = std.heap.pageSize();
         const file_lo = self.w_off / page * page;
         const base_off: usize = @intCast(self.w_off - file_lo);
+        if (base_off > self.held[0].len) return error.EngramRead;
         const src_base = self.held[0][base_off..];
         const stride: usize = @intCast(self.w_stride);
+        if (self.rows > 0) {
+            const max_end = std.math.add(u64, std.math.mul(u64, self.rows - 1, self.w_stride) catch return error.EngramRead, hint4xl.row_bytes) catch return error.EngramRead;
+            if (max_end > src_base.len) return error.EngramRead;
+        }
         const Ctx = struct {
             src_base: []const u8,
             dst: []u8,
@@ -855,13 +865,15 @@ pub const Table = struct {
     }
 
     fn hint4xlRowsGpuBf16(raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (n == 0) return error.EngramRead;
         const ra = mlx.mlx_array_new_data(raw.w.ptr, &[_]c_int{ @intCast(n), @intCast(hint4xl.row_bytes) }, 2, .uint8);
         defer _ = mlx.mlx_array_free(ra);
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ @intCast(n), @intCast(hint4xl.width) }, 2, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * 16), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const grid_x = n * 16;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(grid_x), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(@min(grid_x, 256)), 1, 1));
         const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ra}, 1);
         defer _ = mlx.mlx_vector_array_free(iv);
         var ov = mlx.mlx_vector_array_new();

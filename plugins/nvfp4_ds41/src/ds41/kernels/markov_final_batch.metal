@@ -37,9 +37,9 @@ if (CONF != 0) {
   sum = metal::simd_sum(sum);
   if (lane == 0) smem[sg] = sum;
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-  if (tid < 16u) {
-    sum = smem[tid];
+  if (sg == 0u) {
+    sum = (lane < 16u) ? smem[lane] : 0.0f;
     sum = metal::simd_sum(sum);
-    if (tid == 0) conf[ulong(b_idx) * ulong(BC) + ulong(k)] = sum + 0.0f;
+    if (lane == 0u) conf[ulong(b_idx) * ulong(BC) + ulong(k)] = sum + 0.0f;
   }
 }

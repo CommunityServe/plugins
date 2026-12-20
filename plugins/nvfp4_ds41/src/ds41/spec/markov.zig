@@ -34,6 +34,7 @@ pub const final_batch_source = kernelSource("plugins/deepseek_v41/kernels/markov
 var step_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var step_sample_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var final_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var batch_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var step_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var final_batch_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// The confidence head whose weights were checked (`plan.exact16`) and the answer.
@@ -231,6 +232,8 @@ pub fn chain(s: mlx.mlx_stream, in: In) !?Out {
 }
 
 fn batchKernels() !struct { step: mlx.mlx_fast_metal_kernel, final: mlx.mlx_fast_metal_kernel } {
+    _ = std.c.pthread_mutex_lock(&batch_mu);
+    defer _ = std.c.pthread_mutex_unlock(&batch_mu);
     if (step_batch_kernel == null) step_batch_kernel = try buildKernel("dsv41_markov_step_batch", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, step_batch_source, header);
     if (final_batch_kernel == null) final_batch_kernel = try buildKernel("dsv41_markov_final_batch", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, final_batch_source, header);
     return .{ .step = step_batch_kernel.?, .final = final_batch_kernel.? };
@@ -241,6 +244,7 @@ fn batchKernels() !struct { step: mlx.mlx_fast_metal_kernel, final: mlx.mlx_fast
 /// Returns `toks` `[N, B]` int32, `conf` `[N, B]` f32 (when `want_conf && confFused`), `rows` `[N, B, V]` f32 (when `keep`).
 pub fn chainBatched(s: mlx.mlx_stream, in: In) !?Out {
     if (in.sample != null or !mlx.streamIsGpu(s)) return null;
+    if (mlx.mlx_array_dtype(in.logits) != .float32 or mlx.mlx_array_dtype(in.t1) != .int32) return null;
     if (mlx.mlx_array_ndim(in.logits) != 3 or mlx.mlx_array_ndim(in.hout) != 3 or mlx.mlx_array_ndim(in.t1) != 1) return null;
     const N = dimOf(in.logits, 0);
     const B = dimOf(in.logits, 1);

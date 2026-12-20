@@ -150,6 +150,26 @@ pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
 /// replaces).
 pub const Sum = enum { single, blocked };
 pub fn bf16F32(s: mlx.mlx_stream, x: A, w: A, nax: bool, sum: Sum) !?A {
+    if (nax and mlx.streamIsGpu(s) and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16) {
+        if (shapeOf(x, w)) |mnk| {
+            if (sum == .single) {
+                const rm = routerNaxMode();
+                if (rm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and mnk[1] <= 512 and (mnk[1] % 32 == 0) and (mnk[2] % 32 == 0)) {
+                    const bm: u32 = if (rm == 2) 64 else 32;
+                    return try launchRouterNax(s, x, w, mnk, bm, mnk[1], false, rm);
+                }
+            } else if (!blocked_plant) {
+                const cm = compNaxMode();
+                if (cm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and (mnk[1] % 32 == 0) and (mnk[2] % 256 == 0)) {
+                    const max_bn: u32 = 512;
+                    const bn: u32 = if (mnk[1] <= max_bn) mnk[1] else max_bn;
+                    if (mnk[1] % bn == 0) {
+                        return try launchRouterNax(s, x, w, mnk, 32, bn, true, cm);
+                    }
+                }
+            }
+        }
+    }
     return bf16F32At(s, x, w, nax, bf16_tile, sum);
 }
 
@@ -158,22 +178,6 @@ pub fn bf16F32At(s: mlx.mlx_stream, x: A, w: A, nax: bool, t: Tile, sum: Sum) !?
     if (!nax or !mlx.streamIsGpu(s) or !admitted(t)) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16) return null;
     const mnk = shapeOf(x, w) orelse return null;
-    if (sum == .single) {
-        const rm = routerNaxMode();
-        if (rm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and mnk[1] <= 512 and (mnk[1] % 32 == 0) and (mnk[2] % 32 == 0)) {
-            const bm: u32 = if (rm == 2) 64 else 32;
-            return try launchRouterNax(s, x, w, mnk, bm, mnk[1], false, rm);
-        }
-    } else if (!blocked_plant) {
-        const cm = compNaxMode();
-        if (cm != 0 and mnk[0] >= 64 and mnk[1] >= 32 and (mnk[1] % 32 == 0) and (mnk[2] % 256 == 0)) {
-            const max_bn: u32 = if (cm == 2) 1024 else 512;
-            const bn: u32 = if (mnk[1] <= max_bn) mnk[1] else max_bn;
-            if (mnk[1] % bn == 0) {
-                return try launchRouterNax(s, x, w, mnk, 32, bn, true, cm);
-            }
-        }
-    }
     return try launch(s, x, w, .bfloat16, .float32, t, mnk, sum == .blocked and !blocked_plant);
 }
 /// The compressor float64 test's planted control: `.blocked` runs the single running sum.

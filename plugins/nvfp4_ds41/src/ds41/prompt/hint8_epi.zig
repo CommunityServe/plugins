@@ -121,7 +121,11 @@ const ACT_SRC =
     \\for (int p = 0; p < 8; ++p) {
     \\  const uint c = tid * 8 + uint(p);
     \\  float g = float(yr[c]), u = float(yr[N + c]);
-    \\  if (lim[0] > 0.0f) { g = metal::min(g, lim[0]); u = metal::clamp(u, -lim[0], lim[0]); }
+    \\  if (lim[0] > 0.0f) {
+    \\    const float lv = lim[0];
+    \\    if ((as_type<uint>(g) & 0x7fffffffu) <= 0x7f800000u) g = metal::min(g, lv);
+    \\    if ((as_type<uint>(u) & 0x7fffffffu) <= 0x7f800000u) u = metal::clamp(u, -lv, lv);
+    \\  }
     \\  const float s = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
     \\  T o = T(g * (g < 0.0f ? s : 1.0f - s) * u * wts[row]);
     \\#if HINT8_RQ_PLANT == 1
@@ -141,6 +145,7 @@ const ACT_SRC =
 
 pub const fin_outs = hv2.fin_outs ++ [_][*:0]const u8{ "hq", "hs" };
 
+var kern_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var fin_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rms_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 var act_k: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
@@ -163,10 +168,11 @@ pub fn woaJoinRqOn() bool {
 /// uninitialized buffers via `qsAllocUninit`, eliminating cross-wave `wo_q`/`wo_s` `concat` copies (-5.8 GB DRAM,
 /// -40 launches per 16K prefill, 0-ULP; default ON under ZERO_MLX=1).
 pub fn woaJoinIntoOn() bool {
+    if (!@import("mlx_serve").zeroMlxEnabled()) return false;
     if (std.c.getenv("NVFP4_DS41_WOA_JOIN_INTO")) |raw| {
         return raw[0] == '1' and raw[1] == 0;
     }
-    return @import("mlx_serve").zeroMlxEnabled();
+    return true;
 }
 
 /// `NVFP4_DS41_WOA_CAT_RQ`: fuse up to 12-span `o_k` concat + HINT8-RF H256 quantize for `wo_a` (0-ULP, -46 GB DRAM; default ON under ZERO_MLX=1).
@@ -242,6 +248,8 @@ const WOA_CAT_RQ12_SRC =
 ;
 
 fn woaCatRqKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     if (woa_cat_rq_k) |k| return k;
     const k = try dsv41.buildKernel(
         "dsv41_woa_cat_rq12",
@@ -260,21 +268,23 @@ var woa_cat_rq_logged: std.atomic.Value(bool) = .init(false);
 pub fn woaCatRq12(sc: *dsv41.Scope, os: []const A) !?pfint8.Codes {
     if (os.len == 0 or os.len > 12) return null;
     const sh0 = mlx.getShape(os[0]);
-    if (sh0.len != 3 or @rem(sh0[2], 2048) != 0) return null;
-    if (!woa_cat_rq_logged.swap(true, .monotonic)) {
-        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_CAT_RQ=1 engaged (fused {d}-span o_k concat + H256 quantize, G={d}, K={d})\n", .{ os.len, sh0[0], sh0[2] });
-    }
+    if (sh0.len != 3 or sh0[0] <= 0 or sh0[2] <= 0 or @rem(sh0[2], 2048) != 0) return null;
     const g: c_int = sh0[0];
     const k: c_int = sh0[2];
     var meta_vals: [13]c_int = @splat(0);
     var w_rows: c_int = 0;
     for (0..12) |i| {
         if (i < os.len) {
+            if (mlx.mlx_array_dtype(os[i]) != .bfloat16) return null;
             const shi = mlx.getShape(os[i]);
-            if (shi.len != 3 or shi[0] != g or shi[2] != k) return null;
+            if (shi.len != 3 or shi[0] != g or shi[1] <= 0 or shi[2] != k) return null;
             w_rows += shi[1];
         }
         if (i < 11) meta_vals[2 + i] = w_rows;
+    }
+    if (w_rows <= 0) return null;
+    if (!woa_cat_rq_logged.swap(true, .monotonic)) {
+        @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_CAT_RQ=1 engaged (fused {d}-span o_k concat + H256 quantize, G={d}, K={d})\n", .{ os.len, sh0[0], sh0[2] });
     }
     meta_vals[0] = g;
     meta_vals[1] = w_rows;
@@ -342,6 +352,8 @@ const ENG_H4XL_RQ_SRC =
 ;
 
 fn engH4xlRqKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     if (eng_h4xl_rq_k) |k| return k;
     const k = try dsv41.buildKernel(
         "dsv41_h4xl_to_h8_rq",
@@ -371,6 +383,9 @@ pub fn engramZeroCopyMode() u8 {
 
 /// Fused HINT4XL 148-byte packed record decode + HINT8-RF H256 quantize from an existing `[n_tok*nc, row_bytes] uint8` array.
 pub fn engramH4xlRqFromArr(sc: *dsv41.Scope, ra: A, n_tok: usize, nc: usize) !pfint8.Codes {
+    if (n_tok == 0 or nc == 0 or nc % 8 != 0 or mlx.mlx_array_dtype(ra) != .uint8) return error.InvalidShape;
+    const rsh = mlx.getShape(ra);
+    if (rsh.len != 2 or @as(usize, @intCast(rsh[0])) != n_tok * nc or @as(usize, @intCast(rsh[1])) != hint4xl.row_bytes) return error.InvalidShape;
     if (!eng_h4xl_rq_logged.swap(true, .monotonic)) {
         @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_ENGRAM_FUSED_RQ={d} engaged (zerocopy={d}, direct held gather + fused HINT4XL->H256 quantize, n_tok={d}, nc={d})\n", .{ engramFusedRqOn(), engramZeroCopyMode(), n_tok, nc });
     }
@@ -440,6 +455,8 @@ const WOA_JOIN_RQ_SRC =
 ;
 
 fn woaJoinRqKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     if (woa_join_rq_k) |k| return k;
     const k = try dsv41.buildKernel(
         "dsv41_woa_join_rq8",
@@ -456,8 +473,14 @@ fn woaJoinRqKernel() !mlx.mlx_fast_metal_kernel {
 /// `concat(ys, 1)` + `tnx.quantizeI8`).
 pub fn woaJoinRq8(sc: *dsv41.Scope, ys: [8]A) !pfint8.Codes {
     const sh = mlx.getShape(ys[0]);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @rem(sh[1], 256) != 0) return error.InvalidShape;
     const rows: c_int = sh[0];
     const gn: c_int = sh[1];
+    for (ys) |y| {
+        if (mlx.mlx_array_dtype(y) != .bfloat16) return error.InvalidShape;
+        const ysh = mlx.getShape(y);
+        if (ysh.len != 2 or ysh[0] != rows or ysh[1] != gn) return error.InvalidShape;
+    }
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, 8 * gn }, 2, .int8));
@@ -524,6 +547,8 @@ const WOA_JOIN_RQ_INTO_SRC =
 var woa_join_into_logged: std.atomic.Value(bool) = .init(false);
 
 fn woaJoinRqIntoKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     if (woa_join_rq_into_k) |k| return k;
     const k = try dsv41.buildKernel(
         "dsv41_woa_join_rq8_into",
@@ -540,8 +565,19 @@ fn woaJoinRqIntoKernel() !mlx.mlx_fast_metal_kernel {
 /// of preallocated `(dst_q [L, 8*GN] int8, dst_s [L] f32)` (skips cross-wave `concat`, 0-ULP identical).
 pub fn woaJoinRq8Into(sc: *dsv41.Scope, ys: [8]A, dst_q: A, dst_s: A, row_off: usize) !void {
     const sh = mlx.getShape(ys[0]);
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or @rem(sh[1], 256) != 0) return error.InvalidShape;
     const rows: c_int = sh[0];
     const gn: c_int = sh[1];
+    for (ys) |y| {
+        if (mlx.mlx_array_dtype(y) != .bfloat16) return error.InvalidShape;
+        const ysh = mlx.getShape(y);
+        if (ysh.len != 2 or ysh[0] != rows or ysh[1] != gn) return error.InvalidShape;
+    }
+    const dq_sh = mlx.getShape(dst_q);
+    const ds_sh = mlx.getShape(dst_s);
+    if (mlx.mlx_array_dtype(dst_q) != .int8 or mlx.mlx_array_dtype(dst_s) != .float32) return error.InvalidShape;
+    if (dq_sh.len != 2 or dq_sh[1] != 8 * gn or ds_sh.len != 1 or ds_sh[0] != dq_sh[0]) return error.InvalidShape;
+    if (row_off + @as(usize, @intCast(rows)) > @as(usize, @intCast(dq_sh[0]))) return error.InvalidShape;
     if (!woa_join_into_logged.swap(true, .monotonic)) {
         @import("mlx_serve").log.info("[dsv41] NVFP4_DS41_WOA_JOIN_INTO=1 engaged (direct-slice wo_a join+H256 quantize, skipping cross-wave concat, K={d})\n", .{8 * gn});
     }
@@ -570,6 +606,8 @@ pub fn woaJoinRq8Into(sc: *dsv41.Scope, ys: [8]A, dst_q: A, dst_s: A, row_off: u
 
 /// hc_v2_fin with the epilogue (`hv2.finLaunch` with `rq`), the current plant's variant.
 pub fn finKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     const p = @intFromEnum(plant);
     if (fin_k[p]) |k| return k;
     const k = try dsv41.buildKernel("dsv41_hc_v2_fin_rq", &hv2.fin_ins, &fin_outs, hv2.fin_source ++ FIN_TAIL, fin_headers[p].ptr);
@@ -578,6 +616,8 @@ pub fn finKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn rmsKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     const p = @intFromEnum(plant);
     if (rms_k[p]) |k| return k;
     const iv = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{ "x", "w", "eps" }, 3);
@@ -592,6 +632,8 @@ fn rmsKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 fn actKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&kern_mu);
+    defer _ = std.c.pthread_mutex_unlock(&kern_mu);
     const p = @intFromEnum(plant);
     if (act_k[p]) |k| return k;
     const k = try dsv41.buildKernel("dsv41_shared_act_rq", &dsv41.MOE_ACT_INS, &.{ "out", "oq", "os" }, ACT_SRC, headers[p].ptr);

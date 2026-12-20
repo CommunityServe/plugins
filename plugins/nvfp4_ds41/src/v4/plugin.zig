@@ -32,9 +32,6 @@ pub const Ids = struct {
         else
             .{ .ctx = f.ids.ctx };
         const dev_owned = kit.zeroMlxEnabled();
-        errdefer if (dev_owned and dev.ctx != null) {
-            _ = mlx.mlx_array_free(dev);
-        };
         if (f.rows == 1 and f.logits != .all_rows) return .{ .host = &.{}, .dev = dev, .dev_owned = dev_owned };
         defer if (dev_owned and dev.ctx != null) {
             _ = mlx.mlx_array_free(dev);
