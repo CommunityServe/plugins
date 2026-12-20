@@ -17,9 +17,12 @@ const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
 
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/smallm_moe_fp4_up.metal");
+pub const UP_OPT_HEADER = moe_fp4.HEADER ++ "#define DSV41_SM3_NO_UNROLL 1\n";
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/smallm_moe_fp4_down.metal");
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "tiles", "tcount", "rmap", "rw", "lim", "gsc", "usc", "dsc" };
 pub const DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "tiles", "tcount" };
+
+pub const PreTiles = struct { tiles: A, count: A, max_tiles: c_int };
 
 pub const BM: c_int = 4;
 const NSG: c_int = 8;
@@ -28,19 +31,37 @@ const DOWN_COLS_PER_TG: c_int = NSG * 4 * COL2; // 64 cols/TG (8-lane K)
 
 var g_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_up_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_up_opt_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_down_kern: ?mlx.mlx_fast_metal_kernel = null;
 var g_logged: std.atomic.Value(bool) = .init(false);
 
-fn kernels() !struct { up: mlx.mlx_fast_metal_kernel, down: mlx.mlx_fast_metal_kernel } {
+/// `NVFP4_DS41_BATCH_MOE_UP_OPT`: default 2 under `batchZeroMlxOn()` (0=baseline, 1=fix 2x xr unpack + disable outer K
+/// unroll NSG=8, 2=same with NSG=4 halving TG register SRAM for 2x occupancy; 0-ULP bit-exact).
+fn upOptMode() u8 {
+    if (!dsv41.batchZeroMlxOn()) return 0;
+    if (std.c.getenv("NVFP4_DS41_BATCH_MOE_UP_OPT")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, s, "0")) return 0;
+        if (std.mem.eql(u8, s, "1")) return 1;
+        if (std.mem.eql(u8, s, "2")) return 2;
+    }
+    return 2;
+}
+
+fn kernels(opt: u8) !struct { up: mlx.mlx_fast_metal_kernel, down: mlx.mlx_fast_metal_kernel } {
     _ = std.c.pthread_mutex_lock(&g_mu);
     defer _ = std.c.pthread_mutex_unlock(&g_mu);
-    if (g_up_kern == null) {
+    if (opt != 0) {
+        if (g_up_opt_kern == null) {
+            g_up_opt_kern = try dsv41.buildKernel("dsv41_smallm_moe_fp4_up_opt", &UP_INS, &.{"out"}, UP_SOURCE, UP_OPT_HEADER);
+        }
+    } else if (g_up_kern == null) {
         g_up_kern = try dsv41.buildKernel("dsv41_smallm_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, moe_fp4.HEADER);
     }
     if (g_down_kern == null) {
         g_down_kern = try dsv41.buildKernel("dsv41_smallm_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, moe_fp4.HEADER);
     }
-    return .{ .up = g_up_kern.?, .down = g_down_kern.? };
+    return .{ .up = if (opt != 0) g_up_opt_kern.? else g_up_kern.?, .down = g_down_kern.? };
 }
 
 fn ci(v: usize) c_int {
@@ -76,6 +97,19 @@ pub fn runSorted(
     sidx: A,
     rw: A,
 ) !?A {
+    return runSortedWithTiles(sc, m, ly, x, rmap, sidx, rw, null);
+}
+
+pub fn runSortedWithTiles(
+    sc: *Scope,
+    m: *const dsv41.Dsv41Model,
+    ly: *const dsv41.Layer,
+    x: A,
+    rmap: A,
+    sidx: A,
+    rw: A,
+    pre_tiles: ?PreTiles,
+) !?A {
     if (!supports(sc, m, ly, x)) return null;
     const e = &ly.experts;
     const gu = e.gu.?;
@@ -99,23 +133,30 @@ pub fn runSorted(
         if (mlx.mlx_array_dtype(sv) != .bfloat16 or mlx.mlx_array_ndim(sv) != 1 or dimOf(sv, 0) != E) return null;
     };
 
-    // Build BM=4 expert-run tiles once for both gate+up and down.
-    var tiles = try gather.scanTiles(sidx, ci(P), ci(E), BM, sc.s);
-    defer tiles.deinit();
-    const t_arr = sc.keep(tiles.tiles) catch |err| {
+    // Build BM=4 expert-run tiles once for both gate+up and down (or reuse fused pre-scanned tiles).
+    const t_arr, const tc_arr, const max_tiles_v = if (pre_tiles) |pt|
+        .{ pt.tiles, pt.count, pt.max_tiles }
+    else blk: {
+        var tiles = try gather.scanTiles(sidx, ci(P), ci(E), BM, sc.s);
+        defer tiles.deinit();
+        const ta = sc.keep(tiles.tiles) catch |err| {
+            tiles.tiles = .{ .ctx = null };
+            return err;
+        };
         tiles.tiles = .{ .ctx = null };
-        return err;
-    };
-    tiles.tiles = .{ .ctx = null };
-    const tc_arr = sc.keep(tiles.count) catch |err| {
+        const tca = sc.keep(tiles.count) catch |err| {
+            tiles.count = .{ .ctx = null };
+            return err;
+        };
         tiles.count = .{ .ctx = null };
-        return err;
+        break :blk .{ ta, tca, tiles.max_tiles };
     };
-    tiles.count = .{ .ctx = null };
 
-    const ks = try kernels();
+    const opt = upOptMode();
+    const up_nsg: c_int = if (opt == 2) 4 else NSG;
+    const ks = try kernels(opt);
     if (!g_logged.swap(true, .monotonic)) {
-        log.info("[dsv41] smallm_moe_fp4 engaged (BM={d}, NSG={d}, L={d}, P={d}, K={d}, N={d})\n", .{ BM, NSG, L, P, K, N });
+        log.info("[dsv41] smallm_moe_fp4 engaged (BM={d}, NSG={d}, up_opt={d}, L={d}, P={d}, K={d}, N={d})\n", .{ BM, up_nsg, opt, L, P, K, N });
     }
 
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
@@ -124,23 +165,24 @@ pub fn runSorted(
         break :blk try sc.res(mlx.mlx_contiguous(&o, x, false, sc.s), &o);
     };
     // Every non-empty tile covers >= 1 row, so tcount <= P strictly.
-    const grid_tiles: c_int = @min(tiles.max_tiles, ci(P));
+    const grid_tiles: c_int = @min(max_tiles_v, ci(P));
 
     // 1. Fused gate+up + clamped SwiGLU + routing weight -> act [P, N] bf16
     const act = blk: {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(P), ci(N) }, 2, .bfloat16));
-        const n_tgs: c_int = @divExact(ci(N), NSG * COL2);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tgs * NSG * 32, grid_tiles, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, NSG * 32, 1, 1));
+        const n_tgs: c_int = @divExact(ci(N), up_nsg * COL2);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tgs * up_nsg * 32, grid_tiles, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, up_nsg * 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", NSG));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", up_nsg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GSCALE", @intFromBool(e.scale[0] != null)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "USCALE", @intFromBool(e.scale[1] != null)));
         // `route()` already applies `e.scale[2]` (`routeScaled`), so `rw` includes down-scale.
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DSCALE", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OPT_MODE", if (opt != 0) 1 else 0));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
         const ins = [_]A{
             x_c, gu.w, gu.s, t_arr, tc_arr, rmap, rw, lim,

@@ -7,6 +7,7 @@ const mlx = @import("mlx_serve").mlx;
 const env = @import("../../env.zig");
 const lev = @import("../levers.zig");
 const device = @import("mlx_serve").mlx_device;
+const log = @import("mlx_serve").log;
 const kernelSource = @import("../../kernel_text.zig").source;
 const kc = @import("mlx_serve").testing.kernel_contract;
 const kit = @import("../../v4/contract_kit.zig");
@@ -196,10 +197,279 @@ fn runTile(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Mod
     var parts: [3]A = undefined;
     for (&parts, 0..) |*x, k| {
         x.* = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(x, ov, k));
-        _ = try sc.keep(x.*);
+        _ = try sc.res(mlx.mlx_vector_array_get(x, ov, k), x);
     }
     return .{ .acc = parts[0], .m = parts[1], .l = parts[2], .splits = p.s };
+}
+
+// ── batched 4-lane decode attention (`NVFP4_DS41_BATCH_ATTN_B4=1`) ──
+
+pub const B4_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_attn_tile_b4.metal");
+pub const B4_INS = [_][*:0]const u8{
+    "q", "row_meta", "lane_meta", "scal",
+    "win0", "win1", "win2", "win3",
+    "comp0", "comp1", "comp2", "comp3",
+    "topk0", "topk1", "topk2", "topk3",
+};
+pub const MERGE_B4_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_merge_batch.metal");
+pub const MERGE_B4_INS = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "pos", "periods" };
+pub const B4_NOSPLIT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_attn_b4_nosplit.metal");
+pub const B4_NOSPLIT_INS = [_][*:0]const u8{
+    "q", "row_meta", "lane_meta", "scal", "sink", "periods",
+    "win0", "win1", "win2", "win3",
+    "comp0", "comp1", "comp2", "comp3",
+    "topk0", "topk1", "topk2", "topk3",
+};
+
+var g_b4_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var g_b4_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_merge_b4_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_b4_nosplit_kern: ?mlx.mlx_fast_metal_kernel = null;
+var g_b4_logged: std.atomic.Value(bool) = .init(false);
+var g_b4_nosplit_logged: std.atomic.Value(bool) = .init(false);
+
+/// `NVFP4_DS41_BATCH_ATTN_NOSPLIT`: default 1 under `batchZeroMlxOn()` (killable via `=0`); single-pass S=1 fused
+/// attention + sink + in-register un-RoPE for `lanes.len >= 3 and R_blk >= 10` (eliminates `pacc` 1.94-7.75 GB/rd
+/// and 40 `attn_merge_batch` launches/rd while keeping `B=2` on split-K `dec_attn_tile_b4`).
+/// 0=off, 1=DSP=2 for 10<=R_blk<16 & DSP=1 for R_blk>=16, 2=DSP=1 for all R_blk>=10.
+fn batchNoSplitMode() u8 {
+    if (!dsv41.batchZeroMlxOn()) return 0;
+    if (std.c.getenv("NVFP4_DS41_BATCH_ATTN_NOSPLIT")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (std.mem.eql(u8, s, "0")) return 0;
+        if (std.mem.eql(u8, s, "1")) return 1;
+        if (std.mem.eql(u8, s, "2")) return 2;
+    }
+    return 1;
+}
+
+fn b4NoSplitKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&g_b4_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_b4_mu);
+    if (g_b4_nosplit_kern == null) {
+        g_b4_nosplit_kern = try dsv41.buildKernel("dsv41_dec_attn_b4_nosplit", &B4_NOSPLIT_INS, &.{"out"}, B4_NOSPLIT_SOURCE, HEADER);
+    }
+    return g_b4_nosplit_kern.?;
+}
+
+/// `NVFP4_DS41_BATCH_ATTN_B4`: default ON under `batchZeroMlxOn()` (killable via `=0`); 4-lane batched decode
+/// attention + single merge (eliminates 4x launches, `q` slices, `heads` concat, and redundant meta/scale uploads).
+/// Strictly isolated from `B=1`, `EXACT=1`, and `ZERO_MLX=0`.
+pub fn batchB4On() bool {
+    if (!dsv41.batchZeroMlxOn()) return false;
+    if (std.c.getenv("NVFP4_DS41_BATCH_ATTN_B4")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return !std.mem.eql(u8, s, "0");
+    }
+    return true;
+}
+
+fn b4Kernels() !struct { attn: mlx.mlx_fast_metal_kernel, merge: mlx.mlx_fast_metal_kernel } {
+    _ = std.c.pthread_mutex_lock(&g_b4_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_b4_mu);
+    if (g_b4_kern == null) {
+        g_b4_kern = try dsv41.buildKernel("dsv41_dec_attn_tile_b4", &B4_INS, &OUTS, B4_SOURCE, HEADER);
+    }
+    if (g_merge_b4_kern == null) {
+        g_merge_b4_kern = try dsv41.buildKernel("dsv41_attn_merge_batch", &MERGE_B4_INS, &.{"out"}, MERGE_B4_SOURCE, dsv41.UNROPE_HEADER);
+    }
+    return .{ .attn = g_b4_kern.?, .merge = g_merge_b4_kern.? };
+}
+
+pub const LaneAttn = struct {
+    win: dsv41.Ring,
+    comp: A,
+    topk: A,
+    p0: usize,
+    lo: usize,
+    hi: usize,
+};
+
+/// Batched 2..4-lane decode attention + fused per-row merge (`[R_blk, H, 512]` bf16, inverse-roped).
+pub fn forwardBatchB4(
+    sc: *Scope,
+    m: *const dsv41.Dsv41Model,
+    ly: *const dsv41.Layer,
+    q_blk: A,
+    pos_blk: A,
+    lanes: []const LaneAttn,
+    scale: f32,
+    inv: ?A,
+) !?A {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
+    if (lanes.len < 2 or lanes.len > 4) return null;
+    const qs = mlx.getShape(q_blk);
+    if (qs.len != 3 or qs[0] < 2 or qs[0] > 64 or qs[1] <= 0 or qs[2] != HD or @mod(qs[1], 16) != 0) return null;
+    const R_blk: usize = @intCast(qs[0]);
+    const H = qs[1];
+    if (mlx.mlx_array_dtype(q_blk) != .bfloat16) return null;
+    if (mlx.mlx_array_dtype(ly.sink) != .float32 or mlx.mlx_array_size(ly.sink) < @as(usize, @intCast(H))) return null;
+    if (inv) |ivp| {
+        const rd_chk: usize = @intCast(m.cfg.dsv4_rope_head_dim);
+        if (rd_chk > 0 and (mlx.mlx_array_dtype(ivp) != .float32 or mlx.mlx_array_size(ivp) < rd_chk / 2)) return null;
+    }
+    const ps = mlx.getShape(pos_blk);
+    if (ps.len != 1 or ps[0] != ci(R_blk) or mlx.mlx_array_dtype(pos_blk) != .int32) return null;
+
+    var row_meta_buf: [64 * 3]i32 = undefined;
+    var lane_meta_buf: [4 * 4]i32 = @splat(0);
+    var row_sum: usize = 0;
+    var max_k: usize = 0;
+    for (lanes, 0..) |ln, j| {
+        if (mlx.mlx_array_dtype(ln.win.buf) != .bfloat16 or ln.win.width != HD or ln.win.cap == 0) return null;
+        if (ln.hi <= ln.lo) return null;
+        const cnt = ln.hi - ln.lo;
+        if (row_sum + cnt > R_blk) return null;
+        const has_sparse = ln.comp.ctx != null and ln.topk.ctx != null;
+        if (has_sparse) {
+            if (mlx.mlx_array_ndim(ln.topk) != 2 or mlx.mlx_array_ndim(ln.comp) != 2) return null;
+            if (dimOf(ln.comp, 1) != HD) return null;
+        }
+        const k_lane: usize = if (has_sparse) @intCast(dimOf(ln.topk, 1)) else 0;
+        const nc: usize = if (k_lane > 0) @intCast(dimOf(ln.comp, 0)) else 0;
+        if (k_lane > 0 and nc == 0) return null;
+        if (k_lane > 0 and @as(usize, @intCast(dimOf(ln.topk, 0))) != cnt) return null;
+        lane_meta_buf[j * 4 + 0] = @intCast(nc);
+        lane_meta_buf[j * 4 + 1] = @intCast(m.cfg.sliding_window);
+        lane_meta_buf[j * 4 + 2] = @intCast(ln.win.cap);
+        lane_meta_buf[j * 4 + 3] = @intCast(k_lane);
+        for (0..cnt) |lqi| {
+            const at = (row_sum + lqi) * 3;
+            row_meta_buf[at + 0] = @intCast(j);
+            row_meta_buf[at + 1] = @intCast(lqi);
+            row_meta_buf[at + 2] = @intCast(ln.p0 + lqi);
+        }
+        row_sum += cnt;
+        max_k = @max(max_k, k_lane);
+    }
+    if (row_sum != R_blk) return null;
+
+    // Single-pass S=1 fused fast path (`NVFP4_DS41_BATCH_ATTN_NOSPLIT=1/2`): eliminates `pacc` + `attn_merge_batch`.
+    // Gated on `lanes.len >= 3 and R_blk >= 10` so `B=2` keeps full 80-core occupancy on split-K `dec_attn_tile_b4`.
+    const ns_mode = batchNoSplitMode();
+    if (ns_mode != 0 and lanes.len >= 3 and R_blk >= 10 and m.act == .bfloat16) {
+        const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
+        if (rd == 0 or (@mod(rd, 4) == 0 and rd <= HD)) {
+            const dsp: c_int = if (ns_mode == 1 and R_blk < 16) 2 else 1;
+            const nsk = try b4NoSplitKernel();
+            if (!g_b4_nosplit_logged.swap(true, .monotonic)) {
+                log.info("[dsv41] NVFP4_DS41_BATCH_ATTN_NOSPLIT={d} engaged (S=1 fused, lanes={d}, R_blk={d}, DSP={d}, RD={d})\n", .{ ns_mode, lanes.len, R_blk, dsp, rd });
+            }
+            const row_meta = try sc.ints(row_meta_buf[0 .. R_blk * 3], &.{ ci(R_blk), 3 });
+            const lane_meta = try sc.ints(&lane_meta_buf, &.{ 4, 4 });
+            const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+            const periods = inv orelse try sc.zeros(&.{1}, .float32);
+
+            var wins: [4]A = undefined;
+            var comps: [4]A = undefined;
+            var topks: [4]A = undefined;
+            for (0..4) |j| {
+                const ln = lanes[if (j < lanes.len) j else 0];
+                const has_k = j < lanes.len and lane_meta_buf[j * 4 + 3] > 0;
+                wins[j] = ln.win.buf;
+                comps[j] = if (has_k) (if (mlx.mlx_array_dtype(ln.comp) == .bfloat16) ln.comp else try sc.astype(ln.comp, .bfloat16)) else ln.win.buf;
+                topks[j] = if (has_k) (if (mlx.mlx_array_dtype(ln.topk) == .int32) ln.topk else try sc.astype(ln.topk, .int32)) else lane_meta;
+            }
+
+            const cfg = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(R_blk), H, HD }, 3, .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(H, 16) * dsp * 8 * 32, ci(R_blk), 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 8 * 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", .bfloat16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", 8));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DSP", dsp));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", rd));
+            const inputs = [_]A{
+                q_blk, row_meta, lane_meta, scal, ly.sink, periods,
+                wins[0], wins[1], wins[2], wins[3],
+                comps[0], comps[1], comps[2], comps[3],
+                topks[0], topks[1], topks[2], topks[3],
+            };
+            const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            var ov = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ov);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, nsk, iv, cfg, sc.s));
+            var out = mlx.mlx_array_new();
+            return try sc.res(mlx.mlx_vector_array_get(&out, ov, 0), &out);
+        }
+    }
+
+    const keys = m.cfg.sliding_window + max_k;
+    const p = tilePlan(R_blk, keys) orelse return null;
+    if (@as(usize, @intCast(p.s * p.tk)) < keys or @mod(p.tk, 32) != 0 or p.tk > 128 or p.s > MAX_SPLITS or (p.nsg != 4 and p.nsg != 8) or (p.dsp != 1 and p.dsp != 2)) return null;
+
+    const ks = try b4Kernels();
+    if (!g_b4_logged.swap(true, .monotonic)) {
+        log.info("[dsv41] NVFP4_DS41_BATCH_ATTN_B4=1 engaged (lanes={d}, R_blk={d}, S={d}, TK={d})\n", .{ lanes.len, R_blk, p.s, p.tk });
+    }
+    const row_meta = try sc.ints(row_meta_buf[0 .. R_blk * 3], &.{ ci(R_blk), 3 });
+    const lane_meta = try sc.ints(&lane_meta_buf, &.{ 4, 4 });
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+
+    var wins: [4]A = undefined;
+    var comps: [4]A = undefined;
+    var topks: [4]A = undefined;
+    for (0..4) |j| {
+        const ln = lanes[if (j < lanes.len) j else 0];
+        const has_k = j < lanes.len and lane_meta_buf[j * 4 + 3] > 0;
+        wins[j] = ln.win.buf;
+        comps[j] = if (has_k) (if (mlx.mlx_array_dtype(ln.comp) == .bfloat16) ln.comp else try sc.astype(ln.comp, .bfloat16)) else ln.win.buf;
+        topks[j] = if (has_k) (if (mlx.mlx_array_dtype(ln.topk) == .int32) ln.topk else try sc.astype(ln.topk, .int32)) else lane_meta;
+    }
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(R_blk), H, p.s, HD }, 4, .float32));
+    for (0..2) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(R_blk), H, p.s }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(H, 16) * p.dsp * p.nsg * 32, ci(R_blk), p.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, p.nsg * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", p.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", H));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TK", p.tk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", p.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PF", p.pf));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DSP", p.dsp));
+    const inputs = [_]A{
+        q_blk, row_meta, lane_meta, scal,
+        wins[0], wins[1], wins[2], wins[3],
+        comps[0], comps[1], comps[2], comps[3],
+        topks[0], topks[1], topks[2], topks[3],
+    };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, ks.attn, iv, cfg, sc.s));
+    var parts: [3]A = undefined;
+    for (&parts, 0..) |*x, k| {
+        x.* = mlx.mlx_array_new();
+        _ = try sc.res(mlx.mlx_vector_array_get(x, ov, k), x);
+    }
+
+    // Single batched merge across all R_blk rows using per-row `pos_blk`.
+    const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
+    const periods = inv orelse try sc.zeros(&.{1}, .float32);
+    const mc = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(mc);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(mc, &[_]c_int{ ci(R_blk), H, HD }, 3, m.act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(mc, HD, H, ci(R_blk)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(mc, HD, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "D", HD));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "S", p.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "OT", m.act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "RD", rd));
+    const mv = mlx.mlx_vector_array_new_data(&[_]A{ parts[0], parts[1], parts[2], ly.sink, pos_blk, periods }, 6);
+    defer _ = mlx.mlx_vector_array_free(mv);
+    var mo = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(mo);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&mo, ks.merge, mv, mc, sc.s));
+    var out = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&out, mo, 0), &out);
 }
 
 // ── the kernel contract: the split kernel's reference and rule, on this kernel's launch ──

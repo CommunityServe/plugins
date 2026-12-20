@@ -45,10 +45,16 @@ const float d_es = DSCALE != 0 ? float(dsc[expert]) : 1.0f;
   dec_fp4_expert_scales<GSCALE, USCALE, T>(p1, gsc, usc, expert); \
   out[size_t(row_start + (R_OFF)) * size_t(N) + size_t(col1)] = dec_up_act<T>(p1[0], p1[1], lv, wt_r); }
 
+#ifdef DSV41_SM3_NO_UNROLL
+#define SM3_K_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define SM3_K_UNROLL _Pragma("unroll")
+#endif
+
 if (tr == 1u) {
   const device uint4* xr0 = (const device uint4*)(x + size_t(rmap[row_start]) * size_t(K));
   float a00 = 0.0f, a10 = 0.0f, a01 = 0.0f, a11 = 0.0f;
-#pragma unroll
+SM3_K_UNROLL
   for (uint k = 0u; k < UPL; ++k) {
     const uint u = k * 32u + lane;
     const uint4 q00 = w_base[u];
@@ -88,7 +94,7 @@ if (tr == 2u) {
   const device uint4* xr0 = (const device uint4*)(x + size_t(rmap[row_start + 0u]) * size_t(K));
   const device uint4* xr1 = (const device uint4*)(x + size_t(rmap[row_start + 1u]) * size_t(K));
   float2 a00 = float2(0.0f), a10 = float2(0.0f), a01 = float2(0.0f), a11 = float2(0.0f);
-#pragma unroll
+SM3_K_UNROLL
   for (uint k = 0u; k < UPL; ++k) {
     const uint u = k * 32u + lane;
     const uint4 q00 = w_base[u];
@@ -144,7 +150,7 @@ const device uint4* xr1 = (const device uint4*)(x + size_t(rmap[row_start + 1u])
 const device uint4* xr2 = (const device uint4*)(x + size_t(rmap[row_start + 2u]) * size_t(K));
 const device uint4* xr3 = (const device uint4*)(x + size_t(rmap[row_start + (tr > 3u ? 3u : 2u)]) * size_t(K));
 float4 a00 = float4(0.0f), a10 = float4(0.0f), a01 = float4(0.0f), a11 = float4(0.0f);
-#pragma unroll
+SM3_K_UNROLL
 for (uint k = 0u; k < UPL; ++k) {
   const uint u = k * 32u + lane;
   const uint4 q00 = w_base[u];
@@ -159,24 +165,42 @@ for (uint k = 0u; k < UPL; ++k) {
 #pragma unroll
   for (int c = 0; c < 4; ++c) {
     const uint idx4 = u * 4u + uint(c);
-    float wv0[8], wv1[8];
-    dec_fp4_word(c == 0 ? q00.x : c == 1 ? q00.y : c == 2 ? q00.z : q00.w, wv0);
-    dec_fp4_word(c == 0 ? q10.x : c == 1 ? q10.y : c == 2 ? q10.z : q10.w, wv1);
+    if constexpr (OPT_MODE != 0) {
+      float wv00[8], wv10[8], wv01[8], wv11[8];
+      dec_fp4_word(c == 0 ? q00.x : c == 1 ? q00.y : c == 2 ? q00.z : q00.w, wv00);
+      dec_fp4_word(c == 0 ? q10.x : c == 1 ? q10.y : c == 2 ? q10.z : q10.w, wv10);
+      dec_fp4_word(c == 0 ? q01.x : c == 1 ? q01.y : c == 2 ? q01.z : q01.w, wv01);
+      dec_fp4_word(c == 0 ? q11.x : c == 1 ? q11.y : c == 2 ? q11.z : q11.w, wv11);
+#define SM3_UP4_ROW(XR, COMP) { \
+      const uint4 xq = XR[idx4]; SM3_UNPACK_XF(xq, xf); \
+      _Pragma("unroll") for (int i = 0; i < 8; ++i) { \
+        d00.COMP = fma(xf[i], wv00[i], d00.COMP); d10.COMP = fma(xf[i], wv10[i], d10.COMP); \
+        d01.COMP = fma(xf[i], wv01[i], d01.COMP); d11.COMP = fma(xf[i], wv11[i], d11.COMP); } }
+      SM3_UP4_ROW(xr0, x)
+      SM3_UP4_ROW(xr1, y)
+      SM3_UP4_ROW(xr2, z)
+      if (tr > 3u) { SM3_UP4_ROW(xr3, w) }
+#undef SM3_UP4_ROW
+    } else {
+      float wv0[8], wv1[8];
+      dec_fp4_word(c == 0 ? q00.x : c == 1 ? q00.y : c == 2 ? q00.z : q00.w, wv0);
+      dec_fp4_word(c == 0 ? q10.x : c == 1 ? q10.y : c == 2 ? q10.z : q10.w, wv1);
 #define SM3_UP4_COL(XR, D0, D1, COMP) { \
-    const uint4 xq = XR[idx4]; SM3_UNPACK_XF(xq, xf); \
-    _Pragma("unroll") for (int i = 0; i < 8; ++i) { \
-      D0.COMP = fma(xf[i], wv0[i], D0.COMP); D1.COMP = fma(xf[i], wv1[i], D1.COMP); } }
-    SM3_UP4_COL(xr0, d00, d10, x)
-    SM3_UP4_COL(xr1, d00, d10, y)
-    SM3_UP4_COL(xr2, d00, d10, z)
-    if (tr > 3u) { SM3_UP4_COL(xr3, d00, d10, w) }
-    dec_fp4_word(c == 0 ? q01.x : c == 1 ? q01.y : c == 2 ? q01.z : q01.w, wv0);
-    dec_fp4_word(c == 0 ? q11.x : c == 1 ? q11.y : c == 2 ? q11.z : q11.w, wv1);
-    SM3_UP4_COL(xr0, d01, d11, x)
-    SM3_UP4_COL(xr1, d01, d11, y)
-    SM3_UP4_COL(xr2, d01, d11, z)
-    if (tr > 3u) { SM3_UP4_COL(xr3, d01, d11, w) }
+      const uint4 xq = XR[idx4]; SM3_UNPACK_XF(xq, xf); \
+      _Pragma("unroll") for (int i = 0; i < 8; ++i) { \
+        D0.COMP = fma(xf[i], wv0[i], D0.COMP); D1.COMP = fma(xf[i], wv1[i], D1.COMP); } }
+      SM3_UP4_COL(xr0, d00, d10, x)
+      SM3_UP4_COL(xr1, d00, d10, y)
+      SM3_UP4_COL(xr2, d00, d10, z)
+      if (tr > 3u) { SM3_UP4_COL(xr3, d00, d10, w) }
+      dec_fp4_word(c == 0 ? q01.x : c == 1 ? q01.y : c == 2 ? q01.z : q01.w, wv0);
+      dec_fp4_word(c == 0 ? q11.x : c == 1 ? q11.y : c == 2 ? q11.z : q11.w, wv1);
+      SM3_UP4_COL(xr0, d01, d11, x)
+      SM3_UP4_COL(xr1, d01, d11, y)
+      SM3_UP4_COL(xr2, d01, d11, z)
+      if (tr > 3u) { SM3_UP4_COL(xr3, d01, d11, w) }
 #undef SM3_UP4_COL
+    }
   }
   a00 = fma(float4(sc00), d00 * 16384.0f, a00);
   a10 = fma(float4(sc10), d10 * 16384.0f, a10);

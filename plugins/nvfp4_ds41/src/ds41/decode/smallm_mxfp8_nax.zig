@@ -27,6 +27,28 @@ pub fn on() bool {
     return dsv41.envZeroMlxDefault("NVFP4_DS41_BATCH_MXFP8_NAX", true);
 }
 
+/// `NVFP4_DS41_BATCH_WOA_NOCOPY`: default ON under `batchZeroMlxOn()` (killable via `=0`); zero-copy
+/// `[L, G, K] -> [L, G*N]` grouped MXFP8 `wo_a` (eliminates pre/post transpose-copies in `attnOutRoped`).
+pub fn woaNoCopyOn() bool {
+    if (!dsv41.batchZeroMlxOn()) return false;
+    if (std.c.getenv("NVFP4_DS41_BATCH_WOA_NOCOPY")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return !std.mem.eql(u8, s, "0");
+    }
+    return true;
+}
+
+/// `NVFP4_DS41_BATCH_MXFP8_GRID`: default ON under `batchZeroMlxOn()` (killable via `=0`); SLC-locality grid swap
+/// `(m_tiles, n_tiles, G)` keeps every `BN=32` weight block hot across `m_tiles` (0-ULP bit-exact).
+fn swapGridOn() bool {
+    if (!dsv41.batchZeroMlxOn()) return false;
+    if (std.c.getenv("NVFP4_DS41_BATCH_MXFP8_GRID")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return !std.mem.eql(u8, s, "0");
+    }
+    return true;
+}
+
 fn nsg8On() bool {
     if (std.c.getenv("NVFP4_DS41_BATCH_MXFP8_NSG")) |raw| {
         return !(raw[0] == '4' and raw[1] == 0);
@@ -61,7 +83,7 @@ pub fn apply2d(sc: *Scope, x: A, w: A, scales: A) !?A {
     const N: usize = @intCast(ws[0]);
     if (L < 4 or L > 192 or N == 0 or N % 32 != 0 or K < 128 or K % 128 != 0) return null;
     if (ws[1] != ci(K / 4) or ss[0] != ci(N) or ss[1] != ci(K / 32)) return null;
-    return try run(sc, x, w, scales, 1, L, N, K);
+    return try run(sc, x, w, scales, 1, L, N, K, false);
 }
 
 /// 3D grouped MXFP8 small-M NAX GEMM (`wo_a`): `x [G, L, K] bf16` @ `w [G, N, K/4] u32` + `scales [G, N, K/32] u8` -> `[G, L, N] bf16`.
@@ -78,10 +100,27 @@ pub fn applyGrouped(sc: *Scope, x: A, w: A, scales: A) !?A {
     const N: usize = @intCast(ws[1]);
     if (G < 2 or L < 4 or L > 192 or N == 0 or N % 32 != 0 or K < 128 or K % 128 != 0) return null;
     if (ws[0] != ci(G) or ws[2] != ci(K / 4) or ss[0] != ci(G) or ss[1] != ci(N) or ss[2] != ci(K / 32)) return null;
-    return try run(sc, x, w, scales, G, L, N, K);
+    return try run(sc, x, w, scales, G, L, N, K, false);
 }
 
-fn run(sc: *Scope, x: A, w: A, scales: A, G: usize, L: usize, N: usize, K: usize) !A {
+/// Zero-copy row-major grouped MXFP8 small-M NAX GEMM (`wo_a`): `x [L, G, K] bf16` -> `[L, G * N] bf16`.
+pub fn applyGroupedRowMajor(sc: *Scope, x: A, w: A, scales: A) !?A {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable()) return null;
+    if (mlx.mlx_array_ndim(x) != 3 or mlx.mlx_array_ndim(w) != 3 or mlx.mlx_array_ndim(scales) != 3) return null;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(scales) != .uint8) return null;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    const ss = mlx.getShape(scales);
+    const L: usize = @intCast(xs[0]);
+    const G: usize = @intCast(xs[1]);
+    const K: usize = @intCast(xs[2]);
+    const N: usize = @intCast(ws[1]);
+    if (G < 2 or L < 4 or L > 192 or N == 0 or N % 32 != 0 or K < 128 or K % 128 != 0) return null;
+    if (ws[0] != ci(G) or ws[2] != ci(K / 4) or ss[0] != ci(G) or ss[1] != ci(N) or ss[2] != ci(K / 32)) return null;
+    return try run(sc, x, w, scales, G, L, N, K, true);
+}
+
+fn run(sc: *Scope, x: A, w: A, scales: A, G: usize, L: usize, N: usize, K: usize, row_major_g: bool) !A {
     const k = try kernel();
     const nsg: c_int = if (nsg8On() and G == 1 and K >= 1024 and K % 256 == 0) 8 else 4;
     if (!g_logged.swap(true, .monotonic)) {
@@ -95,19 +134,28 @@ fn run(sc: *Scope, x: A, w: A, scales: A, G: usize, L: usize, N: usize, K: usize
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     if (G == 1) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(N) }, 2, .bfloat16));
+    } else if (row_major_g) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(G * N) }, 2, .bfloat16));
     } else {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(G), ci(L), ci(N) }, 3, .bfloat16));
     }
     const n_tiles: c_int = @intCast(N / 32);
     const m_tiles: c_int = @intCast((L + 15) / 16);
     const tg_threads: c_int = nsg * 32;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * tg_threads, m_tiles, ci(G)));
+    const swap_grid = swapGridOn();
+    if (swap_grid) {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, m_tiles * tg_threads, n_tiles, ci(G)));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n_tiles * tg_threads, m_tiles, ci(G)));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_threads, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KD", ci(K)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(N)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "G", ci(G)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "FOLD", decode.fp8Fold()));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROW_MAJOR_G", if (row_major_g) 1 else 0));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SWAP_GRID", if (swap_grid) 1 else 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", .bfloat16));
     const ins = [_]A{ x_c, w, scales };

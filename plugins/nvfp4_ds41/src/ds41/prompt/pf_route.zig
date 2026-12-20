@@ -20,6 +20,7 @@ const A = mlx.mlx_array;
 /// The pairs in expert order: `inv[p]` is pair p's place, `rows` each place's token row, `sidx` its expert, `w` its
 /// f32 routing weight.
 pub const Sorted = struct { inv: A, rows: A, sidx: A, w: A };
+pub const SortedTiles = struct { sorted: Sorted, tiles: A, count: A, max_tiles: c_int };
 
 var engaged_logged: std.atomic.Value(bool) = .init(false);
 
@@ -85,6 +86,13 @@ var rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var tile_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var tile_prep_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+var tile_prep_logged: std.atomic.Value(bool) = .init(false);
+
+const TILE_PREP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/pf_route_tile_prep.metal");
+const TILE_PREP_INS = [_][*:0]const u8{ "flat", "wts" };
+const TILE_PREP_OUTS = [_][*:0]const u8{ "inv", "sidx", "rows", "w_out", "tiles", "tcount" };
 
 fn kern(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
@@ -94,18 +102,26 @@ fn kern(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:
 
 /// Where the top-6 kernel serves: a prompt's rows (past verify widths), whole float4 runs of experts, at most 16 picks.
 pub fn rowsServes(rows: usize, experts: usize, k: usize) bool {
-    return rows > 32 and experts % 128 == 0 and experts <= 1024 and k >= 1 and k <= 16;
+    return rowsServesMin(rows, experts, k, 33);
+}
+
+pub fn rowsServesMin(rows: usize, experts: usize, k: usize, min_rows: usize) bool {
+    return rows >= min_rows and experts % 128 == 0 and experts <= 1024 and k >= 1 and k <= 16;
 }
 
 /// route.metal's picks and weights of `logits` `[L, E]` f32 (`bias` `[1 or L, E]`, `scal` `[1]`) on a simdgroup a
 /// row, each weight times its expert's down scale `dsc` `[E]` where given (`routeScaled`); null where `rowsServes`
 /// declines. `plant` (tests) puts the last pick first.
 pub fn routeRows(sc: *dsv41.Scope, logits: A, bias: A, scal: A, dsc: ?A, k: usize, norm: bool, plant: bool) !?[2]A {
+    return routeRowsMin(sc, logits, bias, scal, dsc, k, norm, plant, 33);
+}
+
+pub fn routeRowsMin(sc: *dsv41.Scope, logits: A, bias: A, scal: A, dsc: ?A, k: usize, norm: bool, plant: bool, min_rows: usize) !?[2]A {
     const sh = mlx.getShape(logits);
     if (sh.len != 2) return null;
     const L: usize = @intCast(sh[0]);
     const E: usize = @intCast(sh[1]);
-    if (!rowsServes(L, E, k) or mlx.mlx_array_dtype(logits) != .float32 or mlx.mlx_array_dtype(bias) != .float32) return null;
+    if (!rowsServesMin(L, E, k, min_rows) or mlx.mlx_array_dtype(logits) != .float32 or mlx.mlx_array_dtype(bias) != .float32) return null;
     const kr = try kern(&rows_kernel, "dsv41_pf_route_rows", &ROWS_INS, &ROWS_OUTS, ROWS_SOURCE);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -134,6 +150,45 @@ pub fn packFast(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize, pla
 /// Same counting-sort pack for small-M batched decode (`L >= 2`, avoiding 24-launch `argsort` fallback).
 pub fn packSmallM(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize) !?Sorted {
     return packFastMin(sc, flat, wts, k, experts, false, 2);
+}
+
+/// Fused 1-launch Small-M route pack + BM-tile scan (`P <= 1024, E <= 512`), replacing 4 serial 1-TG launches.
+pub fn packAndScanTilesSmallM(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize, bm: c_int) !?SortedTiles {
+    const n: usize = mlx.mlx_array_size(flat);
+    if (mlx.mlx_array_ndim(flat) != 1 or mlx.mlx_array_ndim(wts) != 1 or mlx.mlx_array_size(wts) != n) return null;
+    if (mlx.mlx_array_dtype(flat) != .uint32 or mlx.mlx_array_dtype(wts) != .float32) return null;
+    if (k == 0 or n == 0 or n > 1024 or n % k != 0 or n / k < 2) return null;
+    if (experts == 0 or experts > 512 or bm <= 0) return null;
+    const max_tiles: c_int = @divTrunc(ci(n) + bm - 1, bm) + @min(ci(experts), ci(n));
+    const kr = blk: {
+        _ = std.c.pthread_mutex_lock(&tile_prep_mu);
+        defer _ = std.c.pthread_mutex_unlock(&tile_prep_mu);
+        if (tile_prep_kernel == null) {
+            tile_prep_kernel = try dsv41.buildKernel("dsv41_pf_route_tile_prep", &TILE_PREP_INS, &TILE_PREP_OUTS, TILE_PREP_SOURCE, "");
+        }
+        break :blk tile_prep_kernel.?;
+    };
+    if (!tile_prep_logged.swap(true, .monotonic)) {
+        log.info("[dsv41] NVFP4_DS41_BATCH_ROUTE_FUSE=1 engaged (1-launch pack+scanTiles, P={d}, E={d}, BM={d})\n", .{ n, experts, bm });
+    }
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(n)}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(n)}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{max_tiles * 4}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "E", ci(experts)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", ci(k)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM", bm));
+    const o = try apply(sc, kr, &.{ flat, wts }, cfg, 6);
+    return .{
+        .sorted = .{ .inv = o[0], .sidx = o[1], .rows = o[2], .w = o[3] },
+        .tiles = o[4],
+        .count = o[5],
+        .max_tiles = max_tiles,
+    };
 }
 
 fn packFastMin(sc: *dsv41.Scope, flat: A, wts: A, k: usize, experts: usize, plant: bool, min_rows: usize) !?Sorted {

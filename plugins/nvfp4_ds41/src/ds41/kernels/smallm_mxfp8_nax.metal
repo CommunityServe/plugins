@@ -3,7 +3,8 @@
 // BM=16, BN=32, template NSG=4 or 8 (128 or 256 threads/TG, split-K across NSG simdgroups, K step=32 = 1 MXFP8 group).
 // Register-only MXFP8 decode (zero weight SMEM, zero barriers inside K loop, 8/16 KiB SMEM for final partial sum).
 // Supports both 2D (G=1: q_kv, wq_b, wo_b, shared_gu, shared_down, idx.wq_b, main_proj) and 3D grouped (G=8: wo_a) via grid.z.
-// Template ints: KD, N, G, FOLD, NSG. Template dtypes: T (= bfloat16_t), OT (= bfloat16_t).
+// ROW_MAJOR_G=0: x [G, L, KD] -> y [G, L, N]. ROW_MAJOR_G=1 (G>1): x [L, G, KD] -> y [L, G * N] (zero-copy wo_a).
+// Template ints: KD, N, G, FOLD, NSG, ROW_MAJOR_G, SWAP_GRID. Template dtypes: T (= bfloat16_t), OT (= bfloat16_t).
 
 constexpr int BN = 32;
 constexpr int KQ = KD / NSG;
@@ -11,11 +12,11 @@ static_assert(NSG == 4 || NSG == 8, "NSG must be 4 or 8");
 static_assert(KD % (NSG * 32) == 0, "KD must be multiple of NSG * 32");
 static_assert(N % BN == 0, "N must be multiple of 32");
 
-const int L = int(x_shape[G > 1 ? 1 : 0]);
+const int L = int(x_shape[(G > 1 && ROW_MAJOR_G == 0) ? 1 : 0]);
 const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
-const int n0 = int(threadgroup_position_in_grid.x) * BN;
-const int r0 = int(threadgroup_position_in_grid.y) * 16;
+const int n0 = int(SWAP_GRID != 0 ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x) * BN;
+const int r0 = int(SWAP_GRID != 0 ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y) * 16;
 const uint g_idx = threadgroup_position_in_grid.z;
 if (r0 >= L || n0 >= N || g_idx >= uint(G)) return;
 
@@ -32,22 +33,19 @@ auto a = op.template get_left_input_cooperative_tensor<T, T, float>();
 auto b = op.template get_right_input_cooperative_tensor<T, T, float>();
 auto ca = op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
-auto cb = op.template get_destination_cooperative_tensor<
-    metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
-for (short e = 0; e < 16; ++e) {
-  ca[e] = 0.0f;
-  cb[e] = 0.0f;
-}
+for (short e = 0; e < 16; ++e) ca[e] = 0.0f;
 
 const int k_base = int(sg) * KQ;
 const int k0 = k_base + 2 * int(fn);
-const device T* x_g = x + size_t(g_idx) * size_t(L) * size_t(KD);
+const device T* x_g = (ROW_MAJOR_G != 0) ? (x + size_t(g_idx) * size_t(KD)) : (x + size_t(g_idx) * size_t(L) * size_t(KD));
+const size_t x_row_stride = (ROW_MAJOR_G != 0) ? (size_t(G) * size_t(KD)) : size_t(KD);
 const device uint32_t* w_g = w + size_t(g_idx) * size_t(N) * size_t(KD / 4);
 const device uint8_t* s_g = scales + size_t(g_idx) * size_t(N) * size_t(KD / 32);
-device OT* y_g = y + size_t(g_idx) * size_t(L) * size_t(N);
+device OT* y_g = (ROW_MAJOR_G != 0) ? (y + size_t(g_idx) * size_t(N)) : (y + size_t(g_idx) * size_t(L) * size_t(N));
+const size_t y_row_stride = (ROW_MAJOR_G != 0) ? (size_t(G) * size_t(N)) : size_t(N);
 
 const device T* xr[2];
-for (short i = 0; i < 2; ++i) xr[i] = x_g + size_t(metal::min(r0 + fm + 8 * i, L - 1)) * size_t(KD) + k0;
+for (short i = 0; i < 2; ++i) xr[i] = x_g + size_t(metal::min(r0 + fm + 8 * i, L - 1)) * x_row_stride + k0;
 
 const device uint2* wr[2][2];
 const device uint8_t* sr[2][2];
@@ -62,6 +60,10 @@ for (short tn = 0; tn < 2; ++tn) {
 }
 
 constexpr int NG = KQ / 32;
+auto cb = op.template get_destination_cooperative_tensor<
+    metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+for (short e = 0; e < 16; ++e) cb[e] = 0.0f;
+
 #pragma clang loop unroll_count(2)
 for (int gi = 0; gi < NG; ++gi) {
   metal::vec<T, 8> xv[2];
@@ -141,6 +143,6 @@ if (t < 128u) {
       }
       o[k] = OT(s0);
     }
-    *(device metal::vec<OT, 4>*)(y_g + size_t(row) * size_t(N) + size_t(n0 + h0)) = o;
+    *(device metal::vec<OT, 4>*)(y_g + size_t(row) * y_row_stride + size_t(n0 + h0)) = o;
   }
 }

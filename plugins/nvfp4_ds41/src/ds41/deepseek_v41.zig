@@ -5689,6 +5689,14 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
     const L = dim(r, 0);
     // A stage's whole groups under a tensor split; an outside plugin's `wo_a` (no `w`) the config's.
     const og = if (ly.wo_a.ext != null) m.cfg.dsv4_o_groups else dim(ly.wo_a.w, 0);
+    if (inMultiStreamGroup() and dkern.smallm_mxfp8_nax.on() and dkern.smallm_mxfp8_nax.woaNoCopyOn() and
+        ly.wo_a.ext == null and ly.wo_a.s.ctx != null and ly.wo_a.qp.mode == .mxfp8 and ly.wo_a.qp.bits == 8 and ly.wo_a.qp.group_size == 32 and ly.wo_a.b.ctx == null and !ly.wo_a.denseAt(L))
+    {
+        const x3 = try sc.reshape(r, &.{ ci(L), ci(og), -1 });
+        if (try dkern.smallm_mxfp8_nax.applyGroupedRowMajor(sc, x3, ly.wo_a.w, ly.wo_a.s)) |oa| {
+            return ly.wo_b.apply(sc, oa);
+        }
+    }
     return ly.wo_b.apply(sc, try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &.{ 1, 0, 2 }), null)); // [og, L, in]
 }
 
@@ -6809,7 +6817,13 @@ pub var router_bf16_plant = false;
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
-    if (L > region_rows) {
+    const small_batch_gate = L > region_rows and L <= 192 and inMultiStreamGroup() and batchGateBf16On() and mlx.streamIsGpu(sc.s);
+    if (small_batch_gate) {
+        if (!batch_gate_bf16_logged.swap(true, .monotonic)) {
+            log.info("[dsv41] NVFP4_DS41_BATCH_GATE_BF16=1 engaged (direct bf16 gate_kernel, L={d}, E={d})\n", .{ L, E });
+        }
+    }
+    if (L > region_rows and !small_batch_gate) {
         // NVFP4_DS41_PF_ROUTER_BF16: x and gate_w both bf16, the MMA in bf16 (exact products; `routerSum`).
         if (lev.onUnlessZero(.PF_ROUTER_BF16)) if (routerSum(L, E, dim(x, 1))) |sum| if (try ggemm.bf16F32(sc.s, x, ly.gate_w, device.naxAvailable(), sum)) |y| {
             if (!router_bf16_logged.swap(true, .monotonic)) log.info(lev.line(.PF_ROUTER_BF16) ++ " ({d} rows)\n", .{L});
@@ -6852,7 +6866,8 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     const norm = m.cfg.moe_route_norm and K > 1;
     // NVFP4_DS41_PF_ROUTE_PACK: a prompt's top-6 on a simdgroup a row with `routeScaled`'s down scale
     // (route.metal's words, then the same product).
-    if (pfroute.on()) if (try pfroute.routeRows(sc, logits, bias, scal, ly.experts.scale[2], K, norm, false)) |o| {
+    const route_min: usize = if (inMultiStreamGroup() and batchRouteFuseOn()) 2 else 33;
+    if (pfroute.on()) if (try pfroute.routeRowsMin(sc, logits, bias, scal, ly.experts.scale[2], K, norm, false, route_min)) |o| {
         if (route_tap) |t| try t.ids.append(t.gpa, sc.out(o[0]));
         return .{ .idx = o[0], .wts = o[1] };
     };
@@ -10458,6 +10473,29 @@ var batch_kv_rows_kern: ?mlx.mlx_fast_metal_kernel = null;
 var batch_rope_qat_kern: ?mlx.mlx_fast_metal_kernel = null;
 var batch_rope_logged: std.atomic.Value(bool) = .init(false);
 
+/// `NVFP4_DS41_BATCH_GATE_BF16`: default ON under `batchZeroMlxOn()` (killable via `=0`); direct bf16 `gate_kernel`
+/// for `L in 17..192` in multi-stream groups (eliminates 5.0x DRAM amplification from f32 weight cast + split-K matmul).
+fn batchGateBf16On() bool {
+    if (!batchZeroMlxOn()) return false;
+    if (std.c.getenv("NVFP4_DS41_BATCH_GATE_BF16")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return !std.mem.eql(u8, s, "0");
+    }
+    return true;
+}
+var batch_gate_bf16_logged: std.atomic.Value(bool) = .init(false);
+
+/// `NVFP4_DS41_BATCH_ROUTE_FUSE`: default ON under `batchZeroMlxOn()` (killable via `=0`); lowers `pfroute.routeRows`
+/// to `L >= 2` and runs fused 1-launch `pf_route_tile_prep` replacing 4 serial 1-TG launches (0-ULP bit-exact).
+fn batchRouteFuseOn() bool {
+    if (!batchZeroMlxOn()) return false;
+    if (std.c.getenv("NVFP4_DS41_BATCH_ROUTE_FUSE")) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return !std.mem.eql(u8, s, "0");
+    }
+    return true;
+}
+
 fn batchRopeKernels() !struct { q: mlx.mlx_fast_metal_kernel, kv: mlx.mlx_fast_metal_kernel, qat: mlx.mlx_fast_metal_kernel } {
     _ = std.c.pthread_mutex_lock(&batch_rope_mu);
     defer _ = std.c.pthread_mutex_unlock(&batch_rope_mu);
@@ -10685,7 +10723,15 @@ fn moePrefillSmallMFp4Parts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, 
     const dt = mlx.mlx_array_dtype(x);
     const flat = try sc.reshape(try sc.astype(idx, .uint32), &.{ci(n)});
     const wts_flat = try sc.reshape(try sc.astype(wts, .float32), &.{ci(n)});
-    const sp = try sortPairsSmallM(sc, flat, wts_flat, k, dim(e.down.w, 0));
+    const E = dim(e.down.w, 0);
+    if (inMultiStreamGroup() and batchRouteFuseOn() and lev.onUnlessZero(.PF_MOE_EPI) and pfroute.on()) {
+        if (try pfroute.packAndScanTilesSmallM(sc, flat, wts_flat, k, E, dkern.smallm_moe_fp4.BM)) |st| {
+            const pt: dkern.smallm_moe_fp4.PreTiles = .{ .tiles = st.tiles, .count = st.count, .max_tiles = st.max_tiles };
+            const dn = try dkern.smallm_moe_fp4.runSortedWithTiles(sc, m, ly, x, st.sorted.rows, st.sorted.sidx, st.sorted.w, pt) orelse return null;
+            return .{ .dn = dn, .inv = st.sorted.inv, .sh = try sc.astype(sh, dt), .tok = false };
+        }
+    }
+    const sp = try sortPairsSmallM(sc, flat, wts_flat, k, E);
     const dn = try dkern.smallm_moe_fp4.runSorted(sc, m, ly, x, sp.rows, sp.sidx, sp.w) orelse return null;
     return .{ .dn = dn, .inv = sp.inv, .sh = try sc.astype(sh, dt), .tok = false };
 }
@@ -10985,31 +11031,21 @@ fn batchedZeroMlxLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *
             }
         }
     }
-    // 3. Per-lane KV write + compressor/indexer + attention (disjoint states overlap on concurrent encoder).
-    const heads = try gpa.alloc(A, N);
-    defer gpa.free(heads);
+    // 3. Per-lane KV write + compressor/indexer + attention (disjoint states overlap on concurrent encoder;
+    // when `BATCH_ATTN_B4=1`, attention + merge run in 4-lane batched launches without per-lane `q` slices or `heads` concat).
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
-    for (heads, states, 0..) |*o, st, k| {
-        var ssc = Scope.init(gpa, m.s);
-        defer ssc.deinit();
-        const lo, const hi = sp.bounds(k);
-        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
-        const pj: Proj = if (roped_all) |ra| .{
-            .q = try ssc.slice(ra.q, 0, lo, hi),
-            .kv = try ssc.slice(ra.kv, 0, lo, hi),
-            .qr = try ssc.slice(ra.qr, 0, lo, hi),
-        } else blk_rp: {
-            const rows: Proj = .{
-                .q = try ssc.slice(q_rows.q, 0, lo, hi),
-                .kv = try ssc.slice(q_rows.kv, 0, lo, hi),
-                .qr = try ssc.slice(q_rows.qr, 0, lo, hi),
-            };
-            break :blk_rp try ropeProj(&ssc, m, ly, ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
-        };
-        if (use_batch_ci) {
+    const use_b4_attn = use_batch_ci and roped_all != null and pos_i32.ctx != null and dkern.attn.batchB4On() and dkern.attn.tileOn() and N >= 2;
+    const heads_all = if (use_b4_attn) blk_b4: {
+        const ra = roped_all.?;
+        var lane_attns: [region_rows]dkern.attn.LaneAttn = undefined;
+        for (states, 0..) |st, k| {
+            var ssc = Scope.init(gpa, m.s);
+            defer ssc.deinit();
+            const lo, const hi = sp.bounds(k);
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
             const ls = &st.layers[li];
             const p0 = st.n;
-            try ls.win.write(pj.kv, p0, ssc.s);
+            try ls.win.write(try ssc.slice(ra.kv, 0, lo, hi), p0, ssc.s);
             const clen = (p0 + hi - lo) / ly.ratio;
             if (comp_proj_all.ctx != null) {
                 const cp_k = try ssc.slice(comp_proj_all, 0, lo, hi);
@@ -11028,15 +11064,85 @@ fn batchedZeroMlxLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *
                 }
                 if (pp.on()) pp.mark(.indexer, &.{ sh.topk, sh.cand });
             }
-            const comp_rows = if (clen > 0 and sh.topk.ctx != null) try ssc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, ssc.s)) else none;
-            o.* = try sc.keep(ssc.out(try attnDecode(&ssc, m, ly, pj.q, ls.win, comp_rows, sh.topk, p0, scale, ropeFor(m, li).inv)));
-        } else {
-            o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(pa.h, 0, lo, hi), st.n, &sh, pj)));
+            hold(&sp.topks[k], sh.topk);
+            hold(&sp.cands[k], sh.cand);
+            const comp_rows = if (clen > 0 and sp.topks[k].ctx != null) try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s)) else none;
+            lane_attns[k] = .{ .win = ls.win, .comp = comp_rows, .topk = sp.topks[k], .p0 = p0, .lo = lo, .hi = hi };
         }
-        hold(&sp.topks[k], sh.topk);
-        hold(&sp.cands[k], sh.cand);
-    }
-    const heads_all = try sc.concat(heads, 0);
+        var blk_heads: [region_rows]A = undefined;
+        var n_blks: usize = 0;
+        var b0: usize = 0;
+        while (b0 < N) : (b0 += 4) {
+            const b1 = @min(b0 + 4, N);
+            const r_lo = lane_attns[b0].lo;
+            const r_hi = lane_attns[b1 - 1].hi;
+            const q_blk = if (b0 == 0 and b1 == N) ra.q else try sc.slice(ra.q, 0, r_lo, r_hi);
+            const pos_blk = if (b0 == 0 and b1 == N) pos_i32 else try sc.slice(pos_i32, 0, r_lo, r_hi);
+            if (b1 - b0 >= 2) if (try dkern.attn.forwardBatchB4(&sc, m, ly, q_blk, pos_blk, lane_attns[b0..b1], scale, ropeFor(m, li).inv)) |hb| {
+                blk_heads[n_blks] = hb;
+                n_blks += 1;
+                continue;
+            };
+            for (b0..b1) |k| {
+                const ln = lane_attns[k];
+                const q_k = try sc.slice(ra.q, 0, ln.lo, ln.hi);
+                blk_heads[n_blks] = try attnDecode(&sc, m, ly, q_k, ln.win, ln.comp, ln.topk, ln.p0, scale, ropeFor(m, li).inv);
+                n_blks += 1;
+            }
+        }
+        break :blk_b4 if (n_blks == 1) blk_heads[0] else try sc.concat(blk_heads[0..n_blks], 0);
+    } else blk_per: {
+        const heads = try gpa.alloc(A, N);
+        defer gpa.free(heads);
+        for (heads, states, 0..) |*o, st, k| {
+            var ssc = Scope.init(gpa, m.s);
+            defer ssc.deinit();
+            const lo, const hi = sp.bounds(k);
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k] };
+            const pj: Proj = if (roped_all) |ra| .{
+                .q = try ssc.slice(ra.q, 0, lo, hi),
+                .kv = try ssc.slice(ra.kv, 0, lo, hi),
+                .qr = try ssc.slice(ra.qr, 0, lo, hi),
+            } else blk_rp: {
+                const rows: Proj = .{
+                    .q = try ssc.slice(q_rows.q, 0, lo, hi),
+                    .kv = try ssc.slice(q_rows.kv, 0, lo, hi),
+                    .qr = try ssc.slice(q_rows.qr, 0, lo, hi),
+                };
+                break :blk_rp try ropeProj(&ssc, m, ly, ropeFor(m, li).fwd, rows, try ssc.i(ci(st.n)));
+            };
+            if (use_batch_ci) {
+                const ls = &st.layers[li];
+                const p0 = st.n;
+                try ls.win.write(pj.kv, p0, ssc.s);
+                const clen = (p0 + hi - lo) / ly.ratio;
+                if (comp_proj_all.ctx != null) {
+                    const cp_k = try ssc.slice(comp_proj_all, 0, lo, hi);
+                    if (!try compressFused(&ssc, m, st, li, cp_k, p0)) try compressFrom(&ssc, m, st, li, &ly.comp.?, cp_k, p0);
+                    if (pp.on()) markComp(ls);
+                }
+                if (ly.idx != null) {
+                    if (clen > 0 and idx_q_raw_all.ctx != null) {
+                        const iq_k = if (idx_q_all.ctx != null)
+                            try ssc.slice(idx_q_all, 0, lo, hi)
+                        else
+                            try ropeQat(&ssc, m, try ssc.slice(idx_q_raw_all, 0, lo, hi), m.rope_yarn.fwd, try ssc.i(ci(p0)), 1.0, .fp4_ue8m0, .float32);
+                        sh.topk = try indexerQ(&ssc, m, st, li, try ssc.slice(idx_w_all, 0, lo, hi), iq_k, p0, &sh);
+                    } else {
+                        sh.topk = none;
+                    }
+                    if (pp.on()) pp.mark(.indexer, &.{ sh.topk, sh.cand });
+                }
+                const comp_rows = if (clen > 0 and sh.topk.ctx != null) try ssc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, ssc.s)) else none;
+                o.* = try sc.keep(ssc.out(try attnDecode(&ssc, m, ly, pj.q, ls.win, comp_rows, sh.topk, p0, scale, ropeFor(m, li).inv)));
+            } else {
+                o.* = try sc.keep(ssc.out(try attentionHeads(&ssc, m, st, li, try ssc.slice(pa.h, 0, lo, hi), st.n, &sh, pj)));
+            }
+            hold(&sp.topks[k], sh.topk);
+            hold(&sp.cands[k], sh.cand);
+        }
+        break :blk_per try sc.concat(heads, 0);
+    };
     if (pp.on()) pp.mark(.attn_core, &.{heads_all});
     // 4. Batched wo_a + wo_b + FFN pre-norm + MoE + HC expand (1x weight read across all N lanes).
     const ao = try abl.ablate(&sc, m, try attnOutRoped(&sc, m, ly, heads_all));
@@ -11965,31 +12071,75 @@ pub fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize,
         }
         roped_all = try batchRopeProj(sc, m, ly, m.rope_plain.fwd, rows, try sc.ints(pos_buf, &.{ci(states.len * B)}));
     }
-    for (states, heads, 0..) |st, *o, k| {
-        const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
-        if (at) |g| {
-            o.* = try dsparkHeads(sc, m, ly, mine, if (g.slots.ctx != null) try sc.take(st.ds[si].buf, g.slots, 0) else try st.ds[si].readAt(sc, g.n, g.window), g.n);
-            continue;
+    var r_b4: ?A = null;
+    if (use_batch_dspark and roped_all != null and at == null and dkern.dspark_attn.on() and dkern.dspark_attn.batchB4On()) {
+        const ra = roped_all.?;
+        const blk_out = try m.gpa.alloc(A, (states.len + 3) / 4);
+        defer m.gpa.free(blk_out);
+        var n_blks: usize = 0;
+        var ok_b4 = true;
+        var k0: usize = 0;
+        while (k0 < states.len) : (k0 += 4) {
+            const k1 = @min(k0 + 4, states.len);
+            const nb = k1 - k0;
+            const q_blk = if (k0 == 0 and k1 == states.len) ra.q else try sc.slice(ra.q, 0, k0 * B, k1 * B);
+            const kv_blk = if (k0 == 0 and k1 == states.len) ra.kv else try sc.slice(ra.kv, 0, k0 * B, k1 * B);
+            if (nb >= 2) {
+                var slanes: [4]dkern.dspark_attn.StageLane = undefined;
+                for (0..nb) |j| {
+                    const st = states[k0 + j];
+                    slanes[j] = .{ .ring = st.ds[si], .pos0 = st.n, .window = @min(m.cfg.sliding_window, st.n) };
+                }
+                if (try dkern.dspark_attn.runBatchB4(sc, m, ly, q_blk, kv_blk, slanes[0..nb], B)) |hb| {
+                    blk_out[n_blks] = hb;
+                    n_blks += 1;
+                    continue;
+                }
+                ok_b4 = false;
+                break;
+            } else {
+                const st = states[k0];
+                const window = @min(m.cfg.sliding_window, st.n);
+                const keys = try st.ds[si].read(sc, st.n - window, st.n);
+                const pos_s = try sc.i(ci(st.n));
+                if (try dkern.dspark_attn.runBf16(sc, m, ly, q_blk, kv_blk, keys, window, pos_s)) |h1| {
+                    blk_out[n_blks] = h1;
+                    n_blks += 1;
+                    continue;
+                }
+                ok_b4 = false;
+                break;
+            }
         }
-        const window = @min(m.cfg.sliding_window, st.n);
-        const keys = try st.ds[si].read(sc, st.n - window, st.n);
-        const pos_s = try sc.i(ci(st.n));
-        if (use_batch_dspark and dkern.dspark_attn.on()) {
-            const pj: Proj = if (roped_all) |ra| .{
-                .q = try sc.slice(ra.q, 0, k * B, (k + 1) * B),
-                .kv = try sc.slice(ra.kv, 0, k * B, (k + 1) * B),
-                .qr = ra.qr,
-            } else try ropeProj(sc, m, ly, m.rope_plain.fwd, mine, pos_s);
-            if (try dkern.dspark_attn.runBf16(sc, m, ly, pj.q, pj.kv, keys, window, pos_s)) |h_bf16| {
-                o.* = h_bf16;
+        if (ok_b4) r_b4 = if (n_blks == 1) blk_out[0] else try sc.concat(blk_out[0..n_blks], 0);
+    }
+    const r = if (r_b4) |rb| rb else blk_h: {
+        for (states, heads, 0..) |st, *o, k| {
+            const mine: Proj = if (states.len == 1) rows else .{ .q = try sc.slice(rows.q, 0, k * B, (k + 1) * B), .kv = try sc.slice(rows.kv, 0, k * B, (k + 1) * B), .qr = rows.qr };
+            if (at) |g| {
+                o.* = try dsparkHeads(sc, m, ly, mine, if (g.slots.ctx != null) try sc.take(st.ds[si].buf, g.slots, 0) else try st.ds[si].readAt(sc, g.n, g.window), g.n);
                 continue;
             }
-            o.* = try dsparkHeadsAt(sc, m, ly, pj.q, pj.kv, keys, pos_s);
-            continue;
+            const window = @min(m.cfg.sliding_window, st.n);
+            const keys = try st.ds[si].read(sc, st.n - window, st.n);
+            const pos_s = try sc.i(ci(st.n));
+            if (use_batch_dspark and dkern.dspark_attn.on()) {
+                const pj: Proj = if (roped_all) |ra| .{
+                    .q = try sc.slice(ra.q, 0, k * B, (k + 1) * B),
+                    .kv = try sc.slice(ra.kv, 0, k * B, (k + 1) * B),
+                    .qr = ra.qr,
+                } else try ropeProj(sc, m, ly, m.rope_plain.fwd, mine, pos_s);
+                if (try dkern.dspark_attn.runBf16(sc, m, ly, pj.q, pj.kv, keys, window, pos_s)) |h_bf16| {
+                    o.* = h_bf16;
+                    continue;
+                }
+                o.* = try dsparkHeadsAt(sc, m, ly, pj.q, pj.kv, keys, pos_s);
+                continue;
+            }
+            o.* = try dsparkHeads(sc, m, ly, mine, keys, pos_s);
         }
-        o.* = try dsparkHeads(sc, m, ly, mine, keys, pos_s);
-    }
-    const r = if (states.len == 1) heads[0] else try sc.concat(heads, 0);
+        break :blk_h if (states.len == 1) heads[0] else try sc.concat(heads, 0);
+    };
     // Not under an ablation: the fused FFN takes the attention output before `abl.ablate` could.
     if (fused and m.ablation == null) if (try stageFfnFused(sc, m, ly, r, x, &pa.sp)) |f| {
         logOnce(&draft_ffn_logged, lev.line(.DRAFT_FUSED) ++ ": a batched DSpark stage's FFN on ffn_in and the fused MoE\n");
