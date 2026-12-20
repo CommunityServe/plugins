@@ -615,7 +615,14 @@ const CountingBackend = struct {
         return vt;
     }
 
-    fn makeContext(alloc: std.mem.Allocator, vt: *const qs.backend.VTable) qs.Context {
+    fn makeContext(alloc: std.mem.Allocator, vt: *const qs.backend.VTable) !qs.Context {
+        const stream_raw: *anyopaque = @ptrCast(&stream_sentinel);
+        const hold_ctx = try qs.HoldContext.createForQueue(
+            stream_raw,
+            vt.residencyAdd,
+            vt.residencyRemove,
+            vt.residencyCommit,
+        );
         return .{
             .allocator = alloc,
             .dev = .{
@@ -628,11 +635,25 @@ const CountingBackend = struct {
             },
             .queue = .{
                 .vt = vt,
-                .raw = @ptrCast(&stream_sentinel),
+                .raw = stream_raw,
             },
             .pipelines = qs.PipelineCache.init(alloc),
-            .wraps = qs.WrapCache.initWithVTable(alloc, vt),
+            .wraps = qs.WrapCache.initWithVTableAndHoldContext(alloc, vt, hold_ctx),
+            .hold_ctx = hold_ctx,
         };
+    }
+
+    fn deinitContext(ctx: *qs.Context) void {
+        if (ctx.hold_ctx) |hc| {
+            hc.closeOwner();
+            hc.waitForInflightHandlers();
+        }
+        ctx.wraps.deinit();
+        ctx.pipelines.deinit();
+        if (ctx.hold_ctx) |hc| {
+            hc.destroy();
+            ctx.hold_ctx = null;
+        }
     }
 };
 
@@ -658,11 +679,8 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(true);
-        var ctx = CountingBackend.makeContext(alloc, &vt);
-        defer {
-            ctx.wraps.deinit();
-            ctx.pipelines.deinit();
-        }
+        var ctx = try CountingBackend.makeContext(alloc, &vt);
+        defer CountingBackend.deinitContext(&ctx);
         try std.testing.expect(ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
@@ -716,11 +734,8 @@ test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering
     {
         CountingBackend.reset(alloc);
         const vt = CountingBackend.makeVTable(false);
-        var ctx = CountingBackend.makeContext(alloc, &vt);
-        defer {
-            ctx.wraps.deinit();
-            ctx.pipelines.deinit();
-        }
+        var ctx = try CountingBackend.makeContext(alloc, &vt);
+        defer CountingBackend.deinitContext(&ctx);
         try std.testing.expect(!ctx.queue.supportsResidency());
 
         const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
@@ -756,11 +771,8 @@ test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDT
 
     CountingBackend.reset(alloc);
     const vt = CountingBackend.makeVTable(true);
-    var ctx = CountingBackend.makeContext(alloc, &vt);
-    defer {
-        ctx.wraps.deinit();
-        ctx.pipelines.deinit();
-    }
+    var ctx = try CountingBackend.makeContext(alloc, &vt);
+    defer CountingBackend.deinitContext(&ctx);
 
     const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
     const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);

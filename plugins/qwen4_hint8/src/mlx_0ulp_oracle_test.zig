@@ -10,8 +10,8 @@
 //! - Override `QS_ORACLE_STRICT=0` for diagnostic sweeping without aborting on first mismatch.
 //! - Set `QS_ORACLE_VERBOSE=1` to print every individual passing row in dense boundary sweeps.
 //!
-//! Run on M5 Ultra 512 GB:
-//!   zig build gpu-test -Doptimize=ReleaseFast -Dquicksilver=... -Dturbonax=... \
+//! Run on Apple Silicon:
+//!   zig build gpu-test -Doptimize=ReleaseFast --fork=<rel-quicksilver> -Dquicksilver=true -Dturbonax=... \
 //!     -Dmlx-serve-kit=... -Dmlx-lib=<host/zig-out/bin> \
 //!     -Dgpu-filter="gpu-q4h8: MathOrder.mlx 0-ULP oracle"
 
