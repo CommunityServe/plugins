@@ -187,7 +187,17 @@ pub fn configuredDraftDepth() u32 {
 }
 
 fn configuredDflash2TreeW() u32 {
-    return parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 2, abi.max_round_tokens) orelse 0;
+    const base_raw = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W", 0, abi.max_round_tokens) orelse 0;
+    const base_w: u32 = if (base_raw < 2) 0 else base_raw;
+    if (base_w == 0) return 0;
+    const dense_raw = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", 0, abi.max_round_tokens) orelse 0;
+    const dense_w: u32 = if (dense_raw < 2) 0 else dense_raw;
+    var w: u32 = @max(base_w, dense_w);
+    if (parseEnvBoolOpt("MLX_SERVE_QWEN4_DFLASH2_CHAIN2") orelse false) {
+        const c2_w: u32 = parseEnvU32Opt("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", 9, @min(@as(u32, 16), abi.max_round_tokens)) orelse 15;
+        w = @max(w, c2_w);
+    }
+    return w;
 }
 
 pub fn dflash2SampleDraftEnabled() bool {
@@ -634,6 +644,22 @@ pub fn parseInto(c: *Config, dir: ?*const abi.PackDir, config_json: []const u8, 
     _ = dir;
 }
 
+/// Returns true iff `MLX_SERVE_DIAG` contains a comma-delimited `prompt-logits-dump=<val>`
+/// token with a non-empty value that is neither `"0"` nor `"false"` (case-insensitive).
+pub fn diagPromptLogitsDumpActive(raw_opt: ?[]const u8) bool {
+    const raw = raw_opt orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const tok = std.mem.trim(u8, part, " \t\r\n");
+        if (!std.mem.startsWith(u8, tok, "prompt-logits-dump=")) continue;
+        const val = std.mem.trim(u8, tok["prompt-logits-dump=".len..], " \t\r\n");
+        if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.ascii.eqlIgnoreCase(val, "false")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn facts(c: *Config) abi.Parsed {
     var p: abi.Parsed = .{ .private = c };
     p.caps = .{
@@ -648,14 +674,22 @@ pub fn facts(c: *Config) abi.Parsed {
             p.caps.batches_prefill = true;
         }
     }
-    if (@hasField(abi.Caps, "slot_state") and groupKvPoolEnabled() and !c.isFullLayer(0)) {
-        // Pool-bound batched slots store full-attention KV directly in `TrunkGroupKvPool` without
+    const zero_mlx_cap: bool = if (@hasDecl(kit, "zeroMlxEnabled")) kit.zeroMlxEnabled() else blk_z: {
+        const raw = std.c.getenv("MLX_SERVE_QWEN4_ZERO_MLX") orelse break :blk_z false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk_z std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    const diag_prompt_dump: bool = diagPromptLogitsDumpActive(
+        if (std.c.getenv("MLX_SERVE_DIAG")) |raw| std.mem.span(raw) else null,
+    );
+    if (@hasField(abi.Caps, "slot_state") and !diag_prompt_dump and (zero_mlx_cap or (groupKvPoolEnabled() and !c.isFullLayer(0)))) {
+        // Pool-bound batched slots and ZERO-MLX `NativeSlotCache` store KV/SSM natively without
         // populating host `KVCache.entries`, so `settleNativeRound` skips them cleanly while
         // `owns_decode_state + slot_state` lets the host track per-slot `cache.step` in
-        // `settleRow`/`forwardBatched` with full concurrent batching. Gating on `!c.isFullLayer(0)`
-        // guarantees every full-attention layer has `li > 0`, so `attn.kvCacheLayerIdx(c, qi, li)`
-        // never collides and never writes to layer 0 (preventing `KVCache.update` from
-        // double-incrementing `cache.step` on solo fallback or pool export).
+        // `forward`/`settleRow`/`forwardBatched` with full concurrent batching. Gating the non-zero-MLX
+        // pool path on `!c.isFullLayer(0)` guarantees every full-attention layer has `li > 0`, so
+        // `attn.kvCacheLayerIdx(c, qi, li)` never collides and never writes to layer 0 (preventing
+        // `KVCache.update` from double-incrementing `cache.step` on solo fallback or pool export).
         p.caps.owns_decode_state = true;
         p.caps.slot_state = true;
     }
@@ -822,6 +856,11 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
     try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_PATH", "/nonexistent/dflash2", 1));
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_PATH");
     defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    defer _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
     // The width is clamped to max_round_tokens (32); the block is the root plus at most 31 drafts.
     const Case = struct { tree_w: [*:0]const u8, block: u32 };
     for ([_]Case{ .{ .tree_w = "31", .block = 31 }, .{ .tree_w = "32", .block = 32 }, .{ .tree_w = "33", .block = 32 } }) |case| {
@@ -830,6 +869,25 @@ test "qwen4_hint8: DFlash2 tree width 31, 32 and 33 advertise a native block of 
         try std.testing.expectEqual(@as(u32, 1), p.spec.native_stages);
         try std.testing.expectEqual(case.block, p.spec.native_block);
     }
+    // TREE_W_DENSE widens native_block when TREE_W is enabled, and stays a no-op when TREE_W is unset or 0.
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "12", 1));
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE", "16", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    // CHAIN2 widens native_block to CHAIN2_MAX_W (default 15, clamped 9..16) when TREE_W is enabled.
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W_DENSE");
+    try std.testing.expectEqual(@as(u32, 12), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2", "1", 1));
+    try std.testing.expectEqual(@as(u32, 15), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "16", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W", "24", 1));
+    try std.testing.expectEqual(@as(u32, 16), facts(&c).spec.native_block);
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2");
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_CHAIN2_MAX_W");
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W", "0", 1));
+    try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
+    _ = unsetenv("MLX_SERVE_QWEN4_DFLASH2_TREE_W");
+    try std.testing.expectEqual(@as(u32, 8), facts(&c).spec.native_block);
 }
 
 test "qwen4_hint8: ple_ngram_quant selects the HINT4L or HINT4XL n-gram table and refuses by name any other table format" {
@@ -1055,5 +1113,32 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
     if (@hasField(abi.Caps, "slot_state")) {
         try std.testing.expect(!p_full0.caps.owns_decode_state);
         try std.testing.expect(!p_full0.caps.slot_state);
+    }
+
+    // Diagnostic prompt-logits-dump disables owns_decode_state/slot_state only when active with a non-empty, non-zero value.
+    _ = unsetenv("MLX_SERVE_DIAG");
+    defer _ = unsetenv("MLX_SERVE_DIAG");
+    try std.testing.expect(!diagPromptLogitsDumpActive(null));
+    try std.testing.expect(!diagPromptLogitsDumpActive(""));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump="));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump=0"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("prompt-logits-dump=FALSE"));
+    try std.testing.expect(!diagPromptLogitsDumpActive("foo-prompt-logits-dump=/tmp/d.bin"));
+    try std.testing.expect(diagPromptLogitsDumpActive("prompt-logits-dump=/tmp/d.bin"));
+    try std.testing.expect(diagPromptLogitsDumpActive("foo, prompt-logits-dump=/tmp/d.bin ,bar"));
+    try std.testing.expect(diagPromptLogitsDumpActive("prompt-logits-dump=0,prompt-logits-dump=/tmp/d.bin"));
+
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_DIAG", "prompt-logits-dump=0", 1));
+    const p_diag_off = facts(&c);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(p_diag_off.caps.owns_decode_state);
+        try std.testing.expect(p_diag_off.caps.slot_state);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_DIAG", "foo,prompt-logits-dump=/tmp/d.bin", 1));
+    const p_diag_on = facts(&c);
+    if (@hasField(abi.Caps, "slot_state")) {
+        try std.testing.expect(!p_diag_on.caps.owns_decode_state);
+        try std.testing.expect(!p_diag_on.caps.slot_state);
     }
 }

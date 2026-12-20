@@ -1,15 +1,20 @@
 .{
     .name = .qwen4_hint8,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0xfcab897c0aa673e7,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .mlx_serve_kit = .{ .path = "../../.kit/kit", .lazy = true },
         .turbonax = .{
-            .url = "https://github.com/davidtai/turbonax/archive/aa0091957f28c48d1923234ad29e6eeda053dca2.tar.gz",
-            .hash = "turbonax-0.1.0-1X9VxPPPgwBkJTMsYrYz9FuzG9CXeSDuQiNFuXydpyeL",
+            .url = "https://github.com/davidtai/turbonax/archive/25b193e5863c649cbf7e06e5a864d45358641579.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxNVbiACevfXJQ6R5i9FqbifzHVMs46UnkSGt8F-C",
+            .lazy = true,
+        },
+        .quicksilver = .{
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/2457a019b944f6d68e11fabbb315d1018d088482.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM-_92ABx5BoudZa22Pky3DAGvizGFMwoEESNQn3i",
             .lazy = true,
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "load_env.sh" },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "plugin.json", "config.zig", "src", "kernels", "NOTICE", "README.md", "qwen4_hint8.env", "qwen4_hint4l.env", "qwen4_hint4l_fast.env", "load_env.sh" },
 }

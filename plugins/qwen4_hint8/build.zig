@@ -4,7 +4,14 @@
 //! - `zig build mlx-free-test`: config.zig and plugin-rooted MLX-free tests.
 //! - `zig build gpu-test -Dmlx-lib=<dir>` / `gpu-test-build`: GPU parity & HINT8 tests against the server's MLX.
 //!
-//! Offline options:
+//! Offline / Quicksilver options:
+//! - `-Dquicksilver=true`: build against the pinned Quicksilver package in `build.zig.zon`.
+//! - `--fork=<cwd-relative path> -Dquicksilver=true`: override the Quicksilver dependency with a local checkout
+//!   (zero network fetch; Zig resolves `--fork` against the current working directory, e.g. `realpath --relative-to="$PWD" <qs>`).
+//!   Note: Zig resolves `--fork` across the whole package graph even when `-Dquicksilver=false` or unset (so a stale or
+//!   absolute `--fork` fails non-Quicksilver builds too), and `--fork` matches by package fingerprint/hash in `build.zig.zon`
+//!   (a mismatched `.hash` fails with "matched no quicksilver packages").
+//! - `-Dprecompile-metal=<bool>`: optional override forwarded to Quicksilver only when set (otherwise uses Quicksilver's default).
 //! - `-Dturbonax=<path>`: local TurboNAX checkout (zero network fetch; never touches `b.lazyDependency("turbonax", ...)`).
 //!   Without it, TurboNAX comes from `build.zig.zon`, pinned by URL and hash.
 //! - `-Dmlx-serve-kit=<path>`: staged kit folder overriding `../../.kit/kit`.
@@ -40,9 +47,35 @@ pub fn build(b: *std.Build) void {
     tc.addIncludePath(kit_root.path(b, "include"));
     const mlx_c = tc.createModule();
 
-    // Single-seam wrapper over `mlx_serve_raw` routing all custom Metal kernel
-    // creation/apply/free from both `qwen4_hint8` and `turbonax` through the
-    // server's `Host.kernel` + `HostGpu.launch` (`mlxlc`) cache when bound.
+    const qs_opt = b.option(
+        []const u8,
+        "quicksilver",
+        "Enable Quicksilver backend (true|false; for a local checkout use --fork=<cwd-relative path> -Dquicksilver=true)",
+    );
+    const precompile_metal = b.option(
+        bool,
+        "precompile-metal",
+        "Override Quicksilver's AOT Metal shader precompilation (forwarded only when set)",
+    );
+    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
+    const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding libmlx.dylib and libmlxc.dylib");
+    const gpu_filter_opt = b.option([]const u8, "gpu-filter", "Override gpu-test filter substring (default: gpu-q4h8:)");
+    const has_quicksilver: bool = if (qs_opt) |raw| blk: {
+        if (std.mem.eql(u8, raw, "true")) break :blk true;
+        if (std.mem.eql(u8, raw, "false")) break :blk false;
+        std.log.err("invalid -Dquicksilver='{s}': use --fork=<cwd-relative path> -Dquicksilver=true", .{raw});
+        b.invalid_user_input = true;
+        return;
+    } else false;
+    const qs_options = b.addOptions();
+    qs_options.addOption(bool, "has_quicksilver", has_quicksilver);
+    const qs_opts_mod = qs_options.createModule();
+    const qs_mods = buildQuicksilverModules(b, has_quicksilver, precompile_metal, mlx_serve_raw, mlx_c, target, optimize) orelse return;
+    const qs_mod = qs_mods.qs_mod;
+    const qs_bridge_mod = qs_mods.bridge_mod;
+
+    // Single-seam wrapper over `mlx_serve_raw` routing custom Metal kernels
+    // through Host.kernel/mlxlc, Quicksilver bridge, and 100% Native Metal (Zero-MLX) when enabled.
     const mlx_serve = b.createModule(.{
         .root_source_file = b.path("src/sdk_mlx_wrap.zig"),
         .target = target,
@@ -51,10 +84,12 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
             .{ .name = "mlx_c", .module = mlx_c },
+            .{ .name = "quicksilver_bridge", .module = qs_bridge_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
 
-    const tnx_opt = b.option([]const u8, "turbonax", "Local TurboNAX checkout path (offline build, zero network fetch)");
     const turbonax_mod = resolveTurbonax(b, tnx_opt, mlx_serve, target, optimize) orelse return;
 
     const root = b.createModule(.{
@@ -66,6 +101,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mlx_serve", .module = mlx_serve },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
 
@@ -119,7 +156,66 @@ pub fn build(b: *std.Build) void {
     mlx_free.dependOn(test_step);
     mlx_free.dependOn(&b.addRunArtifact(mlx_free_tests).step);
 
-    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod);
+    addGpuTests(b, target, optimize, mlx_serve, mlx_c, turbonax_mod, qs_mod, qs_opts_mod, mlx_lib, gpu_filter_opt);
+}
+
+const QuicksilverModules = struct {
+    qs_mod: *std.Build.Module,
+    bridge_mod: *std.Build.Module,
+};
+
+/// Quicksilver runtime + bridge modules: consumes `quicksilver`'s single-owner module graph via
+/// `build.zig.zon` `lazyDependency` (overridable offline with `--fork=<relative path>`) when
+/// `-Dquicksilver=true` is supplied; clean zero-overhead stub + `src/quicksilver_bridge_noop.zig` otherwise.
+fn buildQuicksilverModules(
+    b: *std.Build,
+    has_quicksilver: bool,
+    precompile_metal: ?bool,
+    mlx_serve_raw: *std.Build.Module,
+    mlx_c: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) ?QuicksilverModules {
+    if (!has_quicksilver) {
+        const wf_qs = b.addWriteFiles();
+        const stub_src = wf_qs.add("quicksilver_stub.zig", "pub const has_quicksilver: bool = false;\n");
+        const stub_mod = b.createModule(.{
+            .root_source_file = stub_src,
+            .target = target,
+            .optimize = optimize,
+        });
+        const bridge = b.createModule(.{
+            .root_source_file = b.path("src/quicksilver_bridge_noop.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "mlx_serve_raw", .module = mlx_serve_raw }},
+        });
+        return .{ .qs_mod = stub_mod, .bridge_mod = bridge };
+    }
+    const qs_dep = (if (precompile_metal) |pm|
+        b.lazyDependency("quicksilver", .{
+            .target = target,
+            .optimize = optimize,
+            .@"precompile-metal" = pm,
+        })
+    else
+        b.lazyDependency("quicksilver", .{
+            .target = target,
+            .optimize = optimize,
+        })) orelse return null;
+    const qs_mod = qs_dep.module("quicksilver");
+    const bridge = b.createModule(.{
+        .root_source_file = b.path("src/quicksilver_bridge.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_serve_raw", .module = mlx_serve_raw },
+            .{ .name = "mlx_c", .module = mlx_c },
+            .{ .name = "quicksilver", .module = qs_mod },
+        },
+    });
+    return .{ .qs_mod = qs_mod, .bridge_mod = bridge };
 }
 
 /// TurboNAX: `-Dturbonax=<path>` first, then the URL + hash pin in `build.zig.zon`.
@@ -160,10 +256,14 @@ fn addGpuTests(
     mlx_serve: *std.Build.Module,
     mlx_c: *std.Build.Module,
     turbonax_mod: *std.Build.Module,
+    qs_mod: *std.Build.Module,
+    qs_opts_mod: *std.Build.Module,
+    mlx_lib_opt: ?[]const u8,
+    gpu_filter_opt: ?[]const u8,
 ) void {
     const run_step = b.step("gpu-test", "Run HINT8 GPU tests against server MLX: -Dmlx-lib=<dir>");
     const build_step = b.step("gpu-test-build", "Compile HINT8 GPU tests: -Dmlx-lib=<dir>");
-    const mlx_lib = b.option([]const u8, "mlx-lib", "Directory holding libmlx.dylib and libmlxc.dylib") orelse {
+    const mlx_lib = mlx_lib_opt orelse {
         const fail = b.addFail("gpu-test needs -Dmlx-lib=<directory holding libmlx.dylib and libmlxc.dylib>");
         run_step.dependOn(&fail.step);
         build_step.dependOn(&fail.step);
@@ -178,6 +278,8 @@ fn addGpuTests(
             .{ .name = "mlx_serve", .module = mlx_serve },
             .{ .name = "mlx_c", .module = mlx_c },
             .{ .name = "turbonax", .module = turbonax_mod },
+            .{ .name = "quicksilver", .module = qs_mod },
+            .{ .name = "qs_options", .module = qs_opts_mod },
         },
     });
     mod.addLibraryPath(.{ .cwd_relative = mlx_lib });
@@ -187,7 +289,6 @@ fn addGpuTests(
     if (mod.resolved_target.?.result.os.tag == .macos) {
         for ([_][]const u8{ "CoreFoundation", "IOKit" }) |f| mod.linkFramework(f, .{});
     }
-    const gpu_filter_opt = b.option([]const u8, "gpu-filter", "Override gpu-test filter substring (default: gpu-q4h8:)");
     const active_filters: []const []const u8 = if (gpu_filter_opt) |f| blk: {
         const s = b.allocator.alloc([]const u8, 1) catch @panic("oom");
         s[0] = f;

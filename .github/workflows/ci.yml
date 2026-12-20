@@ -44,3 +44,8 @@ jobs:
         run: scripts/setup.sh
       - name: Every plugin compiles and passes its tests
         run: scripts/build.sh --all
+      - name: qwen4_hint8 builds and passes tests against pinned Quicksilver
+        run: |
+          cd plugins/qwen4_hint8
+          ../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true -Dprecompile-metal=false
+          ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true -Dprecompile-metal=false
