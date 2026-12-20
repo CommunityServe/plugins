@@ -120,10 +120,18 @@ pub const NativeWeightSource = struct {
     /// Build a `NativeWeightSource` over an already-opened `ShardedSafetensors` (takes ownership
     /// of `shards_in` on both success and failure). Registers all shard buffers into residency.
     pub fn initFromShards(allocator: Allocator, shards_in: qs.ShardedSafetensors) !*NativeWeightSource {
+        const ctx = try qs_mlx.getContext();
+        return initFromShardsWithContext(allocator, shards_in, ctx);
+    }
+
+    fn initFromShardsWithContext(
+        allocator: Allocator,
+        shards_in: qs.ShardedSafetensors,
+        ctx: *qs.Context,
+    ) !*NativeWeightSource {
         var shards = shards_in;
         errdefer shards.deinit();
 
-        const ctx = try qs_mlx.getContext();
         const resident_fn: ?*const fn (?*anyopaque, *anyopaque) void = if (ctx.queue.supportsResidency())
             &makeResidentCb
         else
@@ -461,10 +469,10 @@ test "gpu-q4h8: native_weights zero-copy Source get/cache/replace/release lifecy
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), data_ptr[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 4.0), data_ptr[3], 1e-6);
     // Unaligned safetensors header payload (8 + hdr.len not divisible by 128) is promoted to 128B alignment.
-    if (native.align_max_bytes >= 16) {
-        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(data_ptr) % qs.AlignedWeightArena.DEFAULT_ALIGNMENT);
-        try std.testing.expect(native.aligned_arena.copied_tensor_count >= 1);
-    }
+    try std.testing.expectEqual(@as(usize, 0), native.align_fail_count);
+    try std.testing.expect(native.align_max_bytes >= 16);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(data_ptr) % qs.AlignedWeightArena.DEFAULT_ALIGNMENT);
+    try std.testing.expect(native.aligned_arena.copied_tensor_count >= 1);
 
     // Replace swaps cached handle and takes ownership of replacement.
     const repl_vals = [_]f32{ 9.0, 8.0, 7.0, 6.0 };
@@ -483,4 +491,297 @@ test "gpu-q4h8: native_weights zero-copy Source get/cache/replace/release lifecy
     try std.testing.expect(src.releaseTensor(s1));
     try std.testing.expect(!src.releaseTensor(s1));
     try std.testing.expect(src.tensor("s.scales").ctx == null);
+}
+
+const CountingBackend = struct {
+    const EventKind = enum {
+        wrap_shard,
+        alloc_slab,
+        residency_add,
+        residency_remove,
+        residency_commit,
+        buffer_release,
+    };
+    const Event = struct {
+        kind: EventKind,
+        buf: ?*anyopaque,
+    };
+    const FakeBuf = struct {
+        backing: ?[]align(qs.types.APPLE_PAGE_SIZE) u8 = null,
+    };
+
+    var events_buf: [64]Event = undefined;
+    var event_len: usize = 0;
+    var fake_alloc: std.mem.Allocator = undefined;
+    var dev_sentinel: u8 = 0;
+    var stream_sentinel: u8 = 0;
+
+    fn reset(alloc: std.mem.Allocator) void {
+        event_len = 0;
+        fake_alloc = alloc;
+    }
+
+    fn record(kind: EventKind, buf: ?*anyopaque) void {
+        if (event_len < events_buf.len) {
+            events_buf[event_len] = .{ .kind = kind, .buf = buf };
+            event_len += 1;
+        }
+    }
+
+    fn events() []const Event {
+        return events_buf[0..event_len];
+    }
+
+    fn countKind(kind: EventKind) usize {
+        var n: usize = 0;
+        for (events()) |ev| {
+            if (ev.kind == kind) n += 1;
+        }
+        return n;
+    }
+
+    fn indexOf(kind: EventKind, buf: ?*anyopaque, start: usize) ?usize {
+        for (events()[start..], start..) |ev, idx| {
+            if (ev.kind == kind and (buf == null or ev.buf == buf)) return idx;
+        }
+        return null;
+    }
+
+    fn wrapHostNoCopy(_: *anyopaque, _: *anyopaque, _: usize) qs.Error!*anyopaque {
+        const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
+        fb.* = .{};
+        const raw: *anyopaque = @ptrCast(fb);
+        record(.wrap_shard, raw);
+        return raw;
+    }
+
+    fn bufferAlloc(_: *anyopaque, len: usize, domain: qs.backend.MemoryDomain) qs.Error!qs.backend.RawBuffer {
+        const fb = fake_alloc.create(FakeBuf) catch return qs.Error.OutOfMemory;
+        errdefer fake_alloc.destroy(fb);
+        const mem = fake_alloc.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), len) catch return qs.Error.OutOfMemory;
+        @memset(mem, 0);
+        fb.* = .{ .backing = mem };
+        const raw: *anyopaque = @ptrCast(fb);
+        record(.alloc_slab, raw);
+        return .{
+            .raw = raw,
+            .host_ptr = mem.ptr,
+            .len = len,
+            .domain = domain,
+        };
+    }
+
+    fn bufferRetain(buf: *anyopaque) ?*anyopaque {
+        return buf;
+    }
+
+    fn bufferPurge(_: *anyopaque) void {}
+
+    fn bufferRelease(buf: *anyopaque) void {
+        record(.buffer_release, buf);
+        const fb: *FakeBuf = @ptrCast(@alignCast(buf));
+        if (fb.backing) |m| fake_alloc.free(m);
+        fake_alloc.destroy(fb);
+    }
+
+    fn residencyAdd(_: *anyopaque, buf: *anyopaque) void {
+        record(.residency_add, buf);
+    }
+
+    fn residencyRemove(_: *anyopaque, buf: *anyopaque) void {
+        record(.residency_remove, buf);
+    }
+
+    fn residencyCommit(_: *anyopaque) void {
+        record(.residency_commit, null);
+    }
+
+    fn makeVTable(with_residency: bool) qs.backend.VTable {
+        var vt = qs.backend.metal.vtable;
+        vt.bufferAlloc = &bufferAlloc;
+        vt.bufferWrapHostNoCopy = &wrapHostNoCopy;
+        vt.bufferRetain = &bufferRetain;
+        vt.bufferPurge = &bufferPurge;
+        vt.bufferRelease = &bufferRelease;
+        if (with_residency) {
+            vt.residencyAdd = &residencyAdd;
+            vt.residencyRemove = &residencyRemove;
+            vt.residencyCommit = &residencyCommit;
+        } else {
+            vt.residencyAdd = null;
+            vt.residencyRemove = null;
+            vt.residencyCommit = null;
+        }
+        return vt;
+    }
+
+    fn makeContext(alloc: std.mem.Allocator, vt: *const qs.backend.VTable) qs.Context {
+        return .{
+            .allocator = alloc,
+            .dev = .{
+                .vt = vt,
+                .raw = @ptrCast(&dev_sentinel),
+                .info = .{
+                    .backend = .metal,
+                    .has_unified_memory = true,
+                },
+            },
+            .queue = .{
+                .vt = vt,
+                .raw = @ptrCast(&stream_sentinel),
+            },
+            .pipelines = qs.PipelineCache.init(alloc),
+            .wraps = qs.WrapCache.initWithVTable(alloc, vt),
+        };
+    }
+};
+
+test "qwen4_hint8: native_weights residencyAdd/Remove/Commit counts and ordering via counting vtable" {
+    const alloc = std.testing.allocator;
+    const hdr =
+        \\{"w.weight":        {"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}
+    ;
+    comptime std.debug.assert((8 + hdr.len) % 8 == 0);
+    comptime std.debug.assert((8 + hdr.len) % qs.AlignedWeightArena.DEFAULT_ALIGNMENT != 0);
+    const vals = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const payload = std.mem.sliceAsBytes(&vals);
+
+    const page_buf = try alloc.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
+    defer alloc.free(page_buf);
+    @memset(page_buf, 0);
+    const total_len = 8 + hdr.len + payload.len;
+    std.mem.writeInt(u64, page_buf[0..8], hdr.len, .little);
+    @memcpy(page_buf[8 .. 8 + hdr.len], hdr);
+    @memcpy(page_buf[8 + hdr.len .. total_len], payload);
+
+    // Arm 1: backend with residency hooks — pin counts and strict ordering on init, align-copy, and teardown.
+    {
+        CountingBackend.reset(alloc);
+        const vt = CountingBackend.makeVTable(true);
+        var ctx = CountingBackend.makeContext(alloc, &vt);
+        defer {
+            ctx.wraps.deinit();
+            ctx.pipelines.deinit();
+        }
+        try std.testing.expect(ctx.queue.supportsResidency());
+
+        const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
+        const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+
+        const wrap_idx = CountingBackend.indexOf(.wrap_shard, null, 0) orelse return error.TestUnexpectedResult;
+        const shard_buf = CountingBackend.events()[wrap_idx].buf.?;
+        const add_shard_idx = CountingBackend.indexOf(.residency_add, shard_buf, wrap_idx + 1) orelse return error.TestUnexpectedResult;
+        const commit_init_idx = CountingBackend.indexOf(.residency_commit, null, add_shard_idx + 1) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), CountingBackend.countKind(.residency_add));
+        try std.testing.expectEqual(@as(usize, 1), CountingBackend.countKind(.residency_commit));
+
+        // First tensor lookup triggers 128B aligned-slab promotion + residencyAdd + commitResidency.
+        const w = native.asSource().tensor("w.weight");
+        try std.testing.expect(w.ctx != null);
+        try std.testing.expectEqual(@as(usize, 0), native.align_fail_count);
+        try std.testing.expectEqual(@as(?[]const u8, null), native.align_last_err);
+        try std.testing.expect(native.align_max_bytes >= 16);
+        try std.testing.expectEqual(@as(usize, 1), native.aligned_arena.copied_tensor_count);
+        const data_ptr = qs_mlx.mlx_array_data_float32(.{ .ctx = w.ctx }) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(data_ptr) % qs.AlignedWeightArena.DEFAULT_ALIGNMENT);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), data_ptr[0], 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), data_ptr[3], 1e-6);
+
+        const alloc_slab_idx = CountingBackend.indexOf(.alloc_slab, null, commit_init_idx + 1) orelse return error.TestUnexpectedResult;
+        const slab_buf = CountingBackend.events()[alloc_slab_idx].buf.?;
+        const add_slab_idx = CountingBackend.indexOf(.residency_add, slab_buf, alloc_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const commit_slab_idx = CountingBackend.indexOf(.residency_commit, null, add_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_add));
+        try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_commit));
+
+        // Teardown must evict slab and shard buffers and commit residency strictly before releasing slabs.
+        native.deinit();
+
+        const rem_slab_idx = CountingBackend.indexOf(.residency_remove, slab_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const rem_shard_idx = CountingBackend.indexOf(.residency_remove, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const rel_shard_idx = CountingBackend.indexOf(.buffer_release, shard_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const rel_slab_idx = CountingBackend.indexOf(.buffer_release, slab_buf, commit_slab_idx + 1) orelse return error.TestUnexpectedResult;
+        const commit_teardown_idx = CountingBackend.indexOf(.residency_commit, null, @max(rem_slab_idx, rem_shard_idx) + 1) orelse return error.TestUnexpectedResult;
+
+        try std.testing.expect(rem_shard_idx < rel_shard_idx);
+        try std.testing.expect(rem_slab_idx < commit_teardown_idx);
+        try std.testing.expect(commit_teardown_idx < rel_slab_idx);
+        try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.residency_remove));
+        try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.buffer_release));
+        try std.testing.expect(CountingBackend.countKind(.residency_commit) >= 3);
+    }
+
+    // Arm 2: backend without residency hooks — supportsResidency() is false; 0 residency calls, all buffers released.
+    {
+        CountingBackend.reset(alloc);
+        const vt = CountingBackend.makeVTable(false);
+        var ctx = CountingBackend.makeContext(alloc, &vt);
+        defer {
+            ctx.wraps.deinit();
+            ctx.pipelines.deinit();
+        }
+        try std.testing.expect(!ctx.queue.supportsResidency());
+
+        const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
+        const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+        const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+        const w = native.asSource().tensor("w.weight");
+        try std.testing.expect(w.ctx != null);
+        try std.testing.expectEqual(@as(usize, 0), native.align_fail_count);
+        try std.testing.expectEqual(@as(usize, 1), native.aligned_arena.copied_tensor_count);
+        native.deinit();
+
+        try std.testing.expectEqual(@as(usize, 0), CountingBackend.countKind(.residency_add));
+        try std.testing.expectEqual(@as(usize, 0), CountingBackend.countKind(.residency_remove));
+        try std.testing.expectEqual(@as(usize, 0), CountingBackend.countKind(.residency_commit));
+        try std.testing.expectEqual(@as(usize, 2), CountingBackend.countKind(.buffer_release));
+    }
+}
+
+test "qwen4_hint8: native_weights FP8 null-dtype fails closed with UnsupportedDType" {
+    const alloc = std.testing.allocator;
+    const hdr =
+        \\{"fp8.weight": {"dtype":"F8_E4M3","shape":[4],"data_offsets":[0,4]}, "ok.weight": {"dtype":"F32","shape":[2],"data_offsets":[4,12]}}
+    ;
+    const ok_vals = [_]f32{ 3.5, -1.25 };
+    const page_buf = try alloc.alignedAlloc(u8, .fromByteUnits(qs.types.APPLE_PAGE_SIZE), qs.types.APPLE_PAGE_SIZE);
+    defer alloc.free(page_buf);
+    @memset(page_buf, 0);
+    const total_len = 8 + hdr.len + 4 + std.mem.sliceAsBytes(&ok_vals).len;
+    std.mem.writeInt(u64, page_buf[0..8], hdr.len, .little);
+    @memcpy(page_buf[8 .. 8 + hdr.len], hdr);
+    @memcpy(page_buf[8 + hdr.len .. 8 + hdr.len + 4], &[_]u8{ 0x38, 0x3c, 0x40, 0x44 });
+    @memcpy(page_buf[8 + hdr.len + 4 .. total_len], std.mem.sliceAsBytes(&ok_vals));
+
+    CountingBackend.reset(alloc);
+    const vt = CountingBackend.makeVTable(true);
+    var ctx = CountingBackend.makeContext(alloc, &vt);
+    defer {
+        ctx.wraps.deinit();
+        ctx.pipelines.deinit();
+    }
+
+    const bufs = [_][]align(std.heap.page_size_min) const u8{page_buf[0..total_len]};
+    const shards = try qs.ShardedSafetensors.parseFromBuffers(alloc, &bufs);
+    const native = try NativeWeightSource.initFromShardsWithContext(alloc, shards, &ctx);
+    defer native.deinit();
+
+    const fp8_meta = native.shards.getMeta("fp8.weight") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?qs.DType, null), fp8_meta.dtype);
+
+    // Direct copyAlignedMeta call must refuse null dtype with UnsupportedDType.
+    var probe_arena = qs.AlignedWeightArena.init(alloc);
+    defer probe_arena.deinit();
+    try std.testing.expectError(
+        error.UnsupportedDType,
+        copyAlignedMeta(&probe_arena, &ctx, &[_]u8{ 0x38, 0x3c, 0x40, 0x44 }, fp8_meta, null),
+    );
+
+    // Source.get on the FP8 tensor must fail closed (null handle), while F32 still succeeds cleanly.
+    const src = native.asSource();
+    try std.testing.expect(src.tensor("fp8.weight").ctx == null);
+    const ok_arr = src.tensor("ok.weight");
+    try std.testing.expect(ok_arr.ctx != null);
+    try std.testing.expectEqual(@as(usize, 0), native.align_fail_count);
 }
