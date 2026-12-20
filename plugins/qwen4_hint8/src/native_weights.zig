@@ -42,11 +42,6 @@ fn evictResidentCb(ctx_raw: ?*anyopaque, buf_raw: *anyopaque) void {
     }
 }
 
-fn evictWrapCb(ctx_raw: *anyopaque, buf_raw: *anyopaque) void {
-    const ctx: *qs.Context = @ptrCast(@alignCast(ctx_raw));
-    ctx.evictBufferResident(buf_raw);
-}
-
 fn copyAlignedMeta(
     arena: *qs.AlignedWeightArena,
     ctx: *qs.Context,
@@ -74,27 +69,13 @@ fn wrapBorrowedTensor(t: qs.Tensor) qs.Error!qs_mlx.mlx_array {
     return qs_mlx.fromArenaTensor(t);
 }
 
-/// Evict every shard's wrapped `MTLBuffer` pages from Metal's `MTLResidencySet` and `ctx.wraps`,
-/// committing residency ONCE after all shards are evicted (always strictly before `munmap`).
+/// Evict every shard's wrapped `MTLBuffer` pages from Metal's `MTLResidencySet` and `ctx.wraps`
+/// strictly before `munmap` (each removed `WrapEntry` evicts and commits through
+/// `HoldContext.evictResident` on drop, safe across in-flight CB completion and teardown).
 fn evictShardsFromContext(ctx: *qs.Context, shards: *const qs.ShardedSafetensors) void {
-    const has_residency = ctx.queue.supportsResidency();
-    var evicted_any = false;
     for (shards.shards) |*sf| {
         if (sf.data.len == 0) continue;
-        if (has_residency) {
-            ctx.wraps.invalidateRangeWithCallback(
-                @ptrCast(sf.data.ptr),
-                sf.data.len,
-                @ptrCast(ctx),
-                evictWrapCb,
-            );
-        } else {
-            ctx.wraps.invalidateRange(@ptrCast(sf.data.ptr), sf.data.len);
-        }
-        evicted_any = true;
-    }
-    if (evicted_any) {
-        ctx.commitResidency();
+        ctx.invalidateExternalRange(@ptrCast(sf.data.ptr), sf.data.len);
     }
 }
 
