@@ -3140,23 +3140,30 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     return m;
 }
 
-fn envBool1(name: [*:0]const u8) bool {
-    const p = std.c.getenv(name) orelse return false;
-    return p[0] == '1' and p[1] == 0;
-}
-
-/// Default ON under `NVFP4_DS41_ZERO_MLX=1` (unless explicitly `=0` or `NVFP4_DS41_EXACT=1`).
+/// Default ON under `NVFP4_DS41_ZERO_MLX=1` for lossless Zero-MLX accelerators (unless explicitly
+/// `=0` or `NVFP4_DS41_EXACT` is non-zero). Stays ON under `NVFP4_DS41_PRECISION=lossless`.
 pub fn envZeroMlxDefault(name: [*:0]const u8, model_eligible: bool) bool {
     if (std.c.getenv(name)) |raw| {
-        const s = std.mem.span(raw);
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (s.len > 0) return std.mem.eql(u8, s, "1");
     }
-    return model_eligible and @import("mlx_serve").zeroMlxEnabled() and !envBool1("NVFP4_DS41_EXACT");
+    const kit_mod = @import("mlx_serve");
+    return model_eligible and kit_mod.zeroMlxEnabled() and !kit_mod.exactNonZero();
+}
+
+/// Default ON under `NVFP4_DS41_ZERO_MLX=1` for lossy int8 paths (disabled by explicit `=0`,
+/// non-zero `NVFP4_DS41_EXACT`, or explicit `NVFP4_DS41_PRECISION=lossless`).
+pub fn envZeroMlxLossyDefault(name: [*:0]const u8, model_eligible: bool) bool {
+    if (std.c.getenv(name)) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return std.mem.eql(u8, s, "1");
+    }
+    return model_eligible and @import("mlx_serve").zeroMlxLossyDefaultsAllowed();
 }
 
 fn hint8HeadWanted(m: *const Dsv41Model) bool {
     const eligible = m.vocab >= 32768 and m.cfg.hidden_size >= 2048;
-    if (!envZeroMlxDefault("NVFP4_DS41_HINT8_HEAD", eligible)) return false;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_HINT8_HEAD", eligible)) return false;
     return m.act == .bfloat16 and mlx.streamIsGpu(m.s) and device.naxAvailable();
 }
 
@@ -3201,7 +3208,7 @@ fn initHeadHint8(m: *Dsv41Model, w: *Weights) !bool {
 
 /// Preconvert Engram `wkv` MXFP8 weights to `I8-H256-RF` at load (`NVFP4_DS41_PF_ENGRAM_HINT8`, default ON under Zero-MLX HINT8).
 fn loadEngramHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
-    if (!envZeroMlxDefault("NVFP4_DS41_PF_ENGRAM_HINT8", m.trunk8.plan.hint8())) return;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_PF_ENGRAM_HINT8", m.trunk8.plan.hint8())) return;
     if (m.engrams.len == 0 or m.act != .bfloat16 or !mlx.streamIsGpu(m.s) or !device.naxAvailable()) return;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -3224,7 +3231,7 @@ fn loadEngramHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
 
 /// Preconvert wide-layer grouped `wo_a` MXFP8 weights (`[og, N, K/4]`) to `og` `I8-H256-RF` matrices (`NVFP4_DS41_PF_WOA_HINT8`, default ON under Zero-MLX HINT8).
 fn loadWoaHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
-    if (!envZeroMlxDefault("NVFP4_DS41_PF_WOA_HINT8", m.trunk8.plan.hint8())) return;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_PF_WOA_HINT8", m.trunk8.plan.hint8())) return;
     if (!m.trunk8.plan.hint8() or m.trunk8.plan.layers == 0 or m.act != .bfloat16 or !mlx.streamIsGpu(m.s) or !device.naxAvailable()) return;
     const layers = @min(m.trunk8.plan.layers, m.n_layers);
     const table = try gpa.alloc(?[]pfint8.Hint8, layers);

@@ -98,6 +98,35 @@ them; a shell variable works the same.
   n-gram tables, the bf16 head.
 - Every switch, its class (EXACT, REORDER, TF32, DRAFT-ONLY, REQUANT, LOSSY), default and evidence:
   [src/ds41/LEVERS.md](src/ds41/LEVERS.md), rendered from `src/ds41/levers.zig` (a test holds the two together).
+
+### Quicksilver Zero-MLX (`NVFP4_DS41_ZERO_MLX=1`)
+
+When built with `-Dquicksilver=true` (pinned in `build.zig.zon` to `quicksilver-ai/quicksilver@3ed6e516`; pass
+`-Dquicksilver=<local-dir>` for offline builds) and started with `NVFP4_DS41_ZERO_MLX=1`, `nvfp4_ds41` runs 100%
+natively on Quicksilver Metal 4 with zero `libmlx` compute, weight, or KV calls.
+
+- **Runtime defaults**: When `NVFP4_DS41_ZERO_MLX=1` is enabled, the plugin automatically defaults
+  `QUICKSILVER_MATH_ORDER=mlx` and `TNX_QUANT_FAST=1` unless the user explicitly sets either variable in the
+  environment, so setting only `NVFP4_DS41_ZERO_MLX=1` runs the exact measured release stack.
+- **Lossy int8 defaults under `NVFP4_DS41_ZERO_MLX=1`**: Unlike Stock MLX (`NVFP4_DS41_ZERO_MLX=0`), Zero-MLX enables
+  six lossy int8 paths by default for throughput and memory headroom:
+  1. `NVFP4_DS41_HINT8_HEAD` — quantizes the dense BF16 LM head to `I8-H256-B256F` (+ `Q2-G64` rerank draft head) and releases the BF16 head.
+  2. `NVFP4_DS41_PF_WOA_HINT8` — converts wide-layer grouped `wo_a` MXFP8 weights to `I8-H256-RF` (on HINT8 trunk packs).
+  3. `NVFP4_DS41_PF_ENGRAM_HINT8` — converts Engram `wkv` MXFP8 weights to `I8-H256-RF` (on HINT8 trunk packs).
+  4. `NVFP4_DS41_FLASH_I8` (`=1` default, `=2` 2-scale nope+rope) — INT8 NAX Flash Attention for wide prompt spans.
+  5. `NVFP4_DS41_PF_IDX_I8` — INT8 NAX indexer scorer for wide prompt spans.
+  6. `NVFP4_DS41_PF_MOE_I8` (`=3` default: gate+up and down) — symmetric 256-block INT8 NAX activation quantization for routed MXFP4 MoE prefill GEMMs.
+- **Turning all six off**: Setting either `NVFP4_DS41_PRECISION=lossless` (explicitly) or `NVFP4_DS41_EXACT=1` (or
+  `=solo`) disables all six lossy int8 defaults at once while keeping Zero-MLX's lossless batched-decode and DSpark
+  accelerators on under `PRECISION=lossless`. Note that on a `HINT8-E4-N4` (`hint8_trunk`) pack, explicit
+  `NVFP4_DS41_PRECISION=lossless` also follows the upstream `levers.zig` contract (switching `PF_INT8=5` to `0` native
+  MXFP8 and enabling `HEAD8=1` unless `NVFP4_DS41_HEAD8=0` is also set). Individual switches can still be overridden
+  explicitly with `=0` or `=1` (or `=2` for `NVFP4_DS41_FLASH_I8`, `=0..3` for `NVFP4_DS41_PF_MOE_I8`).
+- **Measured quality (KLD on `sel-rp.txt` `sha256: 725d0a6e4ba957c7`, `yaqa-base`, 35/35 full 8,192-token chunks = 286,685 positions, vs DeepSeek-V4.1-Flash-1214 FP8 reference, `ppl_base = 5.6466`)**:
+  - Stock MLX `HINT8-E4-N4` (`T-RF`, BF16 head / `wo_a` / Engram / flash / indexer): `mean_kld = 0.009535 ± 0.000070`, `same_top_p = 96.06%`, `ppl_ratio = 1.0001`.
+  - `NVFP4_DS41_ZERO_MLX=1` (`HINT8_HEAD` + `PF_WOA_HINT8` + `PF_ENGRAM_HINT8`, flash/indexer BF16): `mean_kld = 0.012261 ± 0.000094` (`+0.00273` vs Stock MLX), `same_top_p = 95.39%`, `ppl_ratio = 1.0011`.
+  - `NVFP4_DS41_ZERO_MLX=1` full defaults (+ `FLASH_I8=1` + `PF_IDX_I8=1`): `mean_kld = 0.012714 ± 0.000084` (`+0.00318` vs Stock MLX), `same_top_p = 95.30%`, `ppl_ratio = 1.0002` (with `FLASH_I8=2`: `0.012558 ± 0.000093`, `same_top_p = 95.37%`, `ppl_ratio = 1.0004`).
+  - Official test-text KLD (`optq-wikitext2` and `code-ctx2-cont`) for the `0.4.0` build with only `NVFP4_DS41_ZERO_MLX=1` set (and with `NVFP4_DS41_PRECISION=lossless`) is pending final box measurement.
 - `MLX_SERVE_DIAG=dsv41-phase=<dir>` (diag, off by default): GPU time per forward phase, a synchronize at each, per
   prompt chunk, plain step, DSpark round and batch, as rows and per-request summaries in `<dir>`; the bare token logs
   each request's summary. `src/phase_prof.zig` (ported from mlx-serve's `diag-dsv41-phase` branch) says what each

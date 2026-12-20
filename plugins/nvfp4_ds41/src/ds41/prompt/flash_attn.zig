@@ -91,15 +91,7 @@ fn envI8Mode() u8 {
             return 0;
         }
     }
-    const exact = if (std.c.getenv("NVFP4_DS41_EXACT")) |p| blk: {
-        const t = std.mem.trim(u8, std.mem.span(p), " \t");
-        break :blk t.len > 0 and !std.mem.eql(u8, t, "0");
-    } else false;
-    const explicit_lossless = if (std.c.getenv("NVFP4_DS41_PRECISION")) |p|
-        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(p), " \t"), "lossless")
-    else
-        false;
-    return if (@import("mlx_serve").zeroMlxEnabled() and !exact and !explicit_lossless) 1 else 0;
+    return if (@import("mlx_serve").zeroMlxLossyDefaultsAllowed()) 1 else 0;
 }
 
 pub fn i8Mode() u8 {

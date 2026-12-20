@@ -7,8 +7,9 @@
 //!   (the directory holding its libmlx.dylib and libmlxc.dylib); `-Dgpu-filter=<text>` runs the tests whose names hold
 //!   it; `-Dslow-tests` the wide tests at the release's 384 experts; `gpu-test-build` only compiles them.
 //! - `zig build check`: the dylib's root and the GPU tests analysed, nothing emitted.
-//! - `-Dquicksilver=<dir>` (optional): link Quicksilver Metal 4 runtime (`NVFP4_DS41_ZERO_MLX=1`, 0% libmlx).
-//!   Without `-Dquicksilver`, Stock MLX `0.33.0` behavior is 100% unchanged.
+//! - `-Dquicksilver=true` (or `-Dquicksilver=<dir>`): link Quicksilver Metal 4 runtime (`NVFP4_DS41_ZERO_MLX=1`,
+//!   0% libmlx). `=true` fetches the pinned Quicksilver commit from `build.zig.zon`; `<dir>` builds offline against a
+//!   local checkout. Without `-Dquicksilver` (or `-Dquicksilver=false`), Stock MLX `0.33.0` behavior is 100% unchanged.
 //! - `-Dprecompile-metal` (optional, default true on macOS when `-Dquicksilver` is set): AOT precompile static
 //!   Quicksilver Metal shaders into embedded `.metallib`.
 //! The kit's expert stream (the copied runner reads a streamed bank through it) compiles its read pool in; the runner
@@ -31,16 +32,17 @@ pub fn build(b: *std.Build) void {
     const mlx_c = root.import_table.get("mlx_c").?;
     const steel = mlx_serve_raw.import_table.get("mlx_steel_sources").?;
 
-    const qs_opt = b.option([]const u8, "quicksilver", "Local Quicksilver checkout path (offline build, zero network fetch)");
+    const qs_opt = b.option([]const u8, "quicksilver", "Enable Quicksilver backend (true|false|<local-dir>; true uses pinned build.zig.zon)");
+    const has_quicksilver: bool = if (qs_opt) |raw| !std.mem.eql(u8, raw, "false") and !std.mem.eql(u8, raw, "0") and raw.len > 0 else false;
     const precompile_metal = b.option(
         bool,
         "precompile-metal",
-        "AOT precompile static Quicksilver Metal shaders into embedded .metallib (default: true on macOS when -Dquicksilver is set)",
-    ) orelse (qs_opt != null and target.result.os.tag == .macos);
+        "AOT precompile static Quicksilver Metal shaders into embedded .metallib (default: true on macOS when -Dquicksilver is enabled)",
+    ) orelse (has_quicksilver and target.result.os.tag == .macos);
     const qs_options = b.addOptions();
-    qs_options.addOption(bool, "has_quicksilver", qs_opt != null);
+    qs_options.addOption(bool, "has_quicksilver", has_quicksilver);
     const qs_opts_mod = qs_options.createModule();
-    const qs_mod = buildQuicksilverModule(b, qs_opt, precompile_metal, target, optimize);
+    const qs_mod = buildQuicksilverModule(b, qs_opt, has_quicksilver, precompile_metal, target, optimize) orelse return;
 
     // Single-seam wrapper over `mlx_serve_raw` routing MLX, weights, blocks, and device queries
     // natively to Quicksilver Metal 4 when `NVFP4_DS41_ZERO_MLX=1`, and verbatim to `mlx_serve_raw` otherwise.
@@ -149,11 +151,12 @@ fn attachPrecompiledMetallibs(
 fn buildQuicksilverModule(
     b: *std.Build,
     qs_opt: ?[]const u8,
+    has_quicksilver: bool,
     precompile_metal: bool,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) *std.Build.Module {
-    const qp = qs_opt orelse {
+) ?*std.Build.Module {
+    if (!has_quicksilver) {
         const wf_qs = b.addWriteFiles();
         const stub_src = wf_qs.add("quicksilver_stub.zig", "pub const has_quicksilver: bool = false;\n");
         return b.createModule(.{
@@ -161,8 +164,12 @@ fn buildQuicksilverModule(
             .target = target,
             .optimize = optimize,
         });
-    };
-    const qs_root: std.Build.LazyPath = .{ .cwd_relative = qp };
+    }
+    const raw = qs_opt.?;
+    const qs_root: std.Build.LazyPath = if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "1")) blk: {
+        const dep = b.lazyDependency("quicksilver", .{}) orelse return null;
+        break :blk dep.path("");
+    } else .{ .cwd_relative = raw };
     const qs_mod = b.createModule(.{
         .root_source_file = qs_root.path(b, "src/root.zig"),
         .target = target,

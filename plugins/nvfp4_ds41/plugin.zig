@@ -17,7 +17,7 @@ const drafter = @import("src/drafter.zig");
 const passes = @import("src/passes.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "nvfp4_ds41",
@@ -30,8 +30,8 @@ pub const plugin = kit.sdk.Plugin{
 const options = blk: {
     const Option = kit.sdk.plugin.Option;
     var out: []const Option = &.{
-        .{ .name = "NVFP4_DS41_PRECISION", .kind = .text, .default = "lossless", .help = "lossless (default) or lossy: lossy adds the LOSSY levers (README, Precision)" },
-        .{ .name = "NVFP4_DS41_ZERO_MLX", .kind = .bool, .default = "0", .help = "1: run 100% natively on Quicksilver Metal 4 with zero libmlx calls (requires -Dquicksilver build)" },
+        .{ .name = "NVFP4_DS41_PRECISION", .kind = .text, .default = "lossless", .help = "lossless (default; under ZERO_MLX=1, explicit =lossless turns off all 6 default-on int8 paths) or lossy: lossy adds the LOSSY levers (README, Precision)" },
+        .{ .name = "NVFP4_DS41_ZERO_MLX", .kind = .bool, .default = "0", .help = "1: run natively on Quicksilver Metal 4 with zero libmlx calls; defaults QUICKSILVER_MATH_ORDER=mlx, TNX_QUANT_FAST=1, and 6 int8 paths (disabled by PRECISION=lossless or EXACT=1)" },
     };
     for ([_][]const u8{ "PREFILL", "ATTENTION", "DECODE", "SPEC", "MEMORY" }) |st| {
         out = out ++ [_]Option{.{ .name = "NVFP4_DS41_STACK_" ++ st, .kind = .bool, .default = "1", .help = "0: every default-on lever of this stack takes its =0 path" }};
