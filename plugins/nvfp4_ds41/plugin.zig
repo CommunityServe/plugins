@@ -60,6 +60,7 @@ pub const table = blk: {
     t.claims = config.claims;
     t.parse = &config.parse;
     t.load = &load;
+    t.unload = &unload;
     t.release_slot = &releaseSlot;
     t.forward = &forward;
     t.cache = &cache;
@@ -107,6 +108,11 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         }
     }
     return runner.table.load(ctx, out);
+}
+
+fn unload(mp: *anyopaque) callconv(.c) void {
+    drafter.unloaded(mp);
+    runner.table.unload(mp);
 }
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {

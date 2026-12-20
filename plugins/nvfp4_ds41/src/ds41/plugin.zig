@@ -189,6 +189,10 @@ fn activate(m: *Model, slot: u32) !void {
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (slot == m.owner) {
+        m.mdl.dropNext();
+        m.mdl.dropEngNext();
+    }
     if (!auxEnabled(mp)) {
         if (slot == m.owner) {
             m.owner = 0;
@@ -602,37 +606,72 @@ fn variantRefused() Verdict {
 
 /// One decode token per slot, each at its state's position: one batch of rows (`extendBatched`), or each slot alone
 /// where the module runs no batch (a Thunderbolt pair, a streamed bank, an open verify, a slot starting at 0).
+/// Supports arbitrary concurrency (`n > max_batch`) by pre-validating all slots upfront and chunking into `<= max_batch`
+/// slices before concatenating logits.
 fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const n = f.slots.len;
-    if (n == 0 or n > max_batch or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
+    if (n == 0 or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
         return Verdict.refuse(.unsupported, "deepseek_v41: a batch is one host token per slot");
-    var specs: [max_batch]?ablation.Spec = undefined;
-    for (&specs) |*sp| sp.* = null;
+    const slots_all = f.slots.slice();
+    const tokens_all = f.tokens.slice();
+    const has_pos = f.positions.len == n;
+    const pos_all: []const u32 = if (has_pos) f.positions.slice() else &[_]u32{};
+    for (tokens_all) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
+
+    // Pre-validate every slot in `0..n` (duplicates, ablation, live state, position, variant fit) before running any chunk
+    // so a failure in a later chunk can never leave earlier chunks' states advanced and desynced from the host.
+    for (slots_all, 0..) |slot, k| {
+        for (slots_all[0..k]) |prev| if (prev == slot) return Verdict.refuse(.failed, "deepseek_v41: duplicate slot in batch");
+    }
+    const specs_all = gpa.alloc(?ablation.Spec, n) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory");
+    defer gpa.free(specs_all);
+    @memset(specs_all, null);
     var owned_abl_dir: mlx.mlx_array = .{ .ctx = null };
     defer if (owned_abl_dir.ctx != null) {
         _ = mlx.mlx_array_free(owned_abl_dir);
     };
-    for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec, &owned_abl_dir)) |refused| return refused;
-    var states: [max_batch]*dsv41.State = undefined;
-    var gens: [max_batch]u64 = undefined;
-    var alone = m.mdl.pair != null or m.mdl.streamed != null;
-    for (f.slots.slice(), 0..) |slot, k| {
-        if (f.positions.len == n and f.positions.slice()[k] == 0) {
-            alone = true;
-            continue;
-        }
+    for (specs_all, 0..) |*spec, k| if (slotAblation(m, f, k, spec, &owned_abl_dir)) |refused| return refused;
+    for (slots_all, 0..) |slot, k| {
+        if (has_pos and pos_all[k] == 0) continue;
         const live = stateOf(m, slot) orelse return Verdict.refuse(.failed, "deepseek_v41: a batched slot has no state");
-        states[k] = live.st;
-        gens[k] = live.gen;
-        if (f.positions.len == n and f.positions.slice()[k] != states[k].n) return Verdict.refuse(.failed, "deepseek_v41: the position does not follow the slot's state");
-        if (!ablation.fits(states[k].n, states[k].variant, specs[k])) return variantRefused();
-        if (states[k].verify != null) alone = true;
+        if (has_pos and @as(usize, pos_all[k]) != live.st.n) return Verdict.refuse(.failed, "deepseek_v41: the position does not follow the slot's state");
+        if (!ablation.fits(live.st.n, live.st.variant, specs_all[k])) return variantRefused();
     }
-    for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
-    var chunks: [max_batch][]const u32 = undefined;
-    for (chunks[0..n], f.tokens.slice()) |*ch, *t| ch.* = t[0..1];
-    if (!alone) for (states[0..n], specs[0..n]) |st, spec| ablation.stateArm(st, spec, m.cfg.hidden_size, m.s) catch return Verdict.refuse(.failed, "deepseek_v41: the ablation could not be armed");
-    const logits = (if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false)) catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed");
+
+    var logits: mlx.mlx_array = .{ .ctx = null };
+    if (n <= max_batch) {
+        logits = switch (forwardBatchedSlice(m, slots_all, tokens_all, pos_all, has_pos, specs_all)) {
+            .ok => |a| a,
+            .err => |v| return v,
+        };
+    } else {
+        const n_chunks = (n + max_batch - 1) / max_batch;
+        const parts = gpa.alloc(mlx.mlx_array, n_chunks) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory");
+        defer gpa.free(parts);
+        var done: usize = 0;
+        defer for (parts[0..done]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var base: usize = 0;
+        while (base < n) : (base += max_batch) {
+            const len = @min(max_batch, n - base);
+            const ps_sub: []const u32 = if (has_pos) pos_all[base .. base + len] else &[_]u32{};
+            parts[done] = switch (forwardBatchedSlice(m, slots_all[base .. base + len], tokens_all[base .. base + len], ps_sub, has_pos, specs_all[base .. base + len])) {
+                .ok => |a| a,
+                .err => |v| return v,
+            };
+            done += 1;
+        }
+        var cat = mlx.mlx_array_new();
+        const v = mlx.mlx_vector_array_new_data(parts.ptr, done);
+        defer _ = mlx.mlx_vector_array_free(v);
+        mlx.check(mlx.mlx_concatenate_axis(&cat, v, 0, m.s)) catch {
+            _ = mlx.mlx_array_free(cat);
+            return Verdict.refuse(.failed, "deepseek_v41: failed to concatenate batched logits");
+        };
+        logits = cat;
+    }
+
     if (kit.zeroMlxEnabled()) {
         defer _ = mlx.mlx_array_free(logits);
         const host_logits = kit.nativeArrayToHost(logits) catch return Verdict.refuse(.failed, "deepseek_v41: failed to export batched logits");
@@ -641,13 +680,43 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
     return .ok;
 }
 
+fn forwardBatchedSlice(m: *Model, sl: []const u32, tk: []const u32, ps: []const u32, has_pos: bool, specs: []const ?ablation.Spec) union(enum) { ok: mlx.mlx_array, err: Verdict } {
+    const len = sl.len;
+    var states: [max_batch]*dsv41.State = undefined;
+    var gens: [max_batch]u64 = undefined;
+    var alone = m.mdl.pair != null or m.mdl.streamed != null;
+    for (sl, 0..) |slot, k| {
+        if (has_pos and ps[k] == 0) {
+            alone = true;
+            continue;
+        }
+        const live = stateOf(m, slot) orelse return .{ .err = Verdict.refuse(.failed, "deepseek_v41: a batched slot has no state") };
+        states[k] = live.st;
+        gens[k] = live.gen;
+        if (states[k].verify != null) alone = true;
+    }
+    var chunks: [max_batch][]const u32 = undefined;
+    for (chunks[0..len], tk) |*ch, *t| ch.* = t[0..1];
+    if (!alone) for (states[0..len], specs[0..len]) |st, spec| ablation.stateArm(st, spec, m.cfg.hidden_size, m.s) catch return .{ .err = Verdict.refuse(.failed, "deepseek_v41: the ablation could not be armed") };
+    const logits = (if (alone) eachAloneSlice(m, sl, tk, ps, has_pos, specs[0..len]) else dsv41.extendBatched(m.mdl, gpa, states[0..len], gens[0..len], chunks[0..len], false)) catch return .{ .err = Verdict.refuse(.failed, "deepseek_v41: the batched forward failed") };
+    return .{ .ok = logits };
+}
+
 const max_batch = 16;
 
+pub const SlotState = struct { st: *dsv41.State, gen: u64 };
+
 /// `slot`'s live state and its identity: the module's own when the slot owns it, else the one parked for it.
-fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {
+fn stateOf(m: *Model, slot: u32) ?SlotState {
     if (slot == m.owner and m.mdl.dec_state != null) return .{ .st = &m.mdl.dec_state.?, .gen = m.mdl.state_gen };
     const kept = m.parked.getPtr(slot) orelse return null;
     return .{ .st = &kept.st, .gen = kept.gen };
+}
+
+/// Live state and generation for a single `slot` (null if released or absent).
+pub fn slotState(mp: *anyopaque, slot: u32) ?SlotState {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return stateOf(m, slot);
 }
 
 /// The live state of each of `slots` and its identity, for engine code that batches the module's own rounds
@@ -665,15 +734,15 @@ pub fn slotStates(mp: *anyopaque, slots: []const u32, states: []*dsv41.State, ge
 }
 
 /// `forwardBatched`'s rows one slot at a time, as each slot's own decode step under its own ablation (`specs`).
-fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !mlx.mlx_array {
+fn eachAloneSlice(m: *Model, slots: []const u32, tokens: []const u32, positions: []const u32, has_pos: bool, specs: []const ?ablation.Spec) !mlx.mlx_array {
     var rows: [max_batch]mlx.mlx_array = undefined;
     var done: usize = 0;
     defer for (rows[0..done]) |r| {
         _ = mlx.mlx_array_free(r);
     };
-    for (f.slots.slice(), f.tokens.slice(), 0..) |slot, t, k| {
+    for (slots, tokens, 0..) |slot, t, k| {
         try activate(m, slot);
-        const pos = if (f.positions.len == f.slots.len) f.positions.slice()[k] else if (m.mdl.dec_state) |st| st.n else 0;
+        const pos: usize = if (has_pos) positions[k] else if (m.mdl.dec_state) |st| st.n else 0;
         rows[done] = try run(m, &.{t}, pos, .last_row, null, .{ .ctx = null }, specs[k], false);
         done += 1;
     }

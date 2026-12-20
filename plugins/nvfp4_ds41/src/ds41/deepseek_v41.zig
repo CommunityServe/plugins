@@ -770,7 +770,7 @@ pub const Dsv41Model = struct {
     }
 
     /// A queued draft (`ds_next`) no round collected: waited for, so nothing queued after it runs beside it, and let go.
-    fn dropEngNext(self: *Dsv41Model) void {
+    pub fn dropEngNext(self: *Dsv41Model) void {
         const e = &(self.eng_next orelse return);
         for (&e.kv) |*x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x.*);
@@ -779,9 +779,13 @@ pub const Dsv41Model = struct {
         self.eng_next = null;
     }
 
-    fn dropNext(self: *Dsv41Model) void {
+    pub fn dropNext(self: *Dsv41Model) void {
         const a = &(self.ds_next orelse return);
         evalAll(&a.ev) catch {};
+        if (a.eng_rows > 0 and self.engrams.len > 0) {
+            const n_eng = @min(self.engrams.len, a.eng.len);
+            evalAll(a.eng[0..n_eng]) catch {};
+        }
         // its host time goes to the round that drops it (`takeRoundShiftMs`)
         self.ds_shift_ns -= @intCast(a.launch_ns);
         a.deinit();
@@ -10776,6 +10780,9 @@ fn moeBatchedTail(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, x1: A, sf: 
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
 fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
+    m.dropNext();
+    sx1.releaseAll();
+    sat.releaseAll();
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -10817,6 +10824,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const ncols: usize = if (m.hash) |*hs| hs.cols() else 0;
     const eng_ids = try gpa.alloc(u32, R * m.engrams.len * ncols);
     defer gpa.free(eng_ids);
+    errdefer for (states) |st| if (st.hist.items.len > st.n) st.hist.shrinkRetainingCapacity(st.n);
     if (m.hash != null) {
         var at: usize = 0;
         for (states, chunks) |st, ch| {
@@ -11828,6 +11836,7 @@ pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []cons
 
 /// `dsparkDraftBatched` of states that ablate alike, under their `ablation`.
 fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
+    for (t1s) |t| if (t >= m.vocab) return error.TokenPastVocabulary;
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -12458,7 +12467,7 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
     var total_rows: usize = 0;
 
     for (states, keep_ns, 0..) |st, kn, k| {
-        const v = &st.verify.?;
+        const v = &(st.verify orelse continue);
         if (v.n0 + kn < st.n) try rollbackVerify(m, st, kn);
         if (v.mh.ctx == null or kn == 0) continue;
         const mh_k = try sc.slice(v.mh, 0, 0, kn);
@@ -12512,10 +12521,10 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
 /// `finishVerify`; `committed`: the chunk's main rows are in the DSpark windows already (`syncRound` wrote every row),
 /// so only `st.mh` takes the last kept one.
 fn finishVerifyWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize, committed: bool) !void {
+    const v = &(st.verify orelse return);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     defer st.dropVerify();
-    const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
     if (v.mh.ctx == null or keep_n == 0) return;
     if (!committed) return commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);

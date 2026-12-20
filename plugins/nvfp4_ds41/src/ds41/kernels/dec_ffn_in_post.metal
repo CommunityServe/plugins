@@ -248,7 +248,8 @@ if (is_mix) {
         if (x > bv) { bv = x; be = ex; }
       }
       const float gv = metal::simd_max(bv);
-      const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
+      const int pick_raw = metal::simd_min(bv == gv ? be : 0x7fffffff);
+      const int pick = (pick_raw >= 0 && pick_raw < E) ? pick_raw : (t < E ? t : 0);
       const float s = tgm[r * E + pick];
       if (int(lane) == t) { mine_s = s; mine_e = pick; }
       if (lane == 0) vt[pick] = -INFINITY;

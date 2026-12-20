@@ -81,12 +81,77 @@ fn laneOf(mp: *anyopaque, slot: u32) !*Lane {
     return gop.value_ptr;
 }
 
-/// The engine released `slot`: its next request starts a new policy and draft-vocabulary mode.
-pub fn released(mp: *anyopaque, slot: u32) void {
+/// Drops `slot`'s policy/prompt lane (pure Zig, no MLX calls; shared with `mlx-free-test`).
+fn dropLane(mp: *anyopaque, slot: u32) void {
     if (lanes.fetchRemove(keyOf(mp, slot))) |kv| {
         var l = kv.value;
         l.dropPrompt();
     }
+}
+
+/// Drops all policy/prompt lanes owned by `mp` without heap allocation (pure Zig).
+fn dropLanesForModel(mp: *anyopaque) void {
+    const m_id = @intFromPtr(mp);
+    while (true) {
+        var found: ?Key = null;
+        var it = lanes.keyIterator();
+        while (it.next()) |kp| {
+            if (kp.m == m_id) {
+                found = kp.*;
+                break;
+            }
+        }
+        const k = found orelse break;
+        if (lanes.fetchRemove(k)) |kv| {
+            var l = kv.value;
+            l.dropPrompt();
+        }
+    }
+}
+
+/// The engine released `slot`: clean any open solo/group verify owned by `(mp, slot)` before its state is freed,
+/// and drop the slot's policy/prompt lane.
+pub fn released(mp: *anyopaque, slot: u32) void {
+    const key = keyOf(mp, slot);
+    dropLane(mp, slot);
+    if (open) |stale| if (stale.key.m == key.m and stale.key.slot == slot) {
+        var o = stale;
+        open = null;
+        const mdl = runner.moduleOf(mp);
+        if (runner.slotState(mp, slot)) |live| {
+            if (live.gen == o.gen and live.st.verify != null) {
+                if (dsv41.dsparkFinish(mdl, gpa, live.st, &o.p, 0, 0)) |r| {
+                    var kept = r;
+                    kept.deinit(gpa);
+                } else |_| {}
+            }
+        }
+        o.p.deinit();
+    };
+    if (group) |*g| if (g.mp == key.m) {
+        const mdl = runner.moduleOf(mp);
+        var any_open = false;
+        for (0..g.n) |k| {
+            if (!g.closed[k] and g.slots[k] == slot) {
+                if (g.drafted) {
+                    if (runner.slotState(mp, slot)) |live| {
+                        if (live.gen == g.gens[k] and live.st.verify != null) {
+                            dsv41.finishVerify(mdl, gpa, live.st, 1) catch {};
+                        }
+                    }
+                }
+                g.closed[k] = true;
+            }
+            if (!g.closed[k]) any_open = true;
+        }
+        if (!any_open) group = null;
+    };
+}
+
+/// The engine is unloading model instance `mp`: close any stale open verify/group and drop all lanes owned by `mp`.
+pub fn unloaded(mp: *anyopaque) void {
+    closeStale(mp, runner.moduleOf(mp));
+    dropLanesForModel(mp);
 }
 
 /// The engine handed `slot` its prompt (`CacheHooks.resume_prompt`, `AuxHooks.begin_prompt`): kept, first sight only,
@@ -103,10 +168,11 @@ pub fn plainTicks(mp: *anyopaque, slots: []const u32) void {
     for (slots) |slot| if (lanes.getPtr(keyOf(mp, slot))) |l| if (l.rounds) l.policy.plainDone(1, 1);
 }
 
-/// One open sampled verify (`verify` .. `finish`): one request's round at a time.
+/// One open sampled verify (`verify` .. `finish`): one request's round at a time, bound to `(key, gen)`.
 const Open = struct {
     p: dsv41.DsparkPending,
     key: Key,
+    gen: u64,
     kind: Kind,
     /// Drafts the stages made before the policy's cut, and their confidence logits.
     drafted: usize = 0,
@@ -114,10 +180,13 @@ const Open = struct {
 };
 var open: ?Open = null;
 
-/// One open group verify (`verify_group` .. `finish_group`).
+/// One open group verify (`verify_group` .. `finish_group`), bound to `(mp, slots[k], gens[k])` per lane.
 const Group = struct {
+    mp: usize,
     n: usize,
     slots: [max_group]u32,
+    gens: [max_group]u64,
+    closed: [max_group]bool = @splat(false),
     /// The verify carried drafts (rows past one a slot): its states hold an open verify chunk.
     drafted: bool,
     lanes: [max_group]GroupLane,
@@ -138,25 +207,36 @@ fn failed(e: anyerror) Verdict {
     return Verdict.named(.failed, @errorName(e));
 }
 
-/// An open verify or group the engine never finished (its accept failed) keeps nothing past `t1`.
+/// An open verify or group the engine never finished (its accept failed or a slot aborted) keeps nothing past `t1`,
+/// finalized per-slot only when the slot's live state generation still matches and `st.verify != null`.
 fn closeStale(mp: *anyopaque, mdl: *dsv41.Dsv41Model) void {
-    if (open) |stale| {
+    const m_id = @intFromPtr(mp);
+    if (open) |stale| if (stale.key.m == m_id) {
         var o = stale;
         open = null;
-        if (mdl.dec_state) |*st| if (dsv41.dsparkFinish(mdl, gpa, st, &o.p, 0, 0)) |r| {
+        const st_opt: ?*dsv41.State = if (o.key.slot != 0) blk: {
+            const live = runner.slotState(mp, o.key.slot) orelse break :blk null;
+            break :blk if (live.gen == o.gen and live.st.verify != null) live.st else null;
+        } else if (mdl.dec_state) |*s| blk: {
+            break :blk if (mdl.state_gen == o.gen and s.verify != null) s else null;
+        } else null;
+        if (st_opt) |st| if (dsv41.dsparkFinish(mdl, gpa, st, &o.p, 0, 0)) |r| {
             var kept = r;
             kept.deinit(gpa);
         } else |_| {};
         o.p.deinit();
-    }
-    if (group) |g| {
+    };
+    if (group) |g| if (g.mp == m_id) {
         group = null;
         if (!g.drafted) return;
-        var states: [max_group]*dsv41.State = undefined;
-        var gens: [max_group]u64 = undefined;
-        if (!runner.slotStates(mp, g.slots[0..g.n], states[0..g.n], gens[0..g.n])) return;
-        for (states[0..g.n]) |st| dsv41.finishVerify(mdl, gpa, st, 1) catch {};
-    }
+        for (0..g.n) |k| {
+            if (g.closed[k]) continue;
+            const live = runner.slotState(mp, g.slots[k]) orelse continue;
+            if (live.gen == g.gens[k] and live.st.verify != null) {
+                dsv41.finishVerify(mdl, gpa, live.st, 1) catch {};
+            }
+        }
+    };
 }
 
 /// What a round starts from: the module, its active state, `t1`, and the slot's lane.
@@ -410,7 +490,9 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
     out.round.n = @intCast(rows);
     out.round.rows = @intCast(rows);
     @memcpy(out.round.tokens[0..rows], pend.verify[0..rows]);
-    var o: Open = .{ .p = pend, .key = keyOf(mp, if (f.slots.len > 0) f.slots.slice()[0] else 0), .kind = p.kind, .drafted = @min(p.drafted, policy2.MAX_DRAFTS) };
+    const open_slot: u32 = if (f.slots.len > 0) f.slots.slice()[0] else 0;
+    const open_gen: u64 = e.mdl.state_gen;
+    var o: Open = .{ .p = pend, .key = keyOf(mp, open_slot), .gen = open_gen, .kind = p.kind, .drafted = @min(p.drafted, policy2.MAX_DRAFTS) };
     const conf = p.d.confidence[0..@min(o.drafted, p.d.confidence.len)];
     @memcpy(o.conf[0..conf.len], conf);
     o.drafted = conf.len;
@@ -422,10 +504,25 @@ fn verify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(
 fn finish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
     const mdl = runner.moduleOf(mp);
     var o = open orelse return refuse("no verify is open");
+    if (o.key.m != @intFromPtr(mp)) return refuse("no verify is open for this model");
     open = null;
     defer o.p.deinit();
-    if (accepted > o.p.b) return refuse("more drafts accepted than verified");
-    const st = if (mdl.dec_state) |*s| s else return refuse("the open verify's state is gone");
+    const st: *dsv41.State = if (o.key.slot != 0) blk: {
+        const live = runner.slotState(mp, o.key.slot) orelse return refuse("the open verify's state is gone");
+        if (live.gen != o.gen or live.st.verify == null) return refuse("the open verify's state changed");
+        break :blk live.st;
+    } else blk: {
+        const s = if (mdl.dec_state) |*ds| ds else return refuse("the open verify's state is gone");
+        if (mdl.state_gen != o.gen or s.verify == null) return refuse("the open verify's state changed");
+        break :blk s;
+    };
+    if (accepted > o.p.b) {
+        if (dsv41.dsparkFinish(mdl, gpa, st, &o.p, 0, 0)) |r| {
+            var kept = r;
+            kept.deinit(gpa);
+        } else |_| {}
+        return refuse("more drafts accepted than verified");
+    }
     var r = dsv41.dsparkFinish(mdl, gpa, st, &o.p, accepted, 0) catch |err| return failed(err);
     defer r.deinit(gpa);
     if (pp.on()) pp.endRound(o.p.b, accepted, mdl.s);
@@ -565,8 +662,9 @@ fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut
     const any_draft = rows > count;
     const logits = dsv41.extendBatched(mdl, gpa, states[0..count], gens[0..count], chunks[0..count], any_draft) catch |err| return failed(err);
     defer _ = mlx.mlx_array_free(logits);
-    var g: Group = .{ .n = count, .slots = undefined, .drafted = any_draft, .lanes = undefined };
+    var g: Group = .{ .mp = @intFromPtr(mp), .n = count, .slots = undefined, .gens = undefined, .closed = @splat(false), .drafted = any_draft, .lanes = undefined };
     @memcpy(g.slots[0..count], slots[0..count]);
+    @memcpy(g.gens[0..count], gens[0..count]);
     for (g.lanes[0..count], drafts[0..count], kinds[0..count], drafted[0..count]) |*gl, d, kind, made_k| {
         gl.* = .{ .kind = kind, .verified = d.len, .drafted = 0, .conf = @splat(0) };
         const conf = d.confidence[0..@min(made_k, d.confidence.len, policy2.MAX_DRAFTS)];
@@ -616,18 +714,34 @@ fn verifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut
 fn finishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const mdl = runner.moduleOf(mp);
     const g = group orelse return refuse("no group verify is open");
-    var fits = n == g.n;
-    if (fits) for (slots[0..g.n], accepted[0..g.n], g.slots[0..g.n], g.lanes[0..g.n]) |s, a, gs, gl| {
-        fits = fits and s == gs and a <= gl.verified and (g.drafted or a == 0);
+    var fits = g.mp == @intFromPtr(mp) and n == g.n;
+    if (fits) for (slots[0..g.n], accepted[0..g.n], g.slots[0..g.n], g.lanes[0..g.n], g.closed[0..g.n]) |s, a, gs, gl, cl| {
+        fits = fits and !cl and s == gs and a <= gl.verified and (g.drafted or a == 0);
     };
     if (!fits) {
         closeStale(mp, mdl);
         return refuse("the group finish does not match its verify");
     }
-    group = null;
     var states: [max_group]*dsv41.State = undefined;
     var gens: [max_group]u64 = undefined;
-    if (!runner.slotStates(mp, g.slots[0..g.n], states[0..g.n], gens[0..g.n])) return refuse("a group slot's state is gone");
+    var all_live = true;
+    for (g.slots[0..g.n], g.gens[0..g.n], states[0..g.n], gens[0..g.n]) |slot, want_gen, *st_out, *gen_out| {
+        const live = runner.slotState(mp, slot) orelse {
+            all_live = false;
+            break;
+        };
+        if (live.gen != want_gen or (g.drafted and live.st.verify == null)) {
+            all_live = false;
+            break;
+        }
+        st_out.* = live.st;
+        gen_out.* = live.gen;
+    }
+    if (!all_live) {
+        closeStale(mp, mdl);
+        return refuse("a group slot's state is gone");
+    }
+    group = null;
     if (g.drafted and dsv41.batchZeroMlxOn() and g.n >= 2) {
         var keeps: [max_group]usize = undefined;
         for (accepted[0..g.n], keeps[0..g.n]) |a, *kn| kn.* = a + 1;
@@ -693,6 +807,11 @@ test "nvfp4_ds41 drafter: the policy cuts a sure block wide and an unsure one to
     notePrompt(mp, 7, &.{ 4, 8, 15 });
     notePrompt(mp, 7, &.{ 16, 23 });
     try testing.expectEqualSlices(u32, &.{ 4, 8, 15 }, lanes.getPtr(keyOf(mp, 7)).?.prompt);
-    released(mp, 7);
+    dropLane(mp, 7);
     try testing.expect(lanes.getPtr(keyOf(mp, 7)) == null);
+    notePrompt(mp, 8, &.{ 1, 2 });
+    notePrompt(mp, 9, &.{ 3, 4 });
+    dropLanesForModel(mp);
+    try testing.expect(lanes.getPtr(keyOf(mp, 8)) == null);
+    try testing.expect(lanes.getPtr(keyOf(mp, 9)) == null);
 }
