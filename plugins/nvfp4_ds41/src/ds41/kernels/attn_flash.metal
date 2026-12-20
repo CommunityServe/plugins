@@ -15,6 +15,7 @@
 // 8-byte store. FA_PSUM 1 (NVFP4_DS41_FLASH_PSUM): l sums the f16 P the accumulator takes, not the f32 exps
 // before their rounding, so a key that carries the row has its rounding cancel in O / l; alpha is 1 where the max
 // holds. FA_PLANT 1 (tests only): the window's keys a row late.
+// @qs_write_inputs: none
 #ifndef FA_TRIM
 #define FA_TRIM 0
 #endif
@@ -90,10 +91,9 @@ const device T* qt0 = qt + (size_t(l) * H + h0) * 64 + fn;
 const device T* qt1 = qt0 + 8 * 64;
 
 const int nb = (NK + BK - 1) / BK;
-for (int b = 0; b < nb; ++b) {
-  const int sb = b & 1;
+auto load_sel = [&](int blk, int slot) {
   if (int(tid) < BK) {
-    const int c = b * BK + int(tid);
+    const int c = blk * BK + int(tid);
     int s = -1;
     if (c < W) {
 #if FA_PLANT
@@ -106,9 +106,15 @@ for (int b = 0; b < nb; ++b) {
       const int r = picks[size_t(l) * K + (c - W)];
       if (r >= 0) s = r;
     }
-    sel[sb][tid] = s;
+    sel[slot][tid] = s;
   }
+};
+if (nb > 0) {
+  load_sel(0, 0);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+}
+for (int b = 0; b < nb; ++b) {
+  const int sb = b & 1;
 
   // ---- S = Q K^T: head group hg, keys 32 qq .. 32 qq + 31 of the block
   for (short e = 0; e < 16; ++e) sc[e] = 0.0f;
@@ -203,6 +209,7 @@ for (int b = 0; b < nb; ++b) {
     red_sum[sg][fm] = rs[0];
     red_sum[sg][fm + 8] = rs[1];
   }
+  if (b + 1 < nb) load_sel(b + 1, sb ^ 1);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   for (short i = 0; i < 2; ++i) {
     const int r = fm + i * 8;

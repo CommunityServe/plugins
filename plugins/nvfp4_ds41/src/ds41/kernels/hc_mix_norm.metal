@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // hc_mix.metal's mixes and hc_norm.metal's collapse and rms norm of the same
 // stream rows in one launch, so the stream comes from memory once (a row group's norm threadgroup runs beside its mix
 // threadgroups, which read the same rows): threadgroups 0 .. MIX/M - 1 of a row group are hc_mix's, statement for

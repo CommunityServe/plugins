@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // pf_route_rows (NVFP4_DS41_PF_ROUTE_PACK): a prompt's router top-K over E experts, route.metal's words with no
 // threadgroup barrier. route.metal gives each row a threadgroup of E threads and runs K rounds of a simdgroup max, a
 // threadgroup barrier and one thread's pass over the simdgroups' bests (2K barriers a row); here one simdgroup owns a

@@ -1,3 +1,4 @@
+// @qs_write_inputs: dst
 // glm5_next's kernels/expand.metal writing its words into `dst` (a per-prompt
 // region, bound as an input) instead of a fresh output; `carrier`, one word, is the output the region's publish waits
 // behind (scratch.zig); `after`, bound and never read, orders it behind the region's last reader. The same loads,

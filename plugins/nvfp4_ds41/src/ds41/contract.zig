@@ -5319,7 +5319,6 @@ pub fn register(set: *kc.Set) !void {
         .ops = 12,
         .out = .bf16,
         .served = &.{ .{ .rows = 102, .n = INTER, .k = 1 }, .{ .rows = 7, .n = 64, .k = 1 } },
-        .known = swiglu_nan,
     });
     try kit.add(set, MoeCombine, &combine_l, .{}, .{
         .name = "dsv41 moe_combine (prefill unsort + K-sum + shared)",

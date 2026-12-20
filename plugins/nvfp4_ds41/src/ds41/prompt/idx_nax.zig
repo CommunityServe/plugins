@@ -22,10 +22,13 @@ const dsv41 = @import("../deepseek_v41.zig");
 const A = mlx.mlx_array;
 
 pub const source = kernelSource("plugins/deepseek_v41/kernels/pf_idx_score.metal");
+pub const i8_source = kernelSource("plugins/deepseek_v41/kernels/pf_idx_score_i8.metal");
 pub const header = kernelSource("kernels/common/mpp_tensor_ops.metal");
+pub const i8_quant_header = "#define IDX_I8_QUANT_BODY 1\n";
 /// The planted control: each row scores one key past what it sees.
 pub const plant_header = "#define DSV41_PF_IDX_PLANT 1\n" ++ header;
 pub const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
+pub const i8_ins = [_][*:0]const u8{ "q_q", "q_s", "keys_q", "keys_s", "w", "meta", "wsc" };
 
 /// The release's indexer shapes, the kernel's constants.
 pub const heads: usize = 32;
@@ -44,17 +47,112 @@ pub fn ranges(rows: usize, nb: usize) usize {
     return @max(1, @min((target_tgs + groups - 1) / groups, tiles / min_tiles));
 }
 
-const State = struct { k: ?mlx.mlx_fast_metal_kernel = null, logged: bool = false };
+const State = struct {
+    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    k: ?mlx.mlx_fast_metal_kernel = null,
+    k_i8_q: ?mlx.mlx_fast_metal_kernel = null,
+    k_i8: ?mlx.mlx_fast_metal_kernel = null,
+    logged: std.atomic.Value(bool) = .init(false),
+    i8_logged: std.atomic.Value(bool) = .init(false),
+};
 pub var plugin_state: State = .{};
 inline fn ps() *State {
     return &plugin_state;
 }
 
+pub fn i8On() bool {
+    if (!lev.onUnlessZero(.PF_IDX_NAX)) return false;
+    if (std.c.getenv("NVFP4_DS41_PF_IDX_I8")) |p| {
+        const s = std.mem.trim(u8, std.mem.span(p), " \t");
+        if (s.len > 0) return std.mem.eql(u8, s, "1");
+    }
+    const exact = if (std.c.getenv("NVFP4_DS41_EXACT")) |p| blk: {
+        const t = std.mem.trim(u8, std.mem.span(p), " \t");
+        break :blk t.len > 0 and !std.mem.eql(u8, t, "0");
+    } else false;
+    const explicit_lossless = if (std.c.getenv("NVFP4_DS41_PRECISION")) |p|
+        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(p), " \t"), "lossless")
+    else
+        false;
+    return @import("mlx_serve").zeroMlxEnabled() and !exact and !explicit_lossless;
+}
+
 pub fn kernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
     if (ps().k) |k| return k;
     const k = try dsv41.buildKernel("dsv41_pf_idx_score", &ins, &.{"scores"}, source, header);
     ps().k = k;
     return k;
+}
+
+fn i8QuantKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
+    if (ps().k_i8_q) |k| return k;
+    const k = try dsv41.buildKernel("dsv41_idx_quant_i8", &.{"x"}, &.{ "xq", "xs" }, i8_source, i8_quant_header);
+    ps().k_i8_q = k;
+    return k;
+}
+
+fn i8ScoreKernel() !mlx.mlx_fast_metal_kernel {
+    _ = std.c.pthread_mutex_lock(&ps().mu);
+    defer _ = std.c.pthread_mutex_unlock(&ps().mu);
+    if (ps().k_i8) |k| return k;
+    const k = try dsv41.buildKernel("dsv41_pf_idx_score_i8", &i8_ins, &.{"scores"}, i8_source, header);
+    ps().k_i8 = k;
+    return k;
+}
+
+pub fn quantizeD128(sc: *dsv41.Scope, x_in: A, m: usize) ![2]A {
+    var x_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_c);
+    try mlx.check(mlx.mlx_contiguous(&x_c, x_in, false, sc.s));
+    var x2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_reshape(&x2, x_c, &[_]c_int{ ci(m), channels }, 2, sc.s));
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(m), channels }, 2, .int8));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ci(m)}, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 4, @divTrunc(ci(m) + 31, 32) * 32, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4, 32, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IS_F32", @intFromBool(mlx.mlx_array_dtype(x_in) == .float32)));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{x2}, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try i8QuantKernel(), iv, cfg, sc.s));
+    var xq = mlx.mlx_array_new();
+    var xs = mlx.mlx_array_new();
+    const oq = try sc.res(mlx.mlx_vector_array_get(&xq, ov, 0), &xq);
+    const os = try sc.res(mlx.mlx_vector_array_get(&xs, ov, 1), &xs);
+    return .{ oq, os };
+}
+
+fn launchI8(sc: *dsv41.Scope, q_bf16: A, keys: A, pre_q: ?[2]A, pre_k: ?[2]A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
+    const L = dim(q_bf16, 0);
+    const nb = dim(keys, 0);
+    const q_pair = if (pre_q) |pq| pq else try quantizeD128(sc, q_bf16, L * heads);
+    const k_pair = if (pre_k) |pk| pk else try quantizeD128(sc, keys, nb);
+    const meta = try sc.ints(&.{ @intCast(p0), @intCast(ratio) }, &.{2});
+    const wsc = try sc.keep(mlx.mlx_array_new_data(&[_]f32{wscale}, &[_]c_int{1}, 1, .float32));
+    const in = [_]A{ q_pair[0], q_pair[1], k_pair[0], k_pair[1], weights, meta, wsc };
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nb) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(ranges(L, nb) * NSG * 32), ci((L + NSG - 1) / NSG), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(NSG * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", ci(NSG)));
+    const iv = mlx.mlx_vector_array_new_data(&in, in.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try i8ScoreKernel(), iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
 fn dim(x: A, axis: usize) usize {
@@ -94,12 +192,22 @@ pub fn inputs(sc: *dsv41.Scope, q: A, keys: A, weights: A, wscale: f32, p0: usiz
 /// `indexScoresTiled` on the matrix units; null (nothing launched) where the switch is off or the shapes, dtypes or GPU
 /// are not the kernel's.
 pub fn scores(sc: *dsv41.Scope, q: A, keys: A, weights: A, wscale: f32, p0: usize, ratio: usize) !?A {
+    return scoresWithPreQuant(sc, q, keys, null, null, weights, wscale, p0, ratio);
+}
+
+pub fn scoresWithPreQuant(sc: *dsv41.Scope, q: A, keys: A, pre_q: ?[2]A, pre_k: ?[2]A, weights: A, wscale: f32, p0: usize, ratio: usize) !?A {
     if (!lev.onUnlessZero(.PF_IDX_NAX) or !device.naxAvailable() or !mlx.streamIsGpu(sc.s) or ratio == 0) return null;
     if (mlx.getShape(q).len != 3 or dim(q, 1) != heads or dim(q, 2) != channels or dim(q, 0) == 0) return null;
     if (mlx.getShape(keys).len != 2 or dim(keys, 1) != channels or dim(keys, 0) == 0 or mlx.mlx_array_dtype(keys) != .bfloat16) return null;
     if (mlx.getShape(weights).len != 2 or dim(weights, 0) != dim(q, 0) or dim(weights, 1) != heads or mlx.mlx_array_dtype(weights) != .bfloat16) return null;
-    if (!ps().logged) {
-        ps().logged = true;
+    if (i8On()) {
+        if (!ps().i8_logged.swap(true, .monotonic)) {
+            log.info("[dsv41] NVFP4_DS41_PF_IDX_I8=1 engaged (16x32x32 INT8 NAX indexer, rows {d}, keys {d}, ranges {d}, cached_q={}, cached_k={})\n", .{ dim(q, 0), dim(keys, 0), ranges(dim(q, 0), dim(keys, 0)), pre_q != null, pre_k != null });
+        }
+        const q_bf = if (pre_q != null) q else try sc.astype(q, .bfloat16);
+        return try launchI8(sc, q_bf, keys, pre_q, pre_k, weights, wscale, p0, ratio);
+    }
+    if (!ps().logged.swap(true, .monotonic)) {
         log.info(lev.line(.PF_IDX_NAX) ++ " (rows {d}, keys {d}, ranges {d})\n", .{ dim(q, 0), dim(keys, 0), ranges(dim(q, 0), dim(keys, 0)) });
     }
     const in = try inputs(sc, q, keys, weights, wscale, p0, ratio);

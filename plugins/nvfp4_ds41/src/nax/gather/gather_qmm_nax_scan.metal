@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// @qs_write_inputs: none
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
     threadgroup uint32_t run_start[MAXE];
     threadgroup uint32_t run_end[MAXE];

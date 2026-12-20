@@ -156,8 +156,11 @@ template <typename T>
 inline T dec_up_act(float gate, float up, float lim, float wt) {
   float g = float(T(gate)), u = float(T(up));
   if (lim > 0.0f) {
-    g = metal::isnan(g) ? g : metal::min(g, lim);
-    u = metal::isnan(u) ? u : metal::clamp(u, -lim, lim);
+    // Bit-level NaN check (safe under -ffast-math, which folds metal::isnan to false).
+    const bool g_nan = (as_type<uint>(g) & 0x7fffffffu) > 0x7f800000u;
+    const bool u_nan = (as_type<uint>(u) & 0x7fffffffu) > 0x7f800000u;
+    g = g_nan ? g : metal::min(g, lim);
+    u = u_nan ? u : metal::clamp(u, -lim, lim);
   }
   const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
   return T((g * (g < 0.0f ? y : 1.0f - y)) * u * wt);

@@ -9,6 +9,7 @@ const lev = @import("../levers.zig");
 const log = @import("mlx_serve").log;
 const mlx = @import("mlx_serve").mlx;
 const gather_nax = @import("../../nax/root.zig").gather;
+const gather_i8 = @import("../../nax/root.zig").gather_i8;
 const verify_qmm_nax = @import("mlx_serve").blocks.linear.verify_qmm_nax;
 const dsv41 = @import("../deepseek_v41.zig");
 
@@ -69,6 +70,14 @@ pub fn down(sc: *dsv41.Scope, b: *const dsv41.Bank, act: A, sidx: A) !?A {
 /// row p at `rows[p] * k + j` where `flat[rows[p] * k + j]` is its expert; the same words as `down`'s row p. Null where
 /// it declines (the caller then runs `down`).
 pub fn downTok(sc: *dsv41.Scope, b: *const dsv41.Bank, act: A, sidx: A, rows: A, flat: A, k: usize) !?A {
+    return downTokOpt(sc, b, act, sidx, rows, flat, k, false);
+}
+
+pub fn downTokOpt(sc: *dsv41.Scope, b: *const dsv41.Bank, act: A, sidx: A, rows: A, flat: A, k: usize, held: bool) !?A {
+    return downTokOptWithTiles(sc, b, act, sidx, rows, flat, k, held, null);
+}
+
+pub fn downTokOptWithTiles(sc: *dsv41.Scope, b: *const dsv41.Bank, act: A, sidx: A, rows: A, flat: A, k: usize, held: bool, pre_tiles: ?gather_nax.Tiles) !?A {
     const P = mlx.getShape(sidx)[0];
     if (b.s.ctx == null) return null;
     var r = try sc.astype(rows, .uint32);
@@ -78,7 +87,16 @@ pub fn downTok(sc: *dsv41.Scope, b: *const dsv41.Bank, act: A, sidx: A, rows: A,
         const tokens: u32 = @intCast(@divExact(mlx.getShape(flat)[0], @as(c_int, @intCast(k))));
         r = try sc.op2(mlx.mlx_remainder, try sc.add(r, try sc.u(1)), try sc.u(tokens));
     }
-    const y = (try gather_nax.sortedGatherPromptTokTile(act, b.w, b.s, b.b, sidx, r, try sc.astype(flat, .uint32), @intCast(k), b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), verify_qmm_nax.verifyQmmNaxAvailable(), st, sc.s)) orelse return null;
+    const flat_u32 = try sc.astype(flat, .uint32);
+    if (!held and gather_i8.downOn()) {
+        if (try gather_i8.sortedGatherDownTokI8WithTiles(act, b.w, b.s, sidx, r, flat_u32, @intCast(k), b.qp.bits, b.qp.group_size, b.qp.mode == .mxfp4, verify_qmm_nax.verifyQmmNaxAvailable(), pre_tiles, sc.s)) |y_i8| {
+            if (!i8_down_logged.swap(true, .monotonic)) log.info("[dsv41] NVFP4_DS41_PF_MOE_I8 engaged for down (mxfp4->i8 FB=256 NAX, pairs {d}, {d} a row)\n", .{ P, k });
+            _ = launches.fetchAdd(1, .monotonic);
+            _ = tok_launches.fetchAdd(1, .monotonic);
+            return try sc.keep(y_i8);
+        }
+    }
+    const y = (try gather_nax.sortedGatherPromptTokTile(act, b.w, b.s, b.b, sidx, r, flat_u32, @intCast(k), b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), verify_qmm_nax.verifyQmmNaxAvailable(), st, sc.s)) orelse return null;
     if (!tok_logged.swap(true, .monotonic)) log.info(lev.line(.PF_DOWN_TOKORD) ++ " (pairs {d}, {d} a row)\n", .{ P, k });
     _ = launches.fetchAdd(1, .monotonic);
     _ = tok_launches.fetchAdd(1, .monotonic);
@@ -91,6 +109,7 @@ pub var tok_plant = false;
 /// `downTok` launches served (a test's proof `NVFP4_DS41_PF_DOWN_TOKORD` engaged).
 pub var tok_launches: std.atomic.Value(u32) = .init(0);
 var tok_logged: std.atomic.Value(bool) = .init(false);
+var i8_down_logged: std.atomic.Value(bool) = .init(false);
 
 /// Staged launches served, gate+up and down each one (a test's proof the switch engaged).
 pub var launches: std.atomic.Value(u32) = .init(0);

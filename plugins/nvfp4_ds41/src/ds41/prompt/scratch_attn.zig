@@ -293,6 +293,14 @@ pub fn headsRunEnd(s: mlx.mlx_stream) !?A {
         n += 1;
     }
     if (n == 1) return error.ScratchHeadsUnwritten;
+    if (@import("mlx_serve").zeroMlxEnabled()) {
+        // Quicksilver tracks custom-kernel in-place writes directly on the region buffer, so
+        // retain and return `run_regions[run_cur].arr` with zero `HostGpu.wait` / `event_metal`.
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, ps().run_regions[ps().run_cur].arr));
+        return out;
+    }
     var outs: [3 + max_run_spans]A = undefined;
     for (outs[0..n]) |*x| x.* = mlx.mlx_array_new();
     defer for (outs[1..n]) |x| {

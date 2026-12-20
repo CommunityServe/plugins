@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // pf_route_scatter (NVFP4_DS41_PF_ROUTE_PACK): kernels/moe/prefill_route_scatter.metal's stable placement with
 // each pair's routing weight put at its place too (w[inverse[i]] = wts[i]), the zero fill and put_along_axis the
 // pack otherwise runs after it. Every place is written once: the same words.

@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // One threadgroup: query row l, output columns [128 x, 128 x + 128) of all H heads: the probabilities `p` [L, H, NK]
 // against the same keys `attn_qk` read (now as values), 32 keys a step staged in threadgroup memory a step ahead; four
 // simdgroups of H / 4 heads on the tensor units. Absent keys stage as zeros. GROUPED: the last RD channels leave

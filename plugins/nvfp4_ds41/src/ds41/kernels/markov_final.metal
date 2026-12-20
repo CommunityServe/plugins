@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // The DSpark draft's Markov chain, after its last step (spec/markov.zig): threadgroup k (512 threads) gives step k's token,
 // MLX's argmax of its row from its threadgroups' pairs, and with CONF the confidence head's logit at position k.
 //   parts uint32 [B NT 2]: every step's (value bits, index) pair a threadgroup (the last step's pout)

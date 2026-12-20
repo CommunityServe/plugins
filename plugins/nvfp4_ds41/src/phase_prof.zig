@@ -368,6 +368,11 @@ fn evalList(xs: []const A) void {
     const v = mlx.mlx_vector_array_new_data(&buf, n);
     defer _ = mlx.mlx_vector_array_free(v);
     mlx.check(mlx.mlx_eval(v)) catch {};
+    // Quicksilver's `mlx_eval` is async (zero host wait), so synchronize under Zero-MLX to get
+    // apples-to-apples per-phase GPU times matching Stock MLX's synchronous `mlx_eval`.
+    if (@import("mlx_serve").zeroMlxEnabled()) {
+        _ = mlx.mlx_synchronize(.{ .ctx = null });
+    }
 }
 
 /// Trunk layer `li`'s routed expert ids `idx` (`[rows, k]`, any integer dtype) into the open unit's distinct count.

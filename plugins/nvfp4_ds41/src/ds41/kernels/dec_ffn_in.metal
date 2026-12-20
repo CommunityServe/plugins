@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_ffn_in, launch 1: y = wo_b(oa) for R rows (mxfp8: e4m3 words, an e8m0 exponent per 32), then each output column's
 // hc expand x1 = post * y + comb . x and the collapse hv = pre . x1. A simdgroup owns NR columns across the lanes' K slices.
 const uint lane = thread_index_in_simdgroup;

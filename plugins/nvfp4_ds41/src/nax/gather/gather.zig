@@ -352,8 +352,9 @@ fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
     defer _ = mlx.mlx_array_free(ids);
     const got = try launch(x, w, sc, bi, ids, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(got);
-    // Stock NAX reads stale activations in a K tail: compare against a dequantized fp32 product there.
-    if (@rem(k, 64) != 0) return floatReferenceClose(got, x, w, sc, bi, ids, key.bits, key.group, key.mx, s);
+    // Stock NAX reads stale activations in a K tail; under Zero-MLX, Quicksilver's `mlx_gather_qmm`
+    // is FP32 SIMT rather than NAX MMA, so compare against a dequantized fp32 product there.
+    if (@rem(k, 64) != 0 or sdk.zeroMlxEnabled()) return floatReferenceClose(got, x, w, sc, bi, ids, key.bits, key.group, key.mx, s);
     const ref = try stockGather(x, w, sc, bi, ids, key.bits, key.group, key.mx, s);
     defer _ = mlx.mlx_array_free(ref);
     return arraysEqual(got, ref, s);
@@ -1030,6 +1031,10 @@ fn caseRaggedRuns() !void {
     defer _ = mlx.mlx_array_free(idx);
     const got = (try sortedGather(x, w, sc, bi, idx, 4, 64, false, true, s)) orelse return error.KernelDeclinedCanary;
     defer _ = mlx.mlx_array_free(got);
+    if (sdk.zeroMlxEnabled()) {
+        try std.testing.expect(try floatReferenceClose(got, x, w, sc, bi, idx, 4, 64, false, s));
+        return;
+    }
     const ref = try stockGather(x, w, sc, bi, idx, 4, 64, false, s);
     defer _ = mlx.mlx_array_free(ref);
     try expectBitEqual(got, ref, s);
@@ -1078,8 +1083,8 @@ fn testCase(rows: c_int, experts: c_int, n: c_int, k: c_int, bits: u32, group: u
     try mlx.check(mlx.mlx_random_normal(&x, &x_shape, 3, .bfloat16, 0, 0.5, bank.key, s));
     const got = (try sortedGather(x, bank.w, bank.sc, bank.bi, ids, bits, group, mx, true, s)) orelse return error.KernelDeclinedTestShape;
     defer _ = mlx.mlx_array_free(got);
-    if (@rem(k, 64) != 0) {
-        // Pinned stock NAX has the K-tail bug, so this arm uses fp32 dequantized matmul.
+    if (@rem(k, 64) != 0 or sdk.zeroMlxEnabled()) {
+        // Pinned stock NAX has the K-tail bug; under Zero-MLX `mlx_gather_qmm` is FP32 SIMT, so use fp32 dequantized matmul.
         try std.testing.expect(try floatReferenceClose(got, x, bank.w, bank.sc, bank.bi, ids, bits, group, mx, s));
         return;
     }

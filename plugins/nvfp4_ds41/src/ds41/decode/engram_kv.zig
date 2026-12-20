@@ -188,7 +188,13 @@ pub const SLOTS_HEADER = HEADER ++
     \\
 ;
 /// The slot kernel reading and filling the contribution cache (`engram_kvc.zig`).
-pub const SLOTS_KVC_SOURCE = "#define KVC 1\n" ++ SLOTS_SOURCE;
+/// Strip the leading `// @qs_write_inputs: none\n` from `SLOTS_SOURCE` so Quicksilver's comment parser
+/// never lets a later `none` line override `vals`.
+const SLOTS_BODY = if (std.mem.startsWith(u8, SLOTS_SOURCE, "// @qs_write_inputs: none\n"))
+    SLOTS_SOURCE["// @qs_write_inputs: none\n".len..]
+else
+    SLOTS_SOURCE;
+pub const SLOTS_KVC_SOURCE = "// @qs_write_inputs: vals\n#define KVC 1\n" ++ SLOTS_BODY;
 pub const SLOTS_KVC_INS = INS ++ [_][*:0]const u8{ "plan", "vals" };
 /// The slot kernel's output rows a threadgroup (SG x RT) and the table row it reads a half simdgroup at a time.
 pub const slot_cols = 32;

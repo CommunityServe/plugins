@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_engram_kv_slots: one decode row's Engram wkv, kv[1, N] = x . W^T, slot-blocked (`NVFP4_DS41_ENGRAM_KV_SLOTS`).
 // x is the row's K / HD table rows (slots) read by id out of the table's codes, as `dec_engram_kv.metal` reads them,
 // staged once a threadgroup in bf16 (e2m1 and e4m3 codes under an e8m0 scale are exact there). A simdgroup owns RT

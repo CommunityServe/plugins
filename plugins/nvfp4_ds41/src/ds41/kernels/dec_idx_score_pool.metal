@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // The compressor's pool step of one KV source and the index key of its owner, one threadgroup (128 threads, 4
 // channels a thread) a group the step completes. POOL (ratio 2): the group is rows 2g, 2g+1 of the open group's
 // pending rows then the step's, softmax-pooled over the pair in f32; else (ratio 1) it is row g. Then MLX's rms_norm

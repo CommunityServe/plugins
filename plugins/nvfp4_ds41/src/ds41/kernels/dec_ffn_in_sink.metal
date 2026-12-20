@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_ffn_in, NVFP4_DS41_FFN_IN_SINK: launch 2's mix tail as its own launch, one threadgroup. The mix threadgroups'
 // partials (P slices of each row's 24 dots and sum of squares, `parts`) reduced over the slices, then the Sinkhorn
 // split: launch 2's last mix threadgroup's words, read after launch 2 has finished. Its outputs are read only by the

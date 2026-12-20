@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const int d = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y, i = threadgroup_position_in_grid.z;
 const int H = pm_shape[1];
 const size_t base = (size_t(i) * H + h) * S;

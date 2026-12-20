@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const uint i = thread_position_in_grid.x;
 const int D = x_shape[x_ndim - 1];
 const int c = i % D, row = i / ROW;

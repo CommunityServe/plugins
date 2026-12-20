@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // Step K of the DSpark draft's Markov chain (spec/markov.zig): row K of the head's logits plus the bigram bias of the token
 // before it, and that row's argmax as the threadgroups' bests. NT threadgroups of 256 threads; T the activation dtype
 // (markov_head's), E markov_embed's.

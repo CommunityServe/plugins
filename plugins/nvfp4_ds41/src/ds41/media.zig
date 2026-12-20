@@ -3,8 +3,9 @@
 //! every span position carrying `image_token_id`.
 
 const std = @import("std");
-const abi = @import("mlx_serve").abi.plugin;
-const mlx = @import("mlx_serve").mlx;
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const mlx = kit.mlx;
 const vision = @import("vision.zig");
 const config = @import("config.zig");
 
@@ -46,8 +47,19 @@ pub fn tower(mp: *anyopaque, item: *const abi.MediaItem, out: *abi.Array) callco
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
     if (m.tower == null) if (m.vision_dir) |dir| return lazyTower(m, dir, item, out);
     const t = &(m.tower orelse return Verdict.refuse(.unsupported, "deepseek_v41: this pack has no vision tower"));
-    const rows = t.forward(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2]) catch return Verdict.refuse(.failed, "deepseek_v41: the vision tower failed");
-    out.* = .{ .ctx = rows.ctx };
+    const pixels: mlx.mlx_array = if (kit.zeroMlxEnabled() and item.pixels.ctx != null)
+        kit.hostArrayToNative(.{ .ctx = item.pixels.ctx }) catch return Verdict.refuse(.failed, "deepseek_v41: failed to import vision pixels")
+    else
+        .{ .ctx = item.pixels.ctx };
+    defer if (kit.zeroMlxEnabled() and pixels.ctx != null) {
+        _ = mlx.mlx_array_free(pixels);
+    };
+    const rows = t.forward(pixels, item.grid[1], item.grid[2]) catch return Verdict.refuse(.failed, "deepseek_v41: the vision tower failed");
+    if (kit.zeroMlxEnabled()) {
+        defer _ = mlx.mlx_array_free(rows);
+        const host_rows = kit.nativeArrayToHost(rows) catch return Verdict.refuse(.failed, "deepseek_v41: failed to export vision rows");
+        out.* = .{ .ctx = host_rows.ctx };
+    } else out.* = .{ .ctx = rows.ctx };
     return .ok;
 }
 
@@ -67,7 +79,11 @@ fn lazyTower(m: *@import("plugin.zig").Model, dir: [:0]const u8, item: *const ab
         _ = mlx.mlx_array_free(rows);
         return lazyFailed(e);
     };
-    out.* = .{ .ctx = rows.ctx };
+    if (kit.zeroMlxEnabled()) {
+        defer _ = mlx.mlx_array_free(rows);
+        const host_rows = kit.nativeArrayToHost(rows) catch |e| return lazyFailed(e);
+        out.* = .{ .ctx = host_rows.ctx };
+    } else out.* = .{ .ctx = rows.ctx };
     return .ok;
 }
 /// The image's span on a tower made from the pack's vision weights alone, computed before the tower goes.
@@ -77,7 +93,14 @@ fn lazyRows(m: *@import("plugin.zig").Model, dir: []const u8, item: *const abi.M
     defer w.deinit();
     var t = try vision.Dsv41Vision.init(gpa, m.cfg, &w);
     defer t.deinit();
-    const rows = try t.forward(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2]);
+    const pixels: mlx.mlx_array = if (kit.zeroMlxEnabled() and item.pixels.ctx != null)
+        try kit.hostArrayToNative(.{ .ctx = item.pixels.ctx })
+    else
+        .{ .ctx = item.pixels.ctx };
+    defer if (kit.zeroMlxEnabled() and pixels.ctx != null) {
+        _ = mlx.mlx_array_free(pixels);
+    };
+    const rows = try t.forward(pixels, item.grid[1], item.grid[2]);
     errdefer _ = mlx.mlx_array_free(rows);
     try mlx.check(mlx.mlx_array_eval(rows));
     return rows;

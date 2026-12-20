@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // The indexer's scores sum_h w_h relu(q_h . key_n) on NAX. A threadgroup of 4 simdgroups scores one row over a range
 // of tiles (the rows of a range are adjacent threadgroups, so a tile is read from memory once); a tile of 16 keys is
 // the left operand of the 8 ops of a 16 x 32 x 16 matmul against the row's 32 heads (the transposed right operand,

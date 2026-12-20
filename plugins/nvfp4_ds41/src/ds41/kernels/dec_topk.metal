@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 // dec_topk: the K largest of each row of `scores` as key ids in ascending order (ties to the lower id), -1 past the
 // row's reach. One threadgroup a row, the row in registers. GATHER: slot s holds the key cand[s / BS] * BS + s % BS.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;

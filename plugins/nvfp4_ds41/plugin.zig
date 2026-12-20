@@ -31,6 +31,7 @@ const options = blk: {
     const Option = kit.sdk.plugin.Option;
     var out: []const Option = &.{
         .{ .name = "NVFP4_DS41_PRECISION", .kind = .text, .default = "lossless", .help = "lossless (default) or lossy: lossy adds the LOSSY levers (README, Precision)" },
+        .{ .name = "NVFP4_DS41_ZERO_MLX", .kind = .bool, .default = "0", .help = "1: run 100% natively on Quicksilver Metal 4 with zero libmlx calls (requires -Dquicksilver build)" },
     };
     for ([_][]const u8{ "PREFILL", "ATTENTION", "DECODE", "SPEC", "MEMORY" }) |st| {
         out = out ++ [_]Option{.{ .name = "NVFP4_DS41_STACK_" ++ st, .kind = .bool, .default = "1", .help = "0: every default-on lever of this stack takes its =0 path" }};
@@ -95,13 +96,15 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 serves one Mac: tensor parallel and the two-Mac pair run on mlx-serve's in-tree deepseek_v41");
         return null;
     }
-    const h = kit.host.Host.of(ctx.host) catch |e| {
-        out.* = abi.Verdict.named(.unsupported, @errorName(e));
-        return null;
-    };
-    if (h.rowQmv() == null) {
-        out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 needs the server's HostGpu.row_qmv: update mlx-serve");
-        return null;
+    if (!kit.zeroMlxEnabled()) {
+        const h = kit.host.Host.of(ctx.host) catch |e| {
+            out.* = abi.Verdict.named(.unsupported, @errorName(e));
+            return null;
+        };
+        if (h.rowQmv() == null) {
+            out.* = abi.Verdict.refuse(.unsupported, "nvfp4_ds41 needs the server's HostGpu.row_qmv: update mlx-serve");
+            return null;
+        }
     }
     return runner.table.load(ctx, out);
 }

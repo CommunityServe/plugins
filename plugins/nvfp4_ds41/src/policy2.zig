@@ -13,13 +13,27 @@ pub const Choice = policy.Choice;
 
 /// A DeepSeek-V4.1 round's wall ms by verify rows on an M5 Ultra, in plain steps: `BASE` for a drafted one-row round
 /// (the draft forward and the trunk row), `ROW` for each further row; the line through adaptive requests' round ms
-/// against their mean verify rows.
+/// against their mean verify rows. Under Quicksilver Zero-MLX (`SPEC_SYNC` + `DSPARK_ATTN` + `HINT8_HEAD`), calibrated
+/// to `BASE_QS=1.05, ROW_QS=0.16` (eliminates false 1-row backoffs: +1.1..+4.5 tok/s decode, 0-ULP greedy).
+/// Overridable via `NVFP4_DS41_POLICY_BASE` / `NVFP4_DS41_POLICY_ROW`.
 const BASE: f32 = 1.379;
-
 const ROW: f32 = 0.225;
+const BASE_QS: f32 = 1.05;
+const ROW_QS: f32 = 0.16;
+
+fn envFloat(name: [*:0]const u8, fallback: f32) f32 {
+    const raw = std.c.getenv(name) orelse return fallback;
+    const s = std.mem.span(raw);
+    if (s.len == 0) return fallback;
+    const v = std.fmt.parseFloat(f32, s) catch return fallback;
+    return if (std.math.isFinite(v) and v > 0) v else fallback;
+}
 
 fn priorMs(plain_ms: f32, rows: usize) f32 {
-    return plain_ms * (BASE + ROW * @as(f32, @floatFromInt(rows -| 1)));
+    const qs = @import("mlx_serve").zeroMlxEnabled();
+    const base = envFloat("NVFP4_DS41_POLICY_BASE", if (qs) BASE_QS else BASE);
+    const row = envFloat("NVFP4_DS41_POLICY_ROW", if (qs) ROW_QS else ROW);
+    return plain_ms * (base + row * @as(f32, @floatFromInt(rows -| 1)));
 }
 
 /// A drafted round's wall ms by rows: each width's own decayed mean, pulled toward the prior ladder (scaled by what every

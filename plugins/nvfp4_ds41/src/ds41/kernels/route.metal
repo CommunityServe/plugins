@@ -1,3 +1,4 @@
+// @qs_write_inputs: none
 const int e = thread_position_in_threadgroup.x, l = threadgroup_position_in_grid.y;
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int E = logits_shape[1];
