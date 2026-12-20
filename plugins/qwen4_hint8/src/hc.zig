@@ -1302,9 +1302,12 @@ pub fn hcReadPendingWithQuantOpts(
                 try mlx.check(mlx.mlx_reshape(&n4_bsh, n4_opt, &[_]c_int{ batch, seq_len, hc, hidden }, 4, s));
             }
 
-            if (try hc_prefill.mix(s, up4, n4_bsh, batch, seq_len)) |mx| {
-                mixed = mx;
-            } else {
+            if (!kit.quicksilver_bridge.inSession()) {
+                if (try hc_prefill.mix(s, up4, n4_bsh, batch, seq_len)) |mx| {
+                    mixed = mx;
+                }
+            }
+            if (mixed.ctx == null) {
                 mixed = mlx.mlx_array_new();
                 var mix = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(mix);
@@ -1331,7 +1334,7 @@ pub fn hcReadPendingWithQuantOpts(
     }
 
     if (w.inject) |*inj_w| {
-        if (inj_w.* == .bf16 and hc_prefill.eligible(batch, seq_len, c.hc_count, c.hidden_size, inj_w.bf16, mlx.mlx_array_dtype(h.*))) {
+        if (!kit.quicksilver_bridge.inSession() and inj_w.* == .bf16 and hc_prefill.eligible(batch, seq_len, c.hc_count, c.hidden_size, inj_w.bf16, mlx.mlx_array_dtype(h.*))) {
             if (pending.*) |*pd| {
                 if (pd.hasDeferredMoe()) {
                     try materializeMoePending(pd, batch, seq_len, hidden, .bfloat16, s);

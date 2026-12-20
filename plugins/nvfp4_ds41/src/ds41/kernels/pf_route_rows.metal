@@ -48,7 +48,8 @@ for (int r = 0; r < K; ++r) {
       }
     }
   const float bv = metal::simd_max(b);
-  const int at = metal::simd_min(b == bv ? bi : 0x7fffffff);
+  const int at_raw = metal::simd_min(b == bv ? bi : 0x7fffffff);
+  const int at = (at_raw >= 0 && at_raw < E) ? at_raw : r;
   // The owner drops the pick and hands over its unbiased score.
   const uint owner = uint((at % 128) / 4);
   float mine = 0.0f;

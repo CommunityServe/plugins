@@ -21,8 +21,8 @@ const kernelSource = @import("../../kernel_text.zig").source;
 pub const mix_norm_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_norm.metal");
 /// The FFN side's launch; the header picks where the new stream goes.
 pub const expand_norm_source = kernelSource("plugins/deepseek_v41/kernels/hc_expand_norm.metal");
-pub const expand_norm_fresh_header = "#define CARRIER_INIT\n#define X1_AT(i) x1[i]\n";
-pub const expand_norm_into_header = "#define CARRIER_INIT if (tid == 0 && l == 0) carrier[0] = 0;\n#define X1_AT(i) ((device T*)dst)[i]\n";
+pub const expand_norm_fresh_header = "// @qs_write_inputs: none\n#define CARRIER_INIT\n#define X1_AT(i) x1[i]\n";
+pub const expand_norm_into_header = "// @qs_write_inputs: dst\n#define CARRIER_INIT if (tid == 0 && l == 0) carrier[0] = 0;\n#define X1_AT(i) ((device T*)dst)[i]\n";
 
 test "hc_fuse kernel texts name no address space for an input's pointer" {
     // MLX binds an input of fewer than 8 elements (`post`, `cpre` and `eps` at one row) as `const constant T*`, a larger

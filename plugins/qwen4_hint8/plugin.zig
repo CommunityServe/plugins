@@ -22,9 +22,10 @@ pub const mtp = @import("src/mtp.zig");
 pub const dflash2 = @import("src/dflash2.zig");
 pub const passes = @import("src/passes.zig");
 pub const wide_reserve = @import("src/wide_reserve.zig");
+pub const precompiled_graph = @import("src/precompiled_graph.zig");
 pub const group_planner = @import("src/group_planner.zig");
 
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 pub const plugin = config.plugin;
 
 pub const table: abi.ModelTable = blk: {
@@ -77,8 +78,12 @@ comptime {
         _ = @import("src/mtp.zig");
         _ = @import("src/draft_overlap.zig");
         _ = wide_reserve;
+        _ = precompiled_graph;
         _ = group_planner;
         _ = ple_gpu_gather;
+        if (@import("qs_options").has_quicksilver) {
+            _ = @import("src/native_weights.zig");
+        }
     }
     _ = @import("src/gpu_tests.zig");
 }

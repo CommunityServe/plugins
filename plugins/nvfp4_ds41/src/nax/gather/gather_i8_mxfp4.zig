@@ -22,17 +22,17 @@ var g_dummy_u32: ?mlx.mlx_array = null;
 /// Whether `NVFP4_DS41_PF_MOE_I8` was explicitly requested via environment variable.
 fn explicitMode() ?u32 {
     const raw = std.c.getenv("NVFP4_DS41_PF_MOE_I8") orelse return null;
-    const s = std.mem.span(raw);
+    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
     if (s.len == 0) return null;
     return std.fmt.parseInt(u32, s, 10) catch 0;
 }
 
 /// `NVFP4_DS41_PF_MOE_I8`: 0=off, 1=gate+up only, 2=down only, 3=both.
-/// Defaults to `3` under `NVFP4_DS41_ZERO_MLX=1` (unless `NVFP4_DS41_EXACT=1` or explicitly set).
+/// Defaults to `3` under `NVFP4_DS41_ZERO_MLX=1` unless `NVFP4_DS41_EXACT` is non-zero or
+/// `NVFP4_DS41_PRECISION=lossless` is explicitly set.
 pub fn mode() u32 {
     if (explicitMode()) |v| return v;
-    const exact_on = if (std.c.getenv("NVFP4_DS41_EXACT")) |p| (p[0] == '1' and p[1] == 0) else false;
-    return if (sdk.zeroMlxEnabled() and !exact_on) 3 else 0;
+    return if (sdk.zeroMlxLossyDefaultsAllowed()) 3 else 0;
 }
 
 pub fn gateUpOn() bool {

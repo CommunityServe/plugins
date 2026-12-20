@@ -1,7 +1,7 @@
 # qwen4_hint8
 
-This README describes plugin version 0.1.0. The plugin is in development. Its settings section, its preset table and
-its benchmark table are not final yet.
+This README describes plugin version 0.2.0. The plugin is in development. Its settings section and single-stream
+benchmark table are not final yet.
 
 ## Summary
 
@@ -63,6 +63,20 @@ that the plugin computes the reference logits.
   (`src/ple_table.zig`, `src/load.zig`; the format is in docs/FORMATS.md).
 - **Attention.** Full-attention layers use gated GQA with QK-norm, partial RoPE and the QSA sparse indexer
   (`src/attn.zig`). GatedDeltaNet layers use the kit's recurrence and TurboNAX's chunked kernels (`src/gdn.zig`).
+- **Quicksilver Zero-MLX backend.** Build with `-Dquicksilver=true` to link Quicksilver Metal 4 (`build.zig.zon` pins
+  `quicksilver-ai/quicksilver` commit `2457a019b944f6d68e11fabbb315d1018d088482`). Set `MLX_SERVE_QWEN4_ZERO_MLX=1`
+  (or `QWEN4_ZERO_MLX=1`) to run compute, weights, and KV caches on Quicksilver with zero `libmlx` compute calls
+  (`src/sdk_mlx_wrap.zig` converts tensors at the host plugin boundary only). Without that flag, the plugin runs on
+  Stock MLX.
+- **High-concurrency stability.** Version 0.2.0 supports 32 or more concurrent sessions with client aborts. It
+  validates all slots up front, chunks batches over 256 rows (`src/serve.zig`), and keys persistent state by
+  plugin-owned IDs instead of transient host handles. Host `abi.Handle` cache pointers are valid only for a single ABI
+  call (`mlx-serve` `7d2b38fa0` allocates `cache_ops.Slot` on the stack in `driver.zig:2326`). `W1PersistGdnPool`
+  (`src/gdn.zig`) keys live and parked rows by `slot_id`. `PersistentGroupGdnState` (`src/mtp.zig`) keys rows by
+  `*SlotState` and parks detached slots in `SlotState.parked_gdn` (`src/model.zig`), which flushes into the live cache
+  handle on the slot's next call. `SoloLazyGdnState` keys by `model_ptr`. Custom Metal kernels that mutate inputs in
+  place declare explicit `@qs_write_inputs` tags, and `src/quicksilver_bridge.zig` delegates write-input mask
+  computation to Quicksilver.
 - **Prompt passes.** The plugin sizes its own prompt passes (`src/passes.zig`, the engine's `ModelTable.passes`): with
   `--prefill-chunk 18432`, a prompt of up to 18,432 tokens prefills in one pass.
 - **Drafting.** With `MLX_SERVE_QWEN4_DFLASH2_PATH` set, the DFlash2 drafter drafts a tree of up to 8 tokens a round
@@ -78,12 +92,12 @@ quantizers that write the packs are in [docs/QUANTIZER.md](docs/QUANTIZER.md).
 flag; every value engages with a load-line entry or refuses the load by name). Until then it lists only the settings a
 user needs. -->
 
-Settings are environment variables. At load the plugin reads its defaults from `qwen4_hint8.env`
-(`$MLX_SERVE_QWEN4_ENV_FILE`, then `~/.mlx-serve/qwen4_hint8.env`, then `./qwen4_hint8.env`); a variable already set in
-the process wins. That file is the measured configuration, and it turns on lossy int8 paths. Every kernel it serves is
-deterministic: the same request gives the same bytes on every run. Its server flags are in `MLX_SERVE_FLAGS`
-(`--ctx-size 32768 --wired-margin-gib 2 --no-pld --prefix-cache-entries 0 --prefill-chunk 18432`). The settings a user
-needs:
+Settings are environment variables. At load, `src/env_file.zig` reads defaults from `qwen4_hint4l.env` for HINT4 packs
+or `qwen4_hint8.env` for HINT8 packs. It checks `$MLX_SERVE_QWEN4_ENV_FILE`, `~/.mlx-serve/`, the current directory,
+and embedded defaults; a variable already set in the process wins. Those env files hold the measured configuration, and
+they turn on lossy int8 paths. Every kernel it serves is deterministic: the same request gives the same bytes on every
+run. Its server flags are in `MLX_SERVE_FLAGS` (`--ctx-size 32768 --wired-margin-gib 2 --no-pld --prefix-cache-entries 0
+--prefill-chunk 18432`). The settings a user needs:
 
 - `MLX_SERVE_QWEN4_NGRAM_TABLE=<dir>` loads the PLE n-gram table from that directory. Without it, the plugin reads the
   table from the pack when the pack holds it, or else from the directory the pack's `ple_ngram_table` block names, next
@@ -102,6 +116,8 @@ needs:
 
   The load log names the mode and its source, for example `mode resident (default)`. Both modes return the same rows,
   so the output does not change.
+- `MLX_SERVE_QWEN4_ZERO_MLX=1` (or `QWEN4_ZERO_MLX=1`) runs the plugin on the Quicksilver Metal 4 backend when built
+  with `-Dquicksilver=true`. The default (`0`) runs Stock MLX.
 - `MLX_SERVE_QWEN4_W8A8_MOE=1` runs the routed experts' decode on int8 activations instead of bf16.
 - `MLX_SERVE_QWEN4_DFLASH2_PATH=<dir>` loads the DFlash2 drafter pack from `<dir>` (Qwen4-35B-A3B-Dflash2). The served
   configuration sets it; the env file sets the drafter's other settings (4-bit weights, a tree 8 wide).
@@ -116,10 +132,15 @@ Build and test on a Mac with the pinned toolchain. `scripts/setup.sh` fetches th
 scripts/build.sh qwen4_hint8      # mlx-free-test, then a ReleaseFast dylib
 ```
 
-`build.zig.zon` pins TurboNAX by URL and hash. To build against a local TurboNAX checkout instead:
+`build.zig.zon` pins both TurboNAX and Quicksilver by URL and hash. Unlike `nvfp4_ds41`, `qwen4_hint8` imports
+Quicksilver as a Zig package dependency. For offline builds against a local Quicksilver checkout, pass
+`--fork=<cwd-relative path>` together with `-Dquicksilver=true` (do not pass a directory path to `-Dquicksilver`):
 
 ```sh
 cd plugins/qwen4_hint8
+../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true
+../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true
+../../.zig-toolchain/zig build -Doptimize=ReleaseFast --fork=<relative quicksilver path> -Dquicksilver=true
 ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dturbonax=<turbonax checkout>
 ../../.zig-toolchain/zig build mlx-free-test -Dturbonax=<turbonax checkout>
 ../../.zig-toolchain/zig build gpu-test -Dturbonax=<turbonax checkout> -Dmlx-lib=<dir with libmlx.dylib and libmlxc.dylib>
@@ -127,7 +148,8 @@ cd plugins/qwen4_hint8
 
 | step | what it runs |
 |---|---|
-| `zig build` | the ReleaseFast dylib `zig-out/lib/libqwen4_hint8.dylib` |
+| `zig build -Doptimize=ReleaseFast` | the ReleaseFast dylib `zig-out/lib/libqwen4_hint8.dylib` (`zig build` alone builds `Debug`) |
+| `zig build -Doptimize=ReleaseFast -Dquicksilver=true` | the ReleaseFast dylib linked against pinned `quicksilver@2457a019` |
 | `zig build test` | the MLX-free tests in `config.zig` |
 | `zig build mlx-free-test` | `test`, then the plugin's tests whose names start with `qwen4_hint8:` (the `test_step` of `plugin.json`) |
 | `zig build gpu-test -Dmlx-lib=<dir>` | the GPU tests whose names start with `gpu-q4h8:`; `-Dgpu-filter=<text>` runs a subset |
@@ -137,8 +159,33 @@ cd plugins/qwen4_hint8
 
 ## Benchmarks
 
-Not measured for this version. This section will give decode and prefill tok/s for each pack and preset, each with
-its machine and commit.
+### High-concurrency stability (0.2.0)
+
+We measured `qwen4_hint8 0.2.0` (commit `ad7ef92d`) on 2026-12-20 on an M5 Ultra 512 GB Mac Studio. The server ran
+`Qwen4-35B-A3B-HINT4L` with `Qwen4-35B-A3B-Dflash2` via `load_env.sh` (`qwen4_hint4l.env`) and
+`--ctx-size 65536 --max-concurrent 64`. Subsequent release commits updated only `plugins.json` and this README. All
+four Zig build and test gates (`Stock MLX` and `Quicksilver Zero-MLX`, `mlx-free-test` and `ReleaseFast`) passed on the
+same machine.
+
+| Mode | Workload | Completed | Errors | Aggregate tok/s | Peak footprint |
+|---|---|---|---|---|---|
+| Stock MLX (`MLX_SERVE_QWEN4_ZERO_MLX=0`) | `B=24` greedy | 24/24 | 0 | 532.6 | 63.0 GB |
+| Stock MLX (`MLX_SERVE_QWEN4_ZERO_MLX=0`) | `B=32` card | 32/32 | 0 | 553.0 | 64.0 GB |
+| Stock MLX (`MLX_SERVE_QWEN4_ZERO_MLX=0`) | `chaos32` (8 client aborts) | 24/32 (8 aborts) | 0 | 135.5 | 63.0 GB |
+| Stock MLX (`MLX_SERVE_QWEN4_ZERO_MLX=0`) | 32-Bee 4-turn room (prefix cache on) | 122/128 (6 aborts) | 0 | 470.3 | 63.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | `B=16` greedy | 16/16 | 0 | 188.6 | 55.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | `B=24` greedy | 24/24 | 0 | 193.8 | 56.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | `B=32` greedy | 32/32 | 0 | 190.7 | 56.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | `B=32` card | 32/32 | 0 | 168.6 | 56.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | `chaos32` (8 client aborts) | 24/32 (8 aborts) | 0 | 146.7 | 59.0 GB |
+| Quicksilver Zero-MLX (`MLX_SERVE_QWEN4_ZERO_MLX=1`) | 32-Bee 4-turn room (prefix cache on) | 122/128 (6 aborts) | 0 | 157.9 | 61.0 GB |
+
+After the stress suite, both modes repeated two back-to-back greedy decode runs bit for bit with zero error or crash
+lines in the server logs. Stock MLX produced sha `1f21ae3eb8e7` at 152.5 and 201.8 tok/s (run 1 and run 2). Zero-MLX
+produced sha `ebee1636536d` at 180.0 and 237.2 tok/s, with run 2 hitting the warmed prefix cache. Quicksilver Zero-MLX
+batched decode currently trails Stock MLX (`168.6` vs `553.0` tok/s at `B=32` card). High-batch Qwen4 Zero-MLX
+scheduling and command-buffer batching are not yet tuned to Stock MLX parity. Single-stream 16K standard-cell numbers
+for `0.2.0` are not yet tabulated here.
 
 ## Open items
 
@@ -146,7 +193,8 @@ its machine and commit.
 |---|---|
 | The settings are about 150 environment variables read in many places, with defaults in code. No preset exists, and a value outside a switch's set is not refused. | The settings registry with one simple preset and every flag. |
 | The bill names only the SSM checkpoint bytes, and the resident-bytes hook subtracts a fixed 44 GiB. The in-memory PLE table, the drafters and the per-slot state are not billed. | A bill that is the sum of what the load allocates. |
-| No speed or accuracy number is recorded for this version. | A measured table in "Benchmarks". |
+| Quicksilver Zero-MLX batched decode (`168.6` tok/s at `B=32` card) trails Stock MLX (`553.0` tok/s). | Profile and tune Qwen4 Zero-MLX batched decode command-buffer scheduling and kernel dispatch overhead. |
+| Single-stream standard-cell speed and KLD numbers for `0.2.0` are not yet recorded in this README. | A measured single-stream table in "Benchmarks". |
 
 ## License
 

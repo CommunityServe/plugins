@@ -89,6 +89,16 @@ pub fn deriveWith(a: std.mem.Allocator, stock: []const u8, header: []const u8, i
     try checkWith(stock, header, into, from, subs, extra);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
+    const qs_none = "// @qs_write_inputs: none\n";
+    const strip_qs_none = into.len > 0 and std.mem.indexOf(u8, stock, qs_none) != null;
+    if (strip_qs_none) {
+        try out.appendSlice(a, "// @qs_write_inputs: ");
+        for (into, 0..) |o, idx| {
+            if (idx > 0) try out.appendSlice(a, ", ");
+            try out.print(a, "{s}_dst", .{o.name});
+        }
+        try out.append(a, '\n');
+    }
     for (into) |o| {
         if (o.off) |k| try out.print(a, "device {s}* {s} = (device {s}*) {s}_dst + soff[{d}];\n", .{ o.mtype, o.name, o.mtype, o.name, k }) else try out.print(a, "device {s}* {s} = (device {s}*) {s}_dst;\n", .{ o.mtype, o.name, o.mtype, o.name });
     }
@@ -99,6 +109,11 @@ pub fn deriveWith(a: std.mem.Allocator, stock: []const u8, header: []const u8, i
     var body = stock;
     var owned: ?[]u8 = null;
     defer if (owned) |o| a.free(o);
+    if (strip_qs_none) {
+        const next = try std.mem.replaceOwned(u8, a, body, qs_none, "");
+        owned = next;
+        body = next;
+    }
     for (subs) |sb| {
         const next = try std.mem.replaceOwned(u8, a, body, sb.old, sb.new);
         if (owned) |o| a.free(o);

@@ -21,8 +21,6 @@ const precision_line = @import("precision_line.zig");
 
 const Source = kit.abi.quant.Source;
 
-extern "c" fn mlx_array_data_int64(arr: mlx.mlx_array) ?[*]const i64;
-
 const Array = cmm.Array;
 const Stream = cmm.Stream;
 const LinearWeight = h8l.LinearWeight;
@@ -82,6 +80,7 @@ pub const LoadedModel = struct {
 
     pub fn deinit(self: *LoadedModel) void {
         @import("model.zig").freeCompiledDecode(self);
+        kit.quicksilver_bridge.evictDirectSegCacheForModel(@intFromPtr(self));
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(self));
         mtp_mod.clearPersistentGroupsForModel(@intFromPtr(self));
         cmm.freeArr(&self.embed_w);
@@ -147,6 +146,10 @@ const Reader = struct {
     }
 
     fn loadLinear(self: *Reader, base: []const u8, scale_mul: ?f32) !LinearWeight {
+        return self.loadLinearWithLayout(base, scale_mul, true);
+    }
+
+    fn loadLinearWithLayout(self: *Reader, base: []const u8, scale_mul: ?f32, allow_col_major: bool) !LinearWeight {
         var nb: [320]u8 = undefined;
         const w_name = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
         const w = try self.need(w_name);
@@ -205,13 +208,14 @@ const Reader = struct {
             _ = mlx.mlx_array_free(w_use);
             w_use = scaled_bf;
         }
-        var wt = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
         var wt_c = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(wt_c);
-        try mlx.check(mlx.mlx_contiguous(&wt_c, wt, true, self.s));
-        _ = mlx.mlx_array_free(wt);
+        {
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, w_use, self.s));
+            try mlx.check(mlx.mlx_contiguous(&wt_c, wt, allow_col_major, self.s));
+        }
         try self.track(wt_c);
         self.bf16_linears += 1;
         return .{ .bf16 = wt_c };
@@ -307,8 +311,11 @@ const Reader = struct {
         errdefer if (!out_owned) down.deinit();
         var up = try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}), null);
         errdefer if (!out_owned) up.deinit();
+        // `block_inject_weight` (`[hc*hidden, hc]`) is consumed exclusively by TurboNAX HC custom
+        // Metal kernels (`ensure_row_contiguous = true`); materialize row-major ONCE at model load
+        // instead of re-transposing via 80x `qs_copy_strided_2d_u16` on every forward pass (0-ULP exact).
         const inject: ?LinearWeight = if (with_inject)
-            try self.loadLinear(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc)
+            try self.loadLinearWithLayout(try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}), inv_hc, false)
         else
             null;
         var out = hc.HcWeights{ .norm_w = norm_w, .down = down, .up = up, .inject = inject };
@@ -600,7 +607,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.layer_multipliers", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.ngram_size);
             for (0..n) |i| hash.multipliers[i] = ptr[i];
         }
@@ -608,7 +615,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.ngram_heads_offsets", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.n_heads);
             for (0..n) |i| hash.offsets[i] = ptr[i];
         }
@@ -616,7 +623,7 @@ fn overrideHashFromCheckpoint(src: *const Source, base: []const u8, hash: *ple_t
     if (src.tensor(try std.fmt.bufPrint(&nb, "{s}.ple.ple_embedding.ngram_heads_vocab_sizes", .{base})).ctx) |p| {
         const a: Array = .{ .ctx = p };
         try mlx.check(mlx.mlx_array_eval(a));
-        if (mlx_array_data_int64(a)) |ptr| {
+        if (mlx.mlx_array_data_int64(a)) |ptr| {
             const n = @min(mlx.mlx_array_size(a), hash.n_heads);
             for (0..n) |i| hash.vocab[i] = ptr[i];
         }

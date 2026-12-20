@@ -770,7 +770,7 @@ pub const Dsv41Model = struct {
     }
 
     /// A queued draft (`ds_next`) no round collected: waited for, so nothing queued after it runs beside it, and let go.
-    fn dropEngNext(self: *Dsv41Model) void {
+    pub fn dropEngNext(self: *Dsv41Model) void {
         const e = &(self.eng_next orelse return);
         for (&e.kv) |*x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x.*);
@@ -779,9 +779,13 @@ pub const Dsv41Model = struct {
         self.eng_next = null;
     }
 
-    fn dropNext(self: *Dsv41Model) void {
+    pub fn dropNext(self: *Dsv41Model) void {
         const a = &(self.ds_next orelse return);
         evalAll(&a.ev) catch {};
+        if (a.eng_rows > 0 and self.engrams.len > 0) {
+            const n_eng = @min(self.engrams.len, a.eng.len);
+            evalAll(a.eng[0..n_eng]) catch {};
+        }
         // its host time goes to the round that drops it (`takeRoundShiftMs`)
         self.ds_shift_ns -= @intCast(a.launch_ns);
         a.deinit();
@@ -3136,23 +3140,30 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     return m;
 }
 
-fn envBool1(name: [*:0]const u8) bool {
-    const p = std.c.getenv(name) orelse return false;
-    return p[0] == '1' and p[1] == 0;
-}
-
-/// Default ON under `NVFP4_DS41_ZERO_MLX=1` (unless explicitly `=0` or `NVFP4_DS41_EXACT=1`).
+/// Default ON under `NVFP4_DS41_ZERO_MLX=1` for lossless Zero-MLX accelerators (unless explicitly
+/// `=0` or `NVFP4_DS41_EXACT` is non-zero). Stays ON under `NVFP4_DS41_PRECISION=lossless`.
 pub fn envZeroMlxDefault(name: [*:0]const u8, model_eligible: bool) bool {
     if (std.c.getenv(name)) |raw| {
-        const s = std.mem.span(raw);
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
         if (s.len > 0) return std.mem.eql(u8, s, "1");
     }
-    return model_eligible and @import("mlx_serve").zeroMlxEnabled() and !envBool1("NVFP4_DS41_EXACT");
+    const kit_mod = @import("mlx_serve");
+    return model_eligible and kit_mod.zeroMlxEnabled() and !kit_mod.exactNonZero();
+}
+
+/// Default ON under `NVFP4_DS41_ZERO_MLX=1` for lossy int8 paths (disabled by explicit `=0`,
+/// non-zero `NVFP4_DS41_EXACT`, or explicit `NVFP4_DS41_PRECISION=lossless`).
+pub fn envZeroMlxLossyDefault(name: [*:0]const u8, model_eligible: bool) bool {
+    if (std.c.getenv(name)) |raw| {
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        if (s.len > 0) return std.mem.eql(u8, s, "1");
+    }
+    return model_eligible and @import("mlx_serve").zeroMlxLossyDefaultsAllowed();
 }
 
 fn hint8HeadWanted(m: *const Dsv41Model) bool {
     const eligible = m.vocab >= 32768 and m.cfg.hidden_size >= 2048;
-    if (!envZeroMlxDefault("NVFP4_DS41_HINT8_HEAD", eligible)) return false;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_HINT8_HEAD", eligible)) return false;
     return m.act == .bfloat16 and mlx.streamIsGpu(m.s) and device.naxAvailable();
 }
 
@@ -3197,7 +3208,7 @@ fn initHeadHint8(m: *Dsv41Model, w: *Weights) !bool {
 
 /// Preconvert Engram `wkv` MXFP8 weights to `I8-H256-RF` at load (`NVFP4_DS41_PF_ENGRAM_HINT8`, default ON under Zero-MLX HINT8).
 fn loadEngramHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
-    if (!envZeroMlxDefault("NVFP4_DS41_PF_ENGRAM_HINT8", m.trunk8.plan.hint8())) return;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_PF_ENGRAM_HINT8", m.trunk8.plan.hint8())) return;
     if (m.engrams.len == 0 or m.act != .bfloat16 or !mlx.streamIsGpu(m.s) or !device.naxAvailable()) return;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -3220,7 +3231,7 @@ fn loadEngramHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
 
 /// Preconvert wide-layer grouped `wo_a` MXFP8 weights (`[og, N, K/4]`) to `og` `I8-H256-RF` matrices (`NVFP4_DS41_PF_WOA_HINT8`, default ON under Zero-MLX HINT8).
 fn loadWoaHint8(gpa: std.mem.Allocator, m: *Dsv41Model) !void {
-    if (!envZeroMlxDefault("NVFP4_DS41_PF_WOA_HINT8", m.trunk8.plan.hint8())) return;
+    if (!envZeroMlxLossyDefault("NVFP4_DS41_PF_WOA_HINT8", m.trunk8.plan.hint8())) return;
     if (!m.trunk8.plan.hint8() or m.trunk8.plan.layers == 0 or m.act != .bfloat16 or !mlx.streamIsGpu(m.s) or !device.naxAvailable()) return;
     const layers = @min(m.trunk8.plan.layers, m.n_layers);
     const table = try gpa.alloc(?[]pfint8.Hint8, layers);
@@ -10776,6 +10787,9 @@ fn moeBatchedTail(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, x1: A, sf: 
 
 /// `extendBatched` of states that ablate alike, under their `ablation`.
 fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, chunks: []const []const u32, verify: bool, ablation: ?abl.Ablation) !A {
+    m.dropNext();
+    sx1.releaseAll();
+    sat.releaseAll();
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -10817,6 +10831,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     const ncols: usize = if (m.hash) |*hs| hs.cols() else 0;
     const eng_ids = try gpa.alloc(u32, R * m.engrams.len * ncols);
     defer gpa.free(eng_ids);
+    errdefer for (states) |st| if (st.hist.items.len > st.n) st.hist.shrinkRetainingCapacity(st.n);
     if (m.hash != null) {
         var at: usize = 0;
         for (states, chunks) |st, ch| {
@@ -11828,6 +11843,7 @@ pub fn dsparkDraftBatched(m: *Dsv41Model, gpa: std.mem.Allocator, states: []cons
 
 /// `dsparkDraftBatched` of states that ablate alike, under their `ablation`.
 fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, gens: []const u64, t1s: []const u32, keep_logits: bool, out: []DsparkDraft, ablation: ?abl.Ablation) !void {
+    for (t1s) |t| if (t >= m.vocab) return error.TokenPastVocabulary;
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
@@ -12458,7 +12474,7 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
     var total_rows: usize = 0;
 
     for (states, keep_ns, 0..) |st, kn, k| {
-        const v = &st.verify.?;
+        const v = &(st.verify orelse continue);
         if (v.n0 + kn < st.n) try rollbackVerify(m, st, kn);
         if (v.mh.ctx == null or kn == 0) continue;
         const mh_k = try sc.slice(v.mh, 0, 0, kn);
@@ -12512,10 +12528,10 @@ pub fn finishVerifyGroup(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const
 /// `finishVerify`; `committed`: the chunk's main rows are in the DSpark windows already (`syncRound` wrote every row),
 /// so only `st.mh` takes the last kept one.
 fn finishVerifyWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, keep_n: usize, committed: bool) !void {
+    const v = &(st.verify orelse return);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     defer st.dropVerify();
-    const v = &st.verify.?;
     if (v.n0 + keep_n < st.n) try rollbackVerify(m, st, keep_n);
     if (v.mh.ctx == null or keep_n == 0) return;
     if (!committed) return commitMain(&sc, m, st, try sc.slice(v.mh, 0, 0, keep_n), v.n0);

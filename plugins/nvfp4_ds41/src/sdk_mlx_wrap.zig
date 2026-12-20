@@ -19,6 +19,9 @@ const native_weights = @import("native_weights.zig");
 pub const has_quicksilver: bool = qs_options.has_quicksilver;
 pub const qs = if (has_quicksilver) @import("quicksilver") else struct {};
 
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+var g_zero_mlx_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_zero_mlx_flag: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 
 fn parseEnvBool(raw_val: ?[*:0]const u8) bool {
@@ -27,12 +30,36 @@ fn parseEnvBool(raw_val: ?[*:0]const u8) bool {
     return std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
 }
 
+fn envUnsetOrEmpty(name: [*:0]const u8) bool {
+    const p = std.c.getenv(name) orelse return true;
+    return std.mem.trim(u8, std.mem.span(p), " \t\r\n").len == 0;
+}
+
+/// Applies the measured Zero-MLX runtime defaults (`QUICKSILVER_MATH_ORDER=mlx` and `TNX_QUANT_FAST=1`)
+/// when unset or empty so a user who sets only `NVFP4_DS41_ZERO_MLX=1` runs the exact measured release setup.
+/// Caller holds `g_zero_mlx_mu`. Explicit non-empty user values in either env var always win.
+fn applyZeroMlxRuntimeDefaultsLocked() void {
+    if (envUnsetOrEmpty("QUICKSILVER_MATH_ORDER")) {
+        _ = setenv("QUICKSILVER_MATH_ORDER", "mlx", 1);
+        if (comptime has_quicksilver and @hasDecl(qs, "types") and @hasDecl(qs.types, "setMathOrder")) {
+            qs.types.setMathOrder(.mlx);
+        }
+    }
+    if (envUnsetOrEmpty("TNX_QUANT_FAST")) {
+        _ = setenv("TNX_QUANT_FAST", "1", 1);
+    }
+}
+
 /// Returns true when 100% Native Metal (Zero-MLX) execution is enabled via
 /// `NVFP4_DS41_ZERO_MLX=1` or `DS41_ZERO_MLX=1` (always `false` when built without `-Dquicksilver`).
 pub fn zeroMlxEnabled() bool {
     if (comptime !has_quicksilver) return false;
-    const cached = g_zero_mlx_flag.load(.monotonic);
+    const cached = g_zero_mlx_flag.load(.acquire);
     if (cached != 0) return cached == 2;
+    _ = std.c.pthread_mutex_lock(&g_zero_mlx_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_zero_mlx_mu);
+    const again = g_zero_mlx_flag.load(.acquire);
+    if (again != 0) return again == 2;
     const on = blk: {
         if (std.c.getenv("NVFP4_DS41_ZERO_MLX")) |raw_v| {
             const sp = std.mem.trim(u8, std.mem.span(raw_v), " \t\r\n");
@@ -40,8 +67,31 @@ pub fn zeroMlxEnabled() bool {
         }
         break :blk parseEnvBool(std.c.getenv("DS41_ZERO_MLX"));
     };
-    g_zero_mlx_flag.store(if (on) 2 else 1, .monotonic);
+    if (on) applyZeroMlxRuntimeDefaultsLocked();
+    g_zero_mlx_flag.store(if (on) 2 else 1, .release);
     return on;
+}
+
+/// True when `NVFP4_DS41_EXACT` is set to any non-zero value (e.g. `1` or `solo`).
+pub fn exactNonZero() bool {
+    const p = std.c.getenv("NVFP4_DS41_EXACT") orelse return false;
+    const t = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+    return t.len > 0 and !std.mem.eql(u8, t, "0");
+}
+
+/// Single owner for Zero-MLX's 6 default-on lossy int8 paths (`NVFP4_DS41_HINT8_HEAD`,
+/// `NVFP4_DS41_PF_WOA_HINT8`, `NVFP4_DS41_PF_ENGRAM_HINT8`, `NVFP4_DS41_FLASH_I8`,
+/// `NVFP4_DS41_PF_IDX_I8`, `NVFP4_DS41_PF_MOE_I8`). Returns true only when `NVFP4_DS41_ZERO_MLX=1`
+/// AND neither `NVFP4_DS41_EXACT` (any non-zero value, e.g. `1` or `solo`) nor explicit
+/// `NVFP4_DS41_PRECISION=lossless` is set.
+pub fn zeroMlxLossyDefaultsAllowed() bool {
+    if (!zeroMlxEnabled()) return false;
+    if (exactNonZero()) return false;
+    if (std.c.getenv("NVFP4_DS41_PRECISION")) |p| {
+        const t = std.mem.trim(u8, std.mem.span(p), " \t\r\n");
+        if (std.mem.eql(u8, t, "lossless")) return false;
+    }
+    return true;
 }
 
 /// Kit `mlx_c` C-ABI helpers not exposed directly on `mlx_serve_raw.mlx`
