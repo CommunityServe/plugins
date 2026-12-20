@@ -80,6 +80,7 @@ pub const LoadedModel = struct {
 
     pub fn deinit(self: *LoadedModel) void {
         @import("model.zig").freeCompiledDecode(self);
+        kit.quicksilver_bridge.evictDirectSegCacheForModel(@intFromPtr(self));
         mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(self));
         mtp_mod.clearPersistentGroupsForModel(@intFromPtr(self));
         cmm.freeArr(&self.embed_w);

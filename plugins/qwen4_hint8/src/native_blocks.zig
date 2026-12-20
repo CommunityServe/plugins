@@ -130,6 +130,7 @@ pub fn Blocks(
                 pub const MERGE = raw_ra.MERGE;
                 pub const Tree = raw_ra.Tree;
 
+                var row_attn_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var partial_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -141,6 +142,8 @@ pub fn Blocks(
                     src: [*:0]const u8,
                     row_contig: bool,
                 ) !mlx.mlx_fast_metal_kernel {
+                    _ = std.c.pthread_mutex_lock(&row_attn_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&row_attn_mu);
                     if (slot.*) |k| return k;
                     const k = try makeMetalKernel(name, ins, outs, src, "", row_contig);
                     slot.* = k;
@@ -286,11 +289,13 @@ pub fn Blocks(
 
                 const SigGateCfgKey = struct { shape: SharedShapeKey, group: c_int, dtype: mlx.mlx_dtype };
 
+                var sig_gate_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var sig_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var sig_gate_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var sig_gate_cfg_key: SigGateCfgKey = std.mem.zeroes(SigGateCfgKey);
                 var sig_gate_engaged: bool = false;
 
+                var strided_sig_gate_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var strided_sig_gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var strided_sig_gate_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var strided_sig_gate_key: SigGateCfgKey = std.mem.zeroes(SigGateCfgKey);
@@ -307,6 +312,13 @@ pub fn Blocks(
                     const ni: c_int = @intCast(n);
                     const tg: c_int = @min(@as(c_int, 256), @max(@as(c_int, 32), @divTrunc(ni + 31, 32) * 32));
                     const key = SigGateCfgKey{ .shape = SharedShapeKey.from(xsh), .group = 1, .dtype = dt };
+                    // Acquire sigmoid table BEFORE locking strided_sig_gate_mu to avoid nested locks.
+                    const sigtab = try Self.mlp.fused_activations.sigmoidTableFor(s, dt);
+                    const ni_arr = mlx.mlx_array_new_int(ni);
+                    defer _ = mlx.mlx_array_free(ni_arr);
+
+                    _ = std.c.pthread_mutex_lock(&strided_sig_gate_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&strided_sig_gate_mu);
                     if (strided_sig_gate_cfg == null or !std.meta.eql(strided_sig_gate_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -328,9 +340,6 @@ pub fn Blocks(
                             false,
                         );
                     }
-                    const sigtab = try Self.mlp.fused_activations.sigmoidTableFor(s, dt);
-                    const ni_arr = mlx.mlx_array_new_int(ni);
-                    defer _ = mlx.mlx_array_free(ni_arr);
                     const inputs_arr = [_]mlx.mlx_array{ x, g, sigtab, ni_arr };
                     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
                     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -364,6 +373,13 @@ pub fn Blocks(
                     const ni: c_int = @intCast(n);
                     const tg: c_int = @min(@as(c_int, 256), @max(@as(c_int, 32), @divTrunc(ni + 31, 32) * 32));
                     const key = SigGateCfgKey{ .shape = SharedShapeKey.from(xsh), .group = group, .dtype = dt };
+                    // Acquire sigmoid table BEFORE locking sig_gate_mu to avoid nested locks.
+                    const sigtab = try Self.mlp.fused_activations.sigmoidTableFor(s, dt);
+                    const ni_arr = mlx.mlx_array_new_int(ni);
+                    defer _ = mlx.mlx_array_free(ni_arr);
+
+                    _ = std.c.pthread_mutex_lock(&sig_gate_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&sig_gate_mu);
                     if (sig_gate_cfg == null or !std.meta.eql(sig_gate_cfg_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -386,9 +402,6 @@ pub fn Blocks(
                             true,
                         );
                     }
-                    const sigtab = try Self.mlp.fused_activations.sigmoidTableFor(s, dt);
-                    const ni_arr = mlx.mlx_array_new_int(ni);
-                    defer _ = mlx.mlx_array_free(ni_arr);
                     const inputs_arr = [_]mlx.mlx_array{ x, g, sigtab, ni_arr };
                     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
                     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -568,6 +581,7 @@ pub fn Blocks(
                 const QkFusedCfgKey = struct { hq: c_int, hk: c_int, rd: c_int, scaled: bool, dtype: mlx.mlx_dtype };
                 const Qk256CfgKey = struct { hq: c_int, hk: c_int, hv: c_int, seq: c_int, rd: c_int, normed: bool, dtype: mlx.mlx_dtype };
 
+                var qk_fused_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var qk_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var qk_fused_engaged: bool = false;
                 var qk_fused_cfgs: [2]struct {
@@ -576,6 +590,7 @@ pub fn Blocks(
                 } = .{ .{}, .{} };
                 var qk_fused_next: usize = 0;
 
+                var qk256_fused_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var qk256_fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var qk256_fused_engaged: bool = false;
                 var qk256_fused_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
@@ -655,6 +670,8 @@ pub fn Blocks(
                     if (q_norm_w.ctx == null or k_norm_w.ctx == null) return null;
 
                     const key = QkFusedCfgKey{ .hq = hq, .hk = hk, .rd = rd, .scaled = ms != null, .dtype = dt };
+                    _ = std.c.pthread_mutex_lock(&qk_fused_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&qk_fused_mu);
                     const slot = for (&qk_fused_cfgs) |*c| {
                         if (c.cfg != null and std.meta.eql(c.key, key)) break c;
                     } else blk: {
@@ -742,6 +759,8 @@ pub fn Blocks(
                     }
 
                     const key = Qk256CfgKey{ .hq = hq, .hk = hk, .hv = hv, .seq = seq, .rd = rd, .normed = normed, .dtype = dt };
+                    _ = std.c.pthread_mutex_lock(&qk256_fused_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&qk256_fused_mu);
                     if (qk256_fused_cfg == null or !std.meta.eql(qk256_fused_cfg_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -863,23 +882,28 @@ pub fn Blocks(
                 const TreeKey = struct { k: CfgKey, cols: [4]c_int };
                 const FoldKey = struct { k: CfgKey, swish: bool, nt: c_int };
 
+                var k1_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var k1_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var cfg_key: ?CfgKey = null;
                 var cfg1: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
 
+                var k1s_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var k1s_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var seq_cfgs: [MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
                 var seq_cfg_key: ?CfgKey = null;
 
+                var k1tr_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var k1p_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var k1tr_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var tree_cfgs: [MAX_SEQ + 1]?[2]mlx.mlx_fast_metal_kernel_config = @splat(null);
                 var tree_cfg_key: ?TreeKey = null;
 
+                var k1r_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var k1r_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var replay_cfg: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
                 var replay_key: ?CfgKey = null;
 
+                var k1f_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var k1f_cache: ?mlx.mlx_fast_metal_kernel = null;
                 var fold_cfgs: [FOLD_MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
                 var fold_ok: [FOLD_MAX_SEQ + 1]?bool = @splat(null);
@@ -888,6 +912,8 @@ pub fn Blocks(
                 pub fn foldDeclined(t_len: c_int) bool {
                     if (!isZeroMlx()) return raw_dec.foldDeclined(t_len);
                     if (t_len < 0 or t_len > FOLD_MAX_SEQ) return false;
+                    _ = std.c.pthread_mutex_lock(&k1f_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1f_mu);
                     return fold_ok[@intCast(t_len)] == false;
                 }
 
@@ -923,6 +949,7 @@ pub fn Blocks(
                     return .{ .g = g, .dt = dt, .st = st };
                 }
 
+                /// Caller must hold `k1_mu`.
                 fn buildConfigs(g: Geometry, dt: mlx.mlx_dtype, st: mlx.mlx_dtype) !void {
                     const c = 2 * g.hk * g.dk + g.hv * g.dv;
                     const c1 = mlx.mlx_fast_metal_kernel_config_new();
@@ -958,6 +985,8 @@ pub fn Blocks(
                     const st = mlx.mlx_array_dtype(in.ssm_state);
                     if (st != dt and st != .float32) return null;
                     if (!inputsFit(g, 1, in, false)) return null;
+                    _ = std.c.pthread_mutex_lock(&k1_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1_mu);
                     if (k1_cache == null) {
                         k1_cache = try makeMetalKernel(
                             "msv_gdn_decode_recur",
@@ -1014,6 +1043,8 @@ pub fn Blocks(
                     if (!isZeroMlx()) return raw_dec.recurSeq(g, t_len, in, s);
                     if (!mlx.streamIsGpu(s)) return null;
                     const key = seqDtypes(g, t_len, in) orelse return null;
+                    _ = std.c.pthread_mutex_lock(&k1s_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1s_mu);
                     if (k1s_cache == null) {
                         k1s_cache = try makeMetalKernel(
                             "msv_gdn_decode_recur_seq",
@@ -1112,6 +1143,8 @@ pub fn Blocks(
                         cols = .{ w, w, j.a_off, j.b_off };
                         srcs = .{ j.all, j.all, j.all };
                     }
+                    _ = std.c.pthread_mutex_lock(&k1tr_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1tr_mu);
                     if (k1p_cache == null) {
                         k1p_cache = try makeMetalKernel(
                             "msv_gdn_decode_tree_pre",
@@ -1197,6 +1230,16 @@ pub fn Blocks(
                     }
                     const st = mlx.mlx_array_dtype(state_in);
                     const dt = mlx.mlx_array_dtype(conv_input);
+                    const path_arr = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(path.len)}, 1, .int32);
+                    defer _ = mlx.mlx_array_free(path_arr);
+                    const n_path: i32 = @intCast(path.len);
+                    const n_arr = mlx.mlx_array_new_data(&n_path, &[_]c_int{1}, 1, .int32);
+                    defer _ = mlx.mlx_array_free(n_arr);
+                    const rows_arr = mlx.mlx_array_new_data(&conv_rows, &[_]c_int{3}, 1, .int32);
+                    defer _ = mlx.mlx_array_free(rows_arr);
+
+                    _ = std.c.pthread_mutex_lock(&k1r_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1r_mu);
                     if (k1r_cache == null) {
                         k1r_cache = try makeMetalKernel(
                             "msv_gdn_decode_replay",
@@ -1223,13 +1266,6 @@ pub fn Blocks(
                         replay_cfg = new_cfg;
                         replay_key = key;
                     }
-                    const path_arr = mlx.mlx_array_new_data(path.ptr, &[_]c_int{@intCast(path.len)}, 1, .int32);
-                    defer _ = mlx.mlx_array_free(path_arr);
-                    const n_path: i32 = @intCast(path.len);
-                    const n_arr = mlx.mlx_array_new_data(&n_path, &[_]c_int{1}, 1, .int32);
-                    defer _ = mlx.mlx_array_free(n_arr);
-                    const rows_arr = mlx.mlx_array_new_data(&conv_rows, &[_]c_int{3}, 1, .int32);
-                    defer _ = mlx.mlx_array_free(rows_arr);
                     const ins = [_]mlx.mlx_array{ state_in, pw.k, pw.v, pw.gb, path_arr, n_arr, conv_input, rows_arr };
                     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
                     defer _ = mlx.mlx_vector_array_free(v);
@@ -1292,6 +1328,8 @@ pub fn Blocks(
                     const st = mlx.mlx_array_dtype(in.ssm_state);
                     if (st != dt and st != .float32) return null;
                     if (!inputsFit(g, t_len, in, true)) return null;
+                    _ = std.c.pthread_mutex_lock(&k1f_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&k1f_mu);
                     if (k1f_cache == null) {
                         k1f_cache = try makeMetalKernel(
                             "msv_gdn_decode_recur_seq_fold",
@@ -1389,11 +1427,13 @@ pub fn Blocks(
                     tab: bool,
                 };
 
+                var gdn_prework_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var gdn_prework_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var gdn_prework_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var gdn_prework_cfg_key: GdnPreworkCfgKey = std.mem.zeroes(GdnPreworkCfgKey);
                 var gdn_prework_engaged: bool = false;
 
+                var gdn_normgate_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var gdn_normgate_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var gdn_normgate_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var gdn_normgate_cfg_key: GdnNormGateCfgKey = std.mem.zeroes(GdnNormGateCfgKey);
@@ -1455,6 +1495,15 @@ pub fn Blocks(
                         .gate = in.gate,
                         .tab = tab,
                     };
+                    // Acquire sigmoid table BEFORE locking gdn_prework_mu to avoid nested locks.
+                    const sigtab = if (tab) try Self.mlp.fused_activations.sigmoidTableFor(s, dt) else in.qkv;
+                    const seq_arr = mlx.mlx_array_new_int(in.seq);
+                    defer _ = mlx.mlx_array_free(seq_arr);
+                    const eps_arr = mlx.mlx_array_new_float(in.qk_eps);
+                    defer _ = mlx.mlx_array_free(eps_arr);
+
+                    _ = std.c.pthread_mutex_lock(&gdn_prework_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&gdn_prework_mu);
                     if (gdn_prework_cfg == null or !std.meta.eql(gdn_prework_cfg_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -1506,11 +1555,6 @@ pub fn Blocks(
                         );
                     }
 
-                    const seq_arr = mlx.mlx_array_new_int(in.seq);
-                    defer _ = mlx.mlx_array_free(seq_arr);
-                    const eps_arr = mlx.mlx_array_new_float(in.qk_eps);
-                    defer _ = mlx.mlx_array_free(eps_arr);
-                    const sigtab = if (tab) try Self.mlp.fused_activations.sigmoidTableFor(s, dt) else in.qkv;
                     const inputs_arr = [_]mlx.mlx_array{
                         in.qkv, in.conv_state, in.conv_w, in.q_scale, in.k_scale, in.b, in.a, in.A_log, in.dt_bias, sigtab, seq_arr, eps_arr,
                     };
@@ -1631,6 +1675,11 @@ pub fn Blocks(
                     }
                     const tab = sigTable(seq, table);
                     const key = GdnNormGateCfgKey{ .hv = hv, .seq = seq, .batch = batch, .zs = z_stride, .zo = z_off, .swish = swish, .dt = dt, .tab = tab };
+                    // Acquire sigmoid table BEFORE locking gdn_normgate_mu to avoid nested locks.
+                    const sigtab = if (tab) try Self.mlp.fused_activations.sigmoidTableFor(s, dt) else y;
+
+                    _ = std.c.pthread_mutex_lock(&gdn_normgate_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&gdn_normgate_mu);
                     if (gdn_normgate_cfg == null or !std.meta.eql(gdn_normgate_cfg_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -1664,7 +1713,6 @@ pub fn Blocks(
                             true,
                         );
                     }
-                    const sigtab = if (tab) try Self.mlp.fused_activations.sigmoidTableFor(s, dt) else y;
                     const inputs_arr = [_]mlx.mlx_array{ y, z, norm_w, eps, sigtab };
                     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
                     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -1707,6 +1755,7 @@ pub fn Blocks(
                 const GDN_KERNEL_BLOCKED_BODY = kernelSource("kernels/gdn/gated_delta_blocked_body.metal");
                 const GDN_PIPELINED_SOURCE = kernelSource("kernels/gdn/gdn_pipelined.metal");
 
+                var gdn_kernels_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var gdn_blocked_cached: [GDN_BLOCKED_TBS.len]?mlx.mlx_fast_metal_kernel = @splat(null);
                 var gdn_pipelined_cached: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -1718,8 +1767,11 @@ pub fn Blocks(
                     const Cache = struct {
                         const is_vectorized = vectorized;
                         const is_capture_seq = capture_seq;
+                        var mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                         var kernel: ?mlx.mlx_fast_metal_kernel = null;
                     };
+                    _ = std.c.pthread_mutex_lock(&Cache.mu);
+                    defer _ = std.c.pthread_mutex_unlock(&Cache.mu);
                     if (Cache.kernel) |k| return k;
                     const input_names: []const [*:0]const u8 = if (capture_seq)
                         &.{ "q", "k", "v", "g", "beta", "state_in", "T", "seq_stride" }
@@ -1750,6 +1802,8 @@ pub fn Blocks(
                 fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
                     inline for (GDN_BLOCKED_TBS, 0..) |cand, i| {
                         if (cand == tb) {
+                            _ = std.c.pthread_mutex_lock(&gdn_kernels_mu);
+                            defer _ = std.c.pthread_mutex_unlock(&gdn_kernels_mu);
                             if (gdn_blocked_cached[i]) |k| return k;
                             const k = try makeMetalKernel(
                                 std.fmt.comptimePrint("gated_delta_blocked_tb{d}", .{cand}),
@@ -1767,6 +1821,8 @@ pub fn Blocks(
                 }
 
                 fn getGdnKernelPipelined() !mlx.mlx_fast_metal_kernel {
+                    _ = std.c.pthread_mutex_lock(&gdn_kernels_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&gdn_kernels_mu);
                     if (gdn_pipelined_cached) |k| return k;
                     const k = try makeMetalKernel(
                         "gated_delta_pipelined_tb12",
@@ -2005,13 +2061,16 @@ pub fn Blocks(
 
                 const GateMulCfgKey = struct { shape: SharedShapeKey, dtype: mlx.mlx_dtype };
 
+                var sig_tables_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var native_sig_tables: [2][2]?mlx.mlx_array = @splat(@splat(null));
 
+                var swiglu_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var swiglu_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var swiglu_key: GateMulCfgKey = std.mem.zeroes(GateMulCfgKey);
                 var swiglu_engaged: bool = false;
 
+                var swiglu_joined_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var swiglu_joined_kernel: ?mlx.mlx_fast_metal_kernel = null;
                 var swiglu_joined_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
                 var swiglu_joined_key: GateMulCfgKey = std.mem.zeroes(GateMulCfgKey);
@@ -2028,7 +2087,10 @@ pub fn Blocks(
                         .float16 => 1,
                         else => return error.UnsupportedSwigluDtype,
                     };
-                    const cached = &native_sig_tables[@intFromBool(mlx.streamIsGpu(s))][slot];
+                    const gpu_idx: usize = @intFromBool(mlx.streamIsGpu(s));
+                    _ = std.c.pthread_mutex_lock(&sig_tables_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&sig_tables_mu);
+                    const cached = &native_sig_tables[gpu_idx][slot];
                     if (cached.*) |t| return t;
 
                     const n_patterns: usize = 1 << 16;
@@ -2066,6 +2128,13 @@ pub fn Blocks(
                     const ni: c_int = @intCast(n);
                     const tg: c_int = @min(@as(c_int, 256), @max(@as(c_int, 32), @divTrunc(ni + 31, 32) * 32));
                     const key = GateMulCfgKey{ .shape = SharedShapeKey.from(gsh), .dtype = dt };
+                    // Acquire sigmoid table BEFORE locking swiglu_mu to avoid nested locks.
+                    const sigtab = try sigmoidTableFor(s, dt);
+                    const ni_arr = mlx.mlx_array_new_int(ni);
+                    defer _ = mlx.mlx_array_free(ni_arr);
+
+                    _ = std.c.pthread_mutex_lock(&swiglu_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&swiglu_mu);
                     if (swiglu_cfg == null or !std.meta.eql(swiglu_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -2087,9 +2156,6 @@ pub fn Blocks(
                             true,
                         );
                     }
-                    const sigtab = try sigmoidTableFor(s, dt);
-                    const ni_arr = mlx.mlx_array_new_int(ni);
-                    defer _ = mlx.mlx_array_free(ni_arr);
                     const inputs_arr = [_]mlx.mlx_array{ gate, up, sigtab, ni_arr };
                     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
                     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -2123,6 +2189,13 @@ pub fn Blocks(
                     if (n <= 0 or n > std.math.maxInt(c_int)) return null;
                     const ni: c_int = @intCast(n);
                     const key = GateMulCfgKey{ .shape = SharedShapeKey.from(sh), .dtype = dt };
+                    // Acquire sigmoid table BEFORE locking swiglu_joined_mu to avoid nested locks.
+                    const sigtab = try sigmoidTableFor(s, dt);
+                    const ni_arr = mlx.mlx_array_new_int(ni);
+                    defer _ = mlx.mlx_array_free(ni_arr);
+
+                    _ = std.c.pthread_mutex_lock(&swiglu_joined_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&swiglu_joined_mu);
                     if (swiglu_joined_cfg == null or !std.meta.eql(swiglu_joined_key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
                         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
@@ -2145,9 +2218,6 @@ pub fn Blocks(
                             true,
                         );
                     }
-                    const sigtab = try sigmoidTableFor(s, dt);
-                    const ni_arr = mlx.mlx_array_new_int(ni);
-                    defer _ = mlx.mlx_array_free(ni_arr);
                     const ins = [_]mlx.mlx_array{ both, sigtab, ni_arr };
                     const v = mlx.mlx_vector_array_new_data(&ins, ins.len);
                     defer _ = mlx.mlx_vector_array_free(v);
@@ -2212,10 +2282,12 @@ pub fn Blocks(
                     key: RouterCfgKey = std.mem.zeroes(RouterCfgKey),
                 };
 
+                var router_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var router_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
                 var router_cfg_cache: [5]RouterCfgSlot = .{ .{}, .{}, .{}, .{}, .{} };
                 var moe_router_engaged: bool = false;
 
+                /// Caller must hold `router_mu`.
                 fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
                     const mi: usize = @intFromEnum(mode);
                     if (router_kernels[mi]) |kern| return kern;
@@ -2303,6 +2375,14 @@ pub fn Blocks(
                         .topk_group = topk_group,
                         .gate_k = gate_k,
                     };
+                    const scale_arr: mlx.mlx_array = if (sigmoid_mode) mlx.mlx_array_new_float(route_scale) else .{ .ctx = null };
+                    defer if (scale_arr.ctx != null) {
+                        _ = mlx.mlx_array_free(scale_arr);
+                    };
+
+                    // Lock AFTER the recursive softmax fallback above to prevent self-deadlock.
+                    _ = std.c.pthread_mutex_lock(&router_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&router_mu);
                     const slot = &router_cfg_cache[@intFromEnum(mode)];
                     if (slot.cfg.ctx == null or !std.meta.eql(slot.key, key)) {
                         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -2331,11 +2411,6 @@ pub fn Blocks(
                         if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
                         slot.* = .{ .cfg = config, .key = key };
                     }
-
-                    const scale_arr: mlx.mlx_array = if (sigmoid_mode) mlx.mlx_array_new_float(route_scale) else .{ .ctx = null };
-                    defer if (scale_arr.ctx != null) {
-                        _ = mlx.mlx_array_free(scale_arr);
-                    };
 
                     const softmax_inputs = [_]mlx.mlx_array{logits};
                     const gate_inputs = [_]mlx.mlx_array{
@@ -2404,6 +2479,7 @@ pub fn Blocks(
 
                 const SCAN_SOURCE = kernelSource("kernels/moe/gather_qmm_nax_scan.metal");
                 const SCAN_HEADER = kernelSource("kernels/moe/gather_qmm_nax_header.metal");
+                var scan_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
                 pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_stream) !Tiles {
@@ -2411,16 +2487,21 @@ pub fn Blocks(
                         const rt = try raw_gq.scanTiles(idx, m, e, bm, s);
                         return .{ .tiles = rt.tiles, .count = rt.count, .max_tiles = rt.max_tiles };
                     }
-                    if (scan_kernel == null) {
-                        scan_kernel = try makeMetalKernel(
-                            "msv_gqmm_tile_scan",
-                            &.{ "idx", "params" },
-                            &.{ "tiles", "tile_count" },
-                            SCAN_SOURCE,
-                            SCAN_HEADER,
-                            true,
-                        );
-                    }
+                    const kern = blk: {
+                        _ = std.c.pthread_mutex_lock(&scan_mu);
+                        defer _ = std.c.pthread_mutex_unlock(&scan_mu);
+                        if (scan_kernel == null) {
+                            scan_kernel = try makeMetalKernel(
+                                "msv_gqmm_tile_scan",
+                                &.{ "idx", "params" },
+                                &.{ "tiles", "tile_count" },
+                                SCAN_SOURCE,
+                                SCAN_HEADER,
+                                true,
+                            );
+                        }
+                        break :blk scan_kernel.?;
+                    };
                     const max_tiles = @divTrunc(m + bm - 1, bm) + @min(e, m);
                     const cfg = mlx.mlx_fast_metal_kernel_config_new();
                     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -2441,7 +2522,7 @@ pub fn Blocks(
                     defer _ = mlx.mlx_vector_array_free(in_vec);
                     var outs = mlx.mlx_vector_array_new();
                     defer _ = mlx.mlx_vector_array_free(outs);
-                    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, scan_kernel.?, in_vec, cfg, s));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, kern, in_vec, cfg, s));
                     if (mlx.mlx_vector_array_size(outs) != 2) return error.MetalKernelBadOutputCount;
 
                     var tiles_arr = mlx.mlx_array_new();
@@ -2482,6 +2563,7 @@ pub fn Blocks(
                 const NORM_SOURCE = kernelSource("kernels/hc/hc_prefill_norm.metal");
                 const MIX_SOURCE = kernelSource("kernels/hc/hc_prefill_mix.metal");
 
+                var hc_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
                 var hc_kernels: [2]?mlx.mlx_fast_metal_kernel = .{ null, null };
                 var announced: bool = false;
 
@@ -2490,6 +2572,8 @@ pub fn Blocks(
                 }
 
                 fn getHcKernel(which: usize) !mlx.mlx_fast_metal_kernel {
+                    _ = std.c.pthread_mutex_lock(&hc_mu);
+                    defer _ = std.c.pthread_mutex_unlock(&hc_mu);
                     if (hc_kernels[which]) |k| return k;
                     const k = if (which == 0)
                         try makeMetalKernel(
@@ -2600,9 +2684,17 @@ pub fn Blocks(
                     var raw_inj = mlx.mlx_array_new();
                     errdefer _ = mlx.mlx_array_free(raw_inj);
                     try mlx.check(mlx.mlx_vector_array_get(&raw_inj, outs, 2));
-                    if (!announced and seq >= 512) {
-                        announced = true;
-                        log.info("[hc-prefill] native engaged: S={d} B={d} pending={} fused_inject=true\n", .{ seq, batch, pending != null });
+                    if (seq >= 512) {
+                        const should_announce = blk: {
+                            _ = std.c.pthread_mutex_lock(&hc_mu);
+                            defer _ = std.c.pthread_mutex_unlock(&hc_mu);
+                            if (announced) break :blk false;
+                            announced = true;
+                            break :blk true;
+                        };
+                        if (should_announce) {
+                            log.info("[hc-prefill] native engaged: S={d} B={d} pending={} fused_inject=true\n", .{ seq, batch, pending != null });
+                        }
                     }
                     return .{ .normalized = normalized, .raw_inject = raw_inj, .stream = stream_arr };
                 }

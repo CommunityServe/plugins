@@ -1189,6 +1189,7 @@ const PLE_TREE_CONV_HDR_PREV: [:0]const u8 =
 //   - exact MLX `Sigmoid<bfloat>` (`q4_ple_mlx_sigmoid_bf`) + `bfloat` mul & adds
 //   - direct subscripting on small `tap_idx` array (zero `const device T*` pointer casts).
 const PLE_TREE_CONV_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
     \\#pragma clang fp contract(off)
     \\#pragma clang fp reassociate(off)
     \\static_assert((C_TOT % 4) == 0, "C_TOT must be a multiple of 4");

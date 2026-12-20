@@ -8691,21 +8691,13 @@ pub fn contextKvRows(w: *const Dflash2Weights, caps: []const Array, rope_first_p
 }
 
 /// Writes `write_n` rows of `kv_in` (`[2, HKV, write_n, D]`) into the ring buffer `kv_buf` (`[2, HKV, cap, D]`) from
-/// row `write_start`, wrapping once at `cap`. Returns the updated buffer.
+/// row `write_start`, wrapping once at `cap`. Always uses COW `mlx_slice_update` so multi-layer callers
+/// (`stageLayerKv`, `appendContextPadded`) preserve error rollback and never overwrite unread ring rows before commit.
 fn ringWrite(kv_buf: Array, kv_in: Array, write_start: usize, write_n: usize, cap: usize, kv_h: c_int, hd: c_int, s: Stream) !Array {
     const st4 = [_]c_int{ 1, 1, 1, 1 };
     if (write_start + write_n <= cap) {
         const dst_lo: c_int = @intCast(write_start);
         const dst_hi: c_int = @intCast(write_start + write_n);
-        if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
-            if (mlx.hasSliceUpdateInplace()) {
-                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_in, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
-                var nkv_in = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv_in);
-                try mlx.check(mlx.mlx_array_set(&nkv_in, kv_buf));
-                return nkv_in;
-            }
-        }
         var nkv = mlx.mlx_array_new();
         errdefer cmm.freeArr(&nkv);
         try mlx.check(mlx.mlx_slice_update(&nkv, kv_buf, kv_in, &[_]c_int{ 0, 0, dst_lo, 0 }, 4, &[_]c_int{ 2, kv_h, dst_hi, hd }, 4, &st4, 4, s));
@@ -8724,16 +8716,6 @@ fn ringWrite(kv_buf: Array, kv_in: Array, write_start: usize, write_n: usize, ca
         var kv_p2 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(kv_p2);
         try mlx.check(mlx.mlx_slice(&kv_p2, kv_in, &[_]c_int{ 0, 0, first_c, 0 }, 4, &[_]c_int{ 2, kv_h, wn_c, hd }, 4, &st4, 4, s));
-        if (comptime @hasDecl(mlx, "mlx_slice_update_inplace") and @hasDecl(mlx, "hasSliceUpdateInplace")) {
-            if (mlx.hasSliceUpdateInplace()) {
-                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
-                try mlx.check(mlx.mlx_slice_update_inplace(kv_buf, kv_p2, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 2, kv_h, sec_c, hd }, 4, &st4, 4, s));
-                var nkv_in = mlx.mlx_array_new();
-                errdefer cmm.freeArr(&nkv_in);
-                try mlx.check(mlx.mlx_array_set(&nkv_in, kv_buf));
-                return nkv_in;
-            }
-        }
         var nkv1 = mlx.mlx_array_new();
         errdefer cmm.freeArr(&nkv1);
         try mlx.check(mlx.mlx_slice_update(&nkv1, kv_buf, kv_p1, &[_]c_int{ 0, 0, ws_c, 0 }, 4, &[_]c_int{ 2, kv_h, cap_c, hd }, 4, &st4, 4, s));
@@ -10866,6 +10848,7 @@ fn dflashRingWriteInplace(
 // ── Persistent Tombstoned Batched DFlash2 KV Ring Pool (`MLX_SERVE_QWEN4_DF2_GROUP_KV_POOL=1`) ──
 
 const DFLASH_RING_WRITE_BATCH_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: pool_kv
     \\const int d = int(thread_position_in_threadgroup.x);
     \\const int kh = int(threadgroup_position_in_grid.y);
     \\const int m = int(threadgroup_position_in_grid.z);
@@ -10886,6 +10869,7 @@ const DFLASH_RING_WRITE_BATCH_SOURCE: [*:0]const u8 =
 ;
 
 const DFLASH_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: pool_kv
     \\const int d = int(thread_position_in_threadgroup.x);
     \\const int kh = int(threadgroup_position_in_grid.y);
     \\const int t = int(threadgroup_position_in_grid.z);
@@ -14262,6 +14246,7 @@ pub fn dflashSwigluFused(gu: Array, s: Stream) !Array {
 }
 
 const DFLASH_SCATTER_TOP32_PROBS_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
     \\const uint tid = thread_position_in_threadgroup.x;
     \\const uint v4_idx = thread_position_in_grid.x;
     \\const int row = int(thread_position_in_grid.y);
@@ -15625,7 +15610,7 @@ const TOPK_SOURCE: [*:0]const u8 =
     \\threadgroup int si[NSG * K];
     \\for (int r = 0; r < K; ++r) {
     \\  const float best = simd_max(v[0]);
-    \\  const uint win = simd_min(v[0] == best ? lane : 64u);
+    \\  const uint win = min(simd_min(v[0] == best ? lane : 64u), 31u);
     \\  const int bid = simd_shuffle(id[0], ushort(win));
     \\  if (lane == 0) { sv[sg * K + r] = best; si[sg * K + r] = bid; }
     \\  if (lane == win) { for (int j = 0; j + 1 < K; ++j) { v[j] = v[j + 1]; id[j] = id[j + 1]; } v[K - 1] = -INFINITY; }
@@ -15635,7 +15620,7 @@ const TOPK_SOURCE: [*:0]const u8 =
     \\for (int j = 0; j < K; ++j) { v[j] = lane < NSG ? sv[lane * K + j] : -INFINITY; id[j] = lane < NSG ? si[lane * K + j] : 0; }
     \\for (int r = 0; r < K; ++r) {
     \\  const float best = simd_max(v[0]);
-    \\  const uint win = simd_min(v[0] == best ? lane : 64u);
+    \\  const uint win = min(simd_min(v[0] == best ? lane : 64u), 31u);
     \\  const int bid = simd_shuffle(id[0], ushort(win));
     \\  if (lane == 0) { idx[row * K + r] = bid; val[row * K + r] = best; }
     \\  if (lane == win) { for (int j = 0; j + 1 < K; ++j) { v[j] = v[j + 1]; id[j] = id[j + 1]; } v[K - 1] = -INFINITY; }

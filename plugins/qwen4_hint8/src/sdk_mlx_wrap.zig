@@ -36,6 +36,10 @@ pub const quicksilver_bridge = struct {
     pub const has_native_direct: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeDirectSession");
     pub const has_native_graph: bool = has_quicksilver and @hasDecl(qs.mlx, "NativeGraph");
 
+    pub fn evictDirectSegCacheForModel(model_hash: u64) void {
+        raw_qs_b.evictDirectSegCacheForModel(model_hash);
+    }
+
     const NativeDirectHolder = if (has_native_direct) struct {
         const Nds = qs.mlx.NativeDirectSession;
 

@@ -51,6 +51,8 @@ pub inline fn directEnabled() bool {
     return false;
 }
 
+pub fn evictDirectSegCacheForModel(_: u64) void {}
+
 pub fn compileGraph(
     comptime CtxType: type,
     _: *CtxType,

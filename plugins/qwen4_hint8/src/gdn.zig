@@ -547,9 +547,27 @@ pub const max_bat_cache_layers: usize = 64;
 pub const max_bat_cache_batch: usize = 256;
 pub const w1_no_slot_id: u32 = std.math.maxInt(u32);
 
+/// Owned per-slot `[1, ...]` conv/SSM arrays parked when a live slot pauses out of a `W=1`
+/// batched decode step without being released. Keyed strictly by `slot_id` (NEVER by stack-local
+/// `abi.Handle`), freed in O(1) on `tombstoneSlot`, rejoined directly on the next `W=1` tick, or
+/// flushed into the caller's live `cache` on `flushSlot`.
+pub const ParkedW1Entry = struct {
+    conv: Array = .{ .ctx = null },
+    ssm: Array = .{ .ctx = null },
+    entry_conv_ctx: ?*anyopaque = null,
+    entry_ssm_ctx: ?*anyopaque = null,
+
+    pub fn deinit(self: *ParkedW1Entry) void {
+        cmm.freeArr(&self.conv);
+        cmm.freeArr(&self.ssm);
+        self.* = .{};
+    }
+};
+
 /// Per-layer persistent state entry for `W1PersistGdnPool`: holds merged `[cap, 3, conv_dim]` conv
 /// and `[cap, HV, DV, DK]` SSM tensors across consecutive `W=1` batched decode ticks without running
-/// per-lane `mlx_slice` + `cache_ops.set_state` on every tick.
+/// per-lane `mlx_slice` + `cache_ops.set_state` on every tick, plus a `parked` map for paused
+/// leavers. Strictly keyed by `slot_id`; NEVER stores host `abi.Handle` pointers across calls.
 pub const W1PersistLayer = struct {
     has_data: bool = false,
     cap: usize = 0,
@@ -558,13 +576,17 @@ pub const W1PersistLayer = struct {
     ssm_bat: Array = .{ .ctx = null },
     ssm_scale: ?Array = null,
     row_alive: [max_bat_cache_batch]bool = @splat(false),
-    row_cache_keys: [max_bat_cache_batch]usize = @splat(0),
     row_slot_ids: [max_bat_cache_batch]u32 = @splat(w1_no_slot_id),
-    row_caches: [max_bat_cache_batch]?abi.Handle = @splat(null),
     row_entry_conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
     row_entry_ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null),
+    parked: std.AutoHashMapUnmanaged(u32, ParkedW1Entry) = .{},
 
     pub fn initInPlace(self: *W1PersistLayer) void {
+        self.clearLiveMetadataLocked();
+        self.parked = .{};
+    }
+
+    fn clearLiveMetadataLocked(self: *W1PersistLayer) void {
         self.has_data = false;
         self.cap = 0;
         self.n_live = 0;
@@ -572,18 +594,16 @@ pub const W1PersistLayer = struct {
         self.ssm_bat = .{ .ctx = null };
         self.ssm_scale = null;
         @memset(&self.row_alive, false);
-        @memset(&self.row_cache_keys, 0);
         @memset(&self.row_slot_ids, w1_no_slot_id);
-        @memset(&self.row_caches, null);
         @memset(&self.row_entry_conv_ctxs, null);
         @memset(&self.row_entry_ssm_ctxs, null);
     }
 
-    fn detachArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array, ssm_scale: ?Array } {
+    fn detachLiveArraysLocked(self: *W1PersistLayer) struct { conv: Array, ssm: Array, ssm_scale: ?Array } {
         const out_c = self.conv_bat;
         const out_s = self.ssm_bat;
         const out_sc = self.ssm_scale;
-        self.initInPlace();
+        self.clearLiveMetadataLocked();
         return .{ .conv = out_c, .ssm = out_s, .ssm_scale = out_sc };
     }
 
@@ -591,12 +611,15 @@ pub const W1PersistLayer = struct {
         cmm.freeArr(&self.conv_bat);
         cmm.freeArr(&self.ssm_bat);
         if (self.ssm_scale) |*sc| cmm.freeArr(sc);
+        var it = self.parked.valueIterator();
+        while (it.next()) |pk| pk.deinit();
+        self.parked.deinit(std.heap.c_allocator);
         self.initInPlace();
     }
 };
 
 /// Persistent `W=1` batched GDN state pool (O(1) tombstone on slot release, O(1) flush on single-slot
-/// transition, zero per-lane `mlx_slice` + `set_state` in steady state).
+/// transition, zero per-lane `mlx_slice` + `set_state` in steady state, zero stored `abi.Handle`s).
 pub const W1PersistGdnPool = struct {
     mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     active: std.atomic.Value(bool) = .init(false),
@@ -610,7 +633,7 @@ pub const W1PersistGdnPool = struct {
     fn recomputeActiveLocked(self: *W1PersistGdnPool) void {
         var any = false;
         for (&self.layers) |*ly| {
-            if (ly.has_data) {
+            if (ly.has_data or ly.parked.count() > 0) {
                 any = true;
                 break;
             }
@@ -618,25 +641,29 @@ pub const W1PersistGdnPool = struct {
         self.active.store(any, .release);
     }
 
-    /// O(1) tombstone for a released slot (`slot_id`): never touches the released `abi.Handle`.
-    /// When the final live row of a layer is tombstoned, its merged buffers are freed immediately.
+    /// O(1) tombstone for a released or reset slot (`slot_id`): never touches any `abi.Handle`.
+    /// Removes both live rows and any parked entry; when the final live row of a layer is
+    /// tombstoned, its merged buffers are freed immediately outside `self.mu`.
     pub fn tombstoneSlot(self: *W1PersistGdnPool, slot_id: u32) void {
         if (slot_id == w1_no_slot_id or !self.active.load(.acquire)) return;
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_pk: [max_bat_cache_layers]ParkedW1Entry = @splat(.{});
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             var changed = false;
             for (&self.layers, 0..) |*ly, li| {
+                if (ly.parked.fetchRemove(slot_id)) |kv| {
+                    free_pk[li] = kv.value;
+                    changed = true;
+                }
                 if (!ly.has_data) continue;
                 for (0..ly.cap) |r| {
                     if (ly.row_alive[r] and ly.row_slot_ids[r] == slot_id) {
                         ly.row_alive[r] = false;
-                        ly.row_cache_keys[r] = 0;
                         ly.row_slot_ids[r] = w1_no_slot_id;
-                        ly.row_caches[r] = null;
                         ly.row_entry_conv_ctxs[r] = null;
                         ly.row_entry_ssm_ctxs[r] = null;
                         ly.n_live -= 1;
@@ -644,7 +671,7 @@ pub const W1PersistGdnPool = struct {
                     }
                 }
                 if (ly.n_live == 0) {
-                    const det = ly.detachArraysLocked();
+                    const det = ly.detachLiveArraysLocked();
                     free_c[li] = det.conv;
                     free_s[li] = det.ssm;
                     if (det.ssm_scale) |sc| free_sc[li] = sc;
@@ -658,53 +685,12 @@ pub const W1PersistGdnPool = struct {
         for (&free_c) |*a| cmm.freeArr(a);
         for (&free_s) |*a| cmm.freeArr(a);
         for (&free_sc) |*a| cmm.freeArr(a);
+        for (&free_pk) |*pk| pk.deinit();
     }
 
-    /// O(1) tombstone by `abi.Handle` address (e.g. slot reset at `pos == 0` or unit tests).
-    pub fn tombstoneHandle(self: *W1PersistGdnPool, cache: abi.Handle) void {
-        if (!self.active.load(.acquire)) return;
-        const key = @intFromPtr(cache);
-        var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
-        var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
-        var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
-        {
-            _ = std.c.pthread_mutex_lock(&self.mu);
-            defer _ = std.c.pthread_mutex_unlock(&self.mu);
-            var changed = false;
-            for (&self.layers, 0..) |*ly, li| {
-                if (!ly.has_data) continue;
-                for (0..ly.cap) |r| {
-                    if (ly.row_alive[r] and ly.row_cache_keys[r] == key) {
-                        ly.row_alive[r] = false;
-                        ly.row_cache_keys[r] = 0;
-                        ly.row_slot_ids[r] = w1_no_slot_id;
-                        ly.row_caches[r] = null;
-                        ly.row_entry_conv_ctxs[r] = null;
-                        ly.row_entry_ssm_ctxs[r] = null;
-                        ly.n_live -= 1;
-                        changed = true;
-                    }
-                }
-                if (ly.n_live == 0) {
-                    const det = ly.detachArraysLocked();
-                    free_c[li] = det.conv;
-                    free_s[li] = det.ssm;
-                    if (det.ssm_scale) |sc| free_sc[li] = sc;
-                }
-            }
-            if (changed) {
-                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
-                self.recomputeActiveLocked();
-            }
-        }
-        for (&free_c) |*a| cmm.freeArr(a);
-        for (&free_s) |*a| cmm.freeArr(a);
-        for (&free_sc) |*a| cmm.freeArr(a);
-    }
-
-    /// Export a single bound slot (matched by `slot_id` or `cache` handle) back to `cache_ops.set_state`
-    /// as owned, materialized, evaluated slices and tombstone its row in O(1).
-    pub fn flushSlotOrHandle(
+    /// Export a single bound slot (matched strictly by `slot_id`, live or parked) back to
+    /// `cache_ops.set_state` using the caller's live `cache` handle, and remove it from the pool.
+    pub fn flushSlot(
         self: *W1PersistGdnPool,
         sc_opt: ?*GdnScratch,
         cache_ops: *const abi.CacheOps,
@@ -712,11 +698,11 @@ pub const W1PersistGdnPool = struct {
         slot_id: u32,
         s: Stream,
     ) !void {
-        if (!self.active.load(.acquire)) return;
-        const key = @intFromPtr(cache);
+        if (slot_id == w1_no_slot_id or !self.active.load(.acquire)) return;
 
         const ExportItem = struct {
             layer_u32: u32 = 0,
+            is_parked: bool = false,
             row_idx: usize = 0,
             conv_bat: Array = .{ .ctx = null },
             ssm_bat: Array = .{ .ctx = null },
@@ -742,14 +728,28 @@ pub const W1PersistGdnPool = struct {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             var changed = false;
+            defer if (changed) {
+                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
+                self.recomputeActiveLocked();
+            };
             for (&self.layers, 0..) |*ly, li| {
+                if (ly.parked.fetchRemove(slot_id)) |kv| {
+                    items[n_items] = .{
+                        .layer_u32 = @intCast(li),
+                        .is_parked = true,
+                        .conv_bat = kv.value.conv,
+                        .ssm_bat = kv.value.ssm,
+                        .entry_conv_ctx = kv.value.entry_conv_ctx,
+                        .entry_ssm_ctx = kv.value.entry_ssm_ctx,
+                    };
+                    n_items += 1;
+                    changed = true;
+                    continue;
+                }
                 if (!ly.has_data) continue;
                 var match_row: ?usize = null;
                 for (0..ly.cap) |r| {
-                    if (!ly.row_alive[r]) continue;
-                    const hit_sid = slot_id != w1_no_slot_id and ly.row_slot_ids[r] == slot_id;
-                    const hit_key = ly.row_cache_keys[r] == key;
-                    if (hit_sid or hit_key) {
+                    if (ly.row_alive[r] and ly.row_slot_ids[r] == slot_id) {
                         match_row = r;
                         break;
                     }
@@ -760,6 +760,7 @@ pub const W1PersistGdnPool = struct {
                 const s_clone = try cmm.cloneArr(ly.ssm_bat);
                 items[n_items] = .{
                     .layer_u32 = @intCast(li),
+                    .is_parked = false,
                     .row_idx = r,
                     .conv_bat = c_clone,
                     .ssm_bat = s_clone,
@@ -769,23 +770,17 @@ pub const W1PersistGdnPool = struct {
                 n_items += 1;
 
                 ly.row_alive[r] = false;
-                ly.row_cache_keys[r] = 0;
                 ly.row_slot_ids[r] = w1_no_slot_id;
-                ly.row_caches[r] = null;
                 ly.row_entry_conv_ctxs[r] = null;
                 ly.row_entry_ssm_ctxs[r] = null;
                 ly.n_live -= 1;
                 changed = true;
                 if (ly.n_live == 0) {
-                    const det = ly.detachArraysLocked();
+                    const det = ly.detachLiveArraysLocked();
                     free_c[li] = det.conv;
                     free_s[li] = det.ssm;
                     if (det.ssm_scale) |sc| free_sc[li] = sc;
                 }
-            }
-            if (changed) {
-                _ = self.persist_epoch.fetchAdd(1, .acq_rel);
-                self.recomputeActiveLocked();
             }
         }
 
@@ -800,17 +795,25 @@ pub const W1PersistGdnPool = struct {
             const cur_s = cache_ops.state(cache, it.layer_u32, .ssm).ctx;
             if (cur_c != it.entry_conv_ctx or cur_s != it.entry_ssm_ctx) continue;
 
-            const c_own = try sliceOwnedRowAxis0(it.conv_bat, it.row_idx, s);
-            eval_buf[n_eval] = c_own;
-            n_eval += 1;
-            const v_sc = cache_ops.set_state(cache, it.layer_u32, .conv, .{ .ctx = c_own.ctx });
-            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+            if (it.is_parked) {
+                // Already owned, contiguous, evaluated `[1, ...]` arrays; write directly into live `cache`.
+                const v_sc = cache_ops.set_state(cache, it.layer_u32, .conv, .{ .ctx = it.conv_bat.ctx });
+                if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
+                const v_ss = cache_ops.set_state(cache, it.layer_u32, .ssm, .{ .ctx = it.ssm_bat.ctx });
+                if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+            } else {
+                const c_own = try sliceOwnedRowAxis0(it.conv_bat, it.row_idx, s);
+                eval_buf[n_eval] = c_own;
+                n_eval += 1;
+                const v_sc = cache_ops.set_state(cache, it.layer_u32, .conv, .{ .ctx = c_own.ctx });
+                if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
 
-            const s_own = try sliceOwnedRowAxis0(it.ssm_bat, it.row_idx, s);
-            eval_buf[n_eval] = s_own;
-            n_eval += 1;
-            const v_ss = cache_ops.set_state(cache, it.layer_u32, .ssm, .{ .ctx = s_own.ctx });
-            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+                const s_own = try sliceOwnedRowAxis0(it.ssm_bat, it.row_idx, s);
+                eval_buf[n_eval] = s_own;
+                n_eval += 1;
+                const v_ss = cache_ops.set_state(cache, it.layer_u32, .ssm, .{ .ctx = s_own.ctx });
+                if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
+            }
 
             if (sc_opt) |sc_p| sc_p.invalidateBatLayer(it.layer_u32);
         }
@@ -826,21 +829,29 @@ pub const W1PersistGdnPool = struct {
         var free_c: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_s: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
         var free_sc: [max_bat_cache_layers]Array = @splat(.{ .ctx = null });
+        var free_maps: [max_bat_cache_layers]std.AutoHashMapUnmanaged(u32, ParkedW1Entry) = @splat(.{});
         {
             _ = std.c.pthread_mutex_lock(&self.mu);
             defer _ = std.c.pthread_mutex_unlock(&self.mu);
             _ = self.persist_epoch.fetchAdd(1, .acq_rel);
             for (&self.layers, 0..) |*ly, li| {
-                const det = ly.detachArraysLocked();
+                const det = ly.detachLiveArraysLocked();
                 free_c[li] = det.conv;
                 free_s[li] = det.ssm;
                 if (det.ssm_scale) |sc| free_sc[li] = sc;
+                free_maps[li] = ly.parked;
+                ly.parked = .{};
             }
             self.active.store(false, .release);
         }
         for (&free_c) |*a| cmm.freeArr(a);
         for (&free_s) |*a| cmm.freeArr(a);
         for (&free_sc) |*a| cmm.freeArr(a);
+        for (&free_maps) |*m| {
+            var it = m.valueIterator();
+            while (it.next()) |pk| pk.deinit();
+            m.deinit(std.heap.c_allocator);
+        }
     }
 
     pub fn deinit(self: *W1PersistGdnPool) void {
@@ -1014,16 +1025,8 @@ pub const GdnScratch = struct {
         if (self.w1_persist.load(.acquire)) |p| p.tombstoneSlot(slot_id);
     }
 
-    pub fn tombstoneW1Handle(self: *GdnScratch, cache: abi.Handle) void {
-        if (self.w1_persist.load(.acquire)) |p| p.tombstoneHandle(cache);
-    }
-
     pub fn flushW1Slot(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, slot_id: u32, s: Stream) !void {
-        if (self.w1_persist.load(.acquire)) |p| try p.flushSlotOrHandle(self, cache_ops, cache, slot_id, s);
-    }
-
-    pub fn flushW1HandleIfBound(self: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, s: Stream) !void {
-        if (self.w1_persist.load(.acquire)) |p| try p.flushSlotOrHandle(self, cache_ops, cache, w1_no_slot_id, s);
+        if (self.w1_persist.load(.acquire)) |p| try p.flushSlot(self, cache_ops, cache, slot_id, s);
     }
 
     /// Current invalidation epoch; snapshot before reading slot state handles for a cache fill.
@@ -1112,19 +1115,9 @@ pub fn tombstoneW1Slot(sc: *GdnScratch, slot_id: u32) void {
     sc.tombstoneW1Slot(slot_id);
 }
 
-/// O(1) tombstone helper by `abi.Handle` (e.g. slot reset at `pos == 0`).
-pub fn tombstoneW1Handle(sc: *GdnScratch, cache: abi.Handle) void {
-    sc.tombstoneW1Handle(cache);
-}
-
-/// O(1)-when-unbound flush helper for coordinator wiring in `model.zig:forward` / `serve.zig` before single-slot ops.
+/// O(1)-when-unbound flush helper for coordinator wiring in `model.zig` / `mtp.zig` before single-slot ops.
 pub fn flushW1Slot(sc: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, slot_id: u32, s: Stream) !void {
     try sc.flushW1Slot(cache_ops, cache, slot_id, s);
-}
-
-/// Flush a single `abi.Handle` back to `cache_ops` if currently bound in `W1PersistGdnPool`.
-pub fn flushW1HandleIfBound(sc: *GdnScratch, cache_ops: *const abi.CacheOps, cache: abi.Handle, s: Stream) !void {
-    try sc.flushW1HandleIfBound(cache_ops, cache, s);
 }
 
 fn computeGdnGate(a_log: Array, a_proj: Array, dt_bias: Array, out_dtype: mlx.mlx_dtype, s: Stream) !Array {
@@ -1704,14 +1697,16 @@ pub fn forwardBatchedDecodePersist(
     const b_cnt = caches.len;
     if (b_cnt == 0 or b_cnt > max_bat_cache_batch) return error.InvalidBatchSize;
     if (b_cnt == 1) {
+        if (slot_ids_opt) |sids| {
+            if (sids.len >= 1 and sids[0] != w1_no_slot_id and sc.hasActiveW1Persist()) {
+                try sc.flushW1Slot(cache_ops, caches[0], sids[0], s);
+            }
+        }
         return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
     }
-    // Persistent W=1 pool requires valid per-slot IDs so `releaseSlot` can O(1)-tombstone every row
-    // without touching freed cache handles. Fall back cleanly when slot IDs are absent or sentinel.
+    // Persistent W=1 pool requires valid per-slot IDs so `releaseSlot` / `flushSlot` never touch
+    // stack-allocated `abi.Handle`s across calls. Fall back cleanly when slot IDs are absent or sentinel.
     const sids = slot_ids_opt orelse {
-        if (sc.hasActiveW1Persist()) {
-            for (0..b_cnt) |bi| try sc.flushW1HandleIfBound(cache_ops, caches[bi], s);
-        }
         return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
     };
     if (sids.len != b_cnt) return error.InvalidBatchSize;
@@ -1724,6 +1719,9 @@ pub fn forwardBatchedDecodePersist(
         }
     }
     if (!w1GdnPersistEnabled() or @as(usize, layer) >= max_bat_cache_layers) {
+        if (sc.hasActiveW1Persist()) {
+            for (0..b_cnt) |bi| try sc.flushW1Slot(cache_ops, caches[bi], sids[bi], s);
+        }
         return forwardBatchedDecodeUnpersisted(c, gw, sc, x, x_rot_opt, cache_ops, caches, layer, s);
     }
 
@@ -1790,30 +1788,36 @@ pub fn forwardBatchedDecodePersist(
     const j_all = try h8l.matmul(x, jq, &ac, s);
     defer _ = mlx.mlx_array_free(j_all);
 
-    var in_keys: [max_bat_cache_batch]usize = @splat(0);
     var in_sids: [max_bat_cache_batch]u32 = @splat(w1_no_slot_id);
     var cur_conv_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null);
     var cur_ssm_ctxs: [max_bat_cache_batch]?*anyopaque = @splat(null);
     for (0..b_cnt) |bi| {
-        in_keys[bi] = @intFromPtr(caches[bi]);
         in_sids[bi] = sids[bi];
         cur_conv_ctxs[bi] = cache_ops.state(caches[bi], layer, .conv).ctx;
         cur_ssm_ctxs[bi] = cache_ops.state(caches[bi], layer, .ssm).ctx;
     }
 
-    const LeaverExport = struct {
+    const LeaverPark = struct {
         row_idx: usize = 0,
-        cache: abi.Handle = undefined,
+        slot_id: u32 = w1_no_slot_id,
         entry_conv_ctx: ?*anyopaque = null,
         entry_ssm_ctx: ?*anyopaque = null,
     };
-    var leavers: [max_bat_cache_batch]LeaverExport = @splat(.{});
+    var leavers: [max_bat_cache_batch]LeaverPark = @splat(.{});
     var n_leavers: usize = 0;
     var old_rows: [max_bat_cache_batch]?usize = @splat(null);
     var old_conv_ref: Array = .{ .ctx = null };
     defer cmm.freeArr(&old_conv_ref);
     var old_ssm_ref: Array = .{ .ctx = null };
     defer cmm.freeArr(&old_ssm_ref);
+    var parked_conv_refs: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    var parked_ssm_refs: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    defer {
+        for (0..b_cnt) |bi| {
+            cmm.freeArr(&parked_conv_refs[bi]);
+            cmm.freeArr(&parked_ssm_refs[bi]);
+        }
+    }
     var steady_hit = false;
     var epoch_snap: u64 = 0;
 
@@ -1826,7 +1830,7 @@ pub fn forwardBatchedDecodePersist(
             var is_steady = (ly.cap == b_cnt and ly.n_live == b_cnt);
             if (is_steady) {
                 for (0..b_cnt) |bi| {
-                    if (!ly.row_alive[bi] or ly.row_cache_keys[bi] != in_keys[bi] or ly.row_slot_ids[bi] != in_sids[bi] or
+                    if (!ly.row_alive[bi] or ly.row_slot_ids[bi] != in_sids[bi] or
                         ly.row_entry_conv_ctxs[bi] != cur_conv_ctxs[bi] or ly.row_entry_ssm_ctxs[bi] != cur_ssm_ctxs[bi])
                     {
                         is_steady = false;
@@ -1844,40 +1848,29 @@ pub fn forwardBatchedDecodePersist(
                 for (0..b_cnt) |bi| {
                     for (0..ly.cap) |r| {
                         if (!ly.row_alive[r] or claimed[r]) continue;
-                        if (ly.row_cache_keys[r] == in_keys[bi] and ly.row_slot_ids[r] == in_sids[bi] and
-                            ly.row_entry_conv_ctxs[r] == cur_conv_ctxs[bi] and ly.row_entry_ssm_ctxs[r] == cur_ssm_ctxs[bi])
-                        {
-                            old_rows[bi] = r;
+                        if (ly.row_slot_ids[r] == in_sids[bi]) {
                             claimed[r] = true;
-                            any_survivor = true;
+                            if (ly.row_entry_conv_ctxs[r] == cur_conv_ctxs[bi] and ly.row_entry_ssm_ctxs[r] == cur_ssm_ctxs[bi]) {
+                                old_rows[bi] = r;
+                                any_survivor = true;
+                            }
                             break;
                         }
                     }
                 }
                 // Identify any live row NOT in this tick's batch (paused/re-routed slot, not released).
-                // Never touch rows without a valid slot ID (`w1_no_slot_id`), since they cannot be tombstoned on release.
+                // Never dereference any saved `abi.Handle`; park as owned `[1, ...]` arrays keyed by `slot_id`.
                 for (0..ly.cap) |r| {
                     if (!ly.row_alive[r] or claimed[r]) continue;
-                    if (ly.row_slot_ids[r] == w1_no_slot_id) continue;
-                    const row_key = ly.row_cache_keys[r];
-                    var key_in_cur = false;
-                    for (0..b_cnt) |bi| {
-                        if (in_keys[bi] == row_key) {
-                            key_in_cur = true;
-                            break;
-                        }
-                    }
-                    if (!key_in_cur) {
-                        if (ly.row_caches[r]) |lc| {
-                            leavers[n_leavers] = .{
-                                .row_idx = r,
-                                .cache = lc,
-                                .entry_conv_ctx = ly.row_entry_conv_ctxs[r],
-                                .entry_ssm_ctx = ly.row_entry_ssm_ctxs[r],
-                            };
-                            n_leavers += 1;
-                        }
-                    }
+                    const sid_r = ly.row_slot_ids[r];
+                    if (sid_r == w1_no_slot_id) continue;
+                    leavers[n_leavers] = .{
+                        .row_idx = r,
+                        .slot_id = sid_r,
+                        .entry_conv_ctx = ly.row_entry_conv_ctxs[r],
+                        .entry_ssm_ctx = ly.row_entry_ssm_ctxs[r],
+                    };
+                    n_leavers += 1;
                 }
                 if (any_survivor or n_leavers > 0) {
                     old_conv_ref = try cmm.cloneArr(ly.conv_bat);
@@ -1885,30 +1878,39 @@ pub fn forwardBatchedDecodePersist(
                 }
             }
         }
+        if (!steady_hit and ly.parked.count() > 0) {
+            for (0..b_cnt) |bi| {
+                if (old_rows[bi] != null) continue;
+                if (ly.parked.get(in_sids[bi])) |pk| {
+                    if (pk.entry_conv_ctx == cur_conv_ctxs[bi] and pk.entry_ssm_ctx == cur_ssm_ctxs[bi]) {
+                        parked_conv_refs[bi] = try cmm.cloneArr(pk.conv);
+                        parked_ssm_refs[bi] = try cmm.cloneArr(pk.ssm);
+                    }
+                }
+            }
+        }
     }
 
-    // Export any un-tombstoned leavers back to `cache_ops` before advancing the pool buffers.
+    // Materialize owned `[1, ...]` conv/SSM arrays for any un-tombstoned leavers so we can park
+    // them under `pool.mu` without ever touching a stale host `abi.Handle`.
+    var lv_conv_own: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    var lv_ssm_own: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
+    defer {
+        for (0..n_leavers) |li| {
+            cmm.freeArr(&lv_conv_own[li]);
+            cmm.freeArr(&lv_ssm_own[li]);
+        }
+    }
     if (n_leavers > 0) {
         var lv_eval: [max_bat_cache_batch * 2]Array = @splat(.{ .ctx = null });
         var n_lv_eval: usize = 0;
-        defer for (lv_eval[0..n_lv_eval]) |*ea| cmm.freeArr(ea);
-
-        for (leavers[0..n_leavers]) |lv| {
-            const cur_lc = cache_ops.state(lv.cache, layer, .conv).ctx;
-            const cur_ls = cache_ops.state(lv.cache, layer, .ssm).ctx;
-            if (cur_lc != lv.entry_conv_ctx or cur_ls != lv.entry_ssm_ctx) continue;
-
-            const c_own = try sliceOwnedRowAxis0(old_conv_ref, lv.row_idx, s);
-            lv_eval[n_lv_eval] = c_own;
+        for (leavers[0..n_leavers], 0..) |lv, li| {
+            lv_conv_own[li] = try sliceOwnedRowAxis0(old_conv_ref, lv.row_idx, s);
+            lv_eval[n_lv_eval] = lv_conv_own[li];
             n_lv_eval += 1;
-            const v_sc = cache_ops.set_state(lv.cache, layer, .conv, .{ .ctx = c_own.ctx });
-            if (!v_sc.isOk()) return error.CacheStateUpdateFailed;
-
-            const s_own = try sliceOwnedRowAxis0(old_ssm_ref, lv.row_idx, s);
-            lv_eval[n_lv_eval] = s_own;
+            lv_ssm_own[li] = try sliceOwnedRowAxis0(old_ssm_ref, lv.row_idx, s);
+            lv_eval[n_lv_eval] = lv_ssm_own[li];
             n_lv_eval += 1;
-            const v_ss = cache_ops.set_state(lv.cache, layer, .ssm, .{ .ctx = s_own.ctx });
-            if (!v_ss.isOk()) return error.CacheStateUpdateFailed;
         }
         if (n_lv_eval > 0) {
             const ev = mlx.mlx_vector_array_new_data(&lv_eval, n_lv_eval);
@@ -1936,6 +1938,11 @@ pub fn forwardBatchedDecodePersist(
         var fresh_ssm: [max_bat_cache_batch]Array = @splat(.{ .ctx = null });
         for (0..b_cnt) |bi| {
             if (old_rows[bi] != null) continue;
+            if (parked_conv_refs[bi].ctx != null and parked_ssm_refs[bi].ctx != null) {
+                fresh_conv[bi] = parked_conv_refs[bi];
+                fresh_ssm[bi] = parked_ssm_refs[bi];
+                continue;
+            }
             fresh_conv[bi] = if (cur_conv_ctxs[bi] != null)
                 Array{ .ctx = cur_conv_ctxs[bi] }
             else if (sc.conv_zero_init.ctx != null)
@@ -2050,16 +2057,48 @@ pub fn forwardBatchedDecodePersist(
         }
     }
 
-    // Commit updated merged [B, ...] conv + SSM states into the persistent pool (zero slices, zero set_state!).
+    // Commit updated merged [B, ...] conv + SSM states into the persistent pool (zero slices, zero set_state!),
+    // parking any still-alive leavers under `pool.mu` without touching host `abi.Handle`s.
     var drop_conv: Array = .{ .ctx = null };
     var drop_ssm: Array = .{ .ctx = null };
     var drop_ssm_sc: Array = .{ .ctx = null };
+    var drop_parked: [max_bat_cache_batch * 2]ParkedW1Entry = @splat(.{});
+    var n_drop_parked: usize = 0;
     var need_flush_outputs = false;
     {
         _ = std.c.pthread_mutex_lock(&pool.mu);
         defer _ = std.c.pthread_mutex_unlock(&pool.mu);
         const ly = &pool.layers[layer_idx];
-        const det = ly.detachArraysLocked();
+        if (n_leavers > 0) {
+            try ly.parked.ensureUnusedCapacity(std.heap.c_allocator, @intCast(n_leavers));
+            for (leavers[0..n_leavers], 0..) |lv, li| {
+                // Only park if the row was NOT concurrently tombstoned while slicing outside `pool.mu`.
+                if (ly.has_data and lv.row_idx < ly.cap and ly.row_alive[lv.row_idx] and ly.row_slot_ids[lv.row_idx] == lv.slot_id) {
+                    const entry: ParkedW1Entry = .{
+                        .conv = lv_conv_own[li],
+                        .ssm = lv_ssm_own[li],
+                        .entry_conv_ctx = lv.entry_conv_ctx,
+                        .entry_ssm_ctx = lv.entry_ssm_ctx,
+                    };
+                    lv_conv_own[li] = .{ .ctx = null };
+                    lv_ssm_own[li] = .{ .ctx = null };
+                    if (ly.parked.fetchPutAssumeCapacity(lv.slot_id, entry)) |prev| {
+                        drop_parked[n_drop_parked] = prev.value;
+                        n_drop_parked += 1;
+                    }
+                }
+            }
+        }
+        // Keep live rows and `ly.parked` strictly disjoint for all incoming `slot_id`s.
+        if (ly.parked.count() > 0) {
+            for (0..b_cnt) |bi| {
+                if (ly.parked.fetchRemove(in_sids[bi])) |prev| {
+                    drop_parked[n_drop_parked] = prev.value;
+                    n_drop_parked += 1;
+                }
+            }
+        }
+        const det = ly.detachLiveArraysLocked();
         drop_conv = det.conv;
         drop_ssm = det.ssm;
         if (det.ssm_scale) |ssm_sc| drop_ssm_sc = ssm_sc;
@@ -2074,9 +2113,7 @@ pub fn forwardBatchedDecodePersist(
             ly.ssm_scale = null;
             for (0..b_cnt) |bi| {
                 ly.row_alive[bi] = true;
-                ly.row_cache_keys[bi] = in_keys[bi];
                 ly.row_slot_ids[bi] = in_sids[bi];
-                ly.row_caches[bi] = caches[bi];
                 ly.row_entry_conv_ctxs[bi] = cur_conv_ctxs[bi];
                 ly.row_entry_ssm_ctxs[bi] = cur_ssm_ctxs[bi];
             }
@@ -2089,6 +2126,7 @@ pub fn forwardBatchedDecodePersist(
     cmm.freeArr(&drop_conv);
     cmm.freeArr(&drop_ssm);
     cmm.freeArr(&drop_ssm_sc);
+    for (drop_parked[0..n_drop_parked]) |*pk| pk.deinit();
     if (need_flush_outputs) {
         // Epoch changed mid-step (e.g. an unrelated slot was tombstoned/flushed); never drop
         // this batch's updated conv/SSM state — materialize and write all lanes back to `cache_ops`.
@@ -2157,9 +2195,6 @@ fn forwardBatchedDecodeUnpersisted(
         return forwardWithRot(c, gw, sc, x, x_rot_opt, cache_ops, caches[0], layer, 1, 1, s);
     }
     try ensureScratch(c, sc, s);
-    if (sc.hasActiveW1Persist()) {
-        for (0..b_cnt) |bi| try sc.flushW1HandleIfBound(cache_ops, caches[bi], s);
-    }
     // A partial set_state failure (some slots' handles replaced/freed) must drop this layer's batched
     // cache entry so a recycled handle address can never produce a stale hit (ABA).
     errdefer sc.invalidateBatLayer(layer);
@@ -2816,9 +2851,6 @@ pub fn forwardWithPreQuant(
     s: Stream,
 ) !Array {
     try ensureScratch(c, sc, s);
-    if (sc.hasActiveW1Persist()) {
-        try sc.flushW1HandleIfBound(cache_ops, cache, s);
-    }
     // Any error after a partial `set_state` (e.g. conv saved, ssm save failed) leaves replaced/freed slot
     // handles behind; drop this layer's batched cache entry so a recycled handle address can't hit (ABA).
     errdefer sc.invalidateBatLayer(layer);
@@ -3424,9 +3456,6 @@ pub fn forwardRecurrenceFromPreProj(
     s: Stream,
 ) !Array {
     try ensureScratch(c, sc, s);
-    if (sc.hasActiveW1Persist()) {
-        try sc.flushW1HandleIfBound(cache_ops, cache, s);
-    }
     errdefer sc.invalidateBatLayer(layer);
 
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -4319,7 +4348,6 @@ test "qwen4_hint8: W1PersistGdnPool tombstoneSlot and clearAll update live count
 
     const pool = try sc.ensureW1Persist();
     const e0 = pool.epoch();
-    var dummy_handles: [2]u8 = .{ 0, 0 };
     pool.layers[0].has_data = true;
     pool.layers[0].cap = 2;
     pool.layers[0].n_live = 2;
@@ -4327,8 +4355,7 @@ test "qwen4_hint8: W1PersistGdnPool tombstoneSlot and clearAll update live count
     pool.layers[0].row_alive[1] = true;
     pool.layers[0].row_slot_ids[0] = 10;
     pool.layers[0].row_slot_ids[1] = 20;
-    pool.layers[0].row_cache_keys[0] = @intFromPtr(&dummy_handles[0]);
-    pool.layers[0].row_cache_keys[1] = @intFromPtr(&dummy_handles[1]);
+    try pool.layers[0].parked.put(std.heap.c_allocator, 30, .{});
     pool.active.store(true, .release);
 
     tombstoneW1Slot(&sc, 10);
@@ -4338,9 +4365,14 @@ test "qwen4_hint8: W1PersistGdnPool tombstoneSlot and clearAll update live count
     try std.testing.expect(pool.layers[0].row_alive[1]);
     try std.testing.expectEqual(@as(usize, 1), pool.layers[0].n_live);
 
-    // Tombstoning the final live slot clears the layer and marks the pool inactive.
-    tombstoneW1Handle(&sc, @ptrCast(&dummy_handles[1]));
-    try std.testing.expect(!sc.hasActiveW1Persist());
+    // Tombstoning the final live slot clears live arrays, while parked slot 30 keeps pool active.
+    tombstoneW1Slot(&sc, 20);
+    try std.testing.expect(sc.hasActiveW1Persist());
     try std.testing.expect(!pool.layers[0].has_data);
     try std.testing.expectEqual(@as(usize, 0), pool.layers[0].n_live);
+
+    // Tombstoning the final parked slot marks the pool inactive.
+    tombstoneW1Slot(&sc, 30);
+    try std.testing.expect(!sc.hasActiveW1Persist());
+    try std.testing.expectEqual(@as(usize, 0), pool.layers[0].parked.count());
 }

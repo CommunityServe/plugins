@@ -61,7 +61,6 @@ pub const SoloLazyGdnState = struct {
     prev_path_arr: Array = .{ .ctx = null },
     has_pending: bool = false,
     model_ptr: usize = 0,
-    cache_handle: abi.Handle = null,
 
     pub fn deinit(self: *SoloLazyGdnState, allocator: std.mem.Allocator) void {
         for (self.layers) |*lay| lay.deinit();
@@ -71,7 +70,56 @@ pub const SoloLazyGdnState = struct {
     }
 };
 
+/// Plugin-owned per-layer `[1, ...]` GDN conv/SSM tensors parked when a live slot is detached
+/// from `PersistentGroupGdnState` while its host `abi.Handle` is not present on the current call.
+/// Flushed into the slot's live `cache` on its next ABI entry, or freed in O(1) on reset/release.
+pub const ParkedGdnLayer = struct {
+    layer_u32: u32 = 0,
+    valid: bool = false,
+    conv: Array = .{ .ctx = null },
+    ssm: Array = .{ .ctx = null },
+
+    pub fn deinit(self: *ParkedGdnLayer) void {
+        cmm.freeArr(&self.conv);
+        cmm.freeArr(&self.ssm);
+        self.* = .{};
+    }
+};
+
+pub const ParkedGdnState = struct {
+    active: bool = false,
+    n_lin: usize = 0,
+    layers: []ParkedGdnLayer = &.{},
+
+    pub fn deinit(self: *ParkedGdnState, allocator: std.mem.Allocator) void {
+        for (self.layers) |*ly| ly.deinit();
+        if (self.layers.len > 0) allocator.free(self.layers);
+        self.* = .{};
+    }
+};
+
+/// Materialized parked GDN state flush: writes every parked layer into the caller's live `cache`
+/// and clears `slot.parked_gdn` (O(1) no-op when inactive).
+pub fn flushParkedGdnToCache(
+    slot: *SlotState,
+    cache: abi.Handle,
+    cache_ops: *const abi.CacheOps,
+    sc: *gdn.GdnScratch,
+) !void {
+    if (!slot.parked_gdn.active) return;
+    defer slot.parked_gdn.deinit(slot.allocator);
+    defer sc.invalidateBatCache();
+    for (slot.parked_gdn.layers[0..slot.parked_gdn.n_lin]) |*ly| {
+        if (!ly.valid) continue;
+        const v_ssm = cache_ops.set_state(cache, ly.layer_u32, .ssm, .{ .ctx = ly.ssm.ctx });
+        if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
+        const v_conv = cache_ops.set_state(cache, ly.layer_u32, .conv, .{ .ctx = ly.conv.ctx });
+        if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
+    }
+}
+
 pub const SlotState = struct {
+    slot_id: u32 = gdn.w1_no_slot_id,
     ple_state: ple.PleSlotState = .{},
     qsa_layers: []attn.QsaSlotLayer,
     allocator: std.mem.Allocator,
@@ -90,6 +138,8 @@ pub const SlotState = struct {
     kv_pool_epoch: u64 = 0,
     /// Persistent solo B=1 lazy-commit in-place GDN state (`MLX_SERVE_QWEN4_SOLO_LAZY_GDN=1`).
     solo_gdn_lazy: SoloLazyGdnState = .{},
+    /// Committed per-layer GDN state parked when detached from `PersistentGroupGdnState` without a live handle.
+    parked_gdn: ParkedGdnState = .{},
     /// Request-scoped Quicksilver pinned KV view spans (unpinned strictly on `reset()`/`deinit()`).
     qs_kv_pins: [32]kit.quicksilver_bridge.PinnedRange = @splat(.{}),
 
@@ -112,6 +162,7 @@ pub const SlotState = struct {
         self.kv_pool_bound = false;
         self.kv_pool_epoch +%= 1;
         self.solo_gdn_lazy.deinit(self.allocator);
+        self.parked_gdn.deinit(self.allocator);
         for (&self.qs_kv_pins) |*pr| kit.quicksilver_bridge.unpinArraySpan(pr);
         self.round_writes.deinit(self.allocator);
         self.ple_state.deinit();
@@ -474,10 +525,6 @@ fn gdnBatchPreworkAndRecur(
         if (st_r < 0 or st_r + seq_len > qsh[1]) return null;
     }
 
-    if (sc.hasActiveW1Persist()) {
-        for (caches) |ch| try sc.flushW1HandleIfBound(cache_ops, ch, s);
-    }
-
     const state_dt: mlx.mlx_dtype = if (c.ssm_state_f32) .float32 else .bfloat16;
     var all_conv_null = true;
     var all_ssm_null = true;
@@ -706,6 +753,7 @@ fn gdnBatchPreworkAndRecur(
 }
 
 const KV_POOL_GATHER_BUCKET_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
     \\const int t = int(threadgroup_position_in_grid.x);
     \\const int kv_h = int(threadgroup_position_in_grid.y);
     \\const int b = int(threadgroup_position_in_grid.z);
@@ -1034,9 +1082,8 @@ pub fn forward(
     if (f.caches.len == 0) return error.MissingCacheHandle;
     const cache = f.caches.slice()[0];
     const offset: c_int = if (f.positions.len > 0) @intCast(f.positions.slice()[0]) else 0;
-    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else gdn.w1_no_slot_id;
+    const slot_id: u32 = if (f.slots.len > 0) f.slots.slice()[0] else slot.slot_id;
     if (offset == 0) {
-        m.gdn_scratch.tombstoneW1Handle(cache);
         if (slot_id != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_id);
         m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slot));
         slot.reset();
@@ -1049,6 +1096,9 @@ pub fn forward(
     } else {
         if (slot.gdn_group_bound or slot.ple_group_bound) {
             try mtp_mod.flushSlotFromPersistentGroup(m, slot, cache, cache_ops);
+        }
+        if (slot.parked_gdn.active) {
+            try flushParkedGdnToCache(slot, cache, cache_ops, &m.gdn_scratch);
         }
         if (slot.solo_gdn_lazy.active) {
             try mtp_mod.flushSoloLazyGdn(m, slot, cache, cache_ops, s);
@@ -2121,15 +2171,21 @@ pub fn forwardBatched(
 
     try gdn.ensureScratch(c, &m.gdn_scratch, s);
 
-    const sids_opt: ?[]const u32 = if (f.slots.len >= b_cnt) f.slots.slice()[0..b_cnt] else null;
+    var sids_buf: [max_batch_slots]u32 = @splat(gdn.w1_no_slot_id);
+    var has_any_sid = false;
+    for (0..b_cnt) |bi| {
+        const sid_i: u32 = if (f.slots.len >= b_cnt) f.slots.slice()[bi] else slots[bi].slot_id;
+        sids_buf[bi] = sid_i;
+        if (sid_i != gdn.w1_no_slot_id) has_any_sid = true;
+    }
+    const sids_opt: ?[]const u32 = if (has_any_sid) sids_buf[0..b_cnt] else null;
     var off_buf: [max_batch_slots]c_int = undefined;
     var ple_buf: [max_batch_slots]*ple.PleSlotState = undefined;
     var any_persist_bound = false;
     for (0..b_cnt) |bi| {
         off_buf[bi] = @intCast(pos_slice[bi]);
         if (off_buf[bi] == 0) {
-            m.gdn_scratch.tombstoneW1Handle(caches[bi]);
-            if (sids_opt) |sids| m.gdn_scratch.tombstoneW1Slot(sids[bi]);
+            if (sids_buf[bi] != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(sids_buf[bi]);
             m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[bi]));
             slots[bi].reset();
             if (mtp_slots[bi]) |ms| {
@@ -2141,6 +2197,9 @@ pub fn forwardBatched(
         } else {
             if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
                 any_persist_bound = true;
+            }
+            if (slots[bi].parked_gdn.active) {
+                try flushParkedGdnToCache(slots[bi], caches[bi], cache_ops, &m.gdn_scratch);
             }
             if (slots[bi].solo_gdn_lazy.active) {
                 try mtp_mod.flushSoloLazyGdn(m, slots[bi], caches[bi], cache_ops, s);
@@ -2159,7 +2218,7 @@ pub fn forwardBatched(
     if (any_persist_bound) {
         try mtp_mod.flushPersistentGroupsForModel(m, s);
         for (0..b_cnt) |bi| {
-            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound) {
+            if (slots[bi].gdn_group_bound or slots[bi].ple_group_bound or slots[bi].kv_pool_bound or slots[bi].parked_gdn.active) {
                 try mtp_mod.flushSlotFromPersistentGroup(m, slots[bi], caches[bi], cache_ops);
             }
         }
@@ -2477,7 +2536,7 @@ pub fn forwardPrefillGroup(
         if (fs[k].rows == 0) return error.InvalidTokenCount;
         caches[k] = fs[k].caches.slice()[0];
         offsets[k] = if (fs[k].positions.len > 0) @intCast(fs[k].positions.slice()[0]) else 0;
-        slot_ids[k] = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else gdn.w1_no_slot_id;
+        slot_ids[k] = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else slots[k].slot_id;
         seqs[k] = @intCast(fs[k].rows);
         starts[k] = total_tokens;
         total_tokens += seqs[k];
@@ -2486,7 +2545,6 @@ pub fn forwardPrefillGroup(
             host_ev = fs[k].eval_every;
         }
         if (offsets[k] == 0) {
-            m.gdn_scratch.tombstoneW1Handle(caches[k]);
             if (slot_ids[k] != gdn.w1_no_slot_id) m.gdn_scratch.tombstoneW1Slot(slot_ids[k]);
             m.trunk_kv_pool.tombstoneSlot(attn.TrunkGroupKvPool.slotKey(slots[k]));
             slots[k].reset();
@@ -2499,6 +2557,9 @@ pub fn forwardPrefillGroup(
         } else {
             if (slots[k].gdn_group_bound or slots[k].ple_group_bound or slots[k].kv_pool_bound) {
                 any_persist_bound = true;
+            }
+            if (slots[k].parked_gdn.active) {
+                try flushParkedGdnToCache(slots[k], caches[k], cache_ops, &m.gdn_scratch);
             }
             if (slots[k].solo_gdn_lazy.active) {
                 try mtp_mod.flushSoloLazyGdn(m, slots[k], caches[k], cache_ops, s);

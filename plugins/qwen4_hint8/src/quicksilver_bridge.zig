@@ -1571,10 +1571,48 @@ const CachedDirectSeg = struct {
     owned_const_bufs: []ext.Buffer = &.{},
     out_specs: []DirectSegOutSpec,
     layout_bytes: []u8,
+
+    fn deinit(self: *CachedDirectSeg, alloc: std.mem.Allocator) void {
+        alloc.free(self.in_sigs);
+        alloc.free(self.alloc_sizes);
+        alloc.free(self.cmds);
+        alloc.free(self.bindings);
+        alloc.free(self.binding_alloc_rel);
+        alloc.free(self.bytes_pool);
+        if (self.const_buf) |*cb| cb.deinit();
+        for (self.owned_const_bufs) |*b| b.deinit();
+        if (self.owned_const_bufs.len > 0) alloc.free(self.owned_const_bufs);
+        alloc.free(self.out_specs);
+        alloc.free(self.layout_bytes);
+    }
 };
 
 const MAX_DIRECT_SEG_CACHE: usize = 2048;
+var g_direct_seg_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
 var g_direct_seg_cache: std.AutoHashMapUnmanaged(DirectSegKey, CachedDirectSeg) = .empty;
+
+/// Evicts and frees every cached direct segment belonging to `model_hash` on model unload so
+/// raw `MTLBuffer` weight pointers can never outlive `LoadedModel` or alias via heap-address ABA.
+pub fn evictDirectSegCacheForModel(model_hash: u64) void {
+    const alloc = std.heap.c_allocator;
+    _ = std.c.pthread_mutex_lock(&g_direct_seg_mu);
+    defer _ = std.c.pthread_mutex_unlock(&g_direct_seg_mu);
+    while (true) {
+        var found: ?DirectSegKey = null;
+        var it = g_direct_seg_cache.keyIterator();
+        while (it.next()) |kp| {
+            if (kp.model_hash == model_hash) {
+                found = kp.*;
+                break;
+            }
+        }
+        const k = found orelse break;
+        if (g_direct_seg_cache.fetchRemove(k)) |kv| {
+            var seg = kv.value;
+            seg.deinit(alloc);
+        }
+    }
+}
 var g_dir_unpooled_bytes: std.atomic.Value(u64) = .init(0);
 var g_dir_unpooled_cnt: std.atomic.Value(u64) = .init(0);
 var g_dir_splice_hits: std.atomic.Value(u64) = .init(0);
@@ -1692,8 +1730,10 @@ pub const DirectSession = struct {
         }
         const dkey: DirectSegKey = .{ .model_hash = model_hash, .seg_hash = full_seg_hash };
 
-        // 2. Fast path: cache hit in `g_direct_seg_cache` (caller already holds `self.locked_mu`).
+        // 2. Fast path: cache hit in `g_direct_seg_cache` (guarded by `g_direct_seg_mu`).
         if (can_key) {
+            _ = std.c.pthread_mutex_lock(&g_direct_seg_mu);
+            defer _ = std.c.pthread_mutex_unlock(&g_direct_seg_mu);
             if (g_direct_seg_cache.getPtr(dkey)) |seg| {
                 if (seg.in_sigs.len == inputs.len and seg.layout_bytes.len == layout_bytes_out.len) {
                     var sig_ok = true;
@@ -1789,9 +1829,11 @@ pub const DirectSession = struct {
 
         // 3. Miss: temporarily clear `ephemeral_out` during `build_fn` so all static model weights
         //    (~24 GiB!) are cached ONCE in `ctx.wraps` + `ctx.residency` instead of re-wrapped!
-        const try_cache = allow_cache and can_key and
-            g_direct_seg_cache.count() < MAX_DIRECT_SEG_CACHE and
-            !g_direct_seg_cache.contains(dkey);
+        const try_cache = allow_cache and can_key and blk_tc: {
+            _ = std.c.pthread_mutex_lock(&g_direct_seg_mu);
+            defer _ = std.c.pthread_mutex_unlock(&g_direct_seg_mu);
+            break :blk_tc g_direct_seg_cache.count() < MAX_DIRECT_SEG_CACHE and !g_direct_seg_cache.contains(dkey);
+        };
         if (!try_cache) {
             if (can_key) {
                 var live_in_slots: [256]raw_mlx.mlx_array = undefined;
@@ -2020,6 +2062,10 @@ pub const DirectSession = struct {
             }
             self.owned_const_bufs.items.len = oc0;
         }
+        errdefer {
+            for (seg_owned_const) |*b| b.deinit();
+            if (seg_owned_const.len > 0) alloc.free(seg_owned_const);
+        }
         if (need_commit) self.ctx.commitResidency();
 
         const cmds = try alloc.alloc(qs.replay.DispatchCmd, n_cmds);
@@ -2103,7 +2149,7 @@ pub const DirectSession = struct {
         errdefer alloc.free(lb_copy);
         @memcpy(lb_copy, layout_bytes);
 
-        try g_direct_seg_cache.put(alloc, dkey, .{
+        const new_seg: CachedDirectSeg = .{
             .in_sigs = in_sigs,
             .alloc_sizes = alloc_sizes,
             .cmds = cmds,
@@ -2114,7 +2160,15 @@ pub const DirectSession = struct {
             .owned_const_bufs = seg_owned_const,
             .out_specs = out_specs,
             .layout_bytes = lb_copy,
-        });
+        };
+        {
+            _ = std.c.pthread_mutex_lock(&g_direct_seg_mu);
+            defer _ = std.c.pthread_mutex_unlock(&g_direct_seg_mu);
+            if (try g_direct_seg_cache.fetchPut(alloc, dkey, new_seg)) |old_kv| {
+                var old_seg = old_kv.value;
+                old_seg.deinit(alloc);
+            }
+        }
     }
 
     fn cleanup(self: *DirectSession) void {
@@ -2984,9 +3038,10 @@ const ScheduleResult = struct {
 };
 
 /// Optimal BFS level-order concurrent scheduler with exact RAW/WAW/WAR dependency barriers.
-/// - `cap_arena` allocations use recorded read (`!b.is_write`) vs write (`b.is_write`) edges.
-/// - Dynamic `.patch_tensor` inputs are treated conservatively as RW (preserves in-place mutations
-///   like `gdnVerifyTreeBatchLazyCommitInplace` and `df2_kv` updates with 100% safety!).
+/// - `cap_arena` allocations and dynamic `.patch_tensor` inputs use recorded read (`!b.is_write`)
+///   vs write (`b.is_write`) edges derived from `ext.custom_kernel.effectiveWriteInMask` / op binding
+///   read-write contracts (preserving in-place mutations like `gdnVerifyTreeBatchLazyCommitInplace`,
+///   trunk/df2 pool imports, and `df2_kv` ring writes with exact RAW/WAW/WAR barriers).
 /// - Static model weights / `const_arena` / `inline_bytes` are immutable read-only (zero barriers!).
 /// Returns `cmd_waves[ci]` (strictly ordered barrier wave per command) for hazard-free arena compaction.
 fn scheduleConcurrentGraph(
@@ -3983,23 +4038,12 @@ pub fn hookFastMetalKernelApply(
             }
             return -1;
         };
-        var write_in_mask: u32 = 0;
-        const has_const_cast = (std.mem.indexOf(u8, desc.source, "const_cast") != null) or
-            (std.mem.indexOf(u8, desc.header, "const_cast") != null);
-        if (has_const_cast) {
-            write_in_mask = 0xFFFF_FFFF;
-        } else if ((std.mem.indexOf(u8, desc.source, "INPLACE_STATE") != null) or
-            (std.mem.indexOf(u8, desc.header, "INPLACE_STATE") != null) or
-            (std.mem.indexOf(u8, desc.name, "inplace") != null) or
-            (std.mem.indexOf(u8, desc.name, "InPlace") != null))
-        {
-            for (desc.input_names, 0..) |in_nm, ii| {
-                if (ii < 31 and std.mem.eql(u8, in_nm, "state_in")) {
-                    write_in_mask |= (@as(u32, 1) << @as(u5, @intCast(ii)));
-                }
-            }
-            if (write_in_mask == 0) write_in_mask = 0xFFFF_FFFF;
-        }
+        // Delegate writable-input detection to Quicksilver's single-owner fail-closed scanner
+        // (respects `// @qs_write_inputs:` annotations when available and catches C-style `(device T*)` casts).
+        const write_in_mask = if (@hasDecl(ext.custom_kernel, "effectiveWriteInMask"))
+            ext.custom_kernel.effectiveWriteInMask(desc)
+        else
+            ext.custom_kernel.computeWriteInMaskDesc(desc);
         var ce: CkFastEntry = .{ .pso = pso, .n_ins = @intCast(n_ins), .write_in_mask = write_in_mask };
         for (0..n_ins) |i| ce.shape_infos[i] = gen.shape_infos[i];
         {
@@ -4020,7 +4064,8 @@ pub fn hookFastMetalKernelApply(
     sess.enc.setPipeline(entry.pso);
     var slot: u32 = 0;
     for (in_tensors[0..n_ins], 0..) |in_t, i| {
-        const is_in_write = (i < 31) and ((entry.write_in_mask & (@as(u32, 1) << @as(u5, @intCast(i)))) != 0);
+        const is_in_write = (entry.write_in_mask == 0xFFFF_FFFF) or
+            ((i < 31) and ((entry.write_in_mask & (@as(u32, 1) << @as(u5, @intCast(i)))) != 0));
         if (is_in_write) {
             sess.enc.setTensor(in_t, slot) catch |err| return logFailErr("hookFastMetalKernelApply.setIn", err);
         } else {

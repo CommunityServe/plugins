@@ -380,6 +380,7 @@ pub const Served = struct {
         errdefer gpa.destroy(st);
         st.* = try model_mod.SlotState.init(gpa, self.loaded.layers.len);
         errdefer st.deinit();
+        st.slot_id = id;
         try self.slots.put(gpa, id, st);
         return st;
     }
@@ -597,7 +598,19 @@ const EdgeForwardGuard = struct {
         for (0..n_caches) |i| {
             const sid: u32 = if (src.slots.len > i) src.slots.slice()[i] else @intCast(i);
             const nc = try sv.nativeCacheFor(sid);
+            self.handles[i] = nc.handle();
+        }
+        self.n_handles = n_caches;
+        self.f.cache_ops = &native_cache_mod.ops;
+        self.f.caches = abi.Span(abi.Handle).of(self.handles[0..n_caches]);
+
+        // Import all edge arrays BEFORE mutating any NativeSlotCache so an import error leaves cache state intact.
+        try importIntoForward(&self.f, src, &self.imports);
+
+        for (0..n_caches) |i| {
             if (src.positions.len > i) {
+                const sid: u32 = if (src.slots.len > i) src.slots.slice()[i] else @intCast(i);
+                const nc = sv.native_caches.get(sid).?;
                 const pos_u: u64 = src.positions.slice()[i];
                 if (pos_u == 0) {
                     nc.resetKeepCapacity();
@@ -605,13 +618,7 @@ const EdgeForwardGuard = struct {
                     nc.truncate(pos_u);
                 }
             }
-            self.handles[i] = nc.handle();
         }
-        self.n_handles = n_caches;
-        self.f.cache_ops = &native_cache_mod.ops;
-        self.f.caches = abi.Span(abi.Handle).of(self.handles[0..n_caches]);
-
-        try importIntoForward(&self.f, src, &self.imports);
     }
 
     fn deinit(self: *EdgeForwardGuard) void {
@@ -638,11 +645,22 @@ const EdgeGroupGuard = struct {
         @memset(g.imports, .{});
         errdefer for (g.imports[0..g.init_n]) |*imp| imp.deinit();
 
+        // Phase 1: allocate cache handles and import all edge arrays before truncating/resetting any cache.
         for (srcs, 0..) |*src, k| {
             g.fs[k] = copyForwardSafe(src);
             const sid: u32 = if (src.slots.len > 0) src.slots.slice()[0] else @intCast(k);
             const nc = try sv.nativeCacheFor(sid);
+            g.handles[k] = nc.handle();
+            g.fs[k].cache_ops = &native_cache_mod.ops;
+            g.fs[k].caches = abi.Span(abi.Handle).of(g.handles[k .. k + 1]);
+            g.init_n = k + 1;
+            try importIntoForward(&g.fs[k], src, &g.imports[k]);
+        }
+        // Phase 2: all imports succeeded; apply position resets/truncations atomically across the group.
+        for (srcs, 0..) |*src, k| {
             if (src.positions.len > 0) {
+                const sid: u32 = if (src.slots.len > 0) src.slots.slice()[0] else @intCast(k);
+                const nc = sv.native_caches.get(sid).?;
                 const pos_u: u64 = src.positions.slice()[0];
                 if (pos_u == 0) {
                     nc.resetKeepCapacity();
@@ -650,11 +668,6 @@ const EdgeGroupGuard = struct {
                     nc.truncate(pos_u);
                 }
             }
-            g.handles[k] = nc.handle();
-            g.fs[k].cache_ops = &native_cache_mod.ops;
-            g.fs[k].caches = abi.Span(abi.Handle).of(g.handles[k .. k + 1]);
-            g.init_n = k + 1;
-            try importIntoForward(&g.fs[k], src, &g.imports[k]);
         }
         return g;
     }
@@ -689,6 +702,32 @@ fn freeInternalForwardOut(out: *abi.ForwardOut, capture_len: usize) void {
         const has_dp = out.size == 0 or out.size >= @offsetOf(abi.ForwardOut, "draft_probs") + @sizeOf(abi.Array);
         if (has_dp and out.draft_probs.ctx != null) {
             _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
+            out.draft_probs = .{};
+        }
+    }
+}
+
+fn freeExportedForwardOut(out: *abi.ForwardOut, capture_len: usize) void {
+    if (out.logits.ctx != null) {
+        kit.freeEdgeArray(.{ .ctx = out.logits.ctx });
+        out.logits = .{};
+    }
+    if (out.hidden.ctx != null) {
+        kit.freeEdgeArray(.{ .ctx = out.hidden.ctx });
+        out.hidden = .{};
+    }
+    if (out.captured) |caps| {
+        for (0..capture_len) |ci| {
+            if (caps[ci].ctx != null) {
+                kit.freeEdgeArray(.{ .ctx = caps[ci].ctx });
+                caps[ci] = .{};
+            }
+        }
+    }
+    if (@hasField(abi.ForwardOut, "draft_probs")) {
+        const has_dp = out.size == 0 or out.size >= @offsetOf(abi.ForwardOut, "draft_probs") + @sizeOf(abi.Array);
+        if (has_dp and out.draft_probs.ctx != null) {
+            kit.freeEdgeArray(.{ .ctx = out.draft_probs.ctx });
             out.draft_probs = .{};
         }
     }
@@ -1010,11 +1049,150 @@ pub fn unload(mp: *anyopaque) callconv(.c) void {
     gpa.destroy(sv);
 }
 
+fn forwardBatchedChunked(sv: *Served, f: *const abi.Forward, out: *abi.ForwardOut, n_slots: usize) abi.Verdict {
+    const cap = mtp_mod.max_group_lanes;
+    const n_chunks = (n_slots + cap - 1) / cap;
+    const has_mtp = (sv.loaded.mtp != null and mtp_mod.configuredDraftDepth() > 0) or sv.loaded.dflash2 != null;
+
+    const all_slots = gpa.alloc(*model_mod.SlotState, n_slots) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(all_slots);
+    const all_mtp = gpa.alloc(?*mtp_mod.MtpSlotState, n_slots) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(all_mtp);
+    for (0..n_slots) |si| {
+        const sid: u32 = if (f.slots.len > si) f.slots.slice()[si] else @intCast(si);
+        all_slots[si] = sv.slotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        all_mtp[si] = if (has_mtp)
+            sv.mtpSlotFor(sid) catch |e| return abi.Verdict.named(.failed, @errorName(e))
+        else
+            null;
+    }
+
+    const logit_parts = gpa.alloc(mlx.mlx_array, n_chunks) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(logit_parts);
+    const hid_parts = gpa.alloc(mlx.mlx_array, n_chunks) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    defer gpa.free(hid_parts);
+    var done: usize = 0;
+    defer for (0..done) |ci| {
+        if (logit_parts[ci].ctx != null) _ = mlx.mlx_array_free(logit_parts[ci]);
+        if (hid_parts[ci].ctx != null) _ = mlx.mlx_array_free(hid_parts[ci]);
+    };
+
+    if (sv.zero_mlx) {
+        sv.followZeroMlxCbDispatches(true);
+    } else {
+        sv.maybeRaiseWarmPoolCap(cap);
+        sv.cb_limits.follow(batchCbLimitsEnabled());
+    }
+    mtp_mod.clearLazyGdnCommitForModel(@intFromPtr(&sv.loaded));
+    mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
+
+    const tok_all = f.tokens.slice();
+    const pos_all = f.positions.slice();
+    const sl_all = f.slots.slice();
+    const cache_all = f.caches.slice();
+    var base: usize = 0;
+    while (base < n_slots) : (base += cap) {
+        const len = @min(cap, n_slots - base);
+        var sub_f = copyForwardSafe(f);
+        sub_f.tokens = abi.Span(u32).of(tok_all[base .. base + len]);
+        sub_f.positions = abi.Span(u32).of(pos_all[base .. base + len]);
+        var sub_sids: [cap]u32 = undefined;
+        for (0..len) |i| {
+            sub_sids[i] = if (sl_all.len > base + i) sl_all[base + i] else @intCast(base + i);
+        }
+        sub_f.slots = abi.Span(u32).of(sub_sids[0..len]);
+        if (!sv.zero_mlx) {
+            sub_f.caches = abi.Span(abi.Handle).of(cache_all[base .. base + len]);
+        }
+
+        var sub_guard: EdgeForwardGuard = .{};
+        defer if (sv.zero_mlx) sub_guard.deinit();
+        const sub_eff: *const abi.Forward = if (sv.zero_mlx) blk_sg: {
+            sub_guard.initInPlace(sv, &sub_f) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+            break :blk_sg &sub_guard.f;
+        } else &sub_f;
+
+        var sub_out: abi.ForwardOut = std.mem.zeroes(abi.ForwardOut);
+        sub_out.size = out.size;
+        model_mod.forwardBatched(&sv.loaded, all_slots[base .. base + len], all_mtp[base .. base + len], sub_eff, &sub_out) catch |e| {
+            freeInternalForwardOut(&sub_out, 0);
+            return abi.Verdict.named(.failed, @errorName(e));
+        };
+        logit_parts[done] = .{ .ctx = sub_out.logits.ctx };
+        hid_parts[done] = .{ .ctx = sub_out.hidden.ctx };
+        done += 1;
+    }
+
+    var cat_logits = mlx.mlx_array_new();
+    defer if (cat_logits.ctx != null) {
+        _ = mlx.mlx_array_free(cat_logits);
+    };
+    {
+        const lv = mlx.mlx_vector_array_new_data(logit_parts.ptr, done);
+        defer _ = mlx.mlx_vector_array_free(lv);
+        mlx.check(mlx.mlx_concatenate_axis(&cat_logits, lv, 0, sv.loaded.s)) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    out.logits = .{ .ctx = cat_logits.ctx };
+    cat_logits = .{ .ctx = null };
+
+    if (f.want_hidden and done > 0 and hid_parts[0].ctx != null) {
+        var cat_hid = mlx.mlx_array_new();
+        defer if (cat_hid.ctx != null) {
+            _ = mlx.mlx_array_free(cat_hid);
+        };
+        {
+            const hv = mlx.mlx_vector_array_new_data(hid_parts.ptr, done);
+            defer _ = mlx.mlx_vector_array_free(hv);
+            mlx.check(mlx.mlx_concatenate_axis(&cat_hid, hv, 0, sv.loaded.s)) catch |e| {
+                freeInternalForwardOut(out, 0);
+                return abi.Verdict.named(.failed, @errorName(e));
+            };
+        }
+        out.hidden = .{ .ctx = cat_hid.ctx };
+        cat_hid = .{ .ctx = null };
+    }
+    if (sv.zero_mlx) {
+        exportForwardOut(out, 0) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+    }
+    return .ok;
+}
+
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const sv = servedOf(mp);
     mtp_mod.clearBatchDf2OverlapForModel(@intFromPtr(&sv.loaded));
     if (!abi.declaresMode(sv.caps, f.mode)) {
         return abi.Verdict.refuse(.unsupported, "qwen4_hint8: forward mode not declared");
+    }
+
+    // Validate batched_rows upfront BEFORE EdgeForwardGuard mutates any NativeSlotCache or allocates slots.
+    if (f.mode == .batched_rows) {
+        if (f.rows != 1 or f.ids.ctx != null) {
+            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows requires rows==1");
+        }
+        const n_slots = f.positions.len;
+        if (n_slots == 0) {
+            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows requires >= 1 slot");
+        }
+        if (f.tokens.len != n_slots) {
+            return abi.Verdict.named(.failed, "InvalidTokenCount");
+        }
+        if (!sv.zero_mlx and (f.cache_ops == null or f.caches.len < n_slots)) {
+            return abi.Verdict.named(.failed, "MissingCacheHandle");
+        }
+        // Reject duplicate slot IDs (or duplicate cache handles on Stock MLX) across the entire batch.
+        for (0..n_slots) |i| {
+            const sid_i: u32 = if (f.slots.len > i) f.slots.slice()[i] else @intCast(i);
+            const ch_i: abi.Handle = if (!sv.zero_mlx) f.caches.slice()[i] else null;
+            for (0..i) |j| {
+                const sid_j: u32 = if (f.slots.len > j) f.slots.slice()[j] else @intCast(j);
+                if (sid_i == sid_j or (!sv.zero_mlx and ch_i != null and f.caches.slice()[j] == ch_i)) {
+                    return abi.Verdict.named(.failed, "DuplicateBatchSlot");
+                }
+            }
+        }
+        if (n_slots > mtp_mod.max_group_lanes) {
+            return forwardBatchedChunked(sv, f, out, n_slots);
+        }
     }
 
     var edge_guard: EdgeForwardGuard = .{};
@@ -1025,13 +1203,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     } else f;
 
     if (f_eff.mode == .batched_rows) {
-        if (f_eff.rows != 1 or f_eff.ids.ctx != null) {
-            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows requires rows==1");
-        }
         const n_slots = f_eff.positions.len;
-        if (n_slots == 0 or n_slots > mtp_mod.max_group_lanes) {
-            return abi.Verdict.refuse(.unsupported, "qwen4_hint8: batched_rows supports 1..256 slots");
-        }
         if (n_slots > 1) {
             if (sv.zero_mlx) {
                 sv.followZeroMlxCbDispatches(true);
@@ -1172,6 +1344,7 @@ pub fn forwardGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     if (sv.zero_mlx) {
         for (0..nu) |k| {
             exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
+                for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], fs_eff[done_k].capture_layers.len);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
                 return abi.Verdict.named(.failed, @errorName(e));
             };
@@ -1314,11 +1487,23 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
     if (sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no dflash2 drafter");
     if (n == 0) return .ok;
     if (n < 1 or n > mtp_mod.max_group_lanes) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: unsupported group size");
+    const nu: usize = @intCast(n);
+    // Reject duplicate slot IDs (or duplicate caches on Stock MLX) before mutating any state.
+    for (0..nu) |k| {
+        const sid_k: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else @intCast(k);
+        const ch_k: abi.Handle = if (!sv.zero_mlx and fs[k].caches.len > 0) fs[k].caches.slice()[0] else null;
+        for (0..k) |j| {
+            const sid_j: u32 = if (fs[j].slots.len > 0) fs[j].slots.slice()[0] else @intCast(j);
+            const ch_j: abi.Handle = if (!sv.zero_mlx and fs[j].caches.len > 0) fs[j].caches.slice()[0] else null;
+            if (sid_k == sid_j or (!sv.zero_mlx and ch_k != null and ch_k == ch_j)) {
+                return abi.Verdict.named(.failed, "DuplicateGroupSlot");
+            }
+        }
+    }
     if (sv.open_verify_slot) |prev_sid| {
         if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
         sv.open_verify_slot = null;
     }
-    const nu: usize = @intCast(n);
     if (sv.zero_mlx) {
         sv.followZeroMlxCbDispatches(nu >= 2);
     } else {
@@ -1339,7 +1524,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
-        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else 0;
+        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else @intCast(k);
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
@@ -1366,6 +1551,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
             const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else @intCast(k);
             truncateNativeCacheToRoundPos(sv, slot_id, outs[k].round.position);
             exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
+                for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], fs_eff[done_k].capture_layers.len);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
                 return abi.Verdict.named(.failed, @errorName(e));
             };
@@ -1381,11 +1567,23 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     if (n == 0) return .ok;
     if (n > mtp_mod.max_group_lanes) return abi.Verdict.named(.failed, "InvalidVerifyGroup");
+    const nu: usize = @intCast(n);
+    // Reject duplicate slot IDs (or duplicate caches on Stock MLX) before mutating any state.
+    for (0..nu) |k| {
+        const sid_k: u32 = if (fs[k].slots.len > 0) fs[k].slots.slice()[0] else @intCast(k);
+        const ch_k: abi.Handle = if (!sv.zero_mlx and fs[k].caches.len > 0) fs[k].caches.slice()[0] else null;
+        for (0..k) |j| {
+            const sid_j: u32 = if (fs[j].slots.len > 0) fs[j].slots.slice()[0] else @intCast(j);
+            const ch_j: abi.Handle = if (!sv.zero_mlx and fs[j].caches.len > 0) fs[j].caches.slice()[0] else null;
+            if (sid_k == sid_j or (!sv.zero_mlx and ch_k != null and ch_k == ch_j)) {
+                return abi.Verdict.named(.failed, "DuplicateVerifySlot");
+            }
+        }
+    }
     if (sv.open_verify_slot) |prev_sid| {
         if (sv.mtp_slots.get(prev_sid)) |prev_ms| prev_ms.clearOpenVerify();
         sv.open_verify_slot = null;
     }
-    const nu: usize = @intCast(n);
     if (sv.zero_mlx) {
         sv.followZeroMlxCbDispatches(nu >= 2);
     } else {
@@ -1406,7 +1604,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
     for (0..nu) |k| {
-        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else 0;
+        const slot_id: u32 = if (fs_eff[k].slots.len > 0) fs_eff[k].slots.slice()[0] else @intCast(k);
         trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
         mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
     }
@@ -1433,6 +1631,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         for (0..nu) |k| {
             exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
                 sv.open_verify_slot = null;
+                for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], fs_eff[done_k].capture_layers.len);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
                 return abi.Verdict.named(.failed, @errorName(e));
             };
@@ -1448,15 +1647,21 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
     if (mw_opt == null and sv.loaded.dflash2 == null) return abi.Verdict.refuse(.unsupported, "qwen4_hint8: no drafter loaded");
     if (n == 0) return .ok;
     if (n > mtp_mod.max_group_lanes) return abi.Verdict.named(.failed, "InvalidVerifyGroup");
-    sv.open_verify_slot = null;
     const nu: usize = @intCast(n);
     var trunk_slots: [mtp_mod.max_group_lanes]*model_mod.SlotState = undefined;
     var mtp_slots: [mtp_mod.max_group_lanes]*mtp_mod.MtpSlotState = undefined;
+    // Validate duplicate slots, live slot existence (never resurrect released slots via slotFor/mtpSlotFor),
+    // and open_verify presence across ALL lanes before mutating any state or committing any lane.
     for (0..nu) |k| {
         const slot_id = slots[k];
-        trunk_slots[k] = sv.slotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
-        mtp_slots[k] = sv.mtpSlotFor(slot_id) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        for (0..k) |j| {
+            if (slots[j] == slot_id) return abi.Verdict.named(.failed, "DuplicateFinishSlot");
+        }
+        trunk_slots[k] = sv.slots.get(slot_id) orelse return abi.Verdict.named(.failed, "MtpNoOpenVerify");
+        mtp_slots[k] = sv.mtp_slots.get(slot_id) orelse return abi.Verdict.named(.failed, "MtpNoOpenVerify");
+        if (mtp_slots[k].open_verify == null) return abi.Verdict.named(.failed, "MtpNoOpenVerify");
     }
+    sv.open_verify_slot = null;
     mtp_mod.draftFinishGroup(&sv.loaded, mw_opt, trunk_slots[0..nu], mtp_slots[0..nu], accepted[0..nu], outs[0..nu]) catch |e| {
         if (sv.zero_mlx) {
             for (0..nu) |k| freeInternalForwardOut(&outs[k], 0);
@@ -1467,6 +1672,7 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
         for (0..nu) |k| {
             truncateNativeCacheToRoundPos(sv, slots[k], outs[k].round.position);
             exportForwardOut(&outs[k], 0) catch |e| {
+                for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], 0);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], 0);
                 return abi.Verdict.named(.failed, @errorName(e));
             };

@@ -3570,6 +3570,7 @@ pub fn forwardWithPreQuant(
 // ── Wave 14B Persistent Trunk GroupKvPool + GroupQsaPool (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`) ──
 
 const TRUNK_KV_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: kv_pool
     \\const int d = int(thread_position_in_threadgroup.x);
     \\const int kh = int(threadgroup_position_in_grid.y);
     \\const int t = int(threadgroup_position_in_grid.z);
@@ -3590,6 +3591,7 @@ const TRUNK_KV_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
 ;
 
 const TRUNK_QSA_POOL_IMPORT_ROW_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: dst_pool
     \\const int d = int(thread_position_in_threadgroup.x);
     \\const int t = int(threadgroup_position_in_grid.y);
     \\const int dst_row = meta[0];

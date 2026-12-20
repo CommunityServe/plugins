@@ -7668,7 +7668,6 @@ fn initSoloLazyGdn(
         .prev_path_arr = path_arr_owned,
         .has_pending = false,
         .model_ptr = @intFromPtr(m),
-        .cache_handle = cache,
     };
     layers_owned = false;
     return true;
@@ -7734,7 +7733,7 @@ pub fn flushSoloLazyGdn(
 ) !void {
     if (!slot.solo_gdn_lazy.active) return;
     defer slot.solo_gdn_lazy.deinit(slot.allocator);
-    if (slot.solo_gdn_lazy.model_ptr != @intFromPtr(m) or slot.solo_gdn_lazy.cache_handle != cache) return;
+    if (slot.solo_gdn_lazy.model_ptr != @intFromPtr(m)) return;
 
     const c = m.config;
     const hk: c_int = @intCast(c.linear_num_key_heads);
@@ -10619,8 +10618,11 @@ pub fn trunkVerifyForward(
     const batch: c_int = 1;
     const seq_len: c_int = @intCast(tree.len);
     const hc_cnt: c_int = @intCast(c.hc_count);
-    if (m.gdn_scratch.hasActiveW1Persist()) {
-        try m.gdn_scratch.flushW1HandleIfBound(cache_ops, cache, s);
+    if (m.gdn_scratch.hasActiveW1Persist() and trunk_slot.slot_id != gdn.w1_no_slot_id) {
+        try m.gdn_scratch.flushW1Slot(cache_ops, cache, trunk_slot.slot_id, s);
+    }
+    if (trunk_slot.parked_gdn.active) {
+        try model_mod.flushParkedGdnToCache(trunk_slot, cache, cache_ops, &m.gdn_scratch);
     }
 
     // Keep solo B=1 decode bound in TrunkGroupKvPool across prefill -> solo decode -> group decode transitions
@@ -10899,9 +10901,7 @@ pub fn trunkVerifyForward(
     // Wave 28C: Solo B=1 lazy-commit in-place GDN state management.
     // Flush if slot leaves solo lazy eligibility (e.g. non-greedy, seq_len > 16, or flag off);
     // cold-start initialize on first eligible solo greedy verify round.
-    if (trunk_slot.solo_gdn_lazy.active and
-        (trunk_slot.solo_gdn_lazy.model_ptr != @intFromPtr(m) or trunk_slot.solo_gdn_lazy.cache_handle != cache))
-    {
+    if (trunk_slot.solo_gdn_lazy.active and trunk_slot.solo_gdn_lazy.model_ptr != @intFromPtr(m)) {
         trunk_slot.solo_gdn_lazy.deinit(trunk_slot.allocator);
     }
     var round_use_solo_lazy_gdn = canUseSoloLazyGdn(m, &sc_ver, seq_len, is_linear, greedy_only, s);
@@ -12501,8 +12501,10 @@ fn commitRoundWithEvalBatchOpts5(
             lay.ssm_sync = open.verify_cap.gdn_root_ssm_syncs[gi_mv];
             open.verify_cap.gdn_root_ssm_syncs[gi_mv] = .{ .ctx = null };
         }
+        trunk_slot.parked_gdn.deinit(trunk_slot.allocator);
     } else if (!skip_gdn) {
         clearLazyGdnCommitForModel(@intFromPtr(m));
+        trunk_slot.parked_gdn.deinit(trunk_slot.allocator);
         if (trunk_slot.gdn_group_bound) {
             tombstoneSlotGdnBinding(trunk_slot);
         }
@@ -18419,11 +18421,18 @@ fn trunkVerifyForwardGroupWithIds(
     var verify_repacked = false;
     if (m.gdn_scratch.hasActiveW1Persist()) {
         const w1_ep_before = m.gdn_scratch.w1PersistEpoch();
-        for (0..n_lanes) |k_w1| try m.gdn_scratch.flushW1HandleIfBound(cache_ops, caches[k_w1], s);
+        for (0..n_lanes) |k_w1| {
+            if (trunk_slots[k_w1].slot_id != gdn.w1_no_slot_id) {
+                try m.gdn_scratch.flushW1Slot(cache_ops, caches[k_w1], trunk_slots[k_w1].slot_id, s);
+            }
+        }
         const w1_ep_after = m.gdn_scratch.w1PersistEpoch();
         if (w1_ep_after != w1_ep_before) verify_repacked = true;
     }
     for (0..n_lanes) |k_sl| {
+        if (trunk_slots[k_sl].parked_gdn.active) {
+            try model_mod.flushParkedGdnToCache(trunk_slots[k_sl], caches[k_sl], cache_ops, &m.gdn_scratch);
+        }
         if (trunk_slots[k_sl].solo_gdn_lazy.active) {
             try flushSoloLazyGdn(m, trunk_slots[k_sl], caches[k_sl], cache_ops, s);
         }
@@ -18751,7 +18760,7 @@ fn trunkVerifyForwardGroupWithIds(
             }
         }
         if (can_persist_gdn_round) {
-            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, caches, greedy_only, require_path_packs_gdn, allow_path_packs_gdn, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse, &pgdn_uses_path_packs)) {
+            if (tryMatchPersistGdn(@intFromPtr(m), trunk_slots, greedy_only, require_path_packs_gdn, allow_path_packs_gdn, &pgdn_rows, &pgdn_cap, &pgdn_gen, &pgdn_is_sparse, &pgdn_uses_path_packs)) {
                 persist_gdn_hit = true;
                 if (pgdn_is_sparse) {
                     pgdn_row_map_arr = mlx.mlx_array_new_data(&pgdn_rows, &[_]c_int{@intCast(n_lanes)}, 1, .int32);
@@ -18783,11 +18792,21 @@ fn trunkVerifyForwardGroupWithIds(
                 verify_repacked = true;
                 if (any_gdn_bound or g_persist_gdn_active.load(.acquire)) {
                     try flushAllPersistentGdn(m, s);
+                    for (0..n_lanes) |k_pk| {
+                        if (trunk_slots[k_pk].parked_gdn.active) {
+                            try model_mod.flushParkedGdnToCache(trunk_slots[k_pk], caches[k_pk], cache_ops, &m.gdn_scratch);
+                        }
+                    }
                 }
             }
         } else if (any_gdn_bound) {
             verify_repacked = true;
             try flushAllPersistentGdn(m, s);
+            for (0..n_lanes) |k_pk| {
+                if (trunk_slots[k_pk].parked_gdn.active) {
+                    try model_mod.flushParkedGdnToCache(trunk_slots[k_pk], caches[k_pk], cache_ops, &m.gdn_scratch);
+                }
+            }
         }
         if (fork_opt != null and !persist_gdn_hit) return error.InvalidVerifyGroup;
     }
@@ -23615,7 +23634,7 @@ fn canEngageSplashForkGroup(
             tnx.blockConfigFor(hw_chk.fmt, m_c, out_n, out_k);
         if (cfg_chk == null) return false;
     }
-    if (!canMatchPersistGdnForFork(@intFromPtr(m), trunk_slots[0..n_lanes], caches[0..n_lanes])) return false;
+    if (!canMatchPersistGdnForFork(@intFromPtr(m), trunk_slots[0..n_lanes])) return false;
 
     // 2. Persistent fused PLE conv (when model has PLE).
     if (has_ple) {
@@ -25040,14 +25059,14 @@ pub fn draftVerifyGroup(
         return;
     }
     const base_cops = fs[0].cache_ops orelse return error.InvalidVerifyGroup;
-    for (fs, mtp_slots) |*f, ms| {
+    for (fs) |*f| {
         if (f.rows != 1 or f.tokens.len == 0 or f.cache_ops == null or f.cache_ops.? != base_cops or
             f.caches.len == 0 or f.positions.len == 0)
         {
             return error.InvalidVerifyGroup;
         }
-        ms.clearOpenVerify();
     }
+    for (mtp_slots) |ms| ms.clearOpenVerify();
     for (0..n_lanes) |k_sl| {
         if (trunk_slots[k_sl].solo_gdn_lazy.active) {
             try flushSoloLazyGdn(m, trunk_slots[k_sl], fs[k_sl].caches.slice()[0], base_cops, m.s);
@@ -25772,8 +25791,6 @@ const PersistentGroupGdnState = struct {
     gdn_scratch: ?*gdn.GdnScratch = null,
     alive: [max_group_lanes]bool = @splat(false),
     slots: [max_group_lanes]?*model_mod.SlotState = @splat(null),
-    caches: [max_group_lanes]abi.Handle = @splat(null),
-    cache_ops: ?*const abi.CacheOps = null,
     prev_path_lens_host: [max_group_lanes]i32 = @splat(0),
     prev_path_lens_arr: Array = .{ .ctx = null }, // [cap] i32
     uses_path_packs: bool = false,
@@ -25796,8 +25813,6 @@ const DetachedPersistGdn = struct {
     gdn_scratch: ?*gdn.GdnScratch = null,
     live_rows: [max_group_lanes]i32 = @splat(0),
     live_slots: [max_group_lanes]?*model_mod.SlotState = @splat(null),
-    live_caches: [max_group_lanes]abi.Handle = @splat(null),
-    cache_ops: ?*const abi.CacheOps = null,
 };
 
 var g_persist_gdn: PersistentGroupGdnState = .{};
@@ -25841,14 +25856,12 @@ fn detachPersistGdnLocked(clear_slot_flags: bool) DetachedPersistGdn {
         .out_state_dt = g_persist_gdn.out_state_dt,
         .stream = g_persist_gdn.stream,
         .gdn_scratch = g_persist_gdn.gdn_scratch,
-        .cache_ops = g_persist_gdn.cache_ops,
     };
     var nl: usize = 0;
     for (0..g_persist_gdn.cap) |sr| {
         if (g_persist_gdn.alive[sr]) {
             out.live_rows[nl] = @intCast(sr);
             out.live_slots[nl] = g_persist_gdn.slots[sr];
-            out.live_caches[nl] = g_persist_gdn.caches[sr];
             nl += 1;
         }
         if (clear_slot_flags) {
@@ -25878,8 +25891,6 @@ fn detachPersistGdnLocked(clear_slot_flags: bool) DetachedPersistGdn {
     g_persist_gdn.gdn_scratch = null;
     g_persist_gdn.alive = @splat(false);
     g_persist_gdn.slots = @splat(null);
-    g_persist_gdn.caches = @splat(null);
-    g_persist_gdn.cache_ops = null;
     g_persist_gdn.prev_path_lens_host = @splat(0);
     g_persist_gdn.uses_path_packs = false;
     g_persist_gdn_active.store(false, .release);
@@ -25951,7 +25962,6 @@ fn tombstoneSlotGdnBinding(slot: *model_mod.SlotState) void {
             {
                 g_persist_gdn.alive[sr] = false;
                 g_persist_gdn.slots[sr] = null;
-                g_persist_gdn.caches[sr] = null;
                 g_persist_gdn.prev_path_lens_host[sr] = 0;
                 if (g_persist_gdn.n_live > 0) g_persist_gdn.n_live -= 1;
                 if (g_persist_gdn.n_live == 0) {
@@ -25982,7 +25992,6 @@ fn tombstonePersistGdnRow(gen: u64, sr: usize) void {
             }
             g_persist_gdn.alive[sr] = false;
             g_persist_gdn.slots[sr] = null;
-            g_persist_gdn.caches[sr] = null;
             g_persist_gdn.prev_path_lens_host[sr] = 0;
             if (g_persist_gdn.n_live > 0) g_persist_gdn.n_live -= 1;
             if (g_persist_gdn.n_live == 0) {
@@ -26298,8 +26307,7 @@ pub fn flushSlotFromPersistentGroup(
                 g_persist_gdn.gen == slot.gdn_group_gen and sr < g_persist_gdn.cap and
                 g_persist_gdn.alive[sr] and g_persist_gdn.slots[sr] == slot)
             {
-                if (g_persist_gdn.caches[sr] == cache and
-                    g_persist_gdn.layers != null and g_persist_gdn.prev_path_lens_arr.ctx != null)
+                if (g_persist_gdn.layers != null and g_persist_gdn.prev_path_lens_arr.ctx != null)
                 {
                     const p = try std.heap.c_allocator.create(PersistGdnLayerArray);
                     p.* = @splat(.{});
@@ -26330,7 +26338,6 @@ pub fn flushSlotFromPersistentGroup(
                 }
                 g_persist_gdn.alive[sr] = false;
                 g_persist_gdn.slots[sr] = null;
-                g_persist_gdn.caches[sr] = null;
                 g_persist_gdn.prev_path_lens_host[sr] = 0;
                 if (g_persist_gdn.n_live > 0) g_persist_gdn.n_live -= 1;
                 if (g_persist_gdn.n_live == 0) {
@@ -26498,6 +26505,10 @@ pub fn flushSlotFromPersistentGroup(
         }
     }
 
+    if (slot.parked_gdn.active) {
+        try model_mod.flushParkedGdnToCache(slot, cache, cache_ops, &m.gdn_scratch);
+    }
+
     if (slot.kv_pool_bound) {
         _ = try m.trunk_kv_pool.exportSlotIfBound(attn.TrunkGroupKvPool.slotKey(slot), cache, cache_ops, s);
         slot.kv_pool_bound = false;
@@ -26509,8 +26520,7 @@ fn flushDetachedPersistGdn(
     exclude_slots: []const *model_mod.SlotState,
     fallback_s: Stream,
 ) !void {
-    if (det.n_live == 0 or det.layers == null or det.pl.ctx == null or det.cache_ops == null) return;
-    const cops = det.cache_ops.?;
+    if (det.n_live == 0 or det.layers == null or det.pl.ctx == null) return;
     const use_s = if (det.stream.ctx != null) det.stream else fallback_s;
     const hk = det.hk;
     const hv = det.hv;
@@ -26519,34 +26529,46 @@ fn flushDetachedPersistGdn(
     if (hk <= 0 or hv <= 0 or dk <= 0 or dv <= 0) return;
 
     var live_rows: [max_group_lanes]i32 = undefined;
-    var live_caches: [max_group_lanes]abi.Handle = undefined;
+    var live_slots: [max_group_lanes]*model_mod.SlotState = undefined;
     var nl: usize = 0;
     for (0..det.n_live) |i| {
-        const sl_opt = det.live_slots[i];
+        const sl_p = det.live_slots[i] orelse continue;
         var excluded = false;
-        if (sl_opt) |sl_p| {
-            for (exclude_slots) |ex| {
-                if (ex == sl_p) {
-                    excluded = true;
-                    break;
-                }
+        for (exclude_slots) |ex| {
+            if (ex == sl_p) {
+                excluded = true;
+                break;
             }
         }
         if (excluded) continue;
         live_rows[nl] = det.live_rows[i];
-        live_caches[nl] = det.live_caches[i];
+        live_slots[nl] = sl_p;
         nl += 1;
     }
     if (nl == 0) return;
+
+    // Allocate per-slot parked GDN layer arrays up-front so any OOM leaves slots untouched.
+    var staged_slots: [max_group_lanes]?[]model_mod.ParkedGdnLayer = @splat(null);
+    errdefer {
+        for (0..nl) |k| {
+            if (staged_slots[k]) |sl_arr| {
+                for (sl_arr) |*ly| ly.deinit();
+                live_slots[k].allocator.free(sl_arr);
+            }
+        }
+    }
+    for (0..nl) |k| {
+        const sl_arr = try live_slots[k].allocator.alloc(model_mod.ParkedGdnLayer, det.n_lin);
+        @memset(sl_arr, .{});
+        staged_slots[k] = sl_arr;
+    }
 
     const rm_arr = mlx.mlx_array_new_data(&live_rows, &[_]c_int{@intCast(nl)}, 1, .int32);
     defer _ = mlx.mlx_array_free(rm_arr);
 
     const ev = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ev);
-    var owned_bat: [max_verify_lin * 2]Array = @splat(.{ .ctx = null });
-    var owned_n: usize = 0;
-    defer for (0..owned_n) |oi| cmm.freeArr(&owned_bat[oi]);
+    var n_ev: usize = 0;
 
     const lp = det.layers.?;
     {
@@ -26630,12 +26652,18 @@ fn flushDetachedPersistGdn(
                 dv,
                 use_s,
             );
-        errdefer res.deinit();
+        defer res.deinit();
         if (nl == 1) {
-            const v_ssm = cops.set_state(live_caches[0], lp[gi].layer_u32, .ssm, .{ .ctx = res.next_state.ctx });
-            if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
-            const v_conv = cops.set_state(live_caches[0], lp[gi].layer_u32, .conv, .{ .ctx = res.next_conv.ctx });
-            if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
+            const dst_ly = &staged_slots[0].?[gi];
+            dst_ly.layer_u32 = lp[gi].layer_u32;
+            dst_ly.valid = true;
+            dst_ly.ssm = res.next_state;
+            res.next_state = .{ .ctx = null };
+            dst_ly.conv = res.next_conv;
+            res.next_conv = .{ .ctx = null };
+            _ = mlx.mlx_vector_array_append_value(ev, dst_ly.ssm);
+            _ = mlx.mlx_vector_array_append_value(ev, dst_ly.conv);
+            n_ev += 2;
         } else {
             var s_vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(s_vec);
@@ -26650,22 +26678,31 @@ fn flushDetachedPersistGdn(
                 var c_sl = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(c_sl);
                 try mlx.check(mlx.mlx_vector_array_get(&c_sl, c_vec, k));
-                const v_ssm = cops.set_state(live_caches[k], lp[gi].layer_u32, .ssm, .{ .ctx = s_sl.ctx });
-                if (!v_ssm.isOk()) return error.CacheStateUpdateFailed;
-                const v_conv = cops.set_state(live_caches[k], lp[gi].layer_u32, .conv, .{ .ctx = c_sl.ctx });
-                if (!v_conv.isOk()) return error.CacheStateUpdateFailed;
+                const s_own = try detachCopy(use_s, s_sl);
+                errdefer _ = mlx.mlx_array_free(s_own);
+                const c_own = try detachCopy(use_s, c_sl);
+                const dst_ly = &staged_slots[k].?[gi];
+                dst_ly.layer_u32 = lp[gi].layer_u32;
+                dst_ly.valid = true;
+                dst_ly.ssm = s_own;
+                dst_ly.conv = c_own;
+                _ = mlx.mlx_vector_array_append_value(ev, dst_ly.ssm);
+                _ = mlx.mlx_vector_array_append_value(ev, dst_ly.conv);
+                n_ev += 2;
             }
         }
-        _ = mlx.mlx_vector_array_append_value(ev, res.next_state);
-        _ = mlx.mlx_vector_array_append_value(ev, res.next_conv);
-        owned_bat[owned_n] = res.next_state;
-        owned_n += 1;
-        owned_bat[owned_n] = res.next_conv;
-        owned_n += 1;
-        res.next_state = .{ .ctx = null };
-        res.next_conv = .{ .ctx = null };
     }
-    if (owned_n > 0) try mlx.check(mlx.mlx_eval(ev));
+    if (n_ev > 0) try mlx.check(mlx.mlx_eval(ev));
+    for (0..nl) |k| {
+        const sl_p = live_slots[k];
+        sl_p.parked_gdn.deinit(sl_p.allocator);
+        sl_p.parked_gdn = .{
+            .active = true,
+            .n_lin = det.n_lin,
+            .layers = staged_slots[k].?,
+        };
+        staged_slots[k] = null;
+    }
     if (det.gdn_scratch) |sc_p| sc_p.invalidateBatCache();
 }
 
@@ -26760,7 +26797,6 @@ pub fn flushPersistentGroupsForModel(m: *load_mod.LoadedModel, s: Stream) !void 
 fn tryMatchPersistGdn(
     model_ptr: usize,
     trunk_slots: []const *model_mod.SlotState,
-    caches: []const abi.Handle,
     allow_q8: bool,
     require_path_packs: bool,
     allow_path_packs: bool,
@@ -26773,7 +26809,7 @@ fn tryMatchPersistGdn(
     if (!g_persist_gdn_active.load(.acquire)) return false;
     if (require_path_packs and !allow_path_packs) return false;
     const n_lanes = trunk_slots.len;
-    if (n_lanes < 2 or n_lanes > max_group_lanes or caches.len != n_lanes) return false;
+    if (n_lanes < 2 or n_lanes > max_group_lanes) return false;
     _ = std.c.pthread_mutex_lock(&g_persist_gdn.mu);
     defer _ = std.c.pthread_mutex_unlock(&g_persist_gdn.mu);
     if (!g_persist_gdn.active or g_persist_gdn.model_ptr != model_ptr) return false;
@@ -26793,7 +26829,7 @@ fn tryMatchPersistGdn(
     for (trunk_slots, 0..) |sl, k| {
         if (!sl.gdn_group_bound or sl.gdn_group_gen != g_persist_gdn.gen) return false;
         const sr: usize = sl.gdn_group_row;
-        if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl or g_persist_gdn.caches[sr] != caches[k]) return false;
+        if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != sl) return false;
         if (require_path_packs and !g_persist_gdn.uses_path_packs) {
             const pl_sr = g_persist_gdn.prev_path_lens_host[sr];
             if (pl_sr < 0 or pl_sr > 4) return false;
@@ -26808,13 +26844,13 @@ fn tryMatchPersistGdn(
     return true;
 }
 
-fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.SlotState, caches: []const abi.Handle) bool {
+fn canMatchPersistGdnForFork(model_ptr: usize, trunk_slots: []const *model_mod.SlotState) bool {
     var dummy_rows: [max_group_lanes]i32 = undefined;
     var dummy_cap: usize = 0;
     var dummy_gen: u64 = 0;
     var dummy_sparse: bool = false;
     var dummy_uses_packs: bool = false;
-    return tryMatchPersistGdn(model_ptr, trunk_slots, caches, true, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse, &dummy_uses_packs);
+    return tryMatchPersistGdn(model_ptr, trunk_slots, true, true, true, &dummy_rows, &dummy_cap, &dummy_gen, &dummy_sparse, &dummy_uses_packs);
 }
 
 fn tryTakePersistGdnLayer(
@@ -27059,14 +27095,14 @@ fn publishPersistGdnCommit(
         if (in_place_ok) {
             for (0..n_lanes) |k| {
                 const sr: usize = @intCast(persist_rows[k]);
-                if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != trunk_slots[k] or g_persist_gdn.caches[sr] != caches[k]) {
+                if (sr >= g_persist_gdn.cap or !g_persist_gdn.alive[sr] or g_persist_gdn.slots[sr] != trunk_slots[k]) {
                     in_place_ok = false;
                     break;
                 }
             }
         }
         if (in_place_ok) {
-            // Steady-state in-place update: keep existing gen, cap, alive, slots, caches.
+            // Steady-state in-place update: keep existing gen, cap, alive, slots.
             det_old.pl = g_persist_gdn.prev_path_lens_arr;
             det_old.uses_path_packs = g_persist_gdn.uses_path_packs;
             det_old.layers = g_persist_gdn.layers;
@@ -27078,12 +27114,7 @@ fn publishPersistGdnCommit(
             g_persist_gdn.layers = layers_ptr;
             staged_ptr.* = null;
             g_persist_gdn.n_lin = n_lin;
-            g_persist_gdn.cache_ops = cache_ops;
             g_persist_gdn.stream = s;
-            for (0..n_lanes) |k| {
-                const sr: usize = @intCast(persist_rows[k]);
-                g_persist_gdn.caches[sr] = caches[k];
-            }
         } else {
             if (g_persist_gdn.active) {
                 det_old = detachPersistGdnLocked(true);
@@ -27105,8 +27136,6 @@ fn publishPersistGdnCommit(
             g_persist_gdn.gdn_scratch = &m.gdn_scratch;
             g_persist_gdn.alive = @splat(false);
             g_persist_gdn.slots = @splat(null);
-            g_persist_gdn.caches = @splat(null);
-            g_persist_gdn.cache_ops = cache_ops;
             g_persist_gdn.prev_path_lens_host = pl_host;
             g_persist_gdn.prev_path_lens_arr = pl_arr;
             pl_arr = .{ .ctx = null };
@@ -27120,13 +27149,15 @@ fn publishPersistGdnCommit(
                 const sr: usize = @intCast(persist_rows[k]);
                 g_persist_gdn.alive[sr] = true;
                 g_persist_gdn.slots[sr] = trunk_slots[k];
-                g_persist_gdn.caches[sr] = caches[k];
                 trunk_slots[k].gdn_group_bound = true;
                 trunk_slots[k].gdn_group_row = @intCast(sr);
                 trunk_slots[k].gdn_group_gen = new_gen;
             }
             g_persist_gdn_active.store(true, .release);
         }
+    }
+    for (0..n_lanes) |k| {
+        trunk_slots[k].parked_gdn.deinit(trunk_slots[k].allocator);
     }
     // Release per-slot `.ssm`/`.conv` buffers now owned by `g_persist_gdn` (matching
     // `commitGroupPleBatched`) so B*30 1 MiB / prefill root-slice buffers return to SlabPool
@@ -27474,6 +27505,9 @@ fn commitGroupGdnBatched(
     }
 
     clearLazyGdnCommitForModel(@intFromPtr(m));
+    for (0..n_lanes) |k| {
+        trunk_slots[k].parked_gdn.deinit(trunk_slots[k].allocator);
+    }
     if (gdnBatCacheAnyEnabled()) sc_mut.invalidateBatCache();
     {
         const sync_ev = mlx.mlx_vector_array_new();

@@ -154,9 +154,10 @@ const VERDICT_SOURCE: [*:0]const u8 =
     \\meta[2] = params[4];
     \\meta[3] = params[7];
     \\meta[4] = window;
-    \\ids[0] = nxt;
+    \\const int safe_nxt = (ok != 0) ? nxt : 0;
+    \\ids[0] = safe_nxt;
     \\for (int i = 1; i < Q; ++i) ids[i] = params[9];
-    \\aid[0] = nxt;
+    \\aid[0] = safe_nxt;
     \\vidx[0] = (lc < params[10] ? lc : params[10]) - 1;
 ;
 
