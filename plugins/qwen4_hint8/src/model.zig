@@ -235,11 +235,12 @@ var g_batch_eval_every: std.atomic.Value(i32) = .init(-1);
 fn batchEvalEvery() usize {
     const cached = g_batch_eval_every.load(.monotonic);
     if (cached >= 0) return @intCast(cached);
+    const default_val: i32 = if (@hasDecl(kit, "zeroMlxEnabled") and kit.zeroMlxEnabled()) 0 else 1;
     const val: i32 = if (std.c.getenv("MLX_SERVE_QWEN4_BATCH_EVAL_EVERY")) |raw| blk: {
         const trimmed = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        const parsed = std.fmt.parseInt(i32, trimmed, 10) catch 1;
+        const parsed = std.fmt.parseInt(i32, trimmed, 10) catch default_val;
         break :blk @max(0, parsed);
-    } else 1;
+    } else default_val;
     g_batch_eval_every.store(val, .monotonic);
     return @intCast(val);
 }

@@ -214,9 +214,13 @@ pub fn batchPrefillEnabled() bool {
     return parseEnvBoolOpt("MLX_SERVE_QWEN4_BATCH_PREFILL") orelse false;
 }
 
-/// Opt-in persistent trunk `GroupKvPool` (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`, default OFF).
+/// Opt-in persistent trunk `GroupKvPool` (`MLX_SERVE_QWEN4_GROUP_KV_POOL=1`).
+/// Defaults to `false` on Stock MLX (preserving echo logprobs) and `true` under `ZERO_MLX=1`
+/// (which already enables `owns_decode_state` + `slot_state`).
 pub fn groupKvPoolEnabled() bool {
-    return parseEnvBoolOpt("MLX_SERVE_QWEN4_GROUP_KV_POOL") orelse false;
+    if (parseEnvBoolOpt("MLX_SERVE_QWEN4_GROUP_KV_POOL")) |v| return v;
+    if (@hasDecl(kit, "zeroMlxEnabled") and kit.zeroMlxEnabled()) return true;
+    return false;
 }
 
 pub const NormConvention = enum { delta, folded };
@@ -719,7 +723,11 @@ pub fn facts(c: *Config) abi.Parsed {
     };
     p.cache = .{
         .ssm_state = .{
-            .entries = c.num_hidden_layers,
+            // Under Zero-MLX (`owns_decode_state` + `NativeSlotCache`), all KV/SSM/PLE states live
+            // natively inside the plugin (`EdgeForwardGuard` never calls host `cache_ops.set_state`).
+            // Leaving `entries > 0` makes `mlx-serve`'s `batchedGdnReady()` see uninitialized host
+            // `ssm_entries` and silently fall back to serial B=1 decode (`runSingleDecodeTick`).
+            .entries = if (zero_mlx_cap and p.caps.owns_decode_state) 0 else c.num_hidden_layers,
             .dtype = if (c.ssm_state_f32) .f32 else .bf16,
             .checkpoint_bytes = c.ssmCheckpointBytes(),
         },
@@ -1048,6 +1056,10 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
         \\"rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25}},
         \\"hint8_quant":{"format":"hint8","block_size":256,"hadamard":256,"quantized_tensors":549}}
     ;
+    const prev_zero = if (@hasDecl(kit, "setZeroMlxOverrideForTest")) kit.setZeroMlxOverrideForTest(1) else @as(u8, 0);
+    defer if (@hasDecl(kit, "setZeroMlxOverrideForTest")) {
+        _ = kit.setZeroMlxOverrideForTest(prev_zero);
+    };
     _ = unsetenv("MLX_SERVE_GDN_STATE_F32");
     _ = unsetenv("MLX_SERVE_QWEN4_BATCH_PREFILL");
     _ = unsetenv("MLX_SERVE_QWEN4_GROUP_KV_POOL");
@@ -1140,5 +1152,26 @@ test "qwen4_hint8: MLX_SERVE_GDN_STATE_F32 and MLX_SERVE_QWEN4_BATCH_PREFILL def
     if (@hasField(abi.Caps, "slot_state")) {
         try std.testing.expect(!p_diag_on.caps.owns_decode_state);
         try std.testing.expect(!p_diag_on.caps.slot_state);
+    }
+
+    // Zero-MLX owns all KV/SSM/PLE state natively and must advertise `ssm_state.entries = 0` so
+    // `mlx-serve`'s `batchedGdnReady()` does not fall back to serial B=1 decode, and defaults
+    // `groupKvPoolEnabled()` to true.
+    _ = unsetenv("MLX_SERVE_DIAG");
+    _ = unsetenv("MLX_SERVE_QWEN4_GROUP_KV_POOL");
+    try std.testing.expectEqual(@as(c_int, 0), setenv("MLX_SERVE_QWEN4_ZERO_MLX", "1", 1));
+    defer _ = unsetenv("MLX_SERVE_QWEN4_ZERO_MLX");
+    if (@hasDecl(kit, "setZeroMlxOverrideForTest")) {
+        _ = kit.setZeroMlxOverrideForTest(0);
+    }
+    if (@hasField(abi.Caps, "slot_state")) {
+        const has_qs = if (@hasDecl(kit, "has_quicksilver")) kit.has_quicksilver else true;
+        if (has_qs) {
+            const p_z = facts(&c);
+            try std.testing.expect(groupKvPoolEnabled());
+            try std.testing.expect(p_z.caps.owns_decode_state);
+            try std.testing.expect(p_z.caps.slot_state);
+            try std.testing.expectEqual(@as(u32, 0), p_z.cache.ssm_state.entries);
+        }
     }
 }

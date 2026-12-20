@@ -10754,6 +10754,7 @@ fn getDflashAttnPoolKernelsAndCfgs(
 }
 
 const DFLASH_RING_WRITE_INPLACE_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: kv_buf
     \\const int d = int(thread_position_in_threadgroup.x);
     \\const int kh = int(threadgroup_position_in_grid.y);
     \\const int m = int(threadgroup_position_in_grid.z);
