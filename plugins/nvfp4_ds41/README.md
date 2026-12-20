@@ -7,7 +7,7 @@ runs the tuned runner of mlx-serve pull request 1256 (its levers, NVFP4 and MXFP
 | Checkpoint | Revision | Routed experts | Engram tables | Measured as this plugin |
 |---|---|---|---|---|
 | `deepseek-ai/DeepSeek-V4.1-Flash-1214` (DeepSeek's own) | `1589ebaad349c28fa53ee02584ff0b48c1728522` | MXFP4 | fp8, 202.8 GB, read from the drive | yes, below |
-| `nvidia/DeepSeek-V4.1-Flash-1017-NVFP4` (ModelOpt) | | NVFP4, or the MXFP4 view | fp4 (e2m1) | CommunityServe #62 |
+| `nvidia/DeepSeek-V4.1-Flash-1017-NVFP4` (ModelOpt) | | NVFP4, or the MXFP4 view | fp4 (e2m1) | CommunityServe PR 62 |
 | `deepseek-ai/DeepSeek-V4.1-Flash-1017` (DeepSeek's own) | | MXFP4 | fp8 | no: 1214's format, so it converts and is claimed the same way; not served here |
 
 ## DeepSeek-V4.1-Flash-1214
@@ -98,10 +98,83 @@ them; a shell variable works the same.
   n-gram tables, the bf16 head.
 - Every switch, its class (EXACT, REORDER, TF32, DRAFT-ONLY, REQUANT, LOSSY), default and evidence:
   [src/ds41/LEVERS.md](src/ds41/LEVERS.md), rendered from `src/ds41/levers.zig` (a test holds the two together).
+
 - `MLX_SERVE_DIAG=dsv41-phase=<dir>` (diag, off by default): GPU time per forward phase, a synchronize at each, per
   prompt chunk, plain step, DSpark round and batch, as rows and per-request summaries in `<dir>`; the bare token logs
   each request's summary. `src/phase_prof.zig` (ported from mlx-serve's `diag-dsv41-phase` branch) says what each
   phase holds. It slows the server; with it off no call site runs.
+
+### Quicksilver Zero-MLX (`NVFP4_DS41_ZERO_MLX=1`)
+
+#### Build and runtime defaults
+
+Build with `-Dquicksilver=true` to link Quicksilver Metal 4 (`build.zig.zon` pins `quicksilver-ai/quicksilver` commit
+`3ed6e516dc8b7f76fd3b4bec83326b4524bce0cf`, tagged `pin/ds41-0.4.0`). Pass `-Dquicksilver=<local-dir>` to build
+offline against a local checkout. Start the server with `NVFP4_DS41_ZERO_MLX=1` to run compute, weight loading, and KV
+caches on Metal 4 with zero `libmlx` compute calls (`src/sdk_mlx_wrap.zig` converts tensors at the host plugin boundary
+only).
+
+When `NVFP4_DS41_ZERO_MLX=1` is active, `src/sdk_mlx_wrap.zig` sets `QUICKSILVER_MATH_ORDER=mlx` and
+`TNX_QUANT_FAST=1` if those variables are unset or empty. Explicit non-empty user values always win. Setting only
+`NVFP4_DS41_ZERO_MLX=1` runs the measured release setup.
+
+#### Lossy int8 defaults and `NVFP4_DS41_PRECISION=lossless`
+
+Unlike Stock MLX (`NVFP4_DS41_ZERO_MLX=0`), Zero-MLX enables six lossy int8 paths by default:
+
+1. `NVFP4_DS41_HINT8_HEAD` quantizes the dense BF16 LM head to `I8-H256-B256F` plus a `Q2-G64` rerank draft head and releases the BF16 head.
+2. `NVFP4_DS41_PF_WOA_HINT8` converts wide-layer grouped `wo_a` MXFP8 weights to `I8-H256-RF` on HINT8 trunk packs.
+3. `NVFP4_DS41_PF_ENGRAM_HINT8` converts Engram `wkv` MXFP8 weights to `I8-H256-RF` on HINT8 trunk packs.
+4. `NVFP4_DS41_FLASH_I8` (`1` default, `2` two-scale nope+rope) runs INT8 NAX Flash Attention on wide prompt spans.
+5. `NVFP4_DS41_PF_IDX_I8` runs the INT8 NAX indexer scorer on wide prompt spans.
+6. `NVFP4_DS41_PF_MOE_I8` (`3` default: gate+up and down) quantizes routed MXFP4 MoE prefill activations to symmetric 256-block INT8.
+
+Setting `NVFP4_DS41_PRECISION=lossless` explicitly or any non-zero `NVFP4_DS41_EXACT` (`1` or `solo`) disables all six
+lossy int8 defaults via `zeroMlxLossyDefaultsAllowed()` in `src/sdk_mlx_wrap.zig`. Under
+`NVFP4_DS41_PRECISION=lossless`, Zero-MLX keeps its six lossless batched-decode and DSpark accelerators on
+(`BATCH_ZERO_MLX`, `BATCH_ROPE`, `BATCH_COMP_IDX`, `BATCH_DSPARK_FUSED`, `DSPARK_ATTN`, `BATCH_MXFP8_NAX`) plus
+`ENGRAM_GPU_DECODE`.
+
+On a `HINT8-E4-N4` (`hint8_trunk`) pack, explicit `NVFP4_DS41_PRECISION=lossless` also follows the upstream
+`levers.zig` rule. It switches `PF_INT8=5` to `0` (native MXFP8) and enables `HEAD8=1` (8-bit affine LM head) unless
+you also pass `NVFP4_DS41_HEAD8=0`:
+
+```sh
+# Disable all six Zero-MLX lossy int8 paths (uses MXFP8 trunk and 8-bit HEAD8 on HINT8-E4-N4):
+NVFP4_DS41_ZERO_MLX=1 NVFP4_DS41_PRECISION=lossless mlx-serve --model <pack> --serve
+
+# Same, while keeping the pack's dense BF16 LM head:
+NVFP4_DS41_ZERO_MLX=1 NVFP4_DS41_PRECISION=lossless NVFP4_DS41_HEAD8=0 mlx-serve --model <pack> --serve
+```
+
+Individual switches can still be overridden with `0`, `1`, `2` (`NVFP4_DS41_FLASH_I8`), or `0..3`
+(`NVFP4_DS41_PF_MOE_I8`).
+
+#### High-concurrency behavior
+
+`forwardBatched` in `src/ds41/plugin.zig` validates all token IDs, duplicate slots, ablation settings, live slot state,
+and positions up front. It splits batches larger than 16 slots into chunks of at most 16 slots and concatenates the
+logits. `src/drafter.zig` tracks drafter entries by `(model, slot, gen)` and clears them on `released` and `unloaded`.
+In-place `_into` Metal kernels declare explicit `@qs_write_inputs` tags, and all three router kernels clamp
+out-of-range sentinel indices to `[0, E)`.
+
+#### Selection-text KLD (preliminary)
+
+Measured on M5 Ultra 512 GB against the `DeepSeek-V4.1-Flash-1214` FP8 reference (`ppl_base = 5.6466`) on selection
+text `sel-rp.txt` (sha256 `725d0a6e4ba957c7`, 35 full 8,192-token chunks = 286,685 positions) using the non-standard
+`yaqa-base` uint16 route (2026-12-19 runs):
+
+| Arm | Pack and active lossy int8 paths | Mean KLD | Same top-p | PPL ratio |
+|---|---|---|---|---|
+| Stock MLX `T-RF` | `1214-MX` with HINT8-RF trunk and native FP8 Engram tables (BF16 head, `wo_a`, flash, indexer) | `0.009535 ± 0.000070` | 96.06% | 1.0001 |
+| Zero-MLX `00_ctrl` | `HINT8-E4-N4` (HINT4XL Engram) + `HINT8_HEAD`, `PF_WOA_HINT8`, `PF_ENGRAM_HINT8`, `PF_MOE_I8=3` (flash and indexer BF16) | `0.012261 ± 0.000094` | 95.39% | 1.0011 |
+| Zero-MLX `04_both1` | `HINT8-E4-N4` (HINT4XL Engram) + all six Zero-MLX int8 defaults (`FLASH_I8=1`, `PF_IDX_I8=1`) | `0.012714 ± 0.000084` | 95.30% | 1.0002 |
+| Zero-MLX `05_both2` | Same as `04_both1` with `NVFP4_DS41_FLASH_I8=2` | `0.012558 ± 0.000093` | 95.37% | 1.0004 |
+
+`T-RF` ran on `1214-MX` with native FP8 Engram tables, while the Zero-MLX rows ran on `HINT8-E4-N4` with HINT4XL
+Engram tables. Therefore, the jump from `0.009535` to `0.012261` includes both HINT4XL Engram tables and the four
+Zero-MLX int8 paths. A separate evaluation run is measuring official held-out `optq-wikitext2` KLD for `0.4.0` with
+only `NVFP4_DS41_ZERO_MLX=1` set and with `NVFP4_DS41_PRECISION=lossless`.
 
 ## What differs from the in-tree runner of PR 1256
 
@@ -145,10 +218,12 @@ From the repository root, on the kit the repository pins (`MLX_SERVE_REF`; `kit_
 
 From `plugins/nvfp4_ds41`:
 
-    ../../.zig-toolchain/zig build mlx-free-test                              # the claim, the lever table, the converter
-    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir holding libmlxc.dylib> # every copied test, on Metal
-    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir> -Dgpu-filter=<text>    # the tests whose names hold it
-    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir> -Dslow-tests           # the wide tests at 384 experts
+    ../../.zig-toolchain/zig build mlx-free-test                                     # the claim, the lever table, the converter
+    ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true         # ReleaseFast with pinned quicksilver@3ed6e516
+    ../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true                  # MLX-free tests with pinned quicksilver@3ed6e516
+    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir holding libmlxc.dylib>    # every copied test, on Metal
+    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir> -Dgpu-filter=<text>      # the tests whose names hold it
+    ../../.zig-toolchain/zig build gpu-test -Dmlx-lib=<dir> -Dslow-tests             # the wide tests at 384 experts
 
 Not copied (they need mlx-serve's engine harness): `proof_test.zig`, `streamed_test.zig`, `ablation_test.zig` and
 their tapes, and the engine's served DSpark tests. The pass-plan tests run against `src/passes.zig` (gpu-test: the
@@ -188,5 +263,34 @@ Peak GB is the server process's peak footprint; the box's physical memory in use
 sampled decoding (the card settings), two or more concurrent requests, `NVFP4_DS41_PRECISION=lossy`, contexts past
 32K, and DeepSeek's own 1017 release.
 
-**NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4** (MXFP4 view): measured as this plugin in CommunityServe #62 on the same
-M5 Ultra, the same cell: prefill 4,570 tok/s, decode 102.2 tok/s, greedy (#62's body has every run).
+**NVIDIA's DeepSeek-V4.1-Flash-1017-NVFP4** (MXFP4 view): measured as this plugin in CommunityServe PR 62 on the same
+M5 Ultra, the same cell: prefill 4,570 tok/s, decode 102.2 tok/s, greedy (PR 62 lists every run).
+
+### High-concurrency verification (0.4.0)
+
+Measured on 2026-12-20 on an M5 Ultra 512 GB Mac Studio with `DeepSeek-V4.1-Flash-1214-HINT8-E4-N4`, `--ctx-size 32768
+--max-concurrent 64`, `nvfp4_ds41 0.4.0` built with `-Dquicksilver=true` (pinned `quicksilver@3ed6e516`, dylib sha256
+`aba639e5...`). The Zero-MLX run set only `NVFP4_DS41_ZERO_MLX=1` with all other plugin and runtime variables unset.
+
+Concurrent throughput (batched workloads):
+
+| Mode | Workload | Completed | Errors | Aggregate tok/s | Peak footprint |
+|---|---|---|---|---|---|
+| `NVFP4_DS41_ZERO_MLX=1` only | `B=24` greedy | 24/24 | 0 | 181.9 | 413.0 GB |
+| `NVFP4_DS41_ZERO_MLX=1` only | `B=32` greedy | 32/32 | 0 | 196.8 | 414.0 GB |
+| `NVFP4_DS41_ZERO_MLX=1` only | `B=32` card | 32/32 | 0 | 185.7 | 414.0 GB |
+| `NVFP4_DS41_ZERO_MLX=1` only | `chaos32` (8 client aborts) | 24/32 (8 aborts) | 0 | 96.5 | 415.0 GB |
+| `NVFP4_DS41_ZERO_MLX=1` only | 32-Bee 4-turn room (prefix cache on) | 122/128 (6 aborts) | 0 | 153.5 | 417.0 GB |
+| `NVFP4_DS41_ZERO_MLX=0` (commit `4e9c2769`) | `B=24` greedy | 24/24 | 0 | 120.3 | 409.0 GB |
+| `NVFP4_DS41_ZERO_MLX=0` (commit `4e9c2769`) | `B=32` card | 32/32 | 0 | 124.1 | 409.0 GB |
+
+Single-request smoke and determinism checks (`p01`, 17,639 prompt tokens):
+
+| Mode | Check | Completed | Errors | Wall time (s) | Output sha256 prefix |
+|---|---|---|---|---|---|
+| `NVFP4_DS41_ZERO_MLX=1` only | `p01` cold / cached repeat (128 tok out) | 2/2 | 0 | 9.05 / 1.17 | `ecd80009a34c` (identical) |
+| `NVFP4_DS41_ZERO_MLX=1 NVFP4_DS41_PRECISION=lossless` | `p01` smoke (64 tok out, all 6 int8 paths off) | 1/1 | 0 | 12.43 | `cf96c1962245` |
+
+After the 32-Bee swarm, two back-to-back greedy decode runs on `NVFP4_DS41_ZERO_MLX=1` repeated bit for bit
+(`abc5afd759e9`). Run 1 and run 2 decoded at 96.0 and 90.1 tok/s with zero error or warning lines in the server logs.
+The `NVFP4_DS41_PRECISION=lossless` smoke log confirmed that none of the six lossy int8 defaults engaged.

@@ -66,15 +66,7 @@ pub fn i8On() bool {
         const s = std.mem.trim(u8, std.mem.span(p), " \t");
         if (s.len > 0) return std.mem.eql(u8, s, "1");
     }
-    const exact = if (std.c.getenv("NVFP4_DS41_EXACT")) |p| blk: {
-        const t = std.mem.trim(u8, std.mem.span(p), " \t");
-        break :blk t.len > 0 and !std.mem.eql(u8, t, "0");
-    } else false;
-    const explicit_lossless = if (std.c.getenv("NVFP4_DS41_PRECISION")) |p|
-        std.mem.eql(u8, std.mem.trim(u8, std.mem.span(p), " \t"), "lossless")
-    else
-        false;
-    return @import("mlx_serve").zeroMlxEnabled() and !exact and !explicit_lossless;
+    return @import("mlx_serve").zeroMlxLossyDefaultsAllowed();
 }
 
 pub fn kernel() !mlx.mlx_fast_metal_kernel {
