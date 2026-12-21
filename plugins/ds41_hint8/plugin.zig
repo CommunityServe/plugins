@@ -66,6 +66,7 @@ pub const table = blk: {
     t.cache = &cache;
     t.spec = &spec;
     t.passes = &passes.hooks;
+    t.ready = &ready;
     break :blk t;
 };
 
@@ -113,6 +114,15 @@ fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
 fn unload(mp: *anyopaque) callconv(.c) void {
     drafter.unloaded(mp);
     runner.table.unload(mp);
+}
+
+/// Unconditional load-ready boundary (`plugin_driver.ready`, called right before `Model ready`
+/// regardless of `--warmup-full` or `MLX_SERVE_DSV4_DSPARK`): arm `keep_wide` if not yet armed
+/// and commit every tracked GPU weight and reserve buffer into `MTLResidencySet`.
+fn ready(mp: *anyopaque) callconv(.c) void {
+    _ = mp;
+    passes.armOnce();
+    _ = kit.mlx.applyWiredPolicy();
 }
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {

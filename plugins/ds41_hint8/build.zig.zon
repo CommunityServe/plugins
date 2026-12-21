@@ -13,12 +13,13 @@
             .hash = "turbonax-0.1.0-1X9VxNVbiACevfXJQ6R5i9FqbifzHVMs46UnkSGt8F-C",
             .lazy = true,
         },
-        // Quicksilver (quicksilver-ai/quicksilver) 3ed6e516 (feat/ds41-zero-mlx): Metal 4 runtime with
-        // DeepSeek-V4.1 MXFP4/MXFP8 NAX kernels, zero-copy mmap weight views, wide reserve, and write-input
-        // hazard guards. Build with -Dquicksilver=true (or -Dquicksilver=<local-dir> for offline builds).
+        // Quicksilver (quicksilver-ai/quicksilver) 96f42a09 (tag pin/ds41-0.4.1): Metal 4 runtime with
+        // DeepSeek-V4.1 MXFP4/MXFP8 NAX kernels, zero-copy mmap weight views, wide reserve, write-input
+        // hazard guards, and unconditional creation-time weight residency. Build with -Dquicksilver=true
+        // (or -Dquicksilver=<local-dir> for offline builds).
         .quicksilver = .{
-            .url = "https://github.com/quicksilver-ai/quicksilver/archive/3ed6e516dc8b7f76fd3b4bec83326b4524bce0cf.tar.gz",
-            .hash = "quicksilver-0.1.0-v3PSM2YzTQDFHAFhyzemHPSK1SbFqnqSNsOJ8HQ0BwTU",
+            .url = "https://github.com/quicksilver-ai/quicksilver/archive/96f42a0995071d71a93f99bb50964bd04300349f.tar.gz",
+            .hash = "quicksilver-0.1.0-v3PSM8FITQAlPja586uCdTs7yJ8NgNILskGJ57pVCkQd",
             .lazy = true,
         },
     },
