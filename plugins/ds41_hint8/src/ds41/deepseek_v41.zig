@@ -3137,6 +3137,10 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try pfint8.trunkLoad(gpa, m, opts.pack_dir);
     try loadEngramHint8(gpa, m);
     try loadWoaHint8(gpa, m);
+    // Unconditional load-end residency commit: every buffer loaded after evalWeights()
+    // (113.7 GB held Engram tables, engram_ids.map, stored HINT8 trunk, wkv_h8, woa_h8)
+    // is wired & committed before load returns, independent of DSpark or any warm-up pass.
+    try wireLoaded(m);
     return m;
 }
 

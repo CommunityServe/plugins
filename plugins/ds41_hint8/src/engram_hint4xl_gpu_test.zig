@@ -427,3 +427,77 @@ test "dsv41 engram hint4xl gpu: a held HINT4XL table wraps as one GPU buffer bou
     try testing.expectEqual(@as(usize, 0), plant_same);
     try testing.expectEqual(@as(usize, 0), dr);
 }
+
+test "dsv41 unconditional residency (spec-off / no warmup): wrapHeld Engram + >=64 KiB owned weights are wired at applyWiredPolicy with zero GPU dispatch" {
+    if (!gpuOk()) return error.SkipZigTest;
+    const before = mlx.wiredResidency() orelse return error.SkipZigTest;
+    if (before.limit == 0) return error.SkipZigTest;
+
+    const gpa = testing.allocator;
+    const page = std.heap.pageSize();
+    const mib: usize = 1024 * 1024;
+    const nil_arr: A = .{ .ctx = null };
+
+    // 1. Held HINT4XL Engram table wrapped via fuse.wrapHeld (exact path of 113.7 GB Engram tables).
+    const n_rows: usize = 512;
+    const base: usize = 4096;
+    const pad = std.mem.alignForward(usize, base + n_rows * RB, page);
+    const mem = try std.posix.mmap(null, pad, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    @memset(mem, 0x33);
+
+    const tbl: engram.Table = .{
+        .fd = -1,
+        .rows = n_rows,
+        .head_dim = W,
+        .mode = .gguf,
+        .bits = 4,
+        .group_size = 16,
+        .w_off = base,
+        .w_stride = RB,
+        .wlen = RB,
+        .s_off = 0,
+        .s_stride = 0,
+        .slen = 0,
+        .hint4xl = true,
+    };
+    var e: dsv41.EngramLayer = .{
+        .layer = 1,
+        .wkv = .{ .w = nil_arr, .s = nil_arr, .b = nil_arr, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } },
+        .qk = nil_arr,
+        .table = tbl,
+    };
+    e.table.held[0] = mem;
+    defer e.table.held[0] = &.{};
+    try testing.expect(fuse.wrapHeld(&e));
+    defer fuse.unwrap(&e);
+
+    // 2. Host-copied >=64 KiB weight (.owned_buf, exact path of stored HINT8 trunk & engram_ids.map).
+    const owned_len = 2 * mib;
+    const owned_host = try gpa.alloc(u8, owned_len);
+    defer gpa.free(owned_host);
+    @memset(owned_host, 0x77);
+    const owned_arr = mlx.mlx_array_new_data(owned_host.ptr, &[_]c_int{@intCast(owned_len)}, 1, .uint8);
+    try testing.expect(owned_arr.ctx != null);
+    defer _ = mlx.mlx_array_free(owned_arr);
+
+    // 3. Apply wired policy + trivial 1+1 eval (exact `wireLoaded` sequence) with ZERO model
+    //    forward and ZERO DSpark warm-up: both the wrapped Engram buffer and the >=64 KiB owned
+    //    weight MUST be tracked and wired.
+    const r = mlx.applyWiredPolicy();
+    const one = mlx.mlx_array_new_float(1.0);
+    defer free(one);
+    var sum = mlx.mlx_array_new();
+    defer free(sum);
+    try mlx.check(mlx.mlx_add(&sum, one, one, mlx.gpuStream()));
+    try mlx.check(mlx.mlx_array_eval(sum));
+    const after = mlx.wiredResidency() orelse r.residency orelse return error.TestUnexpectedResult;
+    const expected_delta = pad + owned_len;
+    std.debug.print("[residency-test] before=({d}/{d}) after=({d}/{d}) expected_delta={d} (pad={d} owned={d})\n", .{
+        before.wired, before.tracked, after.wired, after.tracked, expected_delta, pad, owned_len,
+    });
+    try testing.expect(after.tracked >= before.tracked + expected_delta);
+    try testing.expect(after.wired >= before.wired + expected_delta);
+    try testing.expectEqual(after.tracked, after.wired);
+}
+

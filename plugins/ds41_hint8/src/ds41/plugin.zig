@@ -413,6 +413,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
     // keep_wide.zig: the reserve's buffers a row, made at the engine's pin of the pass width.
     keep_wide.prepare(&m.cfg);
+    if (m.tower != null) _ = mlx.applyWiredPolicy();
     return m;
 }
 

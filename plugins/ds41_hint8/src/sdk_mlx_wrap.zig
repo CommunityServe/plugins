@@ -1865,10 +1865,6 @@ pub const blocks = struct {
                 const sh = [_]c_int{@intCast(N)};
                 const table = mlx.mlx_array_new_data(@ptrCast(buf.ptr), &sh, 1, dt);
                 if (table.ctx == null) return error.OutOfMemory;
-                if (comptime has_quicksilver) {
-                    qs.mlx.makeArrayResident(.{ .ctx = table.ctx });
-                    qs.mlx.commitResidency();
-                }
                 qs_sig_tables[slot] = table;
                 return table;
             }
@@ -4265,9 +4261,10 @@ pub const mlx = struct {
             if (zeroMlxEnabled()) {
                 const ctx = qs.mlx.getContext() catch return null;
                 const wired: usize = @intCast(ctx.residentBytes());
+                const tracked: usize = @intCast(ctx.trackedBytes());
                 const limit: usize = @intCast(ctx.wiredLimitBytes());
                 return .{
-                    .tracked = wired,
+                    .tracked = tracked,
                     .wired = wired,
                     .limit = limit,
                     .refresh_ms = null,
@@ -4281,14 +4278,14 @@ pub const mlx = struct {
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) {
                 const env_val: ?[]const u8 = if (std.c.getenv("MLX_SERVE_WIRED")) |p| std.mem.span(p) else null;
-                const mode = base.WiredMode.fromEnv(env_val);
+                // Unconditional residency under Zero-MLX: never allow MLX_SERVE_WIRED=off to tear down
+                // weight residency; clamp .off to .max so weights always stay wired before Model ready.
+                const raw_mode = base.WiredMode.fromEnv(env_val);
+                const mode: base.WiredMode = if (raw_mode == .off) .max else raw_mode;
                 var r: base.WiredPolicyResult = blk: {
                     if (noGpuBackend()) break :blk .{ .mode = mode, .target = null };
                     switch (mode) {
-                        .off => {
-                            _ = setWiredLimitNative(0);
-                            break :blk .{ .mode = mode, .target = 0 };
-                        },
+                        .off => unreachable,
                         .max => {
                             const active = activeMemoryNative();
                             const target = wiredLimitCapNative(active) orelse break :blk .{ .mode = mode, .target = null };
@@ -4301,12 +4298,14 @@ pub const mlx = struct {
                             const cap = wiredLimitCapNative(active) orelse break :blk .{ .mode = mode, .target = null };
                             const target = base.wiredFitTarget(active, WIRED_SLACK_BYTES, cap) orelse
                                 break :blk .{ .mode = mode, .target = null };
-                            _ = setWiredLimitNative(0);
+                            // Resize directly (no destructive zero-evict pass); qs_queue_set_wired_limit
+                            // promotes any QS_NO_SET entries and commits all dirty residency sets.
                             _ = setWiredLimitNative(target);
                             break :blk .{ .mode = mode, .target = target };
                         },
                     }
                 };
+                qs.mlx.commitResidency();
                 if (r.target != null) r.residency = wiredResidency();
                 _ = base.logWired(r);
                 return r;
