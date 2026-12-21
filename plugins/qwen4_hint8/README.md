@@ -132,7 +132,7 @@ Build and test on a Mac with the pinned toolchain. `scripts/setup.sh` fetches th
 scripts/build.sh qwen4_hint8      # mlx-free-test, then a ReleaseFast dylib
 ```
 
-`build.zig.zon` pins both TurboNAX and Quicksilver by URL and hash. Unlike `nvfp4_ds41`, `qwen4_hint8` imports
+`build.zig.zon` pins both TurboNAX and Quicksilver by URL and hash. Unlike `ds41_hint8`, `qwen4_hint8` imports
 Quicksilver as a Zig package dependency. For offline builds against a local Quicksilver checkout, pass
 `--fork=<cwd-relative path>` together with `-Dquicksilver=true` (do not pass a directory path to `-Dquicksilver`):
 
