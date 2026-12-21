@@ -1475,6 +1475,15 @@ pub fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv
     return .ok;
 }
 
+fn verdictFromError(sv: *const Served, comptime op: []const u8, err: anyerror) abi.Verdict {
+    if (sv.zero_mlx) {
+        var ebuf: [512]u8 = undefined;
+        const msg = mlx.takeError(&ebuf) orelse "none";
+        log.err("[qwen4_hint8][zero-mlx] {s} failed: {s} (qs_err={s})\n", .{ op, @errorName(err), msg });
+    }
+    return abi.Verdict.named(.failed, @errorName(err));
+}
+
 pub fn draftGroupWidth(mp: *anyopaque) callconv(.c) u32 {
     const sv = servedOf(mp);
     if (sv.loaded.dflash2 == null) return 1;
@@ -1540,7 +1549,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
         if (sv.zero_mlx) {
             for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
         }
-        return abi.Verdict.named(.failed, @errorName(e));
+        return verdictFromError(sv, "draftStepGroup", e);
     };
     if (sv.zero_mlx) {
         if (!v.isOk()) {
@@ -1553,7 +1562,7 @@ pub fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.For
             exportForwardOut(&outs[k], fs_eff[k].capture_layers.len) catch |e| {
                 for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], fs_eff[done_k].capture_layers.len);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
-                return abi.Verdict.named(.failed, @errorName(e));
+                return verdictFromError(sv, "draftStepGroup.export", e);
             };
         }
     }
@@ -1625,7 +1634,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
         if (sv.zero_mlx) {
             for (0..nu) |k| freeInternalForwardOut(&outs[k], fs_eff[k].capture_layers.len);
         }
-        return abi.Verdict.named(.failed, @errorName(e));
+        return verdictFromError(sv, "draftVerifyGroup", e);
     };
     if (sv.zero_mlx) {
         for (0..nu) |k| {
@@ -1633,7 +1642,7 @@ pub fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.F
                 sv.open_verify_slot = null;
                 for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], fs_eff[done_k].capture_layers.len);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], fs_eff[rem].capture_layers.len);
-                return abi.Verdict.named(.failed, @errorName(e));
+                return verdictFromError(sv, "draftVerifyGroup.export", e);
             };
         }
     }
@@ -1666,7 +1675,7 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
         if (sv.zero_mlx) {
             for (0..nu) |k| freeInternalForwardOut(&outs[k], 0);
         }
-        return abi.Verdict.named(.failed, @errorName(e));
+        return verdictFromError(sv, "draftFinishGroup", e);
     };
     if (sv.zero_mlx) {
         for (0..nu) |k| {
@@ -1674,7 +1683,7 @@ pub fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const 
             exportForwardOut(&outs[k], 0) catch |e| {
                 for (0..k) |done_k| freeExportedForwardOut(&outs[done_k], 0);
                 for (k + 1..nu) |rem| freeInternalForwardOut(&outs[rem], 0);
-                return abi.Verdict.named(.failed, @errorName(e));
+                return verdictFromError(sv, "draftFinishGroup.export", e);
             };
         }
     }

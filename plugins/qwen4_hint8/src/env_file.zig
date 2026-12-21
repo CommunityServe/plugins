@@ -223,6 +223,7 @@ pub fn loadDefaults() void {
 /// `MLX_SERVE_QWEN4_PROFILE=hint4l_fast` (`fast`) profile layered over `qwen4_hint4l.env`.
 pub fn loadDefaultsForPack(is_hint4l: bool) void {
     if (g_loaded.swap(true, .acq_rel)) return;
+    defer if (@hasDecl(kit, "resetZeroMlxCache")) kit.resetZeroMlxCache();
 
     const content_buf = std.heap.c_allocator.alloc(u8, 262144) catch return;
     defer std.heap.c_allocator.free(content_buf);

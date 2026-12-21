@@ -294,6 +294,18 @@ pub fn zeroMlxEnabled() bool {
     return on;
 }
 
+/// Clears the cached Zero-MLX flag so one-shot `env_file.loadDefaultsForPack` overrides
+/// (e.g. `MLX_SERVE_QWEN4_PROFILE=hint4l_fast`) take effect even if `config.parse(..., stub=true)`
+/// probed `zeroMlxEnabled()` earlier during model discovery.
+pub fn resetZeroMlxCache() void {
+    g_zero_mlx_flag.store(0, .monotonic);
+}
+
+/// Test-only override for `g_zero_mlx_flag` (`0`=unset, `1`=off, `2`=on); returns previous raw state.
+pub fn setZeroMlxOverrideForTest(val: u8) u8 {
+    return g_zero_mlx_flag.swap(val, .monotonic);
+}
+
 /// Kit `mlx_c` C-ABI helpers not wrapped by `mlx_serve_raw.mlx` (used ONLY when `!zeroMlxEnabled()`
 /// or inside `importEdgeArray` at the host ABI boundary).
 const raw_extern = struct {
@@ -954,6 +966,41 @@ pub const mlx = struct {
 
     // ── Custom Metal Kernel Seam ─────────────────────────────────────────────
 
+    var g_qs_kern_names_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
+    var g_qs_kern_names: std.AutoHashMapUnmanaged(usize, []u8) = .{};
+
+    fn recordQsKernelName(ctx: ?*anyopaque, name: [*:0]const u8) void {
+        const key = @intFromPtr(ctx orelse return);
+        const dup = std.heap.c_allocator.dupe(u8, std.mem.span(name)) catch return;
+        _ = std.c.pthread_mutex_lock(&g_qs_kern_names_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_qs_kern_names_mu);
+        const prev = g_qs_kern_names.fetchPut(std.heap.c_allocator, key, dup) catch {
+            std.heap.c_allocator.free(dup);
+            if (g_qs_kern_names.fetchRemove(key)) |stale| std.heap.c_allocator.free(stale.value);
+            return;
+        };
+        if (prev) |old| std.heap.c_allocator.free(old.value);
+    }
+
+    fn forgetQsKernelName(ctx: ?*anyopaque) void {
+        const key = @intFromPtr(ctx orelse return);
+        _ = std.c.pthread_mutex_lock(&g_qs_kern_names_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_qs_kern_names_mu);
+        if (g_qs_kern_names.fetchRemove(key)) |old| {
+            std.heap.c_allocator.free(old.value);
+        }
+    }
+
+    fn lookupQsKernelName(ctx: ?*anyopaque, buf: []u8) []const u8 {
+        const key = @intFromPtr(ctx orelse return "<null>");
+        _ = std.c.pthread_mutex_lock(&g_qs_kern_names_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_qs_kern_names_mu);
+        const s = g_qs_kern_names.get(key) orelse return "<unknown>";
+        const n = @min(s.len, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        return buf[0..n];
+    }
+
     pub fn mlx_fast_metal_kernel_new(
         name: [*:0]const u8,
         input_names: base.mlx_vector_string,
@@ -965,7 +1012,7 @@ pub const mlx = struct {
     ) base.mlx_fast_metal_kernel {
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) {
-                return fromQsKern(qs.mlx.mlx_fast_metal_kernel_new(
+                const k = fromQsKern(qs.mlx.mlx_fast_metal_kernel_new(
                     name,
                     toQsVecStr(input_names),
                     toQsVecStr(output_names),
@@ -974,6 +1021,8 @@ pub const mlx = struct {
                     ensure_row_contiguous,
                     atomic_outputs,
                 ));
+                recordQsKernelName(k.ctx, name);
+                return k;
             }
         }
         const k = metal_launch.mlx_fast_metal_kernel_new(
@@ -991,7 +1040,10 @@ pub const mlx = struct {
 
     pub fn mlx_fast_metal_kernel_free(k: base.mlx_fast_metal_kernel) c_int {
         if (comptime has_quicksilver) {
-            if (zeroMlxEnabled()) return qs.mlx.mlx_fast_metal_kernel_free(toQsKern(k));
+            if (zeroMlxEnabled()) {
+                forgetQsKernelName(k.ctx);
+                return qs.mlx.mlx_fast_metal_kernel_free(toQsKern(k));
+            }
         }
         qs_b.recordKernelFree(k);
         return metal_launch.mlx_fast_metal_kernel_free(k);
@@ -1006,13 +1058,19 @@ pub const mlx = struct {
     ) c_int {
         if (comptime has_quicksilver) {
             if (zeroMlxEnabled()) {
-                return qs.mlx.mlx_fast_metal_kernel_apply(
+                const rc = qs.mlx.mlx_fast_metal_kernel_apply(
                     toQsVecPtr(res),
                     toQsKern(kernel),
                     toQsVec(inputs),
                     toQsCfg(cfg),
                     toQsStream(stream),
                 );
+                if (rc != 0) {
+                    var nbuf: [128]u8 = undefined;
+                    const kname = lookupQsKernelName(kernel.ctx, &nbuf);
+                    raw.log.err("[qwen4_hint8][zero-mlx] mlx_fast_metal_kernel_apply failed: rc={d} kernel={s}\n", .{ rc, kname });
+                }
+                return rc;
             }
         }
         if (qs_b.hookFastMetalKernelApply(res, kernel, inputs, cfg)) |rc| return rc;

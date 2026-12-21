@@ -1,7 +1,7 @@
 //! Batched GPU zero-copy PLE n-gram table gather (`MLX_SERVE_QWEN4_PLE_GPU_GATHER=1`, `B >= 2`).
 //!
 //! Wraps `ple_table.EmbeddedBf16Table.held` (already 16 KB page-aligned via `mmap`) once as a zero-copy
-//! Metal `uint8 [pages, 4096]` buffer and dispatches ONE Metal kernel per round to compute the exact
+//! Metal `uint64 [pages, 512]` buffer and dispatches ONE Metal kernel per round to compute the exact
 //! integer n-gram hash + row lookup + BF16 RNE decode (`bf16`, `hint4l_g16_b128f`, `hint4xl_g16m8_b128f`)
 //! across all `[B, W]` tree/linear tokens, bit-for-bit identical (0 ULP) to `ple.gatherEmbeddingTree`.
 
@@ -63,6 +63,8 @@ pub fn setPleGpuSoloOverrideForTest(val: u8) u8 {
 }
 
 const WRAP_ROW_BYTES: usize = 4096;
+const WRAP_ELEM_BYTES: usize = @sizeOf(u64);
+const WRAP_ROW_ELEMS: usize = WRAP_ROW_BYTES / WRAP_ELEM_BYTES;
 const MAX_WRAP_SLOTS: usize = 8;
 
 const WrapToken = struct {
@@ -145,8 +147,15 @@ fn getOrWrapResidentTable(table: *const ple_table.EmbeddedBf16Table) !?Array {
 
     const page = std.heap.pageSize();
     const max_buf: usize = mlx.maxBufferLength();
-    const aligned_ok = page > 0 and (ptr_key % page) == 0 and (len_key % WRAP_ROW_BYTES) == 0;
-    const size_ok = (len_key / WRAP_ROW_BYTES) <= std.math.maxInt(c_int) and (max_buf == 0 or len_key <= max_buf);
+    const aligned_ok = page > 0 and (ptr_key % page) == 0 and len_key >= WRAP_ROW_BYTES and (len_key % WRAP_ROW_BYTES) == 0;
+    // Wrap as `uint64 [pages, 512]` (8 B/elem) so large resident PLE tables (e.g. 11.33 GiB HINT4XL,
+    // 22+ GiB BF16) stay well below Quicksilver's `op_contract.index_limit` (`maxInt(u32)` elements,
+    // i.e. 32 GiB at 8 B/elem vs 4 GiB at `uint8`). Also guarantees `>= 512` elements so `table` is
+    // always bound in `device` address space (`>= MAX_CONSTANT_ARRAY_SIZE`).
+    const n_elems_u64 = len_key / WRAP_ELEM_BYTES;
+    const size_ok = (len_key / WRAP_ROW_BYTES) <= std.math.maxInt(c_int) and
+        n_elems_u64 <= std.math.maxInt(u32) and
+        (max_buf == 0 or len_key <= max_buf);
     if (!aligned_ok or !size_ok) {
         if (!g_wrap_declined_logged.swap(true, .monotonic)) {
             log.warn(
@@ -160,12 +169,12 @@ fn getOrWrapResidentTable(table: *const ple_table.EmbeddedBf16Table) !?Array {
 
     const tok = try std.heap.page_allocator.create(WrapToken);
     tok.* = .{};
-    const shape = [_]c_int{ @intCast(len_key / WRAP_ROW_BYTES), @intCast(WRAP_ROW_BYTES) };
+    const shape = [_]c_int{ @intCast(len_key / WRAP_ROW_BYTES), @intCast(WRAP_ROW_ELEMS) };
     const arr = mlx.mlx_array_new_data_managed_payload(
         @ptrCast(table.held.ptr),
         &shape,
         2,
-        .uint8,
+        .uint64,
         tok,
         onWrapRelease,
     );
@@ -298,6 +307,8 @@ const PLE_GPU_GATHER_HEADER: [:0]const u8 = tnx.hint4l.moe.LUT_HEADER ++ "\n" ++
 // Lane 0 computes the exact 64-bit hash + Euclidean modulo once per row and broadcasts to all 32 lanes.
 // All array accesses use direct subscripting / template helpers (zero `const device T*` casts on small arrays).
 const PLE_GPU_GATHER_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
+    \\const device uchar* tb = reinterpret_cast<const device uchar*>(table);
     \\const uint sg_global = thread_position_in_grid.x >> 5;
     \\const uint lane = thread_index_in_simdgroup;
     \\const ulong total_toks = ulong(params[0]);
@@ -341,7 +352,7 @@ const PLE_GPU_GATHER_SOURCE: [*:0]const u8 =
     \\
     \\if (fmt == 0l) {
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
-    \\    const ushort q16 = q4_ple_u16(table, row_off + ulong(i) * 2ul);
+    \\    const ushort q16 = q4_ple_u16(tb, row_off + ulong(i) * 2ul);
     \\    out[out_base + ulong(i)] = as_type<bfloat>(q16);
     \\  }
     \\} else {
@@ -349,10 +360,10 @@ const PLE_GPU_GATHER_SOURCE: [*:0]const u8 =
     \\  uint sel_word = 0u;
     \\  if (lane == 0u) {
     \\    if (fmt == 1l) {
-    \\      sel_word = q4_ple_u32(table, row_off + 64ul);
-    \\      sc_bits = q4_ple_u32(table, row_off + 68ul);
+    \\      sel_word = q4_ple_u32(tb, row_off + 64ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 68ul);
     \\    } else {
-    \\      sc_bits = q4_ple_u32(table, row_off + 72ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 72ul);
     \\    }
     \\  }
     \\  sc_bits = simd_broadcast(sc_bits, ushort(0));
@@ -360,14 +371,14 @@ const PLE_GPU_GATHER_SOURCE: [*:0]const u8 =
     \\  const float sc = as_type<float>(sc_bits);
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
     \\    const uint g = i >> 4;
-    \\    const uint cb = uint(table[row_off + ulong(i >> 1)]);
+    \\    const uint cb = uint(tb[row_off + ulong(i >> 1)]);
     \\    const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
     \\    int8_t lv_i8;
     \\    if (fmt == 1l) {
     \\      const uint lr = (sel_word >> (4u * g)) & 0xFu;
     \\      lv_i8 = HINT4_LUT_G16[(lr << 4) + code];
     \\    } else {
-    \\      const uint lr = uint(table[row_off + 64ul + ulong(g)]);
+    \\      const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
     \\      lv_i8 = HINT4_LUT_G16_M8[(lr << 4) + code];
     \\    }
     \\    const uint u = as_type<uint>(sc * float(lv_i8));
@@ -382,6 +393,8 @@ const PLE_GPU_GATHER_SOURCE: [*:0]const u8 =
 // from unevaluated device `ids_2d [B, W] int32` + host-uploaded `prev_hist [B, ngram_sz - 1] uint32`
 // (pre-filled with `eos` when `!prev_valid`). 0-ULP bit-for-bit identical to `PLE_GPU_GATHER_SOURCE`.
 const PLE_GPU_GATHER_DEVICE_IDS_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
+    \\const device uchar* tb = reinterpret_cast<const device uchar*>(table);
     \\const uint sg_global = thread_position_in_grid.x >> 5;
     \\const uint lane = thread_index_in_simdgroup;
     \\const ulong total_toks = ulong(params[0]);
@@ -433,7 +446,7 @@ const PLE_GPU_GATHER_DEVICE_IDS_SOURCE: [*:0]const u8 =
     \\
     \\if (fmt == 0l) {
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
-    \\    const ushort q16 = q4_ple_u16(table, row_off + ulong(i) * 2ul);
+    \\    const ushort q16 = q4_ple_u16(tb, row_off + ulong(i) * 2ul);
     \\    out[out_base + ulong(i)] = as_type<bfloat>(q16);
     \\  }
     \\} else {
@@ -441,10 +454,10 @@ const PLE_GPU_GATHER_DEVICE_IDS_SOURCE: [*:0]const u8 =
     \\  uint sel_word = 0u;
     \\  if (lane == 0u) {
     \\    if (fmt == 1l) {
-    \\      sel_word = q4_ple_u32(table, row_off + 64ul);
-    \\      sc_bits = q4_ple_u32(table, row_off + 68ul);
+    \\      sel_word = q4_ple_u32(tb, row_off + 64ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 68ul);
     \\    } else {
-    \\      sc_bits = q4_ple_u32(table, row_off + 72ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 72ul);
     \\    }
     \\  }
     \\  sc_bits = simd_broadcast(sc_bits, ushort(0));
@@ -452,14 +465,14 @@ const PLE_GPU_GATHER_DEVICE_IDS_SOURCE: [*:0]const u8 =
     \\  const float sc = as_type<float>(sc_bits);
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
     \\    const uint g = i >> 4;
-    \\    const uint cb = uint(table[row_off + ulong(i >> 1)]);
+    \\    const uint cb = uint(tb[row_off + ulong(i >> 1)]);
     \\    const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
     \\    int8_t lv_i8;
     \\    if (fmt == 1l) {
     \\      const uint lr = (sel_word >> (4u * g)) & 0xFu;
     \\      lv_i8 = HINT4_LUT_G16[(lr << 4) + code];
     \\    } else {
-    \\      const uint lr = uint(table[row_off + 64ul + ulong(g)]);
+    \\      const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
     \\      lv_i8 = HINT4_LUT_G16_M8[(lr << 4) + code];
     \\    }
     \\    const uint u = as_type<uint>(sc * float(lv_i8));
@@ -474,6 +487,8 @@ const PLE_GPU_GATHER_DEVICE_IDS_SOURCE: [*:0]const u8 =
 // Walks `parent[cur]` per lane mode (`0=LINEAR [-1,0,1,2]`, `1=FORK2 [-1,0,1,0]`, `2=FORK3 [-1,0,0,0]`)
 // before falling back to `prev_hist`. 0-ULP bit-for-bit identical to `PLE_GPU_GATHER_SOURCE`.
 const PLE_GPU_GATHER_DEVICE_IDS_FORK_SOURCE: [*:0]const u8 =
+    \\// @qs_write_inputs: none
+    \\const device uchar* tb = reinterpret_cast<const device uchar*>(table);
     \\const uint sg_global = thread_position_in_grid.x >> 5;
     \\const uint lane = thread_index_in_simdgroup;
     \\const ulong total_toks = ulong(params[0]);
@@ -539,7 +554,7 @@ const PLE_GPU_GATHER_DEVICE_IDS_FORK_SOURCE: [*:0]const u8 =
     \\
     \\if (fmt == 0l) {
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
-    \\    const ushort q16 = q4_ple_u16(table, row_off + ulong(i) * 2ul);
+    \\    const ushort q16 = q4_ple_u16(tb, row_off + ulong(i) * 2ul);
     \\    out[out_base + ulong(i)] = as_type<bfloat>(q16);
     \\  }
     \\} else {
@@ -547,10 +562,10 @@ const PLE_GPU_GATHER_DEVICE_IDS_FORK_SOURCE: [*:0]const u8 =
     \\  uint sel_word = 0u;
     \\  if (lane == 0u) {
     \\    if (fmt == 1l) {
-    \\      sel_word = q4_ple_u32(table, row_off + 64ul);
-    \\      sc_bits = q4_ple_u32(table, row_off + 68ul);
+    \\      sel_word = q4_ple_u32(tb, row_off + 64ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 68ul);
     \\    } else {
-    \\      sc_bits = q4_ple_u32(table, row_off + 72ul);
+    \\      sc_bits = q4_ple_u32(tb, row_off + 72ul);
     \\    }
     \\  }
     \\  sc_bits = simd_broadcast(sc_bits, ushort(0));
@@ -558,14 +573,14 @@ const PLE_GPU_GATHER_DEVICE_IDS_FORK_SOURCE: [*:0]const u8 =
     \\  const float sc = as_type<float>(sc_bits);
     \\  for (uint i = lane; i < uint(dim); i += 32u) {
     \\    const uint g = i >> 4;
-    \\    const uint cb = uint(table[row_off + ulong(i >> 1)]);
+    \\    const uint cb = uint(tb[row_off + ulong(i >> 1)]);
     \\    const uint code = ((i & 1u) == 0u) ? (cb & 0xFu) : (cb >> 4);
     \\    int8_t lv_i8;
     \\    if (fmt == 1l) {
     \\      const uint lr = (sel_word >> (4u * g)) & 0xFu;
     \\      lv_i8 = HINT4_LUT_G16[(lr << 4) + code];
     \\    } else {
-    \\      const uint lr = uint(table[row_off + 64ul + ulong(g)]);
+    \\      const uint lr = uint(tb[row_off + 64ul + ulong(g)]);
     \\      lv_i8 = HINT4_LUT_G16_M8[(lr << 4) + code];
     \\    }
     \\    const uint u = as_type<uint>(sc * float(lv_i8));
