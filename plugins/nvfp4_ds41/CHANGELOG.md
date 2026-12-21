@@ -439,6 +439,7 @@ row), the drafter's state (three rows), the write-input tags and the router.
 
 | For | Item | What it needs |
 |---|---|---|
+| Users | On 0.4.0 with Zero-MLX and `MLX_SERVE_DSV4_DSPARK=0`, the server reports ready with about 327 GB wired instead of 445 GB. Full GPU wiring happened only when DSpark's warm-up prompt touched the Engram tables and post-eval weights. With DSpark off, the first 16K prompt wired the remaining ~120 GB during prefill and dropped prefill from about 8,200 tok/s to 1,552–5,172 tok/s. | Register every weight buffer at creation in Quicksilver, wire all post-eval weights before ready regardless of spec settings, and pin the fixed Quicksilver commit. |
 | Users | The held-out KL divergence ran on unmerged host and plugin changes, so users cannot repeat it on released builds. The harness's standard check looks for a log line name that the plugin does not print. | The host and plugin changes merged, and a harness check that reads `[dsv41] settings`. |
 | Users | No run measured the speed or quality of `PRECISION=lossless` or `EXACT` on Zero-MLX. The #136 README has only a one-request smoke test of `PRECISION=lossless`. | A standard cell and a held-out KL divergence run of each. |
 | Users | No sweep or standard cell ran on 0.4.0. The release figures come from the #135 build, on a Quicksilver tree whose commit is not recorded. 0.4.0 pins 3ed6e516. | A standard cell and a sweep of 0.4.0 on the pinned commit. |
