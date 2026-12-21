@@ -12,22 +12,23 @@ The `nvfp4_ds41` plugin runs DeepSeek-V4.1-Flash inside mlx-serve. Version 0.1.0
 NVFP4 checkpoint. The next table lists the changes merged since then. One of them, #135, adds Zero-MLX, a runtime
 that runs the model without the MLX library. Zero-MLX is off by default and needs a build with `-Dquicksilver`.
 
-The release stack is the 1214 HINT8-E4-N4 pack on Zero-MLX, measured on the #135 build with its default int8 steps.
-No sweep, standard cell or quality run used 0.4.0 itself. The #135 build ran on a Quicksilver commit that is not
-recorded, and 0.4.0 pins 3ed6e516.
-For a 0.1.0 user, the standard cell is the closer comparison, because #62 measured 0.1.0 itself on the same prompts.
-There, the release stack prefilled 8,235 tok/s against 0.1.0's 4,570 tok/s. Its TTFT fell from 3.86 s to 2.15 s, and
-its peak memory rose from 427.1 GB to 443.8 GB. Decode was level, at 100.9 against 102.2 tok/s, on different text.
+The release stack is the 1214 HINT8-E4-N4 pack on Zero-MLX, measured on the #135 build with its default int8 steps. No
+sweep or standard cell used 0.4.0 itself. The #135 build ran on a Quicksilver commit that is not recorded, and 0.4.0
+pins 3ed6e516. For a 0.1.0 user, the standard cell is the closer comparison, because #62 measured 0.1.0 itself on the
+same prompts. There, the release stack prefilled 8,235 tok/s against 0.1.0's 4,570 tok/s. Its TTFT fell from 3.86 s to
+2.15 s, and its peak memory rose from 427.1 GB to 443.8 GB. Decode was level, at 100.9 against 102.2 tok/s, on different
+text.
 
 The release sweep compares against a 1017 control on in-tree mlx-serve. Its 16K prefill reads 21.8% higher than 0.1.0's
 standard cell, on a different prompt, so the sweep's gains are smaller. Prefill was 46.2% faster at 16K prompt tokens
 and 53.1% faster at 1M, but 12.4% slower at 1K. Decode was 7.4% higher at 16K, but on different text, so this does not
 show a decode speed-up. All these gains mix a new model, a new weight format and a new runtime.
 
-The HINT8-E4-N4 pack is lossy on either path, because its trunk and Engram tables are quantized. Zero-MLX adds six
-int8 steps by default. In 0.4.0, `NVFP4_DS41_PRECISION=lossless` turns those six off, but its output is still not
-lossless. The bug fixes section lists 12 fixes to code from earlier releases, 6 of them in 0.4.0. The main open item is
-quality: no held-out KL divergence exists for any 1214 setup.
+The HINT8-E4-N4 pack is lossy on either path, because its trunk and Engram tables are quantized. Zero-MLX adds six int8
+steps by default. In 0.4.0, `NVFP4_DS41_PRECISION=lossless` turns those six off, but its output is still not lossless.
+The bug fixes section lists 12 fixes to code from earlier releases, 6 of them in 0.4.0. On held-out text, the Zero-MLX
+defaults measured a mean KL divergence of 0.019082 against the native layout, and the stock MLX path 0.017491. Both
+ran on builds with unmerged changes.
 
 This list says who should upgrade, and to what.
 
@@ -135,10 +136,37 @@ The README does not give the prompt or output lengths, so these totals do not co
 
 ## Quality
 
-No quality test in the sources ran on both 1017 and 1214. The HINT8-E4-N4 pack is lossy against the 1214 checkpoint.
-All KL divergence figures below use selection text, so none is a held-out result. #129's method and build differ from
-the README's, so #129's row is not like-for-like with the others. Both report a reference perplexity of 5.6466, so they
-probably use the same native-layout reference.
+The maintainers measured held-out KL divergence on 2026-12-20, on an M5 Ultra with 512 GiB. The text is the OPTQ
+Wikitext-2 test text, which no calibration or selection used: 35 windows of 8,192 tokens, 286,685 positions, over the
+full vocabulary. The reference is the native layout on the stock MLX path with `NVFP4_DS41_HEAD8=0`, at a perplexity
+of 2.66415. Both rows ran the HINT8-E4-N4 pack on one build.
+
+| Path | Mean KL divergence (95% interval) | Same top-1 | Perplexity ratio | Max KL divergence | 99th percentile |
+|---|---|---|---|---|---|
+| Zero-MLX defaults: only `NVFP4_DS41_ZERO_MLX=1`, all six int8 steps on | 0.019082 (0.0176 to 0.0205) | 95.677% | 1.002719 | 9.94 | 0.238 |
+| Stock MLX path, same pack and build | 0.017491 (0.0161 to 0.0188) | 95.976% | 1.005014 | 10.24 | 0.223 |
+
+On the same pack, the Zero-MLX defaults add about 0.0016 mean KL divergence over the stock path. They also add 0.3
+points of top-1 disagreement, but they give a lower perplexity ratio. The two 95% intervals overlap.
+
+These figures have two limits:
+
+- The plugin was main at f86bc9d1, whose `nvfp4_ds41` files equal 0.4.0's, plus one unmerged change. The mlx-serve
+  host had four unmerged commits that return per-row prompt logits. Neither change ships, so you cannot repeat this
+  measurement with released builds.
+- The harness marks both rows "not standard". The only reason is its reference check, which looks for a
+  `[nvfp4_ds41] settings` line, but the plugin prints `[dsv41] settings`.
+
+A fresh-process repeat of the reference gave the same output on 35 of 35 windows. No speed figure came from this
+build.
+
+No quality test in the sources ran on both 1017 and 1214.
+
+<details><summary>Selection-text KL divergence, not comparable with the held-out figures</summary>
+
+These figures use selection text, a different text from the held-out figures above, so they do not compare with them.
+#129's method and build differ from the README's, so #129's row is not like-for-like with the others. Both report a
+reference perplexity of 5.6466, so they probably use the same native-layout reference.
 
 | Source | Setup and reference | Text | Mean KL divergence | Same top-1 | Perplexity ratio |
 |---|---|---|---|---|---|
@@ -147,8 +175,9 @@ probably use the same native-layout reference.
 | #136 README, same method | Zero-MLX with flash attention and the indexer in bf16 | As above | 0.012261 ± 0.000094 | 95.39% | 1.0011 |
 | #136 README, same method | Stock MLX path, the HINT8 trunk alone on the native fp8 tables | As above | 0.009535 ± 0.000070 | 96.06% | 1.0001 |
 
-The #136 README does not name the build of its runs. It says that a held-out run of 0.4.0 is in progress, with only
-`NVFP4_DS41_ZERO_MLX=1` set and with `NVFP4_DS41_PRECISION=lossless`.
+The #136 README does not name the build of its runs.
+
+</details>
 
 EvalPlus 0.3.1 on the release stack, greedy, gave these scores. We did not run EvalPlus on the 1017 control.
 
@@ -410,7 +439,7 @@ row), the drafter's state (three rows), the write-input tags and the router.
 
 | For | Item | What it needs |
 |---|---|---|
-| Users | No held-out KL divergence exists for the Zero-MLX defaults, or for any 1214 setup. | The held-out run that the #136 README says is in progress. |
+| Users | The held-out KL divergence ran on unmerged host and plugin changes, so users cannot repeat it on released builds. The harness's standard check looks for a log line name that the plugin does not print. | The host and plugin changes merged, and a harness check that reads `[dsv41] settings`. |
 | Users | No run measured the speed or quality of `PRECISION=lossless` or `EXACT` on Zero-MLX. The #136 README has only a one-request smoke test of `PRECISION=lossless`. | A standard cell and a held-out KL divergence run of each. |
 | Users | No sweep or standard cell ran on 0.4.0. The release figures come from the #135 build, on a Quicksilver tree whose commit is not recorded. 0.4.0 pins 3ed6e516. | A standard cell and a sweep of 0.4.0 on the pinned commit. |
 | Users | At 1K tokens, the release stack's prefill is 12.4% slower than the 1017 control. | A profile of the short-prompt path. |
@@ -517,6 +546,16 @@ row), the drafter's state (three rows), the write-input tags and the router.
   7fbc9abe.
 - #62's later heads, checked on the same cell with the same text as 93625e98, read 4,545 to 4,594 tok/s prefill and
   102.2 to 102.3 tok/s decode.
+- Held-out KL divergence: measured by the maintainers on 2026-12-20 with the yaqa-base method (llm-test-infra
+  e40af6f) on the OPTQ Wikitext-2 test text (sha256 696cca6b…), n_ctx 8,192. Plugin: CommunityServe/plugins main
+  f86bc9d1 plus the `Caps.prompt_all_rows` declaration from commit 2c2607dc, built with `-Dquicksilver=true`
+  (Quicksilver 3ed6e516). Host: mlx-serve main dc0c9b4a3 plus four unmerged commits. Reference perplexity 2.66415.
+  Per-window standard errors: 0.000735 (Zero-MLX defaults) and 0.000689 (stock MLX path); the intervals are 1.96
+  standard errors. Perplexities: 2.671394 and 2.677509. The load logs gave these compositions: "trunk exact level 0 |
+  head bf16 | 0 HINT4XL" (reference), "HINT8-RF level 5 | head 8-bit | 2 HINT4XL" (Zero-MLX defaults, with the
+  `[Zero-MLX]` line), and "HINT8-RF level 5 | head bf16 | 2 HINT4XL" (stock MLX path). The reference's fresh-process
+  repeat (`kld_run.sh base-repeat`, 2026-12-21 01:46 UTC, record sha256 9063c947…) matched the base on 35 of 35
+  windows.
 - PR bodies and commits: CommunityServe/plugins #62, #87, #120, #126, #129, #135 and #136. #62 gives the 0.1.0
   standard cell (93625e98, plugin arm, greedy means). #129 gives its KL divergence and its selection text (sel-rp).
 - The #136 README gives the preliminary Zero-MLX KL divergence (arm `04_both1`) and the many-request table. Its KL
