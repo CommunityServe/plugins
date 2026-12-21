@@ -25,7 +25,7 @@ pub const wide_reserve = @import("src/wide_reserve.zig");
 pub const precompiled_graph = @import("src/precompiled_graph.zig");
 pub const group_planner = @import("src/group_planner.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.2.1";
 pub const plugin = config.plugin;
 
 pub const table: abi.ModelTable = blk: {

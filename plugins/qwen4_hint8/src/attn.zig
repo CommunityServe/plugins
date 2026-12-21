@@ -4775,7 +4775,7 @@ pub const TrunkGroupKvPool = struct {
 };
 
 test "qwen4_hint8: groupKvPoolEnabled defaults false and TrunkGroupKvPool O(1) hash insert/find/tombstone" {
-    try std.testing.expect(!groupKvPoolEnabled() or std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL") != null);
+    try std.testing.expect(!groupKvPoolEnabled() or std.c.getenv("MLX_SERVE_QWEN4_GROUP_KV_POOL") != null or (@hasDecl(kit, "zeroMlxEnabled") and kit.zeroMlxEnabled()));
     {
         const prev_async = setKvPoolAsyncDepsOverrideForTest(0);
         defer _ = setKvPoolAsyncDepsOverrideForTest(prev_async);

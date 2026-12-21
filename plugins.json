@@ -17,6 +17,21 @@
       "icon": "plugins/breeze_tts/icon.png"
     },
     {
+      "name": "ds41_hint8",
+      "title": "DeepSeek 4.1 Flash - HINT8 TurboNAX",
+      "kind": "model",
+      "version": "0.4.0",
+      "summary": "DeepSeek-V4.1-Flash with HINT8 TurboNAX and Quicksilver Metal 4 Zero-MLX (HINT8-E4-N4, DeepSeek 1214, and NVIDIA NVFP4), converted header-only and served with DSpark on M5-class Macs with 512 GiB: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
+      "models": [
+        "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)",
+        "deepseek_v41 converted from deepseek-ai/DeepSeek-V4.1-Flash-1214 (DeepSeek's own: fp8 trunk, MXFP4 routed experts, fp8 Engram tables read from the drive) by scripts/dsv41_nvfp4_pack.py; DeepSeek's own -1017 has the same format and is untested",
+        "deepseek_v41 HINT8-E4-N4: DeepSeek-V4.1-Flash-1214 converted, its n-gram tables as HINT4XL rows (--engram-hint4xl), then its trunk stored as HINT8-RF (src/hint8_pack.zig); served at that composition with no variable set"
+      ],
+      "requires_mlx_serve": ">=26.12.3",
+      "fixture": "none",
+      "homepage": "https://github.com/ddalcu/mlx-serve/pull/1256"
+    },
+    {
       "name": "ergo",
       "title": "Amazon Ergo (ErgoForCausalLM)",
       "kind": "model",
@@ -148,25 +163,10 @@
       "fixture": "in memory (conformanceFixture)"
     },
     {
-      "name": "nvfp4_ds41",
-      "title": "DeepSeek 4.1 Flash - NVIDIA NVFP4 and DeepSeek 1214",
-      "kind": "model",
-      "version": "0.4.0",
-      "summary": "DeepSeek-V4.1-Flash on NVIDIA's NVFP4 checkpoint or DeepSeek's own 1214 release, converted header-only and served with DSpark on M5-class Macs with 512 GiB: the tuned runner of mlx-serve PR 1256 as an outside plugin.",
-      "models": [
-        "deepseek_v41 converted from nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 by scripts/dsv41_nvfp4_pack.py (NVFP4 or MXFP4 routed experts)",
-        "deepseek_v41 converted from deepseek-ai/DeepSeek-V4.1-Flash-1214 (DeepSeek's own: fp8 trunk, MXFP4 routed experts, fp8 Engram tables read from the drive) by scripts/dsv41_nvfp4_pack.py; DeepSeek's own -1017 has the same format and is untested",
-        "deepseek_v41 HINT8-E4-N4: DeepSeek-V4.1-Flash-1214 converted, its n-gram tables as HINT4XL rows (--engram-hint4xl), then its trunk stored as HINT8-RF (src/hint8_pack.zig); served at that composition with no variable set"
-      ],
-      "requires_mlx_serve": ">=26.12.3",
-      "fixture": "none",
-      "homepage": "https://github.com/ddalcu/mlx-serve/pull/1256"
-    },
-    {
       "name": "qwen4_hint8",
       "title": "Qwen4-35B-A3B - HINT8 TurboNAX",
       "kind": "model",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "summary": "Qwen4-35B-A3B (qwen4_moe, qwen4_moe_text) on its own runner, with HINT8 (Hadamard-rotated int8, f32 scales) trunk projections and HINT8 or HINT4 routed experts run on the M5 matrix units with TurboNAX. Two packs ship: Qwen4-35B-A3B-HINT4L (GPTQ-rounded HINT8 trunk, HINT4L GPTQ experts), the default and smaller pack, and Qwen4-35B-A3B-HINT8 (uniform HINT8), the larger and more accurate pack. It also loads the BF16 release (the reference) and packs with HINT4XL or HINT4M experts, with a DFlash2 block drafter from its own pack (Qwen4-35B-A3B-Dflash2), or the in-checkpoint MTP head, as the drafter. Both shipped packs, and every HINT8 or HINT4 pack, are lossy against the BF16 release.",
       "models": [
         "Qwen/Qwen4-35B-A3B (BF16, qwen4_moe with the embedded PLE n-gram shards)",

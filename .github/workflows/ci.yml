@@ -32,7 +32,7 @@ jobs:
             .kit
             .kit-src/lib/mlx
           key: kit-${{ hashFiles('KIT_VERSION', 'MLX_SERVE_REF') }}-${{ runner.os }}-${{ runner.arch }}
-      # nvfp4_ds41's pack-converter tests run on the python3 first on PATH and need numpy (its table modes use it).
+      # ds41_hint8's pack-converter tests run on the python3 first on PATH and need numpy (its table modes use it).
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -47,5 +47,10 @@ jobs:
       - name: qwen4_hint8 builds and passes tests against pinned Quicksilver
         run: |
           cd plugins/qwen4_hint8
+          ../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true -Dprecompile-metal=false
+          ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true -Dprecompile-metal=false
+      - name: ds41_hint8 builds and passes tests against pinned Quicksilver
+        run: |
+          cd plugins/ds41_hint8
           ../../.zig-toolchain/zig build mlx-free-test -Dquicksilver=true -Dprecompile-metal=false
           ../../.zig-toolchain/zig build -Doptimize=ReleaseFast -Dquicksilver=true -Dprecompile-metal=false
