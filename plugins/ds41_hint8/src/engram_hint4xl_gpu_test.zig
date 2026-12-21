@@ -430,6 +430,11 @@ test "dsv41 engram hint4xl gpu: a held HINT4XL table wraps as one GPU buffer bou
 
 test "dsv41 unconditional residency (spec-off / no warmup): wrapHeld Engram + >=64 KiB owned weights are wired at applyWiredPolicy with zero GPU dispatch" {
     if (!gpuOk()) return error.SkipZigTest;
+    // Prime wired policy on a clean cache before snapshotting `before`: on Stock MLX libmlx's
+    // wired limit starts at 0 until applyWiredPolicy(), and clearing pooled buffers prevents
+    // earlier tests' cached slabs from evicting mid-test under MLX_SERVE_WIRED=fit.
+    _ = mlx.mlx_clear_cache();
+    _ = mlx.applyWiredPolicy();
     const before = mlx.wiredResidency() orelse return error.SkipZigTest;
     if (before.limit == 0) return error.SkipZigTest;
 

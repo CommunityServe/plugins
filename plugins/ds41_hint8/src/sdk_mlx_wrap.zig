@@ -4261,7 +4261,10 @@ pub const mlx = struct {
             if (zeroMlxEnabled()) {
                 const ctx = qs.mlx.getContext() catch return null;
                 const wired: usize = @intCast(ctx.residentBytes());
-                const tracked: usize = @intCast(ctx.trackedBytes());
+                const tracked: usize = if (@hasDecl(@TypeOf(ctx.*), "trackedBytes"))
+                    @intCast(ctx.trackedBytes())
+                else
+                    wired;
                 const limit: usize = @intCast(ctx.wiredLimitBytes());
                 return .{
                     .tracked = tracked,
