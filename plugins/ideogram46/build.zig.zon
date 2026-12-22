@@ -1,0 +1,8 @@
+.{
+    .name = .ideogram46,
+    .version = "0.0.0",
+    .fingerprint = 0x0be42781e2330e8f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "ideogram46.zig", "text_encoder.zig", "vae.zig", "tokenizer.zig", "png.zig", "README.md", "plugin.json" },
+}
