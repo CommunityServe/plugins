@@ -24,7 +24,7 @@ const pf_int8 = @import("src/pf_int8.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 pub const plugin = kit.sdk.Plugin{ .name = "turboexl3_ds41", .kind = .quant, .options = &.{
     .{ .name = "TURBOEXL3_DS41_FRAC", .kind = .bool, .default = "1", .help = "Serve layers at a half-integer rate (off: a pack with them is refused)" },

@@ -98,6 +98,9 @@ const quant = struct {
 };
 pub const config = @import("config.zig");
 
+/// Shown at install and in Settings.
+pub const version = "0.1.0";
+
 pub const plugin = config.plugin;
 
 const Array = ops.Array;
