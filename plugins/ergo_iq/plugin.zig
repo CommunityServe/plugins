@@ -29,10 +29,11 @@
 //!
 //! Conformance green (test-llm, 0 failed): prefill, decode and verify serve finite
 //! `[rows, vocab]` logits on the dense fixture, and the quantized fixture
-//! tracks the dense reference through the quantized load path. `batched_rows`
-//! is still undeclared (the batched tick is not written) — the largest
-//! remaining throughput lever, since decode is weight-bandwidth-bound and a
-//! batched tick amortizes each weight read across slots.
+//! tracks the dense reference through the quantized load path. Batched
+//! decode is declared (`batches_decode`): concurrent slots share one merged
+//! forward (`batched_rows` mode; projections run once over all rows,
+//! attention segmented per slot). Batched prefill (`forward_group`) is not
+//! declared, so concurrent prompts still prefill slot by slot.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
