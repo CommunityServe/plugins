@@ -1,0 +1,58 @@
+
+inline void fwht16(thread float* v) {
+    #pragma unroll
+    for (int h = 1; h < 16; h <<= 1) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if ((i & h) == 0) {
+                const float a = v[i], b = v[i + h];
+                v[i] = a + b;
+                v[i + h] = a - b;
+            }
+        }
+    }
+}
+
+inline uint f2bf(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (u >> 16) | 0x40u;
+    return (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;
+}
+
+inline void fwht128_simd(thread float* z, uint lane) {
+    float a, b;
+    a = z[0]; b = z[1]; z[0] = a + b; z[1] = a - b;
+    a = z[2]; b = z[3]; z[2] = a + b; z[3] = a - b;
+    a = z[0]; b = z[2]; z[0] = a + b; z[2] = a - b;
+    a = z[1]; b = z[3]; z[1] = a + b; z[3] = a - b;
+    #pragma unroll
+    for (uint dl = 1; dl < 32u; dl <<= 1) {
+        const bool up = (lane & dl) != 0u;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float y = simd_shuffle_xor(z[q], dl);
+            z[q] = up ? y - z[q] : z[q] + y;
+        }
+    }
+}
+__attribute__((always_inline)) inline void group_store(int h, uint pv, uint4 c, thread const uint* e, threadgroup half* o) {
+  if (h == 0) {
+    { const uint xw = (((pv << 6u) | (e[0] >> 26u)) & 0x00FFFFFFu); const uint ak = xw * 0xA4B0A0D3u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.x << 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 0) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((pv << 12u) | (e[0] >> 20u)) & 0x00FFFFFFu); const uint ak = xw * 0x56A38BFBu; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + (c.x & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 4) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((pv << 18u) | (e[0] >> 14u)) & 0x00FFFFFFu); const uint ak = xw * 0x67BC822Du; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.x >> 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 8) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((pv << 24u) | (e[0] >> 8u)) & 0x00FFFFFFu); const uint ak = xw * 0xED744423u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.x >> 4u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 12) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((pv << 30u) | (e[0] >> 2u)) & 0x00FFFFFFu); const uint ak = xw * 0xA4B0A0D3u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.y << 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 0) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[0] << 4u) | (e[1] >> 28u)) & 0x00FFFFFFu); const uint ak = xw * 0x56A38BFBu; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + (c.y & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 4) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[0] << 10u) | (e[1] >> 22u)) & 0x00FFFFFFu); const uint ak = xw * 0x67BC822Du; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.y >> 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 8) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[0] << 16u) | (e[1] >> 16u)) & 0x00FFFFFFu); const uint ak = xw * 0xED744423u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.y >> 4u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 12) = half4(as_type<uchar4>(d)); }
+  } else {
+    { const uint xw = (((e[0] << 22u) | (e[1] >> 10u)) & 0x00FFFFFFu); const uint ak = xw * 0xA4B0A0D3u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.z << 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 0) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[0] << 28u) | (e[1] >> 4u)) & 0x00FFFFFFu); const uint ak = xw * 0x56A38BFBu; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + (c.z & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 4) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[1] << 2u) | (e[2] >> 30u)) & 0x00FFFFFFu); const uint ak = xw * 0x67BC822Du; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.z >> 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 8) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[1] << 8u) | (e[2] >> 24u)) & 0x00FFFFFFu); const uint ak = xw * 0xED744423u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.z >> 4u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 0 * 40 + 12) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[1] << 14u) | (e[2] >> 18u)) & 0x00FFFFFFu); const uint ak = xw * 0xA4B0A0D3u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.w << 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 0) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[1] << 20u) | (e[2] >> 12u)) & 0x00FFFFFFu); const uint ak = xw * 0x56A38BFBu; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + (c.w & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 4) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (((e[1] << 26u) | (e[2] >> 6u)) & 0x00FFFFFFu); const uint ak = xw * 0x67BC822Du; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.w >> 2u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 8) = half4(as_type<uchar4>(d)); }
+    { const uint xw = (e[2] & 0x00FFFFFFu); const uint ak = xw * 0xED744423u; const uint d = ak - 15u * ((ak >> 4u) & 0x0F0F0F0Fu) + ((c.w >> 4u) & 0x0C0C0C0Cu); *(threadgroup half4*)(o + 1 * 40 + 12) = half4(as_type<uchar4>(d)); }
+  }
+}

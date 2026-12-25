@@ -1,0 +1,17 @@
+{
+  "name": "oqh_ds41",
+  "title": "oQh Trellis - DeepSeek 4.1 Flash",
+  "kind": "quant",
+  "version": "0.1.0",
+  "summary": "Resident DeepSeek-V4.1-Flash oQh trellis v2 packs (Jundot oQ2h-ngram-mtp class) on mlx-serve's own DeepSeek-V4.1 model: trunk trellis linears, shared experts and routed expert stacks loaded from the pack shards and served by fused trellis GEMV/MoE decode and prefill kernels derived from oMLX, with cached bf16 dense prefill weights. Needs the pack patched with quantization_config {\"quant_method\":\"oqh_trellis_ds41\",\"format_version\":2}.",
+  "models": [
+    "deepseek_v41 with an oqh_trellis_ds41 quantization_config and omlx_oqh format version 2 (e.g. Jundot/DeepSeek-V4.1-Flash-1214-oQ2h-ngram-mtp)"
+  ],
+  "requires_mlx_serve": ">=26.12.6",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": [
+    "Teejer"
+  ],
+  "license": "MIT"
+}
