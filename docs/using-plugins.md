@@ -24,6 +24,9 @@ Then:
 kit it was built against (`kit`). A plugin built against another MLX pin is refused at load. If `mlx-serve plugin`
 says unknown command, update mlx-serve.
 
+After you update mlx-serve or pull this repo, run `scripts/install.sh <name>` again for each plugin you use. The server
+compares the MLX build and the sizes of the interface tables, so a plugin built with another kit can still load.
+
 ## Prebuilt
 
 Tagged releases attach a dylib and its sha256 for people without Zig. Compile instead if you can.
