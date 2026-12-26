@@ -1,0 +1,16 @@
+{
+  "name": "dsv41_tp",
+  "title": "DeepSeek-V4.1 - two-Mac tensor pair",
+  "kind": "model",
+  "version": "0.6.1",
+  "summary": "DeepSeek-V4.1 split across two Macs by tensor: half of every attention head, expert and Engram table on each, served through --dist tensor. Text and images, up to 32 requests in one step, drafts for up to 32 requests in one round with the pack's DSpark stages, and a prompt cache in memory. Claims only a pack that carries mlx-serve-dsv41_tp.json; a load of such a pack on anything but a two-Mac tensor pair is refused by name.",
+  "models": [
+    "DeepSeek-V4.1 MLX packs the server's deepseek_v41 serves (resident experts), with an empty mlx-serve-dsv41_tp.json beside config.json on both Macs"
+  ],
+  "requires_mlx_serve": "A server and its kit with Caps.tensor_batched and ModelTable.passes, newer than 26.12.6. Images need Caps.tensor_media. Drafts need a server that runs a plugin's own drafter on every tensor rank (Caps.tensor_drafts with Caps.tensor_batched), and layered ablation needs Ablation.rows, reads and sites",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": ["thoro"],
+  "homepage": "https://github.com/thoro/mlx-serve-plugins",
+  "license": "MIT"
+}
