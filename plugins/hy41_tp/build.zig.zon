@@ -1,0 +1,8 @@
+.{
+    .name = .hy41_tp,
+    .version = "0.3.2",
+    .fingerprint = 0x6998a434394ace3d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "plugin.json", "src", "timing.zig", "tools", "README.md", "NOTICE", "LICENSE-APACHE-2.0" },
+}
