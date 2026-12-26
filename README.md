@@ -29,6 +29,7 @@ log says `[plugin] sushi_ds41 serves ...`. Details: [docs/using-plugins.md](docs
 |---|---|---|---|
 | [`ds41_hint8`](plugins/ds41_hint8) | model | DeepSeek-V4.1-Flash (HINT8-E4-N4, DeepSeek 1214, and NVIDIA NVFP4) with TurboNAX and Quicksilver Metal 4 Zero-MLX (512 GiB Macs): DSpark, the tuned runner of mlx-serve PR 1256 | see [`plugins.json`](plugins.json) |
 | [`hy_mt2_sherry`](plugins/hy_mt2_sherry) | model | Hy-MT2-1.8B 1.25-bit translation packs: `hunyuan_v1_dense` with Sherry/STQ1_0 projections and a 6-bit affine embedding | see [`plugins.json`](plugins.json) |
+| [`nemochonk_tp`](plugins/nemochonk_tp) | model | NemoChonk Nano and Flash split across two M5 Macs by tensor (`--dist tensor`): batched decode, MTP drafts, images | [matching server and kit](plugins/nemochonk_tp#what-it-needs), newer than the shared pin |
 | [`sushi_ds41`](plugins/sushi_ds41) | model | DeepSeek-V4.1-Flash STQ packs on sushi's model code: DSpark (greedy and sampled), prefix cache, images | see [`plugins.json`](plugins.json) |
 
 `plugins.json` is the machine-readable index (generated from each plugin's `plugin.json`).

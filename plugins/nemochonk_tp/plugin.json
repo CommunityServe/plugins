@@ -1,0 +1,16 @@
+{
+  "name": "nemochonk_tp",
+  "title": "NemoChonk Nano and Flash - tensor pair",
+  "kind": "model",
+  "version": "0.2.2",
+  "summary": "NemoChonk Nano 95B-A7B and Flash 422B-A24B split across two Macs by tensor (each holds half of every attention head group and expert), served through the server's tensor route (--dist tensor). The live requests decode together and draft together with the pack's MTP head, and prompts run in wide passes. Claims only a pack carrying mlx-serve-nemochonk_tp.json; every other pack stays with the server's own NemoChonk plugin.",
+  "models": [
+    "NemoChonk Nano and Flash as published (params.json with raw MXFP4 experts and BF16 dense weights), with an empty mlx-serve-nemochonk_tp.json in the pack folder on every Mac"
+  ],
+  "requires_mlx_serve": "A server and its kit with Caps.tensor_batched and Caps.tensor_media, newer than 26.12.6, and with the kit names of ddalcu/mlx-serve#2095 (bases.tp, mlx_kernel_cache, quant.fp4, vision.splice): mlx-serve main from 0c15a6b01 on. Load it only into the server whose kit built it: DistHooks.rank_bytes takes its arguments in another order in the fork's releases up to mac-20261226. Drafts need a server that runs a plugin's own drafter on every tensor rank. Uses DistHooks.rank_bytes, PassHooks.keeps_pool and Caps.tensor_lazy_ids where the server has them",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": ["thoro"],
+  "homepage": "https://github.com/thoro/mlx-serve-plugins",
+  "license": "MIT"
+}

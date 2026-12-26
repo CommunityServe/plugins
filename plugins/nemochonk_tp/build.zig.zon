@@ -1,0 +1,8 @@
+.{
+    .name = .nemochonk_tp,
+    .version = "0.2.2",
+    .fingerprint = 0x95fa878e035f653b,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "plugin.json", "src", "tests", "README.md", "NOTICE", "LICENSE-APACHE-2.0" },
+}
