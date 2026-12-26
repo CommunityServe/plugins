@@ -1,0 +1,147 @@
+//! DeepSeek sparse attention on the tensor units (M5-class NAX): the indexer's head-summed
+//! scores and the latent attention over each query's selected rows, as MLX custom kernels.
+//! `glm5_next.zig` calls them after it checked the device has NAX; the kernels check the shapes.
+//! copied_from: mlx-serve src/plugins/glm5_next/dsa_nax.zig at 70727897 (trimmed).
+
+const mlx = @import("mlx_serve").mlx;
+
+/// oMLX `patches/glm_moe_dsa/indexer_nax.py` (Apache-2.0, see NOTICE): the indexer's
+/// head-summed `relu(q . k) * w` per (query, pool) on the tensor units, the causal pool mask
+/// folded into the epilogue. Here the scores leave in f32 (`O`), as the reference ranks them.
+const INDEXER_NAX_SOURCE = @embedFile("kernels/dsa_indexer_nax.metal");
+const INDEXER_WM: c_int = 2;
+const INDEXER_WN: c_int = 2;
+var indexer_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// Masked scores f32 [1, S, P] of queries at positions `q_start..` (`q_idx` [1, S, H, 128],
+/// `w` [1, S, H] scaled) against pooled keys `pk` [1, P, 128] (`pool_len` of them complete,
+/// `kpool` tokens each); a pool a query cannot see scores -1e30. Null off the GPU or outside
+/// the shape; the caller checks the device has NAX.
+pub fn indexerScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, pk: mlx.mlx_array, q_start: c_int, kpool: c_int) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const qs = mlx.getShape(q_idx);
+    const ps = mlx.getShape(pk);
+    if (qs.len != 4 or qs[0] != 1 or qs[3] != 128 or ps.len != 3 or ps[0] != 1 or ps[2] != 128) return null;
+    if (mlx.mlx_array_dtype(q_idx) != .bfloat16 or mlx.mlx_array_dtype(pk) != .bfloat16) return null;
+    const sq = qs[1];
+    const h = qs[2];
+    const p = ps[1];
+    if (sq < 1 or p < 1) return null;
+    const kern = indexer_nax_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "q", "k", "w", "params" };
+        const outs = [_][*:0]const u8{"out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_metal_kernel_new("glm53tp_indexer_nax", iv, ov, INDEXER_NAX_SOURCE, SPARSE_NAX_HEADER, true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        indexer_nax_kernel = k;
+        break :blk k;
+    };
+    const pdata = [6]i32{ sq, p, q_start, p, kpool, h };
+    const params = mlx.mlx_array_new_data(&pdata, &[_]c_int{6}, 1, .int32);
+    defer _ = mlx.mlx_array_free(params);
+    const tg_x = @divTrunc(p + 32 * INDEXER_WN - 1, 32 * INDEXER_WN);
+    const tg_y = @divTrunc(sq + 32 * INDEXER_WM - 1, 32 * INDEXER_WM);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, sq, p }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg_x * INDEXER_WM * INDEXER_WN * 32, tg_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, INDEXER_WM * INDEXER_WN * 32, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "O", .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WM", INDEXER_WM));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WN", INDEXER_WN));
+    const inputs = [_]mlx.mlx_array{ q_idx, pk, w, params };
+    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
+/// oMLX `patches/glm_moe_dsa/sparse_mla_nax.py` (Apache-2.0, see NOTICE): the sparse
+/// latent attention on the tensor units. One threadgroup per (query, 32-head half), 8
+/// simdgroups; per 128-slot tile, scores read key rows through the indices (never gathered),
+/// online exp2 softmax in f32, P as fp16 hi + lo pieces (MSV_DSA_TWO_P) against bf16 values,
+/// f32 accumulate.
+const SPARSE_NAX_HEADER = @embedFile("kernels/dsa_sparse_nax_header.metal");
+const SPARSE_NAX_SOURCE = @embedFile("kernels/dsa_sparse_nax.metal");
+
+var sparse_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// `sparseLatentAttention` (glm5_next) on the tensor units, for queries at the LAST rows of
+/// `latent`: `q_abs` [1, H, L, 512], `latent` [1, 1, K, 512], `idx` int32 [1, L, W]. An unused
+/// slot is -1 and unused pools sort last, so whole tiles skip. Null off the GPU or outside the
+/// shape; the caller checks the device has NAX.
+pub fn sparseLatent(s: mlx.mlx_stream, q_abs: mlx.mlx_array, latent: mlx.mlx_array, idx: mlx.mlx_array, scale: f32) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return null;
+    const qs = mlx.getShape(q_abs);
+    const ls = mlx.getShape(latent);
+    const is = mlx.getShape(idx);
+    if (qs.len != 4 or ls.len != 4 or is.len != 3) return null;
+    if (qs[0] != 1 or ls[0] != 1 or ls[1] != 1 or is[0] != 1) return null;
+    if (qs[3] != 512 or ls[3] != 512 or @rem(qs[1], 32) != 0) return null;
+    const dt = mlx.mlx_array_dtype(q_abs);
+    if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(latent) != dt or mlx.mlx_array_dtype(idx) != .int32) return null;
+    const h = qs[1];
+    const l = qs[2];
+    const k = ls[2];
+    const w = is[2];
+    if (l < 1 or k < l or is[1] != l or w < 1) return null;
+    const kern = sparse_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "q", "kv", "idx", "params", "scale" };
+        const outs = [_][*:0]const u8{"out"};
+        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const kn = mlx.mlx_fast_metal_kernel_new("glm53tp_sparse_mla_nax", iv, ov, "#define MSV_DSA_TWO_P\n" ++ SPARSE_NAX_SOURCE, SPARSE_NAX_HEADER, true, false);
+        if (kn.ctx == null) return error.MetalKernelCompileFailed;
+        sparse_kernel = kn;
+        break :blk kn;
+    };
+    var arrays: [5]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (arrays[0..n]) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    // The kernel's inputs in its order, each as the rows it indexes.
+    const shapes = [3][3]c_int{ .{ h, l, 512 }, .{ k, 512, 0 }, .{ l, w, 0 } };
+    const ranks = [3]usize{ 3, 2, 2 };
+    for ([3]mlx.mlx_array{ q_abs, latent, idx }, shapes, ranks) |x, sh, r| {
+        arrays[n] = mlx.mlx_array_new();
+        n += 1;
+        try mlx.check(mlx.mlx_reshape(&arrays[n - 1], x, &sh, r, s));
+    }
+    const pdata = [4]i32{ l, k, w, k - l };
+    arrays[n] = mlx.mlx_array_new_data(&pdata, &[_]c_int{4}, 1, .int32);
+    n += 1;
+    const sv = [1]f32{scale};
+    arrays[n] = mlx.mlx_array_new_data(&sv, &[_]c_int{1}, 1, .float32);
+    n += 1;
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ h, l, 512 }, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, l * 256, @divExact(h, 32), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const iv = mlx.mlx_vector_array_new_data(&arrays, n);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, s));
+    var o3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o3);
+    try mlx.check(mlx.mlx_vector_array_get(&o3, ov, 0));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, o3, &[_]c_int{ 1, h, l, 512 }, 4, s));
+    return out;
+}
