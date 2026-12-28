@@ -10,6 +10,7 @@ pub const plugin = @import("mlx_serve").sdk.plugin.Plugin{
     .kind = .media,
     .claims = &model_types,
     .gate_models = &.{
+        "mlx-community/Breeze-TTS-2-mlx-bf16",
         "mlx-community/Breeze-TTS-2-mlx",
         "mlx-community/Breeze-TTS-2-mlx-8bit",
         "mlx-community/Breeze-TTS-2-mlx-4bit",
@@ -380,9 +381,10 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     // The margin is for the TE cond buffer, evalHost staging and allocator slack.
     const margin_divisor: u64 = 4;
     const slack_bytes: u64 = 128 << 20;
-    const stream_bytes = seq * cfg.b_hidden * @sizeOf(f32);
+    const kv_mult: u64 = if (hints.cfg) 2 else 1;
+    const stream_bytes = seq * cfg.b_hidden * @sizeOf(f32) * kv_mult;
     const cond_bytes = seq * @as(u64, cfg.te_hidden) * @sizeOf(f32);
-    const kv_bytes = seq * cfg.b_layers * 2 * @as(u64, cfg.b_kv) * cfg.b_head_dim * 2;
+    const kv_bytes = seq * cfg.b_layers * 2 * @as(u64, cfg.b_kv) * cfg.b_head_dim * 2 * kv_mult;
     const codec_bytes = wave_decode_bytes + frames * (codec_latent_bytes + samples_per_frame * @sizeOf(f32));
     const row_bytes = stream_bytes + cond_bytes + kv_bytes + codec_bytes;
     return row_bytes + (row_bytes / margin_divisor) + slack_bytes;
@@ -406,7 +408,7 @@ pub const wave_decode_bytes: u64 = 3_968 << 20;
 /// buffers in the cache.
 pub const decode_cache_limit_bytes: usize = 512 << 20;
 
-const BodyHints = struct { max_frames: u64, text_len: u64 };
+const BodyHints = struct { max_frames: u64, text_len: u64, cfg: bool = false };
 
 fn parseBodyHints(body: []const u8, default_max: u32) ?BodyHints {
     if (body.len == 0) return null;
@@ -421,7 +423,10 @@ fn parseBodyHints(body: []const u8, default_max: u32) ?BodyHints {
     if (o.get("max_frames")) |f| {
         if (f == .integer and f.integer > 0) max_frames = @min(default_max, @as(u64, @intCast(f.integer)));
     }
-    return .{ .max_frames = max_frames, .text_len = text.string.len };
+    const ins = o.get("instruction") orelse o.get("instructions");
+    const has_ins = if (ins) |iv| (iv == .string and iv.string.len > 0) else false;
+    const cfg_scale: f64 = if (o.get("cfg_scale")) |cv| (jsonF64(cv) orelse 1.0) else 1.0;
+    return .{ .max_frames = max_frames, .text_len = text.string.len, .cfg = has_ins and cfg_scale != 1.0 };
 }
 
 pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
@@ -861,6 +866,17 @@ test "billRequest: a tiny request bills one wave decode; the worst case stays un
     try testing.expect(worst < 6 * 1024 * mib);
     try testing.expect(tiny < 5_300 * mib);
     try testing.expect(billRequest(&dir, &.{}, abi.Str.of("{oops")) >= worst);
+}
+
+test "billRequest: CFG with instruction bills dual KV and stream buffers" {
+    const dir = noDir();
+    const base = billRequest(&dir, &.{}, abi.Str.of("{\"text\":\"hello\",\"instruction\":\"warm\",\"max_frames\":200}"));
+    const cfg1 = billRequest(&dir, &.{}, abi.Str.of("{\"text\":\"hello\",\"instruction\":\"warm\",\"cfg_scale\":1.0,\"max_frames\":200}"));
+    const cfg_no_ins = billRequest(&dir, &.{}, abi.Str.of("{\"text\":\"hello\",\"cfg_scale\":2.0,\"max_frames\":200}"));
+    const cfg_active = billRequest(&dir, &.{}, abi.Str.of("{\"text\":\"hello\",\"instruction\":\"warm\",\"cfg_scale\":2.0,\"max_frames\":200}"));
+    try testing.expectEqual(base, cfg1);
+    try testing.expectEqual(base, cfg_no_ins);
+    try testing.expect(cfg_active > base);
 }
 
 test "billLoad: the scratch every engine holds when the pack lists no shard" {

@@ -54,13 +54,21 @@ const mlx_free_filters = [_][]const u8{
     "segmentFits window + cap",
     "sampler deterministic + temp0 argmax",
     "frameEmbed sums table rows",
+    "KvBuffer capacity growth and bounds",
+    "batched CFG left-pad geometry",
     "sampler history penalty: the caller's seen rows, cleared on every call",
+    "applyCfg blends conditional and unconditional logits",
+    "sampler top_p nucleus filtering",
     "projHost reads the weight in [out, in] order",
     "progress counts finished frames",
 };
 
 const live_filters = [_][]const u8{
     "breeze forward releases temporary device arrays",
+    "KvBuffer step equals full forward and frees",
+    "device sampler matches host argmax, top_k, top_p, and mask",
+    "batched B=2 depth CFG matches serial B=1",
+    "batched B=2 backbone CFG with unequal prompt lengths",
     "a depth step at its codebook's position equals the full span's last row",
     "a quantized pack's layer matches its dense twin in both layouts, and frees",
     "live synthesize",

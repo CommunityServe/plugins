@@ -153,8 +153,21 @@ const consumed_keys = [_][]const u8{
     "model",        "stream",    "response_format", "speed",
     "input",        "text",      "voice",           "instruction",
     "instructions", "ref_audio", "ref_text",        "seed",
-    "max_frames",
+    "max_frames",   "cfg_scale", "temperature",     "top_k",
+    "top_p",        "repetition_penalty",
 };
+
+fn optFloat(body: *const job.Body, key: []const u8) error{NotNumber}!?f32 {
+    const v = body.get(key) orelse return null;
+    const f: f64 = switch (v) {
+        .null => return null,
+        .integer => |i| @floatFromInt(i),
+        .float => |fl| fl,
+        else => return error.NotNumber,
+    };
+    if (!std.math.isFinite(f)) return error.NotNumber;
+    return @floatCast(f);
+}
 
 fn step(e: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {
     const eng: *Engine = @ptrCast(@alignCast(e));
@@ -215,6 +228,26 @@ fn step(e: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) c
         return bad("'max_frames' must be a whole number");
     if (max_frames) |m| if (m == 0) return bad("'max_frames' must be at least 1");
 
+    const cfg_scale = (optFloat(&body, "cfg_scale") catch
+        return bad("'cfg_scale' must be a finite number")) orelse 1.0;
+    if (cfg_scale < 0.0 or cfg_scale > 10.0) return bad("'cfg_scale' must be between 0 and 10");
+
+    const temperature = (optFloat(&body, "temperature") catch
+        return bad("'temperature' must be a finite number")) orelse 0.9;
+    if (temperature < 0.0 or temperature > 2.0) return bad("'temperature' must be between 0 and 2");
+
+    const top_k_raw = body.whole("top_k") catch
+        return bad("'top_k' must be a whole number");
+    const top_k: u32 = if (top_k_raw) |k| @intCast(@min(k, @as(u64, std.math.maxInt(u32)))) else 50;
+
+    const top_p = (optFloat(&body, "top_p") catch
+        return bad("'top_p' must be a finite number")) orelse 1.0;
+    if (top_p <= 0.0 or top_p > 1.0) return bad("'top_p' must be in (0, 1]");
+
+    const repetition_penalty = (optFloat(&body, "repetition_penalty") catch
+        return bad("'repetition_penalty' must be a finite number")) orelse 1.1;
+    if (repetition_penalty <= 0.0 or repetition_penalty > 5.0) return bad("'repetition_penalty' must be in (0, 5]");
+
     var sink = Sink{
         .p = progressOf(progress),
         .spp = eng.eng.codec.samplesPerFrame(),
@@ -229,6 +262,11 @@ fn step(e: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) c
         .ref_text = if (ref_audio != null) body.str("ref_text") else null,
         .max_frames = if (max_frames) |m| @intCast(@min(m, @as(u64, std.math.maxInt(u32)))) else null,
         .seed = seed,
+        .cfg_scale = cfg_scale,
+        .temperature = temperature,
+        .top_k = top_k,
+        .top_p = top_p,
+        .repetition_penalty = repetition_penalty,
     };
     const st = engine.StreamSpec{
         .emit = &sinkEmit,
@@ -496,6 +534,13 @@ test "breeze_tts plugin: a fixture job is a deterministic WAV; misuse is refused
     try testing.expectEqualSlices(u8, first, (try pack.run(pack.fx.body)).ok);
     try testing.expectEqualStrings("this route needs text in 'input'", (try pack.run("{}")).refused.why.slice());
     try testing.expectEqualStrings("breeze_tts does not know this field", (try pack.run("{\"input\":\"hi\",\"max_new_tokens\":5}")).refused.why.slice());
+    const tuned = try pack.run("{\"input\":\"hi\",\"cfg_scale\":2.0,\"temperature\":0.7,\"top_k\":40,\"top_p\":0.9,\"repetition_penalty\":1.15}");
+    try testing.expectEqualStrings("RIFF", tuned.ok[0..4]);
+    try testing.expectEqualStrings("'cfg_scale' must be between 0 and 10", (try pack.run("{\"input\":\"hi\",\"cfg_scale\":-1}")).refused.why.slice());
+    try testing.expectEqualStrings("'temperature' must be between 0 and 2", (try pack.run("{\"input\":\"hi\",\"temperature\":2.5}")).refused.why.slice());
+    try testing.expectEqualStrings("'top_k' must be a whole number", (try pack.run("{\"input\":\"hi\",\"top_k\":-1}")).refused.why.slice());
+    try testing.expectEqualStrings("'top_p' must be in (0, 1]", (try pack.run("{\"input\":\"hi\",\"top_p\":0}")).refused.why.slice());
+    try testing.expectEqualStrings("'repetition_penalty' must be in (0, 5]", (try pack.run("{\"input\":\"hi\",\"repetition_penalty\":0}")).refused.why.slice());
 }
 
 test "breeze_tts plugin: progress counts finished frames and leaves the total unknown" {

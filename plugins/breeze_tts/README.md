@@ -1,9 +1,28 @@
 # `breeze_tts`
 
 `breeze_tts` is a media plugin for `mlx-serve` that serves Breeze-TTS-2 (`model_type: breeze_tts`).
-`/v1/audio/speech` has instruction-based voice design (`instruction`), speaker slots (`voice`: `"S0"`..`"S9"`) and
-zero-shot voice cloning (base64 reference WAV in `ref_audio` plus its transcript in `ref_text`). The output is
-24 kHz mono WAV.
+`/v1/audio/speech` has instruction-based voice design (`instruction` / `instructions`), Classifier-Free Guidance
+(`cfg_scale`), sampling controls (`temperature`, `top_k`, `top_p`, `repetition_penalty`), speaker slots (`voice`:
+`"S0"`..`"S9"`) and zero-shot voice cloning (base64 reference WAV in `ref_audio` plus its transcript in `ref_text`).
+The output is 24 kHz mono WAV.
+
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the four-stage pipeline, `KvBuffer`, 2-sync/frame GPU sampler, and `B=2` batched CFG design.
+
+### Request parameters
+
+| Field | Type / range | Default | Notes |
+|---|---|---|---|
+| `input` (or `text`) | non-empty string | required | Text to synthesize. |
+| `voice` | `"S0"`..`"S9"` | omitted | Optional speaker slot (case-insensitive). |
+| `instruction` (or `instructions`) | string | omitted | Voice/style direction wrapped in `<ins_bos>...<ins_eos>`. |
+| `ref_audio` / `ref_text` | base64 WAV + string | omitted | Zero-shot voice cloning (16 or 24 kHz mono/stereo PCM WAV). |
+| `cfg_scale` | float `0..10` | `1.0` | Classifier-Free Guidance scale. Active when `instruction` is non-empty and `cfg_scale != 1.0`, blending conditional and unconditional logits (`uncond + cfg_scale * (cond - uncond)`) across both the Qwen3 backbone (`cb0`) and depth decoder (`cb1..15`). |
+| `temperature` | float `0..2` | `0.9` | Sampling temperature (`0` = greedy argmax). |
+| `top_k` | integer `>= 0` | `50` | Top-k logit threshold (`0` disables top-k). |
+| `top_p` | float `(0, 1]` | `1.0` | Nucleus probability cutoff (`1.0` disables top-p). |
+| `repetition_penalty` | float `(0, 5]` | `1.1` | Applied to codebook-0 (`cb0`) token history. |
+| `seed` | integer `>= 0` | `42` | Deterministic RNG seed. |
+| `max_frames` | integer `>= 1` | pack cap | Lowers the per-request frame ceiling (12.5 frames/s). |
 
 The plugin claims the pack by `model_type`, so quantized packs serve with no extra step: BF16, 8-bit and 4-bit
 `mlx-community` packs (mxfp8 or mxfp4), and the mixed affine-8-bit `Shoof/Gust-Breeze-TTS-2-MLX-Realtime` pack. In a
@@ -31,6 +50,27 @@ no speech model an outside plugin serves, and the model search marks the reposit
 `/v1/audio/speech`.
 
 ## Measured
+
+### v0.1.2 on Apple M5 Max (`Breeze-TTS-2-mlx-bf16`, `ref_audio` + `instruction`)
+
+Measured via `bench/bench_tts.py all` (`temperature=0.9`, `top_k=50`, `top_p=1.0`, `repetition_penalty=1.1`, `seed=11`, English voice-direction prompts with a 24 kHz reference WAV):
+
+| Engine / Case | Wall Time | Audio | RTF | vs. v0.1.1 | RMS / Peak |
+|---|---:|---:|---:|---:|---:|
+| `breeze_tts` v0.1.1 — cold `short_cfg4` (`cfg=4.0`) | 7.33 s | 6.48 s | 1.131 | baseline | -19.3 dBFS / 0.662 |
+| `breeze_tts` v0.1.2 — cold `short_cfg4` (`cfg=4.0`) | 4.51 s | 5.92 s | 0.762 | **1.48x faster** (-32.6% RTF) | -17.8 dBFS / 0.705 |
+| `breeze_tts` v0.1.1 — warm `short_cfg4` (`cfg=4.0`) | 6.41 s | 6.48 s | 0.989 | baseline | -19.3 dBFS / 0.662 |
+| `breeze_tts` v0.1.2 — warm `short_cfg4` (`cfg=4.0`) | 3.50 s | 5.92 s | 0.592 | **1.67x faster** (-40.1% RTF) | -17.8 dBFS / 0.705 |
+| `breeze_tts` v0.1.1 — warm `medium_cfg4` (`cfg=4.0`) | 17.19 s | 17.68 s | 0.973 | baseline | -21.6 dBFS / 0.610 |
+| `breeze_tts` v0.1.2 — warm `medium_cfg4` (`cfg=4.0`) | 8.90 s | 15.52 s | 0.573 | **1.70x faster** (-41.1% RTF) | -18.5 dBFS / 0.918 |
+| `breeze_tts` v0.1.1 — warm `short_cfg1` (`cfg=1.0`) | 3.79 s | 7.20 s | 0.527 | baseline | -20.7 dBFS / 0.652 |
+| `breeze_tts` v0.1.2 — warm `short_cfg1` (`cfg=1.0`) | 2.94 s | 6.40 s | 0.460 | **1.15x faster** (-12.7% RTF) | -16.7 dBFS / 0.872 |
+| `mlx-audio` CLI — `short_cfg4` / `medium_cfg4` | 5.45 s / 10.70 s | 7.04 s / 16.48 s | 0.774 / 0.649 | — | -22.9 / -18.0 dBFS |
+| `mlx-audio` warm in-process (+1.06 s load) — `short_cfg4` / `medium_cfg4` / `short_cfg1` | 3.41 s / 8.68 s / 2.69 s | 5.92 s / 15.44 s / 6.32 s | 0.577 / 0.562 / 0.425 | — | -17.3 / -18.9 / -20.5 dBFS |
+
+**Determinism note:** With a fixed `seed`, v0.1.2's on-device `mlx_random_key` + `mlx_random_categorical` sampler produces identical outputs across cold and warm runs (e.g. `short_cfg4`: `5.92 s`, `-17.8 dBFS`, `0.705` peak on both). Because v0.1.2 samples on GPU in `bfloat16` rather than CPU `float32`, free-running token streams differ from v0.1.1 and `mlx-audio` while preserving full voice-direction fidelity; lockstep `Probe` mode keeps the host `float32` path for `<0.001` nats KL parity.
+
+### Earlier M1 Max Baseline
 
 Hardware: Apple M1 Max (64 GB), macOS 26.6.1. Software: MLX-Serve 26.12.2 with MLX 0.33.0. `bench/bench.py` on a
 throwaway server: `voice: "S0"`, `seed: 42`, five fixed requests, 5 runs each per engine, the two engines
