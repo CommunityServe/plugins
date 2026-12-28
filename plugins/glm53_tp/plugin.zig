@@ -22,11 +22,12 @@ const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
 const logitsOf = @import("src/rank.zig").logits;
 const few_rows = @import("src/rank.zig").few_rows;
+const own_pool = @import("src/own_pool.zig");
 const fixture = @import("src/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.2";
+pub const version = "0.4.1";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "glm53_tp",
@@ -80,6 +81,8 @@ pub const Model = struct {
     book: budget.Book = .{},
     /// The guess after the last call, where that was a greedy round.
     ahead: ?drafts.Ahead = null,
+    /// The pool cap to put back, null when this model did not lower it.
+    pool_before: ?usize = null,
 
     fn free(m: *Model) void {
         m.closeOpen();
@@ -129,6 +132,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     m.open = null;
     m.book = .{};
     m.ahead = null;
+    m.pool_before = null;
     errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
     const guesses = config.drafts(whole);
@@ -144,13 +148,16 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     m.rank.kda_tail = try kda_tail.serves(&m.cfg, s);
     // The stacked experts' sources stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
+    m.pool_before = own_pool.lower();
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    const before = m.pool_before;
     trunk.free(m.rank.trunk);
     m.free();
+    own_pool.restore(before);
 }
 
 /// One slot's rows or a token for each of several, the same on both ranks: the host hands each rank the same ids,
@@ -513,4 +520,5 @@ test {
     _ = @import("src/fp8/contract.zig");
     _ = @import("src/fp8/plan.zig");
     _ = @import("src/fp8/split_test.zig");
+    _ = own_pool;
 }

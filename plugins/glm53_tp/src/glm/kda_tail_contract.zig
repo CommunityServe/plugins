@@ -575,6 +575,19 @@ test "glm53_tp: KDA rows keep every slow-gate state and convolution window" {
             try kit.mlx_ops.evalMany(&views);
             for (want, views, [_][]const u8{ "output", "conv", "state" }) |a, b, name| try same(i, name, a, b);
         }
+        // One state written, the others replayed: the same words.
+        const last = try tail.late(&scope, H, x);
+        const layer: tail.Weights = .{ .conv_w = x.conv_w, .a2 = x.a2, .A_log = x.A_log, .dt_bias = x.dt_bias };
+        const end = [_]Array{ last[0], last[1], try tail.lastState(&scope, H, last[2]) };
+        const all: c_int = @intCast(n);
+        const full = [_]Array{ got[0], got[1], try scope.contiguous(try scope.sliceAxis(got[2], 0, all - 1, all)) };
+        try kit.mlx_ops.evalMany(&(end ++ full));
+        for (full, end, [_][]const u8{ "late output", "late conv", "late state" }) |b, l, name| try same(n, name, b, l);
+        for (1..n) |keep| {
+            const state = try tail.back(&scope, &layer, H, x.state_in, last[1], last[2], @intCast(keep), lb);
+            try mlx.check(mlx.mlx_array_eval(state));
+            try same(keep, "replayed state", serial[keep - 1][2], state);
+        }
         // Give the second row the stale convolution window but the correct recurrent state.
         if (n == 2) {
             var stale = base;

@@ -5,9 +5,9 @@ const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 
 /// The most requests of a round.
-pub const max_requests = 16;
-/// The most rows it reads.
-pub const max_rows = 64;
+pub const max_requests = 32;
+/// The most rows it reads: the widest block of 16 requests. What a round's rows cost keeps it narrower, for 32 too.
+pub const max_rows = 256;
 /// The most drafts of one request, guessed or copied.
 pub const max_drafts = rounds.MAX_DRAFTS;
 /// The widest round whose rows each get the words they have alone.
@@ -22,17 +22,20 @@ const retry_every = 31;
 /// The requests whose records are kept: with more of them alive than a round takes, groups draft in turn.
 const max_records = 4 * max_requests;
 
-/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured, the link's is an
-/// estimate. Only the ratios matter.
+/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured up to 256 rows: a
+/// further one costs 1.06 ms from 64 to 96, 0.50 behind them. The link's part is an estimate. Only the ratios matter.
 const Cost = struct {
     fixed: f32,
     row: f32,
 
     const exact: Cost = .{ .fixed = 15, .row = 4.4 };
     const wide: Cost = .{ .fixed = 91, .row = 1.22 };
+    /// By then nearly every expert is read, and a further row adds its own arithmetic alone.
+    const crowd: Cost = .{ .fixed = 148.6, .row = 0.62 };
+    const crowd_rows = 96;
 
     fn of(rows: usize) f32 {
-        const c: Cost = if (rows <= exact_rows) exact else wide;
+        const c: Cost = if (rows <= exact_rows) exact else if (rows <= crowd_rows) wide else crowd;
         return c.fixed + c.row * @as(f32, @floatFromInt(rows));
     }
 };
@@ -59,9 +62,9 @@ pub const Offer = struct {
     }
 };
 
-/// The most rows a round of `requests` reads.
+/// The most rows a round of `requests` reads. A request's bill holds the states of `exact_rows` of them.
 pub fn limit(requests: usize) usize {
-    return if (requests <= exact_requests) exact_rows else max_rows;
+    return if (requests <= exact_requests) exact_rows else @min(max_rows, requests * exact_rows);
 }
 
 /// Fills every offer's `take`.
@@ -226,17 +229,22 @@ test "glm53_tp: a full group reads three guesses each where nearly all stay, two
         .{ .{ 0.72, 0.58, 0.45 }, 2 },
         .{ .{ 0.2, 0.2, 0.2 }, 0 },
     }) |c| {
-        var offers = alike(max_requests, &c[0]);
-        share(&offers);
-        for (offers) |o| try testing.expectEqual(c[1], o.take);
+        inline for (.{ 16, max_requests }) |n| {
+            var offers = alike(n, &c[0]);
+            share(&offers);
+            for (offers) |o| try testing.expectEqual(c[1], o.take);
+        }
     }
 }
 
 test "glm53_tp: a round never reads more than its rows, and up to three requests stay within an exact one" {
     const long: [max_drafts]f32 = @splat(0.99);
-    var most = alike(max_requests, &long);
-    share(&most);
-    try testing.expectEqual(max_rows, rowsOf(&most));
+    inline for (.{ 16, max_requests }) |n| {
+        var most = alike(n, &long);
+        share(&most);
+        try testing.expectEqual(max_rows, rowsOf(&most));
+    }
+    try testing.expectEqual(4 * exact_rows, limit(4));
     inline for (.{ 2, 3 }) |n| {
         var few = alike(n, &long);
         share(&few);
@@ -247,14 +255,37 @@ test "glm53_tp: a round never reads more than its rows, and up to three requests
 
 test "glm53_tp: the drafts likeliest to stay are read first, whoever offers them" {
     const copy: [max_drafts]f32 = @splat(0.98);
-    var offers = alike(max_requests, &.{ 0.9, 0.5, 0.5 });
+    var offers = alike(16, &.{ 0.9, 0.2, 0.2 });
     for (offers[0..4]) |*o| o.* = .init(&copy);
     offers[15] = .init(&.{});
     share(&offers);
     try testing.expect(rowsOf(&offers) <= max_rows);
-    for (offers[0..4]) |o| try testing.expect(o.take >= 5);
+    for (offers[0..4]) |o| try testing.expectEqual(max_drafts, o.take);
     for (offers[4..15]) |o| try testing.expectEqual(1, o.take);
     try testing.expectEqual(0, offers[15].take);
+}
+
+test "glm53_tp: requests that copy leave the others of a full group their guesses" {
+    const copy: [max_drafts]f32 = @splat(0.98);
+    var offers = alike(16, &.{ 0.8, 0.8, 0.8 });
+    for (offers[0..5]) |*o| o.* = .init(&copy);
+    share(&offers);
+    for (offers[0..5]) |o| try testing.expectEqual(max_drafts, o.take);
+    for (offers[5..]) |o| try testing.expectEqual(3, o.take);
+}
+
+test "glm53_tp: a draft too unsure for a round of 64 rows is read in a crowded one" {
+    for ([_]struct { usize, usize }{ .{ 3, 3 }, .{ 5, 7 } }) |c| {
+        var each: [7]f32 = @splat(0.999);
+        each[c[0]] = 0.45;
+        var offers = alike(16, each[0 .. c[0] + 2]);
+        share(&offers);
+        for (offers) |o| try testing.expectEqual(c[1], o.take);
+    }
+}
+
+test "glm53_tp: a round's time never falls with its rows" {
+    for (1..max_rows) |n| try testing.expect(Cost.of(n) < Cost.of(n + 1));
 }
 
 test "glm53_tp: a request's record follows its own rounds, and a new request starts afresh" {
@@ -283,7 +314,7 @@ test "glm53_tp: in a larger group a request whose guesses were refused tries one
     var r: Record = .{};
     for (0..20) |_| r.learn(.guess, 3, 0);
     for (0..200) |_| r.learn(.guess, 0, 0);
-    for ([_]usize{ 4, 8, max_requests }) |n| for ([_]bool{ false, true }) |retry| {
+    for ([_]usize{ 4, 8, 16, max_requests }) |n| for ([_]bool{ false, true }) |retry| {
         var offers: [max_requests]Offer = undefined;
         for (offers[0..n]) |*o| o.* = r.offer(.guess, 3, false, .{ .requests = n, .retry = retry });
         share(offers[0..n]);
@@ -296,7 +327,8 @@ test "glm53_tp: a larger group whose guesses seldom stay reads plain rounds, and
     const poor = [_]f32{ 0.59, 0.42, 0.43 };
     const easy = [_]f32{ 0.95, 0.93, 0.93 };
     var prng: std.Random.DefaultPrng = .init(7);
-    for ([_]usize{ 4, 8, max_requests }) |n| {
+    // Among 32 a further row is so cheap that even these guesses pay.
+    for ([_]usize{ 4, 8, 16 }) |n| {
         var b: Book = .{};
         var drafted: [2]usize = @splat(0);
         for (0..600) |turn| {

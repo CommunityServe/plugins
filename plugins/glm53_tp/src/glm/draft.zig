@@ -161,7 +161,7 @@ pub const History = struct {
 
     /// Hands what `all` keep to the GPU.
     pub fn submit(all: []const History) !void {
-        var roots: [4 * ranks.few_rows]Array = undefined;
+        var roots: [4 * ranks.max_slots]Array = undefined;
         var n: usize = 0;
         for (all) |*h| for (std.enums.values(Kept)) |which| {
             const x = h.state(which);
@@ -203,11 +203,11 @@ pub fn read(r: *const Rank, g: *Graph, hs: []History, counts: []const c_int, ids
 pub fn remember(r: *const Rank, sl: Slots, counts: []const c_int, ids: Array, output: Array) !void {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
-    var all: [ranks.few_rows]History = undefined;
+    var all: [ranks.max_slots]History = undefined;
     const hs = all[0..sl.len()];
-    var pairs: [ranks.few_rows]c_int = undefined;
-    var second: [ranks.few_rows]Array = undefined;
-    var before: [2 * ranks.few_rows]Array = undefined;
+    var pairs: [ranks.max_slots]c_int = undefined;
+    var second: [ranks.max_slots]Array = undefined;
+    var before: [2 * ranks.max_slots]Array = undefined;
     var read_by: usize = 0;
     var n: usize = 0;
     var from: c_int = 0;
@@ -258,7 +258,7 @@ pub fn next(r: *const Rank, g: *Graph, hs: []History, ids: Array, before: Array)
     const m = r.trunk;
     const d = &r.draft.?;
     const x = try paired(r, g, ids, before);
-    const counts: [ranks.few_rows]c_int = @splat(@divExact(mlx.getShape(ids)[1], @as(c_int, @intCast(hs.len))));
+    const counts: [ranks.max_slots]c_int = @splat(@divExact(mlx.getShape(ids)[1], @as(c_int, @intCast(hs.len))));
     const part = try g.adopt(try forward.dsaAttn(r, hs, counts[0..hs.len], try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
     const attended = try g.add(x, try g.adopt(try ranks.join(r, part)));
     const fed = try ranks.feedForward(r, &d.layer, @intCast(m.layers.len), try g.adopt(try m.rmsNorm(attended, d.layer.post_norm)));

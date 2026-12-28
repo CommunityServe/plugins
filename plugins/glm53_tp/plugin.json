@@ -2,8 +2,8 @@
   "name": "glm53_tp",
   "title": "GLM-5.3-Flash FP8 - two-Mac tensor pair",
   "kind": "model",
-  "version": "0.3.2",
-  "summary": "GLM-5.3-Flash's FP8 release split across two Macs by tensor (half of every attention head, dense layer and expert on each), served through the server's generic tensor route (--dist tensor). Claims only a pack carrying mlx-serve-glm53_tp.json; any other load of such a pack is refused by name. Text only. Requests decode together, up to 16 of them with drafts from the pack's own draft layer, and prompts are kept for the next turn.",
+  "version": "0.4.1",
+  "summary": "GLM-5.3-Flash's FP8 release split across two Macs by tensor (half of every attention head, dense layer and expert on each), served through the server's generic tensor route (--dist tensor). Claims only a pack carrying mlx-serve-glm53_tp.json; any other load of such a pack is refused by name. Text only. Requests decode together, up to 32 of them with drafts from the pack's own draft layer, and prompts are kept for the next turn.",
   "models": [
     "zai-org/GLM-5.3-Flash as released (E4M3 weights on 128 x 128 scale blocks, dynamic activation scales), whole or cut for one rank, with an empty mlx-serve-glm53_tp.json beside config.json on both Macs"
   ],

@@ -18,7 +18,8 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
   `weight_block_size` [128, 128].
 
 **Served:** text, for several requests at once, with drafts and the prompt cache. **Not served:** images, streamed
-experts, layer capture. There are no settings.
+experts, layer capture. The plugin has no settings of its own; for more than 16 requests at once start the first Mac with
+`--max-concurrent 32`.
 
 ## What it does
 
@@ -37,10 +38,10 @@ experts, layer capture. There are no settings.
 - **Prompt cache.** A rank's state lives in the host's caches: a latent and an index row a token in the sparse
   attention layers, a recurrent state in the others. The host keeps both on each rank and restores them on the next
   turn. The draft layer's rows and the trunk's last output live there too, so a restored prompt drafts at once.
-- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and the
+- **Several requests.** A token for each of up to 32 requests runs as the rows of one forward, with the launches and the
   sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the bits it
-  has alone. Up to 16 requests draft together: the draft layer guesses for all of them at once, and their blocks, each
-  of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds those
+  has alone. Up to 32 requests draft together: the draft layer guesses for all of them at once, and their blocks, each
+  of its own length, run as one forward of up to 16 rows a request and 256 in all. Guesses and copies compete for the rows: the plugin adds those
   likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. Four requests
   or more draft only where that beats their plain round by 15 %, and otherwise try one guess each every 31 rounds. A
   round of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs
@@ -58,7 +59,7 @@ experts, layer capture. There are no settings.
 | In the server or its kit | Without it |
 |---|---|
 | `Caps.tensor_batched`, a plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)), `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | Required |
-| Tensor groups that keep a prompt whose end the last pass takes along (`tensor_folds_prompt_tail`), not on mlx-serve main yet | One short pass more for every prompt |
+| Tensor groups that keep a prompt whose end the last pass takes along (`tensor_folds_prompt_tail`), on mlx-serve main | One short pass more for every prompt |
 
 ## Speed
 

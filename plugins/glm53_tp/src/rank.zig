@@ -18,6 +18,7 @@ const one_row = @import("glm/one_row.zig");
 const block = @import("glm/rows.zig");
 const prefetch = @import("glm/prefetch.zig");
 const Draft = @import("glm/draft.zig").Draft;
+const budget = @import("budget.zig");
 
 const Array = mlx.mlx_array;
 
@@ -42,6 +43,9 @@ pub const Rank = struct {
 /// The widest call each of whose rows gets the words it has alone, a token's or a verified block's: what a block commits
 /// is then what plain decode says.
 pub const few_rows = glm5.HC_PRE_MAX_ROWS;
+
+/// The most slots of a call.
+pub const max_slots = budget.max_requests;
 
 fn collective(r: *const Rank, g: *Graph, x: Array, comptime which: enum { sum, gather }) !Array {
     var out: abi.Array = .{};
@@ -78,6 +82,62 @@ pub fn project(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
     if (mlx.getShape(x)[1] > few_rows) return fp8.linear(x, l.w, l.s, r.s());
     return block.tiled(r.s(), x, fp8_rows, Linear{ .r = r, .l = l });
 }
+
+/// The rows MLX's matrix kernel for few rows takes. It adds a wider product in another order, so a row's words change.
+const thin_rows = 64;
+
+/// Where the piece of a round's `rows` that starts at `from` ends. MLX adds a product of one row, of up to 5, 10 and 15 each
+/// in an order of its own, so no piece has fewer rows than the narrowest round that comes here.
+fn pieceEnd(from: c_int, rows: c_int) c_int {
+    const left = rows - from;
+    if (left <= thin_rows) return rows;
+    return from + @as(c_int, if (left <= thin_rows + few_rows) thin_rows / 2 else thin_rows);
+}
+
+/// `x` `[1, S, K]` through a BF16 projection, a group's round: every row has the words it has in one of up to
+/// `thin_rows`, whatever the others read. More rows than a round has are a prompt's, in one product.
+pub fn thin(s: mlx.mlx_stream, x: Array, call: anytype) !Array {
+    const rows = mlx.getShape(x)[1];
+    if (rows <= thin_rows or rows > budget.max_rows) return call.run(x);
+    var g = Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    var parts: [@divExact(budget.max_rows, thin_rows)]Array = undefined;
+    var n: usize = 0;
+    var from: c_int = 0;
+    while (from < rows) : (n += 1) {
+        const end = pieceEnd(from, rows);
+        parts[n] = try g.adopt(try call.run(try g.sliceAxis(x, 1, from, end)));
+        from = end;
+    }
+    return g.escape(try g.concat(parts[0..n], 1));
+}
+
+/// `project` and the trunk's plain product as calls of `thin`.
+pub const Project = struct {
+    r: *const Rank,
+    l: *const trunk.Linear,
+
+    pub fn run(c: Project, x: Array) !Array {
+        return project(c.r, c.l, x);
+    }
+};
+
+pub const Product = struct {
+    m: *const trunk.Model,
+    l: *const trunk.Linear,
+
+    pub fn run(c: Product, x: Array) !Array {
+        return c.m.mm(c.l, x);
+    }
+};
+
+const Head = struct {
+    m: *const trunk.Model,
+
+    pub fn run(c: Head, x: Array) !Array {
+        return c.m.lmHead(x);
+    }
+};
 
 const Linear = struct {
     r: *const Rank,
@@ -215,7 +275,7 @@ fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Arra
 /// The rows a head reads for the last one's logits: enough that they are the words it has among every row's.
 pub const tail_rows = kit.bases.kda_hybrid.host.head_tail_rows;
 
-/// The logits `[S, V]` of `h` `[1, S, H]`, or of its last row alone.
+/// The logits `[S, V]` of a round's rows `h` `[1, S, H]`, or of a prompt's last row alone.
 pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
@@ -225,7 +285,8 @@ pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
         return g.escape(try vocabulary(r, &g, try g.adopt(try block.dense(g.s, read, try g.transpose(r.trunk.head.w, &.{ 1, 0 })))));
     }
     const read = if (last and rows > tail_rows) try g.sliceAxis(h, 1, rows - tail_rows, rows) else h;
-    const part = try g.adopt(try r.trunk.lmHead(read));
+    const head: Head = .{ .m = r.trunk };
+    const part = try g.adopt(if (last) try head.run(read) else try thin(g.s, read, head));
     const held = mlx.getShape(read)[1];
     return g.escape(try vocabulary(r, &g, if (last) try g.sliceAxis(part, 1, held - 1, held) else part));
 }
@@ -234,4 +295,78 @@ pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
 pub fn vocabulary(r: *const Rank, g: *Graph, part: Array) !Array {
     const parts = try collective(r, g, part, .gather);
     return g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ mlx.getShape(part)[1], -1 });
+}
+
+test "glm53_tp: a round's rows go in products of up to 64, more rows than a round has in one" {
+    const s = if (mlx.metalKernelsAvailable() and !mlx.virtualGpu()) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const Count = struct {
+        n: *usize,
+
+        pub fn run(c: @This(), x: Array) !Array {
+            c.n.* += 1;
+            var y = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&y, x));
+            return y;
+        }
+    };
+    for ([_][2]usize{ .{ 1, 1 }, .{ 64, 1 }, .{ 65, 2 }, .{ budget.max_rows, 4 }, .{ budget.max_rows + 1, 1 }, .{ 9000, 1 } }) |c| {
+        var products: usize = 0;
+        const shape = [_]c_int{ 1, @intCast(c[0]), 2 };
+        const y = try g.adopt(try thin(s, try g.zeros(&shape, .bfloat16), Count{ .n = &products }));
+        try std.testing.expectEqualSlices(c_int, &shape, mlx.getShape(y));
+        try std.testing.expectEqual(c[1], products);
+    }
+}
+
+test "glm53_tp: a round's pieces cover it in order, and none is narrower than a round that is not cut" {
+    for (few_rows + 1..budget.max_rows + 1) |n| {
+        const rows: c_int = @intCast(n);
+        var from: c_int = 0;
+        var pieces: usize = 0;
+        while (from < rows) : (pieces += 1) {
+            const end = pieceEnd(from, rows);
+            errdefer std.debug.print("{d} rows, {d} to {d}\n", .{ rows, from, end });
+            try std.testing.expect(end - from > few_rows and end - from <= thin_rows and end <= rows);
+            from = end;
+        }
+        try std.testing.expectEqual((n + thin_rows - 1) / thin_rows, pieces);
+    }
+}
+
+test "glm53_tp: a row of a round has the bits it has among 64, whatever the round's width" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const Matmul = struct {
+        s: mlx.mlx_stream,
+        w: Array,
+
+        pub fn run(c: @This(), x: Array) !Array {
+            var y = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_matmul(&y, x, c.w, c.s));
+            return y;
+        }
+    };
+    const key = try g.call(mlx.mlx_random_key, .{11});
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, budget.max_rows, 4096 }, 3, mlx.mlx_dtype.bfloat16, 0, 1, key });
+    // The narrow gates and a wide projection, in the loader's transposed view.
+    for ([_]c_int{ 32, 128, 4096 }) |out| {
+        const w = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ out, 4096 }, 2, mlx.mlx_dtype.bfloat16, 0, 0.0156, key });
+        const call: Matmul = .{ .s = s, .w = try g.transpose(w, &.{ 1, 0 }) };
+        var among: [budget.max_rows / thin_rows]Array = undefined;
+        for (&among, 0..) |*y, i| y.* = try g.adopt(try call.run(try g.sliceAxis(x, 1, @intCast(i * thin_rows), @intCast((i + 1) * thin_rows))));
+        const want = try g.concat(&among, 1);
+        for ([_]c_int{ 17, 33, 63, 65, 66, 70, 75, 79, 80, 97, 129, 143, 160, 193, 213, 256 }) |rows| {
+            errdefer std.debug.print("{d} rows to {d}\n", .{ rows, out });
+            const got = try g.adopt(try thin(s, try g.sliceAxis(x, 1, 0, rows), call));
+            try kit.mlx_ops.expectBitEqual(got, try g.sliceAxis(want, 1, 0, rows));
+        }
+    }
 }

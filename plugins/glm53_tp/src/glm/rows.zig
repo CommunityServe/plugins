@@ -169,10 +169,10 @@ pub fn heads(g: *Graph, x: Array, w: Array) anyerror!Array {
 }
 
 /// Whether MLX's product of one query's weights with 512-wide keys takes the same path for each of `rows` queries from
-/// `pos` on: on NAX it splits K at 1025 keys and splits it otherwise at 2049.
+/// `pos` on, and for all at once: on NAX it splits K at 1025 keys and otherwise at 2049, for up to 512 outputs, 16 rows.
 pub fn samePath(pos: c_int, rows: c_int) bool {
     const end = pos + rows;
-    return rows <= 15 and (end <= 1024 or (pos >= 1024 and end <= 2048));
+    return rows <= max_rows and (end <= 1024 or (pos >= 1024 and end <= 2048));
 }
 
 /// The queries `q` `[S, h, r]` of the last S rows of `keys` `[1, T, r]`, each over the rows up to its own: `[S, h, r]`.
@@ -181,21 +181,49 @@ pub fn attend(g: *Graph, q: Array, keys: Array, scale: f32) !Array {
     const end = mlx.getShape(keys)[1];
     const together = rows > 1 and h == 32 and r == 512 and mlx.mlx_array_dtype(keys) == .bfloat16 and samePath(end - rows, rows) and
         mlx.streamIsGpu(g.s) and kit.mlx_device.naxAvailable();
+    if (together) {
+        const all = try g.reshape(keys, &.{ end, r });
+        const weights = try causalWeights(g, q, all, scale);
+        return g.reshape(try g.matmul(try g.reshape(weights, &.{ rows * h, end }), all), &.{ rows, h, r });
+    }
     var parts: [max_rows]Array = undefined;
     const each = parts[0..@intCast(rows)];
     for (each, 0..) |*part, index| {
         const i: c_int = @intCast(index);
         const query = try g.reshape(try g.sliceAxis(q, 0, i, i + 1), &.{ 1, h, 1, r });
-        const len = end - rows + i + 1;
-        const seen = try g.sliceAxis(keys, 1, 0, len);
-        if (together) {
-            const weights = try g.adopt(try glm5.latentWeights(g.s, query, seen, null, scale));
-            part.* = if (len == end) weights else try g.padAxis(weights, 2, 0, end - len);
-        } else part.* = try g.adopt(try glm5.latentAttendFolded(g.s, query, seen, null, scale));
+        part.* = try g.adopt(try glm5.latentAttendFolded(g.s, query, try g.sliceAxis(keys, 1, 0, end - rows + i + 1), null, scale));
     }
-    const all = if (rows == 1) each[0] else try g.concat(each, 0);
-    const out = if (together) try g.matmul(try g.reshape(all, &.{ rows * h, end }), try g.reshape(keys, &.{ end, r })) else all;
-    return g.reshape(out, &.{ rows, h, r });
+    return g.reshape(if (rows == 1) each[0] else try g.concat(each, 0), &.{ rows, h, r });
+}
+
+/// The rows a score product takes at once: for up to 64 outputs MLX's NAX kernel computes each 32 of them on their own,
+/// so a row's 32 heads get the words they have alone.
+const score_rows = 2;
+
+/// The weights `[S, h, T]` of the queries `q` `[S, h, r]` of the last S rows of `keys` `[T, r]`, zeros behind a query's
+/// own row. A later key's score is the lowest there is: it adds nothing to the softmax, as the end of a short row does.
+fn causalWeights(g: *Graph, q: Array, keys: Array, scale: f32) !Array {
+    const rows, const h, const r = mlx.getShape(q)[0..3].*;
+    const end = mlx.getShape(keys)[0];
+    const turned = try g.transpose(keys, &.{ 1, 0 });
+    const scaled = try g.mulScalar(q, scale);
+    var parts: [max_rows / score_rows]Array = undefined;
+    var n: usize = 0;
+    var from: c_int = 0;
+    while (from < rows) : (from += score_rows) {
+        const to = @min(rows, from + score_rows);
+        parts[n] = try g.matmul(try g.reshape(try g.sliceAxis(scaled, 0, from, to), &.{ (to - from) * h, r }), turned);
+        n += 1;
+    }
+    const scores = try g.reshape(try g.concat(parts[0..n], 0), &.{ rows, h, end });
+    const last = try g.reshape(try g.arange(@floatFromInt(end - rows), @floatFromInt(end), 1, .int32), &.{ rows, 1, 1 });
+    const later = try g.greater(try g.reshape(try g.arange(0, @floatFromInt(end), 1, .int32), &.{ 1, 1, end }), last);
+    return masked(g, scores, later);
+}
+
+/// The softmax of `scores` `[S, h, W]` without the keys that `out` `[S, 1, W]` names.
+fn masked(g: *Graph, scores: Array, out: Array) !Array {
+    return g.softmax(try g.where(out, try g.scalarLike(scores, -std.math.inf(f32)), scores), -1, true);
 }
 
 /// The keys one row picks: 512 pools of four and an unfinished pool's rows.
@@ -221,22 +249,24 @@ pub fn attendPicked(g: *Graph, q: Array, latent: Array, ids: Array, scale: f32) 
     return if (rows == 1) each[0] else g.concat(each, 0);
 }
 
-/// One gather for every row; each mask and softmax sees one query, as it does alone.
+/// One gather for every row; each product sees one query, as it does alone.
 fn operands(g: *Graph, q: Array, latent: Array, ids: Array, scale: f32) !struct { weights: Array, keys: Array } {
-    const rows, const h, const r = mlx.getShape(q)[0..3].*;
+    const rows = mlx.getShape(q)[0];
+    const r = mlx.getShape(q)[2];
     const wide = mlx.getShape(ids)[2];
     const each = try g.reshape(ids, &.{ rows, wide });
     const safe = try g.maximum(each, try g.adopt(mlx.mlx_array_new_int(0)));
-    const valid = try g.reshape(try g.greater(each, try g.adopt(mlx.mlx_array_new_int(-1))), &.{ rows, 1, wide });
+    const none = try g.reshape(try g.less(each, try g.adopt(mlx.mlx_array_new_int(0))), &.{ rows, 1, wide });
     const keys = try g.take(try g.reshape(latent, &.{ -1, r }), safe, 0);
+    const turned = try g.transpose(keys, &.{ 0, 2, 1 });
+    const scaled = try g.mulScalar(q, scale);
     var parts: [max_rows]Array = undefined;
-    const weights = parts[0..@intCast(rows)];
-    for (weights, 0..) |*part, index| {
+    const scores = parts[0..@intCast(rows)];
+    for (scores, 0..) |*part, index| {
         const i: c_int = @intCast(index);
-        const query = try g.reshape(try g.sliceAxis(q, 0, i, i + 1), &.{ 1, h, 1, r });
-        part.* = try g.adopt(try glm5.latentWeights(g.s, query, try g.sliceAxis(keys, 0, i, i + 1), try g.sliceAxis(valid, 0, i, i + 1), scale));
+        part.* = try g.matmul(try g.sliceAxis(scaled, 0, i, i + 1), try g.sliceAxis(turned, 0, i, i + 1));
     }
-    return .{ .weights = try g.concat(weights, 0), .keys = keys };
+    return .{ .weights = try masked(g, try g.concat(scores, 0), none), .keys = keys };
 }
 
 pub const split_source = @embedFile("kernels/sparse_split.metal");
@@ -411,7 +441,7 @@ test "glm53_tp: joined attention stays on one MLX path" {
             for (limit - 16..limit + 17) |pos| {
                 const end = pos + width;
                 const same = end <= 1024 or (pos >= 1024 and end <= 2048);
-                try t.expectEqual(width <= 15 and same, samePath(@intCast(pos), @intCast(width)));
+                try t.expectEqual(same, samePath(@intCast(pos), @intCast(width)));
             }
         }
     }
@@ -457,6 +487,69 @@ test "glm53_tp: joined attention matches causal MLX rows and rejects a future ke
                 const bad = try halves(try g.adopt(try glm5.latentAttendFolded(s, try g.reshape(try g.sliceAxis(input, 0, 0, 1), &.{ 1, 32, 1, 512 }), future, null, 0.0625)));
                 try t.expect(!std.mem.eql(u16, ref[0 .. 32 * 512], bad[0 .. 32 * 512]));
             }
+        }
+    }
+}
+
+test "glm53_tp: rows that pick their keys give the words each has alone" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var root = Graph.init(t.allocator, s);
+    defer root.deinit();
+    const held = 2600;
+    const data = try t.allocator.alloc(f32, held * 512);
+    defer t.allocator.free(data);
+    var rng = std.Random.DefaultPrng.init(2051);
+    for (data) |*v| v.* = rng.random().floatNorm(f32);
+    const latent = try root.astype(try root.fromSlice(f32, data, &.{ 1, 1, held, 512 }), .bfloat16);
+    const q = try root.astype(try root.fromSlice(f32, data[0 .. max_rows * 32 * 512], &.{ max_rows, 32, 512 }), .bfloat16);
+    // Other keys for every row, and an unfinished pool of 0 to 3.
+    var ids: [max_rows * picks]i32 = undefined;
+    for (0..max_rows) |i| for (0..picks) |k| {
+        ids[i * picks + k] = if (k < 2048 + i % 4) @intCast((k + 31 * i) % held) else -1;
+    };
+    const named = try root.fromSlice(i32, &ids, &.{ 1, max_rows, picks });
+    for ([_]c_int{ 2, 5, max_rows }) |rows| {
+        var g = root.scope();
+        defer g.deinit();
+        const got = try halves(try attendPicked(&g, try g.sliceAxis(q, 0, 0, rows), latent, try g.sliceAxis(named, 1, 0, rows), 0.0625));
+        for (0..@intCast(rows)) |i| {
+            const r: c_int = @intCast(i);
+            const alone = try halves(try attendPicked(&g, try g.sliceAxis(q, 0, r, r + 1), latent, try g.sliceAxis(named, 1, r, r + 1), 0.0625));
+            try t.expectEqualSlices(u16, alone, got[i * 32 * 512 ..][0 .. 32 * 512]);
+        }
+    }
+}
+
+test "glm53_tp: the joined weights are each query's own over the keys up to its row, and nothing behind it" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var root = Graph.init(t.allocator, s);
+    defer root.deinit();
+    const end = 21;
+    // Small whole numbers: every order of a sum gives the same words.
+    var data: [end * 8]f32 = undefined;
+    for (&data, 0..) |*x, i| x.* = @floatFromInt(@as(i32, @intCast(i * 7 % 5)) - 2);
+    const keys = try root.astype(try root.fromSlice(f32, &data, &.{ end, 8 }), .bfloat16);
+    for (1..max_rows + 1) |width| {
+        var g = root.scope();
+        defer g.deinit();
+        const rows: c_int = @intCast(width);
+        const q = try g.reshape(try g.sliceAxis(try g.reshape(keys, &.{-1}), 0, 3, 3 + rows * 8), &.{ rows, 2, 4 });
+        const own = try g.sliceAxis(keys, 1, 0, 4);
+        const got = try g.astype(try causalWeights(&g, q, own, 0.5), .float32);
+        try kit.mlx_ops.evalMany(&.{got});
+        for (0..width) |i| {
+            const len: c_int = end - rows + @as(c_int, @intCast(i)) + 1;
+            const at: c_int = @intCast(i);
+            const query = try g.reshape(try g.sliceAxis(q, 0, at, at + 1), &.{ 1, 2, 1, 4 });
+            const alone = try g.adopt(try glm5.latentWeights(s, query, try g.reshape(try g.sliceAxis(own, 0, 0, len), &.{ 1, len, 4 }), null, 0.5));
+            const want = try g.contiguous(try g.astype(try g.padAxis(alone, 2, 0, end - len), .float32));
+            try kit.mlx_ops.evalMany(&.{want});
+            const n = 2 * end;
+            try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..n], mlx.mlx_array_data_float32(got).?[i * n ..][0..n]);
         }
     }
 }

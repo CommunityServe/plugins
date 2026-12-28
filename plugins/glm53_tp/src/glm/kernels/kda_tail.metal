@@ -2,6 +2,16 @@
 // One BF16 pair head per group. Keep MLX Safe math and the rounding points of
 // gdn_prework, MLX GEMV (4096 x 128), kda_percore and gdn_normgate (see NOTICE).
 constexpr uint W = HEADS * 128, C = 3 * W;
+// LATE: of several rows the last one's state alone, and behind it each row's first-stage forget gate and beta, F32.
+// BACK: the state after fewer of those rows, from the same words by the same steps.
+constexpr uint GATES = W * 128, GATE = 128 + HEADS;
+#ifdef BACK
+#define A1(i) late[GATES + rw * GATE + (i)]
+#define BETA bfloat(late[GATES + rw * GATE + 128 + h])
+#else
+#define A1(i) float(a1[rw * 128 + (i)])
+#define BETA b_in[rw * HEADS + h]
+#endif
 const uint tid = thread_position_in_threadgroup.x, lane = tid % 32, sg = tid / 32;
 const uint h = threadgroup_position_in_grid.x, base = h * 128;
 threadgroup bfloat qs[128], ks[128], vs[128], zs[128], ys[128];
@@ -19,7 +29,11 @@ for (int i = 0; i < 4; ++i) st[i] = S[i];
 const uint ROWS = WINDOW ? qkv_shape[1] : 1;
 for (uint rw = 0; rw < ROWS; ++rw) {
 
+#ifdef BACK
+if (sg == 1 || sg == 2) {
+#else
 if (sg < 3) {
+#endif
     bfloat act[4];
     float sumsq = 0.0f;
     for (uint i = 0; i < 4; ++i) {
@@ -36,6 +50,7 @@ if (sg < 3) {
         act[i] = c * sig;
         const float value = float(act[i]);
         sumsq += value * value;
+#ifndef BACK
         if (WINDOW) {
             if (rw == 0) for (uint j = 0; j < 3; ++j) conv_out[j * C + ch] = conv_state[j * C + ch];
             conv_out[(rw + 3) * C + ch] = qkv[rw * C + ch];
@@ -44,6 +59,7 @@ if (sg < 3) {
             conv_out[C + ch] = conv_state[2 * C + ch];
             conv_out[2 * C + ch] = qkv[ch];
         }
+#endif
     }
     if (sg < 2) {
         sumsq = simd_sum(sumsq);
@@ -67,12 +83,20 @@ if (sg < 3) {
 // MLX GEMV reduces four adjacent products per lane, four rows per SIMD group.
 float xa[4], xz[4];
 for (uint n = 0; n < 4; ++n) {
-    xa[n] = float(a1[rw * 128 + lane * 4 + n]);
+    xa[n] = A1(lane * 4 + n);
+#ifndef BACK
     xz[n] = float(z1[rw * 128 + lane * 4 + n]);
+#endif
 }
+#ifdef BACK
+for (uint w = 0; w < 1; ++w) {
+    const bool isA = true;
+    const device bfloat* m = a2;
+#else
 for (uint w = 0; w < 2; ++w) {
     const bool isA = w == 0;
     const device bfloat* m = isA ? a2 : z2;
+#endif
     float r[4] = {0, 0, 0, 0};
     for (uint t = 0; t < 4; ++t)
         for (uint n = 0; n < 4; ++n)
@@ -92,7 +116,7 @@ for (uint w = 0; w < 2; ++w) {
     }
 }
 if (tid == 0) {
-    const bfloat bv = b_in[rw * HEADS + h];
+    const bfloat bv = BETA;
     const bfloat by = bfloat(1) / (bfloat(1) + metal::exp(metal::abs(bv)));
     beta_s = float(bv < bfloat(0) ? by : bfloat(1) - by);
 }
@@ -140,9 +164,21 @@ yv += simd_shuffle_xor(yv, 4);
 yv += simd_shuffle_xor(yv, 2);
 yv += simd_shuffle_xor(yv, 1);
 if (ln == 0) ys[rg] = bfloat(yv);
+#if defined(LATE) || defined(BACK)
+if (rw + 1 == ROWS) {
+    device float4* O = (device float4*)(state_out + offset);
+    for (int i = 0; i < 4; ++i) O[i] = st[i];
+}
+#else
 device float4* O = (device float4*)(state_out + size_t(rw) * W * 128 + offset);
 for (int i = 0; i < 4; ++i) O[i] = st[i];
+#endif
+#ifdef LATE
+if (h == 0 && tid < 128) state_out[GATES + rw * GATE + tid] = float(a1[rw * 128 + tid]);
+if (tid == 0) state_out[GATES + rw * GATE + 128 + h] = float(b_in[rw * HEADS + h]);
+#endif
 threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifndef BACK
 
 if (sg == 0) {
     float xs[4];
@@ -162,5 +198,6 @@ if (sg == 0) {
         out[rw * W + base + j] = nd * sig;
     }
 }
+#endif
 if (WINDOW) threadgroup_barrier(mem_flags::mem_threadgroup);
 }
