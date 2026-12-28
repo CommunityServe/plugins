@@ -1,0 +1,125 @@
+//! The sparse launches against MLX's own products, on rows drawn at random.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+const Graph = kit.mlx_ops.Graph;
+const sparse = @import("sparse.zig");
+const testing = std.testing;
+
+const Array = mlx.mlx_array;
+
+fn drawn(g: *Graph, shape: []const c_int) !Array {
+    return g.astype(try g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, .float32, 0, 1, Array{} }), .bfloat16);
+}
+
+/// The largest difference of `a` from `b`, as a part of the largest value of `b`.
+fn off(g: *Graph, a: Array, b: Array) !f32 {
+    const x = try g.astype(b, .float32);
+    const d = try g.call(mlx.mlx_abs, .{try g.sub(try g.astype(a, .float32), x)});
+    const most = try g.call(mlx.mlx_max, .{ d, false });
+    const size = try g.call(mlx.mlx_max, .{ try g.call(mlx.mlx_abs, .{x}), false });
+    var y: [2]f32 = undefined;
+    for ([_]Array{ most, size }, &y) |v, *f| {
+        try mlx.check(mlx.mlx_array_eval(v));
+        try mlx.check(mlx.mlx_array_item_float32(f, v));
+    }
+    // `@max` would drop a NaN.
+    try testing.expect(std.math.isFinite(y[0]) and std.math.isFinite(y[1]));
+    return y[0] / y[1];
+}
+
+fn int(g: *Graph, x: c_int) !Array {
+    return g.adopt(mlx.mlx_array_new_int(x));
+}
+
+test "glm54_tp sparse: a row's scores, its best tokens and their attention are those of the plain products" {
+    if (!kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var worst: [2]f32 = @splat(0);
+    // Rows, tokens held and heads. In the last two the first rows have fewer tokens than picks.
+    for ([_][3]c_int{ .{ 1, 9000, 32 }, .{ 2, 9, 32 }, .{ 3, 700, 32 }, .{ 8, 5001, 64 }, .{ 23, 4100, 32 }, .{ 24, 4100, 32 }, .{ 70, 6007, 64 }, .{ 300, 5000, 32 }, .{ 7, 2050, 32 }, .{ 300, 2350, 32 } }) |size| {
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const n, const held, const heads = size;
+        const k = if (held < 2400 and held > 2048) 2048 else @min(@divTrunc(held, 2), 2048);
+        const before = held - n;
+        const q = try drawn(&g, &.{ n, 32, 128 });
+        const w = try g.astype(try drawn(&g, &.{ n, 32 }), .float32);
+        const keys = try drawn(&g, &.{ held, 128 });
+
+        const wide = try g.matmul(try g.astype(try g.reshape(q, &.{ -1, 128 }), .float32), try g.transpose(try g.astype(keys, .float32), &.{ 1, 0 }));
+        const over = try g.maximum(try g.reshape(wide, &.{ n, 32, held }), try g.scalar(0, .float32));
+        const plain = try g.reshape(try g.matmul(try g.expandDims(w, 1), over), &.{ n, held });
+        const row = try g.expandDims(try g.arange(@floatFromInt(before), @floatFromInt(held), 1, .int32), 1);
+        const token = try g.expandDims(try g.arange(0, @floatFromInt(held), 1, .int32), 0);
+        const reads = try g.call(mlx.mlx_greater_equal, .{ row, token });
+        const zero = try g.scalar(0, .float32);
+        const got = (try sparse.scores(&g, q, w, keys, before)).?;
+        worst[0] = @max(worst[0], try off(&g, try g.where(reads, got, zero), try g.where(reads, plain, zero)));
+
+        // The kernels for a few rows and for many give the same bits, or a round and a prompt could choose other tokens.
+        if (n < 24) {
+            const again = (try sparse.scores(&g, try g.concat(&@as([24]Array, @splat(q)), 0), try g.concat(&@as([24]Array, @splat(w)), 0), keys, held)).?;
+            const same = try g.call(mlx.mlx_array_equal, .{ try g.contiguous(try g.where(reads, try g.sliceAxis(again, 0, 0, n), zero)), try g.contiguous(try g.where(reads, got, zero)), false });
+            var y = false;
+            try mlx.check(mlx.mlx_array_eval(same));
+            try mlx.check(mlx.mlx_array_item_bool(&y, same));
+            try testing.expect(y);
+        }
+
+        // The best tokens are exactly those of a full sort, of equal scores the earlier one, and come in order.
+        const counts = try g.arange(@floatFromInt(before + 1), @floatFromInt(held + 1), 1, .int32);
+        const some = try g.call(mlx.mlx_round, .{ got, 1 });
+        const best = try g.contiguous(try sparse.top(&g, some, counts, k));
+        const values = try g.contiguous(some);
+        for ([_]Array{ best, values }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        const ids = mlx.mlx_array_data_int32(best).?;
+        const all = mlx.mlx_array_data_float32(values).?;
+        for (0..@intCast(n)) |i| {
+            const count: usize = @intCast(before + 1 + @as(c_int, @intCast(i)));
+            const order = try testing.allocator.alloc(i32, count);
+            defer testing.allocator.free(order);
+            for (order, 0..) |*o, j| o.* = @intCast(j);
+            const mine = all[i * @as(usize, @intCast(held)) ..][0..count];
+            std.mem.sort(i32, order, mine, struct {
+                fn less(v: []const f32, a: i32, b: i32) bool {
+                    const x = v[@intCast(a)];
+                    const y = v[@intCast(b)];
+                    return if (x == y) a < b else x > y;
+                }
+            }.less);
+            const few = @min(count, @as(usize, @intCast(k)));
+            std.mem.sort(i32, order[0..few], {}, std.sort.asc(i32));
+            const picked = ids[i * @as(usize, @intCast(k)) ..][0..@intCast(k)];
+            try testing.expectEqualSlices(i32, order[0..few], picked[0..few]);
+            for (picked[few..]) |x| try testing.expectEqual(sparse.none, x);
+        }
+
+        // Attention over the picks, then over the picks and rows of a second store.
+        const query = try drawn(&g, &.{ heads, n, 576 });
+        const rows = try drawn(&g, &.{ held, 576 });
+        const more = try drawn(&g, &.{ 40, 576 });
+        const apart = [2]Array{ try g.contiguous(try g.sliceAxis(rows, 1, 0, 512)), try g.contiguous(try g.sliceAxis(rows, 1, 512, 576)) };
+        const second: sparse.Store = .{ .latent = try g.contiguous(try g.sliceAxis(more, 1, 0, 512)), .rot = try g.contiguous(try g.sliceAxis(more, 1, 512, 576)) };
+        const known = try g.where(try g.less(best, try int(&g, held)), best, try int(&g, -1));
+        const near = try g.add(try g.expandDims(try g.arange(@floatFromInt(held - 1), @floatFromInt(held + 40), 1, .int32), 0), try g.zeros(&.{ n, 1 }, .int32));
+        const joined = try g.concat(&.{ known, try g.where(try g.call(mlx.mlx_equal, .{ near, try int(&g, held + 7) }), try int(&g, -1), near) }, 1);
+        for ([_]bool{ false, true }) |two| {
+            const names = if (two) joined else known;
+            const store = if (two) try g.concat(&.{ rows, more }, 0) else rows;
+            const x = try g.astype(try g.take(store, try g.maximum(names, try int(&g, 0)), 0), .float32);
+            const y = try g.mulScalar(try g.matmul(try g.astype(try g.transpose(query, &.{ 1, 0, 2 }), .float32), try g.transpose(x, &.{ 0, 2, 1 })), 0.05);
+            const read = try g.expandDims(try g.call(mlx.mlx_greater_equal, .{ names, try int(&g, 0) }), 1);
+            const share = try g.softmax(try g.where(read, y, try g.scalar(-std.math.inf(f32), .float32)), 2, true);
+            const want = try g.transpose(try g.matmul(share, try g.sliceAxis(x, 2, 0, 512)), &.{ 1, 0, 2 });
+            for ([_]sparse.Store{ .{ .latent = rows, .rot = null }, .{ .latent = apart[0], .rot = apart[1] } }) |form| {
+                worst[1] = @max(worst[1], try off(&g, try sparse.attend(&g, query, form, if (two) second else null, names, 0.05), want));
+            }
+        }
+    }
+    std.debug.print("scores off by {d:.5}, attention by {d:.5} of the largest\n", .{ worst[0], worst[1] });
+    try testing.expect(worst[0] < 1e-3);
+    try testing.expect(worst[1] < 1e-2);
+}

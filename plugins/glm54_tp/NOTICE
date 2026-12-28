@@ -1,0 +1,42 @@
+Parts of plugin.zig (the ABI entry points), src/load.zig (how a rank reads and cuts the pack, and residentBytes) and
+src/parity_test.zig are adapted from plugins/glm53_tp of https://github.com/thoro/mlx-serve-plugins at
+39001551cc2dc9350c029b28665b0a0fad21428e, under its license:
+
+MIT License
+
+Copyright (c) 2026 Thomas Rosenstein
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--------------------------------------------------------------------------------
+The kernels `src/kernels/q4k*.metal` are adapted from mlx-serve's `src/kernels/moe` (https://github.com/ddalcu/mlx-serve),
+with another way to find a group's scale and offset. `src/kernels/top.metal` and `top_header.metal` are mlx-serve's
+`src/kernels/attention/qsa_select_*.metal` joined. mlx-serve is
+
+Copyright (c) 2026 David Dalcu
+
+under the MIT License, whose terms are those above.
+
+The sorted expert kernels among them (`q4k_sorted*.metal`) follow oMLX's `omlx/patches/m5_gather_qmm_nax.py`, and
+`src/kernels/scores.metal`, `attend.metal` and `nax_header.metal` come, by way of mlx-serve's
+`src/plugins/glm5_next/kernels`, from oMLX's `omlx/patches/glm_moe_dsa/indexer_nax.py` and `sparse_mla_nax.py`
+(https://github.com/jundot/omlx). `attend.metal` was changed to read a second store of rows and rows kept with their
+rope keys; `scores_few.metal` was written after `scores.metal`.
+
+Copyright oMLX contributors. Licensed under the Apache License, Version 2.0 (LICENSE-APACHE-2.0).

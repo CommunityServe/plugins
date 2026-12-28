@@ -86,6 +86,18 @@
       "homepage": "https://github.com/davidtai/turboexl3"
     },
     {
+      "name": "glm54_tp",
+      "title": "GLM-5.4 - one Mac or a two-Mac tensor pair",
+      "kind": "model",
+      "version": "0.1.0",
+      "summary": "GLM-5.4 (glm_loop) from MLX affine conversions, whole on one Mac or split across two by tensor through the server's generic tensor route (--dist tensor). Text only. Drafts with the model's own draft layer or a DFlash 2 block drafter where the pack has one. Checked against the official implementation on a tiny random model; run on the released weights at 4 bits.",
+      "models": [
+        "zai-org/GLM-5.4 converted to MLX affine quantization (mlx-vlm tensor names), any bits and group per tensor"
+      ],
+      "requires_mlx_serve": "A server and its kit newer than 26.12.6: mlx-serve main from 1a536b0c on. Load it only into the server whose kit built it.",
+      "fixture": "kit"
+    },
+    {
       "name": "hy4f",
       "title": "Hy4-flash - text runner",
       "kind": "model",
