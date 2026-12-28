@@ -26,10 +26,13 @@ pub const vision = @import("src/vision.zig");
 pub const mtp = @import("src/mtp.zig");
 const draft = @import("src/draft.zig");
 const rank_bytes = @import("src/rank_bytes.zig");
+const own_pool = @import("src/own_pool.zig");
 pub const kernels = @import("src/kernels.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
+/// The library reports it, and the Macs of a pair compare it.
+pub const version = "0.2.4";
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -91,6 +94,8 @@ pub const Model = struct {
     drafter: ?*draft.Drafter = null,
     /// This rank's build and switches. Null in tests whose ranks run one after the other.
     words: ?levers.Words = null,
+    /// The pool cap to put back, null when this model did not lower it.
+    pool_before: ?usize = null,
 
     /// Compares every rank's build and switches where a request starts. Not at load, and not once: a rank may load again
     /// while the others keep their model, and only the request's positions are alike on all of them.
@@ -174,13 +179,16 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer gpa.destroy(m);
     m.* = .{ .cfg = cfg, .caps = ctx.parsed.caps, .s = s, .w = tw, .rank = rank, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh, .words = levers.active.words() };
     if (mh != null) m.drafter = try draft.Drafter.create(m);
+    if (rank.active()) m.pool_before = own_pool.lower();
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    const before = m.pool_before;
     m.deinit();
     gpa.destroy(m);
+    own_pool.restore(before);
 }
 
 pub fn embedIds(sc: *Scope, m: *const Model, ids: Array) !Array {
@@ -718,6 +726,14 @@ test {
     _ = @import("src/contract.zig");
     _ = @import("src/gdp_test.zig");
     _ = @import("src/proof_test.zig");
+    _ = own_pool;
+}
+
+test "nemochonk_tp: the library, the package and plugin.json name one version" {
+    const said = try std.json.parseFromSlice(struct { version: []const u8 }, std.testing.allocator, @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    try std.testing.expectEqualStrings(said.value.version, version);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("build.zig.zon"), "    .version = \"" ++ version ++ "\",") != null);
 }
 
 test "nemochonk_tp passes what `mlx-serve plugin check` runs" {

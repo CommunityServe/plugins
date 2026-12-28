@@ -34,9 +34,6 @@ are set on the plugin's page in the app or in the environment, and must be the s
 | `NEMOCHONK_TP_FAST=1` | The dense weights in 8 bits, for generation and for prompts. Next tokens can change |
 | `NEMOCHONK_TP_EXPERT_VOTE=3` | In a step of 9 to 32 rows each row keeps its 3 strongest experts and takes the others from experts the step already reads (1 to 9). `3,2` also keeps an expert only for more than 2 rows. A reply then depends on the requests it shares a step with |
 
-One more speedup is the server's: with `MLX_SERVE_TP_STEP_OVERLAP=1` in the environment of the Mac that takes the requests, it
-submits the next step without drafts while the last one still runs. The replies stay the same.
-
 Some of the default speedups round in another order than the server's own plugin, so a greedy reply can differ from
 it at a close call between two tokens.
 
@@ -44,20 +41,19 @@ it at a close call between two tokens.
 
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
 - Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
-- The same server and the same build of this plugin on every Mac, and an mlx-serve with the features below.
+- The same server and the same build of this plugin on every Mac (the Macs compare the plugin's version at load), and an mlx-serve with the features below.
 
 | In the server or its kit | Without it |
 |---|---|
 | `Caps.tensor_batched`, `Caps.tensor_media` | Required |
 | `kit.bases.tp`, `mlx_kernel_cache`, `quant.fp4`, `vision.splice` ([#2095](https://github.com/ddalcu/mlx-serve/pull/2095)) | Required |
-| A plugin's own drafter on every rank (`Caps.tensor_drafts` with `Caps.tensor_batched`), not on mlx-serve main yet | One token a step, no drafts |
+| A plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)) | One token a step, no drafts |
 | `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | The server estimates a rank's memory from the size of the pack |
-| `Caps.tensor_lazy_ids`, only in the fork below | `MLX_SERVE_TP_STEP_OVERLAP` has no effect |
 
 ## Speed
 
-Flash on two M5 Ultra with 256 GB each (80 GPU cores), macOS 27.2.1, with `NEMOCHONK_TP_FAST=1` and `MLX_SERVE_TP_STEP_OVERLAP=1`, on fork
-releases that have all of the above:
+Flash on two M5 Ultra with 256 GB each (80 GPU cores), macOS 27.2.1, with `NEMOCHONK_TP_FAST=1`, on fork releases that have all of the above.
+Those also overlapped steps without drafts (`MLX_SERVE_TP_STEP_OVERLAP=1`), which newer servers do not:
 
 | | Tokens a second |
 |---|---:|
@@ -66,7 +62,7 @@ releases that have all of the above:
 | Decode, 16 requests at once, 8 of them sampled, short lists, all together with their prompts (0.2.0, [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), two waves) | 373 and 379 |
 | Prefill, 99,804 tokens, 7 of them cached: the first token after 33.0 s (0.2.0, `mac-20261226`, one run) | 3,028 |
 
-Not measured: Nano, the plugin without `NEMOCHONK_TP_FAST`, mlx-serve main, other chips.
+Not measured: this version, Nano, the plugin without `NEMOCHONK_TP_FAST`, mlx-serve main, other chips.
 
 ## Start
 
@@ -91,7 +87,7 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 
 ## Install and test
 
-This repository's shared kit (26.12.3) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
+This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
 server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
 under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
 mlx-serve main and the fork release `mac-20261226` also call `rank_bytes` with its arguments in different orders. Neither server

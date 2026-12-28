@@ -123,6 +123,7 @@ const step_files = .{
     "../build.zig.zon",                    "../config.zig",                              "../plugin.zig",                       "decode_rows.zig",
     "draft.zig",                           "dsa.zig",                                    "gdp.zig",                             "halves.zig",
     "head_cache.zig",                      "kernel_text.zig",                            "kernels.zig",                         "levers.zig",
+    "own_pool.zig",
     "moe.zig",                             "mtp.zig",                                    "packed_row.zig",                      "profile.zig",
     "prompt_kernels.zig",                  "rank_bytes.zig",                             "tp.zig",                              "vision.zig",
     "weights.zig",                         "wide_residual.zig",                          "sdk/dsa_nax.zig",                     "sdk/gate_gemm.zig",
