@@ -157,6 +157,8 @@ test "glm54_tp sparse: a row's scores, its best tokens and their attention are t
             try expectBest(all[i * @as(usize, @intCast(held)) ..][0..count], ids[i * @as(usize, @intCast(k)) ..][0..@intCast(k)]);
         }
 
+        const usual = [3]c_int{ sparse.split_rows, sparse.split_span, sparse.split_heads };
+        defer sparse.split_rows, sparse.split_span, sparse.split_heads = usual;
         // Attention over the picks, then over the picks and rows of a second store.
         const query = try drawn(&g, &.{ heads, n, 576 });
         const rows = try drawn(&g, &.{ held, 576 });
@@ -175,11 +177,53 @@ test "glm54_tp sparse: a row's scores, its best tokens and their attention are t
             const share = try g.softmax(try g.where(read, y, try g.scalar(-std.math.inf(f32), .float32)), 2, true);
             const want = try g.transpose(try g.matmul(share, try g.sliceAxis(x, 2, 0, 512)), &.{ 1, 0, 2 });
             for ([_]sparse.Store{ .{ .latent = rows, .rot = null }, .{ .latent = apart[0], .rot = apart[1] } }) |form| {
-                worst[1] = @max(worst[1], try off(&g, try sparse.attend(&g, query, form, if (two) second else null, names, 0.05), want));
+                // A row's keys whole, a tile a threadgroup, and three.
+                for ([_][2]c_int{ .{ 0, 1 }, .{ n, 0 }, .{ n, 1 }, .{ n, 3 } }) |how| {
+                    sparse.split_rows, sparse.split_span = how;
+                    sparse.split_heads = if (@rem(n, 2) == 0) 16 else 32;
+                    worst[1] = @max(worst[1], try off(&g, try sparse.attend(&g, query, form, if (two) second else null, names, 0.05), want));
+                }
             }
         }
     }
     std.debug.print("scores off by {d:.5}, attention by {d:.5} of the largest\n", .{ worst[0], worst[1] });
     try testing.expect(worst[0] < 1e-3);
     try testing.expect(worst[1] < 1e-2);
+}
+
+// A kernel whose threads read what others have yet to write is right in most runs, so one comparison would pass it.
+test "glm54_tp sparse: attention gives the same bits every time, however a row's keys are shared out" {
+    if (!kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const usual = [3]c_int{ sparse.split_rows, sparse.split_span, sparse.split_heads };
+    defer sparse.split_rows, sparse.split_span, sparse.split_heads = usual;
+    for ([_][2]c_int{ .{ 3, 350 }, .{ 8, 2176 }, .{ 2, 100 } }) |size| {
+        const n, const k = size;
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const q = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 32, n, 576 }, 3, .float32, 0, 1, Array{} }), .bfloat16);
+        const rows = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 2 * k, 576 }, 2, .float32, 0, 1, Array{} }), .bfloat16);
+        const ids = try g.contiguous(try g.add(try g.expandDims(try g.mulScalar(try g.arange(0, @floatFromInt(k), 1, .int32), 2), 0), try g.zeros(&.{ n, 1 }, .int32)));
+        for ([_]Array{ q, rows, ids }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        const apart: sparse.Store = .{ .latent = try g.contiguous(try g.sliceAxis(rows, 1, 0, 512)), .rot = try g.contiguous(try g.sliceAxis(rows, 1, 512, 576)) };
+        for ([_]sparse.Store{ .{ .latent = rows, .rot = null }, apart }) |form| {
+            for ([_][2]c_int{ .{ 0, 1 }, .{ n, 1 }, .{ n, 2 }, .{ n, 4 } }) |how| for ([_]c_int{ 16, 32 }) |heads| {
+                sparse.split_rows, sparse.split_span = how;
+                sparse.split_heads = heads;
+                const first = try sparse.attend(&g, q, form, null, ids, 0.05);
+                try mlx.check(mlx.mlx_array_eval(first));
+                for (0..10) |_| {
+                    var h = Graph.init(testing.allocator, s);
+                    defer h.deinit();
+                    var same = try h.adopt(mlx.mlx_array_new_bool(true));
+                    for (0..40) |_| same = try h.call(mlx.mlx_logical_and, .{ same, try h.call(mlx.mlx_array_equal, .{ try sparse.attend(&h, q, form, null, ids, 0.05), first, false }) });
+                    var y = false;
+                    try mlx.check(mlx.mlx_array_eval(same));
+                    try mlx.check(mlx.mlx_array_item_bool(&y, same));
+                    try testing.expect(y);
+                }
+            };
+        }
+    }
 }

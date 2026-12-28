@@ -40,6 +40,8 @@ pub const Limits = struct {
     sorted: c_int = 72,
     /// The routed layer of up to `few` rows in the kit's combined launches.
     combined: bool = true,
+    /// One row's picks are read where the cache has them, as a few rows' are.
+    single: bool = false,
     /// The selection and the attention over it in the launches of `sparse.zig`, where the GPU has matrix units.
     sparse: bool = true,
     /// Every activation in F32, to judge rounding by.
@@ -557,13 +559,13 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
     // A few rows of a long text read few of its tokens. Those are fetched first too.
     var fetched = false;
     // The sparse launch fetches nothing.
-    const direct = n > 1 and m.limits.sparse and c.latent == 512 and c.rope == 64 and r.aside == null and r.first == 0 and sparse.serves(query);
+    const direct = (n > 1 or (m.limits.single and pick == .tokens)) and m.limits.sparse and c.latent == 512 and c.rope == 64 and r.aside == null and r.first == 0 and sparse.serves(query);
     var last: ?Array = null;
     if (visit.cycle == 0) {
         if (!direct and n > 1 and n <= m.limits.few and pick == .tokens and r.aside == null and r.first == 0 and r.st.held() > n * dim(pick.tokens, 1)) {
             fetched = true;
             keys = .{ .whole = try g.reshape(try own.read(g, pick), &.{ n, dim(pick.tokens, 1), -1 }) };
-        } else if (n == 1) {
+        } else if (n == 1 and !direct) {
             const from = try own.read(g, pick);
             keys = .{ .whole = if (pick == .all and r.first > 0 and r.aside == null) try g.sliceAxis(from, 0, r.first, dim(from, 0)) else from };
             pick = .all;
@@ -579,7 +581,7 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
         fetched = anchor.fetched;
     }
     const scale = 1 / @sqrt(@as(f32, @floatFromInt(c.nope + c.rope)));
-    const seen = if (n > 1 and pick == .tokens and (direct or r.st.held() >= m.limits.fetch or n <= m.limits.few)) y: {
+    const seen = if ((n > 1 or direct) and pick == .tokens and (direct or r.st.held() >= m.limits.fetch or n <= m.limits.few)) y: {
         const picked = try AttendPicked.open(g, &r.st, query, scale, keys, pick.tokens, fetched, last, @intCast(c.window), d);
         if (direct) break :y try picked.whole(g, query);
         const each = @as(usize, @intCast(dim(picked.reads, 1))) * @as(usize, @intCast(c.latent + c.rope));

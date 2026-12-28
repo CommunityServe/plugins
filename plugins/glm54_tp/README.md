@@ -11,16 +11,20 @@ It serves GLM-5.4 at 4 bits on two 256 GB M5 Ultras joined by Thunderbolt RDMA. 
 
 | Two M5 Ultras, 4 bits, one run each | |
 |---|---|
-| Read a prompt of 13,547 tokens | 410 tok/s |
-| Read a prompt of 145,817 tokens | 745 tok/s |
-| Read 67,000 more, up to 280,546 | 589 tok/s |
-| Read a prompt of 291,714 tokens | 634 tok/s |
-| Write with 280,546 / 301,935 tokens held | 26 / 22 tok/s |
-| Write after a short prompt: thinking, code, prose, stories | 54, 41, 34, 29 tok/s |
+| Read a prompt of 12,066 tokens | 787 tok/s |
+| Read a prompt of 136,475 tokens | 737 tok/s |
+| Read 123,264 more, up to 259,739 | 610 tok/s |
+| Read a prompt of 291,714 tokens (first version) | 634 tok/s |
+| Write with 136,475 / 259,739 tokens held | 28 / 29 tok/s |
+| Write after a short prompt (earlier build): thinking, code, prose, stories | 54, 41, 34, 29 tok/s |
 | Weights a Mac holds | 203 GiB |
 | Cache a token takes on each Mac | 93 KB |
 
-- The two long chats hid a code in each part of the text, and the answers repeated every code right.
+- Two long chats on earlier builds, of 280,546 and 301,935 tokens, hid a code in each part of the text, and the answers repeated
+  every code right.
+- A round of writing takes 86 ms with 136,475 tokens held and 91 ms with 259,739.
+- This list said 410 tok/s for a prompt of 13,547 tokens before. That was probably a request sent while the server still timed
+  itself after a load.
 - The writing speeds use Red Hat's DFlash 2 drafter for GLM-5.4. Without drafts it writes about 22 tok/s after a short prompt.
 - The forward matches the official `transformers` implementation on a tiny random model, whole and split in two. After 14,000
   tokens through 8 real layers in BF16, rows are 1.2% off the same steps in F32.
@@ -36,6 +40,9 @@ It needs an mlx-serve newer than 26.12.6: main from `1a536b0c` on, built with th
   306,000, against 380 (at 60,000) and 1,696 (at 300,000) in MLX's operations. Other GPUs take MLX's operations.
 - The selector scores tokens with the layout of mlx-serve's DeepSeek-V4.1 kernel, and finds a row's best 2,048 in one
   reading of its scores where a sample's bound holds.
+- For up to 64 rows, such as a round of writing, a row's keys are shared among threadgroups, 128 to 512 keys each, and their
+  parts joined as one softmax. One threadgroup a row left most of the GPU idle. Over 8 rows with 100,000 tokens held the
+  attention went from 0.281 to 0.073 ms, and 8 real layers with 300,000 held from 13.9 to 11.7 ms. The idea is TensorFold's.
 - A prompt's experts run sorted, on the kit's matrix-unit kernel. A token, or one and its drafts, takes combined launches.
 - Two drafters: the model's own draft layer (`model-draft.safetensors`), or a DFlash 2 block drafter
   (`model-dflash.safetensors`), which guesses seven tokens at once. A pack with both uses the second.

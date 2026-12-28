@@ -12,6 +12,7 @@ const Graph = kit.mlx_ops.Graph;
 const Kernel = @import("launch.zig").Kernel;
 const launch = @import("launch.zig").launch;
 const launchAs = @import("launch.zig").launchAs;
+const Int = @import("launch.zig").Int;
 
 const Array = mlx.mlx_array;
 const shapeOf = mlx.getShape;
@@ -40,11 +41,30 @@ var top_kernel: Kernel = .{
     .dtype = "Score",
     .spare = .{ "spare", 2 * 8192 },
 };
-var attend_kernel: Kernel = .{
-    .name = "glm54_attend",
-    .ins = &.{ "q", "qpe", "kv", "pe", "kv2", "pe2", "idx", "params", "scale" },
-    .source = @embedFile("kernels/attend.metal"),
-    .header = units ++ "\n",
+// Rows kept with their rope keys come as one input: Metal does not let two of a kernel's buffers overlap.
+fn attendKernel(comptime name: [*:0]const u8, comptime joined: bool, comptime end: [:0]const u8) Kernel {
+    return .{
+        .name = name,
+        .ins = if (joined) &.{ "q", "qpe", "kv", "kv2", "pe2", "idx", "params", "scale" } else &.{ "q", "qpe", "kv", "pe", "kv2", "pe2", "idx", "params", "scale" },
+        .source = (if (joined) "const device T* pe = kv;\n" else "") ++ @embedFile("kernels/attend.metal") ++ end,
+        .header = units ++ "\n",
+        .out = "out",
+    };
+}
+var attend_kernels = [2]Kernel{
+    attendKernel("glm54_attend", false, @embedFile("kernels/attend_whole.metal")),
+    attendKernel("glm54_attend_joined", true, @embedFile("kernels/attend_whole.metal")),
+};
+// The same over some of a row's keys, and what joins a row's parts.
+var part_kernels = [2]Kernel{
+    attendKernel("glm54_attend_part", false, @embedFile("kernels/attend_part.metal")),
+    attendKernel("glm54_attend_part_joined", true, @embedFile("kernels/attend_part.metal")),
+};
+var join_kernel: Kernel = .{
+    .name = "glm54_attend_join",
+    .ins = &.{"parts"},
+    .source = @embedFile("kernels/attend_join.metal"),
+    .header = "",
     .out = "out",
 };
 
@@ -95,6 +115,30 @@ pub const Store = struct {
     }
 };
 
+/// Up to this many rows, a row's keys are shared among threadgroups: one a row would leave most of the GPU's cores idle.
+pub var split_rows: c_int = 64;
+/// How many tiles of 128 keys a threadgroup then takes; none, what was fastest for that many rows on an M5 Ultra.
+pub var split_span: c_int = 0;
+/// And how many heads.
+pub var split_heads: c_int = 32;
+
+fn spanOf(rows: c_int, tiles: c_int) c_int {
+    if (rows > split_rows) return tiles;
+    const fastest: c_int = if (rows <= 8) 1 else if (rows <= 16) 2 else 4;
+    return @min(if (split_span > 0) split_span else fastest, tiles);
+}
+
+/// The most bytes the parts of up to `rows` rows' attention over `reads` keys take beside its inputs.
+pub fn partBytes(heads: u64, rows: u64, reads: u64) u64 {
+    const tiles: c_int = @intCast((reads + 127) / 128);
+    var most: u64 = 0;
+    for ([_]c_int{ 8, 16, split_rows }) |r| {
+        const n: c_int = @intCast(@min(rows, @as(u64, @intCast(r))));
+        if (n > 0) most = @max(most, heads * @as(u64, @intCast(n * @divTrunc(tiles + spanOf(n, tiles) - 1, spanOf(n, tiles)))) * 516 * 4);
+    }
+    return most;
+}
+
 /// Whether `attend` takes a query `[heads, rows, 576]`.
 pub fn serves(q: Array) bool {
     const qs = shapeOf(q);
@@ -107,12 +151,23 @@ pub fn attend(g: *Graph, q: Array, keys: Store, last: ?Store, ids: Array, scale:
     const qs = shapeOf(q);
     const h = qs[0];
     const n = qs[1];
-    const own = last orelse keys;
-    const params = try ints(g, &.{ n, keys.tokens(), shapeOf(ids)[1], if (last) |l| l.tokens() else 0 });
+    const tiles = @divTrunc(shapeOf(ids)[1] + 127, 128);
+    const span = spanOf(n, tiles);
+    const params = try ints(g, &.{ n, keys.tokens(), shapeOf(ids)[1], if (last) |l| l.tokens() else 0, span });
     const by = try g.adopt(mlx.mlx_array_new_data(&scale, &[_]c_int{1}, 1, .float32));
     const joined = keys.rot == null;
     std.debug.assert(last == null or last.?.rot != null);
-    return launch(g, &attend_kernel, &.{ try g.sliceAxis(q, 2, 0, 512), try g.sliceAxis(q, 2, 512, 576), keys.latent, keys.rot orelse keys.latent, own.latent, own.rot orelse own.latent, ids, params, by }, &.{ h, n, 512 }, .bfloat16, .{ n * 256, @divExact(h, 32), 1 }, .{ 256, 1, 1 }, &.{
-        .{ "KS", if (joined) 576 else 512 }, .{ "PS", if (joined) 576 else 64 }, .{ "PO", if (joined) 512 else 0 },
-    });
+    // Without a second store its places hold two arrays of their own, which nothing reads.
+    const empty: [8]u16 = @splat(0);
+    var other: [2]Array = undefined;
+    for (&other, 0..) |*x, i| x.* = if (last) |l| (if (i == 0) l.latent else l.rot.?) else try g.adopt(mlx.mlx_array_new_data(&empty, &[_]c_int{ 1, 8 }, 2, .bfloat16));
+    const all = [_]Array{ try g.sliceAxis(q, 2, 0, 512), try g.sliceAxis(q, 2, 512, 576), keys.latent, keys.rot orelse keys.latent, other[0], other[1], ids, params, by };
+    const fewer = [_]Array{ all[0], all[1], all[2], all[4], all[5], all[6], all[7], all[8] };
+    const ins: []const Array = if (joined) &fewer else &all;
+    const kinds = [_]Int{ .{ "KS", if (joined) 576 else 512 }, .{ "PS", if (joined) 576 else 64 }, .{ "PO", if (joined) 512 else 0 } };
+    if (span == tiles) return launch(g, &attend_kernels[@intFromBool(joined)], ins, &.{ h, n, 512 }, .bfloat16, .{ n * 256, @divExact(h, 32), 1 }, .{ 256, 1, 1 }, &(kinds ++ .{Int{ "TEAM", 256 }}));
+    const team = 8 * split_heads;
+    const parts = @divTrunc(tiles + span - 1, span);
+    const each = try launchAs(g, &part_kernels[@intFromBool(joined)], ins, &.{ h, n, parts, 516 }, .float32, .bfloat16, .{ n * team, @divExact(h, split_heads), parts }, .{ team, 1, 1 }, &(kinds ++ .{Int{ "TEAM", team }}));
+    return launch(g, &join_kernel, &.{each}, &.{ h, n, 512 }, .bfloat16, .{ n * 128, h, 1 }, .{ 128, 1, 1 }, &.{.{ "P", parts }});
 }

@@ -38,6 +38,13 @@ The sorted expert kernels among them (`q4k_sorted*.metal`) follow oMLX's `omlx/p
 `src/kernels/attend.metal` and `nax_header.metal` come, by way of mlx-serve's
 `src/plugins/glm5_next/kernels`, from oMLX's `omlx/patches/glm_moe_dsa/indexer_nax.py` and `sparse_mla_nax.py`
 (https://github.com/jundot/omlx). `attend.metal` was changed to read a second store of rows and rows kept with their
-rope keys; `scores_few.metal` was written after the scores kernel there.
+rope keys, and to take some of a row's keys; its ends are in `attend_whole.metal` and `attend_part.metal`.
+`scores_few.metal` was written after the scores kernel there.
 
 Copyright oMLX contributors. Licensed under the Apache License, Version 2.0 (LICENSE-APACHE-2.0).
+
+Sharing a row's keys among threadgroups and joining the parts as one softmax (`attend_part.metal`, `attend_join.metal`)
+follows `glm_sparse_split` and `glm_sparse_combine` in TensorFold's `zig/kernels/metal/glm/sparse_nax.metal`
+(https://github.com/ashhart/TensorFold at 8eeb8252361dbd24bd829bbeb9fb44c4864109ef). The code here was written for this plugin.
+
+Copyright 2026 TensorFold contributors. Licensed under the Apache License, Version 2.0 (LICENSE-APACHE-2.0).

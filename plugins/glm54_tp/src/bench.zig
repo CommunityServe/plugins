@@ -109,6 +109,53 @@ test "bench: the token selector's launches" {
     }
 }
 
+// Sparse attention alone, on rows drawn at random and as many keys as the loop's second pass reads.
+test "bench: sparse attention's launches" {
+    if (setting("GLM54_BENCH_ATTEND", 0) == 0) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const times = 8;
+    const held = 100000;
+    for ([_]c_int{ 1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128 }) |n| {
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const drawn = struct {
+            fn go(b: *Graph, shape: []const c_int) !Array {
+                return b.astype(try b.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, .float32, 0, 1, Array{} }), .bfloat16);
+            }
+        }.go;
+        const q = try drawn(&g, &.{ 32, n, 576 });
+        const keys: sparse.Store = .{ .latent = try drawn(&g, &.{ held, 576 }), .rot = null };
+        const ids = try g.astype(try g.mulScalar(try g.call(mlx.mlx_random_uniform, .{ try g.scalar(0, .float32), try g.scalar(held, .float32), &[_]c_int{ n, 2176 }, 2, .float32, Array{} }), 1), .int32);
+        for ([_]Array{ q, keys.latent, ids }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        std.debug.print("held {d}, {d} rows:", .{ held, n });
+        const usual = [3]c_int{ sparse.split_rows, sparse.split_span, sparse.split_heads };
+        defer sparse.split_rows, sparse.split_span, sparse.split_heads = usual;
+        // Tiles and heads a threadgroup; none is a row's keys whole.
+        for ([_][2]c_int{ .{ 0, 32 }, .{ 1, 32 }, .{ 2, 32 }, .{ 4, 32 }, .{ 1, 16 }, .{ 2, 16 }, .{ 4, 16 } }) |how| {
+            const span, sparse.split_heads = how;
+            sparse.split_rows = if (span == 0) 0 else n;
+            sparse.split_span = span;
+            var best: f64 = 1e9;
+            for (0..4) |_| {
+                var h = Graph.init(testing.allocator, s);
+                defer h.deinit();
+                const from = now();
+                // Each launch waits for the one before it.
+                var x = q;
+                for (0..times) |_| {
+                    const y = try sparse.attend(&h, x, keys, null, ids, 0.05);
+                    x = try h.add(q, try h.mulScalar(try h.sliceAxis(y, 2, 0, 1), 0));
+                }
+                try mlx.check(mlx.mlx_array_eval(x));
+                best = @min(best, Clock.ms(now() - from) / times);
+            }
+            std.debug.print("  {d}x{d}: {d:.3}", .{ span, sparse.split_heads, best });
+        }
+        std.debug.print("\n", .{});
+    }
+}
+
 test "bench: products alone" {
     if (setting("GLM54_BENCH_PRODUCTS", 0) == 0) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -165,6 +212,10 @@ test "bench: a written token's local time" {
     const limits = &@as(*root.Model, @ptrCast(@alignCast(t.model))).m.limits;
     limits.sorted = @intCast(setting("GLM54_BENCH_SORTED", 72));
     limits.combined = setting("GLM54_BENCH_COMBINED", 1) == 1;
+    sparse.split_rows = @intCast(setting("GLM54_BENCH_SPLIT", @intCast(sparse.split_rows)));
+    sparse.split_span = @intCast(setting("GLM54_BENCH_SPAN", @intCast(sparse.split_span)));
+    sparse.split_heads = @intCast(setting("GLM54_BENCH_HEADS", @intCast(sparse.split_heads)));
+    limits.single = setting("GLM54_BENCH_SINGLE", 0) == 1;
     limits.few = @intCast(setting("GLM54_BENCH_FEW", 8));
     limits.fetch = @intCast(setting("GLM54_BENCH_FETCH", 9216));
     // A prompt's launches in smaller parts: how far each limit is halved.

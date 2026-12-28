@@ -1,5 +1,8 @@
 // mlx-serve's dsa_sparse_nax.metal, after oMLX's sparse_mla_nax.py (Apache-2.0, see NOTICE). Changed here: it reads a
 // second store of rows, rows kept with their rope keys, and picks whatever their place (a row's picks are its own past).
+// A threadgroup takes `params[4]` of a row's 128-key tiles: all of them (`attend_whole.metal` follows) or some
+// (`attend_part.metal`, then `attend_join.metal`). Its 32 heads a threadgroup are 16 where TEAM is 128 threads.
+// `p_hi` holds the vectors it is read as: as single halves behind a cast, one tile a threadgroup gave wrong sums in some runs.
     constexpr int D = 512;
     constexpr int DR = 64;
     constexpr int BK = 128;
@@ -15,7 +18,7 @@
     const uint tid = sg * 32 + lane;
     const int hg = int(sg) / 4;
     const int j4 = int(sg) % 4;   // QK + softmax: key quarter; PV: dim quarter
-    const int head0 = hh * 32 + hg * 16;
+    const int head0 = hh * (TEAM / 8) + hg * 16;
 
     const short qid = short(lane >> 2);
     const short fm = short((qid & 4) | ((lane >> 1) & 3));
@@ -30,7 +33,7 @@
     threadgroup float red_sum[2][4][16];
     // P pieces per (head group, 16-key step, lane): the 8 values of the
     // lane's fragment slots (rows fm, fm + 8 x keys fn .. fn + 3).
-    threadgroup half p_hi[2][BK / 16][32 * 8];
+    threadgroup vec<half, 8> p_hi[2][BK / 16][32];
 
     constexpr auto qk_desc = matmul2d_descriptor(
         16, 32, 16, false, true, true,
@@ -90,11 +93,13 @@
         }
     };
 
-    const int n_tiles = (TOPK + BK - 1) / BK;
-    stage(0, 0);
+    const int span = params[4];
+    const int first_tile = int(threadgroup_position_in_grid.z) * span;
+    const int n_tiles = min((TOPK + BK - 1) / BK, first_tile + span);
+    stage(first_tile, 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int t = 0; t < n_tiles; ++t) {
-        const int buf = t & 1;
+    for (int t = first_tile; t < n_tiles; ++t) {
+        const int buf = (t - first_tile) & 1;
         const int tile_keys = min(BK, TOPK - t * BK);
         // Unused slots sort last in the indexer's top-k rows: skip tiles
         // with no live key (uniform across the threadgroup).
@@ -218,7 +223,7 @@
                 }
             }
             const int ks = j4 * 2 + tn;
-            *(threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]) = h;
+            p_hi[hg][ks][lane] = h;
         }
         for (short i = 0; i < 2; ++i) {
             rs[i] += simd_shuffle_xor(rs[i], ushort(1));
@@ -248,7 +253,7 @@
         }
         const int n_ks = (tile_keys + 15) / 16;
         for (short ks = 0; ks < n_ks; ++ks) {
-            const vec<half, 8> h = *(const threadgroup vec<half, 8>*)(&p_hi[hg][ks][lane * 8]);
+            const vec<half, 8> h = p_hi[hg][ks][lane];
             for (short e = 0; e < 8; ++e) {
                 pa[e] = h[e];
             }
@@ -272,20 +277,6 @@
                 } else {
                     pv_op.run(pa, pb, o3);
                 }
-            }
-        }
-    }
-
-    for (short i = 0; i < 2; ++i) {
-        device T* orow = out + (ulong(head0 + fm + i * 8) * L + qi) * D + j4 * 128 + fn;
-        const float denom = l_run[i] > 0.0f ? l_run[i] : 1.0f;
-        for (short tn = 0; tn < 2; ++tn) {
-            for (short j = 0; j < 4; ++j) {
-                const short e = tn * 8 + i * 4 + j;
-                orow[tn * 16 + j] = T(o0[e] / denom);
-                orow[32 + tn * 16 + j] = T(o1[e] / denom);
-                orow[64 + tn * 16 + j] = T(o2[e] / denom);
-                orow[96 + tn * 16 + j] = T(o3[e] / denom);
             }
         }
     }

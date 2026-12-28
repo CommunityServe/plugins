@@ -7,6 +7,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const pack = @import("src/load.zig");
 const fwd = @import("src/forward.zig");
+const sparse = @import("src/sparse.zig");
 const draft = @import("src/draft.zig");
 const drafts = @import("src/drafts.zig");
 const block = @import("src/block.zig");
@@ -230,7 +231,7 @@ fn passBytes(c: *const config.Config, seq: u64, chunk: u32, direct: bool) u64 {
     // of the pass, and joined a part at a time.
     const pairs = if (c.block) |b| 2 * (b.tap_count + 4) * rows * c.hidden else if (c.drafts) 8 * rows * 2 * c.hidden else 0;
     // The sparse launch reads the keys where they are: beside them, its queries in two parts and what it writes.
-    const reading = if (direct) @as(u64, c.heads) * rows * 2 * (2 * (c.latent + c.rope) + c.latent) else @max(attention, fetched);
+    const reading = if (direct) @as(u64, c.heads) * rows * 2 * (2 * (c.latent + c.rope) + c.latent) + sparse.partBytes(c.heads, rows, c.index_topk + c.window) else @max(attention, fetched);
     const pass = picked + @max(reading + keys, index) + routed + 8 * rows * 2 * c.hidden + pairs;
     return kept + pass * 5 / 4 + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES;
 }
