@@ -12,9 +12,10 @@ It serves GLM-5.4 at 4 bits on two 256 GB M5 Ultras joined by Thunderbolt RDMA. 
 | Two M5 Ultras, 4 bits, one run each | |
 |---|---|
 | Read a prompt of 13,547 tokens | 410 tok/s |
-| Read a prompt of 145,817 tokens | 726 tok/s |
+| Read a prompt of 145,817 tokens | 745 tok/s |
+| Read 67,000 more, up to 280,546 | 589 tok/s |
 | Read a prompt of 291,714 tokens | 634 tok/s |
-| Write with 280,544 / 301,935 tokens held | 27 / 22 tok/s |
+| Write with 280,546 / 301,935 tokens held | 26 / 22 tok/s |
 | Write after a short prompt: thinking, code, prose, stories | 54, 41, 34, 29 tok/s |
 | Weights a Mac holds | 203 GiB |
 | Cache a token takes on each Mac | 93 KB |
@@ -31,8 +32,10 @@ It needs an mlx-serve newer than 26.12.6: main from `1a536b0c` on, built with th
 ### What makes it fast on M5
 
 - The token selector and the attention over its picks run in fused launches on the matrix units (`src/sparse.zig`), which read
-  the cached rows where they are. A pass of 512 rows over 11 visits takes 114 ms with 60,000 tokens held and 182 ms with
-  300,000, against 380 and 1,696 in MLX's operations. Other GPUs take MLX's operations.
+  the cached rows where they are. A pass of 512 rows over 11 visits takes 108 ms with 66,000 tokens held and 152 ms with
+  306,000, against 380 (at 60,000) and 1,696 (at 300,000) in MLX's operations. Other GPUs take MLX's operations.
+- The selector scores tokens with the layout of mlx-serve's DeepSeek-V4.1 kernel, and finds a row's best 2,048 in one
+  reading of its scores where a sample's bound holds.
 - A prompt's experts run sorted, on the kit's matrix-unit kernel. A token, or one and its drafts, takes combined launches.
 - Two drafters: the model's own draft layer (`model-draft.safetensors`), or a DFlash 2 block drafter
   (`model-dflash.safetensors`), which guesses seven tokens at once. A pack with both uses the second.

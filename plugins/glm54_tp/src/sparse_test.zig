@@ -33,13 +33,88 @@ fn int(g: *Graph, x: c_int) !Array {
     return g.adopt(mlx.mlx_array_new_int(x));
 }
 
+/// `picked` names the best of `scores` by a full sort, of equal scores the earlier one, in order, then `none`.
+fn expectBest(scores: []const f32, picked: []const i32) !void {
+    const order = try testing.allocator.alloc(i32, scores.len);
+    defer testing.allocator.free(order);
+    for (order, 0..) |*o, j| o.* = @intCast(j);
+    std.mem.sort(i32, order, scores, struct {
+        fn less(v: []const f32, a: i32, b: i32) bool {
+            const x = v[@intCast(a)];
+            const y = v[@intCast(b)];
+            return if (x == y) a < b else x > y;
+        }
+    }.less);
+    const few = @min(scores.len, picked.len);
+    std.mem.sort(i32, order[0..few], {}, std.sort.asc(i32));
+    try testing.expectEqualSlices(i32, order[0..few], picked[0..few]);
+    for (picked[few..]) |x| try testing.expectEqual(sparse.none, x);
+}
+
+test "glm54_tp sparse: the best tokens of a long text, also where a sample of its scores misleads" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var rng = std.Random.DefaultPrng.init(7);
+    const Form = enum { drawn, few_values, equal, rising, falling, sampled_high, sampled_low, late, signs };
+    {
+        // Fewer than 8 numbers reach a kernel in another address space.
+        const y = [_]f32{ 3, 1, 4, 1, 5, 9, 2 };
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const best = try g.contiguous(try sparse.top(&g, try g.adopt(mlx.mlx_array_new_data(&y, &[_]c_int{ 1, y.len }, 2, .float32)), try g.adopt(mlx.mlx_array_new_data(&@as(c_int, y.len), &[_]c_int{1}, 1, .int32)), 3));
+        try mlx.check(mlx.mlx_array_eval(best));
+        try expectBest(&y, mlx.mlx_array_data_int32(best).?[0..3]);
+    }
+    // Rows for each size of threadgroup, tokens held on both sides of what is written down (8,192), and odd lengths.
+    for ([_][2]usize{ .{ 1, 8191 }, .{ 3, 8193 }, .{ 9, 8200 }, .{ 2, 50003 }, .{ 9, 50003 }, .{ 65, 12289 }, .{ 257, 9001 }, .{ 1, 300001 } }) |size| {
+        const n, const held = size;
+        const y = try a.alloc(f32, n * held);
+        defer a.free(y);
+        for (0..n) |i| {
+            const count = held - n + 1 + i;
+            const form: Form = @fromBackingInt(@intCast((i + held) % std.enums.values(Form).len));
+            const apart = count / 4096 * 4;
+            for (y[i * held ..][0..held], 0..) |*x, j| {
+                const r = rng.random().floatNorm(f32);
+                const in_sample = j % apart < 4 and j / apart < 1024;
+                x.* = switch (form) {
+                    .drawn => r,
+                    .few_values => @round(r * 2),
+                    .equal => 0.25,
+                    .rising => @floatFromInt(j),
+                    .falling => -@as(f32, @floatFromInt(j)),
+                    .sampled_high => if (in_sample) 100 + r else r,
+                    .sampled_low => if (in_sample) r - 100 else r,
+                    .late => if (j + 3000 > count) 50 + r else r,
+                    .signs => if (r > 0) 0 else -0.0,
+                };
+                // What a row may not read is never picked, however good.
+                if (j >= count) x.* = 1e9;
+            }
+        }
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const scores = try g.adopt(mlx.mlx_array_new_data(y.ptr, &[_]c_int{ @intCast(n), @intCast(held) }, 2, .float32));
+        const counts = try g.arange(@floatFromInt(held - n + 1), @floatFromInt(held + 1), 1, .int32);
+        // GLM-5.4's 2,048 picks, and numbers that would ask for none of the sample or more than all of it.
+        for ([_]usize{ 2048, 1, 5000 }) |k| {
+            if (k != 2048 and n > 9) continue;
+            const best = try g.contiguous(try sparse.top(&g, scores, counts, @intCast(k)));
+            try mlx.check(mlx.mlx_array_eval(best));
+            const ids = mlx.mlx_array_data_int32(best).?;
+            for (0..n) |i| try expectBest(y[i * held ..][0 .. held - n + 1 + i], ids[i * k ..][0..k]);
+        }
+    }
+}
+
 test "glm54_tp sparse: a row's scores, its best tokens and their attention are those of the plain products" {
     if (!kit.mlx_device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var worst: [2]f32 = @splat(0);
     // Rows, tokens held and heads. In the last two the first rows have fewer tokens than picks.
-    for ([_][3]c_int{ .{ 1, 9000, 32 }, .{ 2, 9, 32 }, .{ 3, 700, 32 }, .{ 8, 5001, 64 }, .{ 23, 4100, 32 }, .{ 24, 4100, 32 }, .{ 70, 6007, 64 }, .{ 300, 5000, 32 }, .{ 7, 2050, 32 }, .{ 300, 2350, 32 } }) |size| {
+    for ([_][3]c_int{ .{ 1, 9000, 32 }, .{ 2, 9, 32 }, .{ 3, 700, 32 }, .{ 8, 5001, 64 }, .{ 23, 4100, 32 }, .{ 24, 4100, 32 }, .{ 70, 6007, 64 }, .{ 300, 5000, 32 }, .{ 2, 20011, 32 }, .{ 49, 20011, 32 }, .{ 7, 2050, 32 }, .{ 300, 2350, 32 } }) |size| {
         var g = Graph.init(testing.allocator, s);
         defer g.deinit();
         const n, const held, const heads = size;
@@ -79,22 +154,7 @@ test "glm54_tp sparse: a row's scores, its best tokens and their attention are t
         const all = mlx.mlx_array_data_float32(values).?;
         for (0..@intCast(n)) |i| {
             const count: usize = @intCast(before + 1 + @as(c_int, @intCast(i)));
-            const order = try testing.allocator.alloc(i32, count);
-            defer testing.allocator.free(order);
-            for (order, 0..) |*o, j| o.* = @intCast(j);
-            const mine = all[i * @as(usize, @intCast(held)) ..][0..count];
-            std.mem.sort(i32, order, mine, struct {
-                fn less(v: []const f32, a: i32, b: i32) bool {
-                    const x = v[@intCast(a)];
-                    const y = v[@intCast(b)];
-                    return if (x == y) a < b else x > y;
-                }
-            }.less);
-            const few = @min(count, @as(usize, @intCast(k)));
-            std.mem.sort(i32, order[0..few], {}, std.sort.asc(i32));
-            const picked = ids[i * @as(usize, @intCast(k)) ..][0..@intCast(k)];
-            try testing.expectEqualSlices(i32, order[0..few], picked[0..few]);
-            for (picked[few..]) |x| try testing.expectEqual(sparse.none, x);
+            try expectBest(all[i * @as(usize, @intCast(held)) ..][0..count], ids[i * @as(usize, @intCast(k)) ..][0..@intCast(k)]);
         }
 
         // Attention over the picks, then over the picks and rows of a second store.

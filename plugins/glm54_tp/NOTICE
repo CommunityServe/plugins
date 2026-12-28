@@ -27,16 +27,17 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 The kernels `src/kernels/q4k*.metal` are adapted from mlx-serve's `src/kernels/moe` (https://github.com/ddalcu/mlx-serve),
 with another way to find a group's scale and offset. `src/kernels/top.metal` and `top_header.metal` are mlx-serve's
-`src/kernels/attention/qsa_select_*.metal` joined. mlx-serve is
+`src/kernels/attention/qsa_select_*.metal` joined, and `scores.metal` follows its
+`src/plugins/deepseek_v41/kernels/idx_nax_wide.metal`. mlx-serve is
 
 Copyright (c) 2026 David Dalcu
 
 under the MIT License, whose terms are those above.
 
 The sorted expert kernels among them (`q4k_sorted*.metal`) follow oMLX's `omlx/patches/m5_gather_qmm_nax.py`, and
-`src/kernels/scores.metal`, `attend.metal` and `nax_header.metal` come, by way of mlx-serve's
+`src/kernels/attend.metal` and `nax_header.metal` come, by way of mlx-serve's
 `src/plugins/glm5_next/kernels`, from oMLX's `omlx/patches/glm_moe_dsa/indexer_nax.py` and `sparse_mla_nax.py`
 (https://github.com/jundot/omlx). `attend.metal` was changed to read a second store of rows and rows kept with their
-rope keys; `scores_few.metal` was written after `scores.metal`.
+rope keys; `scores_few.metal` was written after the scores kernel there.
 
 Copyright oMLX contributors. Licensed under the Apache License, Version 2.0 (LICENSE-APACHE-2.0).

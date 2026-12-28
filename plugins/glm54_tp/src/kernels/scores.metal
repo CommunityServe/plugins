@@ -1,149 +1,62 @@
-// mlx-serve's dsa_indexer_nax.metal, after oMLX's indexer_nax.py (Apache-2.0, see NOTICE). Changed here: the order in
-// which the 32 heads are added.
-    constexpr int D = 128;
-    const int S = params[0];
-    const int P = params[1];
-    const int before = params[2];
-    const int pool_len = params[3];
-    const int ratio = params[4];
-    const int H = params[5];
-    const int q_row_stride = H * D;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const int sm = int(threadgroup_position_in_grid.y) * (32 * WM) + int(sg / WN) * 32;
-    const int sn = int(threadgroup_position_in_grid.x) * (32 * WN) + int(sg % WN) * 32;
+// mlx-serve's idx_nax_wide.metal for DeepSeek-V4.1 (MIT, see NOTICE), a tile of keys a threadgroup. A simdgroup takes a
+// row's 32 heads to 32 keys in one product, so the sum over the heads needs no other store, and up to 3 rows take turns
+// over keys that come from memory once.
+constexpr int KEYS = 32, D = 128, TURNS = 3, ROWS = 8 * TURNS;
+const int S = q_shape[0], P = k_shape[0];
+const int before = params[0];
+const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+const ushort lane = thread_index_in_simdgroup;
+const ushort qid = lane >> 2;
+const ushort fm = (qid & 4) | ((lane >> 1) & 3), fn = ((qid & 2) | (lane & 1)) * 4;
+const int s0 = int(threadgroup_position_in_grid.y) * ROWS, n0 = int(threadgroup_position_in_grid.x) * KEYS;
 
-    const short qid = short(lane >> 2);
-    const short fm = short((qid & 4) | ((lane >> 1) & 3));
-    const short fn = short(((qid & 2) | (lane & 1)) * 4);
+threadgroup T kt[KEYS * D];
+// 256 threads: 8 a key, 16 numbers each.
+{
+  const int n = n0 + int(tid >> 3), c = int(tid & 7) * 16;
+  // By number: a view of the keys may start anywhere.
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < 16; ++j) kt[(tid >> 3) * D + c + j] = k[size_t(metal::min(n, P - 1)) * D + c + j];
+}
+threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
-    // Every score of the block is masked when its first pooled key is not
-    // yet complete for the block's last query row.
-    const int s_last = min(sm + 31, S - 1);
-    const bool live = sm < S && sn < P && sn < pool_len &&
-        (sn + 1) * ratio - 1 <= before + s_last;
-
-    // Heads a, a + 8, a + 16, a + 24 make a group, and the 8 groups are added in pairs: the order of `scores_few.metal`,
-    // whose lanes hold a group each. `held` keeps the sums that wait for their other half.
-    float acc[2][16];
-    float held[3][2][16];
-    for (short a = 0; a < 2; ++a) {
-        for (short e = 0; e < 16; ++e) {
-            acc[a][e] = 0.0f;
-        }
+using ext = metal::dextents<int, 2>;
+constexpr auto desc = matmul2d_descriptor(32, KEYS, D, false, true, false, matmul2d_descriptor::mode::multiply);
+matmul2d<desc, metal::execution_simdgroup> op;
+tensor<threadgroup T, ext, metal::tensor_inline> keys(kt, ext(D, KEYS), metal::array<int, 2>{1, D});
+auto b = keys.template slice<D, KEYS>(0, 0);
+#pragma clang loop unroll(full)
+for (int turn = 0; turn < TURNS; ++turn) {
+  const int s = s0 + int(sg) + turn * 8;
+  if (s >= S) break;
+  const int seen = metal::min(before + s + 1, P);
+  if (n0 >= seen) {
+    if (n0 + int(lane) < P) out[size_t(s) * P + n0 + lane] = -1e30f;
+    continue;
+  }
+  const device float* weights = w + size_t(s) * 32 + fm;
+  tensor<device T, ext, metal::tensor_inline> heads((device T*)(q + size_t(s) * 32 * D), ext(D, 32), metal::array<int, 2>{1, D});
+  auto a = heads.template slice<D, 32>(0, 0);
+  auto c = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
+  op.run(a, b, c);
+  #pragma clang loop unroll(full)
+  for (int tn = 0; tn < 2; ++tn) {
+    float4 x = 0.0f;
+    // Heads fm, fm + 8, fm + 16, fm + 24, then the lanes that hold the others: the order of `scores_few.metal`.
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+      const int e = (i >> 1) * 16 + tn * 8 + (i & 1) * 4;
+      x += metal::max(float4(c[e], c[e + 1], c[e + 2], c[e + 3]), 0.0f) * weights[i * 8];
     }
-
-    int qrow[2][2];
-    for (short tm = 0; tm < 2; ++tm) {
-        for (short i = 0; i < 2; ++i) {
-            qrow[tm][i] = min(sm + tm * 16 + fm + i * 8, S - 1);
-        }
+    x += metal::simd_shuffle_xor(x, ushort(2));
+    x += metal::simd_shuffle_xor(x, ushort(4));
+    x += metal::simd_shuffle_xor(x, ushort(16));
+    if (fm == 0) {
+      #pragma clang loop unroll(full)
+      for (int j = 0; j < 4; ++j) {
+        const int n = n0 + tn * 16 + fn + j;
+        if (n < P) out[size_t(s) * P + n] = n < seen ? x[j] : -1e30f;
+      }
     }
-
-    if (live) {
-        constexpr auto desc = matmul2d_descriptor(
-            16, 32, 16, false, true, true,
-            matmul2d_descriptor::mode::multiply_accumulate);
-        matmul2d<desc, execution_simdgroup> op;
-
-        int krow[2][2];
-        for (short tn = 0; tn < 2; ++tn) {
-            for (short i = 0; i < 2; ++i) {
-                krow[tn][i] = min(sn + tn * 16 + fm + i * 8, P - 1);
-            }
-        }
-        const device T* kbase[2][2];
-        for (short tn = 0; tn < 2; ++tn) {
-            for (short i = 0; i < 2; ++i) {
-                kbase[tn][i] = k + ulong(krow[tn][i]) * D + fn;
-            }
-        }
-
-        for (int turn = 0; turn < H; ++turn) {
-            const int h = (turn >> 2) + (turn & 3) * 8;
-            auto ct_a0 = op.template get_left_input_cooperative_tensor<T, T, float>();
-            auto ct_a1 = op.template get_left_input_cooperative_tensor<T, T, float>();
-            auto ct_b = op.template get_right_input_cooperative_tensor<T, T, float>();
-            auto c0 = op.template get_destination_cooperative_tensor<
-                metal::remove_addrspace_t<decltype(ct_a0)>,
-                metal::remove_addrspace_t<decltype(ct_b)>, float>();
-            auto c1 = op.template get_destination_cooperative_tensor<
-                metal::remove_addrspace_t<decltype(ct_a0)>,
-                metal::remove_addrspace_t<decltype(ct_b)>, float>();
-            for (short e = 0; e < 16; ++e) {
-                c0[e] = 0.0f;
-                c1[e] = 0.0f;
-            }
-            const device T* a00 = q + ulong(qrow[0][0]) * q_row_stride + h * D + fn;
-            const device T* a01 = q + ulong(qrow[0][1]) * q_row_stride + h * D + fn;
-            const device T* a10 = q + ulong(qrow[1][0]) * q_row_stride + h * D + fn;
-            const device T* a11 = q + ulong(qrow[1][1]) * q_row_stride + h * D + fn;
-            for (short kk = 0; kk < D; kk += 16) {
-                for (short j = 0; j < 4; ++j) {
-                    ct_a0[j] = a00[kk + j];
-                    ct_a0[4 + j] = a01[kk + j];
-                    ct_a1[j] = a10[kk + j];
-                    ct_a1[4 + j] = a11[kk + j];
-                }
-                for (short tn = 0; tn < 2; ++tn) {
-                    for (short i = 0; i < 2; ++i) {
-                        for (short j = 0; j < 4; ++j) {
-                            ct_b[tn * 8 + i * 4 + j] = kbase[tn][i][kk + j];
-                        }
-                    }
-                }
-                op.run(ct_a0, ct_b, c0);
-                op.run(ct_a1, ct_b, c1);
-            }
-            // relu * head weight in fp32, heads accumulated in order.
-            for (short i = 0; i < 2; ++i) {
-                const float w0 = float(w[ulong(qrow[0][i]) * H + h]);
-                const float w1 = float(w[ulong(qrow[1][i]) * H + h]);
-                for (short tn = 0; tn < 2; ++tn) {
-                    for (short j = 0; j < 4; ++j) {
-                        const short e = tn * 8 + i * 4 + j;
-                        acc[0][e] += max(float(c0[e]), 0.0f) * w0;
-                        acc[1][e] += max(float(c1[e]), 0.0f) * w1;
-                    }
-                }
-            }
-            if ((turn & 3) == 3) {
-                int group = turn >> 2;
-                short level = 0;
-                for (; group & 1; group >>= 1, ++level) {
-                    for (short e = 0; e < 16; ++e) {
-                        acc[0][e] = held[level][0][e] + acc[0][e];
-                        acc[1][e] = held[level][1][e] + acc[1][e];
-                    }
-                }
-                if (level < 3) {
-                    for (short e = 0; e < 16; ++e) {
-                        held[level][0][e] = acc[0][e];
-                        held[level][1][e] = acc[1][e];
-                        acc[0][e] = 0.0f;
-                        acc[1][e] = 0.0f;
-                    }
-                }
-            }
-        }
-    }
-
-    const O masked = O(-1e30f);
-    for (short tm = 0; tm < 2; ++tm) {
-        for (short i = 0; i < 2; ++i) {
-            const int s = sm + tm * 16 + fm + i * 8;
-            if (s >= S) {
-                continue;
-            }
-            for (short tn = 0; tn < 2; ++tn) {
-                for (short j = 0; j < 4; ++j) {
-                    const int p = sn + tn * 16 + fn + j;
-                    if (p >= P) {
-                        continue;
-                    }
-                    const bool valid = p < pool_len && (p + 1) * ratio - 1 <= before + s;
-                    out[ulong(s) * P + p] = valid ? O(acc[tm][tn * 8 + i * 4 + j]) : masked;
-                }
-            }
-        }
-    }
+  }
+}

@@ -11,6 +11,7 @@ const Graph = kit.mlx_ops.Graph;
 const root = @import("../plugin.zig");
 const load = @import("load.zig");
 const forward = @import("forward.zig");
+const sparse = @import("sparse.zig");
 const testing = std.testing;
 
 const Array = mlx.mlx_array;
@@ -58,6 +59,78 @@ fn setting(name: [*:0]const u8, default: usize) usize {
 
 fn now() u64 {
     return std.c.mach_absolute_time();
+}
+
+// The selector's parts alone, on rows drawn at random and without a pack: `GLM54_BENCH_PICKER` names no model.
+test "bench: the token selector's launches" {
+    if (setting("GLM54_BENCH_PICKER", 0) == 0) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const times = 6;
+    for ([_]c_int{ 5000, 12000, 20000, 60000, 150000, 300000 }) |held| {
+        for ([_]c_int{ 1, 4, 8, 64, 512 }) |n| {
+            if (n < setting("GLM54_BENCH_FROM", 0)) continue;
+            var g = Graph.init(testing.allocator, s);
+            defer g.deinit();
+            const drawn = struct {
+                fn go(b: *Graph, shape: []const c_int, to: mlx.mlx_dtype) !Array {
+                    const x = try b.astype(try b.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, .float32, 0, 1, Array{} }), to);
+                    try mlx.check(mlx.mlx_array_eval(x));
+                    return x;
+                }
+            }.go;
+            const q = try drawn(&g, &.{ n, 32, 128 }, .bfloat16);
+            const w = try drawn(&g, &.{ n, 32 }, .float32);
+            const keys = try drawn(&g, &.{ held, 128 }, .bfloat16);
+            const counts = try g.arange(@floatFromInt(held - n + 1), @floatFromInt(held + 1), 1, .int32);
+            const zero = try g.zeros(&.{n}, .int32);
+            // Each launch waits for the one before it.
+            var ms: [2]f64 = undefined;
+            var ids: Array = undefined;
+            const sheet = (try sparse.scores(&g, q, w, keys, held - n)).?;
+            try mlx.check(mlx.mlx_array_eval(sheet));
+            for (&ms, 0..) |*t, part| for (0..2) |_| {
+                const from = now();
+                var after = zero;
+                for (0..times) |_| {
+                    if (part == 0) {
+                        const y = (try sparse.scores(&g, q, try g.add(w, try g.expandDims(try g.astype(after, .float32), 1)), keys, held - n)).?;
+                        after = try g.astype(try g.mulScalar(try g.reshape(try g.sliceAxis(y, 1, 0, 1), &.{n}), 0), .int32);
+                    } else {
+                        ids = try sparse.top(&g, sheet, try g.add(counts, after), 2048);
+                        after = try g.sub(try g.reshape(try g.sliceAxis(ids, 1, 0, 1), &.{n}), try g.reshape(try g.sliceAxis(ids, 1, 0, 1), &.{n}));
+                    }
+                }
+                try mlx.check(mlx.mlx_array_eval(after));
+                t.* = Clock.ms(now() - from) / times;
+            };
+            std.debug.print("held {d}, {d} rows: scores {d:.3} ms, picks {d:.3} ms\n", .{ held, n, ms[0], ms[1] });
+        }
+    }
+}
+
+test "bench: products alone" {
+    if (setting("GLM54_BENCH_PRODUCTS", 0) == 0) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    // Rows, inner size, columns: the last two are the selector's own shape, in parts that fit.
+    for ([_][3]c_int{ .{ 8192, 8192, 8192 }, .{ 8192, 1024, 8192 }, .{ 16384, 128, 16384 }, .{ 16384, 128, 32768 } }) |x| {
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const a = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ x[0], x[1] }, 2, .float32, 0, 1, Array{} }), .bfloat16);
+        const b = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ x[1], x[2] }, 2, .float32, 0, 1, Array{} }), .bfloat16);
+        for ([_]Array{ a, b }) |y| try mlx.check(mlx.mlx_array_eval(y));
+        var best: f64 = 1e9;
+        for (0..12) |_| {
+            var h = Graph.init(testing.allocator, s);
+            defer h.deinit();
+            const from = now();
+            try mlx.check(mlx.mlx_array_eval(try h.matmul(a, b)));
+            best = @min(best, Clock.ms(now() - from));
+        }
+        const work = 2 * @as(f64, @floatFromInt(x[0])) * @as(f64, @floatFromInt(x[1])) * @as(f64, @floatFromInt(x[2]));
+        std.debug.print("held {any}: {d:.2} ms, {d:.1} T/s\n", .{ x, best, work / best / 1e9 });
+    }
 }
 
 test "bench: a written token's local time" {

@@ -14,13 +14,16 @@ pub const Kernel = struct {
     out: [*:0]const u8 = "y",
     /// What the source calls the numbers' type.
     dtype: [*:0]const u8 = "T",
+    /// A second output, U32 and this many wide, that the source writes and only itself reads.
+    spare: ?struct { [*:0]const u8, c_int } = null,
     made: ?mlx.mlx_fast_metal_kernel = null,
 
     fn get(k: *Kernel) !mlx.mlx_fast_metal_kernel {
         if (k.made) |x| return x;
         const ins = mlx.mlx_vector_string_new_data(k.ins.ptr, k.ins.len);
         defer _ = mlx.mlx_vector_string_free(ins);
-        const outs = mlx.mlx_vector_string_new_data(&[_][*:0]const u8{k.out}, 1);
+        const names = [_][*:0]const u8{ k.out, if (k.spare) |x| x[0] else k.out };
+        const outs = mlx.mlx_vector_string_new_data(&names, if (k.spare == null) 1 else 2);
         defer _ = mlx.mlx_vector_string_free(outs);
         const x = mlx.mlx_fast_metal_kernel_new(k.name, ins, outs, k.source, k.header, true, false);
         if (x.ctx == null) return error.MetalKernelCompileFailed;
@@ -41,6 +44,7 @@ pub fn launchAs(g: *Graph, k: *Kernel, ins: []const Array, out: []const c_int, t
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, out.ptr, out.len, to));
+    if (k.spare) |x| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ out[0], x[1] }, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid[0], grid[1], grid[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, team[0], team[1], team[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, k.dtype, dt));

@@ -1,6 +1,6 @@
 //! Sparse attention over a long text on the GPU's matrix units: every token's score for a row, the best of them, and the
-//! attention over those, which reads their rows where the cache has them. The kernels are mlx-serve's for GLM-5-Next and
-//! Qwen4 (see NOTICE), with a second store of rows for the loop's window and a form of the scores for a few rows.
+//! attention over those, which reads their rows where the cache has them. The kernels are mlx-serve's for GLM-5-Next,
+//! DeepSeek-V4.1 and Qwen4 (see NOTICE), with a second store of rows for the loop's window and a form of the scores for a few rows.
 //!
 //! MLX's own products write 32 numbers a token and row (38 MB a row at 300,000 tokens) to read them once, and its
 //! partition sorts all of them.
@@ -21,7 +21,7 @@ var scores_kernel: Kernel = .{
     .name = "glm54_scores",
     .ins = &.{ "q", "k", "w", "params" },
     .source = @embedFile("kernels/scores.metal"),
-    .header = units ++ "\ntypedef float O;\n",
+    .header = units ++ "\n",
     .out = "out",
 };
 var few_kernel: Kernel = .{
@@ -30,13 +30,15 @@ var few_kernel: Kernel = .{
     .source = @embedFile("kernels/scores_few.metal"),
     .header = units ++ "\n",
 };
+// Every row's bound from a sample of it, then one reading (`top_once.metal`), and `top.metal` where that fails.
 var top_kernel: Kernel = .{
     .name = "glm54_top",
     .ins = &.{ "scores", "bounds" },
-    .source = @embedFile("kernels/top.metal"),
+    .source = @embedFile("kernels/top_once.metal") ++ @embedFile("kernels/top.metal"),
     .header = @embedFile("kernels/top_header.metal"),
     .out = "ids",
     .dtype = "Score",
+    .spare = .{ "spare", 2 * 8192 },
 };
 var attend_kernel: Kernel = .{
     .name = "glm54_attend",
@@ -67,8 +69,7 @@ pub fn scores(g: *Graph, q: Array, w: Array, keys: Array, before: c_int) !?Array
         const groups = @divTrunc(held + 127, 128);
         return try launchAs(g, &few_kernel, &.{ q, keys, w, try ints(g, &.{ n, held, before }) }, &.{ n, held }, .float32, .bfloat16, .{ groups * 128, 1, 1 }, .{ 128, 1, 1 }, &.{});
     }
-    const params = try ints(g, &.{ n, held, before, held, 1, 32 });
-    return try launchAs(g, &scores_kernel, &.{ q, keys, w, params }, &.{ n, held }, .float32, .bfloat16, .{ @divTrunc(held + 63, 64) * 128, @divTrunc(n + 63, 64), 1 }, .{ 128, 1, 1 }, &.{ .{ "WM", 2 }, .{ "WN", 2 } });
+    return try launchAs(g, &scores_kernel, &.{ q, keys, w, try ints(g, &.{before}) }, &.{ n, held }, .float32, .bfloat16, .{ @divTrunc(held + 31, 32) * 256, @divTrunc(n + 23, 24), 1 }, .{ 256, 1, 1 }, &.{});
 }
 
 /// Past a row's last pick.
