@@ -106,8 +106,10 @@ const Snapshot = struct {
 pub const Capture = struct {
     /// Kept only until begin_prompt checks the restored tokens against the new prompt.
     restored: []u32 = &.{},
-    /// The upcoming prefill. The final token runs separately to produce fresh logits.
+    /// The upcoming prefill. Its tokens from `at` on run separately to produce fresh logits.
     prompt: []u32 = &.{},
+    /// Where the prompt's state is captured.
+    at: usize = 0,
     armed: bool = false,
     ready: ?*Snapshot = null,
 
@@ -123,16 +125,27 @@ pub const Capture = struct {
     }
 
     pub fn finish(c: *Capture, owner: *anyopaque, s: mlx.mlx_stream, st: *const dsv41.State) !void {
-        if (c.armed) c.ready = try Snapshot.create(owner, s, st, c.prompt[0 .. c.prompt.len - 1], true);
+        if (c.armed) c.ready = try Snapshot.create(owner, s, st, c.prompt[0..c.at], true);
         gpa.free(c.prompt);
         c.prompt = &.{};
         c.armed = false;
+    }
+
+    /// The rows of a prompt step `ids` at `pos` that run in chunks: up to the capture, else all but the last.
+    pub fn body(c: *const Capture, pos: usize, ids: []const u32) usize {
+        return if (c.prompt.len != 0) @min(c.at -| pos, ids.len - 1) else ids.len - 1;
     }
 };
 
 pub fn Hooks(comptime Model: type) type {
     return struct {
-        pub const table: abi.AuxHooks = .{
+        pub const table: abi.AuxHooks = blk: {
+            var t = required;
+            // A server built before it captures before the last token alone.
+            if (@hasField(abi.AuxHooks, "begin_prompt_at")) t.begin_prompt_at = &beginPromptAt;
+            break :blk t;
+        };
+        const required: abi.AuxHooks = .{
             .enabled = &enabled,
             .reserve = &reserve,
             .commit = &commit,
@@ -169,9 +182,16 @@ pub fn Hooks(comptime Model: type) type {
         /// The request's pictures come here on rank zero alone, so nothing is kept of them: each rank's state takes its
         /// own from the prompt's steps.
         fn beginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, capture: bool) callconv(.c) Verdict {
+            return begin(mp, slot, prompt.slice(), pos, prompt.len -| 1, capture);
+        }
+
+        fn beginPromptAt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, at: u64) callconv(.c) Verdict {
+            return begin(mp, slot, prompt.slice(), pos, at, true);
+        }
+
+        fn begin(mp: *anyopaque, slot: u32, ids: []const u32, pos: u64, at: u64, capture: bool) Verdict {
             const m: *Model = @ptrCast(@alignCast(mp));
-            const ids = prompt.slice();
-            if (ids.len == 0 or pos >= ids.len) return .refuse(.failed, "dsv41_tp: a prompt needs a final token");
+            if (pos > at or at >= ids.len) return .refuse(.failed, "dsv41_tp: a prompt needs a final token");
             if (pos == 0 and (!capture or ids.len == 1)) {
                 m.drop(slot);
                 return .ok;
@@ -180,15 +200,15 @@ pub fn Hooks(comptime Model: type) type {
             const c = &st.prefix;
             if (c.restored.len != 0 and !std.mem.eql(u32, c.restored, ids[0..pos]))
                 return .refuse(.failed, "dsv41_tp: restored tokens differ from prompt");
-            if (pos == ids.len - 1 and !capture) {
+            if (pos == at and !capture) {
                 c.deinit();
                 return .ok;
             }
             const owned = gpa.dupe(u32, ids) catch |e| return .named(.failed, @errorName(e));
             c.deinit();
-            c.* = .{ .prompt = owned, .armed = capture };
+            c.* = .{ .prompt = owned, .at = at, .armed = capture };
             // An exact hit or a decode-end checkpoint already stands at its boundary.
-            if (pos == ids.len - 1) {
+            if (pos == at) {
                 dspark.catchUp(m.mdl, gpa, &.{st}) catch |e| return .named(.failed, @errorName(e));
                 c.finish(mp, m.s, st) catch |e| return .named(.failed, @errorName(e));
             }

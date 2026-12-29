@@ -612,8 +612,10 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     defer pics.deinit(gpa);
     // A long tail of a prompt whose start is held asks too: its first chunk's rows are read as a fresh one's are.
     const whole = if (fresh or (f.mode != .batched_rows and ids.len > dsv41.LEAD_MIN)) blk: {
-        const hist: []const u32 = if (fresh) &.{} else m.at(slots[0], positions[0]).?.hist.items;
-        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids)) catch |e| {
+        const held = m.at(slots[0], positions[0]);
+        const hist: []const u32 = if (fresh) &.{} else held.?.hist.items;
+        const body = if (held) |st| st.prefix.body(positions[0], ids) else ids.len - 1;
+        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0 .. body + 1])) catch |e| {
             std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
             return Verdict.named(.failed, @errorName(e));
         };
@@ -1341,7 +1343,8 @@ fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: 
 }
 
 /// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own. `whole`: as `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
+/// as a step of its own, with the ids before it from where the host saves the prompt (`prefix.Capture.at`). `whole`: as
+/// `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
 fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows) !A {
     const mdl = m.mdl;
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
@@ -1353,12 +1356,12 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
     var at: usize = 0;
     var left = pics;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
-        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending else ids, whole);
-        const prefix = ids.len - 1;
+        const prefix = st.prefix.body(pos, ids);
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0 .. pos + prefix + 1] else ids, whole);
         while (at < prefix) {
             const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
-            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], ids.len - end, chunk);
+            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }

@@ -1801,25 +1801,34 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
 /// the final row, both for the first prompt and after extending its saved boundary.
 fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     const Program = struct {
-        logits: [2][6]A = @splat(@splat(.{ .ctx = null })),
-        states: [2][6]u64 = undefined,
+        /// Pairs four and five are saved where the host asks, before the prompt's last four ids. The last goes on from
+        /// there with nothing to save, as a request does that asks something beside a conversation.
+        const kept = if (@hasField(abi.AuxHooks, "begin_prompt_at")) 12 else 6;
+        logits: [2][kept]A = @splat(@splat(.{ .ctx = null })),
+        states: [2][kept]u64 = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             const h = P.table.cache.aux.?;
             var tokens: [29]u32 = undefined;
             for (&tokens, 0..) |*id, i| id.* = @intCast((3 * i + 1) % 8);
-            var saved: [3]abi.Handle = @splat(null);
+            // It repeats all but the last three ids of the prompt of 29, whose own end nothing goes on from.
+            var fork: [34]u32 = undefined;
+            for (&fork, 0..) |*id, i| id.* = if (i < 26) tokens[i] else @intCast((5 * i + 2) % 8);
+            var saved: [kept / 2]abi.Handle = @splat(null);
             defer for (saved) |s| h.free(m, s);
             // The first open group ends at 23. The extended prompt closes it and ends at 28; another has a body of one token,
             // which runs as a plain step does.
-            for ([_]usize{ 24, 24, 29, 29, 25, 25 }, [_]usize{ 0, 23, 23, 28, 23, 24 }, 0..) |len, pos, k| {
+            for (([_]usize{ 24, 24, 29, 29, 25, 25, 29, 29, 34, 34, 34, 34 })[0..kept], ([_]usize{ 0, 23, 23, 28, 23, 24, 0, 25, 25, 30, 25, 25 })[0..kept], 0..) |len, pos, k| {
+                const ids: []const u32 = if (len > tokens.len) &fork else tokens[0..len];
                 const slot: u32 = @intCast(100 + k);
                 defer P.table.release_slot.?(m, slot);
-                if (pos != 0) try testing.expect(h.restore_at(m, slot, saved[if (k % 2 == 1) k / 2 else 0], pos).isOk());
-                try testing.expect(h.begin_prompt(m, slot, .of(tokens[0..len]), .{}, pos, k % 2 == 0).isOk());
+                if (pos != 0) try testing.expect(h.restore_at(m, slot, saved[if (k % 2 == 1 and k < 10) k / 2 else if (k > 6) 3 else 0], pos).isOk());
+                const asked = k >= 6 and k < 10;
+                const at = if (asked) len - 4 else len - 1;
+                try testing.expect((if (!asked) h.begin_prompt(m, slot, .of(ids), .{}, pos, k % 2 == 0) else if (kept > 6) h.begin_prompt_at.?(m, slot, .of(ids), .{}, pos, at) else unreachable).isOk());
                 const out = &p.logits[rank][k];
                 if (out.ctx != null) _ = mlx.mlx_array_free(out.*);
-                out.* = try P.forward(m, slot, tokens[pos..len], pos, .last_row, null);
+                out.* = try P.forward(m, slot, ids[pos..], pos, .last_row, null);
                 try mlx.check(mlx.mlx_array_eval(out.*));
                 p.states[rank][k] = try digest(m.mdl, m.slots.get(slot).?);
                 if (k % 2 == 0) {
@@ -1827,7 +1836,7 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
                     try testing.expect(h.snapshot(m, slot, snap).isOk() and snap.* != null);
                     var info: abi.AuxSnapshotInfo = .{};
                     try testing.expect(h.describe(m, snap.*, &info).isOk());
-                    try testing.expectEqualSlices(u32, tokens[0 .. len - 1], info.ids.slice());
+                    try testing.expectEqualSlices(u32, ids[0..at], info.ids.slice());
                 }
             }
         }
@@ -1838,9 +1847,9 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     };
     try pair.settle(&p);
     for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
-    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2, 4 }) |i| {
-        try testing.expect(try same(logits[i], logits[i + 1]));
-        try testing.expectEqual(states[i], states[i + 1]);
+    for (p.logits, p.states) |logits, states| for (0..Program.kept / 2) |i| {
+        try testing.expect(try same(logits[2 * i], logits[2 * i + 1]));
+        try testing.expectEqual(states[2 * i], states[2 * i + 1]);
     };
 }
 

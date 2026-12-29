@@ -139,8 +139,9 @@ out, and so does `"mtp": false` in the model's settings on both Macs.
 
 Each rank keeps its half of a prompt's state: attention windows, compressed rows, index keys, Engram history and
 drafter windows. The server pairs the two halves, bounds their memory and frees them. A prompt is saved up to its
-second to last token, because the last one runs again for fresh logits. The same prompt, or a longer one with the same
-start, continues from there. A longer prompt that continues is cut into other chunks than the same prompt read cold, so
+second to last token, because the last one runs again for fresh logits. A server that names the place (`begin_prompt_at`)
+has it saved four tokens before the end, so that a request which adds a message to an unanswered prompt continues from it
+too. The same prompt, or a longer one with the same start, continues from there. A longer prompt that continues is cut into other chunks than the same prompt read cold, so
 it rounds differently and its reply can differ. A saved prompt cannot be cut shorter, so prompts that share only a start
 gain from the cache when the server saves that start on its own. Images and ablation are part of the match.
 
