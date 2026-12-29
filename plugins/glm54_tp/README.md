@@ -75,7 +75,8 @@ pack folder. `tools/bench_pack.py` makes one of a few layers out of links, so on
   Macs only the first would apply it: do not set it per request.
 - The two Macs must hold the same pack. The host compares file names and sizes, not contents.
 - On two Macs mlx-serve main copies a kept prompt for the next turn, reads a long answer again, and cannot resume inside a
-  kept prompt. A server patch for all three is proposed separately (ddalcu/mlx-serve#2151).
+  kept prompt. Two server patches are proposed separately: ddalcu/mlx-serve#2151, and
+  ddalcu/mlx-serve#2159 for the last of the three.
 - In BF16 the logits differ from the reference by rounding: this forward multiplies in another order (compressed
   attention, experts summed in F32, no Hadamard turn in the selector).
 
