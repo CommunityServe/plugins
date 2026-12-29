@@ -278,6 +278,56 @@ test "glm54_tp: two ranks give the official implementation's logits, and the sam
     }
 }
 
+/// The host's `prefill_halves` without its overlap: each half's part, then its sum, in row order.
+fn inHalves(d: *const abi.DistOps, _: abi.Stream, rows: u32, ctx: *anyopaque, produce: abi.DistOps.Producer, out: [*]abi.Array) callconv(.c) abi.Verdict {
+    for ([_][2]u32{ .{ 0, rows / 2 }, .{ rows / 2, rows } }, 0..) |span, i| {
+        var part: abi.Array = .{};
+        const made = produce(ctx, span[0], span[1], &part);
+        if (!made.isOk()) return made;
+        const v = d.all_sum(d.ctx, part, &out[i]);
+        if (!v.isOk()) return v;
+    }
+    return .ok;
+}
+
+test "glm54_tp: sums in halves and a shared selection give the official logits, and both ranks the same bits" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var f: Files = undefined;
+    try f.open();
+    defer f.close();
+    var p: Pair = undefined;
+    try p.open(f.pack, s);
+    defer p.close();
+    const c = p.ranks[0].model().m.c;
+    var selecting: usize = 0;
+    for (0..c.visits()) |i| selecting += @intFromBool(c.picks(c.visit(@intCast(i))));
+    // Calls of an odd number of rows too, one of which starts with fewer tokens held than a row picks.
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |on| {
+        for (&p.ranks) |*r| {
+            const m = &r.model().m;
+            m.dist.?.prefill_halves = if (on[0]) &inHalves else null;
+            m.limits.halves = 2;
+            m.limits.share = if (on[1]) 0 else std.math.maxInt(c_int);
+            m.limits.share_rows = 2;
+        }
+        for ([_][]const usize{ &at_once, &in_parts }) |calls| {
+            p.group.collectives.store(0, .release);
+            const d = try distance(&p, &f.answers, calls);
+            std.debug.print("pair, halves {}, shared selection {}, {d} calls: off by {e:.2}\n", .{ on[0], on[1], calls.len, d });
+            try testing.expect(d < bound);
+            var want: usize = 0;
+            var held: usize = 0;
+            for (calls) |n| {
+                held += n;
+                want += 2 * visits * @as(usize, if (on[0] and n > 1) 2 else 1) + 1;
+                if (on[1] and n > 1 and held > c.index_topk) want += selecting;
+            }
+            try testing.expectEqual(want, p.group.collectives.load(.acquire));
+        }
+    }
+}
+
 /// Writes rank `rank`'s part of the pack in `whole` to `dir`, marked as `mlx-serve dist-cut` marks one.
 fn writePart(whole: []const u8, dir: []const u8, c: *const config.Config, rank: u32) !void {
     const a = testing.allocator;
@@ -524,6 +574,57 @@ test "glm54_tp: experts computed in their own order give each row what it gets a
     }
     std.debug.print("experts in order: off by {d:.5} of their size\n", .{@sqrt(off / size)});
     try testing.expect(@sqrt(off / size) < 0.01);
+}
+
+test "glm54_tp: a prompt's experts added up where they lie give what MLX's steps give" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var f: Files = undefined;
+    try f.open();
+    defer f.close();
+    var r = try Rank.open(f.pack, null, s);
+    defer r.close();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const e = &r.model().m.w.layers[1].experts;
+    try narrow(e, &g);
+    const hidden = 128;
+    var rng = std.Random.DefaultPrng.init(55);
+    for ([_][2]c_int{ .{ 200, 3 }, .{ 9, 8 }, .{ 513, 8 } }) |shape| {
+        const n, const k = shape;
+        const count: usize = @intCast(n * k);
+        const picks = try testing.allocator.alloc(u32, count);
+        defer testing.allocator.free(picks);
+        const shares = try testing.allocator.alloc(f32, count);
+        defer testing.allocator.free(shares);
+        for (picks, shares) |*i, *w| {
+            i.* = rng.random().uintLessThan(u32, @intCast(mlx.getShape(e.gate.w)[0]));
+            w.* = rng.random().float(f32);
+        }
+        const rows = try testing.allocator.alloc(f32, @intCast(n * hidden));
+        defer testing.allocator.free(rows);
+        for (rows) |*v| v.* = rng.random().floatNorm(f32);
+        const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ 1, n, hidden }, 3, .float32)), .bfloat16);
+        const ids = try g.adopt(mlx.mlx_array_new_data(picks.ptr, &[_]c_int{ 1, n, k }, 3, .uint32));
+        const share = try g.adopt(mlx.mlx_array_new_data(shares.ptr, &[_]c_int{ 1, n, k, 1 }, 4, .float32));
+        const steps = try g.sum(try g.mul(try g.astype(try forward.sorted(&g, e, x, ids), .float32), share), 2, false);
+        var out: [2]Array = undefined;
+        for (&out, [_]Array{ try forward.weighed(&g, e, x, ids, share), try g.astype(steps, .bfloat16) }) |*o, y| {
+            try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(y));
+            o.* = try g.contiguous(try g.astype(y, .float32));
+            try mlx.check(mlx.mlx_array_eval(o.*));
+        }
+        var off: f64 = 0;
+        var size: f64 = 0;
+        var other: usize = 0;
+        for (mlx.mlx_array_data_float32(out[0]).?[0..rows.len], mlx.mlx_array_data_float32(out[1]).?[0..rows.len]) |a, b| {
+            off += (@as(f64, a) - b) * (@as(f64, a) - b);
+            size += @as(f64, b) * b;
+            other += @intFromBool(a != b);
+        }
+        std.debug.print("experts added in place, {d} rows of {d}: off by {e:.2} of their size, {d} of {d} values differ\n", .{ n, k, @sqrt(off / size), other, rows.len });
+        try testing.expect(size > 0 and @sqrt(off / size) < 1e-4);
+    }
 }
 
 test "glm54_tp: the routed layer of a few rows in combined launches gives what the plain steps give" {

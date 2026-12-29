@@ -195,8 +195,8 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
 fn windowBytes(c: *const config.Config) u64 {
     const again: u64 = @as(u64, c.cycles - 1) * c.loop;
     const outputs: u64 = if (c.drafts) c.hidden else 0;
-    const trunk = (sliding_ring.rows(c.window) + 2048) * (again * (c.latent + c.rope) + outputs);
-    const own = if (c.block) |b| (sliding_ring.rows(b.window) + 2048) * @as(u64, b.layers) * 2 * b.rowWidth() else 0;
+    const trunk = (sliding_ring.rows(c.window) + asked_rows + tail_rows) * (again * (c.latent + c.rope) + outputs);
+    const own = if (c.block) |b| (sliding_ring.rows(b.window) + asked_rows + tail_rows) * @as(u64, b.layers) * 2 * b.rowWidth() else 0;
     return 2 * (trunk + own) * 2;
 }
 
@@ -211,10 +211,13 @@ fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callco
 }
 
 fn passBytes(c: *const config.Config, seq: u64, chunk: u32, direct: bool) u64 {
-    const rows = @min(seq, @as(u64, chunk));
+    // The host reads a prompt's short tail with the pass before it.
+    const rows = @min(seq, @as(u64, chunk) + tail_rows);
     const kept = seq * 2 * c.rowWidth() + windowBytes(c);
-    var picks: u64 = 0;
-    for (c.selects[0..c.layers]) |s| picks += @intFromBool(s);
+    // The loop's picks are held until its last pass, and those of the layers around it until the next selection: the one the
+    // loop starts with, the one before a new one, and the new one.
+    var picks: u64 = 3;
+    for (c.selects[c.prelude .. c.prelude + c.loop]) |s| picks += @intFromBool(s);
     const picked = picks * rows * 4 * @min(seq, c.index_topk);
     const most: fwd.Limits = .{};
     // Every token held is scored only until a pass starts with `fetch` of them; its rows then fetch the keys they read.
@@ -224,22 +227,36 @@ fn passBytes(c: *const config.Config, seq: u64, chunk: u32, direct: bool) u64 {
     // The fetched keys, their half that is summed, and room for the scores.
     const fetched = if (seq > most.fetch) 6 * @as(u64, most.picked) else 0;
     const index = if (fwd.summed(c)) 8 * @min(rows * seq, @max(most.sums, seq)) else 16 * @min(@as(u64, c.index_heads) * rows * seq, @max(most.index, c.index_heads * seq));
-    const routed = rows * c.picked * (4 * 2 * @as(u64, c.expert) + 10 * @as(u64, c.hidden));
-    const keys = 3 * seq * 2 * (c.latent + c.rope);
+    // A pack with Q4_K scales is BF16: its gate and up are one array, and its experts' rows are added up where they lie
+    // (`fwd.weighed`).
+    const expert: u64 = if (c.blocks) 4 * c.expert + 2 * c.hidden else 4 * 2 * c.expert + 10 * c.hidden;
+    const routed = rows * c.picked * expert;
+    // The sparse launch reads the keys where they are. What is copied then is an entry whose buffer grows.
+    const width: u64 = 2 * (c.latent + c.rope);
+    const keys = if (direct) seq * (width + 2 * c.index_dim) else 3 * seq * width;
     // A quarter more than the pass's own arrays, for what MLX rounds up and keeps between them.
     // The draft layer reads each row as a pair, twice the width. The block drafter's input rows are held until the end
     // of the pass, and joined a part at a time.
     const pairs = if (c.block) |b| 2 * (b.tap_count + 4) * rows * c.hidden else if (c.drafts) 8 * rows * 2 * c.hidden else 0;
-    // The sparse launch reads the keys where they are: beside them, its queries in two parts and what it writes.
+    // Beside the keys, the sparse launch takes its queries in two parts and what it writes.
     const reading = if (direct) @as(u64, c.heads) * rows * 2 * (2 * (c.latent + c.rope) + c.latent) + sparse.partBytes(c.heads, rows, c.index_topk + c.window) else @max(attention, fetched);
     const pass = picked + @max(reading + keys, index) + routed + 8 * rows * 2 * c.hidden + pairs;
     return kept + pass * 5 / 4 + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES;
 }
 
-/// A prompt pass of 2,048 rows, or fewer where the context leaves no room for that many. Without this hook the host
+/// The most rows the host adds to a prompt's last pass (`TAIL_MERGE_MAX`, less one).
+const tail_rows: u64 = kit.bases.run.TAIL_MERGE_MAX - 1;
+/// The widest prompt pass. A pass reads every expert of a layer once, or twice where its sums are made in halves.
+const most_rows = 4096;
+/// The widest a launch may ask for (`--prefill-chunk`).
+const asked_rows = 8192;
+
+/// A prompt pass of `most_rows`, or fewer where the context leaves no room for that many. Without this hook the host
 /// prices a prompt as 64 heads of the full row width, several times what the shared compressed rows take.
 fn widestPass(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
-    var rows: u32 = if (explicit != 0) @min(explicit, 2048) else 2048;
+    // The launch's own width stands, whatever the budget, as it does for the host's chunks.
+    if (explicit != 0) return @min(explicit, asked_rows);
+    var rows: u32 = most_rows;
     while (rows > @max(ladder, 1) and promptBytes(p, context, rows, 0, 0) > budget) rows /= 2;
     return rows;
 }

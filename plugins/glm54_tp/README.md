@@ -11,10 +11,10 @@ It serves GLM-5.4 at 4 bits on two 256 GB M5 Ultras joined by Thunderbolt RDMA. 
 
 | Two M5 Ultras, 4 bits, one run each | |
 |---|---|
-| Read a prompt of 12,066 tokens | 787 tok/s |
-| Read a prompt of 136,475 tokens | 737 tok/s |
-| Read 123,264 more, up to 259,739 | 610 tok/s |
-| Read a prompt of 291,714 tokens (first version) | 634 tok/s |
+| Read a prompt of 12,049 or 39,266 tokens | 1,074 tok/s |
+| Read a prompt of 136,459 tokens (a build before the last change) | 983 tok/s |
+| Read 123,264 more, up to 259,739 (a build before the last change) | 846 tok/s |
+| Read a prompt of 296,834 tokens | 912 tok/s |
 | Write with 136,475 / 259,739 tokens held | 28 / 29 tok/s |
 | Write after a short prompt (earlier build): thinking, code, prose, stories | 54, 41, 34, 29 tok/s |
 | Weights a Mac holds | 203 GiB |
@@ -23,12 +23,15 @@ It serves GLM-5.4 at 4 bits on two 256 GB M5 Ultras joined by Thunderbolt RDMA. 
 - Two long chats on earlier builds, of 280,546 and 301,935 tokens, hid a code in each part of the text, and the answers repeated
   every code right.
 - A round of writing takes 86 ms with 136,475 tokens held and 91 ms with 259,739.
-- This list said 410 tok/s for a prompt of 13,547 tokens before. That was probably a request sent while the server still timed
-  itself after a load.
+- The reading speeds need `--prefill-chunk 8192` and `MLX_SERVE_TP_PREFILL_OVERLAP=1` on the host. Without the first a pass
+  has up to 4,096 rows.
 - The writing speeds use Red Hat's DFlash 2 drafter for GLM-5.4. Without drafts it writes about 22 tok/s after a short prompt.
 - The forward matches the official `transformers` implementation on a tiny random model, whole and split in two. After 14,000
   tokens through 8 real layers in BF16, rows are 1.2% off the same steps in F32.
 - Greedy text can part between runs and from text without drafts: BF16 rounds rows read together otherwise than rows alone.
+  So can text after another pass width. On six questions the first token's scores differed by 0.23 to 1.33 (natural log)
+  between passes of 2,048 and 8,192 rows, and in two of the six the first choice changed. We haven't
+  studied why it is that much.
 - Not measured: a whole model on one Mac (it needs 512 GB), M3 and M4 Macs, answer quality on a benchmark.
 
 It needs an mlx-serve newer than 26.12.6: main from `1a536b0c` on, built with that server's kit.
@@ -43,7 +46,22 @@ It needs an mlx-serve newer than 26.12.6: main from `1a536b0c` on, built with th
 - For up to 64 rows, such as a round of writing, a row's keys are shared among threadgroups, 128 to 512 keys each, and their
   parts joined as one softmax. One threadgroup a row left most of the GPU idle. Over 8 rows with 100,000 tokens held the
   attention went from 0.281 to 0.073 ms, and 8 real layers with 300,000 held from 13.9 to 11.7 ms. The idea is TensorFold's.
-- A prompt's experts run sorted, on the kit's matrix-unit kernel. A token, or one and its drafts, takes combined launches.
+- A prompt's experts run sorted, on the kit's matrix-unit kernel, and one launch adds them up where they lie
+  (`weighed.metal`). A token, or one and its drafts, takes combined launches.
+- A prompt is read in wide passes, because a pass reads every expert of a layer once however many rows it has. From 6,144 rows
+  a Mac computes the second half of a pass while the first half's sum is on the wire. From 32,768 tokens held the two Macs
+  each score half of the rows and swap the picks.
+- Only a prompt's last row gets logits.
+
+  | Two M5 Ultras, one run each, tok/s | 12,049 tokens | 39,266 tokens |
+  |---|---|---|
+  | Before | 817 | 818 |
+  | Experts added up in place, picks shared, 2,048 rows a pass | 893 | 889 |
+  | 4,096 rows | 965 | 969 |
+  | 8,192 rows | 1,015 | 1,009 |
+  | 8,192 rows in halves | 1,043 | 1,039 |
+  | Logits for the last row only | 1,074 | 1,074 |
+
 - Two drafters: the model's own draft layer (`model-draft.safetensors`), or a DFlash 2 block drafter
   (`model-dflash.safetensors`), which guesses seven tokens at once. A pack with both uses the second.
 - MLX multiplies F32 at reduced precision on M5 unless `MLX_ENABLE_TF32=0`. The tests need it set there.
@@ -56,8 +74,8 @@ pack folder. `tools/bench_pack.py` makes one of a few layers out of links, so on
 - A load with a quantized KV cache (`kv_quant`) is refused. A single request can still ask the host for one, and on two
   Macs only the first would apply it: do not set it per request.
 - The two Macs must hold the same pack. The host compares file names and sizes, not contents.
-- On two Macs mlx-serve main copies a kept prompt for the next turn, and reads a long answer again. A server patch for both
-  is proposed separately.
+- On two Macs mlx-serve main copies a kept prompt for the next turn, reads a long answer again, and cannot resume inside a
+  kept prompt. A server patch for all three is proposed separately (ddalcu/mlx-serve#2151).
 - In BF16 the logits differ from the reference by rounding: this forward multiplies in another order (compressed
   attention, experts summed in F32, no Hadamard turn in the selector).
 

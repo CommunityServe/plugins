@@ -212,6 +212,8 @@ test "bench: a written token's local time" {
     const limits = &@as(*root.Model, @ptrCast(@alignCast(t.model))).m.limits;
     limits.sorted = @intCast(setting("GLM54_BENCH_SORTED", 72));
     limits.combined = setting("GLM54_BENCH_COMBINED", 1) == 1;
+    limits.weighed = setting("GLM54_BENCH_WEIGHED", 1) == 1;
+    limits.share = @intCast(setting("GLM54_BENCH_SHARE", 32768));
     sparse.split_rows = @intCast(setting("GLM54_BENCH_SPLIT", @intCast(sparse.split_rows)));
     sparse.split_span = @intCast(setting("GLM54_BENCH_SPAN", @intCast(sparse.split_span)));
     sparse.split_heads = @intCast(setting("GLM54_BENCH_HEADS", @intCast(sparse.split_heads)));

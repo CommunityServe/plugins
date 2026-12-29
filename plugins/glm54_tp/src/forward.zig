@@ -12,6 +12,8 @@ const sparse = @import("sparse.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 const sliding_ring = kit.config.sliding_ring;
+const Kernel = @import("launch.zig").Kernel;
+const launch = @import("launch.zig").launch;
 
 const Array = mlx.mlx_array;
 const shapeOf = mlx.getShape;
@@ -44,6 +46,18 @@ pub const Limits = struct {
     single: bool = false,
     /// The selection and the attention over it in the launches of `sparse.zig`, where the GPU has matrix units.
     sparse: bool = true,
+    /// From this many rows, a prompt's sums between two ranks are made in halves where the host offers it
+    /// (`DistOps.prefill_halves`): a rank computes the second half while the first is on the wire. Each half reads every
+    /// expert, 2.6 GB a visit, so it only pays in wide passes: 826 against 889 tok/s at 2,048 rows, level at 4,096, 1,039
+    /// against 1,009 at 8,192 (39,266 tokens, two M5 Ultras).
+    halves: c_int = 6144,
+    /// From this many tokens held, two ranks each score half of a prompt's rows and hand each other the picks. A row's
+    /// picks take 8 KB on the wire however long the text is; scoring it takes longer the longer the text.
+    share: c_int = 32768,
+    /// And from this many rows.
+    share_rows: c_int = 128,
+    /// A prompt's experts are added up where they lie, in one launch.
+    weighed: bool = true,
     /// Every activation in F32, to judge rounding by.
     exact: bool = false,
 };
@@ -156,8 +170,9 @@ pub const Run = struct {
     aside: ?*Aside = null,
     /// The rows a visit of the draft layer put into the cache, `[1, 1, rows, latent + rope]` and `[1, 1, rows, index]`.
     fresh: ?[2]Array = null,
-    /// The last selection made.
+    /// The last selection made, and whether a later pass of the loop reads it again.
     pick: Pick = .all,
+    pick_again: bool = false,
     /// What the loop's first pass read, a layer each; the later passes read it again.
     anchors: []Anchor,
     /// `[rows, rows held]` over a repeated visit's own rows, the same for every one of them; null for one row.
@@ -310,12 +325,41 @@ const Select = struct {
     }
 
     fn pick(p: Select, g: *Graph) !Pick {
-        const held = p.st.held();
         const n: c_int = @intCast(p.st.rows);
-        if (p.whole()) return .{ .tokens = try inParts(g, n, @intCast(held), p.m.limits.sums, 0, p, sums) };
-        const each = @as(usize, @intCast(held)) * p.m.c.index_heads;
-        return .{ .tokens = try inParts(g, n, each, p.m.limits.index, 0, p, rows) };
+        const lim = &p.m.limits;
+        if (p.m.dist == null or p.m.shard.size != 2 or n < @max(lim.share_rows, 2) or p.st.held() < lim.share) return .{ .tokens = try p.some(g, 0, n) };
+        // Each rank takes as many rows. Of an odd number, both take the middle one, and the second rank's is dropped.
+        const each = @divTrunc(n + 1, 2);
+        const from = if (p.m.shard.rank == 0) 0 else n - each;
+        const mine = try g.contiguous(try g.astype(try p.some(g, from, from + each), .int32));
+        const all = try p.m.collective(g, mine, .gather);
+        if (@rem(n, 2) == 0) return .{ .tokens = all };
+        return .{ .tokens = try g.concat(&.{ try g.sliceAxis(all, 0, 0, each), try g.sliceAxis(all, 0, each + 1, 2 * each) }, 0) };
     }
+
+    /// The tokens rows `from..to` pick, in as many parts as their scores need.
+    fn some(p: Select, g: *Graph, from: c_int, to: c_int) !Array {
+        const held: usize = @intCast(p.st.held());
+        const part: Part = .{ .p = p, .from = from };
+        // The scores go as soon as the picks are made, not with the visit.
+        var c = g.scope();
+        defer c.deinit();
+        if (p.whole()) return g.keep(try inParts(&c, to - from, held, p.m.limits.sums, 0, part, Part.sums));
+        return g.keep(try inParts(&c, to - from, held * p.m.c.index_heads, p.m.limits.index, 0, part, Part.rows));
+    }
+
+    const Part = struct {
+        p: Select,
+        from: c_int,
+
+        fn sums(x: Part, g: *Graph, lo: c_int, hi: c_int) !Array {
+            return x.p.sums(g, x.from + lo, x.from + hi);
+        }
+
+        fn rows(x: Part, g: *Graph, lo: c_int, hi: c_int) !Array {
+            return x.p.rows(g, x.from + lo, x.from + hi);
+        }
+    };
 };
 
 /// Attention over compressed rows: a query is taken into the latent space once, so no token is expanded to every head.
@@ -512,6 +556,11 @@ pub fn compressed(g: *Graph, m: *const Model, l: *const load.Layer, x: Array, at
 /// The attention output of visit `entry` over the normed `x` `[1, rows, hidden]`. `keep` outlives the visit: selections
 /// and the loop's anchors go there.
 pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: u32, visit: Config.Visit, x: Array) !Array {
+    return r.m.collective(g, try l.o.forward(g, try headsOf(g, keep, r, l, entry, visit, x)), .sum);
+}
+
+/// The same before the output projection: this rank's heads side by side, `[1, rows, heads x value]`.
+fn headsOf(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: u32, visit: Config.Visit, x: Array) !Array {
     const m = r.m;
     const c = m.c;
     const n: c_int = @intCast(r.st.rows);
@@ -537,6 +586,7 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
         if (visit.layer >= c.layers) r.fresh = .{ try keep.keep(new[0]), try keep.keep(new[1]) };
         const held, const index = try append(g, r, entry, 0, new[0], new[1]);
         own = .{ .whole = held };
+        const before = r.pick;
         if (r.st.held() - r.first > c.index_topk) {
             r.pick = try (try Select.open(g, m, &l.indexer, &r.st, x, low.q, index, r.first)).pick(g);
         } else {
@@ -548,6 +598,9 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
             .all => {},
             .tokens => |*y| y.* = try keep.keep(y.*),
         }
+        // A prompt's picks take 67 MB a selecting layer at 8,192 rows.
+        if (before == .tokens and !r.pick_again) keep.drop(before.tokens);
+        r.pick_again = false;
     } else {
         const a, const b = try append(g, r, entry, visit.cycle, low.latent, low.rot);
         own = .{ .parts = .{ a, b } };
@@ -571,7 +624,10 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
             pick = .all;
         }
         const looped = visit.layer >= c.prelude and visit.layer < c.prelude + c.loop;
-        if (looped and c.cycles > 1) r.anchors[visit.layer - c.prelude] = .{ .pick = pick, .keys = try keys.kept(keep), .fetched = fetched };
+        if (looped and c.cycles > 1) {
+            r.anchors[visit.layer - c.prelude] = .{ .pick = pick, .keys = try keys.kept(keep), .fetched = fetched };
+            r.pick_again = true;
+        }
     } else {
         // One softmax over what the first pass read and this pass's own last rows; a token in both counts twice.
         const anchor = r.anchors[visit.layer - c.prelude];
@@ -606,7 +662,7 @@ pub fn attention(g: *Graph, keep: *Graph, r: *Run, l: *const load.Layer, entry: 
         break :y try inParts(g, n, each, m.limits.attention, 1, look, Attend.rows);
     };
     const values = try g.transpose(try l.v.forward(g, seen), &.{ 1, 0, 2 });
-    return m.collective(g, try l.o.forward(g, try g.reshape(values, &.{ 1, n, -1 })), .sum);
+    return g.reshape(values, &.{ 1, n, -1 });
 }
 
 /// `[rows, held]` over the newest `held` tokens: a row reads itself and the `window - 1` before it.
@@ -631,6 +687,12 @@ pub fn unsorted(g: *Graph, e: *const load.Mlp, x: Array, picks: Array) !Array {
 
 /// The same, computed an expert at a time.
 pub fn sorted(g: *Graph, e: *const load.Mlp, x: Array, picks: Array) !Array {
+    const y, const place = try inOrder(g, e, x, picks);
+    return g.reshape(try g.take(y, place, 0), &.{ 1, -1, dim(picks, 2), dim(x, 2) });
+}
+
+/// The same as they are computed, `[rows x picked, 1, hidden]`, and where among them each row's picks lie.
+fn inOrder(g: *Graph, e: *const load.Mlp, x: Array, picks: Array) !struct { Array, Array } {
     const k = dim(picks, 2);
     const flat = try g.astype(try g.reshape(picks, &.{-1}), .uint32);
     const order = try g.argsort(flat, 0);
@@ -638,8 +700,24 @@ pub fn sorted(g: *Graph, e: *const load.Mlp, x: Array, picks: Array) !Array {
     const map = try g.astype(try call(g, mlx.mlx_floor_divide, .{ order, try g.scalar(@floatFromInt(k), .uint32) }), .uint32);
     const rows = try g.reshape(x, &.{ -1, 1, dim(x, 2) });
     const mid = try both(g, e, rows, map, ids) orelse try g.mul(try g.silu(try e.gate.gatherSorted(g, rows, map, ids)), try e.up.gatherSorted(g, rows, map, ids));
-    const y = try g.take(try e.down.gatherSorted(g, mid, null, ids), try g.argsort(order, 0), 0);
-    return g.reshape(y, &.{ 1, -1, k, dim(x, 2) });
+    return .{ try e.down.gatherSorted(g, mid, null, ids), try g.argsort(order, 0) };
+}
+
+var weighed_kernel: Kernel = .{
+    .name = "glm54_weighed",
+    .ins = &.{ "down", "place", "share" },
+    .source = @embedFile("kernels/weighed.metal"),
+    .header = "",
+};
+
+/// The picked experts of a prompt's rows, each times its `share` `[1, rows, picked, 1]` in F32, added up:
+/// `[1, rows, hidden]`. MLX's own steps put them back in the rows' order, widen them and multiply before they add,
+/// which reads and writes some 2 GB for 2,048 rows.
+pub fn weighed(g: *Graph, e: *const load.Mlp, x: Array, picks: Array, share: Array) !Array {
+    const n = dim(x, 1);
+    const hidden_ = dim(x, 2);
+    const y, const place = try inOrder(g, e, x, picks);
+    return launch(g, &weighed_kernel, &.{ y, place, share }, &.{ 1, n, hidden_ }, kit.mlx_ops.dtype(y), .{ @divExact(hidden_, 4), n, 1 }, .{ @min(256, @divExact(hidden_, 4)), 1, 1 }, &.{ .{ "K", dim(picks, 2) }, .{ "H", hidden_ } });
 }
 
 /// `silu(gate) * up` of a prompt's rows in one launch, where the banks are in Q4_K blocks.
@@ -652,14 +730,23 @@ pub var paired = true;
 
 /// The dense layer, or the shared expert and the picked ones, this rank's part of both in one sum.
 pub fn mlp(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !Array {
-    if (try combined(g, m, l, x)) |y| return m.collective(g, y, .sum);
+    return m.collective(g, try mlpPart(g, m, l, x), .sum);
+}
+
+/// This rank's part of it.
+fn mlpPart(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !Array {
+    if (try combined(g, m, l, x)) |y| return y;
     const dense = try swiglu(g, &l.mlp, x);
-    if (l.router.w.ctx == null) return m.collective(g, dense, .sum);
+    if (l.router.w.ctx == null) return dense;
     const picks, const share = try route(g, m, l, x);
-    const sh = shapeOf(x);
-    const each = try (if (sh[1] * dim(picks, 2) >= m.limits.sorted) sorted(g, &l.experts, x, picks) else unsorted(g, &l.experts, x, picks));
+    const dt = kit.mlx_ops.dtype(dense);
+    const in_order = dim(x, 1) * dim(picks, 2) >= m.limits.sorted;
+    if (in_order and m.limits.weighed and dt == .bfloat16 and @rem(dim(x, 2), 4) == 0) {
+        return g.add(try g.astype(try weighed(g, &l.experts, x, picks, share), dt), dense);
+    }
+    const each = try (if (in_order) sorted(g, &l.experts, x, picks) else unsorted(g, &l.experts, x, picks));
     const routed = try g.sum(try g.mul(try g.astype(each, .float32), share), 2, false);
-    return m.collective(g, try g.add(try g.astype(routed, kit.mlx_ops.dtype(dense)), dense), .sum);
+    return g.add(try g.astype(routed, dt), dense);
 }
 
 /// The routed layer of a few rows (a token, or one and its drafts) in the kit's combined launches: the choice, every
@@ -737,9 +824,69 @@ pub fn route(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !struct
 fn layer(g: *Graph, keep: *Graph, r: *Run, entry: u32, visit: Config.Visit, x: Array) !Array {
     const l = &r.m.w.layers[visit.layer];
     const eps = r.m.c.eps;
-    const h = try g.add(x, try attention(g, keep, r, l, entry, visit, try g.rmsNorm(x, l.norm, eps)));
+    const normed = try g.rmsNorm(x, l.norm, eps);
+    if (r.m.dist) |*d| if (d.prefill_halves != null and dim(x, 1) >= @max(r.m.limits.halves, 2)) {
+        var p: Halves = .{ .g = g, .m = r.m, .l = l, .x = x, .heads = try headsOf(g, keep, r, l, entry, visit, normed) };
+        const seen = try p.sums(d);
+        for (&p.mid, seen, 0..) |*y, part, i| y.* = try g.add(try p.half(x, i), part);
+        p.routed = true;
+        const out = try p.sums(d);
+        return g.concat(&.{ try g.add(p.mid[0], out[0]), try g.add(p.mid[1], out[1]) }, 1);
+    };
+    const h = try g.add(x, try attention(g, keep, r, l, entry, visit, normed));
     return g.add(h, try mlp(g, r.m, l, try g.rmsNorm(h, l.mlp_norm, eps)));
 }
+
+/// A visit whose sums are made half a prompt's rows at a time. The host sends each half off before it asks for the next,
+/// so the second is computed while the first travels, and the first half's experts while the second half's attention does.
+const Halves = struct {
+    g: *Graph,
+    m: *const Model,
+    l: *const load.Layer,
+    /// The visit's input and its heads' values, all rows.
+    x: Array,
+    heads: Array,
+    /// Each half after the attention.
+    mid: [2]Array = undefined,
+    /// Whether the experts are being summed, and not the attention.
+    routed: bool = false,
+
+    /// Half `i` of `y` `[1, rows, ...]`, cut where the host cuts.
+    fn half(p: *const Halves, y: Array, i: usize) !Array {
+        const n = dim(p.x, 1);
+        const cut = @divTrunc(n, 2);
+        return p.g.sliceAxis(y, 1, if (i == 0) 0 else cut, if (i == 0) cut else n);
+    }
+
+    fn sums(p: *Halves, d: *const abi.DistOps) ![2]Array {
+        var out: [2]abi.Array = @splat(.{});
+        const v = d.prefill_halves.?(d, .{ .ctx = p.g.s.ctx }, @intCast(dim(p.x, 1)), p, &produce, &out);
+        if (!v.isOk() or out[0].ctx == null or out[1].ctx == null) {
+            for (out) |y| if (y.ctx != null) {
+                _ = mlx.mlx_array_free(.{ .ctx = y.ctx });
+            };
+            std.log.err("glm54_tp: a prompt's sum in halves failed: {s}", .{v.why.slice()});
+            return error.Glm54TpCollective;
+        }
+        const first = p.g.adopt(.{ .ctx = out[0].ctx }) catch |e| {
+            _ = mlx.mlx_array_free(.{ .ctx = out[1].ctx });
+            return e;
+        };
+        return .{ first, try p.g.adopt(.{ .ctx = out[1].ctx }) };
+    }
+
+    fn produce(ctx: *anyopaque, lo: u32, _: u32, out: *abi.Array) callconv(.c) abi.Verdict {
+        const p: *Halves = @ptrCast(@alignCast(ctx));
+        const y = p.part(@intFromBool(lo != 0)) catch |e| return .named(.failed, @errorName(e));
+        out.* = .{ .ctx = y.ctx };
+        return .ok;
+    }
+
+    fn part(p: *Halves, i: usize) !Array {
+        if (!p.routed) return p.l.o.forward(p.g, try p.half(p.heads, i));
+        return mlpPart(p.g, p.m, p.l, try p.g.rmsNorm(p.mid[i], p.l.mlp_norm, p.m.c.eps));
+    }
+};
 
 /// How far a pass of the loop may move its input, from that input: `[1, rows, 1]`.
 fn damp(g: *Graph, gate: *const load.Gate, x: Array) !Array {
@@ -811,6 +958,8 @@ pub fn hidden(m: *const Model, st: Step, ids: Array, taps: ?*Taps) !Array {
         if (st.eval_every != 0 and ((i + 1) % st.eval_every == 0 or i + 1 == c.visits())) {
             const y2 = try keep.adopt(try after(x, r.unread[0..r.unread_len]));
             r.unread_len = 0;
+            // Kept, it would hold on to every visit's rows until the pass ends: 2.5 GB at 2,048 rows.
+            defer keep.drop(y2);
             try mlx.check(mlx.mlx_array_eval(y2));
         }
     }

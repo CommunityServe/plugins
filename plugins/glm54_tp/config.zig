@@ -406,6 +406,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
     var p: abi.Parsed = .{
         .caps = .{
+            // A prompt is read at its last row at most: 8,192 rows' logits are 2.4 GB, half of them sent by the other rank.
+            .prompt_last_row = true,
             .batches_decode = true,
             .tensor_batched = true,
             // Each slot's rows stay in its own cache.
