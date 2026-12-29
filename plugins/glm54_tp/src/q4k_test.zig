@@ -118,8 +118,8 @@ test "glm54_tp: experts with Q4_K scales give what their values give, a token, a
     }.spelled;
     const affine: load.Mlp = .{ .gate = try f16s(&g, e.gate), .up = try f16s(&g, e.up), .down = try f16s(&g, e.down) };
     // How far each way is off, and MLX's affine form on the way beside it.
-    var worst: [5]f32 = @splat(0);
-    var bar: [3]f32 = @splat(0);
+    var worst: [4]f32 = @splat(0);
+    var bar: [2]f32 = @splat(0);
     // The last two put few and many rows on an expert, which the kit computes in tiles of other sizes.
     for ([_]c_int{ 1, 2, 3, 5, 8, 24, 100, 600 }) |n| {
         const values = try testing.allocator.alloc(f32, @intCast(n * hidden));
@@ -143,12 +143,6 @@ test "glm54_tp: experts with Q4_K scales give what their values give, a token, a
         const share = try g.astype(try g.fromSlice(f32, @ptrCast(&@as([8][picked]f32, @splat(.{ 0.9, 0.7, 0.5, 0.4 }))), &.{ 8, picked }), .bfloat16);
         const part = try g.contiguous(try g.sliceAxis(share, 0, 0, n));
         const wanted = try g.sum(try g.mul(want, try g.astype(try g.reshape(part, &.{ 1, n, picked, 1 }), .float32)), 2, false);
-        const got = try q4k.rows(&g, try g.reshape(x, &.{ n, hidden }), e.gate.blocks(), e.up.blocks(), e.down.blocks(), try g.reshape(picks, &.{ n, picked }), part, table);
-        worst[3] = @max(worst[3], try off(&g, got.?, wanted, hidden));
-        const moe = kit.blocks.moe;
-        const act = try g.adopt((try moe.moe_affine4.gateupRows(s, try g.reshape(x, &.{ n, hidden }), .{ .w = affine.gate.w, .s = affine.gate.s, .b = affine.gate.b }, .{ .w = affine.up.w, .s = affine.up.s, .b = affine.up.b }, null, try g.reshape(picks, &.{ n, picked }), table, 32)).?);
-        const old = try g.adopt((try moe.down_reduce.gatherQmvDownReduceRows(s, act, affine.down.w, affine.down.s, affine.down.b, try g.reshape(picks, &.{ n, picked }), part, 4, 32, .affine, null)).?);
-        bar[2] = @max(bar[2], try off(&g, old, wanted, hidden));
         if (n > 1) continue;
         // The shared expert, 8 bits in affine groups, joins a lone token's sum. Here it is the first expert again.
         var sh: [3]kit.blocks.moe.moe_affine4.Bank = undefined;
@@ -169,8 +163,73 @@ test "glm54_tp: experts with Q4_K scales give what their values give, a token, a
         }
         const both = try g.add(wanted, try g.astype(try forward.swiglu(&g, &own, try g.astype(x, .float32)), .float32));
         const one = try q4k.decode(&g, try g.reshape(x, &.{hidden}), e.gate.blocks(), e.up.blocks(), e.down.blocks(), .{ .gate = sh[0], .up = sh[1], .down = sh[2], .out = wide, .bits = 8, .group = 32 }, try g.reshape(picks, &.{picked}), try g.reshape(part, &.{picked}), table);
-        worst[4] = @max(worst[4], try off(&g, one.?, both, hidden));
+        worst[3] = @max(worst[3], try off(&g, one.?, both, hidden));
     }
     std.debug.print("Q4_K experts, off at worst: {any}; with affine scales: {any}\n", .{ worst, bar });
+    for (worst) |x| try testing.expect(x < 0.02);
+}
+
+/// `l` in 8-bit affine groups of 32, `[out, in]`: a shared expert as packs store it.
+fn eight(g: *Graph, l: load.Linear) !load.Linear {
+    const first = try g.reshape(try g.sliceAxis(l.w, 0, 0, 2), &.{ -1, mlx.getShape(l.w)[2] });
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, try g.astype(first, .bfloat16), mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "affine", .{}, g.s));
+    var z: [3]Array = undefined;
+    for (&z, 0..) |*y, i| {
+        y.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(y, q, i));
+        y.* = try g.adopt(y.*);
+    }
+    return .{ .w = z[0], .s = z[1], .b = z[2], .bits = 8, .group = 32 };
+}
+
+test "glm54_tp: experts read once for a round give what their values give, however many tokens share one" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    var rng = std.Random.DefaultPrng.init(55);
+    const r = rng.random();
+    const e: load.Mlp = .{ .gate = try bank(&g, r, wide, hidden), .up = try bank(&g, r, wide, hidden), .down = try bank(&g, r, hidden, wide) };
+    const truth: load.Mlp = .{ .gate = try plain(&g, e.gate), .up = try plain(&g, e.up), .down = try plain(&g, e.down) };
+    const table = try kit.blocks.mlp.fused_activations.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
+    // The shared expert is as wide as two experts: gate and up of 512 outputs, down of 512 inputs.
+    var sh: load.Mlp = .{ .gate = try eight(&g, truth.gate), .up = try eight(&g, truth.up) };
+    const deep = try g.transpose(try g.reshape(try g.transpose(try g.sliceAxis(truth.down.w, 0, 0, 2), &.{ 0, 2, 1 }), &.{ 2 * wide, hidden }), &.{ 1, 0 });
+    sh.down = try eight(&g, .{ .w = try g.reshape(try g.contiguous(deep), &.{ 2, hidden / 2, 2 * wide }) });
+    const shared: q4k.Shared = .{ .gate = .{ .w = sh.gate.w, .s = sh.gate.s, .b = sh.gate.b }, .up = .{ .w = sh.up.w, .s = sh.up.s, .b = sh.up.b }, .down = .{ .w = sh.down.w, .s = sh.down.s, .b = sh.down.b }, .out = 2 * wide, .bits = 8, .group = 32 };
+    var worst: [2]f32 = @splat(0);
+    // Every token the same experts, none in common where there are enough, and drawn.
+    for ([_]enum { same, apart, drawn }{ .same, .apart, .drawn }) |how| for (1..9) |rows| {
+        const n: c_int = @intCast(rows);
+        var values: [8 * hidden]f32 = undefined;
+        for (&values) |*v| v.* = r.floatNorm(f32);
+        var ids: [8 * picked]u32 = undefined;
+        var shares: [8 * picked]f32 = undefined;
+        for (&shares) |*v| v.* = 0.1 + r.float(f32);
+        for (0..rows) |t| {
+            var order: [experts]u32 = undefined;
+            for (&order, 0..) |*v, i| v.* = @intCast(i);
+            switch (how) {
+                .same => std.mem.rotate(u32, order[0..picked], t % picked),
+                .apart => std.mem.rotate(u32, &order, picked * t % experts),
+                .drawn => r.shuffle(u32, &order),
+            }
+            @memcpy(ids[t * picked ..][0..picked], order[0..picked]);
+        }
+        const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(&values, &[_]c_int{ n, hidden }, 2, .float32)), .bfloat16);
+        const picks = try g.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{ n, picked }, 2, .uint32));
+        const share = try g.astype(try g.adopt(mlx.mlx_array_new_data(&shares, &[_]c_int{ n, picked }, 2, .float32)), .bfloat16);
+        const wide_x = try g.astype(try g.reshape(x, &.{ 1, n, hidden }), .float32);
+        const each = try forward.unsorted(&g, &truth, wide_x, try g.reshape(picks, &.{ 1, n, picked }));
+        const routed = try g.sum(try g.mul(each, try g.astype(try g.reshape(share, &.{ 1, n, picked, 1 }), .float32)), 2, false);
+        const both = try g.add(routed, try g.astype(try forward.swiglu(&g, &sh, wide_x), .float32));
+        for ([_]?q4k.Shared{ null, shared }, [_]Array{ routed, both }, &worst) |own, want, *o| {
+            const got = try q4k.once(&g, x, e.gate.blocks(), e.up.blocks(), e.down.blocks(), own, picks, share, table);
+            o.* = @max(o.*, try off(&g, got.?, want, hidden));
+        }
+    };
+    std.debug.print("experts read once, off at worst: {any} without and with the shared one\n", .{worst});
     for (worst) |x| try testing.expect(x < 0.02);
 }

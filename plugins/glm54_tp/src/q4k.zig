@@ -11,6 +11,8 @@ const nax = moe.gather_qmm_nax;
 const kitText = kit.mlx_kernels.source;
 const Kernel = @import("launch.zig").Kernel;
 const launch = @import("launch.zig").launch;
+const launchAs = @import("launch.zig").launchAs;
+const Int = @import("launch.zig").Int;
 
 const Array = mlx.mlx_array;
 const shapeOf = mlx.getShape;
@@ -81,11 +83,24 @@ var down_kernel: Kernel = .{
     .source = @embedFile("kernels/q4k_down.metal"),
     .header = few_header,
 };
-var down_rows_kernel: Kernel = .{
-    .name = "glm54_q4k_down_rows",
-    .ins = &.{ "act", "wd_q", "d_blocks", "inds", "scores" },
-    .source = @embedFile("kernels/q4k_down_rows.metal"),
-    .header = text,
+const once_header = text ++ @embedFile("kernels/q4k_once_header.metal");
+var jobs_kernel: Kernel = .{
+    .name = "glm54_q4k_jobs",
+    .ins = &.{"inds"},
+    .source = @embedFile("kernels/q4k_jobs.metal"),
+    .header = "",
+};
+var gateup_once_kernel: Kernel = .{
+    .name = "glm54_q4k_gateup_once",
+    .ins = &.{ "x", "wg_q", "g_blocks", "wu_q", "u_blocks", "jobs", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" },
+    .source = @embedFile("kernels/q4k_gateup_once.metal"),
+    .header = once_header,
+};
+var down_once_kernel: Kernel = .{
+    .name = "glm54_q4k_down_once",
+    .ins = &.{ "act", "wd_q", "d_blocks", "jobs", "scores", "sd_q", "sd_scales", "sd_biases" },
+    .source = @embedFile("kernels/q4k_down_once.metal"),
+    .header = once_header,
 };
 var sorted_kernel: Kernel = .{
     .name = "glm54_q4k_sorted",
@@ -110,24 +125,38 @@ pub fn decode(g: *Graph, x: Array, gate: Bank, up: Bank, down: Bank, sh: Shared,
     if (!half(dt) or kit.mlx_ops.dtype(sh.gate.s) != dt or @rem(sh.out, wide) != 0 or @rem(wide, block) != 0 or @rem(hidden, block) != 0) return null;
     if (!moe.moe_affine4.servesBits(sh.bits) or sh.group < 16 or @rem(sh.group, 16) != 0 or @rem(sh.out, sh.group) != 0 or @rem(hidden, sh.group) != 0) return null;
     const se = @divExact(sh.out, wide);
-    const act = try launch(g, &gateup_kernel, &.{ x, gate.w, gate.h, up.w, up.h, picks, table, sh.gate.w, sh.gate.s, sh.gate.b, sh.up.w, sh.up.s, sh.up.b }, &.{ k + se, wide }, dt, .{ 32, wide, k + se }, .{ 32, 2, 1 }, &.{ .{ "K", hidden }, .{ "N", wide }, .{ "TOPK", k }, .{ "SE", se }, .{ "SBITS", sh.bits }, .{ "SGS", sh.group }, .{ "ROWS", 1 } });
+    const act = try launch(g, &gateup_kernel, &.{ x, gate.w, gate.h, up.w, up.h, picks, table, sh.gate.w, sh.gate.s, sh.gate.b, sh.up.w, sh.up.s, sh.up.b }, &.{ k + se, wide }, dt, .{ 32, wide, k + se }, .{ 32, 2, 1 }, &.{ .{ "K", hidden }, .{ "N", wide }, .{ "TOPK", k }, .{ "SE", se }, .{ "SBITS", sh.bits }, .{ "SGS", sh.group } });
     return try launch(g, &down_kernel, &.{ act, down.w, down.h, picks, share, sh.down.w, sh.down.s, sh.down.b }, &.{hidden}, dt, .{ 32, hidden, 1 }, .{ 32, 2, 1 }, &.{ .{ "I", wide }, .{ "H", hidden }, .{ "TOPK", k }, .{ "SI", sh.out }, .{ "SBITS", sh.bits }, .{ "SGS", sh.group } });
 }
 
-/// The routed experts of one to eight tokens: `x` `[tokens, hidden]`, `picks` and `share` `[tokens, k]`.
-pub fn rows(g: *Graph, x: Array, gate: Bank, up: Bank, down: Bank, picks: Array, share: Array, table: Array) !?Array {
+/// The routed experts of one to eight tokens, `x` `[tokens, hidden]`, `picks` and `share` `[tokens, k]`: each expert is
+/// read once for all the tokens that picked it (gate and up once for up to four). Adds the shared expert `sh` where given.
+/// A token's picks differ, as the best few of a row do. Null where the kernels do not take it.
+pub fn once(g: *Graph, x: Array, gate: Bank, up: Bank, down: Bank, sh: ?Shared, picks: Array, share: Array, table: Array) !?Array {
     const dt = kit.mlx_ops.dtype(x);
     const n = shapeOf(x)[0];
     const hidden = gate.in();
     const wide = gate.out();
     const k = shapeOf(picks)[1];
-    const lanes = moe.down_reduce.downredLpr();
-    const tile = @divExact(32, lanes);
-    // As the kit has it: two rows a simdgroup from three tokens on.
-    const pair: c_int = if (n >= 3) 2 else 1;
-    if (!half(dt) or kit.mlx_ops.dtype(share) != dt or n > 8 or k > 32 or @rem(wide, block) != 0 or @rem(hidden, block) != 0) return null;
-    const act = try launch(g, &gateup_kernel, &.{ x, gate.w, gate.h, up.w, up.h, picks, table, gate.w, x, x, up.w, x, x }, &.{ n, k, wide }, dt, .{ 32, @divExact(wide, pair), n * k }, .{ 32, 2, 1 }, &.{ .{ "K", hidden }, .{ "N", wide }, .{ "TOPK", k }, .{ "SE", 0 }, .{ "SBITS", 4 }, .{ "SGS", group }, .{ "ROWS", pair } });
-    return try launch(g, &down_rows_kernel, &.{ act, down.w, down.h, picks, share }, &.{ n, hidden }, dt, .{ @divExact(hidden, tile) * k * 32, n, 1 }, .{ k * 32, 1, 1 }, &.{ .{ "I", wide }, .{ "H", hidden }, .{ "TOPK", k }, .{ "ROWS", tile }, .{ "LPR", lanes } });
+    if (!half(dt) or kit.mlx_ops.dtype(share) != dt or kit.mlx_ops.dtype(picks) != .uint32 or n < 1 or n > 8 or k < 1 or n * k > 64) return null;
+    if (@rem(wide, block) != 0 or @rem(hidden, block) != 0) return null;
+    if (up.in() != hidden or up.out() != wide or down.in() != wide or down.out() != hidden or shapeOf(x)[1] != hidden or !std.mem.eql(c_int, shapeOf(share), shapeOf(picks))) return null;
+    if (sh) |y| {
+        if (kit.mlx_ops.dtype(y.gate.s) != dt or (y.bits != 4 and y.bits != 8) or @rem(y.out, wide) != 0) return null;
+        for ([_]moe.moe_affine4.Bank{ y.gate, y.up, y.down }) |b| if (kit.mlx_ops.dtype(b.s) != dt or kit.mlx_ops.dtype(b.b) != dt) return null;
+        if (y.group < 16 or @rem(y.group, 16) != 0 or @rem(y.out, y.group) != 0 or @rem(hidden, y.group) != 0) return null;
+    }
+    const se = if (sh) |y| @divExact(y.out, wide) else 0;
+    // Four bits say which of a token's results an expert's is, and 15 that there is none.
+    if (k + se > 15) return null;
+    const none: moe.moe_affine4.Bank = .{ .w = gate.w, .s = x, .b = x };
+    const sg, const su, const sd = if (sh) |y| .{ y.gate, y.up, y.down } else .{ none, none, none };
+    const bits = if (sh) |y| y.bits else 4;
+    const sgs = if (sh) |y| y.group else group;
+    const sizes = [_]Int{ .{ "TOKENS", n }, .{ "TOPK", k }, .{ "SE", se }, .{ "SBITS", bits }, .{ "SGS", sgs } };
+    const jobs = try launchAs(g, &jobs_kernel, &.{picks}, &.{2 * n * k + 1}, .uint32, .uint32, .{ n * k, 1, 1 }, .{ n * k, 1, 1 }, &.{ .{ "TOKENS", n }, .{ "TOPK", k } });
+    const act = try launch(g, &gateup_once_kernel, &.{ x, gate.w, gate.h, up.w, up.h, jobs, table, sg.w, sg.s, sg.b, su.w, su.s, su.b }, &.{ n, k + se, wide }, dt, .{ 32, wide, n * k + se }, .{ 32, 2, 1 }, &(sizes ++ [_]Int{ .{ "K", hidden }, .{ "N", wide } }));
+    return try launch(g, &down_once_kernel, &.{ act, down.w, down.h, jobs, share, sd.w, sd.s, sd.b }, &.{ n, hidden }, dt, .{ 32, hidden, 1 }, .{ 32, 2, 1 }, &(sizes ++ [_]Int{ .{ "I", wide }, .{ "H", hidden } }));
 }
 
 /// Row `map[i]` (or `i`) of `x` `[rows, 1, in]` through matrix `ids[i]`, `ids` in order: `[picks, 1, out]`. With `up`,

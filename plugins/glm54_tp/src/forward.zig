@@ -750,7 +750,7 @@ fn mlpPart(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !Array {
 }
 
 /// The routed layer of a few rows (a token, or one and its drafts) in the kit's combined launches: the choice, every
-/// picked gate and up, every down with the weighed sum. A single row's shared expert is part of the last two. Null
+/// picked gate and up, every down with the weighed sum. The shared expert is part of the last two, but for affine banks only a single row's. Null
 /// where the kit's kernels do not take the pack's tensors.
 pub fn combined(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !?Array {
     const n = dim(x, 1);
@@ -770,19 +770,21 @@ pub fn combined(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !?Ar
     const rows = try g.reshape(x, &.{ n, -1 });
     if (n > 1) {
         if (blocks) {
-            const routed = try q4k.rows(g, rows, e.gate.blocks(), e.up.blocks(), e.down.blocks(), picks, share, table) orelse return null;
-            return try g.add(try g.reshape(routed, &.{ 1, n, -1 }), try swiglu(g, &l.mlp, x));
+            const shared = sharedOf(&l.mlp, dt);
+            // The shared expert joins the launches where they can read it, and is added after them otherwise.
+            for ([_]?q4k.Shared{ shared, null }) |own| {
+                const y = try q4k.once(g, rows, e.gate.blocks(), e.up.blocks(), e.down.blocks(), own, picks, share, table) orelse continue;
+                const each = try g.reshape(y, &.{ 1, n, -1 });
+                return if (own == null) try g.add(each, try swiglu(g, &l.mlp, x)) else each;
+            }
+            return null;
         }
         const act = try g.adopt(try moe.moe_affine4.gateupRows(g.s, rows, bank(&e.gate), bank(&e.up), null, picks, table, group) orelse return null);
         const routed = try g.adopt(try moe.down_reduce.gatherQmvDownReduceRows(g.s, act, e.down.w, e.down.s, e.down.b, picks, share, @intCast(e.down.bits), group, .affine, null) orelse return null);
         return try g.add(try g.reshape(routed, &.{ 1, n, -1 }), try swiglu(g, &l.mlp, x));
     }
     if (blocks) {
-        const sh = &l.mlp;
-        for ([_]*const load.Linear{ &sh.gate, &sh.up, &sh.down }) |y| {
-            if (y.s.ctx == null or y.bits != sh.gate.bits or y.group != sh.gate.group or kit.mlx_ops.dtype(y.s) != dt) return null;
-        }
-        const shared: q4k.Shared = .{ .gate = bank(&sh.gate), .up = bank(&sh.up), .down = bank(&sh.down), .out = dim(sh.gate.w, 0), .bits = sh.gate.bits, .group = sh.gate.group };
+        const shared = sharedOf(&l.mlp, dt) orelse return null;
         const y = try q4k.decode(g, try g.reshape(x, &.{-1}), e.gate.blocks(), e.up.blocks(), e.down.blocks(), shared, try g.reshape(picks, &.{k}), try g.reshape(share, &.{k}), table) orelse return null;
         return try g.reshape(y, &.{ 1, 1, -1 });
     }
@@ -792,6 +794,14 @@ pub fn combined(g: *Graph, m: *const Model, l: *const load.Layer, x: Array) !?Ar
     const fold = moe.moe_affine4.sharedFold(bank(&l.mlp.gate), bank(&l.mlp.up), bank(&l.mlp.down), open_gate, @intCast(m.c.hidden), dim(e.gate.w, 1), dt) orelse return null;
     const y = try moe.moe_affine4.decode(g.s, try g.reshape(x, &.{-1}), bank(&e.gate), bank(&e.up), bank(&e.down), null, null, fold, null, try g.reshape(picks, &.{k}), try g.reshape(share, &.{k}), table, group) orelse return null;
     return try g.reshape(try g.adopt(y), &.{ 1, 1, -1 });
+}
+
+/// The shared expert as the Q4_K launches take it, or null: one width, one group and the hidden states' own type.
+fn sharedOf(sh: *const load.Mlp, dt: mlx.mlx_dtype) ?q4k.Shared {
+    for ([_]*const load.Linear{ &sh.gate, &sh.up, &sh.down }) |y| {
+        if (y.s.ctx == null or y.bits != sh.gate.bits or y.group != sh.gate.group or kit.mlx_ops.dtype(y.s) != dt) return null;
+    }
+    return .{ .gate = bank(&sh.gate), .up = bank(&sh.up), .down = bank(&sh.down), .out = dim(sh.gate.w, 0), .bits = sh.gate.bits, .group = sh.gate.group };
 }
 
 /// The router's scores `[rows, experts]`. A row at a time: MLX's product of one row is twice as fast as its product of

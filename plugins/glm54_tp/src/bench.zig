@@ -227,6 +227,7 @@ test "bench: a written token's local time" {
     limits.sparse = setting("GLM54_BENCH_SPARSE", 1) == 1;
     limits.sums = @as(usize, 1) << @intCast(setting("GLM54_BENCH_SUMS", 26));
     if (setting("GLM54_BENCH_PARTS", 0) == 1) return parts(@ptrCast(@alignCast(t.model)));
+    if (std.c.getenv("GLM54_BENCH_EXPERTS")) |f| return experts(a, @ptrCast(@alignCast(t.model)), std.mem.span(f));
     if (setting("GLM54_BENCH_WIDE", 0) == 1) return byRows(@ptrCast(@alignCast(t.model)));
 
     var rng = std.Random.DefaultPrng.init(54);
@@ -755,4 +756,84 @@ fn byRows(model: *root.Model) !void {
         }
         std.debug.print(" us for 1, 2, 3, 4, 6 rows\n", .{});
     };
+}
+
+/// The expert step of a round on experts that real text picked (`tools/round_picks.py` writes them: visits and tokens as
+/// U32, then the picks as bytes), without the router.
+fn experts(a: std.mem.Allocator, model: *root.Model, file: []const u8) !void {
+    const m = &model.m;
+    const layers = m.w.layers[m.c.first_routed..];
+    const q4k = @import("q4k.zig");
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, file, a, .limited(1 << 28));
+    defer a.free(bytes);
+    const visits = std.mem.readInt(u32, bytes[0..4], .little);
+    const tokens = std.mem.readInt(u32, bytes[4..8], .little);
+    const ways = [_][]const u8{ "shared expert apart", "all in one" };
+    const links = 72;
+    const tries = 30;
+    var rng = std.Random.DefaultPrng.init(54);
+    const table = try kit.blocks.mlp.fused_activations.swigluSigTable(m.s, .bfloat16, std.heap.c_allocator);
+    var held = Graph.init(a, m.s);
+    defer held.deinit();
+    std.debug.print("held: gate {any}, down {any}, shared {any} at {d} bits, {d} layers\n", .{ mlx.getShape(layers[0].experts.gate.w), mlx.getShape(layers[0].experts.down.w), mlx.getShape(layers[0].mlp.gate.w), layers[0].mlp.gate.bits, layers.len });
+    for ([_]c_int{ 2, 3, 4, 6, 8 }) |n| {
+        const rows: usize = @intCast(n);
+        if (setting("GLM54_BENCH_N", rows) != rows) continue;
+        const first = try held.astype(try held.call(mlx.mlx_random_normal, .{ &[_]c_int{ n, @intCast(m.c.hidden) }, 2, .float32, 0, 1, Array{} }), .bfloat16);
+        const share = try held.astype(try held.call(mlx.mlx_random_uniform, .{ try held.scalar(0.1, .float32), try held.scalar(0.5, .float32), &[_]c_int{ n, 8 }, 2, .float32, Array{} }), .bfloat16);
+        for ([_]Array{ first, share }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        var times: [ways.len][tries]u64 = undefined;
+        var different: usize = 0;
+        var off: [ways.len]f32 = @splat(0);
+        for (0..tries) |i| {
+            // The same picks each time: the fastest try is the one nothing else disturbed.
+            rng = .init(54);
+            var picks: [links]Array = undefined;
+            for (&picks, 0..) |*p, v| {
+                const from = 8 + 8 * ((v % visits) * tokens + rng.random().uintLessThan(usize, tokens - rows));
+                var ids: [64]u32 = undefined;
+                var seen: std.StaticBitSet(256) = .empty;
+                for (ids[0 .. rows * 8], bytes[from..][0 .. rows * 8]) |*id, b| {
+                    id.* = b;
+                    seen.set(b);
+                }
+                different += seen.count();
+                p.* = try held.adopt(mlx.mlx_array_new_data(&ids, &[_]c_int{ n, 8 }, 2, .uint32));
+                try mlx.check(mlx.mlx_array_eval(p.*));
+            }
+            var one: Array = undefined;
+            for (0..ways.len) |w| {
+                var g = Graph.init(a, m.s);
+                defer g.deinit();
+                var x = first;
+                for (0..links) |j| {
+                    const l = &layers[j % layers.len];
+                    const e = &l.experts;
+                    const sh = &l.mlp;
+                    const shared: q4k.Shared = .{ .gate = .{ .w = sh.gate.w, .s = sh.gate.s, .b = sh.gate.b }, .up = .{ .w = sh.up.w, .s = sh.up.s, .b = sh.up.b }, .down = .{ .w = sh.down.w, .s = sh.down.s, .b = sh.down.b }, .out = mlx.getShape(sh.gate.w)[0], .bits = sh.gate.bits, .group = sh.gate.group };
+                    var y = (try q4k.once(&g, x, e.gate.blocks(), e.up.blocks(), e.down.blocks(), if (w == 1) shared else null, picks[j], share, table)) orelse return error.NotTaken;
+                    if (w == 0) y = try g.add(y, try forward.swiglu(&g, sh, x));
+                    if (i == 0 and j == 0) {
+                        const got = try held.astype(y, .float32);
+                        try mlx.check(mlx.mlx_array_eval(got));
+                        if (w == 0) one = got;
+                        const d = try g.sub(got, one);
+                        const r = try g.contiguous(try g.max(try g.sqrt(try g.div(try g.sum(try g.mul(d, d), 1, false), try g.sum(try g.mul(one, one), 1, false))), 0, false));
+                        try mlx.check(mlx.mlx_array_eval(r));
+                        try mlx.check(mlx.mlx_array_item_float32(&off[w], r));
+                    }
+                    x = try g.rmsNorm(y, .{}, 1e-5);
+                }
+                const from = now();
+                try mlx.check(mlx.mlx_array_eval(x));
+                times[w][i] = now() - from;
+            }
+        }
+        std.debug.print("held: {d} rows, {d:.1} experts of {d}:", .{ n, @as(f64, @floatFromInt(different)) / (links * tries), rows * 8 });
+        for (ways, &times, off) |way, *t, o| {
+            std.mem.sort(u64, t, {}, std.sort.asc(u64));
+            std.debug.print(" | {s} {d:.0} ({d:.0}), off {d:.4}", .{ way, Clock.ms(t[tries / 2]) * 1000 / links, Clock.ms(t[0]) * 1000 / links, o });
+        }
+        std.debug.print("\n", .{});
+    }
 }

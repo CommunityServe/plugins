@@ -15,14 +15,14 @@ It serves GLM-5.4 at 4 bits on two 256 GB M5 Ultras joined by Thunderbolt RDMA. 
 | Read a prompt of 136,459 tokens (a build before the last change) | 983 tok/s |
 | Read 123,264 more, up to 259,739 (a build before the last change) | 846 tok/s |
 | Read a prompt of 296,834 tokens | 912 tok/s |
-| Write with 136,475 / 259,739 tokens held | 28 / 29 tok/s |
-| Write after a short prompt (earlier build): thinking, code, prose, stories | 54, 41, 34, 29 tok/s |
+| Write after a short prompt, four runs each: edit of a file, thinking, Python, essay, story | 72, 59, 46, 41, 35 tok/s |
+| Write with 136,475 / 259,739 tokens held (a build before the last change) | 28 / 29 tok/s |
 | Weights a Mac holds | 203 GiB |
 | Cache a token takes on each Mac | 93 KB |
 
 - Two long chats on earlier builds, of 280,546 and 301,935 tokens, hid a code in each part of the text, and the answers repeated
   every code right.
-- A round of writing takes 86 ms with 136,475 tokens held and 91 ms with 259,739.
+- A round of writing takes 86 ms with 136,475 tokens held and 91 ms with 259,739 (both before the last change).
 - The reading speeds need `--prefill-chunk 8192` and `MLX_SERVE_TP_PREFILL_OVERLAP=1` on the host. Without the first a pass
   has up to 4,096 rows.
 - The writing speeds use Red Hat's DFlash 2 drafter for GLM-5.4. Without drafts it writes about 22 tok/s after a short prompt.
@@ -46,6 +46,17 @@ It needs an mlx-serve newer than 26.12.6: main from `1a536b0c` on, built with th
 - For up to 64 rows, such as a round of writing, a row's keys are shared among threadgroups, 128 to 512 keys each, and their
   parts joined as one softmax. One threadgroup a row left most of the GPU idle. Over 8 rows with 100,000 tokens held the
   attention went from 0.281 to 0.073 ms, and 8 real layers with 300,000 held from 13.9 to 11.7 ms. The idea is TensorFold's.
+- A round of writing reads each expert once. Eight rows pick 64 experts, and in real text about 40 are different. One small
+  launch lists them on the GPU. Gate and up then read an expert once for up to four rows, down once for all, and the shared
+  expert is part of the same two launches. The idea is TensorFold's.
+
+  | One M5 Ultra, µs a layer visit, on picks of real text | 2 rows | 3 | 4 | 6 | 8 |
+  |---|---|---|---|---|---|
+  | Every pick read | 237 | 321 | 395 | 533 | 673 |
+  | Each expert once | 193 | 253 | 311 | 429 | 547 |
+
+  On the whole model a round of the same size takes 6% less time (4 to 8%), and eight kinds of text wrote at 42.9 tok/s
+  instead of 40.1 (32 runs a build, old, new, new, old).
 - A prompt's experts run sorted, on the kit's matrix-unit kernel, and one launch adds them up where they lie
   (`weighed.metal`). A token, or one and its drafts, takes combined launches.
 - A prompt is read in wide passes, because a pass reads every expert of a layer once however many rows it has. From 6,144 rows
