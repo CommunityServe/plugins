@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/gate.metal at 60ae12c3.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/gate.metal at 60ae12c3 (bf16 widened as a type).
 const uint lane = thread_index_in_simdgroup;
 // EC experts a simdgroup: a lane keeps one sum an expert (the sum a simdgroup of its own adds), reading x once.
 const int e0 = (threadgroup_position_in_grid.x * SGS + simdgroup_index_in_threadgroup) * EC;
@@ -16,18 +16,18 @@ if (BF != 0) {
     float xv[RC][8];
     for (int r = 0; r < RC; ++r) {
       const uint4 xq = *(const device uint4*)(x + size_t(min(l0 + r, L - 1)) * D + k);
-      xv[r][0] = as_type<float>(xq.x << 16);
-      xv[r][1] = as_type<float>(xq.x & 0xFFFF0000u);
-      xv[r][2] = as_type<float>(xq.y << 16);
-      xv[r][3] = as_type<float>(xq.y & 0xFFFF0000u);
-      xv[r][4] = as_type<float>(xq.z << 16);
-      xv[r][5] = as_type<float>(xq.z & 0xFFFF0000u);
-      xv[r][6] = as_type<float>(xq.w << 16);
-      xv[r][7] = as_type<float>(xq.w & 0xFFFF0000u);
+      xv[r][0] = float(as_type<bfloat2>(xq.x).x);
+      xv[r][1] = float(as_type<bfloat2>(xq.x).y);
+      xv[r][2] = float(as_type<bfloat2>(xq.y).x);
+      xv[r][3] = float(as_type<bfloat2>(xq.y).y);
+      xv[r][4] = float(as_type<bfloat2>(xq.z).x);
+      xv[r][5] = float(as_type<bfloat2>(xq.z).y);
+      xv[r][6] = float(as_type<bfloat2>(xq.w).x);
+      xv[r][7] = float(as_type<bfloat2>(xq.w).y);
     }
     for (int c = 0; c < EC; ++c) {
       const uint4 wq = *(const device uint4*)(w + size_t(min(e0 + c, E - 1)) * D + k);
-      const float wv[8] = {as_type<float>(wq.x << 16), as_type<float>(wq.x & 0xFFFF0000u), as_type<float>(wq.y << 16), as_type<float>(wq.y & 0xFFFF0000u), as_type<float>(wq.z << 16), as_type<float>(wq.z & 0xFFFF0000u), as_type<float>(wq.w << 16), as_type<float>(wq.w & 0xFFFF0000u)};
+      const float wv[8] = {float(as_type<bfloat2>(wq.x).x), float(as_type<bfloat2>(wq.x).y), float(as_type<bfloat2>(wq.y).x), float(as_type<bfloat2>(wq.y).y), float(as_type<bfloat2>(wq.z).x), float(as_type<bfloat2>(wq.z).y), float(as_type<bfloat2>(wq.w).x), float(as_type<bfloat2>(wq.w).y)};
       for (int r = 0; r < RC; ++r)
         for (int j = 0; j < 8; ++j) acc[r][c] += xv[r][j] * wv[j];
     }

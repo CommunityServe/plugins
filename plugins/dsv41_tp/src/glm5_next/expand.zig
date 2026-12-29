@@ -4,6 +4,7 @@
 const std = @import("std");
 const kernelSource = @import("../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
+const inside = @import("../deepseek_v41/inside.zig");
 const Scope = @import("mlx_serve").mlx_scope.Scope;
 
 pub const HC: c_int = 4;
@@ -19,12 +20,19 @@ pub const Collapsed = struct {
 /// `post * x + comb^T @ stream` in f32, one thread per 4 columns of a row (all HC streams).
 const EXPAND_SOURCE = kernelSource("plugins/glm5_next/kernels/expand.metal");
 
+/// `EXPAND_SOURCE` of one row that waits itself for `x`, a sum of the ranks.
+pub const EXPAND_WAIT_SOURCE = @import("../deepseek_v41/deepseek_v41.zig").patched(
+    EXPAND_SOURCE,
+    "const float4 xv = float4(*(const device vec<T, 4>*)(x + (size_t)row * D + 4 * d4));",
+    kernelSource("plugins/glm5_next/kernels/expand_wait.metal"),
+);
+
 var expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+/// `EXPAND_WAIT_SOURCE`, built at its first launch. Public so that a test can put a faulty one here.
+pub var wait_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// `post * x + comb^T @ stream`, in f32, back to the stream's dtype: the new stream.
 pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
-    const sh = mlx.getShape(stream);
-    const dt = mlx.mlx_array_dtype(stream);
     const kern = expand_kernel orelse blk: {
         const ins = [_][*:0]const u8{ "x", "res", "post", "comb" };
         const outs = [_][*:0]const u8{"out"};
@@ -37,6 +45,21 @@ pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *co
         expand_kernel = k;
         break :blk k;
     };
+    return launch(kern, s, x, stream, c);
+}
+
+/// `expand` of one bf16 row on `EXPAND_WAIT_SOURCE`, for a server where `inside.waits()`: the same words. `x` `[1, D]` is the sum itself; a
+/// view would cross in its place. Null for another shape.
+pub fn expandWaiting(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !?mlx.mlx_array {
+    const sh = mlx.getShape(stream);
+    if (sh[0] * sh[1] != 1 or @rem(sh[3], 4) != 0 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(stream) != .bfloat16) return null;
+    if (wait_kernel == null) wait_kernel = try inside.build("glm5_hc_expand_wait", &.{ "x", "res", "post", "comb" }, &.{"out"}, EXPAND_WAIT_SOURCE, "", .{ .waits = &.{"x"} });
+    return try launch(wait_kernel.?, s, x, stream, c);
+}
+
+fn launch(kern: mlx.mlx_fast_metal_kernel, s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
+    const sh = mlx.getShape(stream);
+    const dt = mlx.mlx_array_dtype(stream);
     var xc = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xc);
     try mlx.check(mlx.mlx_astype(&xc, x, dt, s));

@@ -16,15 +16,22 @@ const Kernel = mlx.mlx_fast_metal_kernel;
 
 /// `ROUTE_SOURCE` with every expert `picks` does not keep put behind the kept ones. They stay in reach for a row with
 /// fewer than K kept experts.
-const SOURCE = dsv41.patched(dsv41.ROUTE_SOURCE, "  t_s[e] = s;\n",
+///
+/// Each threadgroup counts the picks once, a thread every so many of them: an expert's rows, a strong pick as more than `ALONE`.
+const SOURCE = dsv41.patched(dsv41.patched(dsv41.ROUTE_SOURCE, "float s = 0.0f, v = -INFINITY;\n",
+    \\threadgroup atomic_uint t_rows[1024];
+    \\atomic_store_explicit(&t_rows[e], 0u, memory_order_relaxed);
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\for (int i = e; i < int(picks_shape[0]) * K; i += int(threads_per_threadgroup.x)) {
+    \\  const uint p = picks[i];
+    \\  if (p < uint(E)) atomic_fetch_add_explicit(&t_rows[p], i % K < BEST ? uint(ALONE) + 1u : 1u, memory_order_relaxed);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\float s = 0.0f, v = -INFINITY;
+    \\
+), "  t_s[e] = s;\n",
     \\  t_s[e] = s;
-    \\  int rows = 0;
-    \\  bool strong = false;
-    \\  for (int i = 0; i < int(picks_shape[0]); ++i) for (int r = 0; r < K; ++r) if (int(picks[i * K + r]) == e) {
-    \\    ++rows;
-    \\    strong = strong || r < BEST;
-    \\  }
-    \\  if (rows <= ALONE && !strong) v -= 10000.0f;
+    \\  if (atomic_load_explicit(&t_rows[e], memory_order_relaxed) <= uint(ALONE)) v -= 10000.0f;
     \\
 );
 
@@ -104,7 +111,7 @@ test "expert vote: one to five protected picks turn it on, and only wide rounds 
     const both: Setting = .parse("3,1,65");
     try testing.expectEqual(Setting{ .best = 3, .pairs = 1, .from = 65 }, both);
     for ([_]usize{ 33, 64 }) |n| try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, both.rule(n));
-    for ([_]usize{ 65, 128, 160 }) |n| {
+    for ([_]usize{ 65, 128, 160, 384 }) |n| {
         try testing.expectEqual(Rule{ .best = 1, .alone = 2 }, both.rule(n));
         try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, Setting.parse("3").rule(n));
     }
@@ -118,7 +125,7 @@ test "expert vote: a value that is set and gives no vote is unusable, an empty o
     for ([_][]const u8{ "", "3", "3,1,65" }) |v| try testing.expect(!Setting.unusable(v));
 }
 
-const t_rows = 160;
+const t_rows = 384;
 const t_experts = 384;
 const t_k = 6;
 const Picks = [t_rows][t_k]u32;
@@ -198,7 +205,7 @@ test "expert vote: the launch routes as the rule does, and a row short of kept e
     var z: [t_rows][t_experts]f32 = undefined;
     var bias: [t_experts]f32 = undefined;
     draw(prng.random(), &z, &bias);
-    for ([_]usize{ 33, 80, 128, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 }, .{ .best = 1, .alone = 3 } }) |rule| {
+    for ([_]usize{ 33, 128, 193, 256, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 }, .{ .best = 1, .alone = 3 } }) |rule| {
         const logits = try sc.keep(mlx.mlx_array_new_data(&z, &[_]c_int{ @intCast(rows), t_experts }, 2, .float32));
         const gate: dsv41.Gate = .{ .bias = try sc.keep(mlx.mlx_array_new_data(&bias, &[_]c_int{ 1, t_experts }, 2, .float32)), .scale = 2.5, .k = t_k, .norm = true };
         const first = try dsv41.routeOn(&sc, plain, gate, logits, null);

@@ -36,12 +36,16 @@ rank's Engram tables are missing or cut for the other rank.
 |---|---|
 | `Caps.tensor_batched`, `ModelTable.passes`, and prompt cache hooks that run on both ranks | Required |
 | `Caps.tensor_media` | Text only |
-| A plugin's own drafter on every rank (`Caps.tensor_drafts` with `Caps.tensor_batched`), not on mlx-serve main yet | One token a step, no drafts |
-| `Ablation.rows`, `Ablation.reads` and `Ablation.sites`, all three | No ablation |
+| A plugin's own drafter on every rank, [#2111](https://github.com/ddalcu/mlx-serve/pull/2111) | One token a step, no drafts |
+| `NativeDrafter.plain_rounds`, not on main yet | One request's plain steps are slower, [see below](#plain-steps-and-rounds) |
+| `NativeDrafter.plain_sampled`, not on main yet | The same for a request with a temperature |
+| `NativeDrafter.plain_group`, not on main yet | The same for several requests at once |
+| `kit.blocks.fence_inside` in the kit, with the MLX patch `mlx-metal-fence-inside` in the server, not on main yet | MLX's own launches ring and wait for the link |
+| `Ablation.rows`, `Ablation.reads` and `Ablation.sites`, all three | No ablation. mlx-serve main has the three but does not run ablation on a pair yet: such a request fails, the pair goes on |
 
 ## Install
 
-This repository's shared kit (26.12.3) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
+This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
 server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
 under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
 
@@ -61,20 +65,53 @@ Do this on both Macs. Then set `"enabled": true` in `~/.mlx-serve/plugins.json`,
 
 ## Speed
 
-DeepSeek-V4.1-Flash-1214 (`ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless`) on two M5 Ultra with 256 GB each (80 GPU cores), macOS 27.2.1.
-Greedy, 300 tokens an answer. Output tokens a second of the whole wave, prompts included:
+Two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. Tokens a second of all requests together.
 
-| Requests at once | Without drafts | With drafts |
-|---|---:|---:|
-| 1 | 76.7 | 167.3 |
-| 4 | 163.9 | 253.0 |
-| 16 | 284.5 | 526.8 |
+### On our fork's server
 
-A prompt of 100,041 tokens, nothing cached: the first token after 9.9 s, 10,156 tokens a second. One request.
+Release [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), with `JACCL_KEEP_AWAKE=10` set on both Macs. It keeps the link awake and is off by default; without it expect less. Replies of 400 tokens.
 
-This is version 0.6.1, one load, on the fork release [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), which has
-all of the features above, with `DSV41TP_EXPERT_VOTE=3,1,65` (off by default, lossy, see below). Not measured: the plugin without that setting on
-this server, mlx-serve main, more than 16 requests at once, other chips.
+| Requests at once | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| New code, greedy | 194 | 262 | 361 | 546 | 769 | 1,015 |
+| Prose, greedy | 104 | 149 | 214 | 318 | 472 | 677 |
+| Prose, greedy, no drafts | 105 | – | – | – | 392 | – |
+
+These count the time while all of them write.
+
+| Prompt tokens | 500 | 8K | 32K | 128K |
+|---|---:|---:|---:|---:|
+| Seconds to the first token, one request | 0.233 | 0.996 | 3.60 | 12.7 |
+
+### On the official server
+
+ddalcu/mlx-serve `ed5aaa328`, this plugin built with its kit, against the same source on our server. **One load a server.** The rows for one request are means over 5 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
+
+| Requests at once | Our server | Official server | Slower by |
+|---|---:|---:|---:|
+| 1, new code, greedy, drafts | 187.5 | 183.6 | 2.1 % |
+| 1, new code, greedy, no drafts | 102.9 | 88.1 | 14.4 % |
+| 1, prose, temperature 0.9, drafts | 109.1 | 105.7 | 3.2 % |
+| 1, prose, temperature 0.9, no drafts | 100.4 | 86.2 | 14.1 % |
+| 4, new code, greedy, drafts | 333.6 | 314.3 | 5.8 % |
+| 4, prose, greedy, drafts | 199.3 | 187.5 | 5.9 % |
+| 4, greedy, no drafts | 204.2 | 189.2 | 7.3 % |
+| 16, new code, greedy, drafts | 576.2 | 554.7 | 3.7 % |
+| 16, prose, greedy, drafts | 402.7 | 369.6 | 8.2 % |
+
+Peak memory in these runs: 162.8 GB a Mac on our server, 161.9 GB on main.
+
+What it goes without on main:
+
+- One request's next plain step does not begin before the host has read the token.
+- Launches do not wait for the link themselves; MLX does it with launches of its own.
+- One request's greedy token comes from the whole vocabulary head, not from its short form.
+- A request with an ablation profile is answered with status 500. The other requests go on.
+- A chat's next turn reads the last answer again: 1,293 of 1,511 prompt tokens came from the cache, 1,494 on our server.
+
+All 12 greedy replies without drafts had the same words on both servers.
+
+Not measured: other chips.
 
 ## The one setting
 
@@ -86,6 +123,9 @@ is one token of one request, a draft included.
 |---|---|
 | `3` | Each row keeps its 3 strongest experts. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. |
 | `3,1,65` | The same up to 64 rows. From 65 rows each row keeps only its strongest expert, and a weaker pick that only two rows share moves too. |
+
+With `3,1,65` 1,623 of 1,947 test questions were answered right, without the vote 1,653: 68 were lost and 38 won (exact McNemar test, p 0.005).
+Many requests ran together, so most tokens came from rounds with more than 64 rows. Measured with 0.6.3.
 
 The first two numbers can be 1 to 5, the third 33 to 128. Any other value turns the vote off, and each rank then logs
 `DSV41TP_EXPERT_VOTE=<value> cannot be used: the vote is off` at load. Set it in the environment of both processes: a
@@ -108,7 +148,31 @@ A vocabulary head that the pack stores dense is always converted to 8 bit at loa
 macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
 its own codes, and the pack's weights, which score the picks again.
 
+One user's plain greedy steps read a third form, the upper four bits of the 8-bit codes: 166 MB on each Mac, counted with the weights. The load makes it
+where an eighth of the memory stays available beside it. Without it every token comes from the whole head. If only one Mac has room, neither uses it, and
+one line in both logs says so.
+
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
+
+## Plain steps and rounds
+
+Where the server asks the drafter for plain steps (`plain_rounds`), the first four layers of the next step start on the GPU before the host has read the
+token. With `plain_sampled` a request with a temperature gets the same. With `plain_group` up to 32 requests that decode plain side by side get it too:
+the GPU picks each one's token and a step waits for the GPU once. What was begun is used when the next step has the same requests, in the same order, with
+the tokens the GPU picked. Else it is thrown away, and after several in a row the plugin begins more seldom.
+
+These need nothing newer from the server:
+
+- One request's drafts start behind the round that comes before them: the GPU counts the drafts that stay. The drafter runs on the launches that several
+  requests' drafts take, so it can draft other tokens than 0.6.12.
+- One request's rounds of 2 to 6 rows, and plain steps of 2 to 4 requests, run launches made for few rows. They round otherwise than wider ones.
+- From 8 requests on, the attention's index work goes a kind of launch at a time for all of them, not request by request. The words are the same.
+
+Where the server's MLX lets a kernel look at the link itself, the launches that make a part of a sum tell the CPU so themselves, and those that read a sum
+wait for it themselves. This needs `MLX_METAL_FAST_SYNCH=1` in the environment of both servers. Such a launch gives up after some seconds: the
+server then ends its requests with an error and exits.
+
+The log says at load when the library was built for a server without `plain_rounds`. It serves there, plain steps are slower.
 
 ## How it is split
 
@@ -117,8 +181,8 @@ gather of the table rows the other Mac holds, and the end of a step gathers each
 A greedy round gathers each row's best score and token instead, and a sampled one a few drawn tokens and their masses.
 A step over many requests makes the same exchanges as a step of one, with a row for each request.
 
-A round verifies up to 128 rows, or 256 where the server draws the tokens. When its drafts do not fit, the ones most
-likely to hold stay. Both Macs decide this from the same gathered numbers, and keep the same tokens.
+A round verifies up to 384 rows, or 256 where the server draws the tokens. Past 128 a greedy one takes only drafts likely
+enough to pay for their row. When its drafts do not fit, the ones most likely to hold stay. Both Macs decide this from the same gathered numbers, and keep the same tokens.
 
 The same batch gives the same bits again. Another batch shape rounds differently, so a request's tokens can differ
 between a run alone and a run in company.
@@ -143,9 +207,15 @@ pair need an M5 or later and skip elsewhere.
 | `src/deepseek_v41/batch.zig`, `src/deepseek_v41/decode/` | Steps and rounds over several requests, and their kernels |
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
 | `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig` | The drafter, what a round verifies and keeps, sampled draws |
-| `src/deepseek_v41/engram.zig`, `src/engram_table.zig` | The Engram tables and the exchange of their rows |
+| `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
+| `src/deepseek_v41/start.zig`, `late_rows.zig` | What starts before the host has read a token, and the table rows of a token still being picked |
+| `src/deepseek_v41/gap.zig`, `narrow.zig`, `group_index.zig` | One request's drafts begun early, the launches of few rows, the index work of many requests |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
+| `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
+| `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
+| `src/together_test.zig`, `gap_test.zig` | Several requests' plain steps, and one request's drafts begun early, against those that begin nothing |
+| `src/rows_test.zig` | The launches of few rows against those of a row alone |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.

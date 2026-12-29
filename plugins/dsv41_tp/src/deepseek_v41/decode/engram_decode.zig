@@ -20,7 +20,7 @@ pub inline fn ps() *State {
 /// The LRU's bytes, its index included, which the load bills (`residentDiskBytes`).
 pub const lru_bytes: u64 = 256 << 20;
 /// The decode reads' pool (the caller reads beside it).
-const pool_threads = 64;
+pub const pool_threads = 64;
 
 /// A pthread mutex: the LRU's users are the prefetch threads, GCD workers and the model's thread, with no `Io` among them.
 /// None on Windows, which opens no Engram table (`engram.Table.openFor`).
@@ -276,15 +276,15 @@ fn startPool() void {
     }
 }
 
-/// `f(ctx, i)` for every `i` below `n`, on the pool's threads and the caller's; returns when all are done. One job at a
-/// time.
-pub fn parallel(ctx: *const anyopaque, n: usize, f: *const fn (ctx: *const anyopaque, i: usize) void) void {
+/// `f(ctx, i)` for every `i` below `n`, on up to `helpers` of the pool's threads and the caller's; returns when all are
+/// done. One job at a time.
+pub fn parallel(ctx: *const anyopaque, n: usize, helpers: usize, f: *const fn (ctx: *const anyopaque, i: usize) void) void {
     if (n == 0) return;
     ps().pool.gate.lock();
     defer ps().pool.gate.unlock();
     if (!ps().pool.started) startPool();
     var job: Job = .{ .ctx = ctx, .f = f, .n = n };
-    const lim = ps().pool.width;
+    const lim = @min(ps().pool.width, helpers);
     const k = if (comptime builtin.os.tag.isDarwin()) @min(n - 1, lim) else 0;
     if (k > 0) {
         ps().pool.current.store(&job, .seq_cst);

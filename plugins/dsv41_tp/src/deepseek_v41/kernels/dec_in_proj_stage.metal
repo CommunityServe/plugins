@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj_stage.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj_stage.metal at 60ae12c3 (imports rewired to the plugin kit; bf16 widened as a type).
 // dec_in_proj_stage: h = rms(collapse(x, cpre), w) of one row a threadgroup of D / 8 threads, rounded to bf16 where hc_stage rounds it.
 constexpr int HC = 4, NT = D / 8, NSG = NT / 32;
 const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -38,8 +38,8 @@ uint o[4];
 #pragma unroll
 for (int q = 0; q < 4; ++q) {
   const float2 w2 = dsv41_bf2(nw[q]);
-  const float a = float(bfloat16_t(bfloat16_t(w2.x) * bfloat16_t(hb[2 * q] * inv)));
-  const float b = float(bfloat16_t(bfloat16_t(w2.y) * bfloat16_t(hb[2 * q + 1] * inv)));
-  o[q] = (as_type<uint>(a) >> 16) | (as_type<uint>(b) & 0xFFFF0000u);
+  const bfloat a = bfloat16_t(w2.x) * bfloat16_t(hb[2 * q] * inv);
+  const bfloat b = bfloat16_t(w2.y) * bfloat16_t(hb[2 * q + 1] * inv);
+  o[q] = as_type<uint>(bfloat2(a, b));
 }
 *(device uint4*)(h + size_t(r) * D + 8 * t) = uint4(o[0], o[1], o[2], o[3]);

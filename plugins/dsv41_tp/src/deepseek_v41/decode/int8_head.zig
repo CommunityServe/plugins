@@ -14,7 +14,7 @@ const Handle = mlx.mlx_fast_metal_kernel;
 
 /// The rows it takes: below them MLX's product serves, above them no group goes.
 pub const least = 33;
-pub const most = 256;
+pub const most = @import("moe_nax.zig").max_rows;
 
 /// The columns of a row the BF16 weights score, `MOST` in dec_int8_pick.metal.
 pub const scored_again = 64;
@@ -192,7 +192,7 @@ test "int8 head: declines what it does not serve" {
     defer sc.deinit();
     const none: Kernel = .{ .rows = undefined, .head = undefined, .pick = undefined };
     const w: Weights = .{ .codes = undefined, .scales = undefined, .limit = undefined, .dense = try sc.ones(&.{ 32, 128 }, .bfloat16) };
-    for ([_][]const c_int{ &.{ 32, 128 }, &.{ 257, 128 }, &.{ 64, 256 }, &.{ 1, 64, 128 } }) |s| {
+    for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 256 }, &.{ 1, 64, 128 } }) |s| {
         try testing.expectEqual(null, try none.scores(&sc, &w, try sc.ones(s, .bfloat16)));
         try testing.expectEqual(null, try none.best(&sc, &w, try sc.ones(s, .bfloat16), .{ .ctx = null }, 0));
     }
@@ -214,7 +214,7 @@ test "int8 head: the winners are the f32 product's, masked, tied and under an ou
     try dsv41.evalAll(&.{dense});
     const w = try k.weights(&sc, dense) orelse return error.Declined;
     const lo = 96;
-    for ([_]usize{ 33, 64, 85, 128, 160, 256 }) |rows| for ([_]bool{ false, true }) |outlier| {
+    for ([_]usize{ 33, 64, 85, 128, 160, 193, 256, 320, 384 }) |rows| for ([_]bool{ false, true }) |outlier| {
         var x = try random(&sc, .{ ci(rows), size }, 0.5, rows);
         // One input 60 times the others leaves the rest two bits in int8.
         if (outlier) x = try sc.concat(&.{ try sc.astype(try sc.mul(try sc.ones(&.{ ci(rows), 1 }, .bfloat16), try sc.f(30)), .bfloat16), try sc.slice(x, 1, 1, size) }, 1);

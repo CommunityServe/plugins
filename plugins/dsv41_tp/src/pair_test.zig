@@ -7,6 +7,11 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
+const engram_parts = @import("deepseek_v41/engram_parts.zig");
+const batch = @import("deepseek_v41/batch.zig");
+const dkern = @import("deepseek_v41/decode/decode.zig");
+const inside = @import("deepseek_v41/inside.zig");
+const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
 const testing = std.testing;
 
@@ -16,19 +21,28 @@ const A = mlx.mlx_array;
 /// pass reruns both ranks' whole program until no part changes (a part depends only on those before it, so a pass fixes
 /// at least one more). A part not there yet stands as zeros, or as this rank's own with `echo`, which the ranks' check of
 /// a prompt takes. Sums add in rank order on both ranks.
-const Group = struct {
+pub const Group = struct {
     var rank: usize = 0;
     var echo: bool = false;
     var cpu: ?mlx.mlx_stream = null;
+    /// The collectives run on `cpu` when MLX evaluates the step, as the server's link does: their arrays cross.
+    var crosses: bool = false;
+    /// The ranks' heads share their floors (`Pair.share`).
+    var floors: bool = false;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
+    /// Each rank's collectives in this run, in their order: `S` a sum, `G` a gather.
+    pub var calls: [2]std.ArrayList(u8) = @splat(.empty);
 
     fn ops(r: u32) abi.DistOps {
         return .{ .rank = r, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
     }
 
-    fn begin(r: usize) void {
+    pub fn begin(r: usize) void {
         rank = r;
+        // What the other rank left unread must not run in this one's steps.
+        for (parts[1 - r].items) |x| _ = mlx.mlx_array_eval(x);
+        calls[r].clearRetainingCapacity();
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
     }
@@ -39,6 +53,11 @@ const Group = struct {
             l.deinit(testing.allocator);
             l.* = .empty;
         };
+        floors = false;
+        for (&calls) |*c| {
+            c.deinit(testing.allocator);
+            c.* = .empty;
+        }
     }
 
     fn clear(l: *std.ArrayList(A)) void {
@@ -48,7 +67,7 @@ const Group = struct {
 
     /// Both ranks' parts of this collective, this rank's kept for the other's next run.
     fn meet(x: A) ![2]A {
-        try mlx.check(mlx.mlx_array_eval(x));
+        if (!crosses) try mlx.check(mlx.mlx_array_eval(x));
         var kept = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&kept, x));
         try parts[rank].append(testing.allocator, kept);
@@ -70,6 +89,7 @@ const Group = struct {
     }
 
     fn combine(x: A, comptime gathers: bool) !A {
+        try calls[rank].append(testing.allocator, if (gathers) 'G' else 'S');
         const both = try meet(x);
         defer for (both) |a| {
             _ = mlx.mlx_array_free(a);
@@ -81,7 +101,7 @@ const Group = struct {
             defer _ = mlx.mlx_vector_array_free(vec);
             try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu orelse mlx.gpuStream()));
         } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], cpu orelse mlx.gpuStream()));
-        try mlx.check(mlx.mlx_array_eval(o));
+        if (!crosses) try mlx.check(mlx.mlx_array_eval(o));
         return o;
     }
 
@@ -95,12 +115,30 @@ const Group = struct {
         return .ok;
     }
 
+    /// Of two ranks' bests that share their floors only the higher is the same in every run: the other depends on when the floor came.
     fn settled() !bool {
-        for (parts, prev) |now, was| {
-            if (now.items.len != was.items.len) return false;
-            for (now.items, was.items) |a, b| if (!try same(a, b)) return false;
-        }
+        for (parts, prev) |now, was| if (now.items.len != was.items.len) return false;
+        for (parts, prev) |now, was| for (now.items, was.items, 0..) |a, b, k| {
+            if (try same(a, b)) continue;
+            if (!floors) return false;
+            const higher = try best(parts, k) orelse return false;
+            if (!std.meta.eql(higher, try best(prev, k) orelse return false)) return false;
+        };
         return true;
+    }
+
+    /// The words of the higher of the ranks' two bests, the first rank's of equal ones, and that rank. Null: collective `k` is not of such bests.
+    fn best(of: [2]std.ArrayList(A), k: usize) !?[3]u32 {
+        var words: [2][2]f32 = undefined;
+        for (&words, of) |*w, l| {
+            if (k >= l.items.len) return null;
+            const x = l.items[k];
+            if (mlx.mlx_array_dtype(x) != .float32 or !std.mem.eql(c_int, mlx.getShape(x), &.{ 1, 2 })) return null;
+            try mlx.check(mlx.mlx_array_eval(x));
+            w.* = (mlx.mlx_array_data_float32(x) orelse return error.NoData)[0..2].*;
+        }
+        const r: u32 = @intFromBool(words[1][0] > words[0][0]);
+        return .{ @bitCast(words[r][0]), @bitCast(words[r][1]), r };
     }
 };
 
@@ -112,7 +150,7 @@ fn same(a: A, b: A) !bool {
 }
 
 /// Both ranks' models over one pack.
-fn Pair(comptime P: type) type {
+pub fn Pair(comptime P: type) type {
     return struct {
         const Self = @This();
         arena: std.heap.ArenaAllocator,
@@ -120,7 +158,9 @@ fn Pair(comptime P: type) type {
         parsed: abi.Parsed = .{},
         ranks: [2]*P.Model = undefined,
 
-        fn open(self: *Self, comptime pack: anytype, with_drafter: bool) !void {
+        pub fn open(self: *Self, comptime pack: anytype, with_drafter: bool) !void {
+            // `Group` runs a call as the graph is built.
+            P.early.eager_link = true;
             self.* = .{ .arena = .init(testing.allocator), .td = testing.tmpDir(.{}) };
             errdefer self.arena.deinit();
             errdefer self.td.cleanup();
@@ -145,7 +185,8 @@ fn Pair(comptime P: type) type {
             }
         }
 
-        fn close(self: *Self) void {
+        pub fn close(self: *Self) void {
+            P.early.eager_link = false;
             for (self.ranks) |m| P.unload(m);
             Group.leave();
             P.config.freeParsed(&self.parsed);
@@ -153,8 +194,38 @@ fn Pair(comptime P: type) type {
             self.arena.deinit();
         }
 
+        /// The head's copy in 4 bits, also where a full Mac left it out.
+        pub fn copyHead(m: *P.Model) !void {
+            const part = &m.mdl.head_part;
+            if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin) orelse return error.Declined;
+        }
+
+        /// The ranks' word behind their loads, that their heads share their floors.
+        pub fn share(self: *Self) !void {
+            for (self.ranks, 0..) |m, r| {
+                P.dist.* = Group.ops(@intCast(r));
+                try copyHead(m);
+                var out: abi.Verdict = .ok;
+                try P.share(m, &out);
+                try testing.expect(out.isOk());
+                if (!m.mdl.head_part.shares) return error.MlxWithoutThePatch;
+            }
+            Group.floors = true;
+        }
+
+        /// Behind the loads rank `rank` says `word` and the other what it can. Twice: the first rank meets the other's word in the second pass.
+        pub fn shareUnlike(self: *Self, rank: usize, word: P.Floors) !void {
+            for (0..2) |_| for (self.ranks, 0..) |m, r| {
+                Group.begin(r);
+                P.dist.* = Group.ops(@intCast(r));
+                var out: abi.Verdict = .ok;
+                try P.shareAs(m, if (r == rank) word else .shared, &out);
+                try testing.expect(out.isOk());
+            };
+        }
+
         /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.
-        fn settle(self: *Self, program: anytype) !void {
+        pub fn settle(self: *Self, program: anytype) !void {
             var passes: usize = 2;
             var pass: usize = 0;
             while (pass < passes) : (pass += 1) {
@@ -352,6 +423,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expectEqualDeep(p.rounds, early.rounds);
     try testing.expectEqual(p.left, early.left);
+    try startSteps(P, &pair, &p.prompt);
     var split: Program = .{ .prompt = p.prompt, .was = &p };
     try pair.settle(&split);
     try testing.expectEqual(p.left, split.left);
@@ -390,6 +462,568 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try testing.expectEqualDeep(late.rounds[0], late.rounds[1]);
     for (late.rounds[0]) |o| try testing.expectEqual(4, o.rows);
 }
+
+/// Plain steps as rounds, layer 0 of each submitted behind the one before: the tokens and the state of the plain steps, also
+/// where the early layer is for another token than the one that comes, or another request runs in between.
+fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
+    const Program = struct {
+        const steps = 12;
+        prompt: []const u32,
+        on: bool,
+        ids: [2][steps]u32 = undefined,
+        left: [2][steps]u64 = undefined,
+        count: [2]P.early.Tally.Count = undefined,
+
+        fn run(o: *@This(), r: usize, m: *P.Model) !void {
+            P.early.set(o.on);
+            defer P.early.set(false);
+            const n: u32 = @intCast(o.prompt.len);
+            for ([_]u32{ 1, 2 }) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
+            var id: u32 = 5;
+            for (0..steps) |t| {
+                // The token the step before did not pick.
+                if (t == 4) id = (id + 9) % 96;
+                if (t == 7) _ = mlx.mlx_array_free(try P.forward(m, 2, &.{3}, n, .last_row, null));
+                const pos: u32 = n + @as(u32, @intCast(t));
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0 };
+                var out: abi.ForwardOut = .{};
+                if (!o.on) {
+                    const logits = try P.forward(m, 1, &.{id}, pos, .last_row, null);
+                    defer _ = mlx.mlx_array_free(logits);
+                    var best = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(best);
+                    try mlx.check(mlx.mlx_argmax_axis(&best, logits, -1, false, mlx.gpuStream()));
+                    try mlx.check(mlx.mlx_array_eval(best));
+                    id = (mlx.mlx_array_data_uint32(best) orelse return error.NoData)[0];
+                } else {
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    try testing.expectEqual(pos + 1, out.round.position);
+                    id = out.round.next_token;
+                }
+                o.ids[r][t] = id;
+                o.left[r][t] = try digest(m.mdl, m.slots.get(1).?);
+            }
+            o.count[r] = m.slots.get(1).?.tally.step;
+        }
+    };
+    var want: Program = .{ .prompt = prompt, .on = false };
+    try pair.settle(&want);
+    var got: Program = .{ .prompt = prompt, .on = true };
+    try pair.settle(&got);
+    try testing.expectEqual(want.ids, got.ids);
+    try testing.expectEqual(want.left, got.left);
+    // Not the first step, not the changed token; the other request is a plain forward and lets the early layer go.
+    for (want.count, got.count) |off, on| {
+        try testing.expectEqualDeep(P.early.Tally.Count{}, off);
+        try testing.expectEqualDeep(P.early.Tally.Count{ .ran = Program.steps, .begun = Program.steps, .taken = Program.steps - 3 }, on);
+    }
+}
+
+/// Whether a lone row's steps split and start as wider ones do.
+pub fn widerLaunches(on: bool) void {
+    dsv41.hc_splits.last = on;
+    dsv41.lone_start.off = on;
+}
+
+/// What ran of a lone row's own order and start since `forgetLone`.
+pub fn loneRan() [4]usize {
+    return dsv41.hc_splits.moved ++ dsv41.lone_start.ran;
+}
+
+pub fn forgetLone() void {
+    dsv41.hc_splits.moved = @splat(0);
+    dsv41.lone_start.ran = @splat(0);
+}
+
+/// Three plain steps of one request behind a short prompt.
+fn PlainSteps(comptime P: type) type {
+    return struct {
+        const steps = 3;
+        const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
+        /// Greedy steps as the host's rounds without drafts, the first layers of each submitted early.
+        early: bool = false,
+        /// The launches of wider steps, which the steps are compared with.
+        wider: bool = false,
+        /// The steps' collectives run on the CPU's stream, where the arrays of both ranks' sums cross. What crossed inside the launches.
+        crosses: bool = false,
+        crossed: [2][2]u64 = @splat(@splat(0)),
+        logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
+        ids: [2][steps]u32 = @splat(@splat(0)),
+        left: [2][steps]u64 = undefined,
+        sums: usize = 0,
+        gathers: usize = 0,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            widerLaunches(p.wider);
+            defer widerLaunches(false);
+            _ = mlx.mlx_array_free(try P.forward(m, 1, &prompt, 0, .last_row, null));
+            defer P.table.release_slot.?(m, 1);
+            P.early.set(p.early);
+            defer P.early.set(false);
+            if (p.crosses) {
+                Group.cpu = mlx.mlx_default_cpu_stream_new();
+                Group.crosses = true;
+                P.early.eager_link = false;
+            }
+            defer if (p.crosses) {
+                P.early.eager_link = true;
+                Group.crosses = false;
+                _ = mlx.mlx_stream_free(Group.cpu.?);
+                Group.cpu = null;
+            };
+            const was = inside.counts() orelse .{ 0, 0 };
+            defer if (inside.counts()) |now| {
+                p.crossed[r] = .{ now[0] - was[0], now[1] - was[1] };
+            };
+            const before = Group.calls[r].items.len;
+            var id: u32 = 5;
+            for (&p.logits[r], &p.ids[r], &p.left[r], 0..) |*o, *next, *left, t| {
+                const pos: u32 = @intCast(prompt.len + t);
+                if (p.early) {
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0 };
+                    var out: abi.ForwardOut = .{};
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    id = out.round.next_token;
+                } else {
+                    const y = try P.forward(m, 1, &.{id}, pos, .last_row, null);
+                    dsv41.hold(o, y);
+                    _ = mlx.mlx_array_free(y);
+                    try mlx.check(mlx.mlx_array_eval(o.*));
+                    id = (id * 7 + 3) % 96;
+                }
+                next.* = id;
+                left.* = try digest(m.mdl, m.slots.get(1).?);
+            }
+            const mine = Group.calls[r].items[before..];
+            p.sums = std.mem.countScalar(u8, mine, 'S');
+            p.gathers = mine.len - p.sums;
+        }
+
+        fn free(p: *@This()) void {
+            for (&p.logits) |*row| for (row) |*y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn alike(p: *const @This(), o: *const @This()) !bool {
+            if (!p.early) for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
+            return std.meta.eql(p.ids, o.ids) and std.meta.eql(p.left, o.left);
+        }
+    };
+}
+
+/// A lone row's steps with both hc splits out of the way of the link's sums and with the short start: the logits, state and link calls of
+/// steps launched as wider ones, also where the steps begin early. Steps of two rows keep their launches.
+pub fn loneSteps(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    for ([_]bool{ false, true }) |early| {
+        forgetLone();
+        var want: PlainSteps(P) = .{ .early = early, .wider = true };
+        defer want.free();
+        try pair.settle(&want);
+        for (loneRan()) |n| try testing.expectEqual(0, n);
+        var got: PlainSteps(P) = .{ .early = early };
+        defer got.free();
+        try pair.settle(&got);
+        // Only a step begun early takes its token on the GPU.
+        for (loneRan(), 0..) |n, i| try testing.expectEqual(early or i < 3, n > 0);
+        try testing.expect(try got.alike(&want));
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        try testing.expectEqual(want.sums, got.sums);
+        try testing.expectEqual(want.gathers, got.gathers);
+    }
+    const Two = struct {
+        fn run(_: *@This(), _: usize, m: *P.Model) !void {
+            for ([_]u32{ 1, 2 }) |s| _ = try P.start(m, s);
+            defer for ([_]u32{ 1, 2 }) |s| P.table.release_slot.?(m, s);
+            const y = try P.together(m, &.{ 1, 2 }, &.{ 4, 6 }, .last_row);
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_array_eval(y));
+        }
+    };
+    forgetLone();
+    var two: Two = .{};
+    try pair.settle(&two);
+    for (loneRan()) |n| try testing.expectEqual(0, n);
+}
+
+/// The layers whose launches leave the wait for their sums to MLX (`Scope.patient`), in `cold` steps that begin at layer 0 and `taken` ones that go
+/// on behind `begun` layers: those up to the last table's, unless the rows come late.
+pub fn patient(mdl: *const dsv41.Dsv41Model, cold: usize, taken: usize, begun: usize) usize {
+    const e = mdl.engrams;
+    if (e.len == 0) return 0;
+    const last = e[e.len - 1].layer;
+    return cold * last + if (e[0].layer < begun) 0 else taken * (last - begun);
+}
+
+/// A lone row's steps over a link on the CPU's stream, on the launches that ring and wait themselves: the logits, state and link calls of
+/// MLX's launches. Every sum is rung for so on both ranks, and waited for but in the layers of `patient`. So are the floors of the head's halves, one a
+/// greedy step, on either way.
+pub fn crossing(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try inside_test.needFastFences();
+    if (inside.counts() == null) return error.MlxWithoutThePatch;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    try pair.share();
+    defer inside_test.Way.both.set();
+    for ([_]bool{ false, true }) |early| {
+        (inside_test.Way{}).set();
+        var want: PlainSteps(P) = .{ .early = early, .crosses = true };
+        defer want.free();
+        try pair.settle(&want);
+        inside_test.Way.both.set();
+        var got: PlainSteps(P) = .{ .early = early, .crosses = true };
+        defer got.free();
+        try pair.settle(&got);
+        try testing.expect(try got.alike(&want));
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        try testing.expectEqual(want.sums, got.sums);
+        try testing.expectEqual(want.gathers, got.gathers);
+        // Three steps, and the layers of a fourth that nobody takes.
+        const mdl = pair.ranks[0].mdl;
+        const steps = PlainSteps(P).steps;
+        const begun = if (early) dsv41.aheadLayers(mdl) else 0;
+        const sums: u64 = 2 * (steps * mdl.n_layers + begun);
+        const cold: usize = if (early) 1 else steps;
+        const waited = sums - 2 * patient(mdl, cold, steps - cold, begun);
+        for (want.crossed, got.crossed) |w, g| {
+            const floors: u64 = if (early) steps else 0;
+            try testing.expectEqual([2]u64{ floors, floors }, w);
+            try testing.expectEqual([2]u64{ waited + floors, sums + floors }, g);
+        }
+    }
+}
+
+/// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
+/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums,
+/// also where the steps begin early. A rank that takes the other's half must show.
+pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const Program = PlainSteps(P);
+    var halves: [2][2]dsv41.Lin = undefined;
+    for (pair.ranks, &halves) |m, *mine| {
+        try testing.expectEqual(4, m.mdl.stride);
+        m.mdl.stride = 1;
+        try testing.expectEqual(2, m.mdl.engrams.len);
+        for (m.mdl.engrams, mine) |*e, *h| {
+            h.* = e.half orelse return error.NotHalved;
+            e.half = null;
+        }
+    }
+    var want: Program = .{};
+    defer want.free();
+    try pair.settle(&want);
+    var want_early: Program = .{ .early = true };
+    try pair.settle(&want_early);
+    for (pair.ranks, halves) |m, mine| {
+        m.mdl.stride = 4;
+        for (m.mdl.engrams, mine) |*e, h| e.half = h;
+    }
+    var got: Program = .{};
+    defer got.free();
+    try pair.settle(&got);
+    try testing.expect(try got.alike(&want));
+    try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    try testing.expectEqual(want.sums, got.sums);
+    try testing.expectEqual(want.gathers + 2 * Program.steps, got.gathers);
+    var early: Program = .{ .early = true };
+    try pair.settle(&early);
+    try testing.expect(try early.alike(&want_early));
+    try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    // The last step begins the first table's layer once more.
+    try testing.expect(dsv41.aheadLayers(pair.ranks[0].mdl) > pair.ranks[0].mdl.engrams[0].layer);
+    try testing.expectEqual(want_early.gathers + 2 * Program.steps + 1, early.gathers);
+    for ([_]usize{ 2, 3, 5, 8, 9 }) |rows| try fewRows(P, &pair, halves, rows);
+    const e = &pair.ranks[1].mdl.engrams[1];
+    e.half = halves[0][1];
+    defer e.half = halves[1][1];
+    var bad: Program = .{};
+    defer bad.free();
+    try pair.settle(&bad);
+    if (try bad.alike(&want)) return error.FaultNotSeen;
+}
+
+/// Steps of `rows` requests and rounds of one request's `rows` rows, by pairs that halve the Engram projections, that hand over
+/// four layers at once, and that do neither:
+/// the same logits and states, a gather a table more up to eight rows and none past them, in one order on both ranks. The
+/// steps start from empty states, so that a replay has few collectives to settle.
+fn fewRows(comptime P: type, pair: *Pair(P), halves: [2][2]dsv41.Lin, rows: usize) !void {
+    const Program = struct {
+        rows: usize,
+        /// Rounds of one request, else steps of many.
+        rounds: bool,
+        logits: [2][2]A = @splat(@splat(.{ .ctx = null })),
+        left: [2][2][9]u64 = @splat(@splat(@splat(0))),
+        sums: usize = 0,
+        gathers: usize = 0,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            m.ahead.clear();
+            defer m.ahead.clear();
+            var ids: [16]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            const slots = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+            const n = if (p.rounds) 1 else p.rows;
+            if (p.rounds) _ = mlx.mlx_array_free(try P.forward(m, 1, ids[0..1], 0, .last_row, null)) else for (slots[0..n]) |s| {
+                _ = try P.start(m, s);
+            }
+            defer for (slots[0..n]) |s| P.table.release_slot.?(m, s);
+            const before = Group.calls[r].items.len;
+            for (&p.logits[r], &p.left[r], 0..) |*o, *left, t| {
+                const y = if (p.rounds) try p.round(m, ids[1 + t ..]) else try P.together(m, slots[0..n], ids[t..][0..n], .last_row);
+                dsv41.hold(o, y);
+                _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(o.*));
+                for (slots[0..n], left[0..n]) |s, *l| l.* = try digest(m.mdl, m.slots.get(s).?);
+            }
+            const mine = Group.calls[r].items[before..];
+            p.sums = std.mem.countScalar(u8, mine, 'S');
+            p.gathers = mine.len - p.sums;
+        }
+
+        /// A verify of `ids`' first rows, half of the drafts kept: its logits.
+        fn round(p: *const @This(), m: *P.Model, ids: []const u32) !A {
+            const pos: u32 = @intCast(m.slots.get(1).?.n);
+            const f: abi.Forward = .{ .mode = .verify, .rows = 1, .tokens = .of(ids[0..1]), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 15, .draft_ids = .of(ids[1..p.rows]) };
+            var out: abi.ForwardOut = .{};
+            const v = P.drafter.verify.?(m, &f, &out);
+            if (!v.isOk()) {
+                std.debug.print("verify: {s}\n", .{v.why.slice()});
+                return error.Round;
+            }
+            const y: A = .{ .ctx = out.logits.ctx };
+            try testing.expectEqual(p.rows, out.round.n);
+            try testing.expect(P.drafter.finish.?(m, @intCast(p.rows / 2), &out).isOk());
+            return y;
+        }
+
+        fn free(p: *@This()) void {
+            for (&p.logits) |*row| for (row) |*y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn alike(p: *const @This(), o: *const @This()) !bool {
+            for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
+            return std.meta.eql(p.left, o.left);
+        }
+    };
+    const put = struct {
+        fn put(ranks: [2]*P.Model, stride: usize, all: ?[2][2]dsv41.Lin) void {
+            for (ranks) |m| m.mdl.stride = stride;
+            for (ranks, 0..) |m, r| for (m.mdl.engrams, 0..) |*e, k| {
+                e.half = if (all) |h| h[r][k] else null;
+            };
+        }
+    }.put;
+    defer put(pair.ranks, 4, halves);
+    const halved = rows <= engram_parts.max_rows;
+    for ([_]bool{ false, true }) |rounds| {
+        errdefer std.debug.print("{d} rows, rounds={}\n", .{ rows, rounds });
+        // Whole and each layer; halves; four layers; both; rank 1 with rank 0's half.
+        var runs: [5]Program = @splat(.{ .rows = rows, .rounds = rounds });
+        defer for (&runs) |*p| p.free();
+        for (&runs, [_]usize{ 1, 1, 4, 4, 4 }, [_]?[2][2]dsv41.Lin{ null, halves, null, halves, .{ halves[0], halves[0] } }) |*p, stride, h| {
+            put(pair.ranks, stride, h);
+            try pair.settle(p);
+            try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        }
+        for (runs[1..4], [_]bool{ true, false, true }) |*p, more| {
+            try testing.expect(try p.alike(&runs[0]));
+            try testing.expectEqual(runs[0].sums, p.sums);
+            // Two tables, two steps or rounds.
+            try testing.expectEqual(runs[0].gathers + @as(usize, if (more and halved) 4 else 0), p.gathers);
+        }
+        // A round's request took its first token alone, in halves at any width of the round.
+        try testing.expectEqual(!halved and !rounds, try runs[4].alike(&runs[0]));
+    }
+}
+
+/// The halves of one row and of several on a CPU pair without a model: stand-in layers with the model's two sums each, tables at layers 1 and 6. They
+/// give the whole product's words, leave the stream alone and call the link in the declared order, the same on both ranks.
+/// A half taken twice shows.
+pub fn engramLink() !void {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    Group.cpu = s;
+    defer Group.cpu = null;
+    defer Group.leave();
+    defer dsv41.clusterHooks().* = .{};
+    dsv41.clusterHooks().* = .{
+        .tp_sum = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, false);
+            }
+        }.call,
+        .tp_gather = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, true);
+            }
+        }.call,
+    };
+    var sc = dsv41.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(1227);
+    const a = try engram_parts.sample(&sc, rnd.random(), 160, 256);
+    const b = try engram_parts.sample(&sc, rnd.random(), 160, 256);
+    // Other values in each row, so that two rows or halves that change places show.
+    var xs: [2][9]A = undefined;
+    var ys: [2][9]A = undefined;
+    for ([_]*const engram_parts.Sample{ &a, &b }, &xs, &ys) |e, *x, *y| for (x, y, 0..) |*row, *all, i| {
+        row.* = try sc.astype(try sc.mul(e.x, try sc.f(1.0 + 0.25 * @as(f32, @floatFromInt(i)))), .bfloat16);
+        all.* = try e.l.apply(&sc, row.*);
+    };
+    var engrams: [2][2]dsv41.EngramLayer = undefined;
+    for (&engrams, 0..) |*es, r| for (es, [_]usize{ 1, 6 }, [_]dsv41.Lin{ a.l, b.l }) |*e, li, l| {
+        e.layer = li;
+        e.wkv = l;
+        e.half = (try engram_parts.mine(&sc, &l, r, 2)).?;
+        try dsv41.evalAll(&.{ e.half.?.w, e.half.?.s });
+    };
+    const Run = struct {
+        kv: [2]A = @splat(.{ .ctx = null }),
+        x: A = .{ .ctx = null },
+
+        fn free(o: *@This()) void {
+            for ([_]*A{ &o.kv[0], &o.kv[1], &o.x }) |y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn run(o: *@This(), m: *const dsv41.Dsv41Model, rows: [2]A, by: enum { whole, lone, batch }) !void {
+            var in = dsv41.Scope.init(testing.allocator, m.s);
+            defer in.deinit();
+            in.lone = by == .lone;
+            var x = try in.ones(&.{ 1, 32 }, .float32);
+            for (0..8) |li| {
+                for (m.engrams, rows, &o.kv) |*e, row, *kv| if (e.layer == li) {
+                    dsv41.hold(kv, try if (by == .batch) batch.engramRows(&in, m, e, row, x) else dsv41.engramWkv(&in, e, row, x));
+                    // The gate reads the projection.
+                    x = (try in.beside(kv.*, x))[1];
+                };
+                for (0..2) |_| {
+                    const mine = try in.mul(x, try in.f(if (m.tp.rank == 0) 0.375 else 0.625));
+                    x = try in.astype(try dsv41.tpDecodeSum(&in, m, mine), .float32);
+                    x = try in.mul(x, try in.f(1.0625));
+                }
+            }
+            dsv41.hold(&o.x, x);
+        }
+    };
+    var models: [2]dsv41.Dsv41Model = undefined;
+    for (&models, 0..) |*m, r| {
+        m.s = s;
+        m.act = .bfloat16;
+        m.tp = .{ .rank = @intCast(r), .size = 2 };
+        m.batch = .{};
+    }
+    var plain: Run = .{};
+    defer plain.free();
+    const none = "SSSSSSSSSSSSSSSS";
+    const one = "SSGSSSSSSSSSSGSSSS";
+    for ([_]struct { by: @typeInfo(@TypeOf(Run.run)).@"fn".param_types[3].?, rows: usize = 1, wrong: bool = false, order: []const u8 }{
+        .{ .by = .whole, .order = none },
+        .{ .by = .lone, .order = one },
+        .{ .by = .lone, .wrong = true, .order = one },
+        .{ .by = .batch, .order = one },
+        .{ .by = .batch, .rows = 2, .order = one },
+        .{ .by = .batch, .rows = 3, .order = one },
+        .{ .by = .batch, .rows = 5, .order = one },
+        .{ .by = .batch, .rows = 8, .order = one },
+        .{ .by = .batch, .rows = 5, .wrong = true, .order = one },
+        .{ .by = .batch, .rows = 9, .order = none },
+    }) |c| {
+        const rows = [2]A{ try sc.concat(xs[0][0..c.rows], 0), try sc.concat(xs[1][0..c.rows], 0) };
+        const want = [2]A{ try sc.concat(ys[0][0..c.rows], 0), try sc.concat(ys[1][0..c.rows], 0) };
+        for (&models, 0..) |*m, r| m.engrams = &engrams[if (c.wrong) 0 else r];
+        var got: [2]Run = .{ .{}, .{} };
+        defer for (&got) |*g| g.free();
+        for (0..Group.parts[0].items.len + 40) |pass| {
+            for (&got, &models, 0..) |*g, *m, r| {
+                Group.begin(r);
+                try g.run(m, rows, c.by);
+                try dsv41.evalAll(&.{ g.x, g.kv[0], g.kv[1] });
+            }
+            if (pass > 0 and try Group.settled()) break;
+        }
+        try testing.expect(try Group.settled());
+        for (Group.calls) |calls| try testing.expectEqualStrings(c.order, calls.items);
+        if (plain.x.ctx == null) dsv41.hold(&plain.x, got[0].x);
+        for (got) |g| {
+            try testing.expect(try same(plain.x, g.x));
+            try testing.expectEqual(!c.wrong, try same(want[0], g.kv[0]) and try same(want[1], g.kv[1]));
+        }
+        // The same graphs over a link that runs when MLX evaluates it: each call waits for the one before by data.
+        const eager = dsv41.clusterHooks().*;
+        defer dsv41.clusterHooks().* = eager;
+        dsv41.clusterHooks().* = .{ .tp_sum = LazyLink.sum, .tp_gather = LazyLink.gather };
+        for (&models) |*m| {
+            LazyLink.open(s);
+            defer LazyLink.close();
+            var g: Run = .{};
+            defer g.free();
+            try g.run(m, rows, c.by);
+            try LazyLink.chained(c.order.len);
+        }
+    }
+}
+
+/// A link that is a lazy node on a stream of its own.
+const LazyLink = struct {
+    var link: mlx.mlx_stream = undefined;
+    var ends: std.ArrayList([2]A) = .empty;
+
+    fn open(s: mlx.mlx_stream) void {
+        link = s;
+    }
+
+    fn close() void {
+        for (ends.items) |e| for (e) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        ends.deinit(testing.allocator);
+        ends = .empty;
+    }
+
+    fn keep(x: A, o: A) !A {
+        var e = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        for (&e, [_]A{ x, o }) |*h, y| _ = mlx.mlx_array_set(h, y);
+        try ends.append(testing.allocator, e);
+        return o;
+    }
+
+    fn sum(x: A) !A {
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&o, x, x, link));
+        return keep(x, o);
+    }
+
+    fn gather(x: A) !A {
+        const two = mlx.mlx_vector_array_new_data(&.{ x, x }, 2);
+        defer _ = mlx.mlx_vector_array_free(two);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&o, two, 0, link));
+        return keep(x, o);
+    }
+
+    fn there(x: A) !bool {
+        var y = false;
+        try mlx.check(mlx._mlx_array_is_available(&y, x));
+        return y;
+    }
+
+    /// Making a call's input made the result of the call before it, and no later one.
+    fn chained(n: usize) !void {
+        try testing.expectEqual(n, ends.items.len);
+        for (ends.items, 0..) |e, k| {
+            try mlx.check(mlx.mlx_array_eval(e[0]));
+            if (k > 0) try testing.expect(try there(ends.items[k - 1][1]));
+            try testing.expect(!try there(e[1]));
+        }
+    }
+};
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
 /// (previous id + 1) % 8. This crosses the shard boundary in both directions. No Metal layers
@@ -548,7 +1182,11 @@ pub fn cpuGroups(comptime P: type) !void {
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
+    try @import("gap_test.zig").cpuRounds(P, &pair);
     try aheadRounds(P, &pair, mask);
+    try startRounds(P, &pair, mask);
+    try drawnSteps(P, &pair);
+    try @import("together_test.zig").cpu(P, &pair, mask);
     try sampledGroups(P, &pair, mask);
     try checkPrefixes(P, &pair);
     try checkPictures(P, &pair);
@@ -569,7 +1207,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             var outs: [32]abi.ForwardOut = @splat(.{});
             // What the matrix-unit experts allow.
             m.mdl.batch.group_slots = @max(16, p.n);
-            m.mdl.batch.round_rows = if (p.n > 16) 128 else 64;
+            m.mdl.batch.round_rows = if (p.n > 16) 384 else 64;
             defer m.mdl.batch.group_slots = 16;
             defer m.mdl.batch.round_rows = 64;
             for (fs[0..p.n], 0..) |*f, i| {
@@ -577,6 +1215,8 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
                 const st = try P.start(m, slots[i]);
                 st.n = 1;
                 try st.hist.append(st.gpa, 7);
+                // Copies that held once: untried ones do not pay for a row past 128.
+                if (p.n > 16) st.copies.observe(16, 5, 5);
                 f.* = .{
                     .mode = .verify,
                     .rows = 1,
@@ -617,7 +1257,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             // The 10-slot case fits without a cut. With 16 slots the
             // staged 0.5-confidence prefix loses to all copies. Slots 1
             // and 3 take five drafts, then 43 go to the last 12 slots.
-            // Past 16 slots 128 rows are shared: `rows` below checks their sum, this each block's own end.
+            // Past 16 slots the rows are shared: `rows` below checks their sum, this each block's own end.
             const most: u32 = switch (i) {
                 0, 3 => 4,
                 1 => 3,
@@ -649,7 +1289,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             for (a.tokens[1..a.n]) |id| try testing.expectEqual(a.next_token, id);
         }
         if (n == 16) try testing.expectEqual(64, rows);
-        if (n > 16) try testing.expectEqual(128, rows);
+        if (n > 16) try testing.expect(rows > 128 and rows <= 384);
         for (Group.parts) |parts| {
             // Three gathers of drafts, the trunk's, and three of the next round's drafts.
             try testing.expectEqual(7, parts.items.len);
@@ -803,6 +1443,188 @@ fn aheadRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     // Three gathers a launch, one a trunk pass.
     try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 3, 3, 3, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1 }, runs[0].launches[0].items);
     try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 0, 4, 4, 4, 1, 1, 1, 0, 4, 4, 4, 0, 1, 1, 1, 0, 1, 1, 1 }, runs[1].launches[0].items);
+}
+
+/// A lone request by every kind of round, with `start` on and off: the same tokens at the same positions, and
+/// the ranks' link calls in one order. What is submitted early and not taken (a copy, another request, an end) changes nothing.
+fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Program = struct {
+        const Kind = enum { draft, plain, copy, other, end };
+        const plan = [_]Kind{ .draft, .draft, .plain, .plain, .draft, .copy, .draft, .other, .plain, .other, .plain, .draft, .end };
+        mask: abi.Array,
+        on: bool,
+        rounds: [2][plan.len]abi.Round = undefined,
+        /// The rows of each link call in order: 0 for a trunk's pick, else a draft position's requests.
+        calls: [2]std.ArrayList(u32) = @splat(.empty),
+        tally: [2]P.early.Tally = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            P.early.set(p.on);
+            defer P.early.set(false);
+            defer m.ahead.clear();
+            var next: [2]u32 = .{ 2, 5 };
+            var at: [2]u32 = .{ 1, 1 };
+            for (0..2) |i| {
+                const st = try P.start(m, @intCast(300 + i));
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+            }
+            for (plan, &p.rounds[rank]) |kind, *o| {
+                const i: usize = if (kind == .other) 1 else 0;
+                const slot: u32 = @intCast(300 + i);
+                var out: abi.ForwardOut = .{};
+                const f: abi.Forward = .{
+                    .mode = .decode,
+                    .rows = 1,
+                    .tokens = .of(next[i..][0..1]),
+                    .slots = .of(&.{slot}),
+                    .positions = .of(at[i..][0..1]),
+                    .accept_cap = if (kind == .plain) 0 else 5,
+                    .draft_ids = if (kind == .copy) .of(&.{ 3, 3 }) else .{},
+                    .stop_ids = if (kind == .end) .of(&.{ 0, 1, 2, 3, 4, 5, 6, 7 }) else .{},
+                    .suppress_mask = p.mask,
+                };
+                try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                o.* = out.round;
+                next[i] = o.next_token;
+                at[i] = @intCast(o.position);
+            }
+            p.tally[rank] = m.slots.get(300).?.tally;
+            try testing.expectEqual(0, m.ahead.n);
+            try testing.expectEqual(@as(?*anyopaque, null), m.ahead.picked.ctx);
+            p.calls[rank].clearRetainingCapacity();
+            for (Group.parts[rank].items) |x| {
+                const sh = mlx.getShape(x);
+                try p.calls[rank].append(testing.allocator, if (sh[1] == 3) @intCast(sh[0]) else 0);
+            }
+        }
+    };
+    var want: Program = .{ .mask = .{ .ctx = mask.ctx }, .on = false };
+    defer for (&want.calls) |*l| l.deinit(testing.allocator);
+    try pair.settle(&want);
+    var kept: u32 = 0;
+    for (want.rounds[0]) |o| kept += o.accepted;
+    try testing.expect(kept > 0);
+    var got: Program = .{ .mask = .{ .ctx = mask.ctx }, .on = true };
+    defer for (&got.calls) |*l| l.deinit(testing.allocator);
+    try pair.settle(&got);
+    for (got.calls) |c| try testing.expectEqualSlices(u32, want.calls[0].items, c.items);
+    try testing.expectEqualDeep(want.rounds, got.rounds);
+    // Four of this request's calls are plain. No layer here to begin.
+    for (got.tally) |t| try testing.expectEqualDeep(P.early.Tally.Count{ .ran = 4 }, t.step);
+}
+
+/// A sampler like the server's: its mask, a temperature, a key of its own for each draw. As the server's on rank 1 it only
+/// names the least likely token.
+pub const Dice = struct {
+    mask: A = .{ .ctx = null },
+    temperature: f32 = 0.7,
+    s: mlx.mlx_stream,
+    rank: usize,
+    draws: u64 = 0,
+    /// The draw of the step that runs, as the server's sampler keeps it where a step runs again; null: every call draws anew.
+    at: ?u64 = null,
+
+    /// The draw from `logits`, by whoever asks.
+    pub fn throw(d: *Dice, logits: A) !A {
+        var sc = dsv41.Scope.init(testing.allocator, d.s);
+        defer sc.deinit();
+        const row = try sc.reshape(logits, &.{ 1, -1 });
+        const kept = if (d.mask.ctx == null) row else try sc.where(d.mask, try sc.f(-std.math.inf(f32)), row);
+        var key = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_key(&key, 7 + d.draws));
+        d.draws += 1;
+        var id = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_categorical(&id, try sc.mul(kept, try sc.f(1 / d.temperature)), -1, try sc.keep(key), d.s));
+        return id;
+    }
+
+    /// The serial path's token: `throw`, waited for.
+    pub fn read(d: *Dice, logits: A) !u32 {
+        const id = try d.throw(logits);
+        defer _ = mlx.mlx_array_free(id);
+        try mlx.check(mlx.mlx_array_eval(id));
+        return (mlx.mlx_array_data_uint32(id) orelse return error.NoData)[0];
+    }
+
+    fn least(d: *Dice, logits: A) !A {
+        var sc = dsv41.Scope.init(testing.allocator, d.s);
+        defer sc.deinit();
+        var id = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_argmax_axis(&id, try sc.mul(logits, try sc.f(-1)), -1, false, d.s));
+        return id;
+    }
+
+    pub fn pick(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Verdict {
+        const d: *Dice = @ptrCast(@alignCast(ctx));
+        const x: A = .{ .ctx = logits.ctx };
+        if (mlx.arrayIsAvailable(x)) return .refuse(.failed, "the step waited for its logits");
+        if (d.at) |n| d.draws = n;
+        const got = (if (d.rank == 0) d.throw(x) else d.least(x)) catch |e| return .named(.failed, @errorName(e));
+        id.* = .{ .ctx = got.ctx };
+        return .ok;
+    }
+};
+
+/// A sampled request's plain steps: both ranks go on from rank 0's draw and say what forwards and the same draws say. A step
+/// gathers the row and the token. With the setting off the call is refused, never answered greedily.
+fn drawnSteps(comptime P: type, pair: *Pair(P)) !void {
+    if (comptime !P.early.samples) return;
+    const Program = struct {
+        const n = 24;
+        mask: A,
+        serial: bool,
+        ids: [2][n]u32 = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            P.early.set(true);
+            defer P.early.set(false);
+            const st = try P.start(m, 400);
+            st.n = 1;
+            try st.hist.append(st.gpa, 7);
+            // The row is one token's; warm enough that the others come too.
+            var dice: Dice = .{ .mask = p.mask, .temperature = 4, .s = m.s, .rank = if (p.serial) 0 else rank };
+            const sampler: abi.Sampler = .{ .ctx = &dice, .pick = &Dice.pick };
+            var id: u32 = 2;
+            for (&p.ids[rank], 1..) |*o, at| {
+                if (p.serial) {
+                    const row = try dsv41.extendLast(m.mdl, std.heap.c_allocator, st, &.{id}, .{});
+                    defer _ = mlx.mlx_array_free(row);
+                    id = try dice.read(row);
+                } else {
+                    const pos: u32 = @intCast(at);
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{400}), .positions = .of(&.{pos}), .accept_cap = 0, .suppress_mask = .{ .ctx = p.mask.ctx }, .sampler = &sampler };
+                    var out: abi.ForwardOut = .{};
+                    P.early.set(false);
+                    try testing.expect(!P.drafter.step(m, &f, &out).isOk());
+                    P.early.set(true);
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    try testing.expectEqual(pos + 1, out.round.position);
+                    id = out.round.next_token;
+                }
+                o.* = id;
+            }
+            if (p.serial) return;
+            try testing.expectEqual(n, dice.draws + if (rank == 0) @as(u64, 0) else n);
+            const parts = Group.parts[rank].items;
+            try testing.expectEqual(2 * n, parts.len);
+            for (0..n) |k| {
+                try testing.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(parts[2 * k]));
+                try testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(parts[2 * k + 1]));
+            }
+        }
+    };
+    const blocked = [_]bool{ false, false, false, false, false, true, false, false };
+    const own = mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(own);
+    var want: Program = .{ .mask = own, .serial = true };
+    try pair.settle(&want);
+    var got: Program = .{ .mask = own, .serial = false };
+    try pair.settle(&got);
+    try testing.expectEqualDeep(want.ids, got.ids);
+    var seen: [8]bool = @splat(false);
+    for (want.ids[0]) |id| seen[id] = true;
+    try testing.expect(!seen[5] and std.mem.countScalar(bool, &seen, true) > 3);
 }
 
 fn freeLogits(outs: []const abi.ForwardOut) void {
@@ -979,22 +1801,21 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
 /// the final row, both for the first prompt and after extending its saved boundary.
 fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     const Program = struct {
-        logits: [2][4]A = @splat(@splat(.{ .ctx = null })),
-        states: [2][4]u64 = undefined,
+        logits: [2][6]A = @splat(@splat(.{ .ctx = null })),
+        states: [2][6]u64 = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             const h = P.table.cache.aux.?;
             var tokens: [29]u32 = undefined;
             for (&tokens, 0..) |*id, i| id.* = @intCast((3 * i + 1) % 8);
-            var first: abi.Handle = null;
-            defer h.free(m, first);
-            var second: abi.Handle = null;
-            defer h.free(m, second);
-            // The first open group ends at 23. The extended prompt closes it and ends at 28.
-            for ([_]usize{ 24, 24, 29, 29 }, [_]usize{ 0, 23, 23, 28 }, 0..) |len, pos, k| {
+            var saved: [3]abi.Handle = @splat(null);
+            defer for (saved) |s| h.free(m, s);
+            // The first open group ends at 23. The extended prompt closes it and ends at 28; another has a body of one token,
+            // which runs as a plain step does.
+            for ([_]usize{ 24, 24, 29, 29, 25, 25 }, [_]usize{ 0, 23, 23, 28, 23, 24 }, 0..) |len, pos, k| {
                 const slot: u32 = @intCast(100 + k);
                 defer P.table.release_slot.?(m, slot);
-                if (pos != 0) try testing.expect(h.restore_at(m, slot, if (k == 3) second else first, pos).isOk());
+                if (pos != 0) try testing.expect(h.restore_at(m, slot, saved[if (k % 2 == 1) k / 2 else 0], pos).isOk());
                 try testing.expect(h.begin_prompt(m, slot, .of(tokens[0..len]), .{}, pos, k % 2 == 0).isOk());
                 const out = &p.logits[rank][k];
                 if (out.ctx != null) _ = mlx.mlx_array_free(out.*);
@@ -1002,7 +1823,7 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
                 try mlx.check(mlx.mlx_array_eval(out.*));
                 p.states[rank][k] = try digest(m.mdl, m.slots.get(slot).?);
                 if (k % 2 == 0) {
-                    const snap = if (k == 0) &first else &second;
+                    const snap = &saved[k / 2];
                     try testing.expect(h.snapshot(m, slot, snap).isOk() and snap.* != null);
                     var info: abi.AuxSnapshotInfo = .{};
                     try testing.expect(h.describe(m, snap.*, &info).isOk());
@@ -1017,7 +1838,7 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     };
     try pair.settle(&p);
     for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
-    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2 }) |i| {
+    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2, 4 }) |i| {
         try testing.expect(try same(logits[i], logits[i + 1]));
         try testing.expectEqual(states[i], states[i + 1]);
     };
@@ -1451,8 +2272,9 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
     try pair.open(pack, true);
     defer pair.close();
     const a = testing.allocator;
-    // One span, a split of three, a ragged split, a prompt whose first half is read ahead of the rest, and half layers.
-    const lengths = [_]usize{ 24, 97, 120, 6001, 8192 };
+    // One span, three spans, a ragged end, two lengths every rank runs whole (`split_rows`), a prompt whose first half is read ahead of
+    // the rest, and half layers.
+    const lengths = [_]usize{ 24, 97, 120, 700, 1601, 6001, 8192 };
     const Program = struct {
         ids: []const u32,
         /// Each picture position's row is `scale` times the embedding of a word of its own.

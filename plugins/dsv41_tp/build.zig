@@ -35,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "mlx_serve", .module = root.import_table.get("mlx_serve").? },
             .{ .name = "mlx_steel_sources", .module = steel },
+            .{ .name = "mlx_c", .module = root.import_table.get("mlx_c").? },
         },
     });
     kit_build.testHost(b, m, mlx_lib);

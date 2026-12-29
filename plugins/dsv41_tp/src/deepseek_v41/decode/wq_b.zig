@@ -7,6 +7,7 @@ const kernelSource = @import("../../kernel_text.zig").source;
 const system = @import("mlx_serve").system;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
+const narrow = @import("../narrow.zig");
 
 const A = mlx.mlx_array;
 
@@ -34,6 +35,21 @@ pub fn groups() usize {
     return if (cores > 0) 2 * cores else 160;
 }
 
+/// The threadgroups of a step of `rows`: twice as many, of half the outputs each, for a row alone and where `narrow.query` says so.
+fn stepGroups(lone: bool, rows: usize) usize {
+    return if ((lone and rows == 1) or narrow.query(rows)) 2 * groups() else groups();
+}
+
+test "dsv41_tp wq_b: only a row alone, and two and three with the setting on, are dealt to twice the threadgroups" {
+    const t = std.testing;
+    try t.expectEqual(2 * groups(), stepGroups(true, 1));
+    try t.expectEqual(groups(), stepGroups(false, 1));
+    for (2..9) |rows| try t.expectEqual(groups(), stepGroups(true, rows));
+    defer narrow.set(false);
+    narrow.set(true);
+    for (1..9) |rows| try t.expectEqual(if (rows == 2 or rows == 3) 2 * groups() else groups(), stepGroups(false, rows));
+}
+
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
@@ -54,7 +70,7 @@ fn mxfp8Rows(l: dsv41.Lin, n: usize) bool {
 /// and `kv` `[rows, K]`, `[rows, 512]` bf16 (the `q_kv` GEMV's), `z` `[rows, 24]` f32 (this stage's hc mixes). Null where the shape or the
 /// weights' format is not served.
 pub fn run(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, qa: A, kv: A, z: A, pos: A) !?Out {
-    return launch(sc, m, kern, ly, qa, kv, z, pos, groups());
+    return launch(sc, m, kern, ly, qa, kv, z, pos, stepGroups(sc.lone, dim(qa, 0)));
 }
 
 /// The positions p0 .. p0 + rows of one state's rows, from the host (no launch).

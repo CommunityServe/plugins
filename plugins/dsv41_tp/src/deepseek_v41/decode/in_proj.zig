@@ -15,13 +15,13 @@ const v41 = @import("../deepseek_v41.zig");
 const A = mlx.mlx_array;
 
 const MAIN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj.metal");
-const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");
+pub const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");
 /// bf16 pairs from a word, and the mxfp8 e4m3 pair decode.
-const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_header.metal");
+pub const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_header.metal");
 const MAIN_INS = [_][*:0]const u8{ "x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw" };
 const MAIN_OUTS = [_][*:0]const u8{ "h", "qa", "kv", "iw", "comp", "z" };
-const STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "eps" };
-const STAGE_OUTS = [_][*:0]const u8{"h"};
+pub const STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "eps" };
+pub const STAGE_OUTS = [_][*:0]const u8{"h"};
 
 /// The first Apple GPU family (M3) that runs its 640-thread groups at every row count: M1 and M2 cap a pipeline's
 /// threads by its registers, and R = 6 with bf16 rows compiles for fewer.
@@ -61,6 +61,8 @@ pub const Plan = struct {
     nw: usize = 0,
     nc: usize = 0,
     comp_f32: bool = false,
+    /// The hc mixes: made with the rest, left to a launch of their own (`mixes`), or alone.
+    mix: enum { with, without, only } = .with,
     /// Every threadgroup collapses the stream itself (up to `fuse_rows` rows); else `dec_in_proj_stage.metal` makes h first.
     fuse: bool = true,
 
@@ -74,7 +76,7 @@ pub const Plan = struct {
 
     /// q_kv, weights_proj and compressor threadgroups, then one per hc mix.
     fn groups(p: Plan) usize {
-        return (p.nq + p.nw + p.nc) / rt + n_mix;
+        return (p.nq + p.nw + p.nc) / rt + @as(usize, if (p.mix == .without) 0 else n_mix);
     }
 };
 
@@ -90,7 +92,7 @@ pub const Out = struct {
     /// weights_proj `[R, 32]` bf16 and the compressor `[R, 2 * 512]` f32 (ratio 2) or `[R, 512]` bf16 (ratio 1), where the layer has them.
     iw: ?A,
     comp: ?A,
-    /// This stage's mixes `[R, 24]` f32, the input of the hc split.
+    /// This stage's mixes `[R, 24]` f32, the input of the hc split; one word nobody wrote where `Plan.mix` leaves them out.
     z: A,
 };
 
@@ -162,9 +164,10 @@ pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
     };
 }
 
-/// The attention input of `ly` for `x` `[R, hc, D]` and the previous mix `cpre`, or null (see `plan`).
-pub fn run(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A) !?Out {
-    const p = plan(m, ly, x) orelse return null;
+/// The attention input of `ly` for `x` `[R, hc, D]` and the previous mix `cpre`, or null (see `plan`). Without `mix` the mixes are left to `mixes`.
+pub fn run(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A, mix: bool) !?Out {
+    var p = plan(m, ly, x) orelse return null;
+    if (!mix) p.mix = .without;
     return try launch(sc, k, p, argsOf(ly, x, cpre, try v41.hcEps(sc, m)));
 }
 
@@ -195,17 +198,17 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     var g: kc.metal.Geometry = .{ .grid = tile.grid, .tg = .{ ci(p.threads()), 1, 1 } };
     const r = ci(p.rows);
     if (p.fuse) g.out(&.{ r, ci(p.dim) }, .bfloat16) else g.out(&.{1}, .bfloat16);
-    g.out(&.{ r, ci(p.qa) }, .bfloat16);
-    g.out(&.{ r, ci(p.nq - p.qa) }, .bfloat16);
+    g.out(&.{ r, @max(ci(p.qa), 1) }, .bfloat16);
+    g.out(&.{ r, @max(ci(p.nq - p.qa), 1) }, .bfloat16);
     g.out(&.{ r, @max(ci(p.nw), 1) }, .bfloat16);
     g.out(&.{ r, @max(ci(p.nc), 1) }, p.compDtype());
-    g.out(&.{ r, n_mix }, .float32);
+    if (p.mix == .without) g.out(&.{1}, .float32) else g.out(&.{ r, n_mix }, .float32);
     inline for (.{ .{ "R", tile.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
     g.flag("FUSE", p.fuse);
     g.flag("TILED", tile.tiled);
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
-    g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0);
+    g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0) | @as(u8, if (p.nq == 0) 6 else 0) | @as(u8, if (p.mix == .without) 32 else 0);
     return g;
 }
 
@@ -259,9 +262,33 @@ fn project(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args, hin: ?A) !Out {
     return .{ .h = hin orelse o[0], .qa = o[1], .kv = o[2], .iw = if (p.nw > 0) o[3] else null, .comp = if (p.nc > 0) o[4] else null, .z = o[5] };
 }
 
+/// The mixes `[R, 24]` of `ly` for the stream `x` in a launch of their own: `run`'s text and threadgroups for them, so its words.
+pub fn mixes(sc: *v41.Scope, k: *const Kernels, m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A, cpre: A) !A {
+    const all = plan(m, ly, x) orelse return error.Dsv41MixesDeclined;
+    const p: Plan = .{ .rows = all.rows, .dim = all.dim, .nq = 0, .qa = 0, .mix = .only, .fuse = false };
+    const a = argsOf(ly, x, cpre, try v41.hcEps(sc, m));
+    var o: [6]A = undefined;
+    try dispatch(sc, k.main, launchGeometry(p), &.{ x, cpre, a.attn_w, a.eps, x, a.fn_w, a.scale, a.base, a.wq, a.wsc, x, x }, &o);
+    return o[5];
+}
+
 /// The launch itself: for `a`'s arrays, as `p` says.
 pub fn launch(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args) !Out {
     return project(sc, k, p, a, if (p.fuse) null else try stage(sc, k, p, a));
+}
+
+test "dsv41_tp lone row: the first launch without its mixes and the mixes alone deal the same threadgroups" {
+    const t = std.testing;
+    var p: Plan = .{ .rows = 1, .dim = 5120, .nq = 1792, .qa = 1280 };
+    const all = launchGeometry(p);
+    p.mix = .without;
+    const most = launchGeometry(p);
+    const alone = launchGeometry(.{ .rows = 1, .dim = 5120, .nq = 0, .qa = 0, .mix = .only, .fuse = false });
+    try t.expectEqual(472 * 640, all.grid[0]);
+    try t.expectEqual(all.grid[0], most.grid[0] + alone.grid[0]);
+    try t.expectEqual(24 * 640, alone.grid[0]);
+    try t.expectEqual(@as(u8, 32), most.unread & 32);
+    try t.expectEqual(@as(u8, 31), alone.unread);
 }
 
 test "projection grid keeps six rows of scratch and covers every grouped verify row" {

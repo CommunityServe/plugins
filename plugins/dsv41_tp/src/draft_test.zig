@@ -35,25 +35,50 @@ fn add(h: *std.hash.Wyhash, x: A, s: mlx.mlx_stream) !void {
 }
 
 /// Everything a later step can read of `st`: the window rows in reach, the compressed and index rows in use, the open
-/// pooling groups, the history, the drafter's windows and the rows they lack. A ring's slots past the window hold what a rewind left there.
+/// pooling groups, the history, the drafter's windows and the rows they lack. A ring's slots past the window hold what a rewind left there,
+/// a drafter's slots of the rows it lacks what was there before them.
 pub fn digest(m: *const dsv41.Dsv41Model, st: *const dsv41.State) !u64 {
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(gpa);
+    try digests(m, st, gpa, &all);
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all.items));
+}
+
+/// What `digests` leaves of each layer, in this order; behind the layers the drafter's windows, the rows they lack, and the history.
+pub const layer_parts = [_][]const u8{ "window", "pooled rows", "index keys", "open group" };
+
+/// `digest` part by part.
+pub fn digests(m: *const dsv41.Dsv41Model, st: *const dsv41.State, a: std.mem.Allocator, out: *std.ArrayList(u64)) !void {
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
-    var h = std.hash.Wyhash.init(0);
     const lo = st.n - @min(st.n, m.cfg.sliding_window);
+    for (st.layers) |*ls| {
+        var h = std.hash.Wyhash.init(0);
+        if (st.n > 0) try add(&h, try ls.win.read(&sc, lo, st.n), m.s);
+        try out.append(a, h.final());
+        for ([_]?dsv41.Rows{ ls.comp, ls.idx_k }) |rows| {
+            h = .init(0);
+            if (rows) |r| {
+                h.update(std.mem.asBytes(&r.used));
+                if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
+            }
+            try out.append(a, h.final());
+        }
+        h = .init(0);
+        for ([_]A{ ls.pend_kv, ls.pend_gate }) |x| if (x.ctx != null) try add(&h, x, m.s) else h.update("none");
+        try out.append(a, h.final());
+    }
+    var h = std.hash.Wyhash.init(0);
+    const written = st.n - st.late.items.len;
+    if (written > lo) for (st.ds) |r| try add(&h, try r.read(&sc, lo, written), m.s);
+    try out.append(a, h.final());
+    h = .init(0);
+    for (st.late.items) |l| try add(&h, try sc.slice(l.main, 0, l.row, l.row + 1), m.s);
+    try out.append(a, h.final());
+    h = .init(0);
     h.update(std.mem.asBytes(&st.n));
     h.update(std.mem.sliceAsBytes(st.hist.items));
-    for (st.layers) |*ls| {
-        if (st.n > 0) try add(&h, try ls.win.read(&sc, lo, st.n), m.s);
-        for ([_]?dsv41.Rows{ ls.comp, ls.idx_k }) |rows| if (rows) |r| {
-            h.update(std.mem.asBytes(&r.used));
-            if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
-        };
-        for ([_]A{ ls.pend_kv, ls.pend_gate }) |x| if (x.ctx != null) try add(&h, x, m.s) else h.update("none");
-    }
-    if (st.n > 0) for (st.ds) |r| try add(&h, try r.read(&sc, lo, st.n), m.s);
-    for (st.late.items) |l| try add(&h, try sc.slice(l.main, 0, l.row, l.row + 1), m.s);
-    return h.final();
+    try out.append(a, h.final());
 }
 
 /// A verify of every length, kept to every length, leaves `mdl`'s state as the kept rows alone leave it. Random rows stand for
@@ -84,9 +109,16 @@ pub fn rewinds(mdl: *dsv41.Dsv41Model) !void {
 
 /// Token `id` at position `n`: what a one-row step moves in each layer, with rows made from the id.
 pub fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void {
+    try layers(mdl, st, n, id, 0, st.layers.len);
+    try st.hist.append(gpa, @intCast(id));
+    st.n += 1;
+}
+
+/// The part of layers `[lo, hi)` in `step`.
+pub fn layers(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize, lo: usize, hi: usize) !void {
     var sc = dsv41.Scope.init(gpa, mdl.s);
     defer sc.deinit();
-    for (st.layers, 0..) |*ls, li| {
+    for (st.layers[lo..hi], lo..) |*ls, li| {
         if (st.verify) |*v| v.mark(li, n - v.n0, ls);
         const value = try sc.f(@floatFromInt(id * 64 + li));
         try ls.win.write(try filled(&sc, value, ls.win.width), n, mdl.s);
@@ -101,8 +133,6 @@ pub fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void
         try comp.append(pooled, mdl.s);
         if (ls.idx_k) |*x| try x.append(try filled(&sc, value, x.width), mdl.s);
     }
-    try st.hist.append(gpa, @intCast(id));
-    st.n += 1;
 }
 
 fn filled(sc: *dsv41.Scope, value: A, width: usize) !A {
@@ -433,6 +463,47 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     on.rig.apart.print("draft rounds");
 }
 
+/// One request's plain steps with the drafter's rows written after each and left for later: every step's logits word for word
+/// the same, the windows as close as those of a group, and a prompt behind them writes them first.
+pub fn aloneLater(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    const mdl = rig.m.mdl;
+    const window = mdl.cfg.sliding_window;
+    var sc = dsv41.Scope.init(gpa, mdl.s);
+    defer sc.deinit();
+    for ([_]usize{ 1, 5, window + 3 }) |steps| {
+        var rows: [2][dspark.max_stages]A = undefined;
+        var said: [2]std.hash.Wyhash = @splat(.init(0));
+        for ([_]bool{ true, false }, &rows, &said) |always, *kept, *h| {
+            _ = try rig.prompt(1, 3);
+            defer rig.release(1);
+            const st = rig.m.slots.get(1).?;
+            // A prompt ends in a step of one token, whose row waits already.
+            try testing.expectEqual(1, st.late.items.len);
+            if (always) try dspark.catchUp(mdl, gpa, &.{st});
+            for (0..steps) |t| {
+                try add(h, try sc.keep(try dsv41.extendLast(mdl, gpa, st, &.{@intCast((t * 37 + 11) % 96)}, .{})), mdl.s);
+                try testing.expectEqual(if (always) 1 else @min(t + 2, window), st.late.items.len);
+                if (always) try dspark.catchUp(mdl, gpa, &.{st});
+            }
+            // Two tokens are no plain step: they write what waits.
+            _ = try sc.keep(try dsv41.extendAll(mdl, gpa, st, &.{ 5, 9 }, .{}));
+            try testing.expectEqual(0, st.late.items.len);
+            for (st.ds, kept[0..st.ds.len]) |*r, *x| x.* = try r.read(&sc, st.n - @min(st.n, window), st.n);
+            try dsv41.evalAll(kept[0..st.ds.len]);
+        }
+        try testing.expectEqual(said[0].final(), said[1].final());
+        for (rows[0][0..mdl.dspark.?.stages.len], rows[1][0..mdl.dspark.?.stages.len]) |x, y| {
+            const shape = mlx.getShape(x);
+            const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, x, y, @intCast(shape[0]), @intCast(shape[1]));
+            try testing.expect(diff.worst < 0.125);
+        }
+    }
+}
+
 /// Requests that took different numbers of plain batched steps, some more than a window, then draft together: the same
 /// drafts as with their windows written after every step. The rows of one write share their products, so a window's value
 /// may land one code apart.
@@ -474,7 +545,8 @@ pub fn pauses(comptime P: type, comptime pack: anytype) !void {
             _ = try rig.call(.batched_rows, slots[0..n], positions[0..n], ids[0..n]);
             if (always) try dspark.catchUp(mdl, gpa, here[0..n]);
         }
-        for (states[0..N], plain) |st, k| try testing.expectEqual(if (always) 0 else @min(k, window), st.late.items.len);
+        // The last token of the prompt was a plain step too.
+        for (states[0..N], plain) |st, k| try testing.expectEqual(if (always) 0 else @min(k + 1, window), st.late.items.len);
         try dspark.catchUp(mdl, gpa, states[0..N]);
         for (states[0..N], kept) |st, *rows| {
             for (st.ds, rows[0..st.ds.len]) |*r, *x| x.* = try r.read(&sc, st.n - @min(st.n, window), st.n);

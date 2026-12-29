@@ -1,4 +1,4 @@
-//! A rank's experts on the matrix units, for calls of up to 128 rows: up to sixteen slots of an expert a pass, its
+//! A rank's experts on the matrix units, for calls of up to 384 rows: up to sixteen slots of an expert a pass, its
 //! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s.
 
 const std = @import("std");
@@ -10,10 +10,13 @@ const fp4 = @import("moe_fp4.zig");
 
 const A = mlx.mlx_array;
 
-pub const max_rows = 128;
+/// The most rows of a greedy round, and of one launch of the experts. The plan's threadgroup memory ends here: 31.0 of 32.8 KB with
+/// `plan_experts` experts and six a row.
+pub const max_rows = 384;
+const plan_experts = 384;
 
 /// The most rows of a draft group: thirty-two requests with five drafts each.
-pub const draft_rows = 160;
+pub const draft_rows = @max(160, max_rows);
 /// Slots a pass, and rows a shared pass: the matrix unit's tile.
 const span = 16;
 
@@ -32,9 +35,13 @@ pub const Kernels = struct {
 };
 
 pub fn build() !Kernels {
-    const up = try dsv41.buildKernel("dsv41tp_dec_moe_nax_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER);
+    return buildOn("", HEADER);
+}
+
+fn buildOn(comptime suffix: []const u8, comptime header: [:0]const u8) !Kernels {
+    const up = try dsv41.buildKernel("dsv41tp_dec_moe_nax_up" ++ suffix, &UP_INS, &.{"out"}, UP_SOURCE, header);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(up);
-    return .{ .up = up, .down = try dsv41.buildKernel("dsv41tp_dec_moe_nax_down", &fp4.TWIN_DOWN_INS, &.{"parts"}, DOWN_SOURCE, HEADER) };
+    return .{ .up = up, .down = try dsv41.buildKernel("dsv41tp_dec_moe_nax_down" ++ suffix, &fp4.TWIN_DOWN_INS, &.{"parts"}, DOWN_SOURCE, header) };
 }
 
 fn ci(v: usize) c_int {
@@ -82,7 +89,7 @@ pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: fp4.Kernels, na
     const g = fp4.upArgs(m, ly, h, idx, wts, draft_rows) orelse return null;
     const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, draft_rows) orelse return null;
     const bank = ly.experts.down.w;
-    if (g.experts == 0 or g.experts > 1024 or mlx.getShape(bank)[0] != ci(g.experts)) return null;
+    if (g.experts == 0 or g.experts > plan_experts or mlx.getShape(bank)[0] != ci(g.experts)) return null;
     if (g.k % 128 != 0 or g.n % 128 != 0 or d.n % 32 != 0) return null;
     const plan = try fp4.runTwinPlan(sc, kern, idx, g, span);
     const parts = try runDown(sc, nax, g, d, try runUp(sc, kern, nax, g, h, idx, wts, plan), idx, plan);
@@ -112,7 +119,7 @@ pub fn runDown(sc: *dsv41.Scope, nax: Kernels, g: fp4.Up, d: fp4.Down, act: A, i
 
 const Part = enum { up, down, whole };
 
-/// What one side made: the twin launches cut at their own 64 rows, so up to three pieces.
+/// What one side made: the twin launches cut at their own 64 rows, so up to six pieces.
 const Out = struct {
     parts: [(draft_rows + fp4.twin_rows - 1) / fp4.twin_rows]A = undefined,
     n: usize = 0,
@@ -221,11 +228,45 @@ test "moe nax: gate/up pulls its items only where the cores are known and the it
     try std.testing.expectEqual(0, pullers(8000, 0));
 }
 
-test "moe nax: serves 33 to 128 rows of a round, to 160 of a draft group" {
+test "moe nax: serves a round from 33 rows to its limit, and a draft group of thirty-two requests" {
     for (0..max_rows + 65) |rows| {
-        try std.testing.expectEqual(rows >= 33 and rows <= 128, serves(rows));
-        try std.testing.expectEqual(rows >= 33 and rows <= 160, servesDraft(rows));
+        try std.testing.expectEqual(rows >= 33 and rows <= max_rows, serves(rows));
+        try std.testing.expectEqual(rows >= 33 and rows <= draft_rows, servesDraft(rows));
     }
+}
+
+test "moe nax: the plan of the widest round over all experts is the routes, expert by expert" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var kern = try fp4.build(10);
+    defer kern.deinit();
+    const slots = max_rows * topk;
+    var routes: [slots]u32 = undefined;
+    // Popular experts first: from one row up to hundreds each.
+    for (0..max_rows) |r| for (0..topk) |j| {
+        routes[r * topk + j] = @intCast(if (j < 2) j else (r * (j + 1) + 64 * j) % plan_experts);
+    };
+    var want: [2 + 2 * slots]u32 = @splat(0);
+    var at: usize = 0;
+    for (0..plan_experts) |e| {
+        const first = at;
+        for (routes, 0..) |id, i| if (id == e) {
+            if ((at - first) % span == 0) {
+                want[1 + want[0]] = @intCast(at);
+                want[0] += 1;
+            }
+            want[2 + slots + at] = @intCast(i);
+            at += 1;
+        };
+    }
+    want[1 + want[0]] = slots;
+    const none: A = .{ .ctx = null };
+    const g: fp4.Up = .{ .rows = max_rows, .k = 0, .n = 0, .topk = topk, .experts = plan_experts, .w = none, .s = none, .sw = none, .ss = none };
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ max_rows, topk }, 2, .uint32));
+    const plan = try fp4.runTwinPlan(&sc, kern, idx, g, span);
+    try dsv41.evalAll(&.{plan});
+    try std.testing.expectEqualSlices(u32, &want, (mlx.mlx_array_data_uint32(plan) orelse return error.NoData)[0..want.len]);
 }
 
 test "moe nax: both launches match the twin launches to rounding, with full and partly filled tiles" {
@@ -245,7 +286,7 @@ test "moe nax: both launches match the twin launches to rounding, with full and 
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
-    for ([_]usize{ 33, 40, 64, 128, 160 }) |rows| {
+    for ([_]usize{ 33, 40, 64, 128, 160, 192, 193, 256, 320, 384 }) |rows| {
         const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&sc, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&sc, &.{ few, 2 * n, k / 32 }, 2), .sw = sw, .ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4) };
         const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&sc, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&sc, &.{ few, k, n / 32 }, 7), .sw = dw, .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9) };
         var routes: [draft_rows][topk]u32 = undefined;
@@ -267,6 +308,67 @@ test "moe nax: both launches match the twin launches to rounding, with full and 
             const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
             try std.testing.expect(e.control > 0.5);
             try std.testing.expect(e.worst < 0.01);
+        }
+    }
+}
+
+/// The header with each pair of inputs taken from its word by mask and shift, as it was up to 0.6.3.
+const BY_MASK = dsv41.patched(HEADER,
+    \\          vec<T, 4> xw = as_type<vec<T, 4>>(SHARED ? (t == 0 ? xv[h].xy : xv[h].zw) : (t == 0 ? xv[h].xz : xv[h].yw));
+    \\          a[4 * h + 0] = xw[0];
+    \\          a[4 * h + (SHARED ? 1 : 2)] = xw[1];
+    \\          a[4 * h + (SHARED ? 2 : 1)] = xw[2];
+    \\          a[4 * h + 3] = xw[3];
+,
+    \\          const uint2 xw = SHARED ? (t == 0 ? xv[h].xy : xv[h].zw) : (t == 0 ? xv[h].xz : xv[h].yw);
+    \\          a[4 * h + 0] = as_type<T>(ushort(xw.x & 0xFFFFu));
+    \\          a[4 * h + (SHARED ? 1 : 2)] = as_type<T>(ushort(xw.x >> 16));
+    \\          a[4 * h + (SHARED ? 2 : 1)] = as_type<T>(ushort(xw.y & 0xFFFFu));
+    \\          a[4 * h + 3] = as_type<T>(ushort(xw.y >> 16));
+);
+
+test "moe nax: inputs read as bf16 give the words of inputs taken out by mask, at every width" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    const k = 256;
+    const n = 128;
+    const few = 16;
+    var kept = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer kept.deinit();
+    var kern = try fp4.build(10);
+    defer kern.deinit();
+    const nax = try build();
+    defer nax.deinit();
+    const old = try buildOn("_by_mask", BY_MASK);
+    defer old.deinit();
+    const mask = try kept.u(0xBFBFBFBF);
+    var g: fp4.Up = .{ .rows = max_rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&kept, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&kept, &.{ few, 2 * n, k / 32 }, 2), .sw = try kept.keep(try maskBits(&kept, &.{ 2 * n, k / 4 }, 3, mask)), .ss = try scaleBytes(&kept, &.{ 2 * n, k / 32 }, 4) };
+    const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&kept, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&kept, &.{ few, k, n / 32 }, 7), .sw = try kept.keep(try maskBits(&kept, &.{ k, n / 4 }, 8, mask)), .ss = try scaleBytes(&kept, &.{ k, n / 32 }, 9) };
+    var routes: [max_rows][topk]u32 = undefined;
+    for (&routes, 0..) |*r, i| for (r, 0..) |*id, j| {
+        id.* = @intCast((3 * i + j) % few);
+    };
+    var ws: [max_rows * topk]f32 = undefined;
+    for (&ws, 0..) |*v, i| v.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 29));
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 5));
+    var x = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ max_rows, k }, 2, .bfloat16, 0, 0.5, key, kept.s));
+    const all = try kept.keep(x);
+    const idx = try kept.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ max_rows, topk }, 2, .uint32));
+    const wts = try kept.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ max_rows, topk }, 2, .float32));
+    for (33..max_rows + 1) |rows| {
+        var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        g.rows = rows;
+        const ids = try sc.slice(idx, 0, 0, rows);
+        const in: Inputs = .{ .x = try sc.slice(all, 0, 0, rows), .act = undefined, .idx = ids, .wts = try sc.slice(wts, 0, 0, rows) };
+        for ([_]Part{ .up, .whole }) |part| {
+            const want = try (try runNax(&sc, kern, old, g, d, in, ids, part)).joined(&sc);
+            const got = try (try runNax(&sc, kern, nax, g, d, in, ids, part)).joined(&sc);
+            const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
+            try std.testing.expect(e.control > 0.5);
+            try std.testing.expectEqual(1, e.equal);
         }
     }
 }

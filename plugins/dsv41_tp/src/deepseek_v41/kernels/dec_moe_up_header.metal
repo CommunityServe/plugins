@@ -1,10 +1,11 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_up_header.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_up_header.metal at 60ae12c3 (imports rewired to the plugin kit; bf16 widened as a type).
 // dec_moe_up: a simdgroup computes one output row (its gate and its up dot) of one expert, or of the shared expert.
 // A lane owns the UPL = K / 1024 units of 32 inputs u = 32 k + lane, so one load covers 32 adjacent units: an affine
 // unit is BITS words (a quant group is two units), an mxfp8 unit 32 bytes (one e8m0 scale).
 
 inline float dec_up_bf(uint w, int i) {
-  return as_type<float>(i & 1 ? (w & 0xFFFF0000u) : (w << 16));
+  const bfloat2 v = as_type<bfloat2>(w);
+  return float(i & 1 ? v.y : v.x);
 }
 
 // Element i (0..31) of a unit of BITS-bit fields spread over BITS words, as mx.quantize packs them (dense, straddling).

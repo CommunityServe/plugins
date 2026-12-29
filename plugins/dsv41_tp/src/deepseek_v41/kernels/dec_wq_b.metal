@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wq_b.metal at 60ae12c3 (adapted to tiles of rows).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wq_b.metal at 60ae12c3 (adapted to tiles of rows; bf16 widened as a type).
 constexpr int K = 1280, D = 512, IHD = 128, NT = SGS * 32, PI = 16 / SGS, RQ = SGS * 2, UI = NI / 32, UQ = NQ / RQ;
 const uint tg = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
 // As in dec_in_proj, load a full last tile, suppress writes in its overlap.
@@ -6,7 +6,7 @@ const int start = TILED ? int(threadgroup_position_in_grid.x) * R : 0;
 const int first = TILED ? metal::min(start, int(qa_shape[0]) - R) : 0;
 const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 const uint h = lane >> 4, j = lane & 15;
-threadgroup ushort4 xs[R * 320]; // bf16 bits: half the bytes, so two threadgroups fit a core at R = 6
+threadgroup bfloat4 xs[R * 320]; // bf16: half the bytes, so two threadgroups fit a core at R = 6
 threadgroup float ps[R * SGS];
 threadgroup float t_s[16];
 
@@ -80,7 +80,7 @@ for (int r = 0; r < R; ++r) {
     const uint4 b = ((const device uint4*)(qa + (first + r) * K))[v];
     const uint bw[4] = {b.x, b.y, b.z, b.w};
     for (int i = 0; i < 4; ++i) {
-      const float lo = as_type<float>(bw[i] << 16), hi = as_type<float>(bw[i] & 0xFFFF0000u);
+      const float lo = float(as_type<bfloat2>(bw[i]).x), hi = float(as_type<bfloat2>(bw[i]).y);
       ss += lo * lo;
       ss += hi * hi;
     }
@@ -103,12 +103,12 @@ for (int v = int(tid); v < K / 8; v += NT) {
     const uint bw[4] = {b.x, b.y, b.z, b.w};
     float y[8];
     for (int i = 0; i < 4; ++i) {
-      y[2 * i] = float(T(as_type<float>(nw[i] << 16) * float(T(as_type<float>(bw[i] << 16) * inv[r]))));
-      y[2 * i + 1] = float(T(as_type<float>(nw[i] & 0xFFFF0000u) * float(T(as_type<float>(bw[i] & 0xFFFF0000u) * inv[r]))));
+      y[2 * i] = float(T(float(as_type<bfloat2>(nw[i]).x) * float(T(float(as_type<bfloat2>(bw[i]).x) * inv[r]))));
+      y[2 * i + 1] = float(T(float(as_type<bfloat2>(nw[i]).y) * float(T(float(as_type<bfloat2>(bw[i]).y) * inv[r]))));
     }
-    threadgroup ushort4* xd = xs + ((r * 5 + s) * 4 + 2 * u) * 16 + jj;
-    xd[0] = ushort4(dsv41_wqb_bf(y[0]), dsv41_wqb_bf(y[1]), dsv41_wqb_bf(y[2]), dsv41_wqb_bf(y[3]));
-    xd[16] = ushort4(dsv41_wqb_bf(y[4]), dsv41_wqb_bf(y[5]), dsv41_wqb_bf(y[6]), dsv41_wqb_bf(y[7]));
+    threadgroup bfloat4* xd = xs + ((r * 5 + s) * 4 + 2 * u) * 16 + jj;
+    xd[0] = bfloat4(bfloat(y[0]), bfloat(y[1]), bfloat(y[2]), bfloat(y[3]));
+    xd[16] = bfloat4(bfloat(y[4]), bfloat(y[5]), bfloat(y[6]), bfloat(y[7]));
   }
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);

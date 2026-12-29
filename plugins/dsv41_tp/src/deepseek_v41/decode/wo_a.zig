@@ -29,6 +29,8 @@ pub const Positions = enum { consecutive, independent };
 pub const Kernel = struct {
     handle: mlx.mlx_fast_metal_kernel,
     positions: Positions,
+    /// `TILES_SOURCE`, on `tilesPlan`.
+    tiled: bool = false,
 
     pub fn deinit(k: Kernel) void {
         _ = mlx.mlx_fast_metal_kernel_free(k.handle);
@@ -53,6 +55,48 @@ const ROWS_SOURCE = dsv41.patched(
 
 pub fn buildRows() !Kernel {
     return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_rows", &INS, &OUTS, ROWS_SOURCE, HEADER), .positions = .independent };
+}
+
+/// `SOURCE`'s vector arm for one row, dealt out as 160 threadgroups of eight simdgroups with four outputs each: five tiles a
+/// head, of seven or six passes, the eight heads of a tile side by side, a cache line a counter. A simdgroup's sums stay in
+/// its lanes until the last pass and are stored together. The sums and their order are `SOURCE`'s.
+pub const TILES_SOURCE = blk: {
+    const vector = dsv41.replaced(SOURCE, "if constexpr (NAX)", "  const device uint4* w4 =", "{\n");
+    const held = dsv41.replaced(
+        dsv41.patched(vector, "  // NP weight passes", "  float owned = 0.0f;\n  // NP weight passes"),
+        "          if (lane == uint(r * R + m)",
+        "\n        }",
+        "          if (lane == uint(ps * NR + r)) owned = v;",
+    );
+    const stored = dsv41.patched(held, "\n}\n// Partials cross",
+        \\
+        \\  if (lane < uint(passes * NR)) {
+        \\    const uint col = row0 + (lane / NR) * (NSG * NR) + lane % NR;
+        \\    metal::atomic_store_explicit((device metal::atomic_float*)parts + hh * OW + col, owned, metal::memory_order_relaxed);
+        \\  }
+        \\}
+        \\// Partials cross
+    );
+    const dealt = dsv41.replaced(stored, "const int h = int(threadgroup_position", "threadgroup float4 xs", kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_tiles.metal") ++ "\n");
+    const passes = dsv41.patched(dealt, "ps < NP", "ps < passes");
+    const counted = dsv41.patched(passes, "(g * TILES + tile) * chunks + chunk", "(g * 5 + tile) * 32");
+    break :blk dsv41.patched(counted, "tile * NT + it % NT", "offset + it % NT");
+};
+
+pub fn buildTiles() !Kernel {
+    return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_tiles", &INS, &OUTS, TILES_SOURCE, HEADER), .positions = .consecutive, .tiled = true };
+}
+
+/// `TILES_SOURCE` with the splits' rows and scores asked for in front of the first weights, not behind them, and merged by all 256 threads.
+/// The operations and their order are `TILES_SOURCE`'s, so are the words. A split whose sum is no number makes its head none in either.
+pub const FIRST_SOURCE = dsv41.patched(
+    dsv41.replaced(TILES_SOURCE, "  for (int it = tid; it < R * D4; it += NTHR) {\n", "  threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\n  // Past three rows", kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_first_merge.metal")),
+    "  const device uint4* w4 = (const device uint4*)w",
+    kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_first_ask.metal") ++ "  const device uint4* w4 = (const device uint4*)w",
+);
+
+pub fn buildFirst() !Kernel {
+    return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first", &INS, &OUTS, FIRST_SOURCE, HEADER), .positions = .consecutive, .tiled = true };
 }
 
 /// The head's width: 32 lanes of 16 channels.
@@ -127,6 +171,28 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
     };
 }
 
+const tiles_head = 5;
+const tiles_nr = 4;
+const tiles_np = 7;
+/// A tile's first output and its passes, as dec_wo_a_tiles.metal has them.
+fn tileOf(tile: usize) struct { at: usize, passes: usize } {
+    return .{ .at = (tile * (tiles_np - 1) + @min(tile, 2)) * NSG * tiles_nr, .passes = if (tile < 2) tiles_np else tiles_np - 1 };
+}
+
+/// `TILES_SOURCE`'s launch: `plan`'s for a lone row with another deal. Null where five such tiles are not the outputs.
+fn tilesPlan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize) ?Plan {
+    if (rows != 1 or out_rank != tileOf(tiles_head).at) return null;
+    var p = plan(rows, heads, splits, dim, groups, out_rank, rd, .consecutive, lone) orelse return null;
+    p.tiles = tiles_head * 32; // words, a tile's counter 32 from the next
+    if (groups * p.tiles > counter_words) return null;
+    p.grid = .{ heads * tiles_head * p.tg[0], 1, 1 };
+    for (&p.ints) |*t| {
+        if (std.mem.eql(u8, std.mem.span(t.name), "NR")) t.v = tiles_nr;
+        if (std.mem.eql(u8, std.mem.span(t.name), "NP")) t.v = tiles_np;
+    }
+    return p;
+}
+
 /// `oa` [R, groups * o_lora] in `act` from the split partials (`pacc` [R, H, S, D] f32, `pm` and `pl` [R, H, S]),
 /// the sink [H], `meta` (int32, [0] the first row's position; for `buildRows`' kernel one a row), the inverse rope periods and wo_a's mxfp8 words
 /// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]. Null where the shapes or formats are not the kernel's.
@@ -140,7 +206,7 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
     if (ps.len != 4 or ws.len != 3) return null;
     const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
     for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
-    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, kern.positions, deal) orelse return null;
+    const p = (if (kern.tiled) tilesPlan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd) else plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, kern.positions, deal)) orelse return null;
     if (kern.positions == .independent and mlx.mlx_array_size(ins[4]) != ps[0]) return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
     const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -167,11 +233,47 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
 /// Null (the caller's chain runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
 pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
-    const wo = &ly.wo_a;
-    if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
-    const ins: [8]A = .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
+    const ins = inputs(ly, inv, meta, pacc, pm, pl) orelse return null;
+    if (sc.lone and m.dec.made.first) if (try launch(sc, m.dec.wo_a_first, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| {
+        dsv41.lone_lists.firsts += 1;
+        return y;
+    };
+    if (sc.lone) if (try launch(sc, m.dec.wo_a_tiles, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
     if (try launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
     return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, .{});
+}
+
+fn inputs(ly: *const dsv41.Layer, inv: A, meta: A, pacc: A, pm: A, pl: A) ?[8]A {
+    const wo = &ly.wo_a;
+    if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
+    return .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
+}
+
+/// A lone row's launch of `kern`, one of the texts in tiles, over `splits` empty splits. Null where a step's is not served.
+pub fn blank(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, splits: usize) !?A {
+    const S = ci(splits);
+    const H = ci(mlx.mlx_array_size(ly.sink));
+    const ins = inputs(ly, inv, try sc.ints(&@as([6]i32, @splat(0)), &.{6}), try sc.zeros(&.{ 1, H, S, HD }, .float32), try sc.zeros(&.{ 1, H, S }, .float32), try sc.zeros(&.{ 1, H, S }, .float32)) orelse return null;
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone);
+}
+
+test "wo_a: the tiles hold every output of a head once, and their launch is the one that was timed" {
+    const t = std.testing;
+    var held: [1024]u8 = @splat(0);
+    for (0..tiles_head) |tile| {
+        const d = tileOf(tile);
+        for (0..d.passes) |ps| for (0..NSG) |sg| for (0..tiles_nr) |r| {
+            held[d.at + sg * tiles_nr + ps * NSG * tiles_nr + r] += 1;
+        };
+    }
+    for (held) |n| try t.expectEqual(1, n);
+    const p = tilesPlan(1, 32, 8, 512, 4, 1024, 64).?;
+    try t.expectEqual([3]c_int{ 160 * 256, 1, 1 }, p.grid);
+    try t.expectEqual([3]c_int{ 256, 1, 1 }, p.tg);
+    try t.expectEqual(20 * 32, 4 * p.tiles);
+    try t.expectEqual([3]c_int{ 8, 1, 4096 }, p.parts);
+    try t.expectEqual(null, tilesPlan(2, 32, 8, 512, 4, 1024, 64));
+    try t.expectEqual(null, tilesPlan(1, 32, 8, 512, 4, 512, 64));
 }
 
 test "wo_a: up to eight independent rows use the lone row's vector plan" {

@@ -76,20 +76,8 @@ matmul2d<pv_desc, execution_simdgroup> pv_op;
 auto pa = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
 auto pm_ = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
 auto pb = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
-auto o0 = pv_op.template get_destination_cooperative_tensor<
+auto o = pv_op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
-auto o1 = pv_op.template get_destination_cooperative_tensor<
-    metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
-auto o2 = pv_op.template get_destination_cooperative_tensor<
-    metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
-auto o3 = pv_op.template get_destination_cooperative_tensor<
-    metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(pb)>, float>();
-for (short e = 0; e < 16; ++e) {
-  o0[e] = 0.0f;
-  o1[e] = 0.0f;
-  o2[e] = 0.0f;
-  o3[e] = 0.0f;
-}
 
 // ---- S = Q K^T for key quarter sg (16 heads x 32 keys)
 auto qa = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
@@ -168,53 +156,41 @@ if (row_writer && scorer) {
   red_sum[sg][fm + 8] = rs[1];
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-// ---- O = P V for this simdgroup's dims over the whole tile
+// ---- O = P V for this simdgroup's dims over the whole tile, 32 dims at a time
 const int n_ks = (tile_keys + 15) / 16;
-for (short ks = 0; ks < n_ks; ++ks) {
-  const metal::vec<half, 8> h = *(const threadgroup metal::vec<half, 8>*)(&p_hi[ks][lane * 8]);
-  const metal::vec<half, 8> l = *(const threadgroup metal::vec<half, 8>*)(&p_lo[ks][lane * 8]);
-  for (short e = 0; e < 8; ++e) {
-    pa[e] = h[e];
-    pm_[e] = l[e];
-  }
-  const device T* v0 = krow(sel[ks * 16 + fm]) + sg * (NPQ * 32) + fn;
-  const device T* v1 = krow(sel[ks * 16 + fm + 8]) + sg * (NPQ * 32) + fn;
-  for (short np = 0; np < NPQ; ++np) {
+for (short np = 0; np < NPQ; ++np) {
+  const int dims = (int(sg) * NPQ + np) * 32;
+  for (short e = 0; e < 16; ++e) o[e] = 0.0f;
+  for (short ks = 0; ks < n_ks; ++ks) {
+    const metal::vec<half, 8> h = *(const threadgroup metal::vec<half, 8>*)(&p_hi[ks][lane * 8]);
+    const metal::vec<half, 8> l = *(const threadgroup metal::vec<half, 8>*)(&p_lo[ks][lane * 8]);
+    for (short e = 0; e < 8; ++e) {
+      pa[e] = h[e];
+      pm_[e] = l[e];
+    }
+    const device T* v0 = krow(sel[ks * 16 + fm]) + dims + fn;
+    const device T* v1 = krow(sel[ks * 16 + fm + 8]) + dims + fn;
     for (short tn = 0; tn < 2; ++tn) {
       for (short j = 0; j < 4; ++j) {
-        pb[tn * 8 + j] = v0[np * 32 + tn * 16 + j];
-        pb[tn * 8 + 4 + j] = v1[np * 32 + tn * 16 + j];
+        pb[tn * 8 + j] = v0[tn * 16 + j];
+        pb[tn * 8 + 4 + j] = v1[tn * 16 + j];
       }
     }
-    if (np == 0) {
-      pv_op.run(pa, pb, o0);
-      pv_op.run(pm_, pb, o0);
-    } else if (np == 1) {
-      pv_op.run(pa, pb, o1);
-      pv_op.run(pm_, pb, o1);
-    } else if (np == 2) {
-      pv_op.run(pa, pb, o2);
-      pv_op.run(pm_, pb, o2);
-    } else {
-      pv_op.run(pa, pb, o3);
-      pv_op.run(pm_, pb, o3);
+    pv_op.run(pa, pb, o);
+    pv_op.run(pm_, pb, o);
+  }
+  for (short i = 0; i < 2; ++i) {
+    device float* orow = pacc + ((size_t(qi) * H + head0 + fm + i * 8) * S + sp) * D + dims + fn;
+    for (short tn = 0; tn < 2; ++tn) {
+      const short e = tn * 8 + i * 4;
+      *(device float4*)(orow + tn * 16) = float4(o[e], o[e + 1], o[e + 2], o[e + 3]);
     }
   }
 }
-for (short i = 0; i < 2; ++i) {
-  const int r = fm + i * 8;
-  const size_t at = (size_t(qi) * H + head0 + r) * S + sp;
-  device float* orow = pacc + at * D + sg * (NPQ * 32) + fn;
-  for (short tn = 0; tn < 2; ++tn) {
-    const short e = tn * 8 + i * 4;
-    *(device float4*)(orow + tn * 16) = float4(o0[e], o0[e + 1], o0[e + 2], o0[e + 3]);
-    if constexpr (NPQ > 1) *(device float4*)(orow + 32 + tn * 16) = float4(o1[e], o1[e + 1], o1[e + 2], o1[e + 3]);
-    if constexpr (NPQ > 2) {
-      *(device float4*)(orow + 64 + tn * 16) = float4(o2[e], o2[e + 1], o2[e + 2], o2[e + 3]);
-      *(device float4*)(orow + 96 + tn * 16) = float4(o3[e], o3[e + 1], o3[e + 2], o3[e + 3]);
-    }
-  }
-  if (sg == 0 && row_writer) {
+if (sg == 0 && row_writer) {
+  for (short i = 0; i < 2; ++i) {
+    const int r = fm + i * 8;
+    const size_t at = (size_t(qi) * H + head0 + r) * S + sp;
     const float l = ((red_sum[0][r] + red_sum[1][r]) + red_sum[2][r]) + red_sum[3][r];
     pm[at] = l > 0.0f ? mn[i] : -INFINITY;
     pl[at] = l;

@@ -67,8 +67,8 @@ pub fn build() !Kernels {
 // ── the scores ───────────────────────────────────────────────────────────────
 
 /// The heads and channels the indexer's scores run over (`indexer`: 1 / sqrt(channels) / sqrt(heads)).
-const heads = 32;
-const channels = 128;
+pub const heads = 32;
+pub const channels = 128;
 pub const wscale: f32 = 1.0 / @sqrt(@as(f32, channels)) / @sqrt(@as(f32, heads));
 
 /// Simdgroups a threadgroup; a row's tiles are cut into at most 160 ranges of threadgroups (320 beside other rows).

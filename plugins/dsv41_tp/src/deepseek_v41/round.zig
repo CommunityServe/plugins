@@ -125,11 +125,22 @@ pub const Offer = struct {
     }
 };
 
+/// Rows a greedy round takes whatever their chance, and what one more costs: on two M5 Ultra a round of 128 rows takes about 103 ms
+/// and one of 384 about 226, the second by kernels timed alone. Between them the time grows evenly.
+pub const sure_rows = 128;
+const row_ms: f32 = 0.48;
+
+fn roundMs(rows: usize) f32 {
+    return 103 + row_ms * (@as(f32, @floatFromInt(rows)) - sure_rows);
+}
+
 /// Spend spare rows on the most likely surviving prefixes. Reserve each
 /// committed token. Break ties by shorter prefix, then stable request order.
-pub fn fit(offers: []Offer, limit: usize) void {
+/// Past `sure` rows a draft must also earn its row: tokens a second have to rise.
+pub fn fit(offers: []Offer, limit: usize, sure: usize) void {
     std.debug.assert(offers.len <= limit);
-    for (offers.len..limit) |_| {
+    var tokens: f32 = @floatFromInt(offers.len);
+    for (offers.len..limit) |rows| {
         var best: ?*Offer = null;
         for (offers) |*o| {
             if (o.keep == o.n) continue;
@@ -141,6 +152,9 @@ pub fn fit(offers: []Offer, limit: usize) void {
             best = o;
         }
         const winner = best orelse break;
+        const chance = winner.chance[winner.keep];
+        if (rows >= sure and chance * roundMs(rows) <= row_ms * tokens) break;
+        tokens += chance;
         winner.keep += 1;
     }
 }
@@ -151,7 +165,7 @@ test "dsv41_tp round: a long copy competes with the probability of reaching a st
     var stage: Block = .{ .n = 3 };
     @memcpy(stage.sure[0..3], &[_]f32{ 0.99, 0.5, 1 });
     var offers = [_]Offer{ Offer.from(&stage, &calib, &stats), Offer.from(&.{ .n = 8 }, null, &stats), .{ .n = 0 } };
-    fit(&offers, 7);
+    fit(&offers, 7, 7);
     try testing.expectEqual(1, offers[0].keep);
     try testing.expectEqual(3, offers[1].keep);
     try testing.expectEqual(0, offers[2].keep);
@@ -159,8 +173,22 @@ test "dsv41_tp round: a long copy competes with the probability of reaching a st
 
 test "dsv41_tp round: identical copied runs share one full expert pass equally" {
     var offers: [default_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
-    fit(&offers, 64);
+    fit(&offers, 64, 64);
     for (offers) |o| try testing.expectEqual(3, o.keep);
+}
+
+test "dsv41_tp round: past 128 rows a likely draft gets a row, a doubtful one does not" {
+    for ([_]struct { f32, usize }{ .{ 0.99, 384 }, .{ 0.5, sure_rows } }) |c| {
+        var offers: [32]Offer = undefined;
+        for (&offers) |*o| {
+            o.* = .{ .n = 15 };
+            for (o.chance[0..15], 1..) |*x, k| x.* = std.math.pow(f32, c[0], @floatFromInt(k));
+        }
+        fit(&offers, 384, sure_rows);
+        var rows: usize = offers.len;
+        for (offers) |o| rows += o.keep;
+        try testing.expectEqual(c[1], rows);
+    }
 }
 
 test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to survive" {
@@ -172,7 +200,7 @@ test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to s
         @memset(b.sure[0..5], if (i < 8) 0.99 else 0.6);
         o.* = .from(&b, &calib, &stats);
     }
-    fit(&offers, 80);
+    fit(&offers, 80, 80);
     var rows: usize = offers.len;
     for (offers, 0..) |o, i| {
         rows += o.keep;

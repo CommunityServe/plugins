@@ -138,6 +138,8 @@ pub fn Rig(comptime P: type) type {
         td: testing.TmpDir,
         parsed: abi.Parsed = .{},
         m: *P.Model,
+        /// The kernels the load built.
+        right: dsv41.Dec,
         vocab: usize,
         /// `alone[k][t]`: request k's logits on its own, after its prompt (t 0) and after its t-th step.
         alone: [lens.len][steps + 1][]const f32 = undefined,
@@ -170,6 +172,7 @@ pub fn Rig(comptime P: type) type {
             P.dist.* = Peer.ops(rank);
             const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &self.parsed };
             self.m = try P.load(&ctx, mlx.gpuStream(), rank);
+            self.right = self.m.mdl.dec;
             self.vocab = self.m.mdl.vocab;
         }
 
@@ -311,9 +314,16 @@ pub fn Rig(comptime P: type) type {
 
         /// Three steps of `n` requests, their order turning from step to step. Place i's is request i where `i & bit` is
         /// `side`, and another one elsewhere.
-        fn places(self: *Self, n: usize, bit: usize, side: usize) ![3][]const f32 {
+        pub fn places(self: *Self, n: usize, bit: usize, side: usize) ![3][]const f32 {
+            return self.placesOn(n, bit, side, self.m.mdl.dec);
+        }
+
+        /// `places` whose steps run on the kernels `dec`, and its prompts on the load's.
+        pub fn placesOn(self: *Self, n: usize, bit: usize, side: usize, dec: dsv41.Dec) ![3][]const f32 {
             var live: [35]Live = undefined;
+            self.m.mdl.dec = self.right;
             for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), (if (i & bit == side) i else i + 5) % lens.len);
+            self.m.mdl.dec = dec;
             var out: [3][]const f32 = undefined;
             for (&out, 0..) |*o, t| o.* = try self.together(live[0..n], t);
             for (live[0..n]) |r| self.release(r.slot);
@@ -492,7 +502,7 @@ const projected = [_][]const u8{ "h", "qa", "kv", "iw", "comp", "z", "q", "q_idx
 fn projectionOutputs(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, pre: A, pos: A) ![projected.len]A {
     const dkern = @import("deepseek_v41/decode/decode.zig");
     const ly = &m.layers[1]; // ratio two, including the indexer and f32 compressor.
-    const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre) orelse return error.DeclinedInput;
+    const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre, true) orelse return error.DeclinedInput;
     const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, pos) orelse return error.DeclinedQuery;
     return .{ a.h, a.qa, a.kv, a.iw.?, a.comp.?, a.z, w.q, w.q_idx.?, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
 }
@@ -573,7 +583,7 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
         const ao = try randomArray(&sc, rnd.random(), &.{ rows, d }, m.act);
         const z = try randomArray(&sc, rnd.random(), &.{ rows, (2 + hc) * hc }, .float32);
         const sa = try dsv41.hcSplitWide(&sc, m, z, try dsv41.hcEps(&sc, m));
-        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa);
+        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa, 2);
         try dsv41.evalAll(&got);
         for (0..n) |i| {
             const sp: dsv41.Split = .{
@@ -625,7 +635,7 @@ fn checkAttentionUsers(m: *const dsv41.Dsv41Model) !void {
             }
             lo += count;
         }
-        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale, attn.MAX_SPLITS);
+        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale, total);
         if (k == 4) {
             try testing.expect(result == null);
             continue;
@@ -665,7 +675,7 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.
     for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], parts[0..n]) orelse return error.BatchWoADeclined;
+        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }
@@ -819,9 +829,9 @@ fn checkGroupCommit(m: *dsv41.Dsv41Model) !void {
 
 /// Three rounds of a group: a verify of its own drafts and one of the host's copies, both settled by the host, and a greedy
 /// round.
-const GroupRun = struct {
+pub const GroupRun = struct {
     const most = lens.len;
-    const copied = 3;
+    pub const copied = 3;
     rounds: [3][most]abi.Round = @splat(@splat(.{})),
     logits: [2][most][]const f32 = undefined,
     states: [2][most]u64 = undefined,
@@ -833,7 +843,7 @@ const GroupRun = struct {
 
     /// `n` requests, placed as `Rig.places` does, their copies wrong from draft `from` on. A place's rows and what the host
     /// keeps of them are the same in every run, so each run has the same launches.
-    fn run(self: *GroupRun, comptime P: type, rig: *Rig(P), n: usize, bit: usize, side: usize, from: usize) !void {
+    pub fn run(self: *GroupRun, comptime P: type, rig: *Rig(P), n: usize, bit: usize, side: usize, from: usize) !void {
         const nd = P.drafter;
         const mdl = rig.m.mdl;
         var who: [most]usize = undefined;
@@ -893,7 +903,7 @@ const GroupRun = struct {
 
     /// Place `i`'s drafts, rows and states in both runs, the second one's copies wrong from draft `from` on: the rows up to
     /// there agree, and so does all that follows where the host kept none of the wrong ones.
-    fn expectSame(want: *const GroupRun, got: *const GroupRun, vocab: usize, i: usize, from: usize) !void {
+    pub fn expectSame(want: *const GroupRun, got: *const GroupRun, vocab: usize, i: usize, from: usize) !void {
         errdefer std.debug.print("group: place {d}, copies wrong from draft {d}\n", .{ i, from });
         try testing.expectEqualDeep(want.rounds[0][i], got.rounds[0][i]);
         try testing.expectEqual(want.states[0][i], got.states[0][i]);
@@ -908,7 +918,7 @@ const GroupRun = struct {
 };
 
 /// What a request gets of a group of `n` is the same whatever requests are beside it and whatever drafts come after.
-fn group(comptime P: type, rig: *Rig(P), n: usize) !void {
+pub fn group(comptime P: type, rig: *Rig(P), n: usize) !void {
     var want: GroupRun = .{};
     try want.run(P, rig, n, 0, 0, GroupRun.copied);
     var bit: usize = 1;
@@ -932,5 +942,7 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     try checkGroupCommit(rig.m.mdl);
     try rig.runAlone();
     for ([_]usize{ 6, 16 }) |n| try group(P, &rig, n);
+    // The rounds above took their index picks a request at a time, not a row at a time.
+    try testing.expect(rig.m.mdl.batch.picks_logged);
     rig.apart.print("group");
 }

@@ -13,10 +13,18 @@ const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
 const int8_head = @import("src/deepseek_v41/decode/int8_head.zig");
+const head4 = @import("src/deepseek_v41/decode/head4.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const clock = @import("src/deepseek_v41/clock.zig");
+const early_work = @import("src/deepseek_v41/start.zig");
+const narrow = @import("src/deepseek_v41/narrow.zig");
+const group_index = @import("src/deepseek_v41/group_index.zig");
+const gap = @import("src/deepseek_v41/gap.zig");
+const inside = @import("src/deepseek_v41/inside.zig");
+const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
@@ -27,7 +35,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.1";
+pub const version = "0.6.13";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -49,7 +57,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes, .aux = &prefix_cache.Hooks(Model).table },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
     .media = &media.Hooks(Model).table,
-    .spec = if (config.host_drafts) &.{ .native_drafter = &native_drafter } else null,
+    .spec = if (config.host_drafts) &.{ .native_drafter = &drafter_table } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
@@ -69,6 +77,8 @@ const Model = struct {
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
     ahead: Ahead = .{},
+    first: First = .{},
+    together: Together = .{},
     /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
     dir: [:0]const u8 = "",
 
@@ -76,6 +86,12 @@ const Model = struct {
     fn discard(m: *Model) void {
         for (m.open[0..m.n_open]) |*r| r.st.discard(m.mdl);
         m.n_open = 0;
+    }
+
+    /// Lets the layers begun ahead go: something else runs.
+    fn letGo(m: *Model) void {
+        m.first.clear();
+        m.together.clear();
     }
 
     /// `slot`'s state, fresh: a forward at position 0 starts its request over.
@@ -96,8 +112,14 @@ const Model = struct {
     }
 
     pub fn drop(m: *Model, slot: u32) void {
+        if (m.first.slot == slot) m.first.clear();
+        if (m.ahead.sent and m.ahead.lanes[0].slot == slot) m.ahead.clear();
+        if (m.together.holds(slot)) m.together.clear();
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
+        e.value.tally.end(slot);
+        gap.end(slot);
+        if (m.mdl.head_part.upper != null) e.value.scored.end(gpa, slot, e.value.tally.step.ran);
         e.value.deinit();
         gpa.destroy(e.value);
     }
@@ -115,6 +137,10 @@ const Ahead = struct {
     n: usize = 0,
     width: usize = 0,
     picked: A = .{ .ctx = null },
+    /// The token and place the GPU drafted from, where it went ahead of the host.
+    free: dspark.Free = .{},
+    /// `free`'s drafts wait for their round.
+    sent: bool = false,
 
     fn place(a: *const Ahead, slot: u32, pos: usize, first: u32, width: usize) ?usize {
         if (width != a.width) return null;
@@ -124,9 +150,157 @@ const Ahead = struct {
 
     pub fn clear(a: *Ahead) void {
         dsv41.hold(&a.picked, .{ .ctx = null });
+        a.free.clear();
+        if (a.sent) gap.counts().drafts.thrown += 1;
+        a.sent = false;
         a.n = 0;
     }
+
+    /// The round took the drafts, and has read them.
+    fn took(a: *Ahead) !void {
+        if (!a.sent) return;
+        const c = &gap.counts().drafts;
+        c.taken += 1;
+        a.sent = false;
+        c.wrong += @intFromBool(!try a.free.is(a.lanes[0].first, a.lanes[0].pos));
+    }
 };
+
+/// The first layers of a plain step submitted before it (`start`), for the request at `pos` whose next token is `id`. Whatever else
+/// runs next lets them go.
+const First = struct {
+    slot: u32 = 0,
+    pos: usize = 0,
+    id: u32 = 0,
+    there: bool = false,
+    begun: dsv41.Begun = .{},
+
+    pub fn match(o: *const First, slot: u32, pos: usize, id: u32) ?*const dsv41.Begun {
+        return if (o.there and o.slot == slot and o.pos == pos and o.id == id) &o.begun else null;
+    }
+
+    pub fn clear(o: *First) void {
+        o.begun.clear();
+        o.there = false;
+    }
+};
+
+test "dsv41_tp start: an early layer 0 serves only the request, position and token it was submitted for" {
+    const o: First = .{ .slot = 1, .pos = 5, .id = 7, .there = true };
+    try testing.expect(o.match(1, 5, 7) == &o.begun);
+    for ([_][3]u32{ .{ 2, 5, 7 }, .{ 1, 6, 7 }, .{ 1, 5, 8 } }) |k| try testing.expect(o.match(k[0], k[1], k[2]) == null);
+    const none: First = .{ .slot = 1, .pos = 5, .id = 7 };
+    try testing.expect(none.match(1, 5, 7) == null);
+}
+
+/// `First` for a group's plain step: the same requests in the same order, each at its place and with its token.
+const Together = struct {
+    slots: [batch.max_states]u32 = undefined,
+    pos: [batch.max_states]usize = undefined,
+    ids: [batch.max_states]u32 = undefined,
+    n: usize = 0,
+    there: bool = false,
+    begun: batch.Begun = .{},
+    /// So many steps begin nothing: what was begun has been thrown away `lost` times in a row, as a prompt read between the steps or
+    /// draft rounds of others beside them do. Once, as when a request joins, costs no step. Both ranks run the same steps, so they
+    /// count alike.
+    rest: u32 = 0,
+    lost: u3 = 0,
+    /// Taken in a row. Eight show that nothing comes between the steps now.
+    row: u8 = 0,
+
+    pub fn match(o: *const Together, slots: []const u32, pos: []const usize, ids: []const u32) ?*const batch.Begun {
+        const n = slots.len;
+        if (!o.there or n != o.n or !std.mem.eql(u32, slots, o.slots[0..n]) or !std.mem.eql(usize, pos, o.pos[0..n]) or !std.mem.eql(u32, ids, o.ids[0..n])) return null;
+        return &o.begun;
+    }
+
+    fn holds(o: *const Together, slot: u32) bool {
+        return o.there and std.mem.indexOfScalar(u32, o.slots[0..o.n], slot) != null;
+    }
+
+    /// Whether this step begins the next one.
+    fn begins(o: *Together) bool {
+        if (o.rest == 0) return true;
+        o.rest -= 1;
+        return false;
+    }
+
+    /// A step took the layers.
+    fn took(o: *Together) void {
+        o.there = false;
+        o.row +|= 1;
+        if (o.row >= 8) o.lost = 0;
+        o.rest = 0;
+        o.begun.clear();
+    }
+
+    pub fn clear(o: *Together) void {
+        if (o.there) {
+            o.row = 0;
+            o.lost = @min(o.lost + 1, 4);
+            o.rest = (@as(u32, 1) << o.lost) - 2;
+        }
+        o.there = false;
+        o.begun.clear();
+    }
+};
+
+test "dsv41_tp together: early layers serve only the same requests, places, tokens and order" {
+    var o: Together = .{ .n = 2, .there = true };
+    o.slots[0..2].* = .{ 1, 2 };
+    o.pos[0..2].* = .{ 5, 9 };
+    o.ids[0..2].* = .{ 7, 8 };
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 9 }, &.{ 7, 8 }) == &o.begun);
+    try testing.expect(o.match(&.{ 2, 1 }, &.{ 9, 5 }, &.{ 8, 7 }) == null);
+    try testing.expect(o.match(&.{ 1, 3 }, &.{ 5, 9 }, &.{ 7, 8 }) == null);
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 10 }, &.{ 7, 8 }) == null);
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 9 }, &.{ 7, 9 }) == null);
+    try testing.expect(o.match(&.{1}, &.{5}, &.{7}) == null);
+    try testing.expect(o.match(&.{ 1, 2, 3 }, &.{ 5, 9, 1 }, &.{ 7, 8, 1 }) == null);
+    try testing.expect(o.holds(2) and !o.holds(3));
+}
+
+test "dsv41_tp together: what is always thrown away is begun ever more seldom, and each time again once it is taken" {
+    var o: Together = .{};
+    var begun: [64]bool = undefined;
+    for (&begun) |*b| {
+        b.* = o.begins();
+        o.there = b.*;
+        o.clear();
+    }
+    var n: usize = 0;
+    for (begun) |b| n += @intFromBool(b);
+    try testing.expectEqualSlices(bool, &.{ true, true, false, false, true, false, false }, begun[0..7]);
+    try testing.expectEqual(7, n);
+    while (!o.begins()) {}
+    for (0..8) |_| {
+        o.there = true;
+        o.took();
+    }
+    try testing.expect(o.begins() and o.lost == 0);
+}
+
+test "dsv41_tp together: layers that every draft round throws away are begun more seldom, also when the steps between took some" {
+    // `plainTogether`'s and `openRounds`' use of `Together`: 60 times some plain steps, then a draft round.
+    for ([_]usize{ 1, 2, 3 }) |plain| {
+        var o: Together = .{};
+        var thrown: usize = 0;
+        for (0..60) |_| {
+            for (0..plain) |_| {
+                const fits = o.there;
+                if (!fits) o.clear();
+                const begins = fits or o.begins();
+                if (fits) o.took();
+                o.there = begins;
+            }
+            thrown += @intFromBool(o.there);
+            o.clear();
+        }
+        errdefer std.debug.print("together: {d} plain steps between two draft rounds, thrown {d} of 60\n", .{ plain, thrown });
+        try testing.expect(thrown <= 15);
+    }
+}
 
 /// The host's collectives for this load: the copied model's sum and gather hooks reach them here.
 var dist: abi.DistOps = undefined;
@@ -158,21 +332,110 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     expert_vote.Setting.logUnusable();
-    const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
+    const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
         break :blk null;
     };
     if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
-    return loadModel(ctx, s, d.rank) catch |e| {
+    const m = loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
             error.OutOfMemory => Verdict.refuse(.failed, "dsv41_tp: out of memory"),
             else => Verdict.named(.failed, @errorName(e)),
         };
+        // The other rank asks behind its own load, and would wait for an answer.
+        var unread: Verdict = .ok;
+        _ = agreeOnFloors(.lost, &unread) catch {};
         return null;
     };
+    shareFloors(m, out) catch |e| {
+        std.log.err("dsv41_tp: the ranks' check behind the load failed: {t}", .{e});
+        out.* = Verdict.named(.failed, @errorName(e));
+    };
+    if (out.isOk()) {
+        if (m.mdl.dspark != null) if (!early_work.hooked) std.log.warn("dsv41_tp: built for a server without plain_rounds: no plain step begins early, whatever server loads it", .{});
+        return m;
+    }
+    std.log.warn("dsv41_tp: the load is refused: {s}", .{out.why.slice()});
+    unload(m);
+    return null;
+}
+
+/// What a rank says behind its load: how far its half of the head serves one user's token, or that the load failed. Known only then: the head's second
+/// copy depends on the memory that the weights left.
+const Floors = enum(i32) {
+    lost,
+    no_room,
+    unserved,
+    /// It has the copy, but cannot share its floor (`HeadPart.shares`).
+    no_kernels,
+    shared,
+
+    fn of(m: *const dsv41.Dsv41Model) Floors {
+        const part = &m.head_part;
+        if (part.upper != null) return if (head4.canShare() and m.dec.made.pair) .shared else .no_kernels;
+        return if (part.without == .no_room) .no_room else .unserved;
+    }
+
+    /// What both ranks can do where the lesser one can do this.
+    fn both(f: Floors) enum { neither, copy, shared } {
+        return switch (f) {
+            .lost, .no_room, .unserved => .neither,
+            .no_kernels => .copy,
+            .shared => .shared,
+        };
+    }
+
+    fn why(f: Floors) []const u8 {
+        return switch (f) {
+            .lost => "its load failed",
+            .no_room => "has no room for the head's second copy in 4 bits, so neither Mac uses one: every token comes from the whole head",
+            .unserved => "cannot make the head's second copy in 4 bits or its kernels, so neither Mac uses one: every token comes from the whole head",
+            .no_kernels => "cannot tell the other what its half of the head reaches, its server's MLX has no kernels for it or Metal did not make them: neither Mac does",
+            .shared => "",
+        };
+    }
+};
+
+/// Both ranks' `Floors`, and a refusal where a load failed. A floor is a gather more in a step, so both ranks have to share or neither: the lesser of the
+/// two words holds for both, and where they differ in what they allow, the log of each says which rank it was and why. `rank`: that one.
+fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize = null } {
+    var row: [check_words]i32 = @splat(0);
+    row[0] = check_magic;
+    row[check_words - 1] = @backingInt(mine);
+    var all: [2 * check_words]i32 = undefined;
+    try gatherWords(&row, &all);
+    var said: [2]Floors = undefined;
+    for (&said, [_][]const i32{ all[0..check_words], all[check_words..] }) |*o, peer|
+        o.* = if (peer[0] == check_magic) std.enums.fromInt(Floors, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck else .lost;
+    if (said[0] == .lost or said[1] == .lost) {
+        out.* = Verdict.refuse(.failed, "dsv41_tp: the load failed on one of the Macs (its log says why)");
+        return .{ .to = .lost };
+    }
+    const less: usize = @intFromBool(@backingInt(said[1]) < @backingInt(said[0]));
+    if (said[0].both() == said[1].both()) return .{ .to = said[less] };
+    std.log.warn("dsv41_tp: one user's token: rank {d} {s}", .{ less, said[less].why() });
+    return .{ .to = said[less], .rank = less };
+}
+
+/// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
+fn shareFloors(m: *Model, out: *Verdict) !void {
+    return shareAs(m, .of(m.mdl), out);
+}
+
+fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
+    const part = &m.mdl.head_part;
+    const agreed = try agreeOnFloors(mine, out);
+    part.shares = agreed.to == .shared;
+    if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
+    // The load made the texts of what this rank can by itself.
+    if (out.isOk() and agreed.to.both() != mine.both()) try dsv41.warmPick(m.mdl, part.shares);
+    if (!out.isOk() or part.upper == null or agreed.rank != null) return;
+    const what = "dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: ";
+    // Off costs speed, so it is not among the lines that a load always has.
+    if (part.shares) kit.log.info(what ++ "on\n", .{}) else std.log.warn(what ++ "off, the servers' MLX has no kernels for it or Metal did not make them", .{});
 }
 
 /// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
@@ -233,9 +496,14 @@ fn kernelWords() [2]i32 {
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
-fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
+fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @intCast(rank), @backingInt(mine) };
+    early_work.begin();
+    narrow.begin();
+    gap.set(gap.shipped);
+    group_index.set(true);
+    const early = [4]u8{ @intFromBool(early_work.on()), @intFromBool(early_work.together()), 0, 0 };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(early), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -253,6 +521,10 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
+            return null;
+        }
+        if (peer[6] != row[6]) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs' builds of this plugin come from different kits: build both with the kit of the server that loads them");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -294,12 +566,16 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
+    kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on; one that waits for about 2.7 s gives up and both servers end, but for the first 2,000 waits, the layers in front of a table the host waits for, and steps of several rows" else "off, this server's MLX has none"});
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
+    m.letGo();
+    gap.end(null);
+    engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
     while (it.next()) |st| {
         st.*.deinit();
@@ -323,8 +599,13 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const ablates = ablationServed(m, f);
     if (!ablates.isOk()) return ablates;
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
+    if (early_work.on() and m.mdl.dspark != null and early_work.unasked.step(f, dist.rank))
+        std.log.warn("dsv41_tp: {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early", .{early_work.Unasked.enough});
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
+    // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
+    // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
+    m.letGo();
     const fresh = f.mode != .batched_rows and positions[0] == 0;
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -436,6 +717,32 @@ pub const native_drafter: abi.NativeDrafter = .{
     .step_group = &draftStepGroup,
 };
 
+/// `native_drafter`, and with a kit that has the field, that a round without drafts is this model's plain step.
+const drafter_table: abi.NativeDrafter = blk: {
+    var t = native_drafter;
+    if (early_work.hooked) t.plain_rounds = &plainRounds;
+    if (early_work.samples) t.plain_sampled = &plainSampled;
+    if (early_work.groups) t.plain_group = &plainGroup;
+    break :blk t;
+};
+
+fn plainRounds(_: *anyopaque) callconv(.c) bool {
+    early_work.unasked.asked = true;
+    return early_work.on();
+}
+
+fn plainSampled(_: *anyopaque) callconv(.c) bool {
+    return early_work.sampled();
+}
+
+/// The most requests whose plain steps come as one round. The server prices them for each number of requests by four plain steps, which costs more
+/// than it saves where many come and go and drafts pay.
+const most_together = 4;
+
+fn plainGroup(_: *anyopaque) callconv(.c) u32 {
+    return if (early_work.together()) most_together else 0;
+}
+
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
     const m: *Model = @ptrCast(@alignCast(mp));
     return @intCast(m.mdl.batch.group_slots);
@@ -515,8 +822,12 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             count += 1;
         }
     }
-    if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
+    if (early > 0) {
+        try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
+        try m.ahead.took();
+    }
     m.ahead.clear();
+    m.letGo();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -530,13 +841,14 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     // Long copies can push even a three-token stage past the limit.
     // Split verifies retain the full width requested by the sampling host, up to what one pass holds.
-    const most = if (greedy_mask != null) limit else batch.max_rows;
-    if (rows > most) {
+    const most = if (greedy_mask != null) limit else batch.split_rows;
+    const sure = if (greedy_mask != null) @min(round.sure_rows, most) else most;
+    if (rows > sure) {
         var offers: [round.max_slots]round.Offer = undefined;
         for (rounds, offers[0..fs.len]) |*r, *o| {
             o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
         }
-        round.fit(offers[0..fs.len], most);
+        round.fit(offers[0..fs.len], most, sure);
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
@@ -558,21 +870,118 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
 fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
     m.ahead.clear();
+    m.letGo();
     for (rounds) |*r| m.drop(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
 
-/// A greedy request's round, whole (`NativeDrafter.step`). Every rank runs it and ends on the same tokens: the drafts, how
+/// A greedy request's round, or a sampled one's plain step, whole (`NativeDrafter.step`). Every rank runs it and ends on the same tokens: the drafts, how
 /// many are verified and the trunk's picks all come from gathered words and the host's own.
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     const served = roundServed(m, f);
     if (!served.isOk()) return served;
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
+    if (early_work.on() and f.accept_cap == 0 and f.draft_ids.len == 0) {
+        m.open[0] = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
+        plainRound(m, f, out) catch |e| return roundLost(m, m.open[0..1], e);
+        return .ok;
+    }
+    if (early_work.samplerOf(f) != null) return Verdict.refuse(.unsupported, "dsv41_tp: only a plain step calls a sampler");
     const one: *[1]abi.ForwardOut = @ptrCast(out);
     stepRounds(m, &.{f.*}, one) catch |e| return roundLost(m, m.open[0..1], e);
     return .ok;
+}
+
+/// A plain step as a round without drafts: the forward `extendLast` runs, its pick on both ranks, one wait. The first
+/// layers of the step after it go out behind the head, from the pick on the GPU.
+fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const slot = f.slots.slice()[0];
+    const id = f.tokens.slice()[0];
+    const st = m.at(slot, f.positions.slice()[0]).?;
+    m.ahead.clear();
+    m.together.clear();
+    // Both ranks' word on the late rows this step's layers read.
+    var told: [late_rows.most]A = @splat(.{ .ctx = null });
+    defer for (&told) |*x| dsv41.hold(x, .{ .ctx = null });
+    const layers = dsv41.aheadLayers(m.mdl);
+    const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
+    var twin: A = .{ .ctx = null };
+    defer dsv41.hold(&twin, .{ .ctx = null });
+    const sampler = early_work.samplerOf(f);
+    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers + @intFromBool(m.mdl.head_part.shares and sampler == null));
+    var before: ?dsv41.Before = null;
+    defer if (before) |*b| b.deinit(gpa);
+    const pick = blk: {
+        defer m.first.clear();
+        const begun = m.first.match(slot, st.n, id);
+        if (begun) |b| if (b.late != null) {
+            before = try .of(gpa, st);
+        };
+        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx }, .twin = if (reads) &twin else null, .sampler = sampler });
+        st.tally.step.ran += 1;
+        st.tally.step.taken += @intFromBool(begun != null);
+        if (begun) |b| if (b.late) |l| for (&told, &l.rows) |*x, *r| dsv41.hold(x, r.told);
+        break :blk pick;
+    };
+    defer _ = mlx.mlx_array_free(pick);
+    const begins = dsv41.canBegin(m.mdl, st);
+    if (begins) {
+        const late = if (reads) blk: {
+            const own = twin;
+            twin = .{ .ctx = null };
+            var shapes: [late_rows.most]late_rows.Shape = undefined;
+            break :blk try late_rows.Late.open(gpa, dsv41.lateShapes(m.mdl, 1, &shapes), dsv41.lateSource(m.mdl, st), own);
+        } else null;
+        m.first.begun.late = late;
+        if (late) |l| if (early_work.eager_link) l.settle(&.{try picked(pick)});
+        // An error here ends the round though its token is known: the other rank may have begun already, and its link calls would meet this rank's next ones.
+        try dsv41.beginStep(m.mdl, gpa, st, pick, layers, &m.first.begun);
+        st.tally.step.begun += 1;
+        st.tally.layers += @intCast(layers);
+        if (early_work.host_waits) try dsv41.evalAll(&.{m.first.begun.x});
+    }
+    var next = try picked(pick);
+    // The GPU and both links wait for this row. Mostly MLX's thread has begun its read by now.
+    if (m.first.begun.late) |l| l.settle(&.{next});
+    const said = try late_rows.Late.said(&told);
+    const again = !std.meta.eql(said, @splat(.there));
+    if (again) next = try stepAgain(m, st, id, f, &before.?, said);
+    if (begins and !again) {
+        m.first = .{ .slot = slot, .pos = st.n, .id = next, .there = true, .begun = m.first.begun };
+        if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) m.first.clear();
+    }
+    out.round = .{ .n = 1, .accepted = 0, .next_token = next, .rows = 1, .position = st.n };
+    out.round.tokens[0] = id;
+}
+
+/// The plain step that just ran, once more: a rank had no late row for it. Both ranks come here, by the same word. The layers begun
+/// behind it stand on a wrong token and go. The host waits for this run's rows, however long the drive takes, and nothing is begun
+/// behind it, so a drive that stays slow costs time only. A read that fails here too ends the round as in any other step.
+fn stepAgain(m: *Model, st: *dsv41.State, id: u32, f: *const abi.Forward, before: *const dsv41.Before, said: [2]late_rows.Status) !u32 {
+    m.first.clear();
+    before.back(st);
+    const t0 = clock.now();
+    const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = null, .mask = .{ .ctx = f.suppress_mask.ctx }, .sampler = early_work.samplerOf(f) });
+    defer _ = mlx.mlx_array_free(pick);
+    const next = try picked(pick);
+    st.tally.again += 1;
+    std.log.warn("dsv41_tp: Engram rows for a plain step, rank 0: {s}, rank 1: {s}; the step ran again with reads the host waits for, in {d} ms", .{ rowsWord(said[0]), rowsWord(said[1]), @divTrunc(clock.now() - t0, std.time.ns_per_ms) });
+    return next;
+}
+
+fn rowsWord(s: late_rows.Status) []const u8 {
+    return switch (s) {
+        .there => "there",
+        .slow => std.fmt.comptimePrint("not there after {d} ms", .{late_rows.Late.most_ns / std.time.ns_per_ms}),
+        else => "not read",
+    };
+}
+
+fn picked(pick: A) !u32 {
+    try dsv41.evalAll(&.{pick});
+    return @intCast((mlx.mlx_array_data_int32(pick) orelse return error.NoData)[0]);
 }
 
 fn lawOf(f: *const abi.Forward) sampled.Law {
@@ -603,8 +1012,143 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    if (plainOnly(fs[0..n])) {
+        for (fs[0..n], m.open[0..n]) |*f, *r| r.* = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
+        plainTogether(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
+        return .ok;
+    }
     stepRounds(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
     return .ok;
+}
+
+/// Whether the round asks for no draft of anyone: the host's plain group (`NativeDrafter.plain_group`), or greedy drafters at the end of
+/// their budgets, whose picks are the same. Drafters that sample without the host's sampler draw by their own law, in a round.
+fn plainOnly(fs: []const abi.Forward) bool {
+    if (fs.len < 2 or fs.len > batch.max_states or !early_work.together()) return false;
+    const drawn = early_work.samplerOf(&fs[0]) != null;
+    for (fs) |*f| if (f.accept_cap != 0 or f.draft_ids.len != 0 or (!drawn and f.draft_temperature > 0)) return false;
+    return true;
+}
+
+/// `plainRound` for several requests: the step `runBatch` runs, its picks on both ranks, one wait. The first layers of the step after
+/// it go out behind the head for the requests that go on.
+fn plainTogether(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    const n = fs.len;
+    // What the stages drafted ahead for others stays, as beside a batched forward.
+    m.first.clear();
+    var states: [batch.max_states]*dsv41.State = undefined;
+    var slots: [batch.max_states]u32 = undefined;
+    var pos: [batch.max_states]usize = undefined;
+    var ids: [batch.max_states]u32 = undefined;
+    // The rows of the requests that go on.
+    var on: [batch.max_states]u32 = undefined;
+    var staying: [batch.max_states]*dsv41.State = undefined;
+    var k: usize = 0;
+    const o = &m.together;
+    var begins = true;
+    for (fs, 0..) |*f, i| {
+        slots[i] = f.slots.slice()[0];
+        ids[i] = f.tokens.slice()[0];
+        states[i] = m.at(slots[i], f.positions.slice()[0]).?;
+        pos[i] = states[i].n;
+        if (early_work.endsHere(f)) continue;
+        begins = begins and dsv41.canBegin(m.mdl, states[i]);
+        on[k] = @intCast(i);
+        staying[k] = states[i];
+        k += 1;
+    }
+    const begun = o.match(slots[0..n], pos[0..n], ids[0..n]);
+    if (begun == null) o.clear();
+    // One request goes on alone, in steps of its own.
+    begins = begins and k > 1 and (begun != null or o.begins());
+    var told: [late_rows.most]A = @splat(.{ .ctx = null });
+    defer for (&told) |*x| dsv41.hold(x, .{ .ctx = null });
+    const layers = dsv41.aheadLayers(m.mdl);
+    const reads = begins and m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
+    var next: A = .{ .ctx = null };
+    defer dsv41.hold(&next, .{ .ctx = null });
+    var twin: A = .{ .ctx = null };
+    defer dsv41.hold(&twin, .{ .ctx = null });
+    var before: [batch.max_states]dsv41.Before = undefined;
+    var kept: usize = 0;
+    defer for (before[0..kept]) |*b| b.deinit(gpa);
+    var plain: batch.Plain = .{ .mask = .{ .ctx = fs[0].suppress_mask.ctx }, .sampler = early_work.samplerOf(&fs[0]) };
+    const picks = blk: {
+        defer if (begun != null) o.took();
+        const late = if (begun) |b| b.late else null;
+        if (late != null) for (states[0..n]) |st| {
+            before[kept] = try .of(gpa, st);
+            kept += 1;
+        };
+        plain.begun = begun;
+        if (begins) {
+            plain.on = on[0..k];
+            plain.next = &next;
+            if (reads) plain.twin = &twin;
+        }
+        const picks = try batch.stepPicks(m.mdl, gpa, states[0..n], ids[0..n], &plain);
+        for (states[0..n]) |st| {
+            st.tally.group.ran += 1;
+            st.tally.group.taken += @intFromBool(begun != null);
+        }
+        if (late) |l| for (&told, &l.rows) |*x, *r| dsv41.hold(x, r.told);
+        break :blk picks;
+    };
+    defer _ = mlx.mlx_array_free(picks);
+    if (begins) {
+        errdefer o.begun.clear();
+        if (reads) {
+            const own = twin;
+            twin = .{ .ctx = null };
+            var shapes: [late_rows.most]late_rows.Shape = undefined;
+            o.begun.late = try .open(gpa, dsv41.lateShapes(m.mdl, k, &shapes), dsv41.lateSourceOf(m.mdl, staying[0..k]), own);
+        }
+        if (o.begun.late) |l| if (early_work.eager_link) {
+            var first: [batch.max_states]u32 = undefined;
+            try pickedAll(next, first[0..k]);
+            l.settle(first[0..k]);
+        };
+        try batch.begin(m.mdl, gpa, staying[0..k], next, layers, &o.begun);
+        for (staying[0..k]) |st| st.tally.group.begun += 1;
+        if (early_work.host_waits) try dsv41.evalAll(&.{o.begun.x});
+    }
+    var got: [batch.max_states]u32 = undefined;
+    try pickedAll(picks, got[0..n]);
+    for (on[0..k], 0..) |i, j| {
+        o.slots[j] = slots[i];
+        o.pos[j] = states[i].n;
+        o.ids[j] = got[i];
+    }
+    // The GPU and both links wait for these rows.
+    if (o.begun.late) |l| l.settle(o.ids[0..k]);
+    const said = try late_rows.Late.said(&told);
+    if (!std.meta.eql(said, @splat(.there))) {
+        // As in `stepAgain`: the layers begun stand on wrong tokens.
+        o.begun.clear();
+        for (before[0..n], states[0..n]) |*b, st| b.back(st);
+        const again = try batch.stepPicks(m.mdl, gpa, states[0..n], ids[0..n], &.{ .mask = plain.mask, .sampler = plain.sampler });
+        defer _ = mlx.mlx_array_free(again);
+        try pickedAll(again, got[0..n]);
+        for (states[0..n]) |st| st.tally.again += 1;
+        std.log.warn("dsv41_tp: Engram rows for a plain step of {d} requests, rank 0: {s}, rank 1: {s}; the step ran again with reads the host waits for", .{ n, rowsWord(said[0]), rowsWord(said[1]) });
+    } else if (begins) {
+        o.n = k;
+        o.there = true;
+        // The host sends no step of a request that stopped, so the next group is another.
+        for (on[0..k], o.ids[0..k]) |i, id| if (std.mem.indexOfScalar(u32, fs[i].stop_ids.slice(), id) != null) {
+            o.took();
+            break;
+        };
+    }
+    for (outs, states[0..n], ids[0..n], got[0..n]) |*out, st, id, next_id| {
+        out.round = .{ .n = 1, .accepted = 0, .next_token = next_id, .rows = 1, .position = st.n };
+        out.round.tokens[0] = id;
+    }
+}
+
+fn pickedAll(picks: A, out: []u32) !void {
+    try dsv41.evalAll(&.{picks});
+    for (out, (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..out.len]) |*o, id| o.* = @intCast(id);
 }
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
@@ -616,6 +1160,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
+    const sent = try draftFreed(m, rounds, ids[0]);
     try dsv41.evalAll(ids);
     var accepted: [round.max_slots]u32 = undefined;
     var words: [batch.max_rows]i32 = undefined;
@@ -625,6 +1170,10 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         @memcpy(words[rows..][0..n], (mlx.mlx_array_data_int32(id) orelse return error.NoData)[0..n]);
         rows += n;
     }
+    // The first row whose draw the GPU left to the host. The GPU's count ended there at the latest.
+    const open = for (words[0..rows], 0..) |w, i| {
+        if (w < 0) break i;
+    } else rows;
     if (m.mdl.batch.draws.sampled) try m.mdl.batch.draws.settle(gpa, m.mdl, words[0..rows]);
     var at: usize = 0;
     for (rounds, outs, accepted[0..fs.len]) |*r, *out, *keep| {
@@ -638,13 +1187,48 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     // The ABI returns only committed tokens. The solo test also needs the first refused proposal.
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
-    try draftAhead(m, fs, rounds, outs);
+    if (sent and open > accepted[0]) takeFreed(m, &fs[0], &rounds[0], &outs[0]) else {
+        m.ahead.clear();
+        try draftAhead(m, fs, rounds, outs);
+    }
+}
+
+/// The drafts of a lone request's next round go out behind its trunk, whose picks are `best`: both ranks work the accept count out on
+/// the GPU, and no host reads anything in between. Whether they went.
+fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
+    const r = &rounds[0];
+    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
+    if (rounds.len != 1 or !r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+    gap.counts().drafts.could += 1;
+    if (!gap.on().freed) return false;
+    const a = &m.ahead;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], r.st.verify.?.n0);
+    const width = draftWidth(m, 1);
+    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width);
+    dsv41.hold(&a.free.id, free.id);
+    dsv41.hold(&a.free.pos, free.pos);
+    a.width = width;
+    a.lanes[0] = .{ .slot = r.slot, .pos = 0, .first = 0 };
+    a.sent = true;
+    gap.counts().drafts.begun += 1;
+    return true;
+}
+
+/// The GPU's token and place are the round's. Where that token ends the request, its drafts go.
+fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.ForwardOut) void {
+    const next = out.round.next_token;
+    if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
+    m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
+    m.ahead.n = 1;
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
-/// solo request the host copied for: it mostly copies again.
+/// solo request the host copied for: it mostly copies again. So is a solo request whose drafter believed in none of its
+/// drafts: a plain step comes next.
 fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) !void {
-    if (rounds.len == 1 and !rounds[0].drafted) return;
+    if (rounds.len == 1 and (!rounds[0].drafted or rounds[0].block.n == 0)) return;
     const a = &m.ahead;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
@@ -778,6 +1362,8 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
+        // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
+        try dspark.catchUp(mdl, gpa, &.{st});
         try st.prefix.finish(m, m.s, st);
     } else if (pending.len != 0) st.prefix.deinit();
     const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
@@ -866,6 +1452,14 @@ const testing = std.testing;
 const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
+const lone_test = @import("src/lone_test.zig");
+const rows_test = @import("src/rows_test.zig");
+const gap_test = @import("src/gap_test.zig");
+const head4_test = @import("src/head4_test.zig");
+const ahead_test = @import("src/ahead_test.zig");
+const together_test = @import("src/together_test.zig");
+const group_test = @import("src/group_test.zig");
+const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -907,6 +1501,15 @@ test "dsv41_tp: a pack splits across exactly two ranks and never by layers" {
     // An output projection whose input is one quant group has no half.
     @constCast(config.of(&p)).dsv4_o_lora_rank = 32;
     try testing.expect(!d.supportsTensor(&p, 2));
+}
+
+test "dsv41_tp: the library, the package and plugin.json name one version" {
+    // The ranks of a pair compare the library's.
+    const Said = struct { version: []const u8 };
+    const said = try std.json.parseFromSlice(Said, std.testing.allocator, @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    try std.testing.expectEqualStrings(said.value.version, version);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("build.zig.zon"), "    .version = \"" ++ version ++ "\",") != null);
 }
 
 test "dsv41_tp: the host takes this plugin's manifest" {
@@ -971,7 +1574,7 @@ fn fakeGatherAt(comptime back: usize, comptime skew: i32) *const fn (?*anyopaque
             var other = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(other);
             const n: usize = mlx.mlx_array_size(a);
-            var add: [8]i32 = @splat(0);
+            var add: [check_words]i32 = @splat(0);
             add[n - 1 - back] = skew;
             const bump = mlx.mlx_array_new_data(&add, &[_]c_int{ 1, @intCast(n) }, 2, .int32);
             defer _ = mlx.mlx_array_free(bump);
@@ -1022,31 +1625,131 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 }
 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
+    defer early_work.set(false);
+    defer narrow.set(false);
+    defer group_index.set(false);
+    defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expect(out.isOk());
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
-    try testing.expectEqual(1, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
     // Both are ready, and only the other loads the drafter.
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 3, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
+    // The other's kit has the plain steps of one request, then those of several too.
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 7, 1);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different kits") != null);
+    // The host's control messages have eight words, and a rank that failed early answers with one of them.
+    try testing.expectEqual(8, check_words);
+    // The plain step's part is on where the server asks for it.
+    try testing.expectEqual(early_work.hooked, plainRounds(&out));
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 7, 1 << 8);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different kits") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
-    try testing.expectEqual(0, try agreeToLoad(1, .no_nax, false, &out));
+    try testing.expectEqual(0, try agreeToLoad(.no_nax, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
+}
+
+test "dsv41_tp rows: stream, router and picks of 2 to 6 rows in one launch, on the words of each row's own" {
+    try rows_test.router(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: the query's product on the words of each row's own" {
+    try rows_test.query(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: the output product on vectors has the lone row's words and stays as near to float64 as MLX's" {
+    try rows_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
+    try rows_test.users(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: one user's verify of 2 to 8 rows, and a fault in each launch shows where it serves" {
+    try rows_test.verifies(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
+test "dsv41_tp rows: plain steps of 2 to 9 users, with requests that join, end and step alone" {
+    try rows_test.steps(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: draft rounds of 2 to 4 users keep each request's bytes in any company" {
+    try rows_test.rounds(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
+test "dsv41_tp rows, gaps: drafts begun before the host reads leave tokens and state, behind any prompt and whatever comes between" {
+    try gap_test.contexts(Driven, fixture.v41DsparkFiles, false);
+}
+
+test "dsv41_tp rows, gaps: the same on the release kernels" {
+    try gap_test.contexts(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
+test "dsv41_tp rows, gaps: both ranks of a pair with Engram tables run the same rounds and link calls" {
+    try gap_test.ranks(Driven, fixture.v41EngramDsparkFiles, false);
+}
+
+test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the same rounds and link calls" {
+    try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
+test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = undefined };
+    const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, to: Floors = .lost, rank: ?usize = null };
+    for ([_]Said{
+        .{ .mine = .shared, .gather = fakeGather(0), .to = .shared },
+        .{ .mine = .no_kernels, .gather = fakeGather(0), .to = .no_kernels },
+        .{ .mine = .no_room, .gather = fakeGather(0), .to = .no_room },
+        // The other one is the lesser, then this one.
+        .{ .mine = .shared, .gather = fakeGather(-1), .to = .no_kernels, .rank = 1 },
+        .{ .mine = .no_kernels, .gather = fakeGather(1), .to = .no_kernels, .rank = 0 },
+        .{ .mine = .shared, .gather = fakeGather(-3), .to = .no_room, .rank = 1 },
+        .{ .mine = .no_room, .gather = fakeGather(3), .to = .no_room, .rank = 0 },
+        .{ .mine = .no_kernels, .gather = fakeGather(-1), .to = .unserved, .rank = 1 },
+        .{ .mine = .unserved, .gather = fakeGather(2), .to = .unserved, .rank = 0 },
+        // Neither has a copy, for reasons of their own: nothing changes on either.
+        .{ .mine = .no_room, .gather = fakeGather(1), .to = .no_room },
+        .{ .mine = .shared, .gather = fakeGather(-4) },
+        .{ .mine = .lost, .gather = fakeGather(4) },
+        // A control message of the host in place of the other rank's words.
+        .{ .mine = .shared, .gather = fakeGatherAt(check_words - 1, 1) },
+    }) |x| {
+        dist.all_gather = x.gather;
+        var out: Verdict = .ok;
+        const got = try agreeOnFloors(x.mine, &out);
+        try testing.expectEqual(x.to, got.to);
+        try testing.expectEqual(x.rank, got.rank);
+        try testing.expectEqual(x.to != .lost, out.isOk());
+        if (x.to == .lost) try testing.expect(std.mem.indexOf(u8, out.why.slice(), "failed on one of the Macs") != null);
+    }
+    dist.all_gather = fakeGather(9);
+    var out: Verdict = .ok;
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, &out));
+}
+
+test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
+    if (comptime inside.known) try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 /// A gather whose other rank sends this one's row with the kernel words at `ctx`.
@@ -1062,6 +1765,10 @@ fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) V
 }
 
 test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
+    defer early_work.set(false);
+    defer narrow.set(false);
+    defer group_index.set(false);
+    defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
     cases[1].other.os = .{ 27, 3 };
@@ -1078,10 +1785,37 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
         device.device_override = mine;
         dist = .{ .ctx = &theirs, .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = &gatherKernels };
         var out: Verdict = .ok;
-        try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
         try testing.expectEqual(c.why.len == 0, out.isOk());
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), c.why) != null);
     }
+}
+
+test "dsv41_tp start: the server's own steps of one row count as not asked for, prompts and steps of more do not, and its question ends the count" {
+    if (!early_work.hooked or !mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: batch_test.Rig(Driven) = undefined;
+    try rig.open(fixture.v41DsparkFiles, 0, true);
+    defer rig.close();
+    defer early_work.unasked = .{};
+    defer early_work.set(false);
+    early_work.set(true);
+    early_work.unasked = .{};
+    const own = &early_work.unasked;
+    for ([_]u32{ 1, 2 }) |slot| _ = try rig.call(.prefill, &.{slot}, &.{0}, &.{ 5, 6, 7 });
+    try testing.expectEqual(0, own.steps);
+    _ = try rig.call(.decode, &.{1}, &.{3}, &.{8});
+    _ = try rig.call(.batched_rows, &.{1}, &.{4}, &.{9});
+    try testing.expectEqual(2, own.steps);
+    _ = try rig.call(.batched_rows, &.{ 1, 2 }, &.{ 5, 3 }, &.{ 9, 9 });
+    try testing.expectEqual(2, own.steps);
+    // Switched off, nothing is missed.
+    early_work.set(false);
+    _ = try rig.call(.decode, &.{1}, &.{6}, &.{8});
+    try testing.expectEqual(2, own.steps);
+    early_work.set(true);
+    try testing.expect(plainRounds(rig.m));
+    _ = try rig.call(.decode, &.{1}, &.{7}, &.{8});
+    try testing.expectEqual(2, own.steps);
 }
 
 test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {
@@ -1099,17 +1833,24 @@ const Driven = struct {
     pub const config = plugin_file.config;
     pub const table = plugin_file.table;
     pub const drafter = plugin_file.native_drafter;
+    pub const early = early_work;
     pub const load = loadModel;
+    pub const Floors = plugin_file.Floors;
+    pub const share = shareFloors;
+    pub const shareAs = plugin_file.shareAs;
     pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
     pub const together = runBatch;
+    /// A plain step whose failure is the test's own, so it is not logged.
+    pub const plain = plainRound;
 
     pub fn agree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
         _ = try checkRanksAgree(ids, pics, want, false);
     }
-    /// A text step.
+    /// A text step. Like the plugin's own `forward`, it lets an early layer 0 go.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+        m.letGo();
         return run(m, slot, ids, pos, want, false, progress, .{});
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
@@ -1132,6 +1873,7 @@ test "dsv41_tp drafts: the same on the fused decode kernels, in the release's we
 test "dsv41_tp drafts: requests draft after plain batched steps as if their windows had been kept" {
     try draft_test.pauses(Driven, fixture.v41DsparkFiles);
     try draft_test.pauses(Driven, fixture.v41ReleaseDsparkFiles);
+    try draft_test.aloneLater(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, whatever drafts they refuse" {
@@ -1162,6 +1904,129 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     const m = bareModel(&mdl, config.of(&p));
     defer _ = mlx.mlx_stream_free(m.s);
     try draft_test.rewinds(&mdl);
+}
+
+test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    mdl.engrams = &.{};
+    var st = try dsv41.initState(&mdl, gpa);
+    defer st.deinit();
+    const ids: [40]u32 = @splat(3);
+    for ([_]usize{ 5, 40 }) |n| {
+        // As a restored prompt's tail, which reads no table here.
+        st.n = 1;
+        try dsv41.armPrompt(&mdl, &st, ids[0..n], false);
+        try testing.expectEqual(n > dsv41.region_rows, st.armed != null);
+        st.n += n;
+        try testing.expect(dsv41.canBegin(&mdl, &st));
+    }
+}
+
+test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken they leave the step's, for a lone row" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try ahead_test.states(&mdl);
+}
+
+// A pack without a drafter runs no round, so it begins nothing.
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone, for a lone row" {
+    try ahead_test.steps(Driven, fixture.v41DsparkFiles, 4, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone: with Engram tables, for a lone row" {
+    try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token, another request, a stop and a draft round, for a lone row" {
+    try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.each, &.{4});
+}
+
+test "dsv41_tp ahead: a pair runs a step again where late rows are not there in time on either rank or both, for a lone row" {
+    try ahead_test.stuck(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp sampled: a pair's steps with the host's sampler say and leave what forwards and the same draws do, also where a step runs again, for a lone row" {
+    try ahead_test.drawn(Driven, fixture.v41EngramDsparkFiles, 3);
+}
+
+test "dsv41_tp sampled: the same on the release kernels and a head that shares its floors, for a lone row" {
+    if (comptime inside.known) try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
+}
+
+test "dsv41_tp sampled: the same on a link that runs with the GPU and a host held until the begun layers have run, for a lone row" {
+    try ahead_test.drawnHeld(Driven, fixture.v41EngramDsparkFiles);
+    try ahead_test.drawnHeld(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp together: several users' plain steps of a pair say and leave what batched forwards do, greedy and drawn, with layers begun, a join, a leave, a stop and drafts beside them" {
+    try together_test.settled(Driven, fixture.v41EngramDsparkFiles, 3);
+}
+
+test "dsv41_tp together: the same for 2 to 32 users on a link that runs with the GPU, with late rows that do not come, and faults show" {
+    try together_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
+    try together_test.lazy(Driven, fixture.v41DsparkFiles, 4);
+}
+
+test "dsv41_tp together: the same for 2 to 32 users on the release kernels" {
+    try together_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3);
+}
+
+test "dsv41_tp together: a step's trunk and its begun layers both run the launches of few rows, where those serve" {
+    try together_test.forms(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp group index: many users' index work by kind leaves the words and states it leaves user by user" {
+    try group_test.words(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
+    try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp together: the server sends groups only with both settings on" {
+    if (!early_work.groups) return error.SkipZigTest;
+    defer early_work.set(false);
+    defer early_work.setTogether(false);
+    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |both| {
+        early_work.set(on);
+        early_work.setTogether(both);
+        try testing.expectEqual(if (on and both) @as(u32, 4) else 0, drafter_table.plain_group.?(undefined));
+    };
+}
+
+test "dsv41_tp start: the server gets sampled steps served only beside the early start" {
+    if (!early_work.samples) return error.SkipZigTest;
+    defer early_work.set(false);
+    defer early_work.setSampled(false);
+    for ([_]bool{ false, true }) |draws| for ([_]bool{ false, true }) |early| {
+        early_work.setSampled(draws);
+        early_work.set(early);
+        try testing.expectEqual(draws and early, drafter_table.plain_sampled.?(undefined));
+    };
+}
+
+// The release packs' drafter reads layer 3, so no more than 3 are begun.
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with Engram tables, for a lone row" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.few, &.{4});
+}
+
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with a drafter, for a lone row" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run, for a lone row" {
+    try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3, true);
+    try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4, false);
+    try ahead_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3, false);
 }
 
 test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {
@@ -1330,14 +2195,175 @@ test {
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = early_work;
+    _ = narrow;
+    _ = gap;
+    _ = late_rows;
+    _ = @import("src/deepseek_v41/host_watch.zig");
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
+    _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
+    _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = inside;
+    _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
+}
+
+test "dsv41_tp lone row, steps: a pair's plain steps with the splits out of the link's way and the short start end on the logits of wider launches" {
+    try pair_test.loneSteps(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp lone row, steps: layers begun ahead, taken and thrown away, give the tokens and state of wider launches" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseWholeFiles, 3, ahead_test.each, &.{4});
+}
+
+test "dsv41_tp lone row, steps: restored prompts go on with the words of a cold run" {
+    pair_test.forgetLone();
+    try pair_test.prefixes(Driven, fixture.v41ReleaseWholeFiles);
+    for (pair_test.loneRan()[0..3]) |n| try testing.expect(n > 0);
+}
+
+test "dsv41_tp lone row: layer 0's stream and mix out of the embedding in its copies have the words of the small launches" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try ahead_test.entry(&mdl);
+}
+
+test "dsv41_tp lone row: a row goes into the window ring by one launch with the words of MLX's two" {
+    try lone_test.rings(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: the router gives the words of the router that more rows take, equal keys and keys that are no number too" {
+    try lone_test.router(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: the first launch without its mixes and the mixes beside give the words of the launch that more rows take" {
+    try lone_test.mixes(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: a step's last launches give the words of the chains that other steps take" {
+    try lone_test.ends(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
+    try lone_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: the token's score and column without the head's whole product are those with it, also of equal, blocked, hidden and infinite ones" {
+    try head4_test.short(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a text of the pick that the load cannot compile leaves the next slower way, with the same token" {
+    try head4_test.unmade(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: planted faults in its launches show" {
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a pair whose halves share their floors gives the whole head's token whenever the other's floor comes, and scores fewer columns" {
+    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a floor of the last step, one too high, one of a rank without a leader and another column's bound show" {
+    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a pair's steps share their floors once each, also with layers thrown away and when run again, and rounds and other users do not" {
+    if (comptime inside.known) try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
+}
+
+test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: wo_b in groups of 32 outputs gives the words of the kit's groups of four" {
+    if (comptime inside.known) try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: a ring by too few of a launch's groups shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
+}
+
+test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the launch that more rows take" {
+    try lone_test.query(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: wo_a in tiles gives the words of the launch that more rows take" {
+    try lone_test.tiles(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: wo_a that asks for the splits first gives the words of the tiles, with equal scores, empty splits and sums that are no number too" {
+    try lone_test.asks(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row: a list's splits without a key can be left out, before and behind a full window" {
+    try lone_test.lists(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row: a list with a place for every key holds them in order whatever their scores, no number too" {
+    try lone_test.fullLists(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row, steps: splits asked for first and those without a key left out keep tokens and state, every layer counted" {
+    try ahead_test.splits(Driven, fixture.v41ReleaseListFiles, 3);
+}
+
+test "dsv41_tp lone row: a text that the load cannot compile leaves the one before it in place" {
+    try lone_test.unmade(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row: down with shared activations gives the words of the launch that more rows take" {
+    try lone_test.twins(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: the Engram projection cut by outputs gives the whole product's words" {
+    try lone_test.cuts();
+}
+
+test "dsv41_tp lone row: a pair that halves the Engram projections ends on the logits of one that does not" {
+    try pair_test.engramSteps(Driven, fixture.v41ReleaseEngramFiles);
+}
+
+test "dsv41_tp lone row: the Engram halves on a CPU pair give the whole product and one order of link calls" {
+    try pair_test.engramLink();
+}
+
+test "dsv41_tp lone row, inside: the ringing and waiting kernels give the plain ones' words across the CPU" {
+    if (comptime inside.known) try inside_test.chains(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: a value rung before it is written shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
+}
+
+test "dsv41_tp lone row, inside: values that go out through the caches show" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
+}
+
+test "dsv41_tp lone row, inside: a sum read through the caches changes words, or the log says that this chip does not show it" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
+}
+
+test "dsv41_tp lone row, inside: a sum read before the wait shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
+}
+
+test "dsv41_tp lone row, inside: steps begun ahead, thrown away and behind refused drafts keep tokens and state, and every sum crosses so" {
+    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
+}
+
+test "dsv41_tp lone row, inside: a pair whose sums cross the CPU ends on the logits of MLX's launches" {
+    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {

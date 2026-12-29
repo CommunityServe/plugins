@@ -71,11 +71,11 @@ inline void dec_nax_tile(const device uint32_t* w, const device uint8_t* sc, siz
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           // Inputs in the order the decode gives them: 0 4 1 5, then 2 6 3 7 (the shared expert's as they lie).
-          const uint2 xw = SHARED ? (t == 0 ? xv[h].xy : xv[h].zw) : (t == 0 ? xv[h].xz : xv[h].yw);
-          a[4 * h + 0] = as_type<T>(ushort(xw.x & 0xFFFFu));
-          a[4 * h + (SHARED ? 1 : 2)] = as_type<T>(ushort(xw.x >> 16));
-          a[4 * h + (SHARED ? 2 : 1)] = as_type<T>(ushort(xw.y & 0xFFFFu));
-          a[4 * h + 3] = as_type<T>(ushort(xw.y >> 16));
+          vec<T, 4> xw = as_type<vec<T, 4>>(SHARED ? (t == 0 ? xv[h].xy : xv[h].zw) : (t == 0 ? xv[h].xz : xv[h].yw));
+          a[4 * h + 0] = xw[0];
+          a[4 * h + (SHARED ? 1 : 2)] = xw[1];
+          a[4 * h + (SHARED ? 2 : 1)] = xw[2];
+          a[4 * h + 3] = xw[3];
         }
 #pragma unroll
         for (int r = 0; r < 4; ++r) {

@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj.metal at 60ae12c3 (trimmed).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj.metal at 60ae12c3 (trimmed; bf16 widened as a type).
 // dec_in_proj: the attention input of one layer in R-row tiles. A threadgroup of D / 8 threads, a thread 8 positions of K.
 // Threadgroups in order: q_kv rows (mxfp8, RT each), weights_proj and compressor rows (bf16, RT each), one hc mix each.
 // h = rms(collapse(x, cpre), attn_norm) is made in every threadgroup from x (FUSE), else `hin` holds it.
@@ -135,7 +135,7 @@ if (FUSE) {
     for (int r = 0; r < R; ++r) {
       uint o[4];
       #pragma unroll
-      for (int q = 0; q < 4; ++q) o[q] = (as_type<uint>(hf[r][2 * q]) >> 16) | (as_type<uint>(hf[r][2 * q + 1]) & 0xFFFF0000u);
+      for (int q = 0; q < 4; ++q) o[q] = as_type<uint>(bfloat2(bfloat(hf[r][2 * q]), bfloat(hf[r][2 * q + 1])));
       *(device uint4*)(h + size_t(r) * D + 8 * t) = uint4(o[0], o[1], o[2], o[3]);
     }
   }

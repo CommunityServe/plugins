@@ -98,6 +98,11 @@ pub const Args = struct { scores: A, cand: A = none, p0: usize, ratio: usize, ma
 /// i32: the candidate blocks ascending, -1 padded; `none` unless made.
 pub const Out = struct { picks: A, cand: A = none };
 
+/// The longest row whose picks are taken straight from its scores.
+pub fn registers(k: *const Kernels) usize {
+    return route_ept * @as(usize, @intCast(k.tg));
+}
+
 fn pow2Ceil(x: usize) usize {
     return std.math.ceilPowerOfTwo(usize, @max(x, 1)) catch unreachable;
 }
