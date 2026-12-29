@@ -73,6 +73,19 @@
       "fixture": "none"
     },
     {
+      "name": "exl3_ds41r",
+      "title": "EXL3 Resident - DeepSeek 4.1 Flash",
+      "kind": "quant",
+      "version": "0.1.0",
+      "summary": "Resident DeepSeek-V4.1-Flash EXL3 (mul1) packs on mlx-serve's own DeepSeek-V4.1 model: trunk linears, LM head, DSpark stages and routed expert banks loaded from the pack shards and run on turboexl3 Metal kernels. No experts.bin streaming bank.",
+      "models": [
+        "deepseek_v41 with an exllamav3 mul1 quantization_config and no experts.bin (e.g. Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw)"
+      ],
+      "requires_mlx_serve": ">=26.11.3",
+      "fixture": "kit",
+      "homepage": "https://github.com/titan550/mlx-serve-plugins"
+    },
+    {
       "name": "glm53f",
       "title": "GLM 5.3 Flash - EXL3 streaming runner",
       "kind": "model",

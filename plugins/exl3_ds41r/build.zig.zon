@@ -1,0 +1,15 @@
+.{
+    .name = .exl3_ds41r,
+    .version = "0.0.0",
+    .fingerprint = 0x3224f287561369ea,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .mlx_serve_kit = .{ .path = "../../.kit/kit" },
+        // turboexl3 (davidtai/turboexl3): the EXL3 kernels and its plugin-kit launcher, at c7ce66c on turboexl3 main.
+        .turboexl3 = .{
+            .url = "https://github.com/davidtai/turboexl3/archive/c7ce66c12f6992eabda5db1d11934a6fe5efec33.tar.gz",
+            .hash = "turboexl3-0.1.0-tZE8b-RXSAGaGiiBTBRCHN-0YwTOn8nsHXaePypJAJh_",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "plugin.zig", "config.zig", "src", "tests", "NOTICE", "README.md" },
+}
