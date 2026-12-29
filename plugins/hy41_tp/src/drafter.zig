@@ -11,11 +11,13 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const weights = @import("weights.zig");
+const start = @import("start.zig");
 const attn = @import("attention.zig");
 const facts = @import("rows.zig");
 const ff = @import("experts.zig");
 const trunk = @import("trunk.zig");
 const config = @import("../config.zig");
+const forms = @import("forms.zig");
 const Config = config.Config;
 
 const mlx = kit.mlx;
@@ -31,7 +33,8 @@ const pool = config.pool;
 pub const Facts = struct { targets: []const u32, mask_id: u32, block: u32 };
 
 /// What the drafter reads of the target's weights: the embedding, this rank's rows of the head, and `rows.turns`.
-pub const Target = struct { cfg: *const Config, embed: A, head: Matrix, turns: A, tp: weights.Tp };
+/// `upper`: the head's second copy, for one row of a pair's (`Rounds.picked`).
+pub const Target = struct { cfg: *const Config, embed: A, head: Matrix, turns: A, tp: weights.Tp, upper: ?fast.head4.Upper = null };
 
 const Layer = struct {
     attn_norm: A,
@@ -151,6 +154,12 @@ pub const Side = struct {
     hidden: A = .{},
     /// Of each of `layers`: `indexer.picks`, `[rows, best]`.
     picks: []?A,
+    /// The forward stops behind its first `layers` layers and leaves this.
+    make: ?*start.Begun = null,
+    /// The forward goes on behind this in place of its own first layers.
+    take: ?*const start.Begun = null,
+    /// Called once the GPU has layer 0: it may make `counts` smaller, and the other rows go no further.
+    choose: ?struct { ctx: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
 
     pub fn clear(l: *Side) void {
         if (l.hidden.ctx != null) _ = mlx.mlx_array_free(l.hidden);
@@ -165,10 +174,14 @@ pub const Side = struct {
 /// What a block is drafted from: the target's state at the last of `past` committed tokens.
 pub const Source = struct {
     past: u32,
+    /// So many more tokens are committed, i32 `[1]`: the GPU counts them.
+    kept: ?A = null,
     /// The target's row there behind its final norm, `[1, hidden]`.
     hidden: A,
-    /// For each draft layer the `history` of its target layer.
+    /// For each draft layer the `history` of its target layer, or with `kept` the `longest`.
     history: []const A,
+    /// With `kept`: by how much each of those is too long, i32 `[1]`, zero or less.
+    less: []const A = &.{},
 };
 
 /// The rows that a block behind `past` tokens reads of a target layer: the groups `picks` that the layer picked at the last of them, as
@@ -180,6 +193,22 @@ pub fn history(g: *Graph, cached: A, picks: ?A, past: u32) !A {
     const firsts = try g.mul(try g.reshape(try g.sliceAxis(p, 1, 0, n), &.{ n, 1 }), try g.fromSlice(i32, &.{pool}, &.{1}));
     const picked = try g.reshape(try g.add(firsts, try g.arange(0, pool, 1, .int32)), &.{-1});
     return g.take(cached, try g.concat(&.{ picked, try g.arange(@floatFromInt(own * pool), @floatFromInt(past), 1, .int32) }, 0), 0);
+}
+
+/// `history` behind `past` tokens and `kept` more, i32 `[1]` on the GPU, of which there are `most` at most: as many rows as there can be, those that are
+/// read in front, and by how much that is too long. Null where the number of picks read hangs on `kept`.
+pub fn longest(g: *Graph, cached: A, picks: ?A, past: u32, kept: A, most: u32) !?struct { rows: A, less: A } {
+    const p = picks orelse return .{ .rows = try g.sliceAxis(cached, 0, 0, @intCast(past + most)), .less = try g.sub(kept, try g.fromSlice(i32, &.{@intCast(most)}, &.{1})) };
+    const n = shape(p)[1];
+    if (n > @as(c_int, @intCast((past - 1) / pool))) return null;
+    const four = try g.fromSlice(i32, &.{pool}, &.{1});
+    const last = try g.add(kept, try g.fromSlice(i32, &.{@intCast(past - 1)}, &.{1}));
+    const own = try g.mul(try g.call(mlx.mlx_floor_divide, .{ last, four }), four);
+    const firsts = try g.mul(try g.reshape(p, &.{ n, 1 }), four);
+    const picked = try g.reshape(try g.add(firsts, try g.arange(0, pool, 1, .int32)), &.{-1});
+    // The own group's places behind the last token hold nothing that is read.
+    const group = try g.minimum(try g.add(own, try g.arange(0, pool, 1, .int32)), try g.fromSlice(i32, &.{shape(cached)[0] - 1}, &.{1}));
+    return .{ .rows = try g.take(cached, try g.concat(&.{ picked, group }, 0), 0), .less = try g.sub(try g.sub(last, own), try g.fromSlice(i32, &.{pool - 1}, &.{1})) };
 }
 
 /// A row a block, a column a draft: the tokens i32, and how sure the drafter is of each, F32 from 0 to 1.
@@ -219,7 +248,14 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
     const places = try g.a.alloc(f32, @intCast(n));
     defer g.a.free(places);
     for (places, 0..) |*p, i| p.* = @floatFromInt(from[i / each].past + i % each);
-    const turn = try g.mul(try g.fromSlice(f32, places, &.{ n, 1 }), try g.reshape(try g.sliceAxis(t.turns, 0, 0, 1), &.{ 1, -1 }));
+    var place = try g.fromSlice(f32, places, &.{ n, 1 });
+    if (from[0].kept != null) {
+        const more = try g.a.alloc(A, from.len);
+        defer g.a.free(more);
+        for (more, from) |*m, f| m.* = try g.broadcast(try g.reshape(try g.astype(f.kept.?, .float32), &.{ 1, 1 }), &.{ rows, 1 });
+        place = try g.add(place, try g.concat(more, 0));
+    }
+    const turn = try g.mul(place, try g.reshape(try g.sliceAxis(t.turns, 0, 0, 1), &.{ 1, -1 }));
     const angles = try g.concat(&.{ try g.cos(turn), try g.sin(turn) }, 1);
     for (d.layers, 0..) |*l, i| {
         var lg = g.scope();
@@ -230,7 +266,7 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
         g.drop(x);
         x = try g.keep(after);
         // The GPU begins while the host builds the rest. Behind the last layer but one it has enough to do until all is there.
-        if (trunk.submits and i + 1 < d.layers.len) try kit.mlx_ops.asyncMany(&.{x});
+        if (trunk.submits and i + 1 < d.layers.len) try facts.handOver(g, &.{}, x);
     }
     return normed(g, x, d.norm, eps);
 }
@@ -276,12 +312,27 @@ fn attend(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const
     var call = part;
     call.kv = keys;
     call.rows = reads;
+    if (from[0].kept != null) {
+        const less = try g.a.alloc(A, from.len);
+        defer g.a.free(less);
+        for (less, from) |*x, f| x.* = f.less[layer];
+        call.less = try g.concat(less, 0);
+    }
     if (try fast.attn.attend(g, &call)) |y| return y;
     declined.note(.attention, fast.attn.refusal(g.s, &call));
     call.own = null;
     for (keys, 0..) |*k, u| {
         const at: c_int = @intCast(u * each);
-        const all = try g.concat(&.{ k.*, try g.sliceAxis(part.own.?, 0, at, at + @as(c_int, @intCast(each))) }, 0);
+        var all = try g.concat(&.{ k.*, try g.sliceAxis(part.own.?, 0, at, at + @as(c_int, @intCast(each))) }, 0);
+        if (call.less) |less| {
+            // The block's own rows right behind those that are read.
+            const n = shape(k.*)[0];
+            const place = try g.arange(0, @floatFromInt(shape(all)[0]), 1, .int32);
+            const off = try g.sliceAxis(less, 0, @intCast(u), @intCast(u + 1));
+            const end = try g.add(off, try g.fromSlice(i32, &.{n}, &.{1}));
+            const past_end = try g.minimum(try g.sub(place, off), try g.fromSlice(i32, &.{shape(all)[0] - 1}, &.{1}));
+            all = try g.take(all, try g.where(try g.less(place, end), place, past_end), 0);
+        }
         k.* = try g.reshape(all, &.{ 1, 1, shape(all)[0], shape(all)[1] });
         for (reads[u * each ..][0..each], 1..) |*r, more| {
             r.count += @intCast(more);
@@ -305,8 +356,24 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     const odds = try g.a.alloc(A, @intCast(each));
     defer g.a.free(odds);
     var before = first;
+    const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
+    // One block alone: `forms.Form.chain`.
+    const joined = blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    if (blocks == 1) forms.count.drafts += @intCast(each);
+    if (joined) forms.count.chained += @intCast(each);
     for (ids, odds, 0..) |*id, *o, i| {
         const k: c_int = @intCast(i);
+        if (joined) {
+            const low = try fast.small.chainLow(g, &chain, try g.reshape(before, &.{1}), k);
+            const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
+            const from: f32 = @floatFromInt(@as(c_int, @intCast(t.tp.rank)) * shape(logits)[2]);
+            const both = try weights.exchanged(g, t.tp, try fast.small.chainPick(g, &chain, low, says, from, k));
+            before = try fast.small.pickOfTwo(g, both);
+            id.* = try g.reshape(before, &.{ 1, 1 });
+            // As rank 0 has it, like `best`.
+            o.* = try g.sliceAxis(try g.sliceAxis(both, 0, 0, 1), 1, 2, 3);
+            continue;
+        }
         const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, eps);
         const both = try g.add(try slot(g, from_row, k), try c.token.times(g, token));
         const low = try g.mul(try c.down.times(g, try ff.gated(g, both)), try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h)));
@@ -343,6 +410,13 @@ pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, 
     const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, n, n + 1));
     const ids = try g.where(second, try g.sliceAxis(both, 1, n + 1, n + 2), try g.sliceAxis(both, 1, 1, 2));
     return .{ .ids = try g.astype(try g.reshape(ids, &.{rows}), .int32), .beside = if (beside == null) null else try g.sliceAxis(both, 1, 2, 3) };
+}
+
+/// `best` of one row in one launch before the link and one behind it, i32 `[1]`. Null where it does not serve the call, on both ranks alike.
+pub fn bestRow(g: *Graph, tp: weights.Tp, logits: A) !?A {
+    if (!tp.active() or shape(logits)[0] != 1) return null;
+    const own = (try fast.small.pickRow(g, logits, @floatFromInt(@as(c_int, @intCast(tp.rank)) * shape(logits)[1]))) orelse return null;
+    return try fast.small.pickOfTwo(g, try weights.exchanged(g, tp, own));
 }
 
 fn normed(g: *Graph, x: A, w: A, eps: f32) !A {

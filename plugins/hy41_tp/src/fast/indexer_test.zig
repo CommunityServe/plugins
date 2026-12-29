@@ -14,8 +14,8 @@ const Token = indexer.Token;
 const none: l.Array = .{ .ctx = null };
 
 test "hy41_tp indexer: a row reads its own group and picks, or all tokens where every group fits" {
-    try t.expect(!indexer.needed(&.{ .{ .user = 0, .at = 2047 }, .{ .user = 1, .at = 3 } }));
-    try t.expect(indexer.needed(&.{ .{ .user = 0, .at = 3 }, .{ .user = 1, .at = 2048 } }));
+    try t.expect(!indexer.needed(&.{ .{ .user = 0, .at = 2047 }, .{ .user = 1, .at = 3 } }, indexer.best));
+    try t.expect(indexer.needed(&.{ .{ .user = 0, .at = 3 }, .{ .user = 1, .at = 2048 } }, indexer.best));
     try t.expectEqual(attn.Row{ .user = 1, .first = 2048, .count = 3, .cap = 4096 }, indexer.run(.{ .user = 1, .at = 2050 }, true, 4096));
     try t.expectEqual(attn.Row{ .user = 0, .first = 0, .count = 2048, .cap = 4096 }, indexer.run(.{ .user = 0, .at = 2047 }, false, 4096));
     // The own group's tokens and 511 groups are what `attend` takes at most.
@@ -118,7 +118,7 @@ fn norm(v: *[dim]f64, weight: []const f32) void {
     for (v, weight) |*x, w| x.* *= w / @sqrt(sum / dim + 1e-5);
 }
 
-test "hy41_tp gpu indexer: a group's key is pooled from its tokens, whichever call they came in" {
+test "hy41_tp gpu one row, indexer: a group's key is pooled from its tokens, whichever call they came in, also where the launch waits" {
     try tk.needNax();
     var host = tk.Host.init(9);
     defer host.deinit();
@@ -138,17 +138,22 @@ test "hy41_tp gpu indexer: a group's key is pooled from its tokens, whichever ca
     for (&tokens, 0..) |*k, i| k.* = .{ .user = 0, .at = @intCast(i) };
     const x = try tk.bf16Array(&g, raw, &.{ n, dim });
     const angles = try g.fromSlice(f32, own, &.{ n, 64 });
-    const once = try tk.words(&g, (try indexer.rows(&g, &w, x, &.{none}, &tokens, angles, 1e-5)) orelse return error.Declined);
+    const once = try tk.words(&g, (try indexer.rows(&g, &w, x, &.{none}, &tokens, angles, 1e-5, null)) orelse return error.Declined);
 
     var cache = none;
     var at: c_int = 0;
     for ([_]c_int{ 1, 1, 3, 2, 1, 4 }) |m| {
         const from: usize = @intCast(at);
-        const new = (try indexer.rows(&g, &w, try g.sliceAxis(x, 0, at, at + m), &.{cache}, tokens[from..][0..@intCast(m)], try g.sliceAxis(angles, 0, at, at + m), 1e-5)) orelse return error.Declined;
+        const new = (try indexer.rows(&g, &w, try g.sliceAxis(x, 0, at, at + m), &.{cache}, tokens[from..][0..@intCast(m)], try g.sliceAxis(angles, 0, at, at + m), 1e-5, null)) orelse return error.Declined;
         cache = if (at == 0) new else try g.concat(&.{ cache, new }, 0);
         at += m;
     }
     try t.expectEqualSlices(u16, once, try tk.words(&g, cache));
+    // The same words where the launch waits for another array, which is made before it.
+    const first = try g.square(try g.ones(&.{ 1, 8 }, .float32));
+    const late = (try indexer.rows(&g, &w, x, &.{none}, &tokens, angles, 1e-5, first)) orelse return error.Declined;
+    try t.expectEqualSlices(u16, once, try tk.words(&g, late));
+    try t.expect(kit.mlx.arrayIsAvailable(first));
 
     for (0..n) |i| {
         var want: [dim]f64 = @splat(0);

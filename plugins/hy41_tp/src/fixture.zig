@@ -51,6 +51,28 @@ pub const wide_json =
     \\ "dfly_num_hidden_layers":1,"dfly_target_kv_layers":[2],"dfly_target_index_layer":[2],"dfly_target_index_topk":2048,
 ++ draft_json;
 
+/// `wide_json` with the heads that one machine of a pair holds: some kernels take no more.
+const half_json = half: {
+    @setEvalBranchQuota(20_000);
+    const both = "\"num_attention_heads\":32,\"swa_num_attention_heads\":64";
+    const at = std.mem.indexOf(u8, wide_json, both).?;
+    break :half wide_json[0..at] ++ "\"num_attention_heads\":16,\"swa_num_attention_heads\":32" ++ wide_json[at + both.len ..];
+};
+
+/// `wide_json` with the release's 512 experts, each a twelfth as wide: the launch that joins router and pick takes no fewer.
+const many_json = many: {
+    @setEvalBranchQuota(40_000);
+    var out: []const u8 = wide_json;
+    for ([_][2][]const u8{
+        .{ "\"moe_intermediate_size\":1536,\"routed_expert_hidden_size\":1536", "\"moe_intermediate_size\":128,\"routed_expert_hidden_size\":128" },
+        .{ "\"n_routed_experts\":17", "\"n_routed_experts\":512" },
+    }) |e| {
+        const at = std.mem.indexOf(u8, out, e[0]).?;
+        out = out[0..at] ++ e[1] ++ out[at + e[0].len ..];
+    }
+    break :many out;
+};
+
 pub const Format = struct {
     /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
     bits: ?u5 = null,
@@ -60,8 +82,16 @@ pub const Format = struct {
     released: bool = false,
     /// The load brings the drafter.
     drafts: bool = false,
-    /// The release's widths, codes drawn at random (`wide_json`); needs `bits`. The numbers are the same whether `released` or not.
+    /// Every number as BF16 has it, so that the pack holds the same ones whether `released` or not. `wide` ones always do.
+    rounded: bool = false,
+    /// The release's widths, codes drawn at random (`wide_json`); needs `bits`.
     wide: bool = false,
+    /// The scales and biases of the head's codes in F32, as another tool may write them.
+    long_scales: bool = false,
+    /// With `wide`: half of the heads, as each machine of a pair has them. A link halves them once more.
+    half: bool = false,
+    /// With `wide`: 512 small experts in place of 17 of the release's width.
+    many: bool = false,
 };
 
 const lookup = 250;
@@ -153,7 +183,9 @@ const Pack = struct {
         const keep = for (wide) |w| {
             if (std.mem.indexOf(u8, name, w) != null) break true;
         } else false;
-        if (!p.format.released or (keep and std.mem.indexOf(u8, name, "dfly") == null)) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        // The drafter's and the Engram tables' are all BF16 there, also `unified_per_hc_scales`.
+        const narrow = std.mem.indexOf(u8, name, "dfly") != null or std.mem.indexOf(u8, name, "engram_layer") != null;
+        if (!p.format.released or (keep and !narrow)) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
         return p.halves(name, shape, x);
     }
 
@@ -163,12 +195,17 @@ const Pack = struct {
         return p.put(name, .BF16, shape, std.mem.sliceAsBytes(out));
     }
 
+    fn sides(p: *Pack, name: []const u8, shape: []const u64, x: []const f32) !void {
+        if (p.format.long_scales and std.mem.startsWith(u8, name, "lm_head.")) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        return p.halves(name, shape, x);
+    }
+
     fn values(p: *Pack, name: []const u8, shape: []const u64) ![]f32 {
         var n: u64 = 1;
         for (shape) |d| n *= d;
         const out = try p.a.alloc(f32, @intCast(n));
         fill(name, out);
-        if (p.format.wide) for (out) |*x| {
+        if (p.format.wide or p.format.rounded) for (out) |*x| {
             x.* = bf16(x.*);
         };
         return out;
@@ -228,8 +265,8 @@ const Pack = struct {
         const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
         try p.put(try std.fmt.allocPrint(p.a, "{s}.weight", .{stem}), .U32, try std.mem.concat(p.a, u64, &.{ outer, &.{in * bits / 32} }), std.mem.sliceAsBytes(words));
         const side = try std.mem.concat(p.a, u64, &.{ outer, &.{in / config.group} });
-        try p.halves(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), side, scales);
-        try p.halves(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
+        try p.sides(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), side, scales);
+        try p.sides(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
     }
 
     fn swiglu(p: *Pack, comptime at: []const u8, args: anytype, inner: u64) !void {
@@ -350,7 +387,7 @@ const Pack = struct {
 /// The pack, or the part of it one rank of a pair holds.
 pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const fx.File {
     const none: fx.MemDir = .{ .files = &.{} };
-    const json = if (format.wide) wide_json else config_json;
+    const json = if (!format.wide) config_json else if (format.many) many_json else if (format.half) half_json else wide_json;
     var parsed: kit.abi.plugin.Parsed = .{};
     if (!config.parse(&none.packDir(), .of(json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
     defer config.freeParsed(&parsed);

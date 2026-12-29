@@ -49,6 +49,11 @@ pub const Indexer = struct {
     }
 };
 
+/// Whether `n` rows from token `at` on finish a group that was open.
+pub fn finishes(at: u32, n: u32) bool {
+    return at % pool != 0 and at % pool + n >= pool;
+}
+
 /// For each layer, for each user, the first index rows `[before, width]` of the group that was open and that the user's rows finish; nothing
 /// where they finish none. They are copies, for a forward to make before its first append: MLX writes a cache in place only once every read of
 /// it has ended, and the append comes many layers later. The slice is the graph's allocator's.
@@ -62,7 +67,7 @@ pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
     const width: c_int = @intCast(cfg.index_head_dim);
     for (c.caches[0..rows.users], c.positions, 0..) |cache, at, u| {
         const before: c_int = @intCast(at % pool);
-        if (before == 0 or before + @as(c_int, @intCast(rows.count(u))) < pool) continue;
+        if (!finishes(at, rows.count(u))) continue;
         for (0..cfg.num_hidden_layers) |i| if (cfg.indexed(i)) {
             var view = try kv.view(c, cache, @intCast(cfg.keeper(i)));
             defer kv.release(c, &view);
@@ -75,20 +80,20 @@ pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
     return out;
 }
 
-/// The index rows `[rows, width]` of the layer input `x`; `open` is this layer's part of `openRows`.
-pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, x: A) !A {
+/// The index rows `[rows, width]` from `key`'s product `raw` of the layer input; `open` is this layer's part of `openRows`. The launch waits for
+/// `behind`.
+pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, raw: A, behind: ?A) !A {
     const g = c.g;
     // A row's place counts from the first token of the group its user's rows begin in.
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
     for (tokens, rows.tokens) |*t, whose| t.at -= c.positions[whose.user] / pool * pool;
-    const raw = try m.key.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
     for (out, 0..) |*o, i| {
         const p = rows.part(i);
         const own, const opened, const some, const angles = .{ try p.of(g, raw), open[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.group) };
-        o.* = try fast.indexer.rows(g, &m.pooling, own, opened, some, angles, cfg.rms_norm_eps) orelse plain: {
+        o.* = try fast.indexer.rows(g, &m.pooling, own, opened, some, angles, cfg.rms_norm_eps, behind) orelse plain: {
             declined.note(.index_rows, fast.indexer.rowsRefusal(g.s, &m.pooling, own, opened, some, angles));
             const each = try g.a.alloc(A, opened.len);
             defer g.a.free(each);
@@ -120,12 +125,15 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 }
 
 /// The groups each row reads beside its own, i32 `[rows, best]`, ascending, -1 behind them where it has fewer; null while no row has more than
-/// it may read. `index` holds the users' index rows, `q_low` the attention's normed query latents.
-pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, index: []const A, x: A, q_low: A) !?A {
+/// it may read. `caches` hold the users' index rows, `q_low` the attention's normed query latents. `behind`: of one
+/// user, whose cache is read behind the two products, so that its append runs beside them (`attention.Long`).
+pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, caches: []const A, x: A, q_low: A, behind: bool) !?A {
     const best = cfg.index_topk / pool - 1;
-    if (!needed(rows.tokens, best)) return null;
+    if (!picking(cfg, rows)) return null;
     const q = try m.query.times(g, q_low);
     const share = try m.heads.times(g, x);
+    const tied = [1]A{if (behind) try facts.after(g, caches[0], &.{ q, share }) else .{}};
+    const index = if (behind) &tied else caches;
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
     const out = try g.a.alloc(A, rows.parts());
@@ -133,7 +141,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
     for (out, 0..) |*o, i| {
         const p = rows.part(i);
         const own_q, const own_share, const held, const some, const angles = .{ try p.of(g, q), try p.of(g, share), index[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.indexed) };
-        if (!needed(some, best)) {
+        if (!fast.indexer.needed(some, best)) {
             o.* = try every(g, some, best);
             continue;
         }
@@ -152,10 +160,9 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
     return try g.concat(out, 0);
 }
 
-/// Whether one of `tokens` has more than `best` groups before its own.
-fn needed(tokens: []const Token, best: usize) bool {
-    for (tokens) |t| if (t.at / pool > best) return true;
-    return false;
+/// Whether `picks` makes any for `rows`.
+pub fn picking(cfg: *const Config, rows: *const Rows) bool {
+    return fast.indexer.needed(rows.tokens, cfg.index_topk / pool - 1);
 }
 
 /// The picks of `tokens` that may read every group before their own.
@@ -170,7 +177,7 @@ fn every(g: *Graph, tokens: []const Token, best: usize) !A {
 
 /// One user's picks.
 fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, most: usize) !A {
-    if (!needed(tokens, most)) return every(g, tokens, most);
+    if (!fast.indexer.needed(tokens, most)) return every(g, tokens, most);
     const n: c_int = @intCast(tokens.len);
     const best: c_int = @intCast(most);
     const groups: c_int = @intCast(tokens[tokens.len - 1].at / pool);

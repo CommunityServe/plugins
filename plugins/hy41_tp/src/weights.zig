@@ -116,6 +116,29 @@ pub const Reader = struct {
         return y;
     }
 
+    /// The arrays `xs`, of one shape and type, one behind the other on a new first axis in a buffer of their own. `xs` then show their parts of it.
+    pub fn shown(r: *const Reader, xs: []A) !A {
+        var g = r.g.scope();
+        defer g.deinit();
+        const first = xs[0];
+        const each = try g.a.alloc(A, xs.len);
+        defer g.a.free(each);
+        for (each, xs) |*y, x| {
+            if (!std.mem.eql(c_int, shape(x), shape(first)) or kit.mlx_ops.dtype(x) != kit.mlx_ops.dtype(first)) return error.WeightLayout;
+            y.* = try g.expandDims(x, 0);
+        }
+        const all = try r.own(try g.concat(each, 0));
+        for (xs, 0..) |*x, i| x.* = try r.shownPart(try g.reshape(try g.sliceAxis(all, 0, @intCast(i), @intCast(i + 1)), shape(first)));
+        return all;
+    }
+
+    /// `x`, a part of an array that `r` holds, made now: no copy, and no forward cuts it again.
+    fn shownPart(r: *const Reader, x: A) !A {
+        const y = try r.g.keep(x);
+        try kit.mlx_ops.eval(y);
+        return y;
+    }
+
     /// `m` in blocks, in buffers of its own.
     pub fn blocked(r: *const Reader, m: Matrix) !fast.Packed {
         if (m.bits != 4) return error.WeightLayout;
@@ -132,6 +155,16 @@ pub const Reader = struct {
         defer g.deinit();
         const x = try r.take(&g, name);
         return r.own(if (config.wide(name)) try g.astype(x, .float32) else x);
+    }
+
+    /// A tensor that the forward needs in F32, and the BF16 numbers it was made from, if the pack has those.
+    pub fn both(r: *const Reader, comptime fmt: []const u8, args: anytype) !struct { A, ?A } {
+        var buf: [160]u8 = undefined;
+        var g = r.g.scope();
+        defer g.deinit();
+        const x = try r.take(&g, try std.fmt.bufPrint(&buf, fmt, args));
+        const narrow = if (kit.mlx_ops.dtype(x) == .bfloat16) try r.own(x) else null;
+        return .{ try r.own(try g.astype(x, .float32)), narrow };
     }
 
     /// The matrix or matrices `stem`: affine codes with their scales and biases, or floats, which the release calls `plain`.
@@ -173,11 +206,19 @@ pub const Reader = struct {
 
 /// Every rank's `x`, one behind the other on `axis`.
 pub fn gathered(g: *Graph, tp: Tp, x: A, axis: usize) !A {
-    if (!tp.active()) return x;
+    return if (tp.active()) joined(g, try exchanged(g, tp, x), axis) else x;
+}
+
+/// Both ranks' `x` as they come off the link, one behind the other on the first axis.
+pub fn exchanged(g: *Graph, tp: Tp, x: A) !A {
     const d = tp.ops.?;
     var out: kit.abi.plugin.Array = .{};
     if (!d.all_gather(d.ctx, .{ .ctx = x.ctx }, &out).isOk()) return error.DistCollectiveFailed;
-    const all = try g.adopt(.{ .ctx = out.ctx });
-    const n = shape(x)[0];
+    return g.adopt(.{ .ctx = out.ctx });
+}
+
+/// `gathered`, from what `exchanged` gave.
+pub fn joined(g: *Graph, all: A, axis: usize) !A {
+    const n = @divExact(shape(all)[0], 2);
     return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n, 2 * n) }, @intCast(axis));
 }

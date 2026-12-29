@@ -1,5 +1,5 @@
 // The parts of idx_top.metal: order keys, the radix select over keys held in registers, and the places of what it selects.
-// copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_topk_header.metal at 60ae12c3; edits: without its candidate blocks.
+// copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_topk_header.metal; edits: without its candidate blocks.
 
 // Bigger float, bigger key (-0 below +0). 0 pads: no float maps to it.
 inline uint idx_key(float f) {

@@ -5,7 +5,7 @@
 // meta, 8 ints a row: {user, first, count, cap, 0, 0, 0, 0}.
 // pacc is the threadgroup's unnormalised weighted sum, F32 or for a prompt's many rows BF16, pm its largest score (-inf: no key) and
 // pl its weight sum.
-// copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_attn.metal and dec_attn_users.metal at 60ae12c3; edits: KV rows of 576 numbers in one
+// copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_attn.metal and dec_attn_users.metal; edits: KV rows of 576 numbers in one
 // buffer a user, picks by group, tiles in turn as in the hy4f community plugin's sparse_sk.metal, the scale of 256-wide heads.
 constexpr int LAT = 512, WIDE = 576, BK = 128;
 constexpr float SCALE = 0.0625f;

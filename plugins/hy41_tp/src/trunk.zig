@@ -6,6 +6,8 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
+const start = @import("start.zig");
+const forms = @import("forms.zig");
 const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
@@ -38,7 +40,7 @@ const Layer = struct {
 /// The layers of a prompt that the GPU has before it at most: enough that it does not wait for the next to be built, and their memory is bounded.
 const ahead = 2;
 
-/// Off, a forward computes nothing before its result is asked for: a test that looks at the calls alone, or a timing to compare with.
+/// Off, a forward computes nothing before its result is asked for: a test that looks at the calls alone.
 pub var submits = true;
 
 pub const Trunk = struct {
@@ -64,6 +66,8 @@ pub const Trunk = struct {
         const eps = streams.epsOf(cfg);
         var c = r.ctx(g, shared);
         const counts = if (w.side) |side| side.counts else &.{};
+        const make: ?*start.Begun = if (w.side) |side| side.make else null;
+        const begun: ?*const start.Begun = if (w.side) |side| side.take else null;
         const rows: facts.Rows = try .init(g, w.turns, &c, counts);
         defer rows.deinit(g);
         // A draft round is a step however many rows it reads.
@@ -71,6 +75,7 @@ pub const Trunk = struct {
         // The ranks' sum of up to 8 rows is over before a layer's matrices are read, so the reading would hold the step up.
         const reads = rows.tokens.len > 8 and !prompt;
         const n: c_int = @intCast(rows.tokens.len);
+        if (w.side == null or w.side.?.choose == null) forms.pass(rows.tokens.len);
         var row = try r.input(g, try g.take(w.embed, ids, 0), ids);
         const dt = dtype(row);
         const every = try g.astype(try g.reshape(ids, &.{ r.slots, r.rows }), .int32);
@@ -81,12 +86,13 @@ pub const Trunk = struct {
             row = try g.take(try g.reshape(row, &.{ -1, @intCast(cfg.hidden_size) }), h, 0);
         }
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
-        const open = try indexer.openRows(cfg, &c, &rows);
+        const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        if (submits) try handOver(g, open);
-        const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken) else .{};
-        // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum.
-        if (c.tp.active() and w.tables.len > 0) row = try facts.after(g, row, &.{found});
+        const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
+        if (submits and !early and begun == null) try facts.handOver(g, open, .{});
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
+        // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
+        if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
@@ -127,8 +133,19 @@ pub const Trunk = struct {
         } else {
             var f: Flow = try .init(g, w, &r, &c, rows, open, all, if (reads) .reads else .waits);
             defer f.deinit();
+            if (make) |b| {
+                try f.begin(b);
+                return .{};
+            }
+            const first = if (begun) |b| b.layers else 0;
+            if (begun) |b| try f.goOn(b);
+            var late = begun;
             var sent: Sent = .{};
-            for (0..w.layers.len) |i| {
+            // Those that go on, once `side.choose` has said so.
+            var fewer: ?facts.Rows = null;
+            defer if (fewer) |*some| some.deinit(g);
+            var wide = rows.tokens.len;
+            for (first..w.layers.len) |i| {
                 {
                     var lg = g.scope();
                     defer lg.deinit();
@@ -136,11 +153,41 @@ pub const Trunk = struct {
                     try f.attentionIn(&lg, i, i + 1 == w.layers.len and last_row and std.mem.indexOfScalar(u32, r.capture_layers, @intCast(i)) == null);
                     try f.feedForwardIn(&lg, i);
                 }
-                if (!submits) continue;
+                if (i == 0) if (w.side) |side| if (side.choose) |choose| {
+                    try f.land();
+                    if (submits) try kit.mlx_ops.asyncMany(&.{f.x.y});
+                    try choose.call(choose.ctx);
+                    fewer = try f.leading(side.counts);
+                    if (fewer) |some| wide = some.tokens.len;
+                    forms.pass(wide);
+                    continue;
+                };
+                if (!submits or !handsOver(wide, i - first)) continue;
+                forms.ran(.handed, wide);
+                // A sum handed over by itself is waited for as MLX does. So the launch that reads it goes too, which the next layer builds first. Not
+                // the first one of a step that nothing was begun for: the GPU has nothing else to do.
+                if (f.x.waits and i + 1 < w.layers.len and (i > first or begun != null)) {
+                    f.due = .{};
+                    if (late) |b| if (i >= (first + w.layers.len) / 2) {
+                        f.due.?.late = b;
+                        late = null;
+                    };
+                    continue;
+                }
+                try f.land();
                 // The GPU begins with this layer while the next is built. Not before the layer's scope ends: what that holds MLX can neither free
                 // nor write over.
+                if (late) |b| if (i >= (first + w.layers.len) / 2) {
+                    try f.write(b, .{ .now = &.{f.x.y} });
+                    late = null;
+                    continue;
+                };
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
                 if (prompt) try sent.wait(g, i, f.x.y);
+            }
+            if (late) |b| {
+                try f.land();
+                try f.write(b, .last);
             }
             x = f.x;
         }
@@ -150,6 +197,24 @@ pub const Trunk = struct {
         return r.finish(g, &c, try g.reshape(last.x, &.{ if (counts.len > 0) 1 else r.slots, -1, @intCast(cfg.hidden_size) }), Head, &w.head);
     }
 };
+
+/// Whether the GPU gets what is built once `before` layers of this forward and one more are. The result takes what is left. Handing over
+/// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra, and of a few rows a round 0.07 ms.
+fn handsOver(rows: usize, before: usize) bool {
+    return (rows != 1 and !forms.takes(.fourth, rows)) or before % 4 == 0;
+}
+
+test "hy41_tp: one to eight rows hand over their first layer and every fourth behind it, more rows each layer" {
+    defer forms.set(forms.every);
+    for (0..42) |i| {
+        for ([_]forms.Mask{ 0, forms.every }) |mask| {
+            forms.set(mask);
+            try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
+            for ([_]usize{ 2, 8 }) |rows| try std.testing.expectEqual(mask == 0 or i % 4 == 0, handsOver(rows, i));
+            for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
+        }
+    }
+}
 
 /// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
@@ -197,6 +262,12 @@ const Sent = struct {
     }
 };
 
+/// For tests: how many products an Engram layer found made.
+pub var products_early: usize = 0;
+
+/// What a layer's first launches make that a hand-over behind them names.
+const most_first = 6;
+
 /// Rows on their way through the layers.
 const Flow = struct {
     g: *Graph,
@@ -204,16 +275,24 @@ const Flow = struct {
     r: *const run.Run,
     c: *Ctx,
     rows: facts.Rows,
-    open: []const A,
+    open: []A,
     beside: attn.Beside,
     found: A,
+    /// `engram.rowsAtOnce` of it, once a layer has asked.
+    ready: ?A = null,
+    /// Products of the next table, made beside earlier launches (`withProduct`).
+    made_early: [engram.most_early]A = @splat(.{}),
     silent: A,
     dt: kit.mlx_ops.Dtype,
     /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
     link: enum { waits, reads, hops },
     x: streams.Streams,
+    /// Takes what each layer's cache takes.
+    made: ?*start.Begun = null,
+    /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
+    due: ?struct { late: ?*const start.Begun = null } = null,
 
-    fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []const A, in: Input, link: @FieldType(Flow, "link")) !Flow {
+    fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []A, in: Input, link: @FieldType(Flow, "link")) !Flow {
         const cfg = w.cfg;
         const each = [_]c_int{ @intCast(rows.tokens.len), @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) };
         const x = try streams.settled(g, try g.broadcast(try g.astype(in.row, .float32), &each), in.dt);
@@ -226,6 +305,134 @@ const Flow = struct {
         f.g.a.free(f.beside.index);
     }
 
+    /// Runs the first `b.layers` layers for a later forward to `take`. The GPU gets layer 0 at once, with what the ranks exchange for all
+    /// layers, and the others as `handsOver` says, the last at the end.
+    fn begin(f: *Flow, b: *start.Begun) !void {
+        const g = f.g;
+        f.made = b;
+        defer f.made = null;
+        if (f.found.ctx != null) b.found = g.escape(f.found);
+        b.open = try g.a.dupe(A, f.open);
+        for (b.open) |*o| if (o.ctx != null) {
+            o.* = g.escape(o.*);
+        };
+        for (0..b.layers) |i| {
+            {
+                var lg = g.scope();
+                defer lg.deinit();
+                try f.attentionIn(&lg, i, false);
+                try f.feedForwardIn(&lg, i);
+            }
+            if (f.w.layers[i].attention.index != null) b.index[i] = g.escape(f.beside.index[i]);
+            if (i > 0 and i + 1 < b.layers and !handsOver(1, i)) continue;
+            try f.land();
+            // The tables' vectors last: the GPU would wait there for the other rank.
+            var all: [7]A = undefined;
+            var n: usize = 0;
+            for ([_]A{ f.x.y, f.x.h, f.x.gates, b.index[i], b.row[i][0], b.row[i][1], if (i == 0) b.found else .{} }) |x| if (x.ctx != null) {
+                all[n] = x;
+                n += 1;
+            };
+            try kit.mlx_ops.asyncMany(all[0..n]);
+        }
+        b.x = .{ .h = g.escape(f.x.h), .gates = g.escape(f.x.gates), .y = g.escape(f.x.y), .norm = f.x.norm };
+        const side = f.w.side.?;
+        // This forward's; the next one's own must not find them there.
+        b.picks = try g.a.dupe(?A, side.picks);
+        @memset(side.picks, null);
+    }
+
+    /// Behind layer 0, goes on with the first `counts[u]` rows of each user. The rows then, whose slices are the caller's to free; null if that is all.
+    fn leading(f: *Flow, counts: []const u32) !?facts.Rows {
+        const g = f.g;
+        const was = f.rows;
+        var n: usize = 0;
+        for (counts) |x| n += x;
+        if (n == was.tokens.len) return null;
+        const now = try was.leading(g, counts);
+        errdefer now.deinit(g);
+        try f.pass(.{ .h = try was.leadingOf(g, f.x.h, 0, counts), .gates = try was.leadingOf(g, f.x.gates, 0, counts), .y = try was.leadingOf(g, f.x.y, 0, counts), .norm = f.x.norm });
+        f.beside.ids = try was.leadingOf(g, f.beside.ids, 0, counts);
+        if (f.w.layers[0].attention.index != null) f.beside.index[0] = try was.leadingOf(g, f.beside.index[0], 0, counts);
+        f.silent = try was.leadingOf(g, f.silent, 0, counts);
+        if (f.found.ctx != null) f.found = try was.leadingOf(g, f.found, 1, counts);
+        for (f.w.side.?.picks) |*p| if (p.*) |x| {
+            p.* = g.escape(try was.leadingOf(g, x, 0, counts));
+            _ = mlx.mlx_array_free(x);
+        };
+        // Fewer rows may leave a group open that all would have finished: its first rows are then not asked for.
+        for (counts, f.c.positions[0..now.users], 0..) |x, at, u| if (!indexer.finishes(at, x)) {
+            for (0..f.w.layers.len) |i| f.open[i * now.users + u] = .{};
+        };
+        f.rows = now;
+        if (n <= 8 and f.link == .reads) f.link = .waits;
+        return now;
+    }
+
+    /// Goes on behind the layers of `b`.
+    fn goOn(f: *Flow, b: *const start.Begun) !void {
+        @memcpy(f.beside.index[0..b.layers], b.index[0..b.layers]);
+        for (f.w.side.?.picks, b.picks) |*o, p| if (p) |x| {
+            if (o.*) |old| _ = mlx.mlx_array_free(old);
+            o.* = f.g.escape(x);
+        };
+        try f.pass(b.x);
+    }
+
+    /// Writes the rows that `b`'s layers read into their caches for good: with `now`, of the layers built so far, in one hand-over, or with
+    /// this forward's last row.
+    fn write(f: *Flow, b: *const start.Begun, when: union(enum) { now: []const A, last }) !void {
+        var lg = f.g.scope();
+        defer lg.deinit();
+        f.c.g = &lg;
+        var views: [start.most_layers]kit.abi.plugin.KvView = @splat(.{});
+        defer for (&views) |*v| kit.bases.kv.release(f.c, v);
+        var all: [most_first + 2 * start.most_layers]A = undefined;
+        const at = if (when == .now) when.now.len else 0;
+        for (views[0..b.layers], b.row[0..b.layers], 0..) |*v, row, i| {
+            f.c.layer = @intCast(i);
+            v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, f.c.caches[0], f.c.positions[0], row[0], row[1]);
+            all[at + 2 * i ..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+        }
+        const n = at + 2 * b.layers;
+        switch (when) {
+            .now => |xs| {
+                @memcpy(all[0..at], xs);
+                try kit.mlx_ops.asyncMany(all[0..n]);
+            },
+            .last => try f.pass(.{ .h = f.x.h, .gates = f.x.gates, .y = try facts.after(&lg, f.x.y, all[0..n]), .norm = f.x.norm }),
+        }
+    }
+
+    /// Sublayer `half` (0 attention, 1 feed-forward) of layer `i` reads `x`. Where a table comes within the next sublayers, as many as it has
+    /// products, one of those goes beside the launch that made `x`: few cores work there, and it reads almost nothing. Not in front of the
+    /// first sum: the GPU would wait there for the ranks to exchange the tables' rows.
+    fn withProduct(f: *Flow, lg: *Graph, i: usize, half: usize, x: A) !A {
+        if (f.rows.tokens.len != 1) return x;
+        const at = 2 * i + half;
+        const layers = if (f.made) |b| b.layers else f.w.layers.len;
+        for (f.w.tables, 0..) |*t, k| {
+            const n = t.products();
+            // A step begun ahead that ends before the table would make them for nothing.
+            if (n > engram.most_early or at == 0 or at >= 2 * t.at or at + n < 2 * t.at or t.at >= layers) continue;
+            const j = at + n - 2 * t.at;
+            const y = try t.matrix(j).times(lg, try f.tableRow(lg, t, k));
+            f.made_early[j] = try f.g.keep(y);
+            return facts.beside(lg, x, y);
+        }
+        return x;
+    }
+
+    /// What table `k`'s products read, `[rows, ..]`. One row's of all tables are made in one launch, with the first table's.
+    fn tableRow(f: *Flow, lg: *Graph, t: *const engram.Table, k: usize) !A {
+        const n: c_int = @intCast(k);
+        if (f.ready == null and f.rows.tokens.len == 1 and f.dt == .bfloat16) if (try engram.rowsAtOnce(lg, f.w.tables, f.found)) |all| {
+            f.ready = try f.g.keep(all);
+        };
+        if (f.ready) |all| return lg.sliceAxis(all, 0, n, n + 1);
+        return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
+    }
+
     /// The row layer `i`'s attention reads, with what the layer keeps of all rows in the caches.
     fn append(f: *Flow, lg: *Graph, i: usize) !struct { a: fast.hc.Entered, held: attn.Held } {
         const cfg = f.w.cfg;
@@ -233,14 +440,56 @@ const Flow = struct {
         const eps = streams.epsOf(cfg);
         f.c.g = lg;
         f.c.layer = @intCast(i);
+        // A table's launch waits itself for one row's sum, not for more.
+        if (f.rows.tokens.len != 1) for (f.w.tables) |*t| if (t.at == i) try f.land();
         var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
-            const e = try lg.reshape(try lg.sliceAxis(f.found, 0, @intCast(k), @intCast(k + 1)), shape(f.found)[1..]);
-            h = try streams.settled(lg, try engram.addedTo(lg, t, try streams.settle(lg, h, eps), e, f.silent, f.dt), f.dt);
+            const row = try f.tableRow(lg, t, k);
+            h = try streams.settled(lg, try engram.settledWith(lg, t, h, row, &f.made_early, f.silent, eps), f.dt);
+            for (&f.made_early) |*y| if (y.ctx != null) {
+                products_early += 1;
+                f.g.drop(y.*);
+                y.* = .{};
+            };
         };
-        const a = try streams.enter(lg, h, &l.attn_site, eps);
-        if (l.attention.index) |*index| f.beside.index[i] = try f.g.keep(try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], a.x));
-        return .{ .a = a, .held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x) };
+        var early = try attn.begin(cfg, &l.attention, lg, &f.rows, h, &l.attn_site, eps);
+        var a = if (early) |*e| e.first.a else try streams.enter(lg, h, &l.attn_site, eps);
+        if (f.due) |due| {
+            f.due = null;
+            var all: [most_first]A = undefined;
+            var n: usize = 0;
+            const five: [3]A = if (early) |*e| .{ e.first.coeff, e.first.q, e.first.kv } else @splat(.{});
+            for ([_]A{ a.x, a.h, a.gates } ++ five) |x| if (x.ctx != null) {
+                all[n] = x;
+                n += 1;
+            };
+            if (due.late) |b| {
+                try f.write(b, .{ .now = all[0..n] });
+                f.c.g = lg;
+                f.c.layer = @intCast(i);
+            } else try kit.mlx_ops.asyncMany(all[0..n]);
+        }
+        // The first readers of that launch: they wait for its numbers, or for `x`.
+        const read = if (early) |*e| &e.first.coeff else &a.x;
+        read.* = try f.withProduct(lg, i, 0, read.*);
+        const begun = if (early) |*e| e else null;
+        const q = try attn.firstQuery(cfg, &l.attention, lg, &f.rows, a.x, begun);
+        const long = try attn.Long.of(cfg, &l.attention, lg, &f.rows, a.x);
+        var absorbed: ?A = null;
+        if (l.attention.index) |*index| {
+            var raw = try index.key.times(lg, a.x);
+            if (long) |*s| raw = try facts.after(lg, raw, &s.raw);
+            if (q) |x| absorbed = try attn.absorbed(&l.attention, lg, &f.rows, x, raw);
+            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed);
+            if (long) |*s| row = try facts.after(lg, row, &.{ s.low, s.own });
+            f.beside.index[i] = try f.g.keep(row);
+        }
+        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null);
+        held.absorbed = absorbed;
+        if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
+            o.* = lg.escape(x);
+        };
+        return .{ .a = a, .held = held };
     }
 
     /// Layer `i`'s attention; `f.x` is then what its feed-forward part begins with. `tail`: for the last row alone.
@@ -250,6 +499,7 @@ const Flow = struct {
         const in = try f.append(lg, i);
         defer in.held.deinit();
         var a = in.a;
+        if (!tail) forms.ran(.layers, f.rows.tokens.len);
         if (tail) {
             f.rows = try f.rows.last(f.g);
             a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
@@ -257,26 +507,27 @@ const Flow = struct {
         var picked: ?A = null;
         const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked), a.h, switch (l.mlp) {
             .dense => null,
-            .experts => |*e| e.next(),
+            .experts => |*e| e.next(f.rows.tokens.len),
         });
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
             if (side.picks[k]) |old| _ = mlx.mlx_array_free(old);
             side.picks[k] = lg.escape(p);
         };
-        try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out });
+        try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out, .waits = f.waits() });
     }
 
     fn feedForwardIn(f: *Flow, lg: *Graph, i: usize) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
-        const m = try streams.enter(lg, f.x, &l.mlp_site, eps);
+        var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
+        m.x = try f.withProduct(lg, i, 1, m.x);
         const own = switch (l.mlp) {
             .dense => |*d| try ff.dense(lg, d, m.x),
             .experts => |*e| try ff.experts(lg, cfg, e, m.x, f.rows.users == f.rows.tokens.len),
         };
         const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next());
-        try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out });
+        try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits() });
         if (std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null) {
             try f.r.capture(f.g, @intCast(i), try lg.reshape(try streams.settle(lg, f.x, eps), &.{ f.r.slots, f.r.rows, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) }));
         }
@@ -305,8 +556,23 @@ const Flow = struct {
     /// `x` becomes the rows' state, and nothing holds the state before.
     fn pass(f: *Flow, x: streams.Streams) !void {
         const old = f.x;
-        f.x = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm };
+        f.x = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm, .waits = x.waits };
         for ([_]A{ old.h, old.gates, old.y }) |o| f.g.drop(o);
+    }
+
+    /// Whether the launch that reads the next sum waits for it itself: then nothing may stand between the two.
+    fn waits(f: *const Flow) bool {
+        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.takes(.inside, f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
+    }
+
+    /// Makes `x.y` an array of the GPU's, if it is a sum that its reader was to wait for: MLX waits for it.
+    fn land(f: *Flow) !void {
+        if (!f.x.waits) return;
+        const y = try facts.landed(f.g, f.x.y, f.x.h, f.x.h);
+        f.g.drop(f.x.y);
+        f.x.y = y;
+        f.x.waits = false;
+        fast.waits.used.handed += 1;
     }
 
     /// The ranks' sum of `part`, for the GPU, which makes `own`. `next` are the matrices it needs behind the sum.
@@ -314,22 +580,14 @@ const Flow = struct {
         if (!f.c.tp.active()) return part;
         const full = try f.c.tp.allSum(g, part);
         if (f.link == .hops) return facts.hop(g, full);
+        if (f.waits()) {
+            fast.waits.used.sums += 1;
+            return full;
+        }
         const read = if (f.link == .reads) if (next) |n| try fast.ahead.read(g, &n, part) else null else null;
         return facts.landed(g, full, own, read orelse own);
     }
 };
-
-/// Gives the GPU those of `xs` that are there.
-fn handOver(g: *Graph, xs: []const A) !void {
-    const there = try g.a.alloc(A, xs.len);
-    defer g.a.free(there);
-    var n: usize = 0;
-    for (xs) |x| if (x.ctx != null) {
-        there[n] = x;
-        n += 1;
-    };
-    if (n > 0) try kit.mlx_ops.asyncMany(there[0..n]);
-}
 
 const Head = struct {
     pub const Weights = weights.Matrix;

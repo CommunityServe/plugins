@@ -102,6 +102,33 @@ pub const Rows = struct {
         };
     }
 
+    /// The first `counts[u]` rows of each user. The slices are `g`'s allocator's.
+    pub fn leading(r: *const Rows, g: *Graph, counts: []const u32) !Rows {
+        const starts = try g.a.alloc(u32, r.users + 1);
+        errdefer g.a.free(starts);
+        starts[0] = 0;
+        for (starts[0..r.users], starts[1..], counts) |from, *to, n| to.* = from + n;
+        const tokens = try g.a.alloc(Token, starts[r.users]);
+        errdefer g.a.free(tokens);
+        for (counts, r.starts[0..r.users], starts[0..r.users]) |n, from, to| @memcpy(tokens[to..][0..n], r.tokens[from..][0..n]);
+        return .{
+            .tokens = tokens,
+            .users = r.users,
+            .starts = starts,
+            .indexed = try r.leadingOf(g, r.indexed, 0, counts),
+            .group = try r.leadingOf(g, r.group, 0, counts),
+            .window = try r.leadingOf(g, r.window, 0, counts),
+        };
+    }
+
+    /// Those rows of `x`, which has these along `axis`.
+    pub fn leadingOf(r: *const Rows, g: *Graph, x: A, axis: usize, counts: []const u32) !A {
+        const each = try g.a.alloc(A, r.users);
+        defer g.a.free(each);
+        for (each, counts, r.starts[0..r.users]) |*o, n, from| o.* = try g.sliceAxis(x, axis, @intCast(from), @intCast(from + n));
+        return if (each.len == 1) each[0] else g.concat(each, @intCast(axis));
+    }
+
     /// The rows of user `u` in `x` `[rows, ..]`.
     pub fn of(r: *const Rows, g: *Graph, x: A, u: usize) !A {
         return g.sliceAxis(x, 0, @intCast(r.starts[u]), @intCast(r.starts[u + 1]));
@@ -166,9 +193,30 @@ pub fn turned(g: *Graph, x: A, angles: A) !A {
     return if (width == n) tail else g.concat(&.{ try g.sliceAxis(x, last, 0, width - n), tail }, @intCast(last));
 }
 
+/// Gives the GPU those of `xs` that are there, then `last`, in one call.
+pub fn handOver(g: *Graph, xs: []const A, last: A) !void {
+    const there = try g.a.alloc(A, xs.len + 1);
+    defer g.a.free(there);
+    var n: usize = 0;
+    for (xs) |x| if (x.ctx != null) {
+        there[n] = x;
+        n += 1;
+    };
+    if (last.ctx != null) {
+        there[n] = last;
+        n += 1;
+    }
+    if (n > 0) try kit.mlx_ops.asyncMany(there[0..n]);
+}
+
 /// `x`, computed once `first` are.
 pub fn after(g: *Graph, x: A, first: []const A) !A {
     return tied(g, &.{x}, first);
+}
+
+/// `x`, whose readers also wait for `other`. MLX encodes `other` right behind what makes `x`, so the two run side by side.
+pub fn beside(g: *Graph, x: A, other: A) !A {
+    return tied(g, &.{ other, x }, &.{});
 }
 
 /// `x`, which came over the link, as an array of the stream that makes `own`, computed once `first` is. The GPU waits for the CPU by a fast

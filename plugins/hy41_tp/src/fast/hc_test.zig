@@ -198,3 +198,80 @@ test "hy41_tp gpu streams: a row has the same words alone and among 16, over man
         try t.expectEqualSlices(u16, first, again);
     }
 }
+
+/// The words of all that `enter` made of one row: the input, the gates, the streams.
+const Made = struct {
+    x: []const u16,
+    gates: []const u32,
+    h: []const u32,
+
+    fn of(g: *l.Graph, e: hc.Entered) !Made {
+        return .{ .x = try tk.words(g, e.x), .gates = @ptrCast(try floats(g, e.gates)), .h = @ptrCast(try floats(g, e.h)) };
+    }
+
+    fn same(a: *const Made, b: *const Made) bool {
+        return std.mem.eql(u16, a.x, b.x) and std.mem.eql(u32, a.gates, b.gates) and std.mem.eql(u32, a.h, b.h);
+    }
+};
+
+test "hy41_tp gpu streams: a row alone, whose streams are made twice, has the words of the text that reads them back, also at the head" {
+    try tk.needNax();
+    for ([_]usize{ 8, 4 }) |mix| {
+        var c = try Case.init(1, mix);
+        defer c.host.deinit();
+        for (0..12) |round| {
+            var g = l.Graph.init(t.allocator, tk.stream());
+            defer g.deinit();
+            c.h = try c.host.normal(all, ([_]f32{ 2, 0.01, 200 })[round % 3]);
+            c.y = try c.host.normal(width, 3);
+            // Streams with nothing left to add, as a forward begins them.
+            const x = if (round == 11) try hc.settled(&g, try g.fromSlice(f32, c.h, &.{ 1, 4, width })) else try c.streams(&g);
+            const site = try c.site(&g);
+            errdefer std.debug.print("{d} mixes, round {d}\n", .{ mix, round });
+            const back = back: {
+                const held = hc.row_one_kernel;
+                hc.row_one_kernel = hc.row_kernel;
+                defer hc.row_one_kernel = held;
+                break :back try Made.of(&g, (try hc.enter(&g, x, &site, eps)) orelse return error.Declined);
+            };
+            const made = try Made.of(&g, (try hc.enter(&g, x, &site, eps)) orelse return error.Declined);
+            try t.expect(back.same(&made));
+            // The faults: the old streams are gone when the last group reads them, as if both had one buffer; the last sublayer's row is not added.
+            for ([_][2][]const u8{ .{ "(const device float4*)(stream_in + row * K)", "(const device float4*)(stream + row * K)" }, .{ "HC + i]), ny, prior", "HC + i]), 0.0f * ny, prior" } }) |f| {
+                const held = hc.row_one_kernel;
+                hc.row_one_kernel = try c.host.faulty(&held, f[0], f[1]);
+                defer hc.row_one_kernel = held;
+                const other = try Made.of(&g, (try hc.enter(&g, x, &site, eps)) orelse return error.Declined);
+                try t.expectEqual(round == 11, back.same(&other));
+            }
+        }
+    }
+}
+
+test "hy41_tp gpu streams: the new streams never lie in the old ones' buffer, though nothing else holds that" {
+    try tk.needNax();
+    var c = try Case.init(1, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const site = try c.site(&g);
+    const want = try Made.of(&g, (try hc.enter(&g, try c.streams(&g), &site, eps)) orelse return error.Declined);
+    for (0..8) |round| {
+        var old: ?[*]const f32 = null;
+        const got: hc.Entered = made: {
+            var own = g.scope();
+            defer own.deinit();
+            var x = try c.streams(&own);
+            // A buffer that MLX's own kernels could take over: made by the GPU, and held by the launch alone once `own` is gone.
+            x.h = try own.addScalar(x.h, 0);
+            try kit.mlx_ops.eval(x.h);
+            old = kit.mlx.mlx_array_data_float32(x.h);
+            const e = (try hc.enter(&own, x, &site, eps)) orelse return error.Declined;
+            break :made .{ .x = try g.keep(e.x), .h = try g.keep(e.h), .gates = try g.keep(e.gates) };
+        };
+        try kit.mlx_ops.eval(got.h);
+        errdefer std.debug.print("round {d}\n", .{round});
+        try t.expect(old != null and old != kit.mlx.mlx_array_data_float32(got.h));
+        try t.expect(want.same(&(try Made.of(&g, got))));
+    }
+}

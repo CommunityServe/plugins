@@ -15,10 +15,25 @@ pub const least = 16;
 /// `x` `[R, k]` times the matrix `w` of 8 bits, F32 `[R, n]`.
 pub fn times(g: *l.Graph, w: l.Packed, x: Array, bits: c_int) !Array {
     const rows, const k = ops.shape(x)[0..2].*;
+    if (rows == 1) if (try row(g, w, x, bits)) |y| return y;
     const wide = try g.astype(x, .float32);
     if (rows <= l.Packed.few or rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
     const full = try g.concat(&.{ wide, try g.zeros(&.{ least - rows, k }, .float32) }, 0);
     return g.sliceAxis(try g.qmm(full, w.w, w.scales, w.biases, l.Packed.group, bits), 0, 0, rows);
+}
+
+pub var row_kernel: l.Kernel = .{ .name = "hy41tp_head_row", .inputs = &.{ "x", "w", "s", "b" }, .outputs = &.{"out"}, .body = @embedFile("kernels/head_row.metal") };
+
+/// `times` for one row in the words of MLX's product. That one takes numbers of one type alone, so MLX writes all scales and biases out in F32
+/// before each. Null where it does not serve the call.
+pub fn row(g: *l.Graph, w: l.Packed, x: Array, bits: c_int) !?Array {
+    const sh = ops.shape(x);
+    if (bits != 8 or sh.len != 2 or sh[0] != 1 or ops.shape(w.w).len != 2) return null;
+    const n = ops.shape(w.w)[0];
+    // MLX multiplies other shapes by another kernel.
+    if (@rem(sh[1], 512) != 0 or @rem(n, 8) != 0 or !l.is(x, .bfloat16, sh) or !w.has(&.{n}, sh[1], 8) or !l.ready(g.s)) return null;
+    const out = try l.launch(g, &row_kernel, &.{ x, w.w, w.scales, w.biases }, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", sh[1] }}, 1, .{.{ &.{ 1, n }, .float32 }});
+    return out[0];
 }
 
 const t = std.testing;
@@ -34,14 +49,14 @@ fn check(h: *tk.Host, m: *const tk.Matrix, rows: usize, step: usize, near: f64) 
     const out = try times(&g, w, in, 8);
     try t.expect(l.is(out, .float32, &.{ r, @intCast(m.n) }));
     const got = try floats(&g, out);
-    const row = try h.alloc(f64, m.k);
+    const line = try h.alloc(f64, m.k);
     var far: f64 = 0;
     var size: f64 = 0;
     for (0..rows) |i| {
-        for (row, x[i * m.k ..][0..m.k]) |*o, v| o.* = v;
+        for (line, x[i * m.k ..][0..m.k]) |*o, v| o.* = v;
         var n: usize = 0;
         while (n < m.n) : (n += step) {
-            const want = m.dot(n, row);
+            const want = m.dot(n, line);
             far += (got[i * m.n + n] - want) * (got[i * m.n + n] - want);
             size += want * want;
         }
@@ -71,4 +86,25 @@ test "hy41_tp gpu head: a rank's half of the vocabulary at 1 to 128 rows" {
     for ([_]usize{ 1, 2, 5 }) |rows| try check(&h, &m, rows, 97, 1e-5);
     // The matrix unit reads F32 with 11 bits of its 24.
     for ([_]usize{ 6, 16, 128 }) |rows| try check(&h, &m, rows, 97, 1e-3);
+}
+
+test "hy41_tp gpu head: the head's product of one row has the words of MLX's" {
+    try tk.needNax();
+    var h = tk.Host.init(6);
+    defer h.deinit();
+    const m = try h.matrix(60416, 3072, 8, 0.05);
+    for ([_]f32{ 0.01, 1, 30 }) |spread| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try m.arrays(&g, &.{60416});
+        const x = try tk.bf16Array(&g, try h.normal(3072, spread), &.{ 1, 3072 });
+        const wide = try g.astype(x, .float32);
+        const long = try floats(&g, try g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, 8));
+        try t.expectEqualSlices(u32, @ptrCast(long), @ptrCast(try floats(&g, (try row(&g, w, x, 8)) orelse return error.Declined)));
+        // The fault: a byte's neighbour.
+        const held = row_kernel;
+        row_kernel = try h.faulty(&held, "(c >> 16) & 255u", "(c >> 8) & 255u");
+        defer row_kernel = held;
+        try t.expect(!std.mem.eql(u32, @ptrCast(long), @ptrCast(try floats(&g, (try row(&g, w, x, 8)) orelse return error.Declined))));
+    }
 }

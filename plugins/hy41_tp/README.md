@@ -11,8 +11,9 @@ enough). Every other pack of that type, EXL3 packs among them, stays with [`hy4f
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
-- Peak: two conversations of 998,368 tokens each, answered at the same time, took 191 GB on the first Mac and 174 GB on the second (0.3.0, context
-  1,048,576, the fork's server below). The least free memory was 23 % and 21 %, nothing was swapped out and no request was refused.
+  Of the head it holds the upper four bits a second time by the same rule, 0.09 GB.
+- Peak: two conversations of 998,368 tokens each, answered at the same time, took 156.7 GB on the first Mac and 156.6 GB on the second (0.3.3, context
+  1,048,576, the fork release below). The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
 - The same server and the same build of this plugin on both Macs, and an mlx-serve newer than 26.12.6:
 
@@ -20,20 +21,23 @@ enough). Every other pack of that type, EXL3 packs among them, stays with [`hy4f
 |---|---|
 | `Caps.tensor_batched`, `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | Required |
 | A plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)) | No drafter |
-| Tensor groups that cut a saved prompt inside its sliding window, not on mlx-serve main yet | Some next turns read more again, see [Saved prompts](#saved-prompts) |
-| `PassHooks.keeps_pool`, `Caps.tensor_lazy_ids`, not on main | The server empties its buffer pool between two passes of a prompt, and does not overlap decode steps |
+| Tensor groups that cut a saved prompt inside its sliding window ([#2129](https://github.com/ddalcu/mlx-serve/pull/2129)) | Some next turns read more again, see [Saved prompts](#saved-prompts) |
+| `NativeDrafter.plain_rounds`, not on main yet | One request's plain steps are slower, [see below](#one-requests-plain-steps) |
+| `NativeDrafter.plain_sampled`, not on main yet | The same for a request with a temperature |
+| `kit.blocks.fence_inside` in the kit, with the MLX patch `mlx-metal-fence-inside` in the server, not on main yet | MLX's own launches ring and wait for the link |
+| `PassHooks.keeps_pool`, not on main | The server empties its buffer pool between two passes of a prompt |
 
 ## Saved prompts
 
 The server keeps each prompt on both Macs, normally all of it but its last token, and not the answer. The next turn of a chat goes on from there:
 it reads the last answer and the new message.
 
-On mlx-serve main a tensor group can use a saved prompt of this model only whole, because the sliding layers keep a ring of the last rows. A request that
+Before #2129 a tensor group could use a saved prompt of this model only whole, because the sliding layers keep a ring of the last rows. A request that
 leaves the saved prompt before its end cannot use it: the last message was edited, or another chat begins with the same long text. The server then goes
 on from the longest earlier prompt that is still saved and stands whole at the start of the new one. If there is none, it reads everything again.
 
 A server that cuts inside the ring goes on from where the two prompts part, if that is within about the last 2,048 tokens of the saved one, or
-anywhere in a prompt too short for the ring to have dropped rows. Further back it does as main does.
+anywhere in a prompt too short for the ring to have dropped rows. Further back it does as before.
 
 ## Make the two packs
 
@@ -61,7 +65,7 @@ Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the
 This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
 server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
 under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork's releases also call `rank_bytes` with its arguments in different orders. Neither server
+mlx-serve main and the fork's older releases also call `rank_bytes` with its arguments in different orders. Neither server
 notices: a library built for the other one can crash it when the model loads.
 
 ```sh
@@ -109,29 +113,52 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 
 ## Speed
 
-Two M5 Ultra with 256 GB each, macOS 27.2.1, experts at 4 bits, drafter on, greedy, thinking off, measured on 26 December on the fork release
-[`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), started with `MLX_METAL_FAST_SYNCH=1` and
-`--prefill-decode-share 0`. That server has what the table above calls not on main, and a newer kernel for 8-bit matrices in its kit. Not measured: this version, mlx-serve main, other chips.
+Two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. Tokens a second of all requests together.
 
-Tokens a second of all users together, while all of them write. Version 0.3.0, 400 tokens a reply (copy task with 16 and 32 users: 1,200),
-middle of two waves (three with one user):
+### On our fork's server
 
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+Release [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), with `JACCL_KEEP_AWAKE=10` set on both Macs. It keeps the link awake and is off by default; without it expect less. Replies of 400 tokens.
+
+| Requests at once | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| New code | 173 | 243 | 353 | 534 | 782 | 1,185 |
-| Copy task: a file again with type hints | 360 | 552 | 776 | 1,183 | 1,641 | 1,560 |
-| Stories | 78.0 | 137 | 224 | 305 | 496 | 744 |
+| New code, greedy | 204 | 258 | 391 | 565 | 814 | 1,247 |
+| Prose, greedy | 120 | 162 | 260 | 369 | 508 | 770 |
+| Prose, greedy, no drafts | 123 | – | – | – | 499 | – |
 
-Version 0.3.1 with 32 users, one load: 1,196, 2,100 and 743. Its draft rounds read up to 384 tokens, 192 before.
+These count the time while all of them write.
 
-The copy task repeats much of its prompt, which suits drafts. Stories gain little from them: one user without drafts gets 76.3.
+| Prompt tokens | 500 | 8K | 32K | 128K |
+|---|---:|---:|---:|---:|
+| Seconds to the first token, one request | 0.154 | 1.52 | 5.98 | 25.1 |
 
-One user, a new prompt with nothing cached, first token in seconds:
+### On the official server
 
-| Prompt | 500 | 8K | 32K | 64K | 128K | 256K | 512K |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 0.3.0 | 0.173 | 1.54 | 5.98 | 12.2 | 25.6 | 57.5 | 146.0 |
-| 0.3.1 | - | - | 5.92 | - | 24.6 | - | 113.9 |
+ddalcu/mlx-serve `ed5aaa328`, this plugin built with its kit, against the same source on our server. **One load a server.** The rows for one request are means over 6 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
+
+| Requests at once | Our server | Official server | Slower by |
+|---|---:|---:|---:|
+| 1, new code, greedy, drafts | 183.0 | 175.4 | 3.4 % |
+| 1, new code, greedy, no drafts | 119.0 | 101.8 | 14.5 % |
+| 1, prose, temperature 0.9, drafts | 111.4 | 99.8 | 10.4 % |
+| 1, prose, temperature 0.9, no drafts | 115.6 | 101.0 | 12.6 % |
+| 4, new code, greedy, drafts | 294.7 | 275.1 | 6.6 % |
+| 4, prose, greedy, drafts | 245.6 | 232.1 | 5.5 % |
+| 4, greedy, no drafts | 246.9 | 236.8 | 4.1 % |
+| 16, new code, greedy, drafts | 645.4 | 566.4 | 12.2 % |
+| 16, prose, greedy, drafts | 471.9 | 448.5 | 5.0 % |
+
+Peak memory in these runs: 127.8 GB a Mac on both servers.
+
+What it goes without on main:
+
+- One request's next plain step does not begin before the host has read the token.
+- Launches do not wait for the link themselves; MLX does it with launches of its own.
+- The kit's 8-bit kernel for more than 16 rows is the older, slower one.
+
+Main also reads a prompt's last token in a pass of its own, our server in the pass before it. The two round differently, so the same prompt can get
+other words: none of 12 greedy replies without drafts was the same on both servers. That this one difference explains all 12 is read from the code, not measured.
+
+Not measured: other chips.
 
 ## Limits
 
@@ -152,8 +179,29 @@ and a note of the changes into each pack.
 The drafter guesses up to 7 tokens a round, for one request or for several together. A group of requests whose drafts do not pay goes 32 rounds
 without the drafter, then tries again; each time that fails at once it waits twice as long, up to 128 rounds.
 
-In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
-logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
+In a greedy draft round the two ranks exchange each row's likeliest token and its score, and so they do in a greedy plain step where the server knows
+`plain_rounds`. Any other plain step and a sampled round exchange all logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
+
+## Rounds and steps of a few rows
+
+These need nothing newer from the server than drafts do:
+
+- **Rounds of 1 to 4 requests.** The next round starts, and runs layer 0, before the host has read its drafts. A greedy request's next drafts start behind the
+  round before: the GPU counts the drafts that stay. With a temperature the server draws and says which stay, so there they wait. A round of fewer than 8
+  rows runs layer 0 with all 8 and rounds there as 8 rows do.
+- **Rounds and plain steps of 2 to 8 rows in all** take the kernels a row alone has where they gave the same words. Every 8-bit product runs in
+  one vector kernel, which gives each row the number it gets alone. MLX's kernels for few rows round otherwise.
+
+## One request's plain steps
+
+Where the server asks the drafter for plain steps (`plain_rounds`), the first four layers of the next step start on the GPU before the host has read the
+token. With `plain_sampled` a request with a temperature gets the same. The replies stay the same, and only a request that runs alone gains.
+
+Where the server's MLX lets a kernel look at the link itself, the launches that make a part of a sum tell the CPU so themselves, and those that read a sum
+wait for it themselves. This needs `MLX_METAL_FAST_SYNCH=1` in the environment of both servers. Such a launch gives up after some seconds: the
+server then ends its requests with an error and exits.
+
+The log says at load when the library was built for a server without `plain_rounds`. It serves there, one user's steps are slower.
 
 ## How the pack stores its tensors
 
@@ -182,6 +230,9 @@ rows are the vocabulary.
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
+| `src/start.zig` | the first layers of the next plain step, begun behind the one before |
+| `src/gap.zig` | what a draft round starts before the host has read the one before, with counts |
+| `src/forms.zig` | what a round or a step of a few rows does otherwise than the plainest way |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |

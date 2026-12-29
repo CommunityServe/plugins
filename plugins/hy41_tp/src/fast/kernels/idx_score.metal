@@ -3,7 +3,7 @@
 // `scores` [R, n] holds nothing from a row's own group on. The factor all heads share is left out.
 // meta, 8 ints a row: {user, .., .., groups before the row's own, n, ..}. A threadgroup is a simdgroup: ROWS rows of one user (1, or 4 of a
 // prompt, which read each key once for all four) and every so many-th tile of 32 groups.
-// copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_attn.metal at 60ae12c3, its scores; edits: 16 heads weighed and added up, several users.
+// copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_attn.metal, its scores; edits: 16 heads weighed and added up, several users.
 constexpr int HEADS = 16, DIM = 128, ROT = 64, GROUP = 4, STEPS = DIM / 16;
 static_assert(ROWS == 1 || ROWS == 4, "one or four rows");
 const uint lane = thread_index_in_simdgroup;

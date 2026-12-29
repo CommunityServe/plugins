@@ -4,6 +4,8 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
+const after = @import("../rows.zig").after;
+const forms = @import("../forms.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -13,9 +15,9 @@ pub const max_rows = @import("attn.zig").max_rows;
 /// Up to so many rows a plan keeps the picks in the threadgroup's memory, and every number of bits has kernels.
 pub const decode_rows = 192;
 /// Calls of up to so many rows go through a plan, a prompt's too: `decode_rows`, or up to 384. More go through the kit's sorted gathers, whose
-/// tiles share a read among more slots of an expert than a pass here takes. The timing group `crowd` says from where on they are quicker.
+/// tiles share a read among more slots of an expert than a pass here takes.
 pub const round_plan_rows = 384;
-/// What `half` goes by. Only a timing or a test moves it.
+/// What `half` goes by. Only a test moves it.
 pub var planned: c_int = round_plan_rows;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
 /// among 8 rows of one request enough share one for the tiles to win. And they round within the activation: such a row has other last bits
@@ -123,7 +125,8 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
     return if (l.ready(s)) null else .no_matrix_unit;
 }
 
-pub const Route = struct { ids: Array, weights: Array };
+/// The router's picks, u32 and F32 `[R, 16]`. `twice`: the ids doubled, where the router made them too.
+pub const Route = struct { ids: Array, weights: Array, twice: ?Array = null };
 
 pub fn routeRefusal(s: kit.mlx_ops.Stream, logits: Array, bias: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(logits);
@@ -137,6 +140,99 @@ pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
     if (routeRefusal(g.s, logits, bias) != null) return null;
     const r = (try kit.blocks.moe.router_kernel.moeRouterTopK(g.s, logits, bias, topk, .sigmoid_bias, true, scale, .float32, 0, 0, null)) orelse return null;
     return .{ .ids = try g.adopt(r.inds), .weights = try g.adopt(r.norm_scores) };
+}
+
+pub var row_route_kernel: l.Kernel = .{
+    .name = "hy41tp_route_row",
+    .inputs = &.{ "x", "w", "bias", "counter" },
+    .outputs = &.{ "ids", "sigmoids", "twice", "logits" },
+    .body = @embedFile("kernels/route_row.metal"),
+};
+
+/// The same for a few rows, a row of threadgroups each, with `route_weights` behind the pick: no launch between the two could run beside the
+/// experts, whose plan waits for all ids.
+pub var rows_route_kernel: l.Kernel = .{
+    .name = "hy41tp_route_rows",
+    .inputs = &.{ "x", "w", "bias", "counter", "scale" },
+    .outputs = &.{ "ids", "weights", "twice", "logits" },
+    .body = body: {
+        @setEvalBranchQuota(4_000_000);
+        var text: [:0]const u8 = @embedFile("kernels/route_row.metal");
+        for ([_][2][]const u8{
+            .{ "const int e0 =", "const int row = int(threadgroup_position_in_grid.y);\nconst int e0 =" },
+            .{ "(const device bfloat4*)x + lane;", "(const device bfloat4*)x + row * (D / 4) + lane;" },
+            .{ "logits + e0 + r, s", "logits + row * E + e0 + r, s" },
+            .{ "counter, 1u", "counter + row, 1u" },
+            .{ "logits + e, memory", "logits + row * E + e, memory" },
+            .{ "ids[lane] = pick;", "ids[row * PICKS + lane] = pick;" },
+            .{ "twice[lane] =", "twice[row * PICKS + lane] =" },
+            .{ "  sigmoids[lane] = raw[pick];\n", "" },
+        }) |e| text = l.edited(text, e[0], e[1]);
+        var weights: [:0]const u8 = @embedFile("kernels/route_weights.metal");
+        for ([_][2][]const u8{
+            .{ "#pragma METAL fp contract(off)\nconstexpr int PICKS = 16;\nconst int lane = int(thread_index_in_simdgroup);\n", "" },
+            .{ "sigmoids[lane]", "raw[pick]" },
+            .{ "weights[lane]", "weights[row * PICKS + lane]" },
+        }) |e| weights = l.edited(weights, e[0], e[1]);
+        break :body text ++ weights;
+    },
+};
+
+pub var route_weights_kernel: l.Kernel = .{
+    .name = "hy41tp_route_weights",
+    .inputs = &.{ "sigmoids", "scale" },
+    .outputs = &.{"weights"},
+    .body = @embedFile("kernels/route_weights.metal"),
+};
+
+/// `route` of the logits `x @ router.T` in one launch and a small one for the weights, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[512, D]`, as the release has it: the
+/// words of MLX's F32 product and of the kit's kernel behind it. Null where it does not serve the call.
+pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
+    if (!routes(g, router, x, bias, 1)) return null;
+    const sh = kit.mlx_ops.shape(router);
+    const counter = try routeCounter(g);
+    const picks: [2]c_int = .{ 1, topk };
+    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+        .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
+    });
+    const weights = try l.launch(g, &route_weights_kernel, &.{ out[1], try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ &picks, .float32 }});
+    return .{ .ids = out[0], .weights = weights[0], .twice = out[2] };
+}
+
+/// Whether the launches of `routeRow` and `routeRows` serve a call of `rows`.
+fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
+    const sh = kit.mlx_ops.shape(router);
+    if (sh.len != 2 or sh[0] != 512 or @rem(sh[1], 512) != 0) return false;
+    // From these on MLX cuts its product otherwise.
+    if (sh[1] >= 16 * sh[0]) return false;
+    return l.is(router, .bfloat16, sh) and l.is(x, .bfloat16, &.{ rows, sh[1] }) and l.is(bias, .float32, sh[0..1]) and kit.mlx.metalKernelsAvailable() and kit.mlx.streamIsGpu(g.s);
+}
+
+/// Rows of a `routeRows`.
+pub const route_rows = 8;
+
+/// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
+fn routeCounter(g: *Graph) !Array {
+    return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
+}
+
+/// `routeRow` for 2 to 8 rows `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
+    const r = kit.mlx_ops.shape(x)[0];
+    if (r < 2 or r > route_rows or !routes(g, router, x, bias, r)) return null;
+    const sh = kit.mlx_ops.shape(router);
+    const picks: [2]c_int = .{ r, topk };
+    const out = try l.launch(g, &rows_route_kernel, &.{ x, router, bias, try routeCounter(g), try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ sh[0] * 16, r, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+        .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ &.{ r, sh[0] }, .float32 },
+    });
+    return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
+}
+
+/// Has Metal compile `routeRows`' text, on a layer's own router: one first launched in a reply would stop it. How many it made.
+pub fn makeRoute(g: *Graph, router: Array, bias: Array) !usize {
+    const to = (try routeRows(g, router, try g.zeros(&.{ route_rows, kit.mlx_ops.shape(router)[1] }, .bfloat16), bias, 1)) orelse return 0;
+    try kit.mlx_ops.eval(to.ids);
+    return 1;
 }
 
 var plan_kernel: l.Kernel = .{
@@ -203,8 +299,8 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
     return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
 }
 
-/// What `passes` gives, by the kit's vector kernels: at most 8 rows. Null where they do not serve a call.
-pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array) !?Array {
+/// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
+pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
@@ -217,9 +313,76 @@ pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array) !?Array {
         for (&banks, 0..) |*b, from| b[i] = try g.sliceAxis(all, 0, @intCast(from), 2 * d.experts - 1 + @as(c_int, @intCast(from)));
     }
     const gate, const up = banks;
-    const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
+    const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice orelse try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
+    if (d.r == 1 and down_row_ready and downRowTakes(g, w, d)) return try downRow(g, w, d, try g.adopt(act), try g.reshape(ids, &.{topk}));
     const parts = (try moe.gather_qmv.gatherQmv(g.s, try g.adopt(act), w.down.w, w.down.scales, w.down.biases, try g.reshape(ids, &.{d.r * topk}), bits, group, .affine, true)) orelse return null;
     return try g.adopt(parts);
+}
+
+/// One row's second product: the kit's text for a bank with a row for each expert, with the lengths as constants, and each lane's words asked for
+/// before the first is used. Same words. It is edited while this compiles, so a change of the kit's comes along or stops the build.
+pub var down_row_kernel: l.Kernel = .{
+    .name = "hy41tp_down_row",
+    .inputs = &.{ "x", "w_q", "scales", "biases", "inds" },
+    .outputs = &.{"y"},
+    .header = kit.blocks.moe.gather_qmv.GQMV_AFFINE_HEADER,
+    .body = body: {
+        @setEvalBranchQuota(1_000_000);
+        var text: [:0]const u8 = down_text;
+        for ([_][2][]const u8{
+            .{ "int K = int(K_size);", "typedef bfloat T;\nconstexpr int K = INNER;" },
+            .{ "int N = int(N_size);", "constexpr int N = OUTER;" },
+            .{ "int K_by_p = K / VPW;", "constexpr int K_by_p = K / VPW;\nstatic_assert(K_by_p % 32 == 0, \"whole rounds of 32 lanes\");" },
+            .{ "int K_by_w =", "constexpr int K_by_w =" },
+            .{ "int K_by_gs =", "constexpr int K_by_gs =" },
+            .{ "float a0 = 0.0f,", "constexpr int IT = K_by_p / 32;\nmlxserve_pack_t<BITS> pw[IT];\n#pragma clang loop unroll(full)\nfor (int i = 0; i < IT; ++i) pw[i] = mlxserve_qpack<BITS>(w_q, wbase, int(lane) + 32 * i);\nfloat a0 = 0.0f," },
+            .{ "for (int pack = int(lane); pack < K_by_p; pack += 32) {\n", "#pragma clang loop unroll(full)\nfor (int i = 0; i < IT; ++i) {\n  const int pack = int(lane) + 32 * i;\n" },
+            .{ "mlxserve_pack_t<BITS> packed = mlxserve_qpack<BITS>(w_q, wbase, pack);", "mlxserve_pack_t<BITS> packed = pw[i];" },
+        }) |e| text = l.edited(text, e[0], e[1]);
+        break :body text;
+    },
+};
+/// The kit's text.
+pub const down_text = kit.blocks.moe.gather_qmv.GQMV_SOURCES[0][1];
+/// Whether one row's step may launch it: not once a load could not make it.
+pub var down_row_ready = true;
+
+/// Whether it takes this bank: whole rounds of 32 words a row, groups of 8 output rows.
+fn downRowTakes(g: *Graph, w: *const Weights, d: Shape) bool {
+    return kit.mlx.streamIsGpu(g.s) and w.bits == 4 and @rem(d.n, 8 * 32) == 0 and @rem(d.k, 8) == 0;
+}
+
+fn downRow(g: *Graph, w: *const Weights, d: Shape, act: Array, ids: Array) !Array {
+    return (try l.launch(g, &down_row_kernel, &.{ act, w.down.w, w.down.scales, w.down.biases, ids }, .{ .grid = .{ 32, d.k, topk }, .group = 32, .tall = 8 }, &.{
+        .{ "GS", l.Packed.group }, .{ "BITS", w.bits }, .{ "ACT2", 0 }, .{ "INNER", d.n }, .{ "OUTER", d.k },
+    }, 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];
+}
+
+/// The forms of the banks a load has seen: what the text of one row's second product takes from a bank.
+pub const RowForms = struct {
+    seen: [8][4]c_int = undefined,
+    n: usize = 0,
+
+    /// Whether no bank of the form of `w` came before. Past `seen` each counts as new: a text made twice costs a launch, one left out a reply's wait.
+    pub fn isNew(f: *RowForms, w: *const Weights) bool {
+        const sh = kit.mlx_ops.shape(w.down.w);
+        const form: [4]c_int = .{ sh[1], @divTrunc(sh[2] * 32, w.bits), w.bits, @intCast(@backingInt(kit.mlx.mlx_array_dtype(w.down.scales))) };
+        for (f.seen[0..f.n]) |s| if (std.mem.eql(c_int, &s, &form)) return false;
+        if (f.n < f.seen.len) {
+            f.seen[f.n] = form;
+            f.n += 1;
+        }
+        return true;
+    }
+};
+
+/// Has Metal compile that text for the bank of `w`: one first launched in a reply would stop it. How many it made.
+pub fn makeRow(g: *Graph, w: *const Weights) !usize {
+    const sh = kit.mlx_ops.shape(w.gate_up.w);
+    const d: Shape = .{ .r = 1, .k = @divTrunc(sh[3] * 32, w.bits), .n = sh[2], .experts = sh[0] };
+    if (!downRowTakes(g, w, d)) return 0;
+    try kit.mlx_ops.eval(try downRow(g, w, d, try g.zeros(&.{ topk, d.n }, .bfloat16), try g.zeros(&.{topk}, .uint32)));
+    return 1;
 }
 
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
@@ -238,28 +401,37 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
-fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array, apart: bool) !?Parts {
+fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
+    const ids = to.ids;
     if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    if (d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
+    const near = !apart and d.r == vector_rows + 1 and forms.takes(.near, @intCast(d.r));
+    if (near) forms.ran(.nears, @intCast(d.r));
+    if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
 
 /// What `close` multiplies, BF16 `[R, k + n]`: the routed sum of the latent rows `x` and the shared expert's inner numbers from the product
 /// `beside`. Up to `decode_rows` rows, but for the vector kernels' few, a row's words do not hang on how many are read with it.
-pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, ids: Array, weights: Array, apart: bool) !?Array {
+pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
-    const p = (try partsOfRows(g, w, d, x, ids, apart)) orelse return null;
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
+    const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, to.weights, beside, p.place orelse to.ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
     }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
     return out[0];
 }
 
-/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
-/// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. `apart`: each row is another request's. Null where `refusal`
-/// names a reason.
-pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array, apart: bool) !?Array {
-    if (refusal(g.s, w, h, ids, weights) != null) return null;
-    const sum = (try joined(g, w, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), ids, weights, apart)) orelse return null;
+/// What the experts read, one row's behind the shared expert's product: that runs beside the router then, not beside the experts' gate/up.
+pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
+    return if (kit.mlx_ops.shape(latent)[0] == 1) after(g, latent, &.{shared}) else latent;
+}
+
+/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
+/// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
+pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
+    if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
+    const beside = try w.shared.times(g, h, 8);
+    const sum = (try joined(g, w, try behindShared(g, try w.latent.times(g, h, 8), beside), beside, to, apart)) orelse return null;
+    if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
 }

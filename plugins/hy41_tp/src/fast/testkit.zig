@@ -45,6 +45,18 @@ pub const Host = struct {
         return x;
     }
 
+    /// The kernel `k` with a planted fault: `to` in place of `from`, which its text holds once.
+    pub fn faulty(h: *Host, k: *const l.Kernel, from: []const u8, to: []const u8) !l.Kernel {
+        const a = h.arena.allocator();
+        try std.testing.expectEqual(1, std.mem.count(u8, k.body, from));
+        const at = std.mem.indexOf(u8, k.body, from).?;
+        var bad = k.*;
+        bad.handle = null;
+        bad.name = try std.fmt.allocPrintSentinel(a, "{s}_fault", .{k.name}, 0);
+        bad.body = try std.fmt.allocPrintSentinel(a, "{s}{s}{s}", .{ k.body[0..at], to, k.body[at + from.len ..] }, 0);
+        return bad;
+    }
+
     /// `rows` rows of 32 cosines, then their 32 sines.
     pub fn angles(h: *Host, rows: usize) ![]f32 {
         const x = try h.alloc(f32, rows * 64);

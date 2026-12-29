@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
+const forms = @import("../forms.zig");
 
 const t = std.testing;
 const lane = kit.blocks.qmm.lane_qmm;
@@ -67,6 +68,9 @@ test "hy41_tp gpu products: the kit's row kernel takes each at 1 to 128 rows of 
 
 test "hy41_tp gpu products: a few rows are as near to the true ones as by the kit's kernel, and the others are the kit's" {
     try tk.needNax();
+    // Without `forms.Form.many`, whose kernel has a test of its own beside it.
+    defer forms.set(forms.every);
+    forms.set(0);
     var h = tk.Host.init(9);
     defer h.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
