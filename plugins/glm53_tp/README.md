@@ -82,6 +82,12 @@ One user, a new prompt with nothing cached, `--prefill-chunk 16384`:
 |---|---:|---:|---:|---:|---:|---:|---:|
 | First token, s | 0.276 | 1.81 | 7.34 | 15.0 | 31.1 | 67.4 | 156.6 |
 
+## Limits
+
+**Copied code can have broken words.** When GLM writes a file from the prompt again, it now and then gets a word wrong, for example `PPE` for `PEP`. Read
+copied code before you use it. With 8 to 32 users 56 of 108 such replies had at least one broken place, 3.3 in 1,000 words (0.4.0). It happens
+with one user and without drafts too. The cause is not known yet.
+
 ## The pack
 
 Either the whole release on both Macs (328 GB each, cut while it loads), or on each Mac the pack of its own rank
@@ -104,7 +110,7 @@ An FP8 weight and its `weight_scale_inv` are cut on the same axis. Main's `dist-
 This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
 server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
 under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork's releases also call `rank_bytes` with its arguments in different orders. Neither server
+mlx-serve main and the fork's releases up to `mac-20261227` also call `rank_bytes` with its arguments in different orders. Neither server
 notices: a library built for the other one can crash it when the model loads.
 
 ```sh
