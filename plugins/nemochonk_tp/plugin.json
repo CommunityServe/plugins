@@ -7,7 +7,7 @@
   "models": [
     "NemoChonk Nano and Flash as published (params.json with raw MXFP4 experts and BF16 dense weights), with an empty mlx-serve-nemochonk_tp.json in the pack folder on every Mac"
   ],
-  "requires_mlx_serve": "A server and its kit with Caps.tensor_batched and Caps.tensor_media, newer than 26.12.6, and with the kit names of ddalcu/mlx-serve#2095 (bases.tp, mlx_kernel_cache, quant.fp4, vision.splice): mlx-serve main from 0c15a6b01 on. Load it only into the server whose kit built it: DistHooks.rank_bytes takes its arguments in another order in the fork's releases up to mac-20261226. Drafts need a server that runs a plugin's own drafter on every tensor rank. Uses DistHooks.rank_bytes and PassHooks.keeps_pool where the server has them",
+  "requires_mlx_serve": "A server and its kit with Caps.tensor_batched and Caps.tensor_media, newer than 26.12.6, and with the kit names of ddalcu/mlx-serve#2095 (bases.tp, mlx_kernel_cache, quant.fp4, vision.splice): mlx-serve main from 0c15a6b01 on. Load it only into the server whose kit built it: DistHooks.rank_bytes takes its arguments in another order in the fork's releases up to mac-20261227. Drafts need a server that runs a plugin's own drafter on every tensor rank. Uses DistHooks.rank_bytes and PassHooks.keeps_pool where the server has them",
   "fixture": "kit",
   "test_step": "test",
   "maintainers": ["thoro"],

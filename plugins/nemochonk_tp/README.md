@@ -90,7 +90,7 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
 server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
 under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork release `mac-20261226` also call `rank_bytes` with its arguments in different orders. Neither server
+mlx-serve main and the fork's releases up to `mac-20261227` also call `rank_bytes` with its arguments in different orders. Neither server
 notices: a library built for the other one can fail or crash it when the model loads.
 
 ```sh
