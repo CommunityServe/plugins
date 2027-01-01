@@ -25,9 +25,8 @@ experts, layer capture. The plugin has no settings of its own; for more than 16 
 
 - **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
   of 2,048 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
-  the wire. A shorter one goes whole: two spans would read nearly every expert twice. Where the server's
-  tensor groups allow it (see below), the last pass takes a prompt's end along and files the state the next turn starts from
-  on its way. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
+  the wire. A shorter one goes whole: two spans would read nearly every expert twice. The last pass
+  takes a prompt's end along and files the state the next turn starts from on its way. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
   one block. For a request alone, every row of the block gets the bits plain decode gives it, and so does its greedy
@@ -52,20 +51,15 @@ experts, layer capture. The plugin has no settings of its own; for more than 16 
 
 ## What it needs
 
-- The same server and the same build of this plugin on both Macs, and an mlx-serve with the features below.
+- mlx-serve 27.1.1 and the same build of this plugin on both Macs.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
   Use the same chip and the same macOS on both: two unlike Macs can round the same row differently, and no error says so.
-
-| In the server or its kit | Without it |
-|---|---|
-| `Caps.tensor_batched`, a plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)), `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | Required |
-| Tensor groups that keep a prompt whose end the last pass takes along (`tensor_folds_prompt_tail`), on mlx-serve main | One short pass more for every prompt |
 
 ## Speed
 
 FP8 release on two M5 Ultra with 256 GB each, macOS 27.2.1, measured on 26 December with version 0.3.1 on the fork release
-[`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), whose tensor groups take a prompt's end along. Not measured: this version, mlx-serve main,
-other chips.
+[`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), whose tensor groups take a prompt's end along, as those of mlx-serve 27.1.1 do.
+Not measured: this version, mlx-serve 27.1.1, other chips.
 
 Tokens a second of all users together, while all of them write. Drafts on, greedy, thinking off, 200 tokens a reply,
 middle of two waves (three with one user):
@@ -107,18 +101,11 @@ An FP8 weight and its `weight_scale_inv` are cut on the same axis. Main's `dist-
 
 ## Install and test
 
-This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
-server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
-under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork's releases up to `mac-20261227` also call `rank_bytes` with its arguments in different orders. Neither server
-notices: a library built for the other one can crash it when the model loads.
+`scripts/setup.sh` stages the kit of mlx-serve 27.1.1. Load the library only into that release: under the same interface version another server can
+number the plugin's abilities in another order and misread them without an error. For another server build its kit with `zig build kit` at its
+commit, name that folder in `MLX_SERVE_KIT`, and use a fresh checkout of this repository.
 
 ```sh
-# In an mlx-serve checkout with MLX staged, at the commit of the server that will load the plugin:
-zig build kit -Doptimize=ReleaseFast
-export MLX_SERVE_KIT="$(echo "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*)"
-
-# In a fresh checkout of this repository:
 scripts/build.sh glm53_tp
 scripts/check.sh glm53_tp
 scripts/install.sh glm53_tp
@@ -127,7 +114,7 @@ scripts/install.sh glm53_tp
 `zig build gpu-test -Dmlx-lib=<mlx-serve>/lib/mlx/lib` in the plugin's folder runs every test. The kernel, split and pair tests
 need a Mac's GPU and skip elsewhere.
 
-Install on both Macs, set `"enabled": true` in `~/.mlx-serve/plugins.json`, and put
+Install on both Macs, set `"enabled": true` in `~/.mlx-serve/plugins.json` (one switch for all outside plugins), and put
 `mlx-serve-glm53_tp.json` beside `config.json` in each Mac's pack. Then start the pair with `--dist tensor`.
 
 ## Layout
