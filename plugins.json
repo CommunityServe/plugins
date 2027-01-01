@@ -1,5 +1,5 @@
 {
-  "kit": "26.12.6",
+  "kit": "27.1.1",
   "plugins": [
     {
       "name": "breeze_tts",
