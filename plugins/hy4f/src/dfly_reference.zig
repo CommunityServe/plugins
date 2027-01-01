@@ -33,11 +33,17 @@ pub const Weights = struct {
     hnorm: []f64,
     eh: []f64,
     fgate: []f64,
+    fgate1: []f64 = &.{},
+    fgate2: []f64 = &.{},
     hidden_norm: []f64,
     embed_norm: []f64,
     hc_gate: []f64,
     hc_up: []f64,
     hc_down: []f64,
+    lc_out: []f64 = &.{},
+    lc_scale: []f64 = &.{},
+    confidence_weight: []f64 = &.{},
+    confidence_bias: []f64 = &.{},
     final_norm: []f64,
 };
 
@@ -51,6 +57,7 @@ pub const Draft = struct {
     logits: [][]f64,
     /// The block's final normed hidden rows (`final_norm(hidden + residual)`), `dfly_block` of them.
     hidden: [][]f64,
+    confidence: ?[]f64 = null,
 };
 
 fn argmax(x: []const f64) u32 {
@@ -70,7 +77,8 @@ fn argmax(x: []const f64) u32 {
 pub fn draft(a: std.mem.Allocator, c: *const Config, w: *const ref.Weights, dw: *const Weights, st: *const ref.State, p: usize, t1: u32, k: usize, mut: Mutation) !Draft {
     const d = c.dfly.?;
     const hs = c.hidden_size;
-    const nb = config.dfly_block;
+    const nb = d.queryRows();
+    const from_anchor = d.logit_correction != null;
     const p0 = p + 1;
     const eps: f64 = c.rms_norm_eps;
     const x = try a.alloc([]f64, nb);
@@ -79,6 +87,10 @@ pub fn draft(a: std.mem.Allocator, c: *const Config, w: *const ref.Weights, dw: 
         const cat = try std.mem.concat(a, f64, &.{ try ref.rmsNorm(a, x[0], dw.enorm, eps), try ref.rmsNorm(a, st.hidden[p], dw.hnorm, eps) });
         const fused = try ref.matvec(a, dw.eh, cat);
         for (x[0], fused, dw.fgate) |*v, f, g| v.* += g * f;
+        if (from_anchor) {
+            for (x[1], fused, dw.fgate1) |*v, f, g| v.* += g * f;
+            for (x[2], fused, dw.fgate2) |*v, f, g| v.* += g * f;
+        }
     }
     var res: ?[][]f64 = null;
     for (dw.layers[0..d.layers], 0..) |*ly, i| {
@@ -109,20 +121,38 @@ pub fn draft(a: std.mem.Allocator, c: *const Config, w: *const ref.Weights, dw: 
         for (sum, xr, rr) |*s, u, v| s.* = u + v;
         o.* = try ref.rmsNorm(a, sum, dw.final_norm, eps);
     }
-    const out: Draft = .{ .tokens = try a.alloc(u32, k), .logits = try a.alloc([]f64, k), .hidden = hidden };
+    const out: Draft = .{
+        .tokens = try a.alloc(u32, k),
+        .logits = try a.alloc([]f64, k),
+        .hidden = hidden,
+        .confidence = if (from_anchor) try a.alloc(f64, k) else null,
+    };
     var prev = t1;
     for (0..k) |s| {
-        const hk = hidden[s + 1];
+        const hk = hidden[s + @intFromBool(!from_anchor)];
         const corr = try a.dupe(f64, hk);
+        const low = if (d.logit_correction) |lc| try a.alloc(f64, lc.rank) else null;
+        if (low) |row| @memset(row, 0);
         if (mut != .no_correction) {
             const cat = try std.mem.concat(a, f64, &.{ try ref.rmsNorm(a, hk, dw.hidden_norm, eps), try ref.rmsNorm(a, w.embed[@as(usize, prev) * hs ..][0..hs], dw.embed_norm, eps) });
             const g = try ref.matvec(a, dw.hc_gate, cat);
             const u = try ref.matvec(a, dw.hc_up, cat);
             for (g, u) |*gv, uv| gv.* = ref.silu(gv.*) * uv;
             const delta = try ref.matvec(a, dw.hc_down, g);
-            for (corr, delta) |*v, dv| v.* += dv;
+            if (low) |row| {
+                for (row, delta) |*v, dv| v.* = dv * dw.lc_scale[s];
+            } else {
+                for (corr, delta) |*v, dv| v.* += dv;
+            }
         }
         out.logits[s] = try ref.matvec(a, w.lm_head, corr);
+        if (low) |row| {
+            const delta = try ref.matvec(a, dw.lc_out, row);
+            for (out.logits[s], delta) |*v, dv| v.* += dv;
+            const features = try std.mem.concat(a, f64, &.{ hk, row });
+            const confidence = try ref.matvec(a, dw.confidence_weight, features);
+            out.confidence.?[s] = 1 / (1 + @exp(-(confidence[0] + dw.confidence_bias[0])));
+        }
         prev = argmax(out.logits[s]);
         out.tokens[s] = prev;
     }
@@ -283,7 +313,9 @@ pub fn randomWeights(a: std.mem.Allocator, c: *const Config, seed: u64) !Weights
         .mlp_up = try P.m(&rng, a, d.mlp, hs, 1.5),
         .mlp_down = try P.m(&rng, a, hs, d.mlp, 1.5),
     };
-    return .{
+    const correction_width = if (d.logit_correction) |lc| lc.intermediate_size else d.hc_inter;
+    const correction_output = if (d.logit_correction) |lc| lc.rank else hs;
+    var out: Weights = .{
         .layers = layers,
         .enorm = try P.nrm(&rng, a, hs),
         .hnorm = try P.nrm(&rng, a, hs),
@@ -291,11 +323,20 @@ pub fn randomWeights(a: std.mem.Allocator, c: *const Config, seed: u64) !Weights
         .fgate = try rng.vec(a, hs, 0.5, 0.5),
         .hidden_norm = try P.nrm(&rng, a, hs),
         .embed_norm = try P.nrm(&rng, a, hs),
-        .hc_gate = try P.m(&rng, a, d.hc_inter, 2 * hs, 1.5),
-        .hc_up = try P.m(&rng, a, d.hc_inter, 2 * hs, 1.5),
-        .hc_down = try P.m(&rng, a, hs, d.hc_inter, 1.5),
+        .hc_gate = try P.m(&rng, a, correction_width, 2 * hs, 1.5),
+        .hc_up = try P.m(&rng, a, correction_width, 2 * hs, 1.5),
+        .hc_down = try P.m(&rng, a, correction_output, correction_width, 1.5),
         .final_norm = try P.nrm(&rng, a, hs),
     };
+    if (d.logit_correction) |lc| {
+        out.fgate1 = try rng.vec(a, hs, 0.5, -0.4);
+        out.fgate2 = try rng.vec(a, hs, 0.5, 0.3);
+        out.lc_out = try P.m(&rng, a, c.vocab_size, lc.rank, 0.7);
+        out.lc_scale = try rng.vec(a, config.dfly21_drafts, 1.1, 0.5);
+        out.confidence_weight = try P.m(&rng, a, 1, hs + lc.rank, 1.0);
+        out.confidence_bias = try a.dupe(f64, &.{0.23});
+    }
+    return out;
 }
 
 const Tensor = @import("mlx_serve").sdk.fixture.Tensor;
@@ -323,11 +364,17 @@ pub fn packTensors(a: std.mem.Allocator, c: *const Config, dw: *const Weights) !
                 return error.UnknownDflyTensor;
             } else |_| {};
             inline for (.{
-                .{ "mtp_fusion.enorm.weight", "enorm" },                 .{ "mtp_fusion.hnorm.weight", "hnorm" },
-                .{ "mtp_fusion.eh_proj.weight", "eh" },                  .{ "mtp_fusion.gate", "fgate" },
+                .{ "mtp_fusion.enorm.weight", "enorm" },                    .{ "mtp_fusion.hnorm.weight", "hnorm" },
+                .{ "mtp_fusion.eh_proj.weight", "eh" },                     .{ "mtp_fusion.gate", "fgate" },
                 .{ "hidden_correction.hidden_norm.weight", "hidden_norm" }, .{ "hidden_correction.embed_norm.weight", "embed_norm" },
-                .{ "hidden_correction.gate_proj.weight", "hc_gate" },    .{ "hidden_correction.up_proj.weight", "hc_up" },
-                .{ "hidden_correction.down_proj.weight", "hc_down" },    .{ "final_norm.weight", "final_norm" },
+                .{ "hidden_correction.gate_proj.weight", "hc_gate" },       .{ "hidden_correction.up_proj.weight", "hc_up" },
+                .{ "hidden_correction.down_proj.weight", "hc_down" },       .{ "final_norm.weight", "final_norm" },
+                .{ "mtp_fusion.gate1", "fgate1" },                          .{ "mtp_fusion.gate2", "fgate2" },
+                .{ "logit_correction.hidden_norm.weight", "hidden_norm" },  .{ "logit_correction.embed_norm.weight", "embed_norm" },
+                .{ "logit_correction.gate_proj.weight", "hc_gate" },        .{ "logit_correction.up_proj.weight", "hc_up" },
+                .{ "logit_correction.down_proj.weight", "hc_down" },        .{ "logit_correction.out_proj.weight", "lc_out" },
+                .{ "logit_correction.slot_scale", "lc_scale" },             .{ "confidence_head.proj.weight", "confidence_weight" },
+                .{ "confidence_head.proj.bias", "confidence_bias" },
             }) |m| if (std.mem.eql(u8, t.name, m[0])) break :blk @field(dw, m[1]);
             return error.UnknownDflyTensor;
         };
@@ -336,10 +383,12 @@ pub fn packTensors(a: std.mem.Allocator, c: *const Config, dw: *const Weights) !
         const shape: []const u64 = if (t.rank == 1) &.{t.shape[0]} else &.{ t.shape[0], t.shape[1] };
         try out.append(a, .{ .name = try std.mem.concat(a, u8, &.{ config.dfly_prefix, t.name }), .shape = try a.dupe(u64, shape), .data = f });
     }
-    // read by nobody (vLLM ignores it): noise
-    const junk = try a.alloc(f32, c.hidden_size);
-    for (junk, 0..) |*v, i| v.* = 9.0 * @sin(@as(f32, @floatFromInt(i)));
-    try out.append(a, .{ .name = config.dfly_prefix ++ "confidence_head.proj.weight", .shape = try a.dupe(u64, &.{ 1, c.hidden_size }), .data = junk });
+    if (c.dfly.?.logit_correction == null) {
+        // The older fixture includes a confidence head the original drafter ignores.
+        const junk = try a.alloc(f32, c.hidden_size);
+        for (junk, 0..) |*v, i| v.* = 9.0 * @sin(@as(f32, @floatFromInt(i)));
+        try out.append(a, .{ .name = config.dfly_prefix ++ "confidence_head.proj.weight", .shape = try a.dupe(u64, &.{ 1, c.hidden_size }), .data = junk });
+    }
     return out.toOwnedSlice(a);
 }
 

@@ -20,10 +20,10 @@ namespace mlx::steel {
 // elements at rows >= lim.y or columns >= lim.x are 0 and not read): each lane's two rows of four consecutive columns
 // a fragment, at `BaseNAXFrag::get_coord`'s position. RSHIFT (tests only; 0 served): every row index that many lower,
 // clamped at 0 (a planted wrong row).
-template <typename T, short TR, short TC, bool SAFE, int LDK, int RSHIFT>
+template <typename T, short TR, short TC, bool SAFE, int LDK, int RSHIFT, typename CacheT>
 METAL_FUNC void tile_load_gather(
     thread NAXTile<T, TR, TC>& t,
-    const device float* keys,
+    const device CacheT* keys,
     const device int* ridx,
     const int row0,
     const int col0,
@@ -38,7 +38,7 @@ METAL_FUNC void tile_load_gather(
         const short c = short(ic.value * BaseNAXFrag::kFragCols) + sc.x;
         if (!SAFE || r < lim.y) {
           const int kr = RSHIFT == 0 ? ridx[row0 + r] : max(ridx[row0 + r] - RSHIFT, 0);
-          const device float* src = keys + size_t(kr) * size_t(LDK) + size_t(col0 + c);
+          const device CacheT* src = keys + size_t(kr) * size_t(LDK) + size_t(col0 + c);
           STEEL_PRAGMA_UNROLL
           for (short j = 0; j < BaseNAXFrag::kElemCols; j++) {
             f[i * BaseNAXFrag::kElemCols + j] = (!SAFE || (c + j) < lim.x) ? static_cast<T>(src[j]) : T(0);
@@ -67,10 +67,10 @@ template <
     bool kAlignedK,
     int LDK,
     int RSHIFT,
-    typename AccumType = float>
+    typename AccumType, typename CacheT>
 auto gemm_loop_gather(
     const device float* A,
-    const device float* keys,
+    const device CacheT* keys,
     const device int* ridx,
     const int brow0,
     const int bcol0,

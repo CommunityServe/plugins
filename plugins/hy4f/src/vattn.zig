@@ -32,6 +32,7 @@ const SOURCE = @embedFile("kernels/vsoftmax.metal");
 const QPREP_SOURCE = @embedFile("kernels/idx_qprep.metal");
 const GATHER_SOURCE = @embedFile("kernels/gather_nax.metal");
 const GATHER_HEADER = @embedFile("kernels/gather_nax_header.metal");
+const sparse_sk = @import("sparse_sk.zig");
 const kvb_mix = @import("kvb_mix.zig");
 const gpa = std.heap.c_allocator;
 
@@ -270,7 +271,7 @@ fn gemmKernel() !mlx.mlx_fast_metal_kernel {
 
 /// `y` f32 `[batch, nm, nn]`: batch b's `a` (rows `nm` of `nk`, row stride `lda`, batch stride `sa`) times its
 /// gathered matrix (`trans_b`: its `nn` rows' `nk` values transposed; else its `nk` rows' first `nn` values), the
-/// gathered rows `keys` `[T, ldk]` f32 at `idx` `[batch, w]` int32, on MLX's tiles for the shape and device
+/// gathered dense rows `keys` `[T, ldk]` at `idx` `[batch, w]` int32, on MLX's tiles for the shape and device
 /// (`kvb_mix.naxShape`, the regular NAX GEMM's).
 fn gatherGemm(g: *Graph, a: Array, keys: Array, idx: Array, batch: c_int, nm: c_int, nn: c_int, nk: c_int, lda: c_int, sa: c_int, trans_b: bool, w: c_int, ldk: c_int, fault: GemmFault) !Array {
     const p = kvb_mix.naxShape(kvb_mix.devc(), nm, nn, nk);
@@ -315,11 +316,11 @@ fn gatherGemm(g: *Graph, a: Array, keys: Array, idx: Array, batch: c_int, nm: c_
 fn gemmInputsOk(keys: Array, idx: Array, rows: c_int, w: c_int) bool {
     const ks = ops.shape(keys);
     const is = ops.shape(idx);
-    return gemmServes(rows) and ks.len == 2 and is.len == 2 and is[0] == rows and is[1] == w and ops.dtype(keys) == .float32 and ops.dtype(idx) == .int32;
+    return gemmServes(rows) and ks.len == 2 and is.len == 2 and is[0] == rows and is[1] == w and sparse_sk.cacheType(ops.dtype(keys)) and ops.dtype(idx) == .int32;
 }
 
 /// `model.gatherCore`'s raw scores `[n, heads, w]` (its `matmul(qn, rows^T)` before the scale) from the queries `q`
-/// f32 `[heads, n, dk]`, the cache rows `keys` f32 `[T, dk]` and the selection `idx` int32 `[n, w]` (clamped into
+/// f32 `[heads, n, dk]`, the dense cache rows `keys` `[T, dk]` and the selection `idx` int32 `[n, w]` (clamped into
 /// the cache), the rows read in place. Null where `gemmServes` declines.
 pub fn gatherScores(g: *Graph, q: Array, keys: Array, idx: Array, fault: GemmFault) !?Array {
     const qs = ops.shape(q);
@@ -333,7 +334,7 @@ pub fn gatherScores(g: *Graph, q: Array, keys: Array, idx: Array, fault: GemmFau
 }
 
 /// `model.gatherCore`'s latent output `[n, heads, lat]` (its `matmul(probs, rows[.., :lat])`) from the softmax
-/// output `sm` f32 `[n, heads, w + 1]` (the sink last, its first `w` columns read), the cache rows `keys` f32
+/// output `sm` f32 `[n, heads, w + 1]` (the sink last, its first `w` columns read), the dense cache rows `keys`
 /// `[T, dk]` and the selection `idx` int32 `[n, w]`, the rows read in place. Null where `gemmServes` declines.
 pub fn gatherPv(g: *Graph, sm: Array, keys: Array, idx: Array, lat: c_int, fault: GemmFault) !?Array {
     const ss = ops.shape(sm);

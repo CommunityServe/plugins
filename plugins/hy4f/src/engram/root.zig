@@ -71,6 +71,7 @@ pub fn isTableKey(key: []const u8) bool {
 /// The Engram fields of the pack's config.json (`text_config`, the token ids from the top level).
 pub const Config = struct {
     n_layers: u32,
+    codec: table.Codec = .trellis,
     /// One-based (`engram_layer_ids`); the decoder layer is the id - 1.
     layer_ids: [MAX_LAYERS]u32 = @splat(0),
     /// Per layer, `(max_ngram - 1) * heads_per_ngram` prime moduli, n-gram-major.
@@ -80,6 +81,8 @@ pub const Config = struct {
     embed_per_ngram: u32,
     pad_id: u32,
     seed: u32,
+    /// Converted INT8 tables can have a token map extended after the hash constants were drawn.
+    hash_vocab_size: ?u32 = null,
     hidden: u32,
     hc_mult: u32,
 
@@ -105,6 +108,12 @@ pub const Config = struct {
         return c.moduli[k][0..c.cols()];
     }
 
+    pub fn hashVocab(c: *const Config, token_map: *const hash.TokenMap) !u64 {
+        const size = c.hash_vocab_size orelse return token_map.compressed_vocab;
+        if (size > token_map.compressed_vocab or token_map.pad() >= size) return error.EngramTokenMap;
+        return size;
+    }
+
     /// Null when the config has no Engram layers. Refuses `engram_fp8_embedding` false (exllamav3's trellis table
     /// encodes the rows after the model's per-row fp8 round trip) and any field out of the shapes this module serves.
     pub fn parse(gpa: std.mem.Allocator, config_json: []const u8) !?Config {
@@ -118,8 +127,16 @@ pub const Config = struct {
         if (ids != .array) return error.EngramConfig;
         if (ids.array.items.len == 0) return null;
         if (ids.array.items.len > MAX_LAYERS) return error.EngramConfig;
-        if (tc.get("engram_fp8_embedding")) |f| if (f != .bool or !f.bool) return error.EngramConfig;
+        const codec: table.Codec = if (root.object.get("hy4f_engram_codec")) |v| blk: {
+            if (v != .string or !std.mem.eql(u8, v.string, table.int8_format)) return error.EngramConfig;
+            break :blk .signed_int8;
+        } else .trellis;
+        if (tc.get("engram_fp8_embedding")) |f| {
+            if (f != .bool or (f.bool and codec == .signed_int8) or (!f.bool and codec == .trellis))
+                return error.EngramConfig;
+        }
         var c: Config = .{
+            .codec = codec,
             .n_layers = @intCast(ids.array.items.len),
             .max_ngram = try int(tc, "engram_max_ngram_size", 3),
             .heads_per_ngram = try int(tc, "engram_n_head_per_ngram", 8),
@@ -129,6 +146,11 @@ pub const Config = struct {
             .hidden = try int(tc, "hidden_size", null),
             .hc_mult = try int(tc, "hc_mult", 4),
         };
+        if (root.object.contains("hy4f_engram_hash_vocab_size")) {
+            const size = try int(root.object, "hy4f_engram_hash_vocab_size", null);
+            if (codec != .signed_int8 or size == 0) return error.EngramConfig;
+            c.hash_vocab_size = size;
+        }
         if (c.max_ngram < 2 or c.max_ngram > hash.MAX_NGRAM or c.heads_per_ngram == 0 or c.heads_per_ngram > hash.MAX_HEADS) return error.EngramConfig;
         if (c.embed_per_ngram % c.heads_per_ngram != 0 or c.hidden == 0 or c.hc_mult == 0) return error.EngramConfig;
         const sizes = tc.get("engram_layer_head_vocab_sizes") orelse return error.EngramConfig;
@@ -169,6 +191,21 @@ test {
 }
 
 const testing = std.testing;
+
+test "hy4f engram config: an INT8 pack with later special tokens preserves the original hash vocabulary" {
+    const j =
+        \\{"hy4f_engram_codec":"hy4f_rowwise_i8", "hy4f_engram_hash_vocab_size":92620,
+        \\ "text_config":{"hidden_size":3072,"engram_layer_ids":[2],"engram_n_head_per_ngram":2,
+        \\ "engram_layer_head_vocab_sizes":{"2":[[11,13],[17,19]]}}}
+    ;
+    const c = (try Config.parse(testing.allocator, j)).?;
+    try testing.expectEqual(@as(?u32, 92620), c.hash_vocab_size);
+    const tm: hash.TokenMap = .{ .map = &.{ 91804, 120831 }, .pad_id = 0, .compressed_vocab = 120832 };
+    const mods = [_][]const u64{c.moduliOf(0)};
+    const h = try hash.Hash.init(c.layer_ids[0..1], &mods, c.max_ngram, c.heads_per_ngram, c.seed, try c.hashVocab(&tm), tm.pad());
+    try testing.expectEqualSlices(u64, &.{ 81853575799317, 39690085502883, 24229915018165 }, h.mult[0][0..3]);
+    try testing.expectError(error.EngramTokenMap, c.hashVocab(&.{ .map = &.{92620}, .pad_id = 0, .compressed_vocab = 120832 }));
+}
 
 test "hy4f engram config: parses the pack's Engram fields" {
     const j =

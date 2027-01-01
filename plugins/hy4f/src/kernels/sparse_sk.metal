@@ -3,7 +3,7 @@
 // from oMLX patches/glm_moe_dsa/sparse_mla_nax.py, Apache-2.0, see NOTICE): the index-row reads, the online exp2 softmax
 // that starts at the head's sink, the 16-head x 32-key NAX tiles and the dim-quarter PV.
 // Edits (the composed f32 route's precision; Hy4's shapes):
-// - q, keys and P stay f32 and enter matmul2d as float with relaxed precision on: exactly MLX's f32 GEMM on the tensor
+// - q, widened keys and P stay f32 and enter matmul2d as float with relaxed precision on: exactly MLX's f32 GEMM on the tensor
 //   units under its TF32 default (mlx steel/gemm/nax.h BaseNAXFrag::mma, matmul2d_descriptor(16, 32, 16, ta, tb, true)
 //   on float operands). One P piece in f32 (no fp16 hi/lo split); f32 output.
 // - q and keys are 576-wide rows (the latent's 512, then the roped 64), as the absorbed query and the cache hold them:
@@ -11,13 +11,14 @@
 // - MODE (template): 0 the index rows `idx` [L, W]; 1 the sliding window (slot j of the query at view row r reads row
 //   r - (W - 1) + j); 2 the causal prefix (slot j reads row j; tiles past the query's own row are not visited).
 //   W (template) is the slot count. Rows before 0, past the view or past the query read nothing.
-// - 128-bit loads of q, keys and values, 128-bit P staging (conflict-free: lane-contiguous float4s), float4 stores.
+// - 128-bit query loads, four cache elements widened to float4 on load, 128-bit P staging (conflict-free: lane-contiguous float4s), float4 stores.
 // - UNROLL, OFF32 (templates; the layouts, sparse_sk.zig `Occ`; 4 and 0 are the base kernel, 2 and 1 the served
 //   layout): the QK k-loop unrolled UNROLL deep, and with OFF32 1 the q, key and value rows addressed as 32-bit
 //   element offsets from q and kv in place of 64-bit pointers. The same loads into the same fragment slots, the same
 //   matmul2d calls on the same accumulators in the same order: the base kernel's words.
 //   FAULT (template, the layouts' red checks only): 1 the QK's last k step left out, 2 (OFF32 1) the values read 4
 //   columns over.
+    using KV4 = metal::vec<KV_T, 4>;
     constexpr int D = 512;
     constexpr int RS = 576;   // a q / key row: latent 512, roped 64
     constexpr int BK = 128;
@@ -134,7 +135,7 @@
         }
         if (j4 * 32 < tile_keys) {
           if constexpr (UNROLL == 4 && OFF32 == 0 && FAULT == 0) {
-            const device float* kr[2][2];
+            const device KV_T* kr[2][2];
             for (short tn = 0; tn < 2; ++tn) {
                 for (short i = 0; i < 2; ++i) {
                     const int kp = sel[buf][j4 * 32 + tn * 16 + fm + i * 8];
@@ -151,7 +152,7 @@
                 }
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
-                        const float4 b = *(const device float4*)(kr[tn][i] + kk);
+                        const float4 b = float4(*(const device KV4*)(kr[tn][i] + kk));
                         for (short j = 0; j < 4; ++j) {
                             kb[tn * 8 + i * 4 + j] = b[j];
                         }
@@ -161,7 +162,7 @@
             }
           } else {
             // the variants: the served loop's loads, fragment slots and qk_op.run calls in its k order
-            const device float* kr[2][2];
+            const device KV_T* kr[2][2];
             uint ko[2][2];
             for (short tn = 0; tn < 2; ++tn) {
                 for (short i = 0; i < 2; ++i) {
@@ -193,9 +194,9 @@
                     for (short i = 0; i < 2; ++i) {
                         float4 b;
                         if constexpr (OFF32 != 0) {
-                            b = *(const device float4*)(kv + (ko[tn][i] + uint(kk)));
+                            b = float4(*(const device KV4*)(kv + (ko[tn][i] + uint(kk))));
                         } else {
-                            b = *(const device float4*)(kr[tn][i] + kk);
+                            b = float4(*(const device KV4*)(kr[tn][i] + kk));
                         }
                         for (short j = 0; j < 4; ++j) {
                             kb[tn * 8 + i * 4 + j] = b[j];
@@ -315,12 +316,12 @@
             const int kp0 = sel[buf][ks * 16 + fm];
             const int kp1 = sel[buf][ks * 16 + fm + 8];
           if constexpr (OFF32 == 0) {
-            const device float* v0 = kv + ulong(max(kp0, 0)) * RS + j4 * 128 + fn;
-            const device float* v1 = kv + ulong(max(kp1, 0)) * RS + j4 * 128 + fn;
+            const device KV_T* v0 = kv + ulong(max(kp0, 0)) * RS + j4 * 128 + fn;
+            const device KV_T* v1 = kv + ulong(max(kp1, 0)) * RS + j4 * 128 + fn;
             for (short np = 0; np < 4; ++np) {
                 for (short tn = 0; tn < 2; ++tn) {
-                    const float4 b0 = *(const device float4*)(v0 + np * 32 + tn * 16);
-                    const float4 b1 = *(const device float4*)(v1 + np * 32 + tn * 16);
+                    const float4 b0 = float4(*(const device KV4*)(v0 + np * 32 + tn * 16));
+                    const float4 b1 = float4(*(const device KV4*)(v1 + np * 32 + tn * 16));
                     for (short j = 0; j < 4; ++j) {
                         pb[tn * 8 + j] = b0[j];
                         pb[tn * 8 + 4 + j] = b1[j];
@@ -343,8 +344,8 @@
             for (short np = 0; np < 4; ++np) {
                 for (short tn = 0; tn < 2; ++tn) {
                     const uint e = uint(np * 32 + tn * 16) + (FAULT == 2 ? 4u : 0u);
-                    const float4 b0 = *(const device float4*)(kv + (vo0 + e));
-                    const float4 b1 = *(const device float4*)(kv + (vo1 + e));
+                    const float4 b0 = float4(*(const device KV4*)(kv + (vo0 + e)));
+                    const float4 b1 = float4(*(const device KV4*)(kv + (vo1 + e)));
                     for (short j = 0; j < 4; ++j) {
                         pb[tn * 8 + j] = b0[j];
                         pb[tn * 8 + 4 + j] = b1[j];

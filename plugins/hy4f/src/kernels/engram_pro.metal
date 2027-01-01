@@ -42,6 +42,11 @@ if (lane < HDC / 4u) {
     const float k_inv = float(as_type<half>(ushort(0x1eee)));
     const float k_bias = float(as_type<half>(ushort(0xc931)));
     SGEMV_UNROLL for (uint j = 0; j < 4u; ++j) {
+        if (ENGRAM_I8 != 0) {
+            const int code = int(sym[j + 1u]);
+            e[j] = float(half(float(code < 128 ? code : code - 256) * sc));
+            continue;
+        }
         const uint st = sym[j + 1u] | (sym[j] << 8);
         const uint prod = st * 0x83DCD12Du;
         const float hs = 1024.0f + float((prod & 0xffu) + ((prod >> 8) & 0xffu) + ((prod >> 16) & 0xffu) + (prod >> 24));

@@ -57,17 +57,21 @@ pub const Proof = struct {
         const saved = config.options;
         defer config.options = saved;
         config.options.engram_gemv = gemv;
-        return make(dref.proof_config_json, false, false, pe);
+        return make(dref.proof_config_json, false, false, pe, false);
     }
 
     /// `initFused` on the drafter proof config `json_in` (a variant of `dref.proof_config_json`); with `keep_tf32`
     /// MLX_ENABLE_TF32 stays as the run set it (else off where the run left it unset: `gt.tf32Off`); asserted either way.
     fn initJson(json_in: []const u8, fused: bool, keep_tf32: bool) !*Proof {
-        return make(json_in, fused, keep_tf32, null);
+        return make(json_in, fused, keep_tf32, null, false);
+    }
+
+    pub fn initDfly21() !*Proof {
+        return make(dref.proof_config_json, false, false, null, true);
     }
 
     /// `initJson`, with the Engram `pe` spliced into the config (`initEngram`) where given.
-    fn make(json_in: []const u8, fused: bool, keep_tf32: bool, pe: ?*const eg.ProofEngram) !*Proof {
+    fn make(json_in: []const u8, fused: bool, keep_tf32: bool, pe: ?*const eg.ProofEngram, dfly21: bool) !*Proof {
         if (keep_tf32) try gt.expectTf32State(gt.tf32Run(), "dfly Proof.initJson") else try gt.tf32Off("dfly Proof.initJson");
         const saved = config.options;
         defer config.options = saved;
@@ -77,6 +81,10 @@ pub const Proof = struct {
         const a = p.arena.allocator();
         const json = if (pe != null) try pe.?.splice(a, json_in) else try a.dupe(u8, json_in);
         p.c = if (pe != null) try configOf(json) else dref.proofConfigOf(json);
+        if (dfly21) {
+            p.c.dfly.?.logit_correction = .{ .intermediate_size = 24, .rank = 4 };
+            p.c.dfly.?.drafts = config.dfly21_drafts;
+        }
         p.w = try reference.randomWeights(a, &p.c, 7);
         p.dw = try dref.randomWeights(a, &p.c, 11);
         _ = try reference.runEngram(a, &p.c, &p.w, &reference.proof_tokens, .none, &p.st, if (pe) |e| e.ref() else null);
@@ -93,6 +101,10 @@ pub const Proof = struct {
         const dir = mem.packDir();
         p.parsed = .{};
         if (!config.parseWith(&dir, abi.Str.of(json), .{}, null, false, dflyOn(), &p.parsed).isOk()) return error.ParseRefused;
+        if (dfly21) {
+            @constCast(config.of(&p.parsed)).dfly = p.c.dfly;
+            p.parsed.spec.native_block = config.max_dfly_block;
+        }
         const src: quant_abi.Source = .{ .ctx = &p.arrays, .get = gt.sourceGet };
         const ctx: abi.LoadCtx = .{ .model_dir = abi.Str.of(if (pe) |e| e.fx.path() else "/nonexistent"), .dir = &dir, .parsed = &p.parsed, .stream = .{ .ctx = mlx.gpuStream().ctx }, .weights = &src };
         var v: abi.Verdict = .ok;
@@ -319,6 +331,75 @@ test "hy4f gpu: the drafter's logits and the prompt's source row match the float
     std.debug.print("hy4f gpu: drafter: max |logit - reference| {e} (bar {e}), source hidden {e}, drafts {any} vs {any}\n", .{ gap, tol, hgap, toks, want.tokens });
     try testing.expect(gap <= tol and hgap <= tol);
     try testing.expectEqualSlices(u32, want.tokens, toks);
+}
+
+test "hy4f gpu: DFly2.1 anchor logits and confidence match the float64 reference across seven slots" {
+    if (gt.skip()) return error.SkipZigTest;
+    const p = try Proof.initDfly21();
+    defer p.deinit();
+    const a = p.arena.allocator();
+    var cache: gt.Dense = .{};
+    defer cache.deinit();
+    const prompt = reference.proof_tokens;
+    const anchor = try p.forward(&cache, &prompt, 0);
+    const tail = tailOf(p);
+    try testing.expectEqual(@as(u32, prompt.len), tail.at);
+    var g = ops.Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    const count = config.dfly21_drafts;
+    const want = try dref.draft(a, &p.c, &p.w, &p.dw, &p.st, prompt.len - 1, anchor, count, .none);
+    const got = try dfly.draft(p.ld().dfly.?, &p.ld().m, &g, &gt.DenseOps.table, &cache, tail, anchor, prompt.len, count);
+    const logits = try f32Host(a, got.logits);
+    const confidence = try f32Host(a, got.confidence orelse return error.MissingDflyConfidence);
+    try ops.eval(got.tokens);
+    const tokens = (mlx.mlx_array_data_uint32(got.tokens) orelse return error.NoData)[0..count];
+    try testing.expectEqualSlices(u32, want.tokens, tokens);
+    var logit_gap: f64 = 0;
+    var confidence_gap: f64 = 0;
+    for (want.logits, want.confidence.?, 0..) |row, prob, s| {
+        for (row, logits[s * row.len ..][0..row.len]) |ref_logit, actual| {
+            logit_gap = @max(logit_gap, @abs(ref_logit - actual));
+        }
+        confidence_gap = @max(confidence_gap, @abs(prob - confidence[s]));
+    }
+    std.debug.print("hy4f gpu: DFly2.1 seven-slot logit gap {e}, confidence gap {e}\n", .{ logit_gap, confidence_gap });
+    try testing.expect(logit_gap <= tol and confidence_gap <= tol);
+    const one = try dfly.draft(p.ld().dfly.?, &p.ld().m, &g, &gt.DenseOps.table, &cache, tail, anchor, prompt.len, 1);
+    try testing.expectEqualSlices(f32, logits[0..p.c.vocab_size], try f32Host(a, one.logits));
+    try testing.expectEqualSlices(f32, confidence[0..1], try f32Host(a, one.confidence.?));
+
+    p.ld().m.cfg.dfly_batch_head = true;
+    for ([_]u32{ 1, 2, count }) |depth| {
+        const batched = try dfly.draft(p.ld().dfly.?, &p.ld().m, &g, &gt.DenseOps.table, &cache, tail, anchor, prompt.len, depth);
+        try ops.eval(batched.tokens);
+        const batched_tokens = (mlx.mlx_array_data_uint32(batched.tokens) orelse return error.NoData)[0..depth];
+        try testing.expectEqualSlices(u32, tokens[0..depth], batched_tokens);
+        const batched_logits = try f32Host(a, batched.logits);
+        for (logits[0 .. depth * p.c.vocab_size], batched_logits) |expected, actual| {
+            try testing.expectApproxEqAbs(expected, actual, 1e-5);
+        }
+        const batched_confidence = try f32Host(a, batched.confidence.?);
+        for (confidence[0..depth], batched_confidence) |expected, actual| {
+            try testing.expectApproxEqAbs(expected, actual, 1e-5);
+        }
+    }
+
+    const result = try p.round(&cache, anchor, prompt.len, count, .{});
+    try testing.expectEqual(@as(u32, count + 1), result.round.rows);
+    try testing.expectEqualSlices(u32, want.tokens, result.drafts[0..count]);
+    var meter: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, round_mod.meterLine(p.ld().dfly.?, 0, &meter), "mean_confidence=") != null);
+    var plain: [count + 2]u32 = undefined;
+    try plainRun(p, plain.len, &plain);
+    try testing.expectEqualSlices(u32, plain[0..result.round.n], result.round.tokens[0..result.round.n]);
+    try testing.expectEqual(plain[result.round.n], result.round.next_token);
+
+    var exact_cache: gt.Dense = .{};
+    defer exact_cache.deinit();
+    try testing.expectEqual(anchor, try p.forward(&exact_cache, &prompt, 0));
+    const retained = try p.round(&exact_cache, anchor, prompt.len, count, .{ .drafts = plain[1 .. 1 + count] });
+    try testing.expectEqual(@as(u32, count), retained.round.accepted);
+    try testing.expectEqual(plain[count + 1], retained.round.next_token);
 }
 
 // Bar: at every draft count (`Dfly.cfg.drafts` 1 ..= 5), rounds from the prompt, planted (the plain stream with one
@@ -1835,4 +1916,82 @@ test "hy4f gpu: the loaded drafter declares every round" {
     const nd = plugin.table.spec.?.native_drafter orelse return error.TestExpectedDrafter;
     try testing.expect(nd.size >= @offsetOf(abi.NativeDrafter, "every_round") + @sizeOf(bool));
     try testing.expect(nd.every_round);
+}
+
+test "hy4f gpu: DFly2.1 adaptive verification keeps the target greedy stream through caps and slot reuse" {
+    if (gt.skip()) return error.SkipZigTest;
+    const p = try Proof.initDfly21();
+    defer p.deinit();
+    const d = p.ld().dfly.?;
+    d.cfg.adaptive = true;
+    p.ld().m.cfg.dfly_batch_head = true;
+    var plain: [25]u32 = undefined;
+    try plainRun(p, plain.len, &plain);
+    const prompt = reference.proof_tokens;
+    var cache: gt.Dense = .{};
+    defer cache.deinit();
+    var anchor = try p.forward(&cache, &prompt, 0);
+    var committed: usize = 0;
+    var rounds: usize = 0;
+    while (committed < plain.len - 1) {
+        const budget = [_]u32{ 0, 1, 2, 3 };
+        const cap = @min(budget[rounds % 4], plain.len - 2 - committed);
+        const res = try p.round(&cache, anchor, @intCast(prompt.len + committed), @intCast(cap), .{});
+        try testing.expect(res.round.rows >= 1 and res.round.rows <= @as(u32, 1) + @min(cap, 3));
+        const next = committed + res.round.n;
+        try testing.expectEqualSlices(u32, plain[committed..next], res.round.tokens[0..res.round.n]);
+        try testing.expectEqual(plain[next], res.round.next_token);
+        try testing.expectEqual(prompt.len + next, tailOf(p).at);
+        anchor = res.round.next_token;
+        committed = next;
+        rounds += 1;
+    }
+    const hits = tailOf(p).policy.widths;
+    try testing.expectEqual(rounds, hits[0] + hits[1] + hits[2] + hits[3]);
+    try testing.expect(hits[0] > 0 and hits[1] > 0);
+    var meter: [256]u8 = undefined;
+    _ = round_mod.meterLine(d, 0, &meter);
+    try testing.expectEqual(config.Adaptive{}, tailOf(p).policy);
+    tailOf(p).policy.observe(1, 0);
+    var fresh: gt.Dense = .{};
+    defer fresh.deinit();
+    _ = try p.forward(&fresh, &prompt, 0);
+    try testing.expectEqual(config.Adaptive{}, tailOf(p).policy);
+}
+
+test "hy4f gpu: DFly2.1 wide verifier respects greedy caps and committed tokens" {
+    if (gt.skip()) return error.SkipZigTest;
+    const p = try Proof.initDfly21();
+    defer p.deinit();
+    const d = p.ld().dfly.?;
+    d.cfg.adaptive = true;
+    p.ld().m.cfg.dfly_batch_head = true;
+    var plain: [25]u32 = undefined;
+    try plainRun(p, plain.len, &plain);
+    const prompt = reference.proof_tokens;
+    var cache: gt.Dense = .{};
+    defer cache.deinit();
+    var anchor = try p.forward(&cache, &prompt, 0);
+    var committed: usize = 0;
+    var rounds: usize = 0;
+    while (committed < plain.len - 1) {
+        tailOf(p).policy.first = 1;
+        tailOf(p).policy.streak = 2;
+        const cap = @min((rounds + 7) % 8, plain.len - 2 - committed);
+        const res = try p.round(&cache, anchor, @intCast(prompt.len + committed), @intCast(cap), .{});
+        try testing.expect(res.round.rows >= 1 and res.round.rows <= 1 + cap);
+        const next = committed + res.round.n;
+        try testing.expectEqualSlices(u32, plain[committed..next], res.round.tokens[0..res.round.n]);
+        try testing.expectEqual(plain[next], res.round.next_token);
+        try testing.expectEqual(prompt.len + next, tailOf(p).at);
+        anchor = res.round.next_token;
+        committed = next;
+        rounds += 1;
+    }
+    var count: u64 = 0;
+    for (tailOf(p).policy.widths) |hits| count += hits;
+    try testing.expectEqual(rounds, count);
+    var meter: [256]u8 = undefined;
+    _ = round_mod.meterLine(d, 0, &meter);
+    try testing.expectEqual(config.Adaptive{}, tailOf(p).policy);
 }

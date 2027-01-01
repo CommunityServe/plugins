@@ -5,9 +5,12 @@
 //! `<dir>/rows<N>/logits.f32` `[N, vocab]` (plugin.zig; N the rows it returns: a prompt chunk's last row, and none for a
 //! chunk that returns no logits), R and N each file's own rows. The head is the same code on `final`, so equal
 //! `final.f32` files mean equal logits for every row. A layer list naming no layer (e.g. 99) dumps `final` alone.
+//! Native drafter verifies also dump `verify_logits.f32` (before suppression) and `verify_ids.f32` in the same folder.
+//! The latter has one float32 per input token ID, exactly represented for the Hy4 vocabularies.
 //! `HY4F_DUMP_EVERY=1` (default off): every forward dumps, not only the one from position 0, each in
 //! `<dir>/rows<R>-pos<P>/` (P the forward's first position), and model.zig logs one line a forward with the fused
 //! finishes' calls and refusals and this plugin's turboexl3 pg2 launches. Off (no env) costs one getenv per forward.
+//! `HY4F_DUMP_AT` limits the trace to one forward start position.
 //! copied_from: CommunityServe/plugins plugins/inkling2/src/dump.zig (the env names and the default layers
 //! changed).
 
@@ -25,6 +28,10 @@ pub fn every() bool {
 /// The dump directory when this forward dumps (`HY4F_DUMP` set, and `pos` 0 or `every`), else null.
 pub fn dir(pos: u32) ?[]const u8 {
     const d = std.c.getenv("HY4F_DUMP") orelse return null;
+    if (std.c.getenv("HY4F_DUMP_AT")) |raw| {
+        const wanted = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch return null;
+        if (pos != wanted) return null;
+    }
     if (pos != 0 and !every()) return null;
     return std.mem.span(d);
 }

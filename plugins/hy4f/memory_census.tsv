@@ -15,7 +15,7 @@ src/ws_attr_test.zig	active	mlx_get_active_memory	test-measure	the working-set a
 src/ws_attr_test.zig	peak	mlx_get_peak_memory	test-measure	the working-set attribution's peak of a forward and of each segment
 src/ws_attr_test.zig	probe	mlx_reset_peak_memory	test-measure	the peak reset at each segment's start
 src/ws_attr_test.zig	run	mlx_reset_peak_memory	test-measure	the peak reset before the forward
-src/model.zig	commit	mlx_async_eval	bounded-commit	the prompt cadence's layers: the host waits for the layer config.prompt_inflight + 1 back before each commit (model.promptEnd), and the working set prices prompt_inflight + 1 layers (config.layersInFlight)
+src/model.zig	commit	mlx_async_eval	bounded-commit	prompt, verification and affine decode layers: the host waits for the layer config.prompt_inflight + 1 back before each commit (model.promptEnd), and the working set prices prompt_inflight + 1 layers (config.layersInFlight)
 src/model.zig	handOver	mlx_async_eval	bounded-commit	the selection pieces inside one indexed layer: the host waits for the piece Switches.sel_depth back (model.selectRows), and the working set prices sel_depth + 1 pieces (config.selectionBytes)
 src/round.zig	keepTail	mlx_async_eval	bounded-commit	the slot's source-row copies (one hidden row and a selection row per draft layer): one set a slot, replaced at the slot's next forward, which waits on them; priced in the state copy (config.dflyTailBytes)
 src/ws_attr_test.zig	chunk	mlx_reset_peak_memory	test-measure	the peak reset before each of the check's prompt chunks

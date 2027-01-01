@@ -107,13 +107,14 @@ pub const Engram = struct {
         const tm = tmap.?;
         var mods: [MAX_LAYERS][]const u64 = undefined;
         for (0..c.n_layers) |k| mods[k] = c.moduliOf(k);
-        const h = try hash_mod.Hash.init(c.layer_ids[0..c.n_layers], mods[0..c.n_layers], c.max_ngram, c.heads_per_ngram, c.seed, tm.compressed_vocab, tm.pad());
+        const h = try hash_mod.Hash.init(c.layer_ids[0..c.n_layers], mods[0..c.n_layers], c.max_ngram, c.heads_per_ngram, c.seed, try c.hashVocab(&tm), tm.pad());
         var dec: [MAX_LAYERS]u32 = undefined;
         for (0..c.n_layers) |k| dec[k] = c.decoderLayer(k);
         // the tables' rows are 96 wide (trellis.zig): the config's head width must be theirs
         if (c.headDim() != trellis.row_dim) return error.EngramGeometry;
         var tables = try table_mod.Tables.open(gpa, pack_dir, dec[0..c.n_layers], h.table_rows[0..c.n_layers], c.cols(), c.max_ngram);
         errdefer tables.close();
+        if (tables.codec != c.codec) return error.EngramTableFormat;
         for (0..c.n_layers) |k| tables.checkHash(k, h.offsets[k][0..c.cols()], h.moduli[k][0..c.cols()], h.mult[k][0..c.max_ngram]) catch |err| {
             kit.log.err("hy4f: the Engram table of decoder layer {d} ({s}) was hashed with other offsets, sizes or multipliers than the config's and the token map's\n", .{ dec[k], table_mod.file_name });
             return err;
@@ -298,7 +299,7 @@ pub fn applyRows(g: *Graph, w: *const LayerWeights, cfg: *const root.Config, pf:
     const out_shape = shape_buf[0..sh.len];
     const out_dtype = ops.dtype(streams);
     const geo: fused.Geo = .{ .n = N, .hd = hd, .d = D, .h = H };
-    const sm: fused.Small = .{ .n_head = w.n_head, .bias = w.bias, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma };
+    const sm: fused.Small = .{ .n_head = w.n_head, .bias = w.bias, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma, .signed_int8 = cfg.codec == .signed_int8 };
     if (w.kv) |j| if (fused.takes(tokens, streams, geo)) return fused.update(g, j, sm, geo, rms_eps, gate_floor, tokens, lr, keep, streams);
     if (pf and fused.takesPrompt(tokens, streams, geo)) {
         const p: fused.Proj = if (w.kv) |j| .{ .joined = j } else .{ .copies = .{ .w_k = w.w_k, .b_k = w.b_k, .w_v = w.w_v, .b_v = w.b_v } };

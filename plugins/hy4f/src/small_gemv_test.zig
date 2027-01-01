@@ -44,6 +44,21 @@ const drafter_shapes = [_]Shape{
 
 const rows_max: usize = @intCast(dg.max_rows);
 
+test "hy4f gpu: fast vocabulary projection keeps float32 output for eight rows" {
+    if (gt.skip()) return error.SkipZigTest;
+    var g = Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    const x = try g.ones(&.{ 8, 64 }, .bfloat16);
+    var raw: [4 * 64]f32 = @splat(1);
+    raw[0] = 1.125;
+    const w = try g.astype(try g.fromSlice(f32, &raw, &.{ 4, 64 }), .bfloat16);
+    const y = (try dg.gemvF32(&g, x, w)).?;
+    try testing.expectEqual(ops.Dtype.float32, ops.dtype(y));
+    try ops.eval(y);
+    const output = mlx.mlx_array_data_float32(y) orelse return error.NoData;
+    for (0..8) |i| try testing.expectEqualSlices(f32, &.{ 64.125, 64, 64, 64 }, output[i * 4 ..][0..4]);
+}
+
 /// The dtype a case runs in: both inputs and the output's rounding.
 const Kind = enum {
     bf16,

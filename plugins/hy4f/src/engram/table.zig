@@ -17,6 +17,8 @@ const hash_mod = @import("hash.zig");
 
 pub const file_name = "ngram_embedding.safetensors";
 pub const row_bytes = trellis.row_bytes;
+pub const Codec = enum { trellis, signed_int8 };
+pub const int8_format = "hy4f_rowwise_i8";
 const MAX_LAYERS = hash_mod.MAX_LAYERS;
 const MAX_COLS = hash_mod.MAX_COLS;
 const MAX_NGRAM = hash_mod.MAX_NGRAM;
@@ -34,6 +36,7 @@ const want_meta = [_][2][]const u8{
 
 pub const Tables = struct {
     fd: c_int,
+    codec: Codec = .trellis,
     n: u32,
     heads: u32,
     ngram: u32,
@@ -75,13 +78,18 @@ pub const Tables = struct {
         if (hdr != .object) return error.EngramTableHeader;
         const meta = hdr.object.get("__metadata__") orelse return error.EngramTableFormat;
         if (meta != .object) return error.EngramTableFormat;
+        const format = meta.object.get("format") orelse return error.EngramTableFormat;
+        if (format != .string) return error.EngramTableFormat;
+        const codec: Codec = if (std.mem.eql(u8, format.string, int8_format)) .signed_int8 else .trellis;
         for (want_meta) |kv| {
+            const common = std.mem.eql(u8, kv[0], "version") or std.mem.eql(u8, kv[0], "row_dim");
+            if (codec == .signed_int8 and !common) continue;
             const v = meta.object.get(kv[0]) orelse return error.EngramTableFormat;
             if (v != .string or !std.mem.eql(u8, v.string, kv[1])) return error.EngramTableFormat;
         }
         const size = fileSize(fd);
         const base = 8 + hlen;
-        var t: Tables = .{ .fd = fd, .n = @intCast(layers.len), .heads = heads, .ngram = ngram };
+        var t: Tables = .{ .fd = fd, .codec = codec, .n = @intCast(layers.len), .heads = heads, .ngram = ngram };
         for (layers, rows, 0..) |layer, want_rows, i| {
             var nb: [128]u8 = undefined;
             const R = struct {
@@ -90,10 +98,15 @@ pub const Tables = struct {
                     return region(hd, name, dtype, shape, item, b, sz);
                 }
             };
-            t.off[i] = try R.at(hdr.object, &nb, layer, "trellis", "I16", &.{ want_rows, trellis.words }, 2, base, size);
+            t.off[i] = switch (codec) {
+                .trellis => try R.at(hdr.object, &nb, layer, "trellis", "I16", &.{ want_rows, trellis.words }, 2, base, size),
+                .signed_int8 => try R.at(hdr.object, &nb, layer, "i8_rows", "U8", &.{ want_rows, row_bytes }, 1, base, size),
+            };
             t.rows[i] = want_rows;
-            const bo = try R.at(hdr.object, &nb, layer, "head_bias", "F16", &.{ heads, trellis.row_dim }, 2, base, size);
-            if (!preadAll(fd, std.mem.sliceAsBytes(t.bias[i][0 .. heads * trellis.row_dim]), bo)) return error.EngramTableHeader;
+            if (codec == .trellis) {
+                const bo = try R.at(hdr.object, &nb, layer, "head_bias", "F16", &.{ heads, trellis.row_dim }, 2, base, size);
+                if (!preadAll(fd, std.mem.sliceAsBytes(t.bias[i][0 .. heads * trellis.row_dim]), bo)) return error.EngramTableHeader;
+            }
             const oo = try R.at(hdr.object, &nb, layer, "head_offsets", "I64", &.{heads}, 8, base, size);
             if (!preadAll(fd, std.mem.sliceAsBytes(t.offsets[i][0..heads]), oo)) return error.EngramTableHeader;
             const so = try R.at(hdr.object, &nb, layer, "head_vocab_sizes", "I64", &.{heads}, 8, base, size);
@@ -220,6 +233,10 @@ pub const Fixture = struct {
 
     /// The tables of `layers` (decoder indices) for `h`'s Engram layers 0 .. layers.len.
     pub fn write(gpa: std.mem.Allocator, tag: []const u8, layers: []const u32, h: *const hash_mod.Hash) !Fixture {
+        return writeCodec(gpa, tag, layers, h, .trellis);
+    }
+
+    pub fn writeCodec(gpa: std.mem.Allocator, tag: []const u8, layers: []const u32, h: *const hash_mod.Hash, codec: Codec) !Fixture {
         var f: Fixture = .{};
         const tmp = if (std.c.getenv("TMPDIR")) |p| std.mem.trimEnd(u8, std.mem.span(p), "/") else "/tmp";
         const d = try std.fmt.bufPrint(&f.dir, "{s}/hy4f-engram-{s}-{d}", .{ tmp, tag, std.c.getpid() });
@@ -230,7 +247,11 @@ pub const Fixture = struct {
         const ng = h.max_ngram;
         var hdr: std.ArrayList(u8) = .empty;
         defer hdr.deinit(gpa);
-        try hdr.appendSlice(gpa, "{\"__metadata__\":{\"format\":\"exl3_ngram_trellis\",\"version\":\"1\",\"K\":\"8\",\"codebook\":\"mul1\",\"row_dim\":\"96\"}");
+        if (codec == .trellis) {
+            try hdr.appendSlice(gpa, "{\"__metadata__\":{\"format\":\"exl3_ngram_trellis\",\"version\":\"1\",\"K\":\"8\",\"codebook\":\"mul1\",\"row_dim\":\"96\"}");
+        } else {
+            try hdr.appendSlice(gpa, "{\"__metadata__\":{\"format\":\"" ++ int8_format ++ "\",\"version\":\"1\",\"row_dim\":\"96\"}");
+        }
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(gpa);
         const pre = "model.layers.{d}.engram_layer.multi_head_embedding.embedding.";
@@ -249,8 +270,16 @@ pub const Fixture = struct {
             try hdr.print(gpa, ",\"" ++ pre ++ "layer_multipliers\":{{\"dtype\":\"I64\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ l, ng, off, off + ng * 8 });
             for (h.mult[i][0..ng]) |m| try appendInt(gpa, &body, u64, m);
             off = body.items.len;
-            try hdr.print(gpa, ",\"" ++ pre ++ "trellis\":{{\"dtype\":\"I16\",\"shape\":[{d},49],\"data_offsets\":[{d},{d}]}}", .{ l, n, off, off + n * row_bytes });
-            for (0..n) |r| for (0..trellis.words) |w| try appendInt(gpa, &body, u16, word(i, r, w));
+            if (codec == .trellis) {
+                try hdr.print(gpa, ",\"" ++ pre ++ "trellis\":{{\"dtype\":\"I16\",\"shape\":[{d},49],\"data_offsets\":[{d},{d}]}}", .{ l, n, off, off + n * row_bytes });
+                for (0..n) |r| for (0..trellis.words) |w| try appendInt(gpa, &body, u16, word(i, r, w));
+            } else {
+                try hdr.print(gpa, ",\"" ++ pre ++ "i8_rows\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ l, n, row_bytes, off, off + n * row_bytes });
+                for (0..n) |r| {
+                    try appendInt(gpa, &body, u16, 0x3000); // binary16 scale 0.125
+                    for (0..trellis.row_dim) |j| try body.append(gpa, @bitCast(i8Code(r, j)));
+                }
+            }
         }
         try hdr.appendSlice(gpa, "}");
         while (hdr.items.len % 8 != 0) try hdr.append(gpa, ' ');
@@ -265,6 +294,10 @@ pub const Fixture = struct {
             if (std.c.write(fd, part.ptr, part.len) != @as(isize, @intCast(part.len))) return error.FixtureWrite;
         }
         return f;
+    }
+
+    pub fn i8Code(row_id: usize, column: usize) i8 {
+        return @intCast(@as(i16, @intCast((row_id * 13 + column * 5) % 255)) - 127);
     }
 
     fn appendInt(gpa: std.mem.Allocator, body: *std.ArrayList(u8), comptime T: type, v: T) !void {

@@ -2,6 +2,11 @@ hy4f vendors no third-party file unchanged. Its forward and its float64 referenc
 in Hugging Face transformers (modeling_hy_v4_flash.py) and the exllamav3 hy_v4_flash port; parts are copied from
 mlx-serve (MIT), each file citing its source.
 
+The Hy4.1 test fixture src/testdata/dfly_header_hy41.json contains tensor metadata only, from
+tencent/Hy4.1-flash at e08355106a4203e212bc512c809912a28d2509ff, model-00132-of-00132.safetensors.
+DFly2.1 follows the query and correction logic described in vLLM's hy_v4/common/dfly_speculator.py.
+No checkpoint weights or vLLM code are included.
+
 --------------------------------------------------------------------------------
 mlx-serve
 https://github.com/ddalcu/mlx-serve

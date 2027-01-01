@@ -66,7 +66,7 @@ pub const Proj = union(enum) {
 
 /// The small tensors the prologue and epilogue read, f32 as the load keeps them: `n_head` `[N, hd]`, `n_key`,
 /// `n_query`, `scales` `[H, D]`, `gamma` `[D]`; and `bias` `[N, hd]` f16, the table's head biases as stored.
-pub const Small = struct { n_head: Array, bias: Array, n_key: Array, n_query: Array, scales: Array, gamma: Array };
+pub const Small = struct { n_head: Array, bias: Array, n_key: Array, n_query: Array, scales: Array, gamma: Array, signed_int8: bool = false };
 
 /// The geometry: N heads of `hd`, H streams of D.
 pub const Geo = struct { n: c_int, hd: c_int, d: c_int, h: c_int };
@@ -301,7 +301,7 @@ fn prologue(c: *Graph, r: Rows, sm: Small, geo: Geo, T: c_int, mode: ProMode) !A
         .pro_head => 3,
         else => 0,
     };
-    const pro_ints = [_]hc.IntArg{ .{ "N", geo.n }, .{ "MODE", @intFromEnum(mode) }, .{ "FAULT", flt } };
+    const pro_ints = [_]hc.IntArg{ .{ "N", geo.n }, .{ "MODE", @intFromEnum(mode) }, .{ "FAULT", flt }, .{ "ENGRAM_I8", @intFromBool(sm.signed_int8) } };
     const dt: ops.Dtype = if (mode == .emb) .float32 else .float16;
     try hc.launch(c, pk, &.{ r.rows, r.heads, r.slot, sm.bias, sm.n_head, r.consts }, &.{.{ .shape = &emb_sh, .dt = dt }}, .{ T * geo.n * 32, 1, 1 }, .{ 32, 1, 1 }, &.{}, &pro_ints, &emb);
     _ = launches.fetchAdd(1, .monotonic);

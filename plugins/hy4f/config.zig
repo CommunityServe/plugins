@@ -9,6 +9,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const bill_kit = @import("src/bill_kit.zig");
+const engram_table = @import("src/engram/table.zig");
 
 pub const model_types = [_][]const u8{"hy_v4_flash"};
 pub const claims = kit.sdk.claimsByType(&model_types);
@@ -32,6 +33,11 @@ pub const Config = struct {
     dense_mlp: [max_layers]bool = @splat(false),
     /// Layers an Engram memory precedes (zero-based: `engram_layer_ids` are one-based).
     engram: [max_layers]bool = @splat(false),
+    fast_head: bool = false,
+    bf16_kvb: bool = false,
+    dfly_batch_head: bool = false,
+    draft_bits: u32 = 0,
+    draft_head_bits: u32 = 0,
     /// Query heads of an indexed and of a sliding layer.
     heads: u32,
     swa_heads: u32,
@@ -66,13 +72,17 @@ pub const Config = struct {
     pad: u32 = 0,
     /// The Engram lookup's flattened width ((max_ngram - 1) x n_embed_per_ngram; 1536 on Hy4).
     engram_width: u32 = 0,
-    /// The pack's DFly2 drafter, served where its config names one (`Options.dfly`); null = no drafter (the engine's
+    /// The pack's DFly drafter, served where its config names one (`Options.dfly`); null = no drafter (the engine's
     /// PLD runs).
     dfly: ?Dfly = null,
     /// The pack's EXL3 codebook (`exl3Codebook`: an exllamav3 `quantization_config`'s `codebook`); null for a pack
     /// without one (a dense pack). The load hands it to the fused finishes (gate_fused.zig `useCodebook`): every
     /// turboexl3 call of theirs decodes with it, the codebook turboexl3_hy4f's linears hold.
     codebook: ?Codebook = null,
+    /// A Hy4.1 pack requires native affine expert banks at every routed layer.
+    requires_affine_experts: bool = false,
+    /// The SSD row codec. Projection kernels depend on weight dtype, independent of the codec.
+    engram_int8: bool = false,
     /// The options the parse took (`parseWith`); `configFor` derives a load's from them.
     opts: Options = .{},
     /// HY4F_PF_RESIDENT_WHAT (a memory-for-compute trade, exact; read at parse, `residentWhatOf`): every layer's
@@ -448,7 +458,14 @@ pub fn residentFor(c: *const Config, kind: StreamKind, s: *const Stored, lru: u6
     const d = dflyHeld(&r, s);
     const engram_lru: u64 = if (r.engramCount() > 0) lru else 0;
     const what: u64 = if (r.pf_resident_what and kind == .gpu) whatResidentBytes(&r) else 0;
-    return (s.all.a_stored + k.plus + d.plus + engram_lru + what) -| (k.minus + d.minus);
+    const head: u64 = if (c.fast_head) alloc(@as(u64, c.vocab_size) * c.hidden_size * 2) else 0;
+    const extra: u64 = if (c.dfly) |dc| blk: {
+        // Conservative bounds including MLX allocation rounding and the dense load-time overlap.
+        const body = if (c.draft_bits > 0) dc.file_bytes + 128 * 16384 else 0;
+        const vocab = if (c.draft_head_bits > 0) alloc(@as(u64, c.vocab_size) * c.hidden_size * 2) + 3 * 16384 else 0;
+        break :blk body + vocab;
+    } else 0;
+    return (s.all.a_stored + k.plus + d.plus + engram_lru + what + head + extra) -| (k.minus + d.minus);
 }
 
 /// The physical RAM `pf_resident_what`'s default keys on: 96 GiB (a 96 GB Mac's hw.memsize).
@@ -485,7 +502,6 @@ pub fn whatResidentBytes(c: *const Config) u64 {
     return n;
 }
 
-
 // ── the DFly2 drafter ──
 
 pub const max_dfly_layers = 8;
@@ -496,11 +512,19 @@ const index_file = "model.safetensors.index.json";
 pub const dfly_drafts = 5;
 /// The draft block's rows and the verify's width: the bonus token, then `dfly_drafts` mask tokens.
 pub const dfly_block = dfly_drafts + 1;
+pub const dfly21_drafts = 7;
+pub const max_dfly_block = dfly21_drafts + 1;
+
+pub const LogitCorrection = struct {
+    intermediate_size: u32,
+    rank: u32,
+};
 
 /// The drafter as vLLM's `HYV4FlashDFlySpeculatorConfig` derives it (`hy_v4/dfly_config.py` `_derive_dfly_config`):
 /// `layers` plain (non-HC) MLA layers of the target's indexed geometry with a dense SwiGLU MLP, each attending to target
 /// layer `kv_layers[i]`'s latent cache at target layer `index_layers[i]`'s selection for the source row.
 pub const Dfly = struct {
+    adaptive: bool = false,
     layers: u32,
     mask_id: u32,
     kv_layers: [max_dfly_layers]u32 = @splat(0),
@@ -509,10 +533,11 @@ pub const Dfly = struct {
     mlp: u32,
     /// `hidden_correction`'s width (`dfly_hidden_correction_intermediate_size`, default the hidden size).
     hc_inter: u32,
+    /// DFly2.1 uses fuse012, samples from the anchor, and predicts confidence from the scaled correction.
+    logit_correction: ?LogitCorrection = null,
     /// `dfly.safetensors`' bytes (0 for a fixture whose drafter rides its shards).
     file_bytes: u64 = 0,
-    /// Drafts a round verifies (1 ..= `dfly_drafts`): the first ones of the correction chain; the block's forward is the
-    /// checkpoint's 6 rows whatever it is. The verify is these and the bonus token.
+    /// Maximum proposals per round. The verify forwards these and the bonus token.
     drafts: u32 = dfly_drafts,
     /// Each draft layer's attention reads only the source row's selected history rows (at most `candidate()`) and the
     /// block's own, never every history key under a mask.
@@ -540,6 +565,11 @@ pub const Dfly = struct {
     /// `dfly.safetensors` sits beside an index (which names the shards only): the walk reads it as an extra
     /// file (`storedOf`). Without an index the walk reads every `.safetensors`, this one too.
     own_file: bool = false,
+
+    /// DFly2 samples after the anchor. DFly2.1 starts sampling on the anchor and needs seven query rows.
+    pub fn queryRows(d: Dfly) u32 {
+        return if (d.logit_correction == null) dfly_block else dfly21_drafts;
+    }
 };
 
 /// A `dfly_*` key at the config's root (the pack's) or in `text_config`.
@@ -591,10 +621,42 @@ fn parseDfly(root: Obj, t: Obj, c: *const Config, dir: *const abi.PackDir, o: *c
         return R.no("a dfly_target_index_topk other than the target's selection (group_topk x compress_ratio)");
     if (dflyField(root, t, "dfly_context_local_window")) |w| if ((int(w) orelse return R.no("dfly_context_local_window")) != 0)
         return R.no("a dfly_context_local_window (not modelled)");
-    if (dflyField(root, t, "dfly_mtp_fusion")) |v| if (v != .string or !std.mem.eql(u8, v.string, "slot0")) return R.no("a dfly_mtp_fusion other than slot0");
+    if (dflyField(root, t, "dfly_mtp_fusion")) |v| {
+        if (v != .string) return R.no("dfly_mtp_fusion must be a string");
+        if (std.mem.eql(u8, v.string, "fuse012")) {
+            if (int(dflyField(root, t, "dfly_block_size")) != max_dfly_block or
+                int(dflyField(root, t, "dfly_logit_correction_rank")) != 128 or
+                int(dflyField(root, t, "dfly_logit_correction_num_slots")) != dfly21_drafts)
+                return R.no("DFly2.1 requires an eight-position block and rank-128 logit correction for seven slots");
+            inline for (.{ "dfly_sample_from_anchor", "dfly_enable_logit_correction", "dfly_enable_confidence_head", "dfly_confidence_head_with_lc" }) |name| {
+                const flag = dflyField(root, t, name) orelse return R.no("missing " ++ name);
+                if (flag != .bool or !flag.bool) return R.no(name ++ " must be true for DFly2.1");
+            }
+            const inter = int(dflyField(root, t, "dfly_logit_correction_intermediate_size")) orelse c.hidden_size;
+            if (inter == 0 or inter > @as(u64, c.hidden_size) * 4) return R.no("dfly_logit_correction_intermediate_size is out of range");
+            if (!dir.has(dfly_file)) return R.no("DFly2.1 requires a separate dfly.safetensors sidecar");
+            d.logit_correction = .{ .intermediate_size = inter, .rank = 128 };
+            d.drafts = dfly21_drafts;
+        } else if (!std.mem.eql(u8, v.string, "slot0")) return R.no("unsupported dfly_mtp_fusion");
+    }
     if (dflyField(root, t, "dfly_mlp_type")) |v| if (v != .string or !std.mem.eql(u8, v.string, "dense")) return R.no("a dfly_mlp_type other than dense");
-    inline for (.{ .{ "dfly_enable_hidden_correction", true }, .{ "dfly_enable_ihc", false }, .{ "dfly_attn_causal", true }, .{ "dfly_attn_post_proj_norm", true } }) |b| {
+    inline for (.{ .{ "dfly_enable_ihc", false }, .{ "dfly_attn_causal", true }, .{ "dfly_attn_post_proj_norm", true }, .{ "dfly_has_own_lm_head", false } }) |b| {
         if (dflyField(root, t, b[0])) |v| if (v != .bool or v.bool != b[1]) return R.no("a " ++ b[0] ++ " the drafter does not model");
+    }
+    if (dflyField(root, t, "dfly_enable_hidden_correction")) |v| {
+        if (v != .bool or v.bool != (d.logit_correction == null)) return R.no("dfly_enable_hidden_correction disagrees with dfly_mtp_fusion");
+    }
+    if (dflyField(root, t, "dfly_use_mtp_fuse012")) |v| {
+        if (v != .bool or v.bool != (d.logit_correction != null)) return R.no("dfly_use_mtp_fuse012 disagrees with dfly_mtp_fusion");
+    }
+    if (d.logit_correction == null) {
+        inline for (.{ "dfly_sample_from_anchor", "dfly_enable_logit_correction" }) |name| {
+            if (dflyField(root, t, name)) |v| if (v != .bool or v.bool) return R.no(name ++ " requires DFly2.1");
+        }
+        if (dflyField(root, t, "dfly_block_size")) |v| if (int(v) != dfly_block) return R.no("DFly2 requires a six-position block");
+    }
+    if (dflyField(root, t, "dfly_rms_norm_eps")) |v| {
+        if (float(v) != c.rms_norm_eps) return R.no("dfly_rms_norm_eps differs from the target's");
     }
     if (dflyField(root, t, "dfly_hidden_correction_intermediate_size")) |v| d.hc_inter = int(v) orelse return R.no("dfly_hidden_correction_intermediate_size");
     if (dflyField(root, t, "dfly_intermediate_size")) |v| d.mlp = int(v) orelse return R.no("dfly_intermediate_size");
@@ -663,22 +725,40 @@ pub fn dflyTensors(a: std.mem.Allocator, c: *const Config, d: *const Dfly) ![]Df
         x.name = try std.fmt.allocPrint(a, "{d}.{s}", .{ l, p[0] });
         try out.append(a, x);
     };
-    const glob = [_]struct { []const u8, DflyTensor }{
+    const Named = struct { []const u8, DflyTensor };
+    const glob = [_]Named{
         .{ "mtp_fusion.enorm.weight", V.one(h) },
         .{ "mtp_fusion.hnorm.weight", V.one(h) },
         .{ "mtp_fusion.eh_proj.weight", V.two(h, 2 * h) },
         .{ "mtp_fusion.gate", V.one(h) },
+        .{ "final_norm.weight", V.one(h) },
+    };
+    const hidden = [_]Named{
         .{ "hidden_correction.hidden_norm.weight", V.one(h) },
         .{ "hidden_correction.embed_norm.weight", V.one(h) },
         .{ "hidden_correction.gate_proj.weight", V.two(d.hc_inter, 2 * h) },
         .{ "hidden_correction.up_proj.weight", V.two(d.hc_inter, 2 * h) },
         .{ "hidden_correction.down_proj.weight", V.two(h, d.hc_inter) },
-        .{ "final_norm.weight", V.one(h) },
     };
-    for (glob) |p| {
-        var x = p[1];
-        x.name = try a.dupe(u8, p[0]);
-        try out.append(a, x);
+    const correction: []const Named = if (d.logit_correction) |lc| &.{
+        .{ "mtp_fusion.gate1", V.one(h) },
+        .{ "mtp_fusion.gate2", V.one(h) },
+        .{ "logit_correction.hidden_norm.weight", V.one(h) },
+        .{ "logit_correction.embed_norm.weight", V.one(h) },
+        .{ "logit_correction.gate_proj.weight", V.two(lc.intermediate_size, 2 * h) },
+        .{ "logit_correction.up_proj.weight", V.two(lc.intermediate_size, 2 * h) },
+        .{ "logit_correction.down_proj.weight", V.two(lc.rank, lc.intermediate_size) },
+        .{ "logit_correction.out_proj.weight", V.two(c.vocab_size, lc.rank) },
+        .{ "logit_correction.slot_scale", V.one(dfly21_drafts) },
+        .{ "confidence_head.proj.weight", V.two(1, h + lc.rank) },
+        .{ "confidence_head.proj.bias", V.one(1) },
+    } else &hidden;
+    for ([_][]const Named{ &glob, correction }) |group| {
+        for (group) |p| {
+            var x = p[1];
+            x.name = try a.dupe(u8, p[0]);
+            try out.append(a, x);
+        }
     }
     return out.toOwnedSlice(a);
 }
@@ -687,7 +767,7 @@ pub const dfly_prefix = "model.dfly_layers.";
 
 /// `dfly.safetensors`' header against the drafter the config names: the MLP's width from layer 0's `gate_proj` (it
 /// must agree with `dfly_intermediate_size` when that is set), then every tensor `dflyTensors` lists present with its
-/// shape in bf16/f16/f32, and nothing else but `confidence_head.*`. Null when it holds; else why not.
+/// shape in bf16/f16/f32. DFly2 accepts its unused confidence metadata. Null when it holds; else why not.
 pub fn checkDflyHeader(c: *const Config, d: *Dfly, json: []const u8) ?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -700,6 +780,7 @@ pub fn checkDflyHeader(c: *const Config, d: *Dfly, json: []const u8) ?[]const u8
     const sh0 = field(g0.object, "shape") orelse return "layer 0 mlp.gate_proj has no shape";
     if (sh0 != .array or sh0.array.items.len != 2) return "layer 0 mlp.gate_proj is not a matrix";
     const width = int(sh0.array.items[0]) orelse return "layer 0 mlp.gate_proj";
+    if (width == 0 or width > 1 << 20) return "layer 0 mlp.gate_proj width out of range";
     if (d.mlp != 0 and d.mlp != width) return "dfly_intermediate_size disagrees with the weights";
     d.mlp = width;
     const want = dflyTensors(a, c, d) catch return "out of memory";
@@ -710,7 +791,7 @@ pub fn checkDflyHeader(c: *const Config, d: *Dfly, json: []const u8) ?[]const u8
         if (std.mem.eql(u8, k, "__metadata__")) continue;
         if (!std.mem.startsWith(u8, k, dfly_prefix)) return "a tensor outside model.dfly_layers.";
         const local = k[dfly_prefix.len..];
-        if (std.mem.startsWith(u8, local, "confidence_head.")) continue;
+        if (d.logit_correction == null and std.mem.startsWith(u8, local, "confidence_head.")) continue;
         const w = for (want) |x| {
             if (std.mem.eql(u8, x.name, local)) break x;
         } else return "a tensor the drafter does not read (or a layer past dfly_num_hidden_layers)";
@@ -855,6 +936,8 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
         .pad = int(field(t, "pad_token_id")) orelse 0,
     };
     c.routed_hidden = if (field(t, "routed_expert_hidden_size")) |v| int(v) orelse return unsupported("routed_expert_hidden_size") else c.hidden_size;
+    c.fast_head = envFlag("HY4F_FAST_HEAD");
+    c.dfly_batch_head = envFlag("HY4F_DFLY_BATCH_HEAD");
     c.codebook = exl3Codebook(root) catch return unsupported("an exllamav3 quantization_config whose codebook is not mcg or mul1");
 
     // The forward's fixed choices (exllamav3's HyV4FlashConfig asserts the same).
@@ -870,6 +953,12 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     inline for (.{ .{ "swa_qk_nope_head_dim", c.qk_nope }, .{ "swa_qk_rope_head_dim", c.qk_rope }, .{ "swa_v_head_dim", c.v_head } }) |f| {
         if (field(t, f[0])) |v| if ((int(v) orelse return unsupported(f[0])) != f[1]) return unsupported("a sliding head geometry other than the indexed one");
     }
+    // Validate the operands before candidate(), qkHead() and MLX's signed dimension casts.
+    if (c.qk_nope > 65536 or c.qk_rope > 65536 or c.v_head > 65536 or
+        c.q_lora_rank > 65536 or c.kv_lora_rank > 65536 or c.idx_head_dim > 65536 or c.idx_heads > 4096 or
+        @as(u64, c.idx_ratio) * c.idx_group_topk > std.math.maxInt(c_int) or
+        c.intermediate_size > 1 << 20 or c.moe_intermediate_size > 1 << 20 or c.routed_hidden > 1 << 20)
+        return unsupported("attention, indexer or MLP dimensions out of range");
     if (field(t, "compressed_indexer_candidate_topk")) |v| if ((int(v) orelse return unsupported("compressed_indexer_candidate_topk")) != c.candidate())
         return unsupported("a compressed_indexer_candidate_topk other than group_topk x compress_ratio");
     if (field(t, "qk_head_dim")) |v| if ((int(v) orelse return unsupported("qk_head_dim")) != c.qkHead()) return unsupported("qk_head_dim is not nope + rope");
@@ -963,6 +1052,12 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
             else => return unsupported("eos_token_id"),
         }
     }
+    if (field(root, "hy4f_engram_codec")) |codec| {
+        if (codec != .string or !std.mem.eql(u8, codec.string, engram_table.int8_format))
+            return unsupported("an unknown hy4f_engram_codec");
+        if (!boolIs(t, "engram_fp8_embedding", false)) return unsupported("rowwise INT8 Engram with engram_fp8_embedding");
+        c.engram_int8 = true;
+    }
     if (optionsConflict(&o)) |why| return abi.Verdict.named(.failed, why);
     applyOptions(&c, o);
     c.opts = o;
@@ -979,21 +1074,90 @@ pub fn parseWith(dir: *const abi.PackDir, config_json: abi.Str, settings_json: a
     // keys ride each indexed layer's (`.ssm`).
     if (c.engramCount() > 0 or c.idx_cache) p.cache.ssm_state = .{ .entries = n, .dtype = .f32 };
     if (!stub) kit.generation.apply(dir, s);
+    var target_only = false;
+    if (dflyField(root, t, "dfly_mtp_fusion")) |fusion| {
+        if (fusion == .string and std.mem.eql(u8, fusion.string, "fuse012")) {
+            if (field(root, "hy4f_target_only")) |flag| {
+                if (flag != .bool) return unsupported("hy4f_target_only must be a boolean");
+                target_only = flag.bool;
+            }
+            const q = field(root, "quantization") orelse return unsupported("Hy4.1 inference requires affine weights");
+            if (c.codebook != null or q != .object or !strIs(q.object, "mode", "affine") or
+                field(q.object, "mode") == null or int(field(q.object, "group_size")) != 64 or int(field(q.object, "bits")) != 4)
+                return unsupported("Hy4.1 inference requires 4-bit group-64 affine expert banks");
+            if (!c.engram_int8)
+                return unsupported("Hy4.1 inference requires rowwise INT8 Engram");
+            if (!target_only and !dir.has(dfly_file))
+                return unsupported("Hy4.1 inference requires dfly.safetensors or hy4f_target_only=true");
+            c.requires_affine_experts = true;
+        }
+    }
+    // Opt-in at the pack level. Keep other models and explicit environment overrides unchanged.
+    const tuned = c.requires_affine_experts and field(root, "hy4f_draft_profile") != null and strIs(root, "hy4f_draft_profile", "adaptive-int8");
+    if (tuned) {
+        if (std.c.getenv("HY4F_FAST_HEAD") == null) c.fast_head = true;
+        if (std.c.getenv("HY4F_DFLY_BATCH_HEAD") == null) c.dfly_batch_head = true;
+    }
     // The drafter, where the config names one: its facts, and the engine's native rounds (`SpecFacts.native_stages`
     // arms them; block = the verify).
-    if (o.dfly and dflyField(root, t, "dfly_num_hidden_layers") != null) {
+    if (o.dfly and !target_only and (c.requires_affine_experts or dflyField(root, t, "dfly_num_hidden_layers") != null)) {
         switch (parseDfly(root, t, &c, dir, &o)) {
             .ok => |d| c.dfly = d,
             .refused => |v| return v,
         }
-        p.spec = .{ .native_stages = c.dfly.?.layers, .native_block = c.dfly.?.drafts + 1 };
+        // One policy for the calibrated affine pack. The checkpoint supplies the maximum,
+        // and each greedy round can shrink it for host budget, confidence or acceptance.
+        const adaptive = tuned and c.dfly.?.logit_correction != null and c.dfly_batch_head and o.dfly_typical == 0;
+        c.dfly.?.adaptive = adaptive;
+        const limit = c.dfly.?.drafts;
+        const drafts = if (std.c.getenv("HY4F_DFLY_DEPTH")) |raw| proposedDepth(std.mem.span(raw), limit) catch
+            return abi.Verdict.refuse(.failed, "hy4f: HY4F_DFLY_DEPTH must be within the checkpoint's proposal count") else if (tuned and !adaptive) @min(3, limit) else limit;
+        c.dfly.?.drafts = drafts;
+        p.spec = .{ .native_stages = c.dfly.?.layers, .native_block = drafts + 1 };
     }
 
+    c.bf16_kvb = if (std.c.getenv("HY4F_BF16_KVB")) |value|
+        std.mem.eql(u8, std.mem.span(value), "1")
+    else
+        c.requires_affine_experts;
+    if (c.dfly != null and c.dfly.?.logit_correction != null) {
+        if (tuned) {
+            c.draft_bits = 8;
+            if (c.fast_head) c.draft_head_bits = 8;
+        }
+        if (std.c.getenv("HY4F_DRAFT_BITS")) |v| c.draft_bits = draftBits(std.mem.span(v)) catch return unsupported("HY4F_DRAFT_BITS must be 0, 4 or 8");
+        if (std.c.getenv("HY4F_DRAFT_HEAD_BITS")) |v| c.draft_head_bits = draftBits(std.mem.span(v)) catch return unsupported("HY4F_DRAFT_HEAD_BITS must be 0, 4 or 8");
+    }
+    if (c.draft_head_bits > 0 and !c.fast_head) return unsupported("HY4F_DRAFT_HEAD_BITS requires HY4F_FAST_HEAD=1");
     const cfg_out = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "hy4f: out of memory");
     cfg_out.* = c;
     p.private = cfg_out;
     out.* = p;
     return .ok;
+}
+
+fn draftBits(value: []const u8) !u32 {
+    if (std.mem.eql(u8, value, "4")) return 4;
+    if (std.mem.eql(u8, value, "8")) return 8;
+    if (std.mem.eql(u8, value, "0")) return 0;
+    return error.InvalidDraftBits;
+}
+
+fn envFlag(comptime name: [:0]const u8) bool {
+    const value = std.c.getenv(name) orelse return false;
+    return std.mem.eql(u8, std.mem.span(value), "1");
+}
+
+fn proposedDepth(raw: []const u8, max: u32) !u32 {
+    const depth = try std.fmt.parseInt(u32, raw, 10);
+    if (depth == 0 or depth > max) return error.InvalidProposalDepth;
+    return depth;
+}
+
+test "hy4f config: proposal-depth override stays within checkpoint geometry" {
+    try std.testing.expectEqual(@as(u32, 2), try proposedDepth("2", 7));
+    try std.testing.expectError(error.InvalidProposalDepth, proposedDepth("0", 7));
+    try std.testing.expectError(error.InvalidProposalDepth, proposedDepth("8", 7));
 }
 
 /// One entry per layer, the latent form (never expanded per head): an indexed layer keeps every key as one `[576]`
@@ -1030,8 +1194,7 @@ pub fn of(p: *const abi.Parsed) *const Config {
 // with its own arithmetic. The byte rules (MLX's allocation size, a layer's row bytes, the group keys' block rule) are
 // `src/bill_kit.zig`'s.
 
-/// The KV store at a KV width for the pack's activation dtype (`bill_kit.KvStore.atShapeBits`). hy4f's rows are f32
-/// whatever `--kv-quant` asks (`kv_rows`).
+/// The KV store at a given width for the pack's activation dtype.
 pub fn kvStore(c: *const Config, kv_bits: u8) bill_kit.KvStore {
     return .atShapeBits(kv_bits, c.act_dtype);
 }
@@ -1103,8 +1266,18 @@ pub const Serve = struct {
 /// published boundaries, and so the published text.
 pub const prompt_chunk_max: u32 = 3584;
 
-/// hy4f's rows are f32 at every KV width: the store its bill prices whatever `--kv-quant` asks.
-pub const kv_rows: bill_kit.KvStore = .atShapeBits(32, .bf16);
+/// Follow the dense activation type for Hy4.1. Keep the original Hy4-flash and reference paths in f32.
+pub fn kvDtype(c: *const Config) abi.DType {
+    if (!c.requires_affine_experts) return .f32;
+    return switch (c.act_dtype) {
+        .bf16, .f16 => c.act_dtype,
+        else => .f32,
+    };
+}
+
+pub fn denseRows(c: *const Config) bill_kit.KvStore {
+    return .atShapeBits(0, kvDtype(c));
+}
 
 /// The kept group keys' share of one token, over the indexed layers: one f32 key of `idx_head_dim` per `idx_ratio`
 /// tokens (rounded up a layer), under `idx_cache`; 0 without it.
@@ -1114,15 +1287,16 @@ pub fn groupKeysPerToken(c: *const Config) u64 {
 }
 
 /// hy4f's Bill for `c` as a GPU load runs it (`configFor` at `.gpu`), on the stock engine's terms: the KV of
-/// one token (`kv_per_token`: each indexed layer's f32 row, `kvPerToken`, and the kept group keys' share,
-/// `groupKeysPerToken`), the sliding rings a slot holds at any length (`fixed_slot_bytes`: a ring of `Config.ring` rows
-/// on each sliding layer, f32), and the prompt forward's working set (`prefill`: plugin.zig's hook over `promptBytes`).
+/// one token (`kv_per_token`: each indexed layer's dense row, scaled once by the host), the FP32 pooled keys
+/// (`state_per_token`), the sliding rings a slot holds at any length (`fixed_slot_bytes`: a ring of `Config.ring` rows
+/// on each sliding layer, at the same precision), and the prompt forward's working set (`prefill`: plugin.zig's hook over `promptBytes`).
 /// The forward forms no score sheet (`prefill_score_width` 0). It asks for no prefill option and prices no request:
 /// the engine sizes each request from these terms with its own arithmetic.
 pub fn billFor(c: *const Config, prefill: @FieldType(abi.Bill, "prefill_bytes")) abi.Bill {
     return .{
-        .kv_per_token = kvPerToken(c, kv_rows) + groupKeysPerToken(c),
-        .fixed_slot_bytes = ringRowBytes(c, kv_rows) * c.ring(),
+        .kv_per_token = kvPerToken(c, denseRows(c)),
+        .state_per_token = groupKeysPerToken(c),
+        .fixed_slot_bytes = ringRowBytes(c, denseRows(c)) * c.ring(),
         .prefill_score_width = 0,
         .prefill_bytes = prefill,
     };
@@ -1323,10 +1497,14 @@ pub fn layerSet(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
     return layerTransient(c, rows) + @max(indexedSet(c, sv, rows, seq), slidingSet(c, sv, rows, seq)) + moeCallBytes(c, rows) + engramSet(c, rows);
 }
 
-/// The layers whose work can be on the GPU at once in a forward of `rows` rows: under the prompt cadence
-/// (`Switches.cadence` 1, a forward of more than one row) `prompt_inflight` + 1, else one.
+/// The same bounded pipeline covers multi-row forwards and affine Hy4.1 single-token decode.
+pub fn pipelineDecode(c: *const Config) bool {
+    return c.requires_affine_experts and c.sw.cadence == 1;
+}
+
+/// Layers whose work can overlap on the GPU, including the current layer.
 pub fn layersInFlight(c: *const Config, rows: u64) u64 {
-    return if (c.sw.cadence == 1 and rows > 1) prompt_inflight + 1 else 1;
+    return if ((c.sw.cadence == 1 and rows > 1) or pipelineDecode(c)) prompt_inflight + 1 else 1;
 }
 
 /// One forward of `rows` rows whose keys end at `seq`: the streams it carries (and under the prompt cadence the outputs
@@ -1347,7 +1525,9 @@ pub fn forwardBytes(c: *const Config, sv: Serve, rows: u64, seq: u64) u64 {
 /// the drafts.
 pub fn dflyRoundBytes(c: *const Config, sv: Serve, seq: u64) u64 {
     const d = c.dfly orelse return 0;
-    const b: u64 = dfly_block;
+    const b: u64 = d.queryRows();
+    const drafts: u64 = if (d.logit_correction == null) dfly_drafts else dfly21_drafts;
+    const verify = drafts + 1;
     const row: u64 = (c.kv_lora_rank + c.qk_rope) * 4;
     const heads: u64 = c.heads;
     const own = 3 * alloc(b * d.mlp * 4) + 2 * alloc(b * heads * (c.qkHead() + c.v_head) * 4) + 8 * alloc(b * c.hidden_size * 4);
@@ -1361,7 +1541,12 @@ pub fn dflyRoundBytes(c: *const Config, sv: Serve, seq: u64) u64 {
         const keys = seq + b;
         break :dense alloc(keys * row) + 6 * alloc(heads * b * keys * 4) + alloc(b * keys * 4);
     };
-    return d.layers * (per + own) + forwardBytes(c, sv, b, seq + b) + headBytes(c, b + dfly_drafts);
+    const correction = if (d.logit_correction) |lc|
+        drafts * (3 * alloc(@as(u64, lc.intermediate_size) * 4) + 3 * alloc(@as(u64, lc.rank) * 4) +
+            4 * alloc(@as(u64, c.hidden_size) * 4) + 2 * alloc(@as(u64, c.vocab_size) * 4))
+    else
+        0;
+    return d.layers * (per + own) + correction + forwardBytes(c, sv, verify, seq + verify) + headBytes(c, verify + drafts);
 }
 
 /// Layer 0's dense MLP set that no MoE layer reuses (`reuseCap`'s addend): the gate, up and activation
@@ -1650,31 +1835,33 @@ fn ends(k: []const u8, suffixes: []const []const u8) bool {
 
 /// The projections `load.Loader.linear` reads: a dense pack's `.weight` (a quant plugin claims a pack's own form).
 const linear_suffixes = [_][]const u8{
-    ".q_a_proj.weight",                  ".q_b_proj.weight",                  ".kv_a_proj_with_mqa.weight",
-    ".linear_gate.weight",               ".o_proj.weight",                    ".mlp.gate_proj.weight",
-    ".mlp.up_proj.weight",               ".mlp.down_proj.weight",             ".routed_expert_down_proj.weight",
-    ".routed_expert_up_proj.weight",     ".shared_experts.gate_proj.weight",  ".shared_experts.up_proj.weight",
+    ".q_a_proj.weight",                 ".q_b_proj.weight",                 ".kv_a_proj_with_mqa.weight",
+    ".linear_gate.weight",              ".o_proj.weight",                   ".mlp.gate_proj.weight",
+    ".mlp.up_proj.weight",              ".mlp.down_proj.weight",            ".routed_expert_down_proj.weight",
+    ".routed_expert_up_proj.weight",    ".shared_experts.gate_proj.weight", ".shared_experts.up_proj.weight",
     ".shared_experts.down_proj.weight",
 };
 
 /// The tensors `load.zig` reads as f32 (`f32Of`) outside the indexer and the hyper-connections.
 const widened_suffixes = [_][]const u8{
-    "input_layernorm.weight", "post_attention_layernorm.weight", "q_a_layernorm.weight",    "kv_a_layernorm.weight",
-    "post_proj_norm.weight",  "learnable_sink_param",            "post_fc2_norm.weight",    "e_score_correction_bias",
+    "input_layernorm.weight",     "post_attention_layernorm.weight", "q_a_layernorm.weight", "kv_a_layernorm.weight",
+    "post_proj_norm.weight",      "learnable_sink_param",            "post_fc2_norm.weight", "e_score_correction_bias",
     "combine_output_norm.weight",
 };
 
 /// The drafter's tensors `dfly.load` reads as f32 (its `f32Of`), by their names after `dfly_prefix`.
 const dfly_widened_suffixes = [_][]const u8{
-    "input_layernorm.weight",       "post_attention_layernorm.weight",     "q_a_layernorm.weight",                 "kv_a_layernorm.weight",
-    "post_proj_norm.weight",        "learnable_sink_param",                "mtp_fusion.enorm.weight",              "mtp_fusion.hnorm.weight",
-    "mtp_fusion.gate",              "hidden_correction.hidden_norm.weight", "hidden_correction.embed_norm.weight", "final_norm.weight",
+    "input_layernorm.weight",      "post_attention_layernorm.weight",      "q_a_layernorm.weight",                "kv_a_layernorm.weight",
+    "post_proj_norm.weight",       "learnable_sink_param",                 "mtp_fusion.enorm.weight",             "mtp_fusion.hnorm.weight",
+    "mtp_fusion.gate",             "hidden_correction.hidden_norm.weight", "hidden_correction.embed_norm.weight", "final_norm.weight",
+    "mtp_fusion.gate1",            "mtp_fusion.gate2",                     "logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
+    "logit_correction.slot_scale", "confidence_head.proj.bias",
 };
 
-/// The drafter's tensor `local` (its name after `dfly_prefix`) into `ds` (`c`'s geometry: kv_b's halves); false for one
-/// it does not read (the confidence head, which vLLM ignores too).
+/// The drafter's tensor `local` (its name after `dfly_prefix`) into `ds`. The DFly2 loader ignores its confidence head.
 fn classifyDfly(ds: *DflyStored, c: *const Config, local: []const u8, t: Tensor) bool {
-    if (std.mem.startsWith(u8, local, "confidence_head.")) return false;
+    if (std.mem.startsWith(u8, local, "confidence_head.") and
+        (c.dfly == null or c.dfly.?.logit_correction == null)) return false;
     ds.all.add(t);
     if (std.mem.endsWith(u8, local, ".self_attn.kv_b_proj.weight")) {
         ds.kvb.addSplit(t, c.qk_nope, c.qk_nope + c.v_head);
@@ -1682,7 +1869,7 @@ fn classifyDfly(ds: *DflyStored, c: *const Config, local: []const u8, t: Tensor)
         ds.qkg.add(t);
     } else if (ends(local, &.{ ".mlp.gate_proj.weight", ".mlp.up_proj.weight" })) {
         ds.mlp_gu.add(t);
-    } else if (ends(local, &.{ "hidden_correction.gate_proj.weight", "hidden_correction.up_proj.weight" })) {
+    } else if (ends(local, &.{ "hidden_correction.gate_proj.weight", "hidden_correction.up_proj.weight", "logit_correction.gate_proj.weight", "logit_correction.up_proj.weight" })) {
         ds.hc_gu.add(t);
     } else if (ends(local, &dfly_widened_suffixes)) ds.widened.add(t);
     return true;
@@ -1740,11 +1927,21 @@ pub fn classify(s: *Stored, c: *const Config, k: []const u8, t: Tensor) void {
     } else if (ends(k, &.{ "_base", "_scale" })) {
         s.widened.add(t);
     } else if (std.mem.endsWith(u8, k, ".self_attn.kv_b_proj.weight")) {
-        s.kvb.addSplit(t, c.qk_nope, c.qk_nope + c.v_head);
+        if (std.mem.eql(u8, t.dtype, "U32")) {
+            // The loader keeps the dequantized matrix and its two contiguous BF16 halves.
+            // Headers do not distinguish 4 and 8 bits here. Eight values per word bounds both.
+            const bytes = t.elems * 8 * 2;
+            const key = bytes / (c.qk_nope + c.v_head) * c.qk_nope;
+            s.kvb.a_split += alloc(bytes) + alloc(key) + alloc(bytes - key);
+        } else s.kvb.addSplit(t, c.qk_nope, c.qk_nope + c.v_head);
     } else if (has(k, ".mlp.experts.") and std.mem.endsWith(u8, k, ".weight")) {
-        if (std.mem.endsWith(u8, k, ".gate_proj.weight")) s.ex_gate.add(t) else if (std.mem.endsWith(u8, k, ".up_proj.weight")) s.ex_up.add(t) else s.ex_down.add(t);
+        // The native affine bank is already stacked and stays packed in the loader.
+        if (!std.mem.eql(u8, t.dtype, "U32")) {
+            if (std.mem.endsWith(u8, k, ".gate_proj.weight")) s.ex_gate.add(t) else if (std.mem.endsWith(u8, k, ".up_proj.weight")) s.ex_up.add(t) else s.ex_down.add(t);
+        }
     } else if (ends(k, &linear_suffixes) or std.mem.eql(u8, k, "lm_head.weight")) {
-        s.linears.add(t);
+        // The affine kernels consume the stored orientation directly.
+        if (!std.mem.eql(u8, t.dtype, "U32")) s.linears.add(t);
     } else if (ends(k, &widened_suffixes) or std.mem.eql(u8, k, "model.norm.weight")) {
         s.widened.add(t);
     }
@@ -1753,9 +1950,9 @@ pub fn classify(s: *Stored, c: *const Config, k: []const u8, t: Tensor) void {
 /// A safetensors dtype's element bytes; null for one it does not name.
 pub fn dtypeBytes(dt: []const u8) ?u64 {
     const sizes = [_]struct { []const u8, u64 }{
-        .{ "BOOL", 1 },    .{ "U8", 1 },  .{ "I8", 1 },  .{ "F8_E4M3", 1 }, .{ "F8_E5M2", 1 }, .{ "F16", 2 },
-        .{ "BF16", 2 },    .{ "I16", 2 }, .{ "U16", 2 }, .{ "F32", 4 },     .{ "I32", 4 },     .{ "U32", 4 },
-        .{ "F64", 8 },     .{ "I64", 8 }, .{ "U64", 8 },
+        .{ "BOOL", 1 }, .{ "U8", 1 },  .{ "I8", 1 },  .{ "F8_E4M3", 1 }, .{ "F8_E5M2", 1 }, .{ "F16", 2 },
+        .{ "BF16", 2 }, .{ "I16", 2 }, .{ "U16", 2 }, .{ "F32", 4 },     .{ "I32", 4 },     .{ "U32", 4 },
+        .{ "F64", 8 },  .{ "I64", 8 }, .{ "U64", 8 },
     };
     for (sizes) |x| if (std.mem.eql(u8, x[0], dt)) return x[1];
     return null;
@@ -1801,8 +1998,8 @@ pub fn linearsF32(embed_f32: bool) bool {
 
 const testing = std.testing;
 const fixture = kit.sdk.fixture;
-/// hy4f's KV store: f32 rows (`kv_rows`).
-const f32_rows = kv_rows;
+/// Original Hy4-flash store for the reference fixtures.
+const f32_rows = bill_kit.KvStore.atShapeBits(32, .bf16);
 
 /// The plugin's `keep_key` (`keeps`), for the walk in these tests.
 fn keepC(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
@@ -2227,9 +2424,9 @@ test "hy4f config: price: the Bill's rates at the fixture's geometry are the byt
     try testing.expectEqual(@as(u64, 2 * (16 + 4) * 4), ring_row);
     // the stock engine's terms: a token's rows and the kept group keys' share (2 indexed layers, one f32 key of 8
     // values per 4 tokens), a slot's full rings
-    try testing.expectEqual(full_row + (if (c.idx_cache) @as(u64, 2 * 8) else 0), b.kv_per_token);
+    try testing.expectEqual(full_row, b.kv_per_token);
     try testing.expectEqual(ring_row * c.ring(), b.fixed_slot_bytes);
-    try testing.expectEqual(@as(u64, 0), b.state_per_token);
+    try testing.expectEqual(if (c.idx_cache) @as(u64, 2 * 8) else 0, b.state_per_token);
     try testing.expectEqual(@as(u32, 0), b.prefill_score_width);
     try testing.expectEqual(abi.BillFlags{}, b.flags);
     for ([_]u64{ 1, 3, 6, 7, 64, 512, 4096 }) |chunk| {
@@ -2401,6 +2598,21 @@ test "hy4f config: price: the resident bytes of the fixture's pack from the walk
     try testing.expectEqual(@as(u64, 445_124), want);
     try testing.expectEqual(want, residentFor(of(&p), .gpu, &s, 256 << 20));
     std.debug.print("hy4f config: price: the fixture pack's resident bytes {d} B (tensors {d}, projections {d}, experts {d}, kv_b {d}, page rounding {d})\n", .{ want, data, lin * 4, experts * 4, kvb * 4, page_rounding });
+}
+
+test "hy4f config: price: native affine expert banks and linear projections stay packed" {
+    const c = @import("src/reference.zig").proofConfig();
+    const packed_weight: Tensor = .{ .bytes = 4096, .elems = 1024, .dtype = "U32", .held = 4096 };
+    const group_param: Tensor = .{ .bytes = 256, .elems = 128, .dtype = "BF16", .held = 256 };
+    var s: Stored = .{};
+    const base = residentFor(&c, .gpu, &s, 0);
+    for ([_][]const u8{ "model.layers.1.mlp.experts.gate_proj", "lm_head" }) |name| {
+        var key: [96]u8 = undefined;
+        classify(&s, &c, try std.fmt.bufPrint(&key, "{s}.weight", .{name}), packed_weight);
+        classify(&s, &c, try std.fmt.bufPrint(&key, "{s}.scales", .{name}), group_param);
+        classify(&s, &c, try std.fmt.bufPrint(&key, "{s}.biases", .{name}), group_param);
+    }
+    try testing.expectEqual(base + 2 * (packed_weight.held + 2 * group_param.held), residentFor(&c, .gpu, &s, 0));
 }
 
 // The walk refuses by name a file the pack names and does not hold (a drafter's own file beside the index),
@@ -2693,4 +2905,242 @@ test "hy4f config: HY4F_PF_RESIDENT_WHAT: unset or empty is the machine rule (on
         try testing.expect(!try residentWhatOf("0", ram));
     }
     for ([_][]const u8{ "2", "on", "1 " }) |bad| try testing.expectError(error.BadResidentWhat, residentWhatOf(bad, 128 * gib));
+}
+
+test "hy4f config: DFly2.1 accepts the published eight-position sidecar and validates its confidence width" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const changed = try swapped(a, pack_config, "\"slot0\"", "\"fuse012\"");
+    const affine = try swapped(a, changed, "\"quant_method\": \"exl3\"", "\"quant_method\": \"affine\"");
+    const int8 = try swapped(a, affine, "\"engram_fp8_embedding\": true", "\"engram_fp8_embedding\": false");
+    const plain = try swapped(a, int8, "\"dfly_enable_hidden_correction\": true", "\"dfly_enable_hidden_correction\": false");
+    const open = std.mem.indexOfScalar(u8, plain, '{').?;
+    const prepared = try std.mem.concat(a, u8, &.{
+        \\{"quantization":{"mode":"affine","group_size":64,"bits":4},"hy4f_engram_codec":"hy4f_rowwise_i8",
+        \\ "dfly_block_size":8,"dfly_sample_from_anchor":true,"dfly_enable_logit_correction":true,
+        \\ "dfly_logit_correction_rank":128,"dfly_logit_correction_intermediate_size":3072,"dfly_logit_correction_num_slots":7,
+        \\ "dfly_enable_confidence_head":true,"dfly_confidence_head_with_lc":true,"dfly_has_own_lm_head":false,
+        ,
+        plain[open + 1 ..],
+    });
+    // Tencent/Hy4.1-flash e08355106a4203e212bc512c809912a28d2509ff, model-00132-of-00132.safetensors.
+    const header = @embedFile("src/testdata/dfly_header_hy41.json");
+    var p: abi.Parsed = .{};
+    try testing.expect((try dflyParse(a, prepared, header, true, &p)).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).requires_affine_experts);
+    try testing.expectEqual(@as(u32, 5), p.spec.native_stages);
+    try testing.expectEqual(@as(u32, 8), p.spec.native_block);
+    var copy = of(&p).*;
+    copy.draft_bits = 0;
+    copy.draft_head_bits = 0;
+    const stored: Stored = .{};
+    const base = residentFor(&copy, .gpu, &stored, 0);
+    copy.draft_bits = 8;
+    const body = residentFor(&copy, .gpu, &stored, 0);
+    try testing.expect(body >= base + copy.dfly.?.file_bytes);
+    copy.draft_head_bits = 4;
+    try testing.expect(residentFor(&copy, .gpu, &stored, 0) >= body + @as(u64, copy.vocab_size) * copy.hidden_size * 2);
+
+    try testing.expect(!of(&p).dfly.?.adaptive);
+    const tuned = try swapped(a, prepared, "{", "{\"hy4f_draft_profile\":\"adaptive-int8\",");
+    var active: abi.Parsed = .{};
+    try testing.expect((try dflyParse(a, tuned, header, true, &active)).isOk());
+    defer freeParsed(&active);
+    try testing.expect(of(&active).dfly.?.adaptive);
+    try testing.expectEqual(@as(u32, 8), of(&active).draft_bits);
+    try testing.expectEqual(@as(u32, 8), of(&active).draft_head_bits);
+
+    var refused: abi.Parsed = .{};
+    try testing.expectEqual(.unsupported, (try dflyParse(a, prepared, null, true, &refused)).code);
+    for ([_][2][]const u8{
+        .{ "\"group_size\":64", "\"group_size\":128" },
+        .{ "\"bits\":4", "\"bits\":8" },
+        .{ "\"mode\":\"affine\",", "" },
+        .{ "hy4f_rowwise_i8", "unknown_codec" },
+        .{ "\"hy4f_engram_codec\":\"hy4f_rowwise_i8\",", "" },
+    }) |edit| {
+        const bad = try swapped(a, prepared, edit[0], edit[1]);
+        try testing.expectEqual(.unsupported, (try dflyParse(a, bad, header, true, &refused)).code);
+    }
+    const invalid = try swapped(a, header, "\"shape\":[1,3200]", "\"shape\":[1,3072]");
+    try testing.expectEqual(.unsupported, (try dflyParse(a, prepared, invalid, true, &refused)).code);
+}
+
+test "hy4f config: explicitly disabled speculation permits only the prepared Hy4.1 affine text pack" {
+    const a = testing.allocator;
+    const changed = try std.mem.replaceOwned(u8, a, pack_config, "\"slot0\"", "\"fuse012\"");
+    defer a.free(changed);
+    const cfg = try std.mem.replaceOwned(u8, a, changed, "\"quant_method\": \"exl3\"", "\"quant_method\": \"affine\"");
+    defer a.free(cfg);
+    const int8 = try std.mem.replaceOwned(u8, a, cfg, "\"engram_fp8_embedding\": true", "\"engram_fp8_embedding\": false");
+    defer a.free(int8);
+    const open = std.mem.indexOfScalar(u8, int8, '{').?;
+    const prepared = try std.mem.concat(a, u8, &.{
+        "{\"quantization\":{\"mode\":\"affine\",\"group_size\":64,\"bits\":4},",
+        "\"hy4f_engram_codec\":\"hy4f_rowwise_i8\",\"hy4f_target_only\":true,",
+        int8[open + 1 ..],
+    });
+    defer a.free(prepared);
+    const dir = (fixture.MemDir{ .files = &.{} }).packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(!parseWith(&dir, abi.Str.of(cfg), .{}, null, true, Options.served, &p).isOk());
+    try testing.expect(parseWith(&dir, abi.Str.of(prepared), .{}, null, true, Options.served, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).requires_affine_experts);
+    try testing.expect(of(&p).dfly == null);
+    const runtime = configFor(of(&p).*, .gpu);
+    try testing.expect(runtime.engram_gemv and runtime.engram_pf);
+    try testing.expectEqual(@as(u32, 0), p.spec.native_stages);
+}
+
+test "hy4f config: affine one-row decode bills both pipelined layers only on the async path" {
+    var p: abi.Parsed = .{};
+    try std.testing.expect(parseJsonWith(pack_config, .{ .sw = .{ .cadence = 1 } }, &p).isOk());
+    defer freeParsed(&p);
+    var c = of(&p).*;
+    try std.testing.expectEqual(@as(u64, 1), layersInFlight(&c, 1));
+    c.requires_affine_experts = true;
+    try std.testing.expectEqual(@as(u64, prompt_inflight + 1), layersInFlight(&c, 1));
+    c.sw.cadence = 0;
+    try std.testing.expectEqual(@as(u64, 1), layersInFlight(&c, 1));
+}
+
+test "hy4f config: packed kv_b budgets both dequantization and the split BF16 views" {
+    const c = @import("src/reference.zig").proofConfig();
+    const words: Tensor = .{ .bytes = 4096, .elems = 1024, .dtype = "U32", .held = 4096 };
+    var s: Stored = .{};
+    const base = residentFor(&c, .gpu, &s, 0);
+    classify(&s, &c, "model.layers.1.self_attn.kv_b_proj.weight", words);
+    // At four bits per weight each packed word expands to eight BF16 elements.
+    try testing.expect(residentFor(&c, .gpu, &s, 0) >= base + words.held + 2 * alloc(words.elems * 8 * 2));
+}
+
+test "hy4f config: refuse overflowing index and attention geometry before deriving products" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "\"compressed_indexer_group_topk\": 512", "\"compressed_indexer_group_topk\": 4294967295" },
+        .{ "\"qk_nope_head_dim\": 192", "\"qk_nope_head_dim\": 4294967295" },
+    }) |pair| {
+        var parsed: abi.Parsed = .{};
+        const bad = try swapped(arena.allocator(), pack_config, pair[0], pair[1]);
+        try testing.expectEqual(.unsupported, parseJson(bad, &parsed).code);
+    }
+}
+
+test "hy4f config: only supported draft-only affine precisions" {
+    for ([_][]const u8{ "", "-1", "3", "16", "8x", "04", " 8" }) |bad| try testing.expectError(error.InvalidDraftBits, draftBits(bad));
+    try testing.expectEqual(@as(u32, 0), try draftBits("0"));
+    try testing.expectEqual(@as(u32, 4), try draftBits("4"));
+    try testing.expectEqual(@as(u32, 8), try draftBits("8"));
+}
+
+/// Request-local first-proposal acceptance, independent of how many later slots were attempted.
+/// The confidence product is a heuristic for the whole prefix surviving. It never accepts tokens.
+pub const Adaptive = struct {
+    first: f32 = 0.75,
+    widths: [max_dfly_block]u64 = @splat(0),
+    streak: u32 = 0,
+
+    // Pay for longer draft blocks only after several useful prefix checks.
+    pub fn proposalCap(self: Adaptive, limit: u32) u32 {
+        const depth: u32 = if (self.streak >= 2 and self.first >= 0.80) dfly21_drafts else if (self.first < 0.48) 2 else 3;
+        return @min(limit, depth);
+    }
+
+    // Confidence controls work only. The target must still verify every retained proposal.
+    pub fn choose(self: Adaptive, confidence: []const f32) u32 {
+        if (confidence.len == 0) return 0;
+        const penalty = (0.75 - self.first) * 0.28;
+        if (confidence[0] < 0.53 + penalty) return 0;
+        var prefix = confidence[0];
+        var count: u32 = 1;
+        const cutoffs = [_]f32{ 0.62, 0.69, 0.77, 0.81, 0.84, 0.88 };
+        while (count < @min(confidence.len, dfly21_drafts)) : (count += 1) {
+            prefix *= confidence[count];
+            if (prefix < cutoffs[count - 1] + penalty) break;
+        }
+        return count;
+    }
+
+    pub fn observe(self: *Adaptive, verified: u32, accepted: u32) void {
+        self.widths[verified] += 1;
+        self.streak = if (accepted >= 2) self.streak +| 1 else 0;
+        if (verified == 0) return;
+        const hit: f32 = if (accepted > 0) 1 else 0;
+        self.first += (hit - self.first) * 0.125;
+    }
+};
+
+test "hy4f config: adaptive verification observes only confirmed prefixes and respects every cap" {
+    var state: Adaptive = .{};
+    try testing.expectEqual(@as(u32, 0), state.choose(&.{}));
+    try testing.expectEqual(@as(u32, 1), state.choose(&.{0.99}));
+    try testing.expectEqual(@as(u32, 2), state.choose(&.{ 0.99, 0.99 }));
+    try testing.expectEqual(@as(u32, 1), state.choose(&.{ 0.95, 0.1, 1 }));
+    try testing.expectEqual(@as(u32, 2), state.choose(&.{ 0.95, 0.9, 0.5 }));
+    try testing.expectEqual(@as(u32, 4), state.choose(&.{ 0.99, 0.99, 0.99, 1 }));
+    var high = state;
+    for (0..24) |_| {
+        high.observe(3, 3);
+        state.observe(1, 0);
+    }
+    const borderline = [_]f32{ 0.95, 0.8, 0.88 };
+    try testing.expect(high.choose(&borderline) > state.choose(&borderline));
+    const before = state.first;
+    state.observe(0, 0);
+    try testing.expectEqual(before, state.first);
+    try testing.expectEqual(@as(u32, 3), state.choose(&.{ 1, 1, 1 }));
+    // Low confidence can skip all drafts. The target still verifies the anchor.
+    try testing.expectEqual(@as(u32, 0), high.choose(&.{ 0, 1, 1 }));
+}
+
+test "hy4f config: wide proposal cap, low-confidence skip and recovery" {
+    var state: Adaptive = .{};
+    try testing.expectEqual(@as(u32, 0), state.choose(&.{}));
+    try testing.expectEqual(@as(u32, 0), state.choose(&.{ 0.17, 1, 1 }));
+    try testing.expectEqual(@as(u32, 1), state.choose(&.{ 0.9, 0.1, 1 }));
+    try testing.expectEqual(@as(u32, 3), state.proposalCap(7));
+    state.observe(3, 3);
+    state.observe(3, 2);
+    try testing.expectEqual(@as(u32, 7), state.proposalCap(7));
+    const hi: [dfly21_drafts]f32 = @splat(1);
+    for (0..dfly21_drafts + 1) |n| {
+        try testing.expectEqual(n, state.proposalCap(@intCast(n)));
+        try testing.expectEqual(n, state.choose(hi[0..n]));
+    }
+    state.observe(7, 0);
+    try testing.expectEqual(@as(u64, 1), state.widths[7]);
+    try testing.expectEqual(@as(u32, 3), state.proposalCap(7));
+    for (0..12) |_| state.observe(1, 0);
+    try testing.expectEqual(@as(u32, 2), state.proposalCap(7));
+    try testing.expectEqual(@as(u32, 0), state.proposalCap(0));
+}
+
+test "hy4f config: Hy4.1 dense cache follows the activation width while pooled keys remain f32" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJsonWith(pack_config, .{ .idx_cache = true }, &p).isOk());
+    defer freeParsed(&p);
+    var c = configFor(of(&p).*, .gpu);
+    const old = billFor(&c, null);
+    try testing.expectEqual(@as(u64, 35328), old.kv_per_token + old.state_per_token);
+    c.requires_affine_experts = true;
+    for ([_]abi.DType{ .bf16, .f16, .f32 }) |dt| {
+        c.act_dtype = dt;
+        const n: u64 = if (dt == .f32) 4 else 2;
+        const b = billFor(&c, null);
+        try testing.expectEqual(12 * 704 * n + 1536, b.kv_per_token + b.state_per_token);
+        try testing.expectEqual(30 * 576 * n * 2560, b.fixed_slot_bytes);
+        try testing.expectEqual(@as(u64, 1536), b.state_per_token);
+        if (dt == .bf16) {
+            for ([_]u8{ 4, 8, 16 }, [_]u64{ 6288, 10512, 18432 }) |bits, expected| {
+                // MLX-Serve scales the dense term once. Pooled FP32 keys never shrink.
+                const kv = if (bits == 16) b.kv_per_token else b.kv_per_token * (2 * @as(u64, bits) + 1) / 32;
+                try testing.expectEqual(expected, kv + b.state_per_token);
+                try testing.expectEqual(kv, kvPerToken(&c, kvStore(&c, bits)));
+            }
+        }
+    }
 }

@@ -1,7 +1,8 @@
 // y[m, o] = sum_k x[m, k] * w[o, k] in f32, for x [M, IN] and w [OUT, IN] as stored, both of dtype T (bfloat16, or
 // half with F16 1): MLX's `x @ w^T`, the sum reordered, rounded to T as MLX's T output and widened to f32 (the drafter's
-// `lin` casts MLX's output so). Template: T; ints F16 (T is half), M rows (1..6), IN, OUT, R output rows a threadgroup
-// takes, SG simdgroups splitting IN, FAULT (the tests' planted defects; 0 served).
+// `lin` casts MLX's output so). F32_OUT keeps the unrounded accumulator for the vocabulary head. Template: T;
+// ints F16 (T is half), M rows (1..8), IN, OUT, R output rows a threadgroup takes, SG simdgroups splitting IN,
+// FAULT (the tests' planted defects; 0 served).
 // Threadgroup: R rows of w over all of IN. Its SG * 32 threads take IN's 16-byte chunks (E = 8 elements) round
 // robin (chunk c by thread c mod SG * 32), each lane loading one chunk (128-bit, coalesced along IN) of each of its R w
 // rows and of each of the M x rows, every w element applied to all M rows in f32 registers (acc[R][M]). Then simd_sum
@@ -63,5 +64,5 @@ if (tid < RC * MC) {
     const uint m = tid - r * MC;
     float s = red[0][tid];
     for (uint g = 1u; g < SGC; ++g) s += red[g][tid];
-    if (o0 + r < OUTC) y[ulong(m) * OUTC + o0 + r] = (F16 == 1 && FAULT != 3) ? sgemv_f16(s) : sgemv_bf16(s);
+    if (o0 + r < OUTC) y[ulong(m) * OUTC + o0 + r] = F32_OUT ? s : ((F16 == 1 && FAULT != 3) ? sgemv_f16(s) : sgemv_bf16(s));
 }

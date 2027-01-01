@@ -51,6 +51,37 @@ const Array = ops.Array;
 const Graph = ops.Graph;
 const Dtype = ops.Dtype;
 
+test "hy4f gpu: kvbmix kvb16: target BF16 weights match the widened MLX matmul at decode, verify and prompt widths" {
+    if (gt.skip()) return error.SkipZigTest;
+    const use_tf32 = try tf32();
+    var g = Graph.init(gpa, stream());
+    defer g.deinit();
+    for ([_]c_int{ 32, 64 }) |heads| {
+        for ([_][2]c_int{ .{ 192, 512 }, .{ 512, 256 } }) |shape| {
+            const w = try g.astype(try randn(&g, &.{ 1, heads, shape[0], shape[1] }, 0.03, 20270101), .bfloat16);
+            const widened = try g.astype(w, .float32);
+            for ([_]c_int{ 1, 2, 3, 8, 17, 42, 128, 129 }) |rows| {
+                if (rows != 1 and !use_tf32) continue;
+                const x = try randn(&g, &.{ 1, heads, rows, shape[0] }, 0.5, 20270101);
+                const expected = try g.matmul(x, widened);
+                const sw: kvb_mix.Switches = .{ .mix = true, .pf = true, .tile = true, .tile_occ = true, .bf16 = true };
+                if (rows > kvb_mix.verify_max_rows and shape[0] == 192) {
+                    const pe = try randn(&g, &.{ 1, heads, rows, 64 }, 0.5, 41021);
+                    const cat = (try kvb_mix.absorbCat(&g, x, w, pe, sw)) orelse return error.Bf16KvBCatDeclined;
+                    const diff = try bits(&g, try g.concat(&.{ expected, pe }, 3), cat);
+                    try testing.expectEqual(@as(usize, 0), diff.differ);
+                }
+                const actual = (try kvb_mix.matmul(&g, x, w, sw)) orelse return error.Bf16KvBKernelDeclined;
+                const delta = try bits(&g, expected, actual);
+                std.debug.print("hy4f gpu: BF16 kv_b heads={d} rows={d} {d}x{d}: {d}/{d} differing, max {e}\n", .{
+                    heads, rows, shape[0], shape[1], delta.differ, delta.n, delta.max,
+                });
+                try testing.expectEqual(@as(usize, 0), delta.differ);
+            }
+        }
+    }
+}
+
 /// TF32 as this process runs it (`gt.tf32Run`): off unless the run set it.
 fn tf32() !bool {
     try gt.tf32Default("kvbmix");
@@ -264,7 +295,7 @@ test "hy4f gpu: kvbmix: at Hy4's sizes the kernels give the option-off path's bi
         for (rows_list.items) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
             var t = g.scope();
             defer t.deinit();
-            const in = try input(&t, kind, heads, rows, @intCast(1000 * rows + @intFromEnum(kind)));
+            const in = try input(&t, kind, heads, rows, @intCast(1000 * rows + @backingInt(kind)));
             const w = weight(&kv, kind);
             const g0 = kvb_mix.gemv_runs;
             const n0 = kvb_mix.nax_runs;
@@ -323,7 +354,7 @@ test "hy4f gpu: kvbmix: red checks at Hy4's sizes: the head stride one row short
     for ([_]c_int{ 1, 6, 3584 }) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
         var t = g.scope();
         defer t.deinit();
-        const in = try input(&t, kind, heads, rows, @intCast(77 * rows + @intFromEnum(kind)));
+        const in = try input(&t, kind, heads, rows, @intCast(77 * rows + @backingInt(kind)));
         var rb: [3]c_int = undefined;
         const rs = sampleRows(rows, &rb);
         const tfp = tf and rows > 1;
@@ -406,7 +437,7 @@ test "hy4f gpu: kvbmix: the tile kernel gives kvb_nax's and kvb_cat's words at H
         for (tile_rows) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
             var t = g.scope();
             defer t.deinit();
-            const in = try input(&t, kind, heads, rows, @intCast(3000 * rows + @intFromEnum(kind) + heads));
+            const in = try input(&t, kind, heads, rows, @intCast(3000 * rows + @backingInt(kind) + heads));
             const w = weight(&kv, kind);
             const d = kn(kind);
             const yn = try mixed(&t, in.x, w);
@@ -464,7 +495,7 @@ test "hy4f gpu: kvbmix: the tile kernel's red checks at Hy4's sizes, whole and p
         for ([_]c_int{ 33, 3125, 3584 }) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
             var t = g.scope();
             defer t.deinit();
-            const in = try input(&t, kind, heads, rows, @intCast(91 * rows + @intFromEnum(kind) + heads));
+            const in = try input(&t, kind, heads, rows, @intCast(91 * rows + @backingInt(kind) + heads));
             const w = weight(&kv, kind);
             var rb: [3]c_int = undefined;
             const rs = sampleRows(rows, &rb);
@@ -536,7 +567,7 @@ test "hy4f gpu: kvbmix kvbhalf: the tile kernel on fp16 operands lies within the
         for ([_]c_int{ 33, 3125, 3584 }) |rows| for ([_]Kind{ .absorb, .unabsorb }) |kind| {
             var t = g.scope();
             defer t.deinit();
-            const in = try input(&t, kind, heads, rows, @intCast(77 * rows + @intFromEnum(kind) + heads));
+            const in = try input(&t, kind, heads, rows, @intCast(77 * rows + @backingInt(kind) + heads));
             const w = weight(&kv, kind);
             var rb: [3]c_int = undefined;
             const rs = sampleRows(rows, &rb);
@@ -810,7 +841,7 @@ test "hy4f gpu: kvbmix kvbocc: the un-absorb's 32-bit offset tile launches give 
         for ([_]c_int{ 3584, 3125, 31 }) |rows| {
             var t = g.scope();
             defer t.deinit();
-            const in = try input(&t, .unabsorb, heads, rows, @intCast(5000 * rows + @intFromEnum(Kind.unabsorb) + heads));
+            const in = try input(&t, .unabsorb, heads, rows, @intCast(5000 * rows + @backingInt(Kind.unabsorb) + heads));
             const w = weight(&kv, .unabsorb);
             const run = struct {
                 fn f(gr: *Graph, x: Array, wt: Array, occ: bool) !Array {
@@ -941,7 +972,7 @@ fn kvb16Case(dt: ops.Dtype) !void {
         const rows: c_int = @intCast(nu);
         var t = g.scope();
         defer t.deinit();
-        const in = try input(&t, kind, heads, rows, @intCast(9000 + nu * 2 + @intFromEnum(kind)));
+        const in = try input(&t, kind, heads, rows, @intCast(9000 + nu * 2 + @backingInt(kind)));
         const w16 = if (kind == .absorb) wk else wv_t;
         const w32 = if (kind == .absorb) wk32 else wv32;
         const want = try t.matmul(in.x, w32);
@@ -977,4 +1008,26 @@ test "hy4f gpu: kvbmix kvb16: the drafter's bf16 NAX GEMM gives MLX's f32 matmul
 test "hy4f gpu: kvbmix kvb16 f16: the drafter's fp16 NAX GEMM gives MLX's f32 matmul's words on the f32 copy at the drafter's sizes, 2 to 8 rows; red: the head stride, fp16 accumulation" {
     if (gt.skip()) return error.SkipZigTest;
     try kvb16Case(.float16);
+}
+
+test "hy4f gpu: kvbmix kvb16 verify rows can reproduce single-row products exactly" {
+    if (gt.skip()) return error.SkipZigTest;
+    _ = try tf32();
+    var g = Graph.init(gpa, stream());
+    defer g.deinit();
+    for ([_][2]c_int{ .{ 192, 512 }, .{ 512, 256 } }) |shape| {
+        const w = try g.astype(try randn(&g, &.{ 1, 32, shape[0], shape[1] }, 0.03, 13), .bfloat16);
+        const one: kvb_mix.Switches = .{ .mix = true, .bf16 = true };
+        const many: kvb_mix.Switches = .{ .mix = true, .bf16 = true, .rowwise = true };
+        for ([_]c_int{ 2, 3, 4, 8 }) |rows| {
+            const x = try g.transpose(try randn(&g, &.{ 1, rows, 32, shape[0] }, 0.5, 12), &.{ 0, 2, 1, 3 });
+            const actual = (try kvb_mix.matmul(&g, x, w, many)) orelse return error.MultiRowDeclined;
+            var row: c_int = 0;
+            while (row < rows) : (row += 1) {
+                const expected = (try kvb_mix.matmul(&g, try g.sliceAxis(x, 2, row, row + 1), w, one)).?;
+                const delta = try bits(&g, expected, try g.sliceAxis(actual, 2, row, row + 1));
+                try testing.expectEqual(@as(usize, 0), delta.differ);
+            }
+        }
+    }
 }

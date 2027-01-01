@@ -21,6 +21,7 @@ const hc = @import("hc.zig");
 const model = @import("model.zig");
 
 const testing = std.testing;
+
 const gpa = std.heap.c_allocator;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -38,6 +39,8 @@ pub fn sourceGet(ctx: ?*anyopaque, name: abi.Str) callconv(.c) abi.Array {
 
 /// One sequence's dense cache, with each layer's `.conv` and `.ssm` states.
 pub const Dense = struct {
+    // Reference only: round writes independently and retain f32 backing for the normal f32 reader.
+    round_writes: ?mlx.mlx_dtype = null,
     k: [config.max_layers]mlx.mlx_array = @splat(.{ .ctx = null }),
     v: [config.max_layers]mlx.mlx_array = @splat(.{ .ctx = null }),
     conv: [config.max_layers]mlx.mlx_array = @splat(.{ .ctx = null }),
@@ -105,6 +108,17 @@ pub const DenseOps = struct {
     }
     fn append(h: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
         const d = dense(h);
+        if (d.round_writes) |dt| {
+            var g = kit.mlx_ops.Graph.init(gpa, .{ .ctx = s.ctx });
+            defer g.deinit();
+            const rk = g.astype(.{ .ctx = k.ctx }, dt) catch return abi.Verdict.refuse(.failed, "round K");
+            const rv = g.astype(.{ .ctx = v.ctx }, dt) catch return abi.Verdict.refuse(.failed, "round V");
+            const wk = g.astype(rk, .float32) catch return abi.Verdict.refuse(.failed, "widen K");
+            const wv = g.astype(rv, .float32) catch return abi.Verdict.refuse(.failed, "widen V");
+            d.round_writes = null;
+            defer d.round_writes = dt;
+            return append(h, layer, .{ .ctx = wk.ctx }, .{ .ctx = wv.ctx }, keep, s, out);
+        }
         grow(&d.k[layer], k, s) catch return abi.Verdict.refuse(.failed, "dense: append");
         grow(&d.v[layer], v, s) catch return abi.Verdict.refuse(.failed, "dense: append");
         out.* = .{ .owned = true, .k = tail(d.k[layer], keep, s) catch return abi.Verdict.refuse(.failed, "dense: view"), .v = tail(d.v[layer], keep, s) catch return abi.Verdict.refuse(.failed, "dense: view") };
@@ -213,6 +227,12 @@ pub const Proof = struct {
     /// The pack of `json_in` (seeded weights) loaded with `Model.hc_fused` set to `fused`, the cache f32,
     /// and the reference's logits for `tokens` (empty without `with_reference`); `eng`: the pack's Engram.
     fn make(json_in: []const u8, tokens: []const u32, with_reference: bool, fused: bool, eng: ?*const EngramPack) !*Proof {
+        return makeWithAffine(json_in, tokens, with_reference, fused, eng, .none);
+    }
+
+    const AffineFixture = enum { none, dense, quantized };
+
+    fn makeWithAffine(json_in: []const u8, tokens: []const u32, with_reference: bool, fused: bool, eng: ?*const EngramPack, affine: AffineFixture) !*Proof {
         // The reference is plain f32 against f64: MLX's f32 matmuls must not round to TF32 (~1e-3) on NAX. A run that
         // sets it (the TF32 run of the idxcache proofs) keeps its own.
         try tf32Default("Proof.make");
@@ -227,11 +247,27 @@ pub const Proof = struct {
         const json = try a.dupe(u8, json_in);
         const c = try configOf(json);
         const w = try reference.randomWeights(a, &c, 7);
+        if (affine == .dense) {
+            for (w.layers) |layer| {
+                for ([_][]f64{ layer.e_gate, layer.e_up, layer.e_down }) |weights| {
+                    for (weights) |*value| value.* = @as(f64, @floatFromInt(affineNibble(value.*))) / 8 - 1;
+                }
+            }
+        }
         const er: ?reference.EngramRef = if (eng) |e| e.ref else null;
         p.want = if (with_reference) try reference.runEngram(a, &c, &w, tokens, .none, null, er) else &.{};
         p.arrays = .empty;
         if (eng) |e| try e.put(e.ctx, a, &p.arrays);
+        if (affine == .quantized) {
+            for (w.layers, 0..) |layer, i| {
+                if (c.dense_mlp[i]) continue;
+                try putAffineBank(a, &p.arrays, i, "gate_proj", layer.e_gate, c.num_experts);
+                try putAffineBank(a, &p.arrays, i, "up_proj", layer.e_up, c.num_experts);
+                try putAffineBank(a, &p.arrays, i, "down_proj", layer.e_down, c.num_experts);
+            }
+        }
         for (try reference.packTensors(a, &c, &w)) |t| {
+            if (affine == .quantized and std.mem.indexOf(u8, t.name, ".mlp.experts.") != null) continue;
             var shape: [4]c_int = undefined;
             for (t.shape, 0..) |d, i| shape[i] = @intCast(d);
             const arr = mlx.mlx_array_new_data(t.data.ptr, &shape, @intCast(t.shape.len), .float32);
@@ -293,6 +329,54 @@ pub const Proof = struct {
         return m;
     }
 };
+
+fn affineNibble(value: f64) u32 {
+    return @intFromFloat(@round(@min(@max((value + 1) * 8, 0), 15)));
+}
+
+fn putAffineBank(a: std.mem.Allocator, arrays: *Arrays, layer: usize, projection: []const u8, values: []const f64, experts: u32) !void {
+    const words = try a.alloc(u32, values.len / 8);
+    for (words, 0..) |*word, i| {
+        word.* = 0;
+        for (0..8) |j| word.* |= affineNibble(values[i * 8 + j]) << @as(u5, @intCast(j * 4));
+    }
+    const scales = try a.alloc(f32, values.len / 64);
+    const biases = try a.alloc(f32, values.len / 64);
+    @memset(scales, 0.125);
+    @memset(biases, -1);
+    const prefix = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.experts.{s}", .{ layer, projection });
+    const n: c_int = @intCast(experts);
+    try arrays.put(a, try std.fmt.allocPrint(a, "{s}.weight", .{prefix}), mlx.mlx_array_new_data(words.ptr, &.{ n, 64, 8 }, 3, .uint32));
+    try arrays.put(a, try std.fmt.allocPrint(a, "{s}.scales", .{prefix}), mlx.mlx_array_new_data(scales.ptr, &.{ n, 64, 1 }, 3, .float32));
+    try arrays.put(a, try std.fmt.allocPrint(a, "{s}.biases", .{prefix}), mlx.mlx_array_new_data(biases.ptr, &.{ n, 64, 1 }, 3, .float32));
+}
+
+test "hy4f gpu: affine expert banks match the dense dequantized fixture" {
+    if (skip()) return error.SkipZigTest;
+    const json = try std.mem.replaceOwned(u8, testing.allocator, reference.proof_config_json, "\"moe_intermediate_size\":8,\"routed_expert_hidden_size\":12", "\"moe_intermediate_size\":64,\"routed_expert_hidden_size\":64");
+    defer testing.allocator.free(json);
+    const tokens = &reference.proof_tokens;
+    const dense_model = try Proof.makeWithAffine(json, tokens, false, false, null, .dense);
+    defer dense_model.deinit();
+    const affine_model = try Proof.makeWithAffine(json, tokens, false, false, null, .quantized);
+    defer affine_model.deinit();
+    const layer = &loaded(affine_model).m.layers[1];
+    try testing.expectEqual(@as(u32, 4), layer.mlp.moe.experts.gate.qp.bits);
+    try testing.expectEqual(@as(u32, 64), layer.mlp.moe.experts.gate.qp.group_size);
+    var dense_cache: Dense = .{};
+    defer dense_cache.deinit();
+    var affine_cache: Dense = .{};
+    defer affine_cache.deinit();
+    const prompt = tokens[0 .. tokens.len - 1];
+    const expected = try dense_model.forward(&dense_cache, prompt, 0);
+    const got = try affine_model.forward(&affine_cache, prompt, 0);
+    try testing.expectEqual(expected.len, got.len);
+    try testing.expect(spread(expected, got) < 0.002);
+    const tail_tokens = tokens[tokens.len - 1 ..];
+    const expected_tail = try dense_model.forward(&dense_cache, tail_tokens, @intCast(prompt.len));
+    const got_tail = try affine_model.forward(&affine_cache, tail_tokens, @intCast(prompt.len));
+    try testing.expect(spread(expected_tail, got_tail) < 0.002);
+}
 
 /// What a pack's Engram adds to a proof (src/engram_gemv_test.zig, src/dfly_gpu_tests.zig, src/engram_ahead_test.zig):
 /// its tensors (`put` adds them to the proof's source map, which then owns them), the folder of its table (the load's
@@ -671,7 +755,7 @@ test "hy4f gpu: sparse attention matches the float64 reference (prompt, decode, 
         setSparse(p, true, rows, .none);
         const got = try runAll(p);
         std.debug.print("hy4f gpu: sparse (blocks of {d}): vs reference whole {e} decode {e} chunks {e}; vs base whole {e} decode {e} chunks {e} (bar {e})\n", .{
-            rows,                         p.gap(got.whole, 0),            p.gap(got.decode, 0),           p.gap(got.chunks, 0),
+            rows,                          p.gap(got.whole, 0),             p.gap(got.decode, 0),            p.gap(got.chunks, 0),
             spread(got.whole, base.whole), spread(got.decode, base.decode), spread(got.chunks, base.chunks), tol,
         });
         try testing.expect(p.gap(got.whole, 0) <= tol and p.gap(got.decode, 0) <= tol and p.gap(got.chunks, 0) <= tol);
@@ -860,5 +944,107 @@ test "hy4f gpu: sparse cores at Hy4's geometry equal the base form on the same k
         const dg = try maxDiff(&g, got_sel, want_sel16);
         std.debug.print("hy4f gpu: sparse cores, {d} heads, {d} keys, {d} rows (|out| {d:.3}): folded window {e}, causal sdpa {e}, gathered (fp16 rows) {e}; fp16 rows' own effect {e}\n", .{ h, t, n, mlx.mlx_array_data_float32(mag).?[0], db, ds, dg, try maxDiff(&g, want_sel16, want_sel) });
         try testing.expect(db < 1e-5 and ds < 1e-5 and dg < 1e-5);
+    }
+}
+
+test "hy4f gpu: dense KV precision covers indexed and sliding writes, reuse and truncation" {
+    if (skip()) return error.SkipZigTest;
+    const p = try Proof.init();
+    defer p.deinit();
+    const m = &loaded(p).m;
+    const tokens = &reference.proof_tokens;
+    const end = tokens.len - 1;
+    m.cfg.requires_affine_experts = true;
+    m.cfg.idx_cache = true;
+    m.idx_pool_groups = 1;
+    for ([_]abi.DType{ .bf16, .f16, .f32 }, [_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |act, dt| {
+        m.cfg.act_dtype = act;
+        var cache: Dense = .{};
+        defer cache.deinit();
+        const prompt = try p.forward(&cache, tokens[0..end], 0);
+        const logits = try p.forward(&cache, tokens[end..], end);
+        var indexed: usize = 0;
+        for (0..m.cfg.num_hidden_layers) |l| {
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(cache.k[l]));
+            try testing.expectEqual(dt, mlx.mlx_array_dtype(cache.v[l]));
+            if (m.cfg.indexed[l]) {
+                indexed += 1;
+                try testing.expect(cache.ssm[l].ctx != null);
+                try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(cache.ssm[l]));
+            }
+        }
+        try testing.expect(indexed > 0 and indexed < m.cfg.num_hidden_layers);
+        const gap = @max(p.gap(prompt, 0), p.gap(logits, end));
+        std.debug.print("hy4f dense KV {s}: max logit error vs float64 {e}\n", .{ @tagName(act), gap });
+        try testing.expect(std.math.isFinite(gap));
+        if (act == .f32) try testing.expect(gap <= tol);
+        // Compare every logit against the independent cache writer with exactly the same rounding.
+        var oracle: Dense = .{ .round_writes = dt };
+        defer oracle.deinit();
+        m.cfg.act_dtype = .f32;
+        try testing.expectEqualSlices(f32, prompt, try p.forward(&oracle, tokens[0..end], 0));
+        try testing.expectEqualSlices(f32, logits, try p.forward(&oracle, tokens[end..], end));
+        m.cfg.act_dtype = act;
+        try cache.truncate(end, .{ .ctx = m.s.ctx });
+        try testing.expectEqualSlices(f32, logits, try p.forward(&cache, tokens[end..], end));
+    }
+}
+
+fn kvFixture(g: *kit.mlx_ops.Graph, dim: c_int, bits: u8) ![4]mlx.mlx_array {
+    const x = try g.astype(try wave(g, &.{ 1, 1, 257, dim }, 2.3, 0.07), .bfloat16);
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    const gs = mlx.mlx_optional_int.some(64);
+    const width = mlx.mlx_optional_int.some(@intCast(bits));
+    try mlx.check(mlx.mlx_quantize(&q, x, gs, width, "affine", .{}, g.s));
+    var parts: [4]mlx.mlx_array = undefined;
+    for (parts[0..3], 0..) |*a, i| {
+        var y = mlx.mlx_array_new();
+        mlx.check(mlx.mlx_vector_array_get(&y, q, i)) catch |err| {
+            _ = mlx.mlx_array_free(y);
+            return err;
+        };
+        a.* = try g.adopt(y);
+    }
+    parts[3] = try g.call(mlx.mlx_dequantize, .{ parts[0], parts[1], parts[2], gs, width, "affine", mlx.mlx_array{}, mlx.mlx_optional_dtype{ .value = .bfloat16, .has_value = true } });
+    return parts;
+}
+
+test "hy4f gpu: affine KV sparse reads match full dequantization at 4 and 8 bits" {
+    if (skip()) return error.SkipZigTest;
+    const Affine = @import("affine_kv.zig").Affine;
+    const ops = kit.mlx_ops;
+    try testing.expect(try Affine.from(&.{}) == null);
+    for ([_]u8{ 4, 8 }) |bits| {
+        var g = ops.Graph.init(gpa, mlx.gpuStream());
+        defer g.deinit();
+        const k = try kvFixture(&g, 576, bits);
+        const v = try kvFixture(&g, 128, bits);
+        var view: abi.KvView = .{
+            .bits = bits,
+            .group_size = 64,
+            .k = .{ .ctx = k[3].ctx },
+            .v = .{ .ctx = v[3].ctx },
+            .k_q = .{ .ctx = k[0].ctx },
+            .k_scales = .{ .ctx = k[1].ctx },
+            .k_biases = .{ .ctx = k[2].ctx },
+            .v_q = .{ .ctx = v[0].ctx },
+            .v_scales = .{ .ctx = v[1].ctx },
+            .v_biases = .{ .ctx = v[2].ctx },
+        };
+        const a = (try Affine.from(&view)).?;
+        const reverse = try g.arange(256, -1, -8, .int32);
+        const ids = try g.broadcast(try g.reshape(reverse, &.{ 1, 33 }), &.{ 8, 33 });
+        const actual = try a.selected(&g, ids);
+        const expected = try g.take(k[3], try g.reshape(ids, &.{-1}), 2);
+        const got = try a.indexRows(&g, 172, 256);
+        const want = try g.reshape(try g.sliceAxis(v[3], 2, 172, 256), &.{ 84, 128 });
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(actual));
+        try testing.expectEqual(@as(f32, 0), try maxDiff(&g, try model.f32s(&g, actual), try model.f32s(&g, expected)));
+        try testing.expectEqual(@as(f32, 0), try maxDiff(&g, try model.f32s(&g, got), try model.f32s(&g, want)));
+        view.k_scales = view.v_scales;
+        try testing.expectError(error.Hy4fBadKvTriple, Affine.from(&view));
+        view.group_size = 0;
+        try testing.expectError(error.Hy4fUnsupportedKvLayout, Affine.from(&view));
     }
 }
