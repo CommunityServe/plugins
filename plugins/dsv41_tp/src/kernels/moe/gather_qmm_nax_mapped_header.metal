@@ -133,7 +133,8 @@ template <
     bool ALIGN_N,
     bool ALIGN_K,
     int EPI,
-    bool F32ACT>
+    bool F32ACT,
+    bool LOOK>
 METAL_FUNC void gather_mapped_seg(
     const device T* x,
     const device uint32_t* rmap,
@@ -198,8 +199,9 @@ METAL_FUNC void gather_mapped_seg(
   // A row past the tile reads the tile's last row (map_rows) and is never stored, so both fragments run whole once each
   // holds a row.
   dispatch_bool(sgp_sm > 16, [&](auto kAlignedM) {
+    if (LOOK && K_it > 0 && loads && row_live) loader.fetch(0);
     for (int k = 0; k < K_it; k++) {
-      if (loads && row_live) loader.fetch(k);
+      if (!LOOK && loads && row_live) loader.fetch(k);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
@@ -210,6 +212,9 @@ METAL_FUNC void gather_mapped_seg(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
+      // Keep the next packed words and scales private across the four
+      // 32-deep products. The next iteration's first barrier protects Ws.
+      if (LOOK && k + 1 < K_it && loads && row_live) loader.fetch(k + 1);
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {

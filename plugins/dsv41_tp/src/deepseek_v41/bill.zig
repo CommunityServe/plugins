@@ -6,11 +6,116 @@ const std = @import("std");
 const abi = @import("mlx_serve").abi.plugin;
 const cfg_mod = @import("config.zig");
 const dsv41_mod = @import("deepseek_v41.zig");
+const forms = @import("round_forms.zig");
+const kit = @import("mlx_serve");
+const system = kit.system;
+const int8_head = @import("decode/int8_head.zig");
 
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("mlx_serve").bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES;
 
 /// The ranks of every load: the plugin refuses any other tensor group.
 const ranks = 2;
+
+const copies = forms.copies;
+
+const Copies = struct {
+    heads_blocks: u64,
+    query_blocks: u64,
+    output_blocks: u64,
+    nib: u64,
+
+    fn of(c: *const cfg_mod.Config, drafts: bool, comptime whole: bool) Copies {
+        const dense = dsv41_mod.denseKeepBytes(c);
+        const trunk = @as(u64, c.num_hidden_layers) * c.num_experts;
+        const stages = if (drafts) @as(u64, c.dsparkStages()) * c.dsv41_dspark_experts else 0;
+        // Gate, up and down each have one scale per 32 weights, two scales per byte.
+        return .{
+            .nib = 3 *| (trunk +| stages) *| c.hidden_size *| c.moe_intermediate_size / 64,
+            .heads_blocks = dense.heads_blocks,
+            // Each rank keeps only its own wo_a codes, one byte per weight.
+            .output_blocks = @as(u64, c.num_hidden_layers) *| c.num_attention_heads *| c.head_dim *| c.dsv4_o_lora_rank,
+            // Both tensor ranks keep every query and window row.
+            .query_blocks = dense.query_blocks *| (if (whole) ranks else 1),
+        };
+    }
+
+    fn supported(c: *const cfg_mod.Config, drafts: bool, comptime whole: bool) Copies {
+        var costs = of(c, drafts, whole);
+        if (!int8_head.available()) {
+            costs.heads_blocks = 0;
+            costs.query_blocks = 0;
+            costs.output_blocks = 0;
+        }
+        if (!kit.mlx_device.naxAvailable()) costs.nib = 0;
+        return costs;
+    }
+
+    fn bytes(self: Copies, mask: u16) u64 {
+        const heads = if (mask & forms.bit(.heads_blocks) != 0) self.heads_blocks else 0;
+        const query = if (mask & forms.bit(.query_blocks) != 0) self.query_blocks else 0;
+        const out = if (mask & forms.bit(.output_blocks) != 0) self.output_blocks else 0;
+        return heads +| query +| out +| if (mask & forms.bit(.nib) != 0) self.nib else 0;
+    }
+
+    fn fit(self: Copies, mask: u16, base: u64, available: u64, comptime whole: bool) u16 {
+        var allowed = mask;
+        for ([_]forms.Form{ .output_blocks, .query_blocks, .heads_blocks, .nib }) |f| {
+            if (self.bytes(allowed & forms.bit(f)) == 0) continue;
+            const total = base +| self.bytes(allowed);
+            // Mirror the host's tensorShare and loadRequirementBytes. The worker checks its actual resident bytes.
+            const local = if (whole) total / ranks + total / 10 else total;
+            const need = local +| @min(local / 8, 6 << 30) +| (1 << 30);
+            if (need <= available) break;
+            allowed &= ~forms.bit(f);
+        }
+        return allowed;
+    }
+};
+
+fn availableBytes(active: u64) u64 {
+    const proc = system.getProcAvailableMemBytes();
+    const ram = active +| if (proc != 0) proc else system.getLoadAvailableMemBytes();
+    const gpu = system.deviceWorkingSet();
+    return if (gpu != 0) @min(ram, gpu) else ram;
+}
+
+/// The host may rebill a load without accelerators to meet its resident cap.
+fn accelerators(settings: []const u8) bool {
+    const parsed = std.json.parseFromSlice(struct { accel: bool = true }, std.heap.page_allocator, settings, .{ .ignore_unknown_fields = true }) catch return true;
+    defer parsed.deinit();
+    return parsed.value.accel;
+}
+
+pub fn withCopies(c: *cfg_mod.Config, drafts: bool, settings: []const u8, base: u64) u64 {
+    const costs = Copies.supported(c, drafts, true);
+    const allowed = if (accelerators(settings)) costs.fit(copies, base, availableBytes(0), true) else 0;
+    c.dsv41_admitted_copies = allowed;
+    return base +| costs.bytes(allowed);
+}
+
+fn restrict(allowed: u16) void {
+    inline for (.{ forms.Form.output_blocks, forms.Form.query_blocks, forms.Form.heads_blocks, forms.Form.nib }) |f| {
+        if (forms.on(f) and allowed & forms.bit(f) == 0)
+            kit.log.warn("[dsv41_tp] {t} left out on this Mac to fit the load in memory\n", .{f});
+    }
+    forms.use(forms.current() & allowed);
+}
+
+pub fn admit(allowed: ?u16, settings: []const u8) void {
+    // A worker without a preflight checks the copies again at fitLocal.
+    const extra = if (accelerators(settings)) allowed orelse copies else 0;
+    restrict((forms.all & ~copies) | (extra & copies));
+}
+
+/// A worker may have had no preflight. Recheck both Macs after all required weights are resident.
+pub fn fitLocal(c: *const cfg_mod.Config, drafts: bool) void {
+    if (forms.current() & copies == 0) return;
+    const costs = Copies.supported(c, drafts, false);
+    if (costs.bytes(forms.current()) == 0) return;
+    var active: usize = 0;
+    if (kit.mlx.mlx_get_active_memory(&active) != 0) return restrict(~copies);
+    restrict(costs.fit(forms.current(), active, availableBytes(active), false));
+}
 
 /// A prompt pass's working set (`dsv41_mod.prefillBytes`) on one rank of the pack `whole` describes. A step may hold a
 /// whole prompt, which the plugin reads in chunks of its own.
@@ -72,8 +177,62 @@ const whole_pack =
     \\  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0], "kv_source_layer_ids": [2, 8, 14, 20],
     \\  "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36], "index_n_heads": 32, "index_head_dim": 128, "index_topk": 512,
     \\  "candidate_source_layer_id": 20, "candidate_topk_blocks": 2048, "candidate_block_size": 8, "hc_mult": 4,
-    \\  "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_target_layer_ids": [37, 38, 39]}}
+    \\  "num_nextn_predict_layers": 3, "dspark_block_size": 5, "dspark_n_routed_experts": 128, "dspark_target_layer_ids": [37, 38, 39]}}
 ;
+
+test "dsv41_tp bill: copies only for the enabled forms, the drafter's experts only with drafts" {
+    const t = std.testing;
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = whole_pack }} };
+    var p: abi.Parsed = .{};
+    try t.expect(cfg_mod.parse(&mem.packDir(), .of(whole_pack), .{}, true, &p).isOk());
+    defer cfg_mod.freeParsed(&p);
+    const whole = cfg_mod.of(&p);
+    const half = dsv41_mod.rankConfig(whole, ranks);
+    const local = Copies.of(&half, true, false);
+    try t.expectEqual(0, local.bytes(0));
+    try t.expectEqual(40 * 32 * 512 * 1280 * 2, local.bytes(forms.bit(.heads_blocks)));
+    try t.expectEqual(40 * 384 * 3 * 5120 * 1152 / 64, Copies.of(&half, false, false).nib);
+    try t.expectEqual((40 * 384 + 3 * 128) * 3 * 5120 * 1152 / 64, local.bytes(forms.bit(.nib)));
+    try t.expectEqual(700 << 20, local.bytes(forms.bit(.query_blocks)));
+    try t.expectEqual(640 << 20, local.bytes(forms.bit(.output_blocks)));
+    try t.expectEqual(local.heads_blocks + local.nib + local.query_blocks + local.output_blocks, local.bytes(forms.all));
+    try t.expectEqual(2 * local.bytes(forms.all), Copies.of(whole, true, true).bytes(forms.all));
+    var cfg = whole.*;
+    cfg.dsv41_admitted_copies = copies;
+    try t.expectEqual(1234, withCopies(&cfg, true, "{\"accel\":false}", 1234));
+    try t.expectEqual(0, cfg.dsv41_admitted_copies.?);
+}
+
+test "dsv41_tp bill: local and pair limits drop output, query and heads blocks before nib without changing any other form" {
+    const t = std.testing;
+    const costs: Copies = .{ .output_blocks = 1 << 30, .query_blocks = 1 << 30, .heads_blocks = 2 << 30, .nib = 4 << 30 };
+    const base = 100 << 30;
+    const wide = forms.all & ~forms.bit(.output_blocks);
+    const prior = wide & ~forms.bit(.query_blocks);
+    const nib_only = prior & ~forms.bit(.heads_blocks);
+    const neither = forms.all & ~copies;
+    try t.expectEqual(forms.all, costs.fit(forms.all, base, 115 << 30, false));
+    try t.expectEqual(wide, costs.fit(forms.all, base, (115 << 30) - 1, false));
+    try t.expectEqual(wide, costs.fit(forms.all, base, 114 << 30, false));
+    try t.expectEqual(prior, costs.fit(forms.all, base, (114 << 30) - 1, false));
+    try t.expectEqual(prior, costs.fit(forms.all, base, 113 << 30, false));
+    try t.expectEqual(nib_only, costs.fit(forms.all, base, (113 << 30) - 1, false));
+    try t.expectEqual(nib_only, costs.fit(forms.all, base, 111 << 30, false));
+    try t.expectEqual(neither, costs.fit(forms.all, base, (111 << 30) - 1, false));
+    try t.expectEqual(0, costs.fit(0, base, 0, false));
+    try t.expectEqual(forms.bit(.heads_blocks), costs.fit(forms.bit(.heads_blocks), base, 109 << 30, false));
+    try t.expectEqual(forms.all, costs.fit(forms.all, base, 72 << 30, true));
+    try t.expectEqual(wide, costs.fit(forms.all, base, (72 << 30) - (1 << 29), true));
+    try t.expectEqual(prior, costs.fit(forms.all, base, 71 << 30, true));
+    try t.expectEqual(nib_only, costs.fit(forms.all, base, 70 << 30, true));
+    try t.expectEqual(neither, costs.fit(forms.all, base, 69 << 30, true));
+    defer forms.use(forms.all);
+    forms.use(forms.all);
+    admit(nib_only, "{}");
+    try t.expectEqual(nib_only, forms.current());
+    admit(forms.all, "{\"accel\":false}");
+    try t.expectEqual(neither, forms.current());
+}
 
 test "dsv41_tp bill: the host's bill of a whole pack is one rank's, a prompt it hands over whole by the plugin's chunks" {
     const t = std.testing;

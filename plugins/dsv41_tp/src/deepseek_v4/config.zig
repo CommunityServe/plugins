@@ -80,6 +80,8 @@ pub const Config = struct {
     dsv41_engram_compressed_vocab: u32 = 0,
     dsv41_dspark_experts: u32 = 0,
     dsv41_dspark_top_k: u32 = 0,
+    // Preflight memory admission for the optional nib and query head copies.
+    dsv41_admitted_copies: ?u16 = null,
 
     has_vision: bool = false,
     vision_hidden_size: u32 = 768,

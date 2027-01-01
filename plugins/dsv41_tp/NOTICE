@@ -35,6 +35,11 @@ for the text of the Apache License, Version 2.0.
 
 -------------------------------------------------------------------------------
 
+The kernel src/deepseek_v41/kernels/dec_moe_fp4_once_up.metal, which reads each routed expert once for the rows that pick it, and the idea
+behind it are by bradleypeters, who offered them in https://github.com/CommunityServe/plugins/pull/142.
+
+-------------------------------------------------------------------------------
+
 The files src/kernels/moe/gather_qmm_nax*.metal and src/gather_qmm_nax.zig, through mlx-serve, come from
 - oMLX (https://github.com/jundot/omlx), omlx/patches/m5_gather_qmm_nax.py at d6b2b92, Apache License 2.0,
   Copyright oMLX contributors, trimmed here;

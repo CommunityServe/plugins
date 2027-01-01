@@ -104,8 +104,8 @@ pub const combine_ins = [_][*:0]const u8{ "a", "b", "dn", "inv" };
 /// (gate_gemm_loop.metal `DSV41_ROUTER_MEM16`, memory-fed 32-deep calls).
 pub const gate16_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 1\n" ++ header);
 
-const Kind = enum { gate, dense, combine };
-var kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
+const Kind = enum { gate, dense, combine, sums };
+var kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     const slot = &kernels[@backingInt(kind)];
@@ -120,10 +120,12 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
         .gate => "dsv41tp_gate16_gemm",
         .dense => "dsv41tp_dense_gemm",
         .combine => "dsv41tp_combine_epi_gemm",
+        .sums => "dsv41tp_sums_gemm",
     };
     const hdr: [*:0]const u8 = switch (kind) {
         .gate => gate16_header.ptr,
         .dense, .combine => dense_header.ptr,
+        .sums => header.ptr,
     };
     const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, hdr, true, false);
     if (k.ctx == null) return error.GateGemmKernel;
@@ -147,14 +149,19 @@ fn shapeOf(a: A, b: A) ?[3]u32 {
 
 /// `a` [M, K] by `b` [N, K], both bf16, as MLX's regular NAX GEMM. Each simdgroup accumulates its 32 x 32 tile in f32.
 pub fn launch(s: mlx.mlx_stream, a: A, b: A, t: Tile, mnk: [3]u32) !A {
-    return launchWith(s, try kernel(.dense), &.{ a, b }, .bfloat16, t, mnk, null);
+    return launchWith(s, try kernel(.dense), &.{ a, b }, .bfloat16, .bfloat16, t, mnk, null);
+}
+
+/// The same product with its f32 sums as they are, `[M, N]`: MLX's regular launch before it rounds them to bf16.
+pub fn launchSums(s: mlx.mlx_stream, a: A, b: A, mnk: [3]u32) !A {
+    return launchWith(s, try kernel(.sums), &.{ a, b }, .bfloat16, .float32, combineTile(mnk[0], mnk[1]), mnk, null);
 }
 
 /// The bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,
 /// the `topk` routed rows of `dn` [M topk, N] that `inv` [M topk] names, as moe_combine.metal adds them to the shared
 /// expert's output (kernels/combine_epi.metal): `[M, N]` bf16, the combine's words.
 pub fn launchCombine(s: mlx.mlx_stream, a: A, b: A, dn: A, inv: A, t: Tile, mnk: [3]u32, topk: u32) !A {
-    return launchWith(s, try kernel(.combine), &.{ a, b, dn, inv }, .bfloat16, t, mnk, topk);
+    return launchWith(s, try kernel(.combine), &.{ a, b, dn, inv }, .bfloat16, .bfloat16, t, mnk, topk);
 }
 
 /// The combine launch's tile: MLX's own pick on the Ultra (`steel_matmul_regular_axpby_nax`: 64 x 128 rows by
@@ -163,7 +170,7 @@ pub fn combineTile(m: usize, n: usize) Tile {
     return if (n > m) .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .swz = 2 } else .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 0 };
 }
 
-fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A, mma: mlx.mlx_dtype, t: Tile, mnk: [3]u32, topk: ?u32) !A {
+fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A, mma: mlx.mlx_dtype, out: mlx.mlx_dtype, t: Tile, mnk: [3]u32, topk: ?u32) !A {
     const m, const n, const kd = mnk;
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
     const tiles_m = (m + t.bm - 1) / t.bm;
@@ -171,13 +178,13 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const ys = [_]c_int{ @intCast(m), @intCast(n) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, mma));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, out));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(tiles_n * swz * 32), @intCast(((tiles_m + swz - 1) / swz) * t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mma));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TA", mlx.mlx_array_dtype(ins[0])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", mlx.mlx_array_dtype(ins[1])));
-    if (mma == .float32) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OUT_R", .float32));
+    if (out == .float32) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OUT_R", .float32));
     const ints = [_]struct { [*:0]const u8, u32 }{
         .{ "BM", t.bm },                        .{ "BN", t.bn },                        .{ "BK", t.bk },
         .{ "WM", t.wm },                        .{ "WN", t.wn },                        .{ "SWZ", t.swz },
@@ -202,7 +209,14 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
 /// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
 pub fn router(s: mlx.mlx_stream, x: A, w: A) !?A {
+    return routerForRows(s, x, w, null);
+}
+
+/// A row partition changes only M. Run the same f32 accumulation as
+/// the unsliced regular launch even if MLX would split K at local M.
+/// Where the original split K, the caller must gather before routing.
+pub fn routerForRows(s: mlx.mlx_stream, x: A, w: A, rows: ?u32) !?A {
     const mnk = shapeOf(x, w) orelse return null;
-    if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
-    return try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, tile, mnk, null);
+    if (!mlxRegular(rows orelse mnk[0], mnk[1], mnk[2])) return null;
+    return try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, .float32, tile, mnk, null);
 }

@@ -1,6 +1,6 @@
 //! A sampled request's round, whole, on the tensor pair. Every verify row draws one word from its
-//! filtered law and a draft stays while it is the word its row drew. The drafts are point masses, so this is the exact
-//! accept rule: P(kept) = p(draft), and a refused row's word follows p without the draft.
+//! filtered law. A point-mass draft stays if it matches its row's word. For proposals sampled from q, drawn.zig
+//! uses the same target masses for p/q acceptance, replaces the first refusal and keeps the ordinary bonus.
 //!
 //! No full row crosses the link and nothing is sorted. Each rank draws `tries` words from its half of the vocabulary by
 //! mass and sends them with the half's mass; the masses choose the half. A word outside the request's top-p, top-k or
@@ -18,6 +18,8 @@ const none: A = .{ .ctx = null };
 const inf = std.math.inf(f32);
 
 pub const tries = 4;
+/// Also emitted by draw_settle.metal. Only -1 requests a host draw.
+pub const invalid = -2;
 /// Columns a block. A draw finds its block by the blocks' masses and its column inside it.
 const block_cols = 256;
 
@@ -33,7 +35,7 @@ pub const Law = struct {
     min_p: f32 = 0,
     seed: u64 = 0,
 
-    fn filtered(l: Law) bool {
+    pub fn filtered(l: Law) bool {
         return l.temperature > 0 and (l.top_p < 1 or l.top_k > 0 or l.min_p > 0);
     }
 
@@ -89,10 +91,17 @@ pub const Draws = struct {
         dsv41.hold(&d.rows, logits);
         d.mask = mask;
         const half: Half = try .init(sc, &m.head_part, logits, mask, d);
-        const all = try sc.keep(try gather(half.sent));
+        const all = if (m.batch.proposals) |v| try v.exchange(sc, &m.head_part, half, d.n, gather) else try sc.keep(try gather(half.sent));
         const drawn: Drawn = try .init(sc, &m.head_part, all, d);
-        if (!d.filtered) return drawn.words(sc, d, none);
-        return drawn.words(sc, d, try sc.keep(try gather(try half.above(sc, &m.head_part, &drawn))));
+        const above = if (d.filtered) try sc.keep(try gather(try half.above(sc, &m.head_part, &drawn))) else none;
+        const best = try drawn.words(sc, d, above);
+        const words = if (m.batch.proposals) |v| blk: {
+            const ids = try v.finish(sc, &m.head_part, &drawn, best, d.n, gather);
+            if (v.gpu and v.fused != null) return ids; // draw_settle checks the same totals
+            break :blk ids;
+        } else best;
+        const total = try sc.reshape(drawn.total, &.{ci(d.n)});
+        return sc.where(try sc.op2(mlx.mlx_greater_equal, total, try sc.f(0)), words, try sc.i(invalid));
     }
 
     /// The words of the rows no try settled. Every rank reads the same joined rows with the same random numbers.
@@ -102,6 +111,7 @@ pub const Draws = struct {
         var open: [max]i32 = undefined;
         var n: usize = 0;
         for (words, 0..) |w, i| if (w < 0) {
+            if (w == invalid) return error.EmptyResidual;
             open[n] = @intCast(i);
             n += 1;
         };
@@ -110,7 +120,11 @@ pub const Draws = struct {
         defer sc.deinit();
         const mine = try sc.take(d.rows, try sc.ints(open[0..n], &.{ci(n)}), 0);
         const all = try sc.astype(try dsv41.headJoin(&sc, m, mine), .float32);
-        const kept = if (d.mask.ctx == null) all else try sc.where(d.mask, try sc.f(-inf), all);
+        const mask = if (d.mask.ctx != null and mlx.getShape(d.mask).len == 2)
+            try sc.take(d.mask, try sc.ints(open[0..n], &.{ci(n)}), 0)
+        else
+            d.mask;
+        const kept = if (mask.ctx == null) all else try sc.where(mask, try sc.f(-inf), all);
         const flat = try sc.reshape(kept, &.{ci(n * m.vocab)});
         try dsv41.evalAll(&.{flat});
         const data = (mlx.mlx_array_data_float32(flat) orelse return error.NoData)[0 .. n * m.vocab];
@@ -155,8 +169,35 @@ fn running(sc: *Scope, x: A, axis: c_int) !A {
     return sc.res(mlx.mlx_cumsum_axis(&o, x, axis, false, true, .none(), sc.s), &o);
 }
 
+/// Sample one or several columns from nonnegative, unnormalized rows. An empty row
+/// returns column zero and zero weight, so the other rank always wins it.
+pub fn byMass(sc: *Scope, mass: A, uniforms: A, comptime count: usize) !struct { total: A, col: A } {
+    const n: usize = @intCast(mlx.getShape(mass)[0]);
+    const cols: usize = @intCast(mlx.getShape(mass)[1]);
+    const blocks = std.math.divCeil(usize, cols, block_cols) catch unreachable;
+    const spare = blocks * block_cols - cols;
+    const full = if (spare == 0) mass else try sc.concat(&.{ mass, try sc.zeros(&.{ ci(n), ci(spare) }, .float32) }, 1);
+    const sums = try sc.sum(try sc.reshape(full, &.{ ci(n), ci(blocks), block_cols }), 2, false);
+    const upto = try running(sc, sums, 1);
+    const total = try sc.slice(upto, 1, blocks - 1, blocks);
+    const target = try sc.mul(uniforms, total);
+    const block = try sc.reshape(try firstPast(sc, try sc.expand(upto, 1), try sc.expand(target, 2), 2), &.{ ci(n), count });
+    const before = try sc.concat(&.{ try sc.zeros(&.{ ci(n), 1 }, .float32), upto }, 1);
+    const rest = try sc.sub(target, try sc.takeAlong(before, block, 1));
+
+    var starts: [Draws.max]i32 = undefined;
+    for (starts[0..n], 0..) |*x, i| x.* = @intCast(i * blocks);
+    const flat = try sc.reshape(try sc.add(block, try sc.ints(starts[0..n], &.{ ci(n), 1 })), &.{ci(n * count)});
+    const inside = try running(sc, try sc.take(try sc.reshape(full, &.{ ci(n * blocks), block_cols }), flat, 0), 1);
+    // The block's mass by its running sum can round below the reduction's: keep the target under it.
+    const end = try sc.mul(try sc.slice(inside, 1, block_cols - 1, block_cols), try sc.f(1 - 0x1p-23));
+    const goal = try sc.op2(mlx.mlx_minimum, try sc.reshape(rest, &.{ ci(n * count), 1 }), end);
+    const col = try sc.add(try sc.mul(block, try sc.i(block_cols)), try sc.reshape(try firstPast(sc, inside, goal, 1), &.{ ci(n), count }));
+    return .{ .total = total, .col = col };
+}
+
 /// This rank's part of the rows' draw.
-const Half = struct {
+pub const Half = struct {
     /// `[n, cols]`, the reserved words at -inf.
     scores: A,
     /// Each word's mass against the half's best: exp((score - top) / T).
@@ -164,36 +205,19 @@ const Half = struct {
     /// `[n, 3 + 2 * tries]`: the best score and its column, the half's mass, then a column a try and its score.
     sent: A,
 
-    fn init(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A, d: *const Draws) !Half {
-        const n = d.n;
+    pub fn init(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A, d: *const Draws) !Half {
         const cols = part.hi - part.lo;
         const real = try sc.astype(if (cols == part.rows) logits else try sc.slice(logits, 1, 0, cols), .float32);
-        const scores = if (mask.ctx == null) real else try sc.where(try sc.slice(mask, 0, part.lo, part.hi), try sc.f(-inf), real);
+        const scores = if (mask.ctx == null) real else try sc.where(try sc.slice(mask, -1, part.lo, part.hi), try sc.f(-inf), real);
         const best = try sc.astype(try sc.reduce(mlx.mlx_argmax_axis, scores, 1, true), .int32);
         const top = try sc.takeAlong(scores, best, 1);
         // A half with every word reserved weighs nothing: its best is -inf, and -inf less itself is no number.
         const base = try sc.op2(mlx.mlx_maximum, top, try sc.f(-std.math.floatMax(f32)));
         const mass = try sc.op1(mlx.mlx_exp, try sc.div(try sc.sub(scores, base), try d.column(sc, temperature)));
 
-        const blocks = std.math.divCeil(usize, cols, block_cols) catch unreachable;
-        const spare = blocks * block_cols - cols;
-        const full = if (spare == 0) mass else try sc.concat(&.{ mass, try sc.zeros(&.{ ci(n), ci(spare) }, .float32) }, 1);
-        const sums = try sc.sum(try sc.reshape(full, &.{ ci(n), ci(blocks), block_cols }), 2, false);
-        const upto = try running(sc, sums, 1);
-        const total = try sc.slice(upto, 1, blocks - 1, blocks);
-        const target = try sc.mul(try d.uniforms(sc, 0), total);
-        const block = try sc.reshape(try firstPast(sc, try sc.expand(upto, 1), try sc.expand(target, 2), 2), &.{ ci(n), tries });
-        const before = try sc.concat(&.{ try sc.zeros(&.{ ci(n), 1 }, .float32), upto }, 1);
-        const rest = try sc.sub(target, try sc.takeAlong(before, block, 1));
-
-        var starts: [Draws.max]i32 = undefined;
-        for (starts[0..n], 0..) |*x, i| x.* = @intCast(i * blocks);
-        const flat = try sc.reshape(try sc.add(block, try sc.ints(starts[0..n], &.{ ci(n), 1 })), &.{ci(n * tries)});
-        const inside = try running(sc, try sc.take(try sc.reshape(full, &.{ ci(n * blocks), block_cols }), flat, 0), 1);
-        // The block's mass by its running sum can round below the reduction's: keep the target under it.
-        const end = try sc.mul(try sc.slice(inside, 1, block_cols - 1, block_cols), try sc.f(1 - 0x1p-23));
-        const goal = try sc.op2(mlx.mlx_minimum, try sc.reshape(rest, &.{ ci(n * tries), 1 }), end);
-        const col = try sc.add(try sc.mul(block, try sc.i(block_cols)), try sc.reshape(try firstPast(sc, inside, goal, 1), &.{ ci(n), tries }));
+        const local = try byMass(sc, mass, try d.uniforms(sc, 0), tries);
+        const total = local.total;
+        const col = local.col;
         return .{
             .scores = scores,
             .mass = mass,
@@ -217,7 +241,7 @@ const Half = struct {
 };
 
 /// The rows' draws after the first exchange, the same on every rank.
-const Drawn = struct {
+pub const Drawn = struct {
     ranks: c_int,
     /// `[n, tries]` words of the whole vocabulary and their scores.
     id: A,
@@ -230,7 +254,7 @@ const Drawn = struct {
     /// `[n, 1]`, in the best word's mass.
     total: A,
 
-    fn init(sc: *Scope, part: *const dsv41.HeadPart, gathered: A, d: *const Draws) !Drawn {
+    pub fn init(sc: *Scope, part: *const dsv41.HeadPart, gathered: A, d: *const Draws) !Drawn {
         const n = ci(d.n);
         const R = ci(part.size);
         const x = try sc.reshape(gathered, &.{ R, n, 3 + 2 * tries });
@@ -256,7 +280,7 @@ const Drawn = struct {
     }
 
     /// The first word a row's filter keeps, by what the ranks hold above each (`Half.above`; none: no row filters).
-    fn words(w: *const Drawn, sc: *Scope, d: *const Draws, gathered: A) !A {
+    pub fn words(w: *const Drawn, sc: *Scope, d: *const Draws, gathered: A) !A {
         const n = ci(d.n);
         const drawn = if (gathered.ctx == null) try sc.slice(w.id, 1, 0, 1) else blk: {
             const x = try sc.reshape(gathered, &.{ w.ranks, n, 2 * tries });

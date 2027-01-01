@@ -15,23 +15,28 @@ pub const Parts = packed struct(u8) {
     _: u6 = 0,
 };
 
-/// What a load sets.
 pub const shipped: Parts = .{ .freed = true, .joined = true };
+const Reference = if (@import("builtin").is_test) struct {
+    var parts: Parts = shipped;
+} else void;
 
-var parts: Parts = .{};
 /// This load's. Rounds come from one thread.
 var all: Counts = .{};
 var told: Counts = .{};
 
-pub fn on() Parts {
-    return parts;
-}
-
-/// These from here on, the counts from 0.
-pub fn set(to: Parts) void {
-    parts = to;
+pub fn reset() void {
     all = .{};
     told = .{};
+}
+
+pub fn on() Parts {
+    return if (@import("builtin").is_test) Reference.parts else shipped;
+}
+
+/// The reference model can finish the trunk before it starts a draft.
+pub fn set(to: Parts) void {
+    Reference.parts = to;
+    reset();
 }
 
 /// Work submitted early. All that was begun is taken or thrown.
@@ -78,7 +83,7 @@ pub fn end(slot: ?u32) void {
 
 test "dsv41_tp gaps: a count lost, taken twice or not the host's shows, and a request's line holds its own" {
     const t = std.testing;
-    defer set(.{});
+    defer set(shipped);
     const good: Early = .{ .could = 6, .begun = 5, .taken = 4, .thrown = 1 };
     try t.expect(good.whole());
     inline for (.{ "begun", "taken", "thrown", "wrong" }) |f| {

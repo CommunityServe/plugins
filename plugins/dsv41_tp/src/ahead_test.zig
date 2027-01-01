@@ -8,6 +8,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const late_rows = @import("deepseek_v41/late_rows.zig");
+const last_rows = @import("deepseek_v41/prompt/last_rows.zig");
 const engram_decode = @import("deepseek_v41/decode/engram_decode.zig");
 const host_watch = @import("deepseek_v41/host_watch.zig");
 const pair_test = @import("pair_test.zig");
@@ -153,11 +154,13 @@ fn Steps(comptime P: type) type {
         left: [2][most_steps + 1]u64 = @splat(@splat(0)),
         last: [2]abi.Round = @splat(.{}),
         behind: [2][2]abi.Round = @splat(@splat(.{})),
+        /// The prompts whose last id rode in the chunk before it (last_rows.zig): no pass of a row alone.
+        rode: [2]usize = @splat(0),
         tally: [2]P.early.Tally = undefined,
 
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(true);
-            defer P.early.set(false);
+            defer P.early.set(true);
             pair_test.widerLaunches(o.wider);
             defer pair_test.widerLaunches(false);
             m.mdl.ahead = o.layers[r];
@@ -165,7 +168,9 @@ fn Steps(comptime P: type) type {
             m.ahead.clear();
             defer m.ahead.clear();
             const n: u32 = @intCast(o.prompt.len);
+            const rode = last_rows.ran[0];
             for (slots) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
+            o.rode[r] = last_rows.ran[0] - rode;
             var id: u32 = 5;
             var dice: pair_test.Dice = .{ .temperature = 1.5, .s = m.s, .rank = if (o.how == .serial) 0 else r };
             for (0..o.events.count) |t| {
@@ -263,9 +268,9 @@ fn Steps(comptime P: type) type {
         }
 
         /// The layers that `run` built for a row alone, of `layers` a pass, with those thrown away: as many as were begun and not taken. A fresh
-        /// prompt's last id is such a pass too: the plugin takes it as a step of its own behind the chunks.
+        /// prompt's last id is such a pass too where it does not ride in the chunk before it.
         fn lone(o: *const @This(), rank: usize, layers: usize, most: usize) usize {
-            return o.passes() * layers + (o.lost(rank) + @intFromBool(o.refused)) * @min(o.layers[rank], most);
+            return o.passes(rank) * layers + (o.lost(rank) + @intFromBool(o.refused)) * @min(o.layers[rank], most);
         }
 
         /// The greedy steps of one row that ran, a step that ran again twice: each has a head of its own.
@@ -273,14 +278,14 @@ fn Steps(comptime P: type) type {
             return o.events.count + @intFromBool(o.refused) + o.tally[rank].again;
         }
 
-        fn passes(o: *const @This()) usize {
-            return slots.len + o.events.count + @intFromBool(o.events.other < o.events.count) + @intFromBool(o.refused);
+        fn passes(o: *const @This(), rank: usize) usize {
+            return slots.len - o.rode[rank] + o.events.count + @intFromBool(o.events.other < o.events.count) + @intFromBool(o.refused);
         }
 
         /// Those of `lone` whose launches leave the wait to MLX: a step whose host waits for the tables, up to the last one's layer.
         fn patient(o: *const @This(), rank: usize, mdl: *const dsv41.Dsv41Model, most: usize) usize {
             const taken = o.events.count - o.lost(rank);
-            return pair_test.patient(mdl, o.passes() - taken, taken, @min(o.layers[rank], most));
+            return pair_test.patient(mdl, o.passes(rank) - taken, taken, @min(o.layers[rank], most));
         }
     };
 }
@@ -292,6 +297,7 @@ fn promptOf(out: []u32) void {
 /// `most`: the layers the pack lets a step begin. Two ranks, whose link needs a pass for each call behind the first that is new,
 /// so the steps are few. `lazy` has them all.
 pub fn steps(comptime P: type, comptime pack: anytype, most: usize, events: Events, layers: []const usize) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -326,6 +332,7 @@ pub const each: Events = .{ .count = 6, .wrong = 2, .other = 4, .stop = 4 };
 /// request and a stop in between. It ends by a round with drafts, or as a request that is cancelled: let go with layers begun, whose rows
 /// are still to come. The next run then starts behind it. Tokens and states of a drive that is never slow, and the same calls on both ranks.
 pub fn stuck(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -437,6 +444,7 @@ pub const Echo = struct {
 /// layers with every event, also with the host held until the begun layers have run, as MLX may hold it in a submission. `brakes`: behind a late
 /// row the pack's step may have more tasks than MLX lets wait, so that its brake may hold the host until the row is there.
 pub fn lazy(comptime P: type, comptime pack: anytype, most: usize, brakes: bool) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -543,6 +551,7 @@ pub fn inside(comptime P: type, comptime pack: anytype, most: usize) !void {
         const now = counts().?;
         if (k == 0) want = got;
         try got.expect(&want, 0, most);
+        try testing.expectEqual(slots.len, got.rode[0]);
         const sums: u64 = 2 * got.lone(0, m.mdl.n_layers, most);
         const waited = sums - 2 * got.patient(0, m.mdl, most);
         std.debug.print("INSIDE {d} layers begun: {d} rung, {d} waited for, of {d} sums\n", .{ n, now[1] - before[1], now[0] - before[0], sums });
@@ -591,6 +600,7 @@ pub fn floors(comptime P: type, comptime pack: anytype, most: usize) !void {
 /// Plain steps over `Echo` on the release's wo_a and lists: with wo_a that asks for the splits first, without the splits that hold no key, and with both,
 /// the tokens and state of the same steps without them; every layer of a row alone counted, those thrown away too.
 pub fn splits(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -619,15 +629,16 @@ pub fn splits(comptime P: type, comptime pack: anytype, most: usize) !void {
         try got.run(0, m);
         if (k == 0) want = got;
         try got.expect(&want, 0, most);
+        try testing.expectEqual(slots.len, got.rode[0]);
         const lone = got.lone(0, m.mdl.n_layers, most);
         std.debug.print("SPLITS {any}: first {d}, empty {d}, left out {d}, {d} layers\n", .{ made, lists.firsts, lists.empty, lists.left, lone });
         try testing.expectEqual(if (made.first) lone else 0, lists.firsts);
-        // The three prompts' last rows, the steps, the other request's one, and the one behind the refused drafts.
-        var all: usize = 3 * emptyAt(prompt.len - 1) + emptyAt(prompt.len) + emptyAt(got.behind[0][1].position - 1);
+        // The steps, the other request's one, and the one behind the refused drafts. The prompts' last rows ride, so their lists are the chunk's.
+        var all: usize = emptyAt(prompt.len) + emptyAt(got.behind[0][1].position - 1);
         for (0..every.count) |t| all += emptyAt(prompt.len + t);
         // Of the layers thrown away, 1 and 2 have lists: five or six empty splits each.
         const begun = @min(n, most);
-        const thrown = (lone - got.passes() * m.mdl.n_layers) / begun;
+        const thrown = (lone - got.passes(0) * m.mdl.n_layers) / begun;
         const more = lists.empty - all;
         if (begun > 1) try testing.expect(more >= 10 * thrown and more <= 12 * thrown) else try testing.expectEqual(0, more);
         try testing.expectEqual(if (made.live) lists.empty else 0, lists.left);

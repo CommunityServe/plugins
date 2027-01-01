@@ -145,10 +145,10 @@ pub fn last(sc: *Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_ker
     return try launch(sc, kern, &.{ x, pre, m.norm, try dsv41.hcEps(sc, m) }, .{ .shape = .{ 1, d }, .dt = .bfloat16 }, d / 8, d / 8, .{.{ "D", d }});
 }
 
-/// `dspark.localBest` of one row of bf16 `logits` `[1, part.rows]`. Null: not served.
+/// `dspark.localBest` of one row of `logits` `[1, part.rows]`, bf16 or f32. Null: not served.
 pub fn best(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, part: *const dsv41.HeadPart, logits: A, mask: A) !?A {
     const n = part.hi - part.lo;
-    if (n < 1024 or !is(logits, .bfloat16, &.{ 1, part.rows })) return null;
+    if (n < 1024 or !(is(logits, .bfloat16, &.{ 1, part.rows }) or is(logits, .float32, &.{ 1, part.rows }))) return null;
     const masked = mask.ctx != null;
     if (masked and !covers(mask, part)) return null;
     // Without a mask the kernel does not read its second input.

@@ -13,6 +13,8 @@ const kernelSource = @import("../../kernel_text.zig").source;
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
+const wide_proj = @import("wide_proj.zig");
+const twinLaunch = @import("moe_fp4.zig").twinLaunch;
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
@@ -97,6 +99,72 @@ pub const FIRST_SOURCE = dsv41.patched(
 
 pub fn buildFirst() !Kernel {
     return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first", &INS, &OUTS, FIRST_SOURCE, HEADER), .positions = .consecutive, .tiled = true };
+}
+
+pub const HEADS_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_heads.metal");
+/// The rows `Few` serves: at 2 to 8 each was faster on an M5 Ultra (-1.8 to -9.0 us a launch, 30 December 2026).
+const few_least = 2;
+const few_most = 8;
+/// The parts of K, a simdgroup each.
+const few_split = 8;
+
+/// Launches for one user's few rows: the merged heads in a launch of their own, then `wo_a`'s codes on the matrix units, read from a copy in blocks of
+/// 32 x 32 (`codeBlocks`). The heads are rounded to bf16 at every row count, where `SOURCE` does it from `nax_rows` on, and the sums run in another order.
+pub const Few = struct {
+    heads: mlx.mlx_fast_metal_kernel,
+    product: mlx.mlx_fast_metal_kernel,
+
+    pub fn build() !Few {
+        const heads = try dsv41.buildKernel("dsv41tp_dec_wo_a_heads", INS[0..6], &.{"out"}, HEADS_SOURCE, "");
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(heads);
+        return .{ .heads = heads, .product = try dsv41.buildKernel("dsv41tp_dec_wo_a_blocks", &.{ "x", "w", "scales" }, &.{"y"}, wide_proj.CODES_BLOCKS_SOURCE, wide_proj.CODES_BLOCKS_HEADER) };
+    }
+
+    pub fn deinit(f: Few) void {
+        for ([_]mlx.mlx_fast_metal_kernel{ f.heads, f.product }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+};
+
+/// The row counts served by the projection from codes in blocks.
+pub fn servesFew(rows: usize) bool {
+    return rows >= few_least and rows <= few_most;
+}
+
+/// The mxfp8 codes `w` `[groups, n, K / 4]` with each 32 x 32 of them in one piece.
+pub fn codeBlocks(sc: *Scope, w: A) !A {
+    const s = mlx.getShape(w);
+    const codes = try sc.reshape(try sc.view(w, .uint8), &.{ s[0] * s[1], 4 * s[2] });
+    return sc.reshape(try sc.view(try wide_proj.blocksOf(sc, codes), .uint32), s);
+}
+
+/// Whether `codeBlocks` and `Few` serve the weight.
+pub fn inBlocks(l: *const dsv41.Lin) bool {
+    if (l.s.ctx == null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return false;
+    const s = mlx.getShape(l.w);
+    return s.len == 3 and @rem(s[0] * s[1], 32) == 0 and @rem(s[1], 32) == 0 and @rem(4 * s[2], 128 * few_split) == 0;
+}
+
+var few_logged = false;
+
+fn runFew(sc: *Scope, m: *const dsv41.Dsv41Model, l: *const dsv41.Lin, each: bool, ins: [8]A) !?A {
+    const few = m.dec.wo_a_few orelse return null;
+    const ps = mlx.getShape(ins[0]);
+    if (ps.len != 4 or !servesFew(@intCast(ps[0])) or l.blocks.ctx == null or m.act != .bfloat16 or !typed(ins) or !inBlocks(l)) return null;
+    const ws = mlx.getShape(l.w);
+    const rows: usize, const heads: usize, const splits: usize = .{ @intCast(ps[0]), @intCast(ps[1]), @intCast(ps[2]) };
+    const groups: usize, const n: usize, const k: usize = .{ @intCast(ws[0]), @intCast(ws[1]), @intCast(4 * ws[2]) };
+    const rd = m.cfg.dsv4_rope_head_dim;
+    if (ps[3] != HD or splits < 1 or splits > 8 or heads % groups != 0 or heads / groups * HD != k) return null;
+    if (mlx.mlx_array_size(ins[3]) != heads or mlx.mlx_array_size(ins[5]) != rd / 2 or (each and mlx.mlx_array_size(ins[4]) != rows)) return null;
+    const x = try twinLaunch(sc, few.heads, ins[0..6], &.{ ci(groups), ci(rows), ci(k) }, .float16, .{ heads * (HD / 2), rows }, HD / 2, &.{
+        .{ "H", heads }, .{ "S", splits }, .{ "D", HD }, .{ "RD", rd }, .{ "HPG", heads / groups }, .{ "EACH", @intFromBool(each) },
+    }, false);
+    const y = try twinLaunch(sc, few.product, &.{ x, l.blocks, l.s }, &.{ ci(rows), ci(groups * n) }, .bfloat16, .{ groups * (n / 32) * 32 * few_split, 1 }, 32 * few_split, &.{
+        .{ "K", k }, .{ "N", n }, .{ "SPLIT", few_split },
+    }, true);
+    if (!few_logged) @import("mlx_serve").log.info("[dsv41-lone] wo_a of {d} rows from its codes in blocks\n", .{rows});
+    few_logged = true;
+    return y;
 }
 
 /// The head's width: 32 lanes of 16 channels.
@@ -193,6 +261,12 @@ fn tilesPlan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int
     return p;
 }
 
+fn typed(ins: [8]A) bool {
+    const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
+    for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return false;
+    return true;
+}
+
 /// `oa` [R, groups * o_lora] in `act` from the split partials (`pacc` [R, H, S, D] f32, `pm` and `pl` [R, H, S]),
 /// the sink [H], `meta` (int32, [0] the first row's position; for `buildRows`' kernel one a row), the inverse rope periods and wo_a's mxfp8 words
 /// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]. Null where the shapes or formats are not the kernel's.
@@ -204,8 +278,7 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
     const ps = mlx.getShape(ins[0]);
     const ws = mlx.getShape(ins[6]);
     if (ps.len != 4 or ws.len != 3) return null;
-    const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
-    for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
+    if (!typed(ins)) return null;
     const p = (if (kern.tiled) tilesPlan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd) else plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, kern.positions, deal)) orelse return null;
     if (kern.positions == .independent and mlx.mlx_array_size(ins[4]) != ps[0]) return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
@@ -234,6 +307,7 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
 /// splits or head width `plan` declines.
 pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
     const ins = inputs(ly, inv, meta, pacc, pm, pl) orelse return null;
+    if (try runFew(sc, m, &ly.wo_a, kern.positions == .independent, ins)) |y| return y;
     if (sc.lone and m.dec.made.first) if (try launch(sc, m.dec.wo_a_first, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| {
         dsv41.lone_lists.firsts += 1;
         return y;
@@ -298,4 +372,8 @@ test "wo_a: up to eight independent rows use the lone row's vector plan" {
         try t.expectEqual(p.tiles * p.tg[0], p.grid[0]);
     }
     try t.expect(plan(grid_rows + 1, 16, 8, 512, 2, 256, 64, .independent, lone) == null);
+}
+
+test "dsv41_tp wo_a: codes in blocks serve 2 to 8 rows" {
+    for (0..12) |rows| try std.testing.expectEqual(rows >= 2 and rows <= 8, servesFew(rows));
 }

@@ -1,6 +1,6 @@
-//! A wide round's output head as int8 times int8 on the matrix units, over weights laid out in the tiles
-//! they read. A draft takes the int8 scores as they are, the trunk checks it anyway. The trunk's own picks are scored again
-//! from the pack's BF16 weights: the int8 scores only choose the few columns worth it (dec_int8_pick.metal).
+//! The output head as int8 times int8 on the matrix units, over weights laid out in the tiles they read, for the drafter: a draft takes the int8 scores
+//! as they are, the trunk checks it anyway. With `head16.rounded` a wide greedy round of the trunk picks by them, too: they choose the few columns that the
+//! pack's BF16 weights score again (dec_int8_pick.metal), by a room that no bound proves.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
@@ -32,6 +32,8 @@ pub const Weights = struct {
     limit: A,
     /// The pack's BF16 `[n, k]`.
     dense: A,
+    /// The fewest rows it takes: 1 where the 8-bit codes are gone.
+    from: usize = least,
 };
 
 fn ci(v: usize) c_int {
@@ -116,7 +118,7 @@ pub const Kernel = struct {
 
     fn serves(w: *const Weights, x: A) bool {
         const s = mlx.getShape(x);
-        return s.len == 2 and s[0] >= least and s[0] <= most and dim(w.dense, 1) == @as(usize, @intCast(s[1]));
+        return s.len == 2 and s[0] >= w.from and s[0] <= most and dim(w.dense, 1) == @as(usize, @intCast(s[1]));
     }
 
     fn score(self: Kernel, sc: *dsv41.Scope, w: *const Weights, r: Rows) !A {

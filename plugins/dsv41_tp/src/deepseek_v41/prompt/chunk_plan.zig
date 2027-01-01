@@ -13,10 +13,13 @@ pub fn position(rows: usize, n: usize, i: usize) usize {
     return (2 * i + 1) * rows / (2 * n);
 }
 
-/// Whether a chunk whose sample found `cached` of `sampled` Engram rows in the page cache runs whole: from 5/8 of them.
-/// With fewer in memory the lead hides the drive's reads.
-pub fn warm(cached: usize, sampled: usize) bool {
-    return sampled > 0 and cached * 8 >= sampled * 5;
+/// From how many rows that the drive has to bring a chunk sends a lead ahead. A missing row costs about 70 us, the lead hides half of them, and it costs
+/// about 100 ms from 4,500 to 8,000 rows, since each piece is a pass of its own (measured apart; the border is calculated from them).
+pub const drive_rows: usize = 3072;
+
+/// Whether a chunk of `rows` rows runs whole whose sample found `cached` of `sampled` rows of the first Engram table in the page cache.
+pub fn warm(cached: usize, sampled: usize, rows: usize) bool {
+    return sampled > 0 and (sampled - cached) * rows < sampled * drive_rows;
 }
 
 /// Added expert rows. The last `tail` rows of half B keep their original call width.
@@ -66,9 +69,13 @@ const ReleaseShape = struct {
     }
 };
 
-test "dsv41 plan: a chunk runs whole from 5/8 of its sampled rows in memory" {
-    try std.testing.expect(warm(320, 512) and warm(512, 512));
-    try std.testing.expect(!warm(319, 512) and !warm(0, 0));
+test "dsv41 plan: a chunk runs whole while the drive has to bring fewer than 3,072 of its rows" {
+    // Rows of the chunk, held of 100 sampled: whole from the second number on.
+    for ([_][2]usize{ .{ 4096, 26 }, .{ 4496, 32 }, .{ 5596, 46 }, .{ 6196, 51 }, .{ 8192, 63 }, .{ 16384, 82 }, .{ 32768, 91 } }) |case| {
+        const rows, const from = case;
+        for (0..101) |held| try std.testing.expectEqual(held >= from, warm(held, 100, rows));
+    }
+    try std.testing.expect(!warm(0, 0, 4496));
 }
 
 test "dsv41 plan: the cut minimizes padded expert rows" {

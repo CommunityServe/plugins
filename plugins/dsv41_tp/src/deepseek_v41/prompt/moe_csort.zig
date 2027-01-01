@@ -29,10 +29,13 @@ pub const Widths = struct {
     gate: c_int,
     down: c_int,
 
-    pub fn forBanks(n: c_int, experts: c_int, hidden: c_int, inter: c_int, paired: bool) Widths {
+    /// Whether gate and up are one bank, and which banks are MXFP4.
+    pub const Banks = struct { paired: bool, gate_mx: bool, down_mx: bool };
+
+    pub fn forBanks(n: c_int, experts: c_int, hidden: c_int, inter: c_int, banks: Banks) Widths {
         return .{
-            .gate = nax.plan(n, experts, hidden, inter, paired).bm,
-            .down = nax.plan(n, experts, inter, hidden, false).bm,
+            .gate = nax.promptPlan(n, experts, hidden, inter, banks.paired, banks.gate_mx).bm,
+            .down = nax.promptPlan(n, experts, inter, hidden, false, banks.down_mx).bm,
         };
     }
 };

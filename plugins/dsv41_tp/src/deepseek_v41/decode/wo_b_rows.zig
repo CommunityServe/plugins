@@ -1,5 +1,5 @@
 //! wo_b of 2 to 6 rows on vectors, 32 outputs a threadgroup: each row the sum of the kit's one-row kernel, which a lone row's step takes, in its
-//! order. The weights are read and decoded once for all rows, the rows by 16 bytes a load.
+//! order. The weights are read and decoded once for all rows.
 const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
@@ -12,25 +12,8 @@ const A = mlx.mlx_array;
 const per = 32;
 
 pub const INS = [_][*:0]const u8{ "x", "w_q", "scales" };
-pub const SOURCE = blk: {
-    @setEvalBranchQuota(1_000_000);
-    const text: [:0]const u8 = kit.mlx_kernels.source("kernels/qmm/mxfp8_qmv.metal") ++ "";
-    break :blk dsv41.patched(text,
-        \\    const device T* xr = x + (size_t)m * K + k;
-        \\    float d = 0.0f;
-        \\    for (int i = 0; i < 16; ++i) d += float(xr[i]) * wv[i];
-    ,
-        \\    const device uint4* xr = (const device uint4*)(x + (size_t)m * K + k);
-        \\    const uint4 xs[2] = {xr[0], xr[1]};
-        \\    float d = 0.0f;
-        \\    #pragma clang loop unroll(full)
-        \\    for (int i = 0; i < 8; ++i) {
-        \\      const vec<T, 2> a = as_type<vec<T, 2>>(xs[i / 4][i % 4]);
-        \\      d += float(a.x) * wv[2 * i];
-        \\      d += float(a.y) * wv[2 * i + 1];
-        \\    }
-    );
-};
+/// The kit's text as it is, the rows read number by number. By 16 bytes a load 4 rows took 163 us a round more on two M5 Ultra, 5 rows 453.
+pub const SOURCE: [:0]const u8 = kit.mlx_kernels.source("kernels/qmm/mxfp8_qmv.metal") ++ "";
 
 pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_wo_b_rows", &INS, &.{"y"}, SOURCE, qmv.HEADER);

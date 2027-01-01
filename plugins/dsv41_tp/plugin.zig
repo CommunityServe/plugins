@@ -13,18 +13,27 @@ const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
 const int8_head = @import("src/deepseek_v41/decode/int8_head.zig");
+const head16 = @import("src/deepseek_v41/decode/head16.zig");
 const head4 = @import("src/deepseek_v41/decode/head4.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const table_back = @import("src/deepseek_v41/table_back.zig");
 const clock = @import("src/deepseek_v41/clock.zig");
+const round_load = @import("src/deepseek_v41/round_load.zig");
+const row_steps = @import("src/deepseek_v41/row_steps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
-const narrow = @import("src/deepseek_v41/narrow.zig");
-const group_index = @import("src/deepseek_v41/group_index.zig");
+const last_rows = @import("src/deepseek_v41/prompt/last_rows.zig");
+const ride_rounds = @import("src/deepseek_v41/prompt/ride_rounds.zig");
+const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
+const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
+const round_forms = @import("src/deepseek_v41/round_forms.zig");
+const trunk = @import("src/deepseek_v41/trunk.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
+const drawn = @import("src/deepseek_v41/drawn.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
@@ -35,7 +44,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.15";
+pub const version = "0.7.1";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -43,7 +52,7 @@ pub const plugin = kit.sdk.Plugin{
     .claims = &config.model_types,
 };
 
-pub const table = abi.ModelTable{
+pub const table = register(abi.ModelTable{
     .name = abi.Str.of(plugin.name),
     .claims = &config.claims,
     .parse = &config.parse,
@@ -59,7 +68,17 @@ pub const table = abi.ModelTable{
     .media = &media.Hooks(Model).table,
     .spec = if (config.host_drafts) &.{ .native_drafter = &drafter_table } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
-};
+});
+
+const pass_admission = @hasDecl(ride_rounds.Company, "betweenOf") and @hasField(abi.ModelTable, "admits_between");
+
+fn register(base: abi.ModelTable) abi.ModelTable {
+    if (comptime !ride_rounds.available) return base;
+    var t = base;
+    t.forward_company = &forwardCompany;
+    if (comptime pass_admission) t.admits_between = true;
+    return t;
+}
 
 const Verdict = abi.Verdict;
 const A = mlx.mlx_array;
@@ -76,11 +95,16 @@ const Model = struct {
     /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
+    /// A hosted round with no prompt rows of its own.
+    between: bool = false,
     ahead: Ahead = .{},
     first: First = .{},
     together: Together = .{},
     /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
     dir: [:0]const u8 = "",
+    /// MLX's limits of a command buffer, moved for a group's rounds (tables.zig).
+    split: kit.host.BufferSplit = .{},
+    pool: table_back.Pool = .{},
 
     /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
     fn discard(m: *Model) void {
@@ -111,6 +135,12 @@ const Model = struct {
         return if (st.n == pos and st.verify == null) st else null;
     }
 
+    /// `slot`'s step broke off.
+    fn fail(m: *Model, slot: u32) void {
+        if (m.slots.get(slot)) |st| st.spoil();
+        m.drop(slot);
+    }
+
     pub fn drop(m: *Model, slot: u32) void {
         if (m.first.slot == slot) m.first.clear();
         if (m.ahead.sent and m.ahead.lanes[0].slot == slot) m.ahead.clear();
@@ -137,6 +167,9 @@ const Ahead = struct {
     n: usize = 0,
     width: usize = 0,
     picked: A = .{ .ctx = null },
+    proposals: drawn.Store = .{},
+    /// A group can also have only one continuing lane.
+    solo: bool = false,
     /// The token and place the GPU drafted from, where it went ahead of the host.
     free: dspark.Free = .{},
     /// `free`'s drafts wait for their round.
@@ -150,9 +183,11 @@ const Ahead = struct {
 
     pub fn clear(a: *Ahead) void {
         dsv41.hold(&a.picked, .{ .ctx = null });
+        a.proposals.clear();
         a.free.clear();
         if (a.sent) gap.counts().drafts.thrown += 1;
         a.sent = false;
+        a.solo = false;
         a.n = 0;
     }
 
@@ -332,6 +367,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     expert_vote.Setting.logUnusable();
+    round_forms.use(round_forms.all);
     const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
@@ -339,6 +375,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
     if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
+    bill_mod.admit(config.of(ctx.parsed).dsv41_admitted_copies, ctx.settings_json.slice());
     const m = loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
@@ -347,7 +384,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         };
         // The other rank asks behind its own load, and would wait for an answer.
         var unread: Verdict = .ok;
-        _ = agreeOnFloors(.lost, &unread) catch {};
+        _ = agreeOnFloors(.lost, false, false, &unread) catch {};
         return null;
     };
     shareFloors(m, out) catch |e| {
@@ -355,7 +392,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.named(.failed, @errorName(e));
     };
     if (out.isOk()) {
-        if (m.mdl.dspark != null) if (!early_work.hooked) std.log.warn("dsv41_tp: built for a server without plain_rounds: no plain step begins early, whatever server loads it", .{});
+        if (early_work.without.len > 0) kit.log.warn("dsv41_tp: built for a server without {s}\n", .{early_work.without});
         return m;
     }
     std.log.warn("dsv41_tp: the load is refused: {s}", .{out.why.slice()});
@@ -401,9 +438,12 @@ const Floors = enum(i32) {
 
 /// Both ranks' `Floors`, and a refusal where a load failed. A floor is a gather more in a step, so both ranks have to share or neither: the lesser of the
 /// two words holds for both, and where they differ in what they allow, the log of each says which rank it was and why. `rank`: that one.
-fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize = null } {
+fn agreeOnFloors(mine: Floors, can_fuse: bool, can_mix: bool, out: *Verdict) !struct { to: Floors, rank: ?usize = null, fused: bool = false, mix: bool = false } {
     var row: [check_words]i32 = @splat(0);
     row[0] = check_magic;
+    row[check_words - 3] = @intFromBool(can_mix);
+    // Both ranks must have run and checked the fused chain and settlement.
+    row[check_words - 2] = @intFromBool(can_fuse);
     row[check_words - 1] = @backingInt(mine);
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -414,10 +454,12 @@ fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize
         out.* = Verdict.refuse(.failed, "dsv41_tp: the load failed on one of the Macs (its log says why)");
         return .{ .to = .lost };
     }
+    const fused = all[check_words - 2] == 1 and all[2 * check_words - 2] == 1;
+    const mix = all[check_words - 3] == 1 and all[2 * check_words - 3] == 1;
     const less: usize = @intFromBool(@backingInt(said[1]) < @backingInt(said[0]));
-    if (said[0].both() == said[1].both()) return .{ .to = said[less] };
+    if (said[0].both() == said[1].both()) return .{ .to = said[less], .fused = fused, .mix = mix };
     std.log.warn("dsv41_tp: one user's token: rank {d} {s}", .{ less, said[less].why() });
-    return .{ .to = said[less], .rank = less };
+    return .{ .to = said[less], .fused = fused, .mix = mix, .rank = less };
 }
 
 /// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
@@ -427,7 +469,13 @@ fn shareFloors(m: *Model, out: *Verdict) !void {
 
 fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     const part = &m.mdl.head_part;
-    const agreed = try agreeOnFloors(mine, out);
+    const agreed = try agreeOnFloors(mine, m.mdl.batch.draw_fused != null, m.mdl.batch.wide_hc, out);
+    m.mdl.batch.pair_mix = agreed.mix;
+    if (!agreed.fused) {
+        if (m.mdl.batch.draw_fused) |*f| f.deinit();
+        m.mdl.batch.draw_fused = null;
+    }
+    if (drawn.on()) kit.log.info("dsv41_tp: kernels that draw drafts in few launches: {s}\n", .{if (agreed.fused) "on" else "off, MLX's graph on both Macs"});
     part.shares = agreed.to == .shared;
     if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
     // The load made the texts of what this rank can by itself.
@@ -480,6 +528,12 @@ fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
 const check_words = 8;
 const check_magic: i32 = 0x44533431;
 
+const LoadOptions = packed struct(u32) {
+    drafts: bool,
+    ride: u2,
+    _: u29 = 0,
+};
+
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
 fn drafting(ctx: *const abi.LoadCtx) bool {
     return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
@@ -491,19 +545,23 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
 fn kernelWords() [2]i32 {
     const d = device.device();
     const gpu = (d.gen & 0xff) << 24 | @as(u32, d.dies) << 16 | (d.gpu_cores & 0xffff);
-    return .{ @bitCast(gpu), @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul()) };
+    // The control message must stay as long as it is. Only the low bits hold kernel flags.
+    const flags = @as(i32, @as(u2, @truncate(head16.read()))) << 2 | @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul());
+    return .{ @bitCast(gpu), flags };
 }
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
-    early_work.begin();
-    narrow.begin();
-    gap.set(gap.shipped);
-    group_index.set(true);
-    const early = [4]u8{ @intFromBool(early_work.on()), @intFromBool(early_work.together()), 0, 0 };
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(early), @backingInt(mine) };
+    // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
+    early_work.unasked = .{};
+    gap.reset();
+    const options: LoadOptions = .{
+        .drafts = drafts,
+        .ride = @truncate(ride_rounds.read()),
+    };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(options), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(source_low), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -511,8 +569,16 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.failed, "dsv41_tp: the other rank failed before its load (its log says why): the same pack and this plugin must be on both Macs");
             return null;
         }
-        if (peer[1] != row[1]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
+        if (peer[1] != row[1] or peer[6] != row[6]) {
+            out.* = Verdict.named(.unsupported, if (peer[6] == row[6] and peer[1] ^ row[1] == 1)
+                "dsv41_tp: only one Mac has ModelTable.forward_company support, build both plugins with the same server kit"
+            else
+                "dsv41_tp: the two Macs run different builds of this plugin");
+            return null;
+        }
+        const other: LoadOptions = @bitCast(peer[2]);
+        if (options.ride > 1 or other.ride != options.ride) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_RIDE_ROUNDS must be 0 or 1, the same on both Macs");
             return null;
         }
         if (peer[2] != row[2]) {
@@ -523,8 +589,9 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
             return null;
         }
-        if (peer[6] != row[6]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs' builds of this plugin come from different kits: build both with the kit of the server that loads them");
+        const rounded: u2 = @truncate(@as(u32, @bitCast(peer[5])) >> 2);
+        if (rounded != @as(u2, @truncate(@as(u32, @bitCast(row[5])) >> 2)) or rounded > 1) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ head16.env ++ " must be 0 or 1, the same on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -556,17 +623,20 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     const dir = ctx.model_dir.slice();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
+    const pool = table_back.Pool.limit();
+    errdefer pool.restore();
+    m.* = .{ .pool = pool, .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
     errdefer m.weights.deinit();
     m.dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(m.dir);
+    m.split = .of(ctx.host, tables.mb);
     const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
     try shard.shardExperts(&m.weights, sh);
     dsv41.clusterHooks().tp_sum = collective(.sum);
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
-    kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on; one that waits for about 2.7 s gives up and both servers end, but for the first 2,000 waits, the layers in front of a table the host waits for, and steps of several rows" else "off, this server's MLX has none"});
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .act = dsv41.load_act, .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
+    if (inside.known) kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on; one that waits for about 2.7 s gives up and both servers end, but for the first 2,000 waits, the layers in front of a table the host waits for, and steps of several rows" else "off, this server's MLX has none"});
     return m;
 }
 
@@ -574,6 +644,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
     m.letGo();
+    m.split.follow(false);
     gap.end(null);
     engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
@@ -586,12 +657,21 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.weights.deinit();
     dsv41.clusterHooks().* = .{};
     gpa.free(m.dir);
+    m.pool.restore();
     gpa.destroy(m);
 }
 
 /// One forward, the same on both ranks: the host hands each rank the same mode, slots, ids, positions and logits mode. One
 /// slot's rows run alone (a prompt comes whole, `Caps.whole_prompt_prefill`), several slots' next tokens as one step.
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return forwardOne(mp, f, null, out);
+}
+
+fn forwardCompany(mp: *anyopaque, f: *const abi.Forward, company: *const ride_rounds.Company, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return forwardOne(mp, f, if (f.mode == .prefill and f.media.ctx == null) company else null, out);
+}
+
+fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_rounds.Company, out: *abi.ForwardOut) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     const ids = f.tokens.slice();
     const served = unserved(f, if (f.media.ctx != null) m.mdl.imageRows(ids) else 0, m.cfg.hidden_size);
@@ -615,16 +695,17 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         const held = m.at(slots[0], positions[0]);
         const hist: []const u32 = if (fresh) &.{} else held.?.hist.items;
         const body = if (held) |st| st.prefix.body(positions[0], ids) else ids.len - 1;
-        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0 .. body + 1])) catch |e| {
+        const chunked = body + riders(m, f.logits, positions[0], ids, body);
+        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0..chunked])) catch |e| {
             std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
             return Verdict.named(.failed, @errorName(e));
         };
     } else false;
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics, company)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
-        for (slots) |slot| m.drop(slot);
-        std.log.err("dsv41_tp: the forward failed: {t}", .{e});
+        for (slots) |slot| m.fail(slot);
+        if (e != error.Cancelled) std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     out.logits = .{ .ctx = logits.ctx };
@@ -734,7 +815,7 @@ fn plainRounds(_: *anyopaque) callconv(.c) bool {
 }
 
 fn plainSampled(_: *anyopaque) callconv(.c) bool {
-    return early_work.sampled();
+    return early_work.samples;
 }
 
 /// The most requests whose plain steps come as one round. The server prices them for each number of requests by four plain steps, which costs more
@@ -763,9 +844,26 @@ const Round = struct {
     /// The rows' ids, the committed token first.
     ids: [1 + round.max_drafts]u32,
     block: round.Block = .{},
-    /// The drafter made the block (its confidences teach `State.calib`); the host copied it from the context otherwise.
+    /// The stages made the block. The host supplied a copy otherwise.
     drafted: bool = false,
+    drawing: bool = false,
+
+    fn calibration(r: *const Round) *kit.spec.rounds.Calibration {
+        return if (r.drawing) &r.st.draw_calib else &r.st.calib;
+    }
 };
+
+/// The first slot supplies the group's mask. Compare handles only within
+/// this call, on each rank. An unrelated mask needs its own target rows.
+fn drawBlocker(f: *const abi.Forward, mask: A) ?round_load.Old {
+    if (f.draft_ids.len > 0) return .copy;
+    if (f.accept_cap == 0) return .cap;
+    if (f.suppress_mask.ctx != mask.ctx) return .mask;
+    const law = lawOf(f);
+    if (law.temperature <= 0) return .greedy;
+    if (law.filtered()) return .filter;
+    return null;
+}
 
 /// `.ok` where a round can start at `f`'s slot, else the refusal that names why not. Nothing has moved.
 fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
@@ -791,8 +889,12 @@ fn draftWidth(m: *const Model, slots: usize) usize {
 }
 
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
-/// inputs, then put every block back in host order for the single trunk pass.
-fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
+/// inputs, then put every block back in host order for the single trunk pass. Returns how many requests the stages drafted for in here.
+fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A, work: *drawn.Work) !usize {
+    const draw = greedy_mask != null and drawn.on();
+    var plan: drawn.Plan = .{ .store = &work.late };
+    var sources: [round.max_slots]?drawn.Source = @splat(null);
+    if (draw) std.mem.swap(drawn.Store, &m.ahead.proposals, &work.early);
     var all: [round.max_slots]*dsv41.State = undefined;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
@@ -802,7 +904,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     const limit = m.mdl.batch.round_rows;
     const width = draftWidth(m, fs.len);
     var early: usize = 0;
-    for (fs, rounds, all[0..fs.len]) |*f, *r, *known| {
+    for (fs, rounds, all[0..fs.len], sources[0..fs.len]) |*f, *r, *known, *source| {
         const slot = f.slots.slice()[0];
         const st = m.at(slot, f.positions.slice()[0]).?;
         known.* = st;
@@ -813,13 +915,21 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
         } else if (f.accept_cap > 0) {
             r.drafted = true;
+            const request = if (draw and f.suppress_mask.ctx == greedy_mask.?.ctx) drawn.Request.init(st, lawOf(f), f.stop_ids.slice()) else null;
             if (m.ahead.place(slot, st.n, r.ids[0], width)) |i| {
+                if (request) |req| source.* = work.early.find(i, req);
+                work.verify.gpu = fs.len == 1 and source.* != null and m.ahead.solo and st.late.items.len == 0 and
+                    m.first.begun.late == null and m.together.begun.late == null and gap.on().freed and dspark.canFree(m.mdl, st, st.n);
                 ready[i] = &r.block;
                 early += 1;
                 continue;
             }
             states[count] = st;
             first[count] = r.ids[0];
+            if (request) |req| {
+                source.* = .{ .store = plan.store, .i = plan.store.n };
+                plan.add(count, req);
+            }
             drafts[count] = &r.block;
             count += 1;
         }
@@ -831,14 +941,19 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     m.ahead.clear();
     m.letGo();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
-    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
+    try dspark.draftWith(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, plan.active());
     var blocks: [round.max_slots]batch.Block = undefined;
     var rows = fs.len;
-    for (fs, rounds) |*f, *r| {
+    // Every draft a request may verify, before the rules cut it.
+    var offered: [round.max_slots]u32 = undefined;
+    for (fs, rounds, offered[0..fs.len], sources[0..fs.len]) |*f, *r, *all_of, src| {
+        r.drawing = src != null;
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
-            r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
-        }
+            if (n != width) work.verify.gpu = false;
+            all_of.* = n;
+            r.block.n = round.worth(&r.block, n, r.calibration(), f.round_ms.slice());
+        } else all_of.* = r.block.n;
         rows += r.block.n;
     }
     // Long copies can push even a three-token stage past the limit.
@@ -848,16 +963,62 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     if (rows > sure) {
         var offers: [round.max_slots]round.Offer = undefined;
         for (rounds, offers[0..fs.len]) |*r, *o| {
-            o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
+            o.* = .from(&r.block, if (r.drafted) r.calibration() else null, &r.st.copies);
         }
         round.fit(offers[0..fs.len], most, sure);
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
-    for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
+    if (greedy_mask != null and row_steps.serves(fs.len)) endOnStep(m, rounds, offered[0..fs.len], most);
+    // Freeze every width before consulting a sampled id. The confidence
+    // chain cannot depend on this proposal or on any later one.
+    var at: usize = 0;
+    for (fs, rounds, blocks[0..fs.len], sources[0..fs.len]) |*f, *r, *block, src| {
+        var law = if (greedy_mask != null) lawOf(f) else sampled.Law{};
+        if (src) |from| r.block.n = try work.verify.offer(from, at, r.block.ids[0..r.block.n], &law);
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
-        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null) lawOf(f) else .{} };
+        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = law };
+        at += block.ids.len;
     }
-    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
+    if (round_load.on and greedy_mask != null) {
+        round_load.load = .{ .slots = fs.len, .reused = early };
+        for (rounds, fs) |*r, *f| {
+            if (r.drawing) round_load.load.offered += r.block.n else round_load.load.fallback(drawBlocker(f, greedy_mask.?) orelse if (draw) .missed else .greedy);
+        }
+    }
+    var mask = greedy_mask;
+    if (draw) for (fs[1..]) |*f| {
+        if (f.suppress_mask.ctx == greedy_mask.?.ctx) continue;
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        mask = try work.masks(&sc, fs, blocks[0..fs.len], m.mdl.vocab);
+        break;
+    };
+    if (work.verify.count != 0) {
+        work.verify.fused = m.mdl.batch.fusedDraw(fs.len);
+        m.mdl.batch.proposals = &work.verify;
+    }
+    defer m.mdl.batch.proposals = null;
+    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, mask);
+    return count;
+}
+
+/// Moves the end of a round of many requests to a step of its price where that buys more tokens a ms (`round.toStep`). Both ranks decide alike: the
+/// confidences, the counts and the price are the same words on both.
+fn endOnStep(m: *Model, rounds: []Round, offered: []const u32, limit: usize) void {
+    const price = &m.mdl.batch.price;
+    var buf: [round.max_slots]round.Offer = undefined;
+    const offers = buf[0..rounds.len];
+    var own = rounds.len;
+    for (rounds, offers, offered) |*r, *o, n| {
+        const rule = r.block.n;
+        own += rule;
+        r.block.n = n;
+        o.* = .from(&r.block, if (r.drafted) r.calibration() else null, &r.st.copies);
+        r.block.n = rule;
+    }
+    if (round.toStep(offers, own, limit, price) != null) for (rounds, offers) |*r, o| {
+        r.block.n = o.keep;
+    };
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -865,7 +1026,7 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
     std.debug.assert(accepted <= r.block.n);
     try r.st.settle(m.mdl, 1 + accepted);
     if (!r.drafted and r.block.n != 0) r.st.copies.observe(kit.spec.rounds.CopyStats.STRONG, r.block.n, accepted);
-    if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
+    if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.calibration().observe(c, k < accepted);
 }
 
 /// A pass broke off with some layers advanced. Drop every participating state.
@@ -873,8 +1034,8 @@ fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
     m.ahead.clear();
     m.letGo();
-    for (rounds) |*r| m.drop(r.slot);
-    std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
+    for (rounds) |*r| m.fail(r.slot);
+    kit.log.err("dsv41_tp: the draft round failed: {t}\n", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
 
@@ -997,7 +1158,7 @@ fn lawServed(f: *const abi.Forward) bool {
     return std.meta.eql(law, .{}) or (law.temperature > 0 and law.serves());
 }
 
-/// The host sends the same sampling fields to both ranks and shares one model mask across all slots.
+/// The host sends the same sampling fields to both ranks. A mixed sampled group can carry one mask per slot.
 /// A slot whose law the fused round does not draw sends the whole group back to verify_group before we start any collective.
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -1005,15 +1166,27 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (n == 0 or n > m.mdl.batch.group_slots or (n == 1 and fs[0].draft_temperature == 0)) return Verdict.refuse(.unsupported, "dsv41_tp: invalid group width");
     if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
     const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
-    for (fs[0..n]) |*f| {
+    var mixed = false;
+    for (fs[0..n], 0..) |*f, i| {
         if (!lawServed(f)) return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
-        if (f.suppress_mask.ctx != mask.ctx) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
+        const a: A = .{ .ctx = f.suppress_mask.ctx };
+        if (i != 0 and a.ctx == mask.ctx) continue;
+        if (i != 0) mixed = true;
+        if (a.ctx != null and (mlx.mlx_array_dtype(a) != .bool_ or !std.mem.eql(c_int, mlx.getShape(a), &.{@intCast(m.mdl.vocab)})))
+            return Verdict.refuse(.failed, "dsv41_tp: expected a boolean suppress mask over the vocabulary");
     }
-    if (mask.ctx != null and (mlx.mlx_array_dtype(mask) != .bool_ or !std.mem.eql(c_int, mlx.getShape(mask), &.{@intCast(m.mdl.vocab)})))
-        return Verdict.refuse(.failed, "dsv41_tp: expected a boolean suppress mask over the vocabulary");
+    if (mixed) {
+        const eligible = for (fs[0..n]) |*f| {
+            if (drawBlocker(f, mask) == null) break true;
+        } else false;
+        if (!eligible or !drawn.on()) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
+    }
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    // A round inside a prompt keeps the pass's buffer limits on both ranks.
+    m.split.follow(m.mdl.chunk == null and tables.serves(n));
+    defer m.split.follow(false);
     if (plainOnly(fs[0..n])) {
         for (fs[0..n], m.open[0..n]) |*f, *r| r.* = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
         plainTogether(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
@@ -1027,8 +1200,8 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
 /// their budgets, whose picks are the same. Drafters that sample without the host's sampler draw by their own law, in a round.
 fn plainOnly(fs: []const abi.Forward) bool {
     if (fs.len < 2 or fs.len > batch.max_states or !early_work.together()) return false;
-    const drawn = early_work.samplerOf(&fs[0]) != null;
-    for (fs) |*f| if (f.accept_cap != 0 or f.draft_ids.len != 0 or (!drawn and f.draft_temperature > 0)) return false;
+    const has_sampler = early_work.samplerOf(&fs[0]) != null;
+    for (fs) |*f| if (f.accept_cap != 0 or f.draft_ids.len != 0 or (!has_sampler and f.draft_temperature > 0)) return false;
     return true;
 }
 
@@ -1155,14 +1328,31 @@ fn pickedAll(picks: A, out: []u32) !void {
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    const hosted = m.between or m.mdl.chunk != null;
+    const was_small = round_forms.enter(fs.len);
+    defer round_forms.leave(was_small);
     const rounds = m.open[0..fs.len];
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
-    try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx });
+    // A round timed with a prompt chunk would overprice its rows.
+    const many = !hosted and row_steps.serves(fs.len);
+    const t0 = if (many) clock.now() else 0;
+    var work: drawn.Work = .{};
+    defer work.clear();
+    const late = try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx }, &work);
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
-    const sent = try draftFreed(m, rounds, ids[0]);
+    // Only a drawn block awaiting host settlement lacks its final picks.
+    // A filter can still leave a row open. Discard that start below.
+    const gpu = work.verify.gpu;
+    const sent = fs.len == 1 and (gpu or !rounds[0].drawing) and
+        try draftFreed(m, &rounds[0], ids[0], &fs[0]);
+    if (rounds.len > 1 and round_forms.on(.step0) and m.mdl.batch.kv_row != null) {
+        var states: [round.max_slots]*dsv41.State = undefined;
+        for (rounds, states[0..rounds.len]) |*r, *st| st.* = r.st;
+        try dspark.commitBeforeRead(m.mdl, gpa, states[0..rounds.len], ids);
+    }
     try dsv41.evalAll(ids);
     var accepted: [round.max_slots]u32 = undefined;
     var words: [batch.max_rows]i32 = undefined;
@@ -1177,6 +1367,11 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         if (w < 0) break i;
     } else rows;
     if (m.mdl.batch.draws.sampled) try m.mdl.batch.draws.settle(gpa, m.mdl, words[0..rows]);
+    const refused = if (!gpu and work.verify.count != 0) blk: {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        break :blk try work.verify.settle(&sc, &m.mdl.head_part, words[0..rows], dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined);
+    } else 0;
     var at: usize = 0;
     for (rounds, outs, accepted[0..fs.len]) |*r, *out, *keep| {
         const n = 1 + r.block.n;
@@ -1193,22 +1388,41 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         m.ahead.clear();
         try draftAhead(m, fs, rounds, outs);
     }
+    // A round that waited for a new request's drafts is no price of its rows.
+    if (many and late == 0) m.mdl.batch.price.ran(fs.len, rows, clock.now() - t0);
+    if (round_load.on) {
+        round_load.load.early = @intFromBool(sent);
+        round_load.load.refused = if (gpu) @intFromBool(accepted[0] < rounds[0].block.n) else refused;
+        for (rounds, accepted[0..fs.len]) |*r, n| if (r.drawing) {
+            round_load.load.kept += n;
+        };
+    }
 }
 
 /// The drafts of a lone request's next round go out behind its trunk, whose picks are `best`: both ranks work the accept count out on
 /// the GPU, and no host reads anything in between. Whether they went.
-fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
-    const r = &rounds[0];
-    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
-    if (rounds.len != 1 or !r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+fn draftFreed(m: *Model, r: *const Round, best: A, f: *const abi.Forward) !bool {
+    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`. Behind a copy the host mostly copies again.
+    if (!r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
     gap.counts().drafts.could += 1;
     if (!gap.on().freed) return false;
     const a = &m.ahead;
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
-    const free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], r.st.verify.?.n0);
+    const n0 = r.st.verify.?.n0;
+    var free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], n0);
+    // Preserve MLX's negative indexing on discarded starts (-1 takes the
+    // last embedding), including for Metal kernels that index by unsigned id.
+    if (m.mdl.batch.draws.sampled) free.id = try sc.op2(mlx.mlx_remainder, free.id, try sc.i(@intCast(m.mdl.vocab)));
     const width = draftWidth(m, 1);
-    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width);
+    var plan: drawn.Plan = .{ .store = &a.proposals };
+    // Recover q immediately after a miss, even though this block was greedy.
+    if (drawn.on()) if (drawn.Request.init(r.st, lawOf(f), f.stop_ids.slice())) |req| {
+        plan.add(0, req);
+        plan.store.keys[0].start = n0 + 1;
+        try plan.fromFree(&sc, free.pos, 1 + r.block.n, width);
+    };
+    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width, plan.active());
     dsv41.hold(&a.free.id, free.id);
     dsv41.hold(&a.free.pos, free.pos);
     a.width = width;
@@ -1222,6 +1436,8 @@ fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
 fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.ForwardOut) void {
     const next = out.round.next_token;
     if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
+    if (m.ahead.proposals.n != 0) m.ahead.proposals.keys[0].start = r.st.n;
+    m.ahead.solo = true;
     m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
     m.ahead.n = 1;
 }
@@ -1232,11 +1448,18 @@ fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.
 fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) !void {
     if (rounds.len == 1 and (!rounds[0].drafted or rounds[0].block.n == 0)) return;
     const a = &m.ahead;
+    var plan: drawn.Plan = .{ .store = &a.proposals };
+    a.solo = rounds.len == 1;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
     for (fs, rounds, outs) |*f, *r, *out| {
         const next = out.round.next_token;
         if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
+        // A copy in this round may return to the stage head in the next.
+        // Its greedy lane already runs here, so prepare both together.
+        if (drawn.on() and f.accept_cap > 0 and f.suppress_mask.ctx == fs[0].suppress_mask.ctx) {
+            if (drawn.Request.init(r.st, lawOf(f), f.stop_ids.slice())) |req| plan.add(a.n, req);
+        }
         states[a.n] = r.st;
         first[a.n] = next;
         a.lanes[a.n] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
@@ -1244,10 +1467,10 @@ fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: [
     }
     if (a.n == 0) return;
     a.width = draftWidth(m, a.n);
-    a.picked = try dspark.submit(m.mdl, gpa, states[0..a.n], first[0..a.n], a.width);
+    a.picked = try dspark.submit(m.mdl, gpa, states[0..a.n], first[0..a.n], a.width, plan.active());
 }
 
-/// Solo sampling uses the same split round. The drafts are point masses, so the host needs no draft_probs.
+/// Where the server samples, one request uses the same split round. The drafts are point masses, so the host needs no draft_probs.
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     return draftVerifyGroup(mp, @ptrCast(f), @ptrCast(out), 1);
 }
@@ -1276,9 +1499,12 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     m.discard();
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    const was_small = round_forms.enter(n);
+    defer round_forms.leave(was_small);
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
-    openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
+    var work: drawn.Work = .{};
+    _ = openRounds(m, fs[0..n], rounds, logits[0..n], null, &work) catch |e| return roundLost(m, rounds, e);
     m.n_open = n;
     for (rounds, logits[0..n], outs[0..n]) |*r, x, *out| {
         const rows = 1 + r.block.n;
@@ -1316,8 +1542,17 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
     }
 }
 
-/// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+// The callback changes the order of collectives even with identical environment settings.
+const source_id = @import("dsv41_build").source_id;
+const source_low: u32 = @truncate(source_id);
+const plan_word = planFor(ride_rounds.available);
+
+fn planFor(comptime company: bool) u32 {
+    const shape = version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d} forward_company per_pass={any} between={any}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots, @hasDecl(ride_rounds.Company, "perPass"), pass_admission });
+    const build = shape ++ std.fmt.comptimePrint(" clean {s} hooks={any}/{any}/{any}", .{ @tagName(@import("builtin").mode), early_work.hooked, early_work.samples, early_work.groups });
+    const word: u32 = @truncate(std.hash.Wyhash.hash(source_id, build));
+    return (word & ~@as(u32, 1)) | @as(u32, @intFromBool(company));
+}
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
@@ -1336,16 +1571,106 @@ fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits, whole:
 }
 
 /// `run` under `f`'s ablation, which the slot's state takes first.
-fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows) !A {
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
-    return run(m, slot, ids, pos, f.logits, whole, progress, pics);
+    return run(m, slot, ids, pos, f.logits, whole, progress, pics, company);
 }
 
-/// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own, with the ids before it from where the host saves the prompt (`prefix.Capture.at`). `whole`: as
+/// How many of a prompt step's rows behind the `prefix` that runs in chunks ride in the last one (last_rows.zig): all or none.
+fn riders(m: *const Model, want: abi.Logits, pos: usize, ids: []const u32, prefix: usize) usize {
+    if (!last_rows.on() or want == .all_rows) return 0;
+    // An image token without its picture is text in a step of its own.
+    if (m.mdl.imageRows(ids[prefix..]) > 0) return 0;
+    return if (dsv41.lastRide(m.mdl, pos, prefix, ids.len)) ids.len - prefix else 0;
+}
+
+/// The host can re-enter for other slots, so only hold the prompt state, never a pointer into the slots map.
+const LastChunk = struct {
+    mdl: *dsv41.Dsv41Model,
+    st: *dsv41.State,
+    ids: []const u32,
+    cut: ?usize,
+    logits: ?A = null,
+
+    fn go(ctx: *anyopaque) anyerror!void {
+        const c: *LastChunk = @ptrCast(@alignCast(ctx));
+        try c.extend(.{});
+    }
+
+    fn extend(c: *LastChunk, pics: images.Rows) !void {
+        if (c.cut) |at| {
+            try c.st.cutAt(c.mdl, at);
+            c.logits = try dsv41.extendLast(c.mdl, gpa, c.st, c.ids, pics);
+        } else try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, pics);
+    }
+
+    fn inCompany(c: *LastChunk, company: *const ride_rounds.Company, behind: bool, draft_picks: A) !void {
+        errdefer if (c.logits) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        if (behind or draft_picks.ctx != null) {
+            // A short continuation may have skipped the prompt gather. Finish the drafts' exchanges
+            // and any earlier chunks before handing over the link, keeping the picks for the round.
+            var ev: std.ArrayList(A) = .empty;
+            defer ev.deinit(gpa);
+            if (draft_picks.ctx != null) try ev.append(gpa, draft_picks);
+            if (behind) for (c.st.layers) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
+            try dsv41.evalAll(ev.items);
+        }
+        var chunk: ride_rounds.Chunk = .{ .ctx = c, .run = &go };
+        c.mdl.chunk = &chunk;
+        {
+            defer c.mdl.chunk = null;
+            if (!company.round(company.ctx).isOk()) return error.Dsv41CompanyLost;
+        }
+        try chunk.finish();
+    }
+};
+
+/// Only the last pass can share its launches with the writers. Earlier passes can yield to other slots.
+fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rounds.Company, last_size: ?usize) ?*const ride_rounds.Company {
+    const c = company orelse return null;
+    if (st.ablation != null or m.n_open != 0 or m.mdl.chunk != null or m.between) return null;
+    if (last_size) |n| return if (ride_rounds.asks(c.decoding, n)) c else null;
+    if (comptime !@hasDecl(ride_rounds.Company, "perPass")) return null;
+    if (!c.perPass()) return null;
+    if (comptime pass_admission) if (c.betweenOf() != null) return c;
+    return if (c.decoding != 0 and ride_rounds.on()) c else null;
+}
+
+fn betweenPasses(m: *Model, c: *const ride_rounds.Company) !void {
+    // The pass has submitted all outputs, including any decoder replay. Its exchanges and the
+    // writers' drafts use the link on this thread's CPU stream. Drain it on both handovers.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.check(mlx.mlx_synchronize(cpu));
+    // Between passes there is no chunk pointer to tell a nested batch
+    // that these are hosted writers.
+    const outer = trunk.enter(0, 0, true);
+    defer trunk.leave(outer);
+    m.between = true;
+    defer m.between = false;
+    defer m.letGo();
+    if (comptime pass_admission) if (c.betweenOf()) |visit| {
+        // Finish the chunk before the host prices a guest. The caller holds only per-slot state.
+        try mlx.check(mlx.mlx_synchronize(m.s));
+        const v = visit(c.ctx, c.decoding != 0 and ride_rounds.on());
+        if (m.n_open != 0) return error.Dsv41CompanyLost;
+        const stopped = !v.isOk() and std.mem.eql(u8, v.why.slice(), "Cancelled");
+        if (!v.isOk() and !stopped) return error.Dsv41CompanyLost;
+        try mlx.check(mlx.mlx_synchronize(cpu));
+        if (stopped) return error.Cancelled;
+        return;
+    };
+    if (!c.round(c.ctx).isOk() or m.n_open != 0) return error.Dsv41CompanyLost;
+    try mlx.check(mlx.mlx_synchronize(cpu));
+}
+
+/// One slot's rows at `pos`. A fresh prompt normally runs to the capture point in chunks, then the remaining ids
+/// as a step of their own. When those ids ride, take the snapshot inside the extended final chunk. `whole`: as
 /// `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
-fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows) !A {
+fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const mdl = m.mdl;
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     const pending = st.prefix.prompt;
@@ -1355,21 +1680,37 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
     defer sc.deinit();
     var at: usize = 0;
     var left = pics;
+    var joined: ?A = null;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
         const prefix = st.prefix.body(pos, ids);
-        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0 .. pos + prefix + 1] else ids, whole);
-        while (at < prefix) {
-            const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
+        const rode = riders(m, want, pos, ids, prefix);
+        const chunked = prefix + rode;
+        defer if (rode > 0) st.dropCut();
+        errdefer if (joined) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0..@min(pending.len, pos + chunked + 1)] else ids, pos + chunked, whole);
+        while (at < chunked) {
+            const end = dsv41.chunkEnd(mdl, pos + at, pos + chunked) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
-            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
+            const host = if (pics.keys.len == 0) companyFor(m, st, company, if (end == chunked) end - at else null) else null;
+            if (end == chunked) {
+                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end], .cut = if (rode > 0) pos + prefix else null };
+                if (host) |c| {
+                    try last.inCompany(c, at != 0, m.ahead.picked);
+                } else try last.extend(chunk);
+                joined = last.logits;
+            } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
+            if (at < chunked) if (host) |c| try betweenPasses(m, c);
         }
         // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
         try dspark.catchUp(mdl, gpa, &.{st});
         try st.prefix.finish(m, m.s, st);
+        if (rode > 0) last_rows.note(rode);
     } else if (pending.len != 0) st.prefix.deinit();
-    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
+    const logits = joined orelse try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
     return handOut(m, logits, want);
 }
@@ -1403,7 +1744,7 @@ fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     var bytes: u64 = 0;
     var it = m.slots.valueIterator();
-    while (it.next()) |st| bytes += @sizeOf(dsv41.State) + dsv41.stateBytes(st.*);
+    while (it.next()) |st| bytes += @sizeOf(dsv41.State) + dsv41.stateBytes(st.*, .once);
     return bytes;
 }
 
@@ -1413,8 +1754,10 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
 }
 
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    _ = settings_json;
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), shards, config.drafts(p)) catch |e| return Verdict.named(.failed, @errorName(e));
+    const drafts = config.drafts(p) and config.draftsAllowed(settings_json.slice());
+    const c = config.of(p);
+    const base = dsv41.residentDiskBytes(gpa, model_dir.slice(), c, shards, drafts) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = bill_mod.withCopies(@constCast(c), drafts, settings_json.slice(), base);
     return .ok;
 }
 
@@ -1462,6 +1805,7 @@ const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
 const together_test = @import("src/together_test.zig");
 const group_test = @import("src/group_test.zig");
+const law_test = @import("src/law_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
@@ -1628,14 +1972,22 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 }
 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
-    defer early_work.set(false);
-    defer narrow.set(false);
-    defer group_index.set(false);
-    defer gap.set(.{});
+    defer ride_rounds.set(true);
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expect(out.isOk());
+    // A worker that refused before loading the plugin answers with a host control message.
+    try testing.expectEqual(8, check_words);
+    // Identical settings cannot make a callback safe with a kit that never registers it.
+    try testing.expectEqual(1, planFor(false) ^ planFor(true));
+    try testing.expectEqual(planFor(ride_rounds.available), plan_word);
+    if (comptime ride_rounds.available) try testing.expect(table.forwardCompanyOf() == &forwardCompany);
+    dist.all_gather = fakeGatherAt(check_words - 2, if (ride_rounds.available) -1 else 1);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "forward_company") != null);
+    out = .ok;
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
     try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
@@ -1647,25 +1999,33 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
-    // The other's kit has the plain steps of one request, then those of several too.
+    // A changed source or build plan must be diagnosed even when all settings match.
+    inline for (.{ 1, 6 }) |word| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 1 - word, 2);
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different builds of this plugin") != null);
+    }
     out = .ok;
-    dist.all_gather = fakeGatherAt(check_words - 7, 1);
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << @bitOffsetOf(LoadOptions, "ride"));
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
-    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different kits") != null);
-    // The host's control messages have eight words, and a rank that failed early answers with one of them.
-    try testing.expectEqual(8, check_words);
-    // The plain step's part is on where the server asks for it.
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_RIDE_ROUNDS") != null);
     try testing.expectEqual(early_work.hooked, plainRounds(&out));
-    out = .ok;
-    dist.all_gather = fakeGatherAt(check_words - 7, 1 << 8);
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
-    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different kits") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
+    // The other rank takes its tokens from the rounded head, or says something that no load takes.
+    inline for (.{ 1 << 2, 3 << 2 }) |theirs| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 6, theirs);
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_HEAD_8BIT must be 0 or 1, the same on both Macs") != null);
+    }
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
@@ -1683,6 +2043,26 @@ test "dsv41_tp rows: the query's product on the words of each row's own" {
 
 test "dsv41_tp rows: the output product on vectors has the lone row's words and stays as near to float64 as MLX's" {
     try rows_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp prompt tail: its router and output product, in a pass of its own and inside a longer one, against float64" {
+    try rows_test.tails(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: experts read once at 3, 4 and 6 rows and down in small groups at 5 to 8 give the words of the other launches" {
+    try rows_test.experts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: narrow experts with packed scales match the separate byte-scale products" {
+    try rows_test.packedExperts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: a lone drafter's stages on the trunk's narrow launches stay near the separate products" {
+    try rows_test.stageExperts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: one user's first output product from codes in blocks stays near today's at 2 to 8 rows" {
+    try rows_test.fewOutput(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
@@ -1717,6 +2097,26 @@ test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the s
     try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles, true);
 }
 
+test "dsv41_tp drawn: both ranks must support the fused kernels" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    var out: Verdict = .ok;
+    try testing.expect((try agreeOnFloors(.shared, true, false, &out)).fused);
+    dist.all_gather = fakeGatherAt(1, -1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, false, &out)).fused);
+    dist.all_gather = fakeGatherAt(1, 1);
+    try testing.expect(!(try agreeOnFloors(.shared, false, false, &out)).fused);
+}
+
+test "dsv41_tp mix_wait: both ranks must support the fused norm" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    var out: Verdict = .ok;
+    try testing.expect((try agreeOnFloors(.shared, false, true, &out)).mix);
+    dist.all_gather = fakeGatherAt(2, -1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, true, &out)).mix);
+    dist.all_gather = fakeGatherAt(2, 1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, false, &out)).mix);
+}
+
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = undefined };
     const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, to: Floors = .lost, rank: ?usize = null };
@@ -1740,7 +2140,7 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }) |x| {
         dist.all_gather = x.gather;
         var out: Verdict = .ok;
-        const got = try agreeOnFloors(x.mine, &out);
+        const got = try agreeOnFloors(x.mine, false, false, &out);
         try testing.expectEqual(x.to, got.to);
         try testing.expectEqual(x.rank, got.rank);
         try testing.expectEqual(x.to != .lost, out.isOk());
@@ -1748,11 +2148,12 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }
     dist.all_gather = fakeGather(9);
     var out: Verdict = .ok;
-    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, &out));
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, false, false, &out));
 }
 
 test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
-    if (comptime inside.known) try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 /// A gather whose other rank sends this one's row with the kernel words at `ctx`.
@@ -1768,10 +2169,7 @@ fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) V
 }
 
 test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
-    defer early_work.set(false);
-    defer narrow.set(false);
-    defer group_index.set(false);
-    defer gap.set(.{});
+    defer ride_rounds.set(true);
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
     cases[1].other.os = .{ 27, 3 };
@@ -1800,8 +2198,6 @@ test "dsv41_tp start: the server's own steps of one row count as not asked for, 
     try rig.open(fixture.v41DsparkFiles, 0, true);
     defer rig.close();
     defer early_work.unasked = .{};
-    defer early_work.set(false);
-    early_work.set(true);
     early_work.unasked = .{};
     const own = &early_work.unasked;
     for ([_]u32{ 1, 2 }) |slot| _ = try rig.call(.prefill, &.{slot}, &.{0}, &.{ 5, 6, 7 });
@@ -1811,14 +2207,11 @@ test "dsv41_tp start: the server's own steps of one row count as not asked for, 
     try testing.expectEqual(2, own.steps);
     _ = try rig.call(.batched_rows, &.{ 1, 2 }, &.{ 5, 3 }, &.{ 9, 9 });
     try testing.expectEqual(2, own.steps);
-    // Switched off, nothing is missed.
-    early_work.set(false);
     _ = try rig.call(.decode, &.{1}, &.{6}, &.{8});
-    try testing.expectEqual(2, own.steps);
-    early_work.set(true);
+    try testing.expectEqual(3, own.steps);
     try testing.expect(plainRounds(rig.m));
     _ = try rig.call(.decode, &.{1}, &.{7}, &.{8});
-    try testing.expectEqual(2, own.steps);
+    try testing.expectEqual(3, own.steps);
 }
 
 test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {
@@ -1854,13 +2247,17 @@ const Driven = struct {
     /// A text step. Like the plugin's own `forward`, it lets an early layer 0 go.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
         m.letGo();
-        return run(m, slot, ids, pos, want, false, progress, .{});
+        return run(m, slot, ids, pos, want, false, progress, .{}, null);
+    }
+    pub fn hosting(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, company: ?*const ride_rounds.Company) !A {
+        m.letGo();
+        return run(m, slot, ids, pos, .last_row, false, null, .{}, company);
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
     pub fn seen(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, media_rows: A) !A {
         var pics = try m.pictures(ids, media_rows);
         defer pics.deinit(gpa);
-        return run(m, slot, ids, pos, .last_row, false, null, pics);
+        return run(m, slot, ids, pos, .last_row, false, null, pics, null);
     }
 };
 const plugin_file = @This();
@@ -1883,12 +2280,89 @@ test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same roun
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp drafts: a round of one row leaves the state of a plain step" {
+    try pair_test.oneRow(Driven, fixture.v41EngramDsparkFiles);
+}
+
 test "dsv41_tp ablation: both ranks of a pair ablate every path a request's rows take" {
     try pair_test.ablations(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp drawn pair: mixed rounds, changing membership and reuse" {
+    try pair_test.cpuFixture(Driven, .mixed);
+}
+
+test "dsv41_tp drawn solo: settle before drafting ahead, resume after a filter and honor caps and stops" {
+    try pair_test.cpuFixture(Driven, .solo);
+}
+
+test "dsv41_tp drawn chat: registered step_group offers drafts under the shared suppress mask" {
+    try pair_test.cpuFixture(Driven, .chat);
+}
+
+test "dsv41_tp drawn replies: 1,500 rounds through step_group keep the model's own probabilities, the same words on both ranks" {
+    try law_test.replies(Driven, false);
+}
+
+test "dsv41_tp drawn solo GPU: same replies as host settlement across two live ranks" {
+    try law_test.replies(Driven, true);
+}
+
+test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms, then five ordinary writers" {
+    try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp ride merge: the measure lets rounding pass and stops a prompt with another last token" {
+    // Of ten seeds the one with the part that lay furthest off.
+    try pair_test.rideMergeRounded(Driven, fixture.v41EngramDsparkFiles, 2);
+}
+
+test "dsv41_tp last rows: a pair's prompts with them in the pass before leave the states and logits of a pass of their own" {
+    try pair_test.lastRows(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin");
+}
+
+test "dsv41_tp last rows: the same on the release kernels" {
+    try pair_test.lastRows(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin");
+}
+
+test "dsv41_tp last rows: in exact arithmetic they leave what a pass of their own leaves" {
+    try pair_test.lastRowsExact(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", false);
+}
+
+test "dsv41_tp last rows: the same in exact arithmetic on the release's pack" {
+    try pair_test.lastRowsExact(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin", true);
+}
+
+test "dsv41_tp last rows: the measure lets rounding pass and stops a replay that is too short" {
+    try pair_test.lastRowsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", 1);
+}
+
+test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every request where its own pass does" {
+    try pair_test.rideRounds(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin");
+}
+
+test "dsv41_tp ride rounds: the same on the release kernels" {
+    try pair_test.rideRounds(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin");
+}
+
+test "dsv41_tp ride rounds: the measure lets rounding pass" {
+    try pair_test.rideRoundsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", 1);
+}
+
+test "dsv41_tp ride rounds: in exact arithmetic a round inside leaves what the passes apart leave" {
+    try pair_test.rideRoundsExact(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", false);
+}
+
+test "dsv41_tp ride rounds: the same in exact arithmetic on the release's pack" {
+    try pair_test.rideRoundsExact(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin", true);
+}
+
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
     try pair_test.cpuGroups(Driven);
+}
+
+test "dsv41_tp row steps: a model loaded again has no price of a round" {
+    try pair_test.loadsAgain(Driven, fixture.v41DsparkFiles);
 }
 
 test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with Engram" {
@@ -1923,7 +2397,7 @@ test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
     for ([_]usize{ 5, 40 }) |n| {
         // As a restored prompt's tail, which reads no table here.
         st.n = 1;
-        try dsv41.armPrompt(&mdl, &st, ids[0..n], false);
+        try dsv41.armPrompt(&mdl, &st, ids[0..n], n - 1, false);
         try testing.expectEqual(n > dsv41.region_rows, st.armed != null);
         st.n += n;
         try testing.expect(dsv41.canBegin(&mdl, &st));
@@ -1962,7 +2436,8 @@ test "dsv41_tp sampled: a pair's steps with the host's sampler say and leave wha
 }
 
 test "dsv41_tp sampled: the same on the release kernels and a head that shares its floors, for a lone row" {
-    if (comptime inside.known) try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp sampled: the same on a link that runs with the GPU and a host held until the begun layers have run, for a lone row" {
@@ -1991,30 +2466,30 @@ test "dsv41_tp group index: many users' index work by kind leaves the words and 
     try group_test.words(Driven, fixture.v41ReleasePickFiles);
 }
 
+test "dsv41_tp round forms: whole rounds with the forms that keep the words leave the logits and states of rounds without them" {
+    try group_test.forms(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp round order: a pair's rounds with their launches side by side, and with the heads in front of the wait, leave the same logits and states" {
+    try group_test.order(Driven, fixture.v41ReleasePickFiles);
+}
+
 test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
     try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
 }
 
-test "dsv41_tp together: the server sends groups only with both settings on" {
-    if (!early_work.groups) return error.SkipZigTest;
-    defer early_work.set(false);
-    defer early_work.setTogether(false);
-    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |both| {
-        early_work.set(on);
-        early_work.setTogether(both);
-        try testing.expectEqual(if (on and both) @as(u32, 4) else 0, drafter_table.plain_group.?(undefined));
-    };
+test "dsv41_tp tables: a group's rounds raise the limit of a command buffer and put it back" {
+    try together_test.bufferLimit(Driven, fixture.v41ReleasePickFiles);
 }
 
-test "dsv41_tp start: the server gets sampled steps served only beside the early start" {
+test "dsv41_tp together: group support advertises the four-user limit" {
+    if (!early_work.groups) return error.SkipZigTest;
+    try testing.expectEqual(@as(u32, 4), drafter_table.plain_group.?(undefined));
+}
+
+test "dsv41_tp start: plain sampling is advertised when the server supports it" {
     if (!early_work.samples) return error.SkipZigTest;
-    defer early_work.set(false);
-    defer early_work.setSampled(false);
-    for ([_]bool{ false, true }) |draws| for ([_]bool{ false, true }) |early| {
-        early_work.setSampled(draws);
-        early_work.set(early);
-        try testing.expectEqual(draws and early, drafter_table.plain_sampled.?(undefined));
-    };
+    try testing.expect(drafter_table.plain_sampled.?(undefined));
 }
 
 // The release packs' drafter reads layer 3, so no more than 3 are begun.
@@ -2038,6 +2513,10 @@ test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company
 
 test "dsv41_tp batch: the same on the fused decode kernels, in the release's weight formats" {
     try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
+}
+
+test "dsv41_tp prompt end: a piece of few rows on a step's launches of the experts, any other on the prompt's" {
+    try batch_test.promptEnd(Driven, fixture.v41ReleaseFiles);
 }
 
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
@@ -2192,26 +2671,56 @@ test "dsv41_tp: a first chunk runs whole where both ranks would" {
 test {
     _ = config;
     _ = batch;
+    _ = dspark;
     _ = ablation;
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
+    _ = @import("src/deepseek_v41/decode/head16.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = @import("src/deepseek_v41/trunk.zig");
+    _ = row_steps;
+    _ = round_forms;
+    _ = @import("src/deepseek_v41/group_index.zig");
     _ = early_work;
-    _ = narrow;
+    _ = @import("src/deepseek_v41/narrow.zig");
     _ = gap;
     _ = late_rows;
     _ = @import("src/deepseek_v41/host_watch.zig");
     _ = sampled;
+    _ = @import("src/deepseek_v41/draw_fused.zig");
+    _ = @import("src/deepseek_v41/drawn_test.zig");
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = table_back;
     _ = inside;
     _ = inside_test;
+    _ = @import("src/deepseek_v41/late_array.zig");
+    _ = @import("src/deepseek_v41/decode/attn.zig");
+    _ = @import("src/deepseek_v41/decode/in_proj.zig");
+    _ = @import("src/deepseek_v41/decode/moe_fp4.zig");
+    _ = @import("src/deepseek_v41/decode/wo_a.zig");
+    _ = @import("src/deepseek_v41/decode/wq_b.zig");
+    _ = @import("src/deepseek_v41/prompt/idx_group.zig");
+    _ = @import("src/deepseek_v41/prompt/idx_int8.zig");
+    _ = @import("src/deepseek_v41/prompt/attn_core.zig");
+    _ = @import("src/deepseek_v41/prompt/comp_split.zig");
+    _ = @import("src/deepseek_v41/prompt/engram_direct.zig");
+    _ = @import("src/deepseek_v41/prompt/hc_mix_g.zig");
+    _ = @import("src/deepseek_v41/prompt/woa_piece.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
+    _ = @import("src/deepseek_v41/prompt/few_rows.zig");
+    _ = @import("src/deepseek_v41/prompt/held_rows.zig");
+    _ = @import("src/deepseek_v41/prompt/one_buffer.zig");
+    _ = last_rows;
+    _ = prompt_forms;
+    _ = @import("src/deepseek_v41/prompt/whole_tail.zig");
+    _ = @import("src/gather_qmm_nax.zig");
+    _ = tables;
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
@@ -2249,6 +2758,13 @@ test "dsv41_tp lone row: the router gives the words of the router that more rows
     try lone_test.router(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp mix_wait: both sums, streams, norms and splits have the same words at every wide group width" {
+    var b: lone_test.Bench(Driven) = undefined;
+    try b.open(fixture.v41ReleaseFiles);
+    defer b.close();
+    try batch.checkMixWait(&b);
+}
+
 test "dsv41_tp lone row: the first launch without its mixes and the mixes beside give the words of the launch that more rows take" {
     try lone_test.mixes(Driven, fixture.v41ReleaseFiles);
 }
@@ -2262,7 +2778,17 @@ test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
 }
 
 test "dsv41_tp lone row, head: the token's score and column without the head's whole product are those with it, also of equal, blocked, hidden and infinite ones" {
-    try head4_test.short(Driven, fixture.v41ReleaseFiles);
+    try head4_test.short(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.short(Driven, fixture.v41ReleaseFiles, true);
+}
+
+test "dsv41_tp head: a load scores from the pack's own rows, and with DSV41TP_HEAD_8BIT from the 8-bit codes of the same rows" {
+    try pair_test.headOfPack(Driven, fixture.v41ReleaseHeadFiles);
+}
+
+test "dsv41_tp head: the pack's own weights in f32 at every width lie nearer to sums in f64 than MLX's product" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    try head16.exact(testing.allocator);
 }
 
 test "dsv41_tp lone row, head: a text of the pick that the load cannot compile leaves the next slower way, with the same token" {
@@ -2270,31 +2796,40 @@ test "dsv41_tp lone row, head: a text of the pick that the load cannot compile l
 }
 
 test "dsv41_tp lone row, head: planted faults in its launches show" {
-    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles);
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a pair whose halves share their floors gives the whole head's token whenever the other's floor comes, and scores fewer columns" {
-    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try head4_test.shared(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shared(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a floor of the last step, one too high, one of a rank without a leader and another column's bound show" {
-    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a pair's steps share their floors once each, also with layers thrown away and when run again, and rounds and other users do not" {
-    if (comptime inside.known) try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
-    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles);
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, inside: wo_b in groups of 32 outputs gives the words of the kit's groups of four" {
-    if (comptime inside.known) try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row, inside: a ring by too few of a launch's groups shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
 }
 
 test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the launch that more rows take" {
@@ -2342,31 +2877,38 @@ test "dsv41_tp lone row: the Engram halves on a CPU pair give the whole product 
 }
 
 test "dsv41_tp lone row, inside: the ringing and waiting kernels give the plain ones' words across the CPU" {
-    if (comptime inside.known) try inside_test.chains(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.chains(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row, inside: a value rung before it is written shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
 }
 
 test "dsv41_tp lone row, inside: values that go out through the caches show" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
 }
 
 test "dsv41_tp lone row, inside: a sum read through the caches changes words, or the log says that this chip does not show it" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
 }
 
 test "dsv41_tp lone row, inside: a sum read before the wait shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
 }
 
 test "dsv41_tp lone row, inside: steps begun ahead, thrown away and behind refused drafts keep tokens and state, and every sum crosses so" {
-    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp lone row, inside: a pair whose sums cross the CPU ends on the logits of MLX's launches" {
-    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {
@@ -2412,6 +2954,9 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         const st = m.at(1, 0).?;
         for (tokens[0..n]) |id| try prefixTestStep(&m, st, id);
         st.calib.observe(0.9, false);
+        st.draw_calib.observe(0.6, true);
+        st.draw_seed = 123;
+        const draw_calib = st.draw_calib;
         st.copies.observe(17, 7, 4);
         const calib = st.calib;
         const copies = st.copies;
@@ -2425,7 +2970,10 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         defer h.free(&m, snap);
         const bill = h.bytes(&m, snap);
         try testing.expect(bill > @sizeOf(dsv41.State));
-        try testing.expectEqual(held - bill, stateBytes(&m));
+        // The live request answers for the rows both hold.
+        const own = prefix_cache.Hooks(Model).heldBytes(&m, snap);
+        try testing.expectEqual(dsv41.shares_rows, own < bill);
+        try testing.expectEqual(held - own, stateBytes(&m));
         var again: abi.Handle = snap;
         try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
         releaseSlot(&m, 1);
@@ -2443,13 +2991,17 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         try testing.expect(sliced == null);
         try testing.expect(h.slice(&m, snap, n, &sliced).isOk());
         defer h.free(&m, sliced);
-        try testing.expectEqual(bill, h.bytes(&m, sliced));
+        // Alone, a state's rows move into a buffer no longer than they need.
+        try testing.expect(h.bytes(&m, snap) <= bill);
+        try testing.expectEqual(h.bytes(&m, snap), h.bytes(&m, sliced));
         // Four concurrent consumers can advance and release in any order.
         for ([_]abi.Handle{ snap, sliced, snap, snap }, 2..) |source, k|
             try testing.expect(h.restore_at(&m, @intCast(k), source, n).isOk());
         for ([_]u32{ 4, 2, 5, 3 }) |slot| {
             const restored = m.at(slot, n).?;
             try testing.expectEqualDeep(calib, restored.calib);
+            try testing.expectEqualDeep(draw_calib, restored.draw_calib);
+            try testing.expectEqual(null, restored.draw_seed);
             try testing.expectEqualDeep(copies, restored.copies);
             try testing.expectEqual(expected, try draft_test.digest(&mdl, restored));
             try testing.expect(h.begin_prompt(&m, slot, .of(prompt), .{}, n, false).isOk());
@@ -2458,6 +3010,278 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
             releaseSlot(&m, slot);
         }
     }
+}
+
+/// Requests that go on from each other's kept states, and what MLX holds for them.
+const Chat = struct {
+    m: *Model,
+    base: usize,
+    /// Every row of the test's longest text once, in all layers that keep them.
+    row: u64 = 0,
+    kept: [4]abi.Handle = @splat(null),
+    const h = table.cache.aux.?;
+
+    /// Runs `text` but its last token on `slot`, from `kept[from]`, and keeps the state at `to`. Without `to` the server
+    /// asks for none, as for a question beside the chat.
+    fn turn(c: *Chat, slot: u32, from: ?usize, text: []const u32, to: ?usize) !*dsv41.State {
+        var info: abi.AuxSnapshotInfo = .{ .n = 0 };
+        if (from) |k| {
+            try testing.expect(h.describe(c.m, c.kept[k], &info).isOk() and h.restore_at(c.m, slot, c.kept[k], info.n).isOk());
+        }
+        try testing.expect(h.begin_prompt(c.m, slot, .of(text), .{}, info.n, to != null).isOk());
+        const st = c.m.at(slot, @intCast(info.n)).?;
+        for (text[st.n .. text.len - 1], 0..) |id, i| {
+            try prefixTestStep(c.m, st, id);
+            if (i % 40 == 39) _ = try draft_test.digest(c.m.mdl, st);
+        }
+        try st.prefix.finish(c.m, c.m.s, st);
+        var kept: abi.Handle = null;
+        try testing.expect(h.snapshot(c.m, slot, &kept).isOk());
+        try testing.expectEqual(to != null, kept != null);
+        if (to) |k| c.kept[k] = kept;
+        _ = try draft_test.digest(c.m.mdl, st);
+        return st;
+    }
+
+    fn active() usize {
+        var n: usize = 0;
+        _ = mlx.mlx_get_active_memory(&n);
+        return n;
+    }
+
+    /// What the states are billed: the live ones, and the kept ones as the server asks for them.
+    fn billed(c: *const Chat) u64 {
+        var sum = stateBytes(c.m);
+        for (c.kept) |k| sum += prefix_cache.Hooks(Model).heldBytes(c.m, k);
+        return sum;
+    }
+
+    /// The rows are what MLX holds, `rows` of them; the windows and open groups of every state are small beside them.
+    fn expectRows(c: *const Chat, rows: usize) !void {
+        if (!dsv41.shares_rows) return;
+        // Metal rounds each buffer up to a page of 16 KB, which nobody is billed for. One copy of the rows is seven times this.
+        const pages: usize = if (mlx.metalKernelsAvailable()) 4 * 16384 else 0;
+        for (0..200) |_| {
+            _ = mlx.mlx_synchronize(c.m.s);
+            if (active() - c.base <= c.billed() + pages) break;
+            kit.util.crt.sleepMs(1);
+        }
+        errdefer std.debug.print("chat: {d} rows, {d} bytes held, {d} billed\n", .{ rows, active() - c.base, c.billed() });
+        try testing.expect(active() - c.base <= c.billed() + pages);
+        try testing.expect(active() - c.base >= rows * c.row);
+        // The buffers grow by a quarter.
+        try testing.expect(c.billed() <= rows * c.row * 5 / 4 + 600_000);
+    }
+};
+
+test "dsv41_tp prefix: a chat's states hold its rows once, a question beside it leaves no copy, and the last one gives them back" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    // A buffer from MLX's cache can be a little larger than asked for.
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var chat: Chat = .{ .m = &m, .base = Chat.active() };
+    for (0..m.cfg.num_hidden_layers) |li| {
+        if (mdl.isKvSource(li)) chat.row += 2 * m.cfg.head_dim / m.cfg.dsv4_compress_ratios[li];
+        if (mdl.isOwner(li)) chat.row += 2 * m.cfg.dsv4_index_head_dim / m.cfg.dsv4_compress_ratios[li];
+    }
+    const h = Chat.h;
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+
+    // A prompt, its answer, and the next turn behind the answer, whose request is still alive.
+    _ = try chat.turn(1, null, text[0..1601], 0);
+    const answered = try chat.turn(1, 0, text[0..1801], 1);
+    const answer = try draft_test.digest(&mdl, answered);
+    releaseSlot(&m, 1);
+    const going = try chat.turn(2, 1, &text, 2);
+    try chat.expectRows(2000);
+    const whole = try draft_test.digest(&mdl, going);
+
+    // Beside the prompt, a request of 60 tokens more: it reads from the same start, and nothing of it stays.
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    const beside = try chat.turn(3, 0, other[0..1661], null);
+    try chat.expectRows(2000 + 1660);
+    try testing.expect(try draft_test.digest(&mdl, beside) != answer);
+    releaseSlot(&m, 3);
+    try chat.expectRows(2000);
+    // Another chat from the same start is kept.
+    const fork = try chat.turn(3, 0, other[0..1801], 3);
+    try chat.expectRows(2000 + 1800);
+    const forked = try draft_test.digest(&mdl, fork);
+    releaseSlot(&m, 3);
+
+    // Every state still gives what it was, after all that was written in the rows it shares.
+    for ([_]struct { usize, usize, u64 }{ .{ 1, 1800, answer }, .{ 2, 2000, whole }, .{ 3, 1800, forked } }) |x| {
+        try testing.expect(h.restore_at(&m, 4, chat.kept[x[0]], x[1]).isOk());
+        try testing.expectEqual(x[2], try draft_test.digest(&mdl, m.at(4, x[1]).?));
+        releaseSlot(&m, 4);
+    }
+    releaseSlot(&m, 2);
+    // The rows go with the last holder, and a short state left alone does not keep a long buffer.
+    for ([_]struct { usize, usize }{ .{ 2, 1800 + 1800 }, .{ 3, 1800 }, .{ 1, 1600 } }) |x| {
+        h.free(&m, chat.kept[x[0]]);
+        chat.kept[x[0]] = null;
+        try testing.expectEqual(0, stateBytes(&m));
+        try chat.expectRows(x[1]);
+    }
+    h.free(&m, chat.kept[0]);
+    chat.kept[0] = null;
+    try testing.expectEqual(0, chat.billed());
+    try testing.expectEqual(chat.base, Chat.active());
+}
+
+test "rows-once review: a question asked while its chat rests leaves no more behind than one asked during a turn, its answer saved or not" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    var held: [3]usize = undefined;
+    for (&held, [_]bool{ false, true, true }, [_]bool{ true, true, false }) |*to, rests, answered| {
+        var chat: Chat = .{ .m = &m, .base = Chat.active() };
+        defer for (chat.kept) |k| Chat.h.free(&m, k);
+        _ = try chat.turn(1, null, text[0..1601], 0);
+        if (answered) _ = try chat.turn(1, 0, text[0..1801], 1);
+        releaseSlot(&m, 1);
+        const from: usize = @intFromBool(answered);
+        // The chat's next turn runs while the question is asked, or comes behind it: the agent waited for its tool.
+        if (!rests) _ = try chat.turn(2, from, &text, 2);
+        _ = try chat.turn(3, 0, other[0..1661], null);
+        releaseSlot(&m, 3);
+        if (rests) _ = try chat.turn(2, from, &text, 2);
+        releaseSlot(&m, 2);
+        for (0..20) |_| {
+            _ = mlx.mlx_synchronize(m.s);
+            kit.util.crt.sleepMs(1);
+        }
+        to.* = Chat.active() - chat.base;
+        std.debug.print("rests {}, answer saved {}: {d} bytes held, {d} billed\n", .{ rests, answered, to.*, chat.billed() });
+    }
+    try testing.expect(held[1] <= held[0] + held[0] / 10);
+    try testing.expect(held[2] <= held[0] + held[0] / 10);
+}
+
+test "rows-once review: a chat's short turn is kept, also behind a question asked while the chat rested" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var chat: Chat = .{ .m = &m, .base = Chat.active() };
+    for (0..m.cfg.num_hidden_layers) |li| {
+        if (mdl.isKvSource(li)) chat.row += 2 * m.cfg.head_dim / m.cfg.dsv4_compress_ratios[li];
+        if (mdl.isOwner(li)) chat.row += 2 * m.cfg.dsv4_index_head_dim / m.cfg.dsv4_compress_ratios[li];
+    }
+    defer for (chat.kept) |k| Chat.h.free(&m, k);
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    _ = try chat.turn(1, null, text[0..1601], 0);
+    releaseSlot(&m, 1);
+    _ = try chat.turn(3, 0, other[0..1661], null);
+    releaseSlot(&m, 3);
+    // A tool's short answer: the chat's own next prompt.
+    _ = try chat.turn(2, 0, text[0..1661], 2);
+    releaseSlot(&m, 2);
+    try testing.expect(chat.kept[2] != null);
+    try chat.expectRows(1660);
+}
+
+test "rv dsv41_tp prefix: a saved prompt keeps its rows whatever other requests of the chat do" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    const h = Chat.h;
+    var chat: Chat = .{ .m = &m, .base = 0 };
+    defer h.free(&m, chat.kept[0]);
+    var texts: [3][1801]u32 = undefined;
+    for (&texts, 0..) |*text, k| for (text, 0..) |*v, i| {
+        v.* = @intCast(if (i < 1600) (i * 13 + 5) % 97 else 7 + k);
+    };
+    const prompt = try draft_test.digest(&mdl, try chat.turn(1, null, texts[0][0..1601], 0));
+    // The first request still answers when a second one goes on from the prompt and is saved.
+    _ = try chat.turn(1, 0, &texts[0], null);
+    _ = try chat.turn(2, 0, &texts[1], 1);
+    releaseSlot(&m, 2);
+    // No request goes on from the middle of that state.
+    var part: abi.Handle = null;
+    try testing.expect(!h.slice(&m, chat.kept[1], 800, &part).isOk() and part == null);
+    // A third one from the prompt; the saved state is evicted, and the first request ends.
+    _ = try chat.turn(3, 0, &texts[2], null);
+    h.free(&m, chat.kept[1]);
+    releaseSlot(&m, 1);
+    try testing.expect(h.restore_at(&m, 4, chat.kept[0], 1600).isOk());
+    try testing.expectEqual(prompt, try draft_test.digest(&mdl, m.at(4, 1600).?));
+    releaseSlot(&m, 4);
+    releaseSlot(&m, 3);
+}
+
+test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows, and is as it was where it has its own" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var chat: Chat = .{ .m = &m, .base = 0 };
+    var text: [80]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast(i);
+    const was = try draft_test.digest(&mdl, try chat.turn(1, null, &text, 0));
+    var other = text;
+    other[0] = 9;
+    _ = try chat.turn(2, null, &other, 1);
+    defer for (chat.kept) |k| Chat.h.free(&m, k);
+    m.fail(1);
+    try testing.expectEqual(1, m.slots.count());
+    releaseSlot(&m, 2);
+    try testing.expectEqual(!dsv41.shares_rows, Chat.h.restore_at(&m, 3, chat.kept[0], 79).isOk());
+    if (!dsv41.shares_rows) {
+        try testing.expectEqual(was, try draft_test.digest(&mdl, m.at(3, 79).?));
+        releaseSlot(&m, 3);
+    }
+    try testing.expect(Chat.h.restore_at(&m, 3, chat.kept[1], 79).isOk());
+    releaseSlot(&m, 3);
 }
 
 test "dsv41_tp prefix: validate before replacing a live slot, advance a matching boundary and clear cold retries" {
@@ -2519,4 +3343,89 @@ test "dsv41_tp images: the same with Engram tables, resumed from a prefix and af
 
 test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended boundaries" {
     try pair_test.prefixes(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp prefix: in exact arithmetic a restored prompt leaves what a cold one leaves whose last rows ride" {
+    try pair_test.prefixesExact(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "prompt exchange: NAX release pair logits and state" {
+    try pair_test.promptExchange(Driven, fixture.v41ReleaseFiles);
+}
+
+test "prompt exchange: logits and state of a short pass the Macs share, in five random texts, and two planted faults" {
+    try pair_test.sharedRows(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp last rows: the state cut out behind them is the one kept before them, and both go on alike" {
+    const h = table.cache.aux.?;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var tokens: [320]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    const slack = dsv41.RING_SLACK;
+    for ([_]usize{ 1, 61, 62, 287 }) |at| for ([_]usize{ 1, 4, slack, slack + 1 }) |behind| {
+        const text = tokens[0 .. at + behind];
+        var kept: [2]abi.Handle = @splat(null);
+        defer for (kept) |k| h.free(&m, k);
+        var ends: [2]u64 = undefined;
+        for (&kept, &ends, 0..) |*k, *end, rides| {
+            const slot: u32 = @intCast(1 + rides);
+            try testing.expect(prefix_cache.Hooks(Model).beginPromptAt(&m, slot, .of(text), .{}, 0, at).isOk());
+            const st = m.at(slot, 0).?;
+            if (rides == 1) try st.cutAt(&mdl, at);
+            for (text, 0..) |id, i| {
+                if (rides == 0 and i == at) try st.prefix.finish(&m, m.s, st);
+                if (st.cut) |*c| for (0..mdl.n_layers) |li| {
+                    const comp = st.layers[li].comp orelse continue;
+                    var sc = dsv41.Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    // What `draft_test.step` pools.
+                    const value = try sc.f(@floatFromInt(@as(usize, id) * 64 + li));
+                    try c.mark(&sc, li, m.cfg.dsv4_compress_ratios[li], try sc.broadcast(value, &.{ 1, @intCast(2 * comp.width) }), i);
+                };
+                try prefixTestStep(&m, st, id);
+            }
+            if (rides == 1) try st.prefix.finish(&m, m.s, st);
+            st.dropCut();
+            try testing.expect(h.snapshot(&m, slot, k).isOk() and k.* != null);
+            var info: abi.AuxSnapshotInfo = .{};
+            try testing.expect(h.describe(&m, k.*, &info).isOk());
+            try testing.expectEqualSlices(u32, text[0..at], info.ids.slice());
+            end.* = try draft_test.digest(&mdl, st);
+        }
+        try testing.expectEqual(ends[0], ends[1]);
+        // The requests above still hold the rows, then nobody else does.
+        for ([_]bool{ true, false }) |shared| {
+            if (!shared) for ([_]u32{ 1, 2 }) |slot| releaseSlot(&m, slot);
+            var found: [2][2]u64 = undefined;
+            for (kept, &found, 5..) |k, *f, slot| {
+                try testing.expect(h.restore_at(&m, @intCast(slot), k, at).isOk());
+                const st = m.at(@intCast(slot), at).?;
+                f[0] = try draft_test.digest(&mdl, st);
+                for (0..9) |i| try prefixTestStep(&m, st, @intCast(70 + i));
+                f[1] = try draft_test.digest(&mdl, st);
+                releaseSlot(&m, @intCast(slot));
+            }
+            // One row more than the rings' slack writes over the window's first.
+            const whole = behind <= slack or at + behind <= m.cfg.sliding_window + slack;
+            try testing.expectEqual(whole, found[0][0] == found[1][0]);
+            try testing.expect(!whole or found[0][1] == found[1][1]);
+        }
+    };
+}
+
+test "dsv41_tp writers between passes: both ranks keep every logit and each slot's state" {
+    try pair_test.passWriters(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp admission between passes: nested prompts and writers keep their logits, states and saved prefixes" {
+    try pair_test.passGuests(Driven, fixture.v41EngramDsparkFiles);
 }

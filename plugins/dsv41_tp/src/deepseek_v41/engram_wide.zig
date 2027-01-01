@@ -52,6 +52,7 @@ test "engram wide: the twin keeps plain weights and up to 32 rows" {
 test "engram wide: matches the twin to rounding" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     try check(testing.allocator, 1280, 1024);
+    if (@import("mlx_serve").mlx_device.naxAvailable()) try check(testing.allocator, 1280, 6144);
 }
 
 fn check(gpa: std.mem.Allocator, n: c_int, k: c_int) !void {

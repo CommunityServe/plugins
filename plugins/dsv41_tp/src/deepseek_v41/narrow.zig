@@ -1,5 +1,5 @@
-//! The launches of few rows: 2 to 6 of one user's draft round, and the plain step of 2 to 4 users. Each form serves the row counts it was faster at.
-//! Draft rounds of several users keep the launches they had: they have more rows, and from 7 on the forms lose.
+//! The launches of few rows: 2 to 6 of one user's draft round, and the plain step of 2 to 4 users. Each form serves the row counts it was faster at. Draft rounds of several users keep the launches they had: they have more rows,
+//! and from 7 on the forms lose.
 
 const std = @import("std");
 
@@ -17,24 +17,17 @@ const query_most = 3;
 /// step's. 2 and 4 users were faster by 8 %. At 8 the projections, two launches there, lost 0.4 ms a step and the other two showed no sure gain.
 const users_most = 4;
 
-var setting = false;
+/// Row tests also run the generic products used at other widths.
+const Reference = if (@import("builtin").is_test) struct {
+    pub var generic = false;
+} else void;
 
-/// The load calls it before the texts are made.
-pub fn begin() void {
-    setting = true;
-}
-
-pub fn on() bool {
-    return setting;
-}
-
-/// For tests.
 pub fn set(to: bool) void {
-    setting = to;
+    Reference.generic = !to;
 }
 
 fn serves(top: usize, rows: usize) bool {
-    return setting and rows >= least and rows <= top;
+    return (!@import("builtin").is_test or !Reference.generic) and rows >= least and rows <= top;
 }
 
 /// Several users' step with a row each: a plain one.
@@ -54,9 +47,9 @@ pub fn output(rows: usize, slots: usize) bool {
     return if (slots == 1) serves(output_most, rows) else users(rows, slots);
 }
 
-test "dsv41_tp rows: each form serves its own counts, and none with the setting off" {
+test "dsv41_tp rows: each form serves its own counts, and the generic reference takes every width" {
     const t = std.testing;
-    defer set(false);
+    defer set(true);
     for ([_]bool{ false, true }) |x| {
         set(x);
         for (0..most + 3) |n| {

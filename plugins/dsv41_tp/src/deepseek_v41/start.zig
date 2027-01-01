@@ -1,11 +1,11 @@
-//! Work submitted before the host has read what a step picked. Both ranks do it or neither.
+//! Work submitted before the host has read what a step picked.
 //! A lone greedy request's plain step is then a round without drafts: one wait, and the first layers of the next step behind the head.
 //! It answers as without them.
 //!
 //! The order of the link calls, alike on both ranks. `E`: a table's rows (gather), `S`: a layer's two sums, `H`: the head (gather).
-//!   off:  E1 S0 S1 .. H | wait, wait | E1 S0 ..
-//!   on:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
-//!   on, sampled:   EN SN .. R I S0' E1' S1' .. | wait | SN ..   (R: the whole row, I: rank 0's token)
+//!   without the hook:  E1 S0 S1 .. H | wait, wait | E1 S0 ..
+//!   greedy:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
+//!   sampled:   EN SN .. R I S0' E1' S1' .. | wait | SN ..   (R: the whole row, I: rank 0's token)
 //! Early work is asked for by what both ranks hold alike (the plan, the gathered picks), and it is submitted whether or not
 //! the next call takes it, so an end, a cancellation or a second request leaves no collective half met.
 
@@ -40,42 +40,38 @@ pub fn samplerOf(f: *const kit.abi.plugin.Forward) ?*const Sampler {
     return if (comptime samples) f.samplerOf() else null;
 }
 
-var setting = false;
-var draws = false;
-var joint = false;
-
-/// The load calls it before the ranks compare.
-pub fn begin() void {
-    unasked = .{};
-    setting = hooked;
-    draws = samples;
-    joint = groups;
-}
-
-/// Whether several requests' plain steps are one round: the picks in the step, one wait, and the first layers of the next step behind the head.
-/// Never on a server that does not send them so.
-pub fn together() bool {
-    return groups and setting and joint;
-}
-
-/// For tests.
-pub fn setTogether(to: bool) void {
-    joint = to;
-}
-
-/// Whether sampled requests take the same plain steps. Rank 0's word alone counts, for the other
-/// rank runs what it is sent.
-pub fn sampled() bool {
-    return draws and setting;
-}
-
-/// For tests.
-pub fn setSampled(to: bool) void {
-    draws = to;
-}
+// Only the fixture can model a host that lacks the plain-step callbacks.
+const testing_host = if (@import("builtin").is_test) struct {
+    var plain = true;
+    var grouped = true;
+} else void;
 
 pub fn on() bool {
-    return setting;
+    return hooked and (!@import("builtin").is_test or testing_host.plain);
+}
+
+pub fn together() bool {
+    return groups and on() and (!@import("builtin").is_test or testing_host.grouped);
+}
+
+/// What this library goes without, as the server it is built for does not have it, for one line of the log. Empty: nothing.
+pub const without: []const u8 = blk: {
+    const abi = kit.abi.plugin;
+    var s: []const u8 = "";
+    if (!hooked) s = s ++ ", plain_rounds (no plain step begins early)" else if (!groups) s = s ++ ", plain_group (plain steps of several requests do not begin early)";
+    if (!@hasField(abi.ModelTable, "forward_company")) s = s ++ ", forward_company (nobody writes while a prompt is read)";
+    if (!@hasField(abi.AuxHooks, "begin_prompt_at")) s = s ++ ", begin_prompt_at (a prompt is kept up to its last token only)";
+    if (!@hasDecl(kit, "shared_rows")) s = s ++ ", shared_rows (every kept prompt has a copy of its rows)" else if (!@hasField(abi.AuxHooks, "held_bytes")) s = s ++ ", held_bytes (rows that kept prompts share are billed to each)";
+    if (!inside.known) s = s ++ ", fence_inside (MLX waits for the link between two launches)";
+    break :blk if (s.len > 0) s[2..] else s;
+};
+
+pub fn set(to: bool) void {
+    testing_host.plain = to;
+}
+
+pub fn setTogether(to: bool) void {
+    testing_host.grouped = to;
 }
 
 /// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
@@ -118,21 +114,16 @@ pub const Tally = struct {
     again: u32 = 0,
     crossed: inside.Count = .{},
 
-    /// The request's lines at its end, where plain steps begin early.
+    /// The request's lines at its end.
     pub fn end(t: *const Tally, slot: u32) void {
         const s = t.step;
         const g = t.group;
-        if (setting and g.ran > 0) kit.log.info("[start] slot={d} beside others: steps={d} begun={d} taken={d} thrown={d} again={d}\n", .{ slot, g.ran, g.begun, g.taken, g.begun - g.taken, t.again });
-        if (!setting or s.ran == 0) return;
+        if (g.ran > 0) kit.log.info("[start] slot={d} beside others: steps={d} begun={d} taken={d} thrown={d} again={d}\n", .{ slot, g.ran, g.begun, g.taken, g.begun - g.taken, t.again });
+        if (s.ran == 0) return;
         kit.log.debug("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} layers={d} again={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, t.layers, t.again });
         t.crossed.end(s.ran);
     }
 };
-
-/// For tests.
-pub fn set(to: bool) void {
-    setting = to;
-}
 
 test "dsv41_tp start: a server that never asks for plain steps is told once, one that asked and the other rank never" {
     const t = std.testing;
@@ -171,4 +162,10 @@ test "dsv41_tp start: only a step of one request and one row counts, not a promp
     whole.mode = .prefill;
     _ = u.step(&whole, 0);
     try t.expectEqual(0, u.steps);
+}
+
+test "dsv41_tp start: the load names each hook that its server lacks, and nothing where all are there" {
+    const t = std.testing;
+    try t.expectEqual(hooked and groups and inside.known, std.mem.indexOf(u8, without, "plain_") == null and std.mem.indexOf(u8, without, "fence_inside") == null);
+    if (@hasField(kit.abi.plugin.ModelTable, "forward_company") and hooked and groups and inside.known) try t.expectEqual(0, without.len);
 }

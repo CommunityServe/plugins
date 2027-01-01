@@ -126,3 +126,35 @@ pub const Block = struct {
         return true;
     }
 };
+
+test "dsv41_tp engram blocks: a row read through whole blocks is the file's, and one that cannot be read whole fails" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var td = t.tmpDir(.{});
+    defer td.cleanup();
+    // Two blocks and a piece of a third: the last rows' block is not whole.
+    var bytes: [2 * 4096 + 700]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @truncate(i * 7 + i / 256);
+    try td.dir.writeFile(t.io, .{ .sub_path = "rows", .data = &bytes });
+    const file = try td.dir.openFile(t.io, "rows", .{});
+    defer file.close(t.io);
+    const fd = file.handle;
+    // As `register` leaves a table's file on a Mac, and one that every read fails on.
+    for ([_]c_int{ fd, -1 }) |f| {
+        ps().files[ps().n_files] = .{ .fd = f, .block = 4096 };
+        ps().n_files += 1;
+    }
+    defer for ([_]c_int{ fd, -1 }) |f| unregister(f);
+    var kept: Block = .{};
+    var row: [264]u8 = undefined;
+    for ([_]usize{ 0, 100, 3832, 3900, 4096, 8000, bytes.len - row.len }) |at| for (0..2) |by| {
+        @memset(&row, 0);
+        try t.expect(if (by == 0) readRow(fd, &row, at) else kept.read(fd, &row, at));
+        try t.expectEqualSlices(u8, bytes[at..][0..row.len], &row);
+    };
+    for ([_]usize{ bytes.len - row.len + 1, bytes.len, 3 * 4096 }) |at| {
+        try t.expect(!readRow(fd, &row, at));
+        try t.expect(!kept.read(fd, &row, at));
+    }
+    try t.expect(!readRow(-1, &row, 0) and !kept.read(-1, &row, 0));
+}

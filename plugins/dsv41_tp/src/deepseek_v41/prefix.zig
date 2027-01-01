@@ -17,7 +17,7 @@ fn identity(ids: []const u32) u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
 }
 
-/// Every ring write and append replaces its MLX handle. Borrow the underlying buffers
+/// Every ring write replaces its MLX handle. Borrow the underlying buffers
 /// through new handles and own the metadata that changes on append or rollback.
 fn retain(sc: *dsv41.Scope, x: A) !A {
     if (x.ctx == null) return x;
@@ -25,10 +25,10 @@ fn retain(sc: *dsv41.Scope, x: A) !A {
     return sc.res(mlx.mlx_array_set(&out, x), &out);
 }
 
-fn rows(sc: *dsv41.Scope, src: ?dsv41.Rows) !?dsv41.Rows {
-    var dst = src orelse return null;
-    dst.buf = try retain(sc, dst.buf);
-    return dst;
+fn rows(src: ?dsv41.Rows, end: ?usize, use: dsv41.Rows.Use) !?dsv41.Rows {
+    var r = src orelse return null;
+    if (end) |n| r.used = n;
+    return try r.hold(use);
 }
 
 /// A pending row can be a view into a whole prompt projection. A gather gives it its
@@ -42,27 +42,31 @@ fn pending(sc: *dsv41.Scope, x: A, compact: bool, gathered: *std.ArrayList(A)) !
     return out;
 }
 
-fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, compact: bool) !dsv41.State {
+fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, compact: bool, use: dsv41.Rows.Use) !dsv41.State {
     if (st.n == 0 or st.decoder_stale or st.verify != null or st.late.items.len != 0) return error.UncommittedPrefix;
     if (st.hist.items.len != 0 and st.hist.items.len != st.n) return error.PrefixHistoryMismatch;
+    const n = kept(st);
     const layers = try a.alloc(dsv41.LState, st.layers.len);
     errdefer a.free(layers);
     const ds = try a.alloc(dsv41.Ring, st.ds.len);
     errdefer a.free(ds);
-    const hist = try a.dupe(u32, st.hist.items);
+    const hist = try a.dupe(u32, st.hist.items[0..@min(st.hist.items.len, n)]);
     errdefer a.free(hist);
     var sc = dsv41.Scope.init(a, stream);
     defer sc.deinit();
     var gathered: std.ArrayList(A) = .empty;
     defer gathered.deinit(a);
-    for (layers, st.layers) |*dst, *src| {
-        dst.* = .{
-            .win = src.win,
-            .comp = try rows(&sc, src.comp),
-            .idx_k = try rows(&sc, src.idx_k),
-            .pend_kv = try pending(&sc, src.pend_kv, compact, &gathered),
-            .pend_gate = try pending(&sc, src.pend_gate, compact, &gathered),
-        };
+    for (layers, st.layers) |*dst, *src| dst.* = .{ .win = src.win };
+    // The scope frees the rest.
+    errdefer for (layers) |*l| l.dropRows();
+    for (layers, st.layers, 0..) |*dst, *src, li| {
+        const pool = if (st.cut) |c| c.pools[li] else null;
+        const closed = if (pool) |p| p.closed else null;
+        dst.comp = try rows(src.comp, closed, use);
+        dst.idx_k = try rows(src.idx_k, closed, use);
+        dst.pend_kv = try pending(&sc, if (pool) |p| p.kv else src.pend_kv, compact, &gathered);
+        dst.pend_gate = try pending(&sc, if (pool) |p| p.gate else src.pend_gate, compact, &gathered);
+        // The rows behind a cut stand in the window's slack.
         dst.win.buf = try retain(&sc, src.win.buf);
     }
     for (ds, st.ds) |*dst, src| {
@@ -74,7 +78,12 @@ fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, c
     if (gathered.items.len != 0) try dsv41.asyncEvalAll(gathered.items);
     sc.items.clearRetainingCapacity();
     // Per-chunk scorer hints, speculative work and asynchronous Engram reads are transient.
-    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
+    return .{ .gpa = a, .n = n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .draw_calib = st.draw_calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
+}
+
+/// The rows of the state that `clone` makes.
+fn kept(st: *const dsv41.State) usize {
+    return if (st.cut) |c| c.at else st.n;
 }
 
 const Snapshot = struct {
@@ -83,12 +92,12 @@ const Snapshot = struct {
     st: dsv41.State,
 
     fn create(owner: *anyopaque, stream: mlx.mlx_stream, st: *const dsv41.State, ids: []const u32, compact: bool) !*Snapshot {
-        if (st.n != ids.len) return error.PrefixBoundaryMismatch;
+        if (kept(st) != ids.len) return error.PrefixBoundaryMismatch;
         const sn = try gpa.create(Snapshot);
         errdefer gpa.destroy(sn);
         const owned = try gpa.dupe(u32, ids);
         errdefer gpa.free(owned);
-        sn.* = .{ .owner = owner, .ids = owned, .st = try clone(gpa, stream, st, compact) };
+        sn.* = .{ .owner = owner, .ids = owned, .st = try clone(gpa, stream, st, compact, .kept) };
         return sn;
     }
 
@@ -98,8 +107,8 @@ const Snapshot = struct {
         gpa.destroy(sn);
     }
 
-    fn bytes(sn: *const Snapshot) u64 {
-        return @sizeOf(Snapshot) + sn.ids.len * @sizeOf(u32) + dsv41.stateBytes(&sn.st);
+    fn bytes(sn: *const Snapshot, bill: dsv41.Bill) u64 {
+        return @sizeOf(Snapshot) + sn.ids.len * @sizeOf(u32) + dsv41.stateBytes(&sn.st, bill);
     }
 };
 
@@ -120,8 +129,8 @@ pub const Capture = struct {
         c.* = .{};
     }
 
-    pub fn bytes(c: *const Capture) u64 {
-        return (c.restored.len + c.prompt.len) * @sizeOf(u32) + if (c.ready) |sn| sn.bytes() else 0;
+    pub fn bytes(c: *const Capture, bill: dsv41.Bill) u64 {
+        return (c.restored.len + c.prompt.len) * @sizeOf(u32) + if (c.ready) |sn| sn.bytes(bill) else 0;
     }
 
     pub fn finish(c: *Capture, owner: *anyopaque, s: mlx.mlx_stream, st: *const dsv41.State) !void {
@@ -141,8 +150,9 @@ pub fn Hooks(comptime Model: type) type {
     return struct {
         pub const table: abi.AuxHooks = blk: {
             var t = required;
-            // A server built before it captures before the last token alone.
+            // A server built before it captures before the last token alone, and bills the rows that kept states share to each of them.
             if (@hasField(abi.AuxHooks, "begin_prompt_at")) t.begin_prompt_at = &beginPromptAt;
+            if (@hasField(abi.AuxHooks, "held_bytes")) t.held_bytes = &heldBytes;
             break :blk t;
         };
         const required: abi.AuxHooks = .{
@@ -185,7 +195,7 @@ pub fn Hooks(comptime Model: type) type {
             return begin(mp, slot, prompt.slice(), pos, prompt.len -| 1, capture);
         }
 
-        fn beginPromptAt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, at: u64) callconv(.c) Verdict {
+        pub fn beginPromptAt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, at: u64) callconv(.c) Verdict {
             return begin(mp, slot, prompt.slice(), pos, at, true);
         }
 
@@ -232,8 +242,9 @@ pub fn Hooks(comptime Model: type) type {
             out.* = null;
             const m: *Model = @ptrCast(@alignCast(mp));
             const st = m.slots.get(slot) orelse return .ok;
-            out.* = st.prefix.ready;
+            const ready = st.prefix.ready orelse return .ok;
             st.prefix.ready = null;
+            out.* = ready;
             return .ok;
         }
 
@@ -259,9 +270,10 @@ pub fn Hooks(comptime Model: type) type {
         }
 
         fn install(m: *Model, slot: u32, sn: *const Snapshot) !void {
+            if (!sn.st.whole()) return error.RowsGone;
             const fresh = try gpa.create(dsv41.State);
             errdefer gpa.destroy(fresh);
-            fresh.* = try clone(gpa, m.s, &sn.st, false);
+            fresh.* = try clone(gpa, m.s, &sn.st, false, .live);
             errdefer fresh.deinit();
             fresh.prefix.restored = try gpa.dupe(u32, sn.ids);
             const entry = try m.slots.getOrPut(gpa, slot);
@@ -277,7 +289,8 @@ pub fn Hooks(comptime Model: type) type {
             const m: *Model = @ptrCast(@alignCast(mp));
             const sn = get(mp, handle) orelse return .refuse(.failed, "dsv41_tp: missing or foreign snapshot");
             if (len < sn.st.n) return .refuse(.unsupported, "dsv41_tp: a tensor prefix cannot be cut");
-            out.* = Snapshot.create(mp, m.s, &sn.st, sn.ids, false) catch |e| return .named(.failed, @errorName(e));
+            const cut = Snapshot.create(mp, m.s, &sn.st, sn.ids, false) catch |e| return .named(.failed, @errorName(e));
+            out.* = cut;
             return .ok;
         }
 
@@ -295,7 +308,11 @@ pub fn Hooks(comptime Model: type) type {
         }
 
         fn bytes(mp: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
-            return if (get(mp, handle)) |sn| sn.bytes() else 0;
+            return if (get(mp, handle)) |sn| sn.bytes(.whole) else 0;
+        }
+
+        pub fn heldBytes(mp: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
+            return if (get(mp, handle)) |sn| sn.bytes(.once) else 0;
         }
 
         const ram_only = Verdict.refuse(.unsupported, "dsv41_tp: RAM prefix cache only");
@@ -343,7 +360,7 @@ test "dsv41_tp prefix: partial clones unwind on allocation failure and stale sta
     try st.layers[0].idx_k.?.append(try sc.ones(&.{ 1, 2 }, .float32), s);
     const Case = struct {
         fn run(a: std.mem.Allocator, stream: mlx.mlx_stream, src: *const dsv41.State) !void {
-            var dst = try clone(a, stream, src, true);
+            var dst = try clone(a, stream, src, true, .kept);
             defer dst.deinit();
             try dsv41.evalAll(&.{ src.layers[0].pend_kv, dst.layers[0].pend_kv });
             try std.testing.expect(mlx.mlx_array_data_float32(src.layers[0].pend_kv) != mlx.mlx_array_data_float32(dst.layers[0].pend_kv));
@@ -351,11 +368,11 @@ test "dsv41_tp prefix: partial clones unwind on allocation failure and stale sta
     };
     try t.checkAllAllocationFailures(t.allocator, Case.run, .{ s, &st });
     st.decoder_stale = true;
-    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false));
+    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false, .kept));
     st.decoder_stale = false;
     try st.keepLate(proj, 0, 3);
-    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false));
+    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false, .kept));
     st.dropLate();
     st.n += 1;
-    try t.expectError(error.PrefixHistoryMismatch, clone(t.allocator, s, &st, false));
+    try t.expectError(error.PrefixHistoryMismatch, clone(t.allocator, s, &st, false, .kept));
 }

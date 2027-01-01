@@ -78,6 +78,10 @@ pub fn Bench(comptime P: type) type {
             return .{ .w = w, .s = s, .qp = .{ .bits = if (four) 4 else 8, .group_size = 32, .mode = if (four) .mxfp4 else .mxfp8 } };
         }
 
+        pub fn fp4(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
+            return b.quantized(sc, lead, k, true);
+        }
+
         pub fn fp8(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
             return b.quantized(sc, lead, k, false);
         }
@@ -487,6 +491,8 @@ pub fn fullLists(comptime P: type, comptime pack: anytype) !void {
 
 /// Texts that the load cannot compile, each alone and both: the load goes on, says so, and a step has the words of the texts before them.
 pub fn unmade(comptime P: type, comptime pack: anytype) !void {
+    // The next test in this process must not find the planted error.
+    defer _ = mlx.takeErrorIf("Unable to build metal library");
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();

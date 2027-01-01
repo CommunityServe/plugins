@@ -10,6 +10,7 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
 const round = @import("deepseek_v41/round.zig");
 const gap = @import("deepseek_v41/gap.zig");
+const drawn = @import("deepseek_v41/drawn.zig");
 const sampled = @import("deepseek_v41/sampled.zig");
 const pair_test = @import("pair_test.zig");
 const batch_test = @import("batch_test.zig");
@@ -77,9 +78,9 @@ fn Story(comptime P: type) type {
 
         pub fn run(o: *Self, r: usize, m: *P.Model) !void {
             P.early.set(true);
-            defer P.early.set(false);
+            defer P.early.set(true);
             gap.set(o.parts);
-            defer gap.set(.{});
+            defer gap.set(gap.shipped);
             m.ahead.clear();
             o.bare[r] = 0;
             const block = m.mdl.dspark.?.block;
@@ -200,6 +201,10 @@ fn Story(comptime P: type) type {
 /// Both ranks on the CPU without a layer: the token, the count and the drafts behind them, greedy and drawn. A row whose draw the GPU leaves to the
 /// host throws the drafts, on both ranks alike.
 pub fn cpuRounds(comptime P: type, pair: *pair_test.Pair(P)) !void {
+    // Use greedy draft IDs to isolate the timing of the trunk's sampled picks.
+    // The CPU settles drawn proposals on the host. law_test exercises those.
+    drawn.set(false);
+    defer drawn.set(true);
     const laws = [_]sampled.Law{ .{}, .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_p = 0.7 }, .{ .temperature = 1.5, .top_k = 3 }, .{ .temperature = 3, .min_p = 0.5 }, .{ .temperature = 1.5, .top_p = 0.2 } };
     var left_open: u32 = 0;
     var bare: u32 = 0;

@@ -1,7 +1,7 @@
 //! copied_from: mlx-serve src/kernels/moe/gather_qmm_nax_mapped.metal at 60ae12c3 (trimmed).
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
-using Q = metal::conditional_t<MX == 1, omlx_gqmm::Fp4Q<T, GS>, omlx_gqmm::AffineQ<T, GS, BITS>>;
+using Q = metal::conditional_t<MX == 1, omlx_gqmm::Fp4Q<T, GS, PAIRS>, omlx_gqmm::AffineQ<T, GS, BITS>>;
 using G = omlx_gqmm::Geo<BM, BK>;
 using WT = typename Q::WT;
 constexpr int BKP = BK + 16 / sizeof(WT);
@@ -17,7 +17,7 @@ if constexpr (SCHED == 1) {
       Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, sigtab, params[2],
       row_wt);
 } else {
-  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N, ALIGN_K, EPI, F32ACT>(x, rmap,
+  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N, ALIGN_K, EPI, F32ACT, LOOK>(x, rmap,
       (const device uint8_t*)w, (const device uint8_t*)up_w, q, uq, desc, y_col,
       y, params[0], params[1], Ws, simdgroup_index_in_threadgroup,
       thread_index_in_simdgroup, sigtab, params[2], row_wt);

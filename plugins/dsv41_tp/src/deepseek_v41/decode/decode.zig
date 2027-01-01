@@ -2,6 +2,8 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/decode.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("mlx_serve").mlx;
 
 pub const in_proj = @import("in_proj.zig");
 pub const wq_b = @import("wq_b.zig");
@@ -16,9 +18,14 @@ pub const wide_proj = @import("wide_proj.zig");
 pub const int8_head = @import("int8_head.zig");
 pub const ends = @import("ends.zig");
 pub const head4 = @import("head4.zig");
+pub const head16 = @import("head16.zig");
 pub const wo_b_ring = @import("wo_b_ring.zig");
 pub const wo_b_rows = @import("wo_b_rows.zig");
 pub const ring = @import("ring.zig");
+
+/// For tests on a machine without Metal: makes the outputs of an index launch in the place of the GPU. `text` says which kernel with which settings.
+pub const StandIn = *const fn (ins: []const mlx.mlx_array, text: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) anyerror!mlx.mlx_array;
+pub var stand_in: if (builtin.is_test) ?StandIn else void = if (builtin.is_test) null else {};
 
 /// Maximum rows in a solo decode launch or a group projection tile.
 pub const max_rows = 6;

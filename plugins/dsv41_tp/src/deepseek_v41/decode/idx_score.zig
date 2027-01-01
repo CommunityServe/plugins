@@ -114,6 +114,7 @@ pub fn scores(sc: *dsv41.Scope, k: *const Kernels, q: A, w: A, keys: A, p0: usiz
 /// One launch of a scores kernel over `inputs` (its inputs in order, then any it ignores): a threadgroup a (row, range
 /// of tiles), the rows of a range adjacent.
 fn launchScores(sc: *dsv41.Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, rows: usize, ncols: usize) !A {
+    if (@import("builtin").is_test) if (decode.stand_in) |make| return sc.keep(try make(inputs, "scores", &.{ ci(rows), ci(ncols) }, .float32, sc.s));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(ncols) }, 2, .float32));

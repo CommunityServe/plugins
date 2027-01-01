@@ -13,6 +13,7 @@ const ahead_test = @import("ahead_test.zig");
 const draft_test = @import("draft_test.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
 const group_index = @import("deepseek_v41/group_index.zig");
+const wide_buffers = @import("deepseek_v41/tables.zig");
 const Faulty = @import("rows_test.zig").Faulty;
 const Group = pair_test.Group;
 const testing = std.testing;
@@ -105,9 +106,9 @@ fn Steps(comptime P: type) type {
 
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(true);
-            defer P.early.set(false);
+            defer P.early.set(true);
             P.early.setTogether(!o.today);
-            defer P.early.setTogether(false);
+            defer P.early.setTogether(true);
             const was = m.mdl.batch;
             defer {
                 m.mdl.batch.group_slots = was.group_slots;
@@ -307,12 +308,12 @@ pub fn cpu(comptime P: type, pair: *pair_test.Pair(P), mask: A) !void {
     try refused(P, pair, mask);
 }
 
-/// Drafters with a temperature, no draft left and no sampler of the host's draw by their own law, in a round. With the setting off everybody runs one.
+/// Drafters with a temperature, no draft left and no sampler of the host's draw by their own law, in a round. The reference host runs a round per request.
 fn refused(comptime P: type, pair: *pair_test.Pair(P), mask: A) !void {
     const m = pair.ranks[0];
     P.early.set(true);
-    defer P.early.set(false);
-    defer P.early.setTogether(false);
+    defer P.early.set(true);
+    defer P.early.setTogether(true);
     const slots = [_]u32{ 500, 501 };
     for ([_]bool{ true, true, false }, [_]f32{ 0, 0.7, 0 }) |on, heat| {
         P.early.setTogether(on);
@@ -422,7 +423,7 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
     defer pair.close();
     P.early.eager_link = false;
     P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
-    defer narrow.set(false);
+    defer narrow.set(true);
     narrow.set(true);
     const m = pair.ranks[0];
     const faulty: Faulty = try .build();
@@ -441,10 +442,48 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
             try bad.run(0, m);
             const at = Steps(P).struck;
             try testing.expectEqualSlices(u64, want.left[0][0..at], bad.left[0][0..at]);
-            try testing.expectEqual(narrow.users(n, n), want.left[0][at] != bad.left[0][at]);
+            try testing.expectEqual(Faulty.serves(which, n, n), want.left[0][at] != bad.left[0][at]);
             try testing.expectEqual(6, bad.tally[0].group.taken);
         };
     }
+}
+
+/// A group's rounds raise MLX's limit of a command buffer (tables.zig) and leave it as it was.
+pub fn bufferLimit(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.groups) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const Limits = struct {
+        var mb: i32 = 50;
+        var most: i32 = 50;
+        fn move(_: ?*anyopaque, ops: i32, to: i32, was_ops: *i32, was_mb: *i32) callconv(.c) kit.abi.plugin.Verdict {
+            _ = ops;
+            was_ops.* = 50;
+            was_mb.* = mb;
+            if (to > 0) mb = to;
+            most = @max(most, mb);
+            return .ok;
+        }
+    };
+    kit.host.BufferSplit.resetForTest();
+    defer kit.host.BufferSplit.resetForTest();
+    var gpu: kit.abi.host.HostGpu = undefined;
+    gpu.ctx = null;
+    gpu.command_buffer_limits = &Limits.move;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
+    const m = pair.ranks[0];
+    m.split = .{ .gpu = &gpu, .target_mb = wide_buffers.mb };
+    defer m.split = .{};
+    wide_buffers.asked = 0;
+    Limits.most = 50;
+    var run: Steps(P) = .{ .n = 9, .today = false, .drawn = true, .vocab = m.cfg.vocab_size };
+    try run.run(0, m);
+    try testing.expect(wide_buffers.asked > 0);
+    try testing.expectEqual(@as(i32, wide_buffers.mb), Limits.most);
+    try testing.expectEqual(50, Limits.mb);
 }
 
 /// Many users with their index work by kind (group_index.zig): what user by user leaves. The layers begun early run it too.
@@ -456,7 +495,7 @@ pub fn byKind(comptime P: type, comptime pack: anytype) !void {
     defer pair.close();
     P.early.eager_link = false;
     P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
-    defer group_index.set(false);
+    defer group_index.set(true);
     const m = pair.ranks[0];
     // One of 9 users leaves for a step: every step has 8 and more.
     for ([_]usize{ 9, 32 }) |n| {

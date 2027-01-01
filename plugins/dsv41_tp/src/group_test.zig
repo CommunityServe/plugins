@@ -9,8 +9,11 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const group_index = @import("deepseek_v41/group_index.zig");
 const idx_score = @import("deepseek_v41/decode/idx_score.zig");
+const round_forms = @import("deepseek_v41/round_forms.zig");
 const Rig = @import("batch_test.zig").Rig;
 const draft_test = @import("draft_test.zig");
+const pair_test = @import("pair_test.zig");
+const batch = @import("deepseek_v41/batch.zig");
 const testing = std.testing;
 
 /// What a run leaves: each step's logits, and each user's state behind it.
@@ -66,6 +69,11 @@ const Case = struct {
     odd: usize = 0,
     steps: usize = 6,
 
+    /// Whether a user comes to over 128 keys, from which this pack cuts blocks, in the layers with a key a token.
+    fn long(c: Case) bool {
+        return @max(c.odd, c.least) > 100;
+    }
+
     fn length(c: Case, user: usize) usize {
         if (user == 2 and c.odd != 0) return c.odd;
         return c.least + user * 7 % (c.spread + 1);
@@ -94,7 +102,7 @@ fn follow(comptime P: type, rig: *Rig(P), on: bool, c: Case) !Run {
     var out: Run = .{};
     rig.m.ahead.clear();
     group_index.set(on);
-    defer group_index.set(false);
+    defer group_index.set(true);
     var users: [32]usize = undefined;
     for (users[0..c.n], 0..) |*u, i| u.* = i;
     for (0..c.n) |u| try prefill(rig, c, u);
@@ -176,28 +184,152 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
         .{ .n = 8, .least = 58, .spread = 4 },
         .{ .n = 9, .rows = 6, .least = 58, .spread = 4 },
         .{ .n = 9, .least = 61, .odd = 126 },
+        // One long user among short ones in rounds, users on both sides of that length, all of them past it.
+        .{ .n = 9, .rows = 8, .odd = 140 },
+        .{ .n = 9, .least = 118, .spread = 36 },
+        .{ .n = 16, .rows = 6, .least = 118, .spread = 36 },
+        .{ .n = 9, .rows = 6, .least = 130, .spread = 24 },
     };
+    defer group_index.setLong(true);
     var layers: u32 = 0;
     for (rig.m.mdl.layers[0..rig.m.mdl.n_layers]) |*ly| layers += @intFromBool(ly.idx != null);
     // Every case, whatever the one before gave.
     var bad: usize = 0;
-    for (cases) |c| {
+    for (cases) |c| for ([_]bool{ false, true }) |together| {
+        // The setting changes nothing where no user is long.
+        if (together and !c.long()) continue;
+        group_index.setLong(together);
         const want = try follow(P, &rig, false, c);
         const got = try follow(P, &rig, true, c);
         const n = want.differs(&got, false);
-        // A step with a user of over 128 keys leaves the layers with a key a token as they are.
+        // Without it a step with a user of over 128 keys leaves the layers with a key a token as they are.
         const due = got.wide * layers;
-        const ran = if (c.odd < 100) got.ran == due else got.ran > 0 and got.ran < due;
+        const ran = if (together or !c.long()) got.ran == due else got.ran > 0 and got.ran < due;
         if (n == 0 and ran and want.ran == 0) continue;
         bad += 1;
-        std.debug.print("group index: {any}: {d} differences, {d} layers by kind, at most {d}{s}\n", .{ c, n, got.ran, due, if (ran) "" else ", NOT THE LAYERS DUE" });
+        std.debug.print("group index: {any}, long ones too: {}: {d} differences, {d} layers by kind, at most {d}{s}\n", .{ c, together, n, got.ran, due, if (ran) "" else ", NOT THE LAYERS DUE" });
         _ = want.differs(&got, true);
         // Once more each: does it stay?
         const today = try follow(P, &rig, false, c);
         const again = try follow(P, &rig, true, c);
         std.debug.print("  again: user by user against itself {d}, by kind against user by user {d}, against itself {d}\n", .{ want.differs(&today, false), want.differs(&again, false), got.differs(&again, false) });
-    }
+    };
     try faults(P, &rig);
+    try testing.expectEqual(0, bad);
+}
+
+/// A different merge, rope or weight layout must preserve every logit and the state the next round reads.
+pub fn forms(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.heads_blocks});
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    try testing.expect(rig.m.mdl.batch.wide_proj != null);
+    // Compare the two BF16 layouts bit for bit. batch.zig checks the codes product against BF16.
+    rig.m.mdl.batch.wide_proj.?.reference_kept = true;
+    try testing.expect(for (rig.m.mdl.layers) |ly| {
+        if (ly.wq_b.blocks.ctx != null) break true;
+    } else false);
+    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks };
+    const sets = [_][]const round_forms.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
+    var bad: usize = 0;
+    // Two, three and four blocks of users, one user without a key, one with more keys than the others.
+    for ([_]Case{ .{ .n = 16, .rows = 6 }, .{ .n = 24, .rows = 5, .odd = 1 }, .{ .n = 32, .rows = 6 }, .{ .n = 9, .rows = 8, .odd = 140 } }) |c| {
+        round_forms.set(&.{});
+        const want = try follow(P, &rig, true, c);
+        for (sets) |these| {
+            round_forms.set(these);
+            const got = try follow(P, &rig, true, c);
+            const n = want.differs(&got, false);
+            if (n == 0) continue;
+            bad += 1;
+            std.debug.print("round forms {any}, {any}: {d} differences\n", .{ these, c, n });
+            _ = want.differs(&got, true);
+        }
+    }
+    try testing.expectEqual(0, bad);
+    round_forms.set(&.{.compress_once});
+    _ = try follow(P, &rig, true, .{ .n = 16, .rows = 6 });
+}
+
+/// Rounds of 16 users on a pair that deals their index work out, with the forms of a round's order (`round_forms.Form.abreast`, `.heads_in_wait`): the numbers
+/// and states of the rounds without them, and each form ran in every round.
+pub fn order(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const Rounds = struct {
+        const n = 16;
+        const count = 2;
+        abreast: bool,
+        in_wait: bool,
+        /// Hashes by rank, round and user: the logits of the round, then the state behind it.
+        logits: [2][count][n]u64 = undefined,
+        states: [2][count][n]u64 = undefined,
+
+        pub fn run(o: *@This(), rank: usize, m: *P.Model) !void {
+            m.ahead.clear();
+            const c: Case = .{ .n = n };
+            for (0..n) |u| {
+                var ids: [64]u32 = undefined;
+                for (ids[0..c.length(u)], 0..) |*t, i| t.* = token(u, i) % 96;
+                _ = mlx.mlx_array_free(try P.forward(m, slotOf(u), ids[0..c.length(u)], 0, .last_row, null));
+            }
+            defer for (0..n) |u| P.table.release_slot.?(m, slotOf(u));
+            for (0..count) |t| {
+                var slots: [n]u32 = undefined;
+                var pos: [n]u32 = undefined;
+                var ids: [n][6]u32 = undefined;
+                var keep: [n]u32 = undefined;
+                var fs: [n]abi.Forward = undefined;
+                var outs: [n]abi.ForwardOut = @splat(.{});
+                for (&fs, 0..) |*f, u| {
+                    slots[u] = slotOf(u);
+                    pos[u] = @intCast(m.slots.get(slots[u]).?.n);
+                    for (&ids[u], 0..) |*x, i| x.* = token(u + 3, pos[u] + i) % 96;
+                    // Between three and six rows each, 40 and more together.
+                    const drafts = 2 + (u + t) % 4;
+                    f.* = .{ .mode = .verify, .rows = 1, .slots = .of(slots[u..][0..1]), .tokens = .of(ids[u][0..1]), .positions = .of(pos[u..][0..1]), .accept_cap = @intCast(drafts), .draft_ids = .of(ids[u][1..][0..drafts]), .settles_round = true };
+                    keep[u] = @intCast((u + 2 * t) % (drafts + 1));
+                }
+                const dealt = group_index.shared_ran;
+                const ran = .{ batch.abreast_ran, group_index.heads_ran };
+                try testing.expect(P.drafter.verify_group.?(m, &fs, &outs, n).isOk());
+                try testing.expect(group_index.shared_ran > dealt);
+                try testing.expectEqual(o.abreast, batch.abreast_ran != ran[0]);
+                try testing.expectEqual(o.in_wait, group_index.heads_ran != ran[1]);
+                for (&outs, 0..) |*x, u| {
+                    const y: mlx.mlx_array = .{ .ctx = x.logits.ctx };
+                    defer _ = mlx.mlx_array_free(y);
+                    try mlx.check(mlx.mlx_array_eval(y));
+                    const bytes = mlx.mlx_array_data_uint8(y) orelse return error.NoData;
+                    o.logits[rank][t][u] = std.hash.Wyhash.hash(0, bytes[0 .. mlx.mlx_array_size(y) * mlx.mlx_array_itemsize(y)]);
+                }
+                try testing.expect(P.drafter.finish_group.?(m, &slots, &keep, &outs, n).isOk());
+                for (slots, 0..) |slot, u| o.states[rank][t][u] = try draft_test.digest(m.mdl, m.slots.get(slot).?);
+            }
+        }
+    };
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    group_index.least_spared = 0;
+    defer group_index.least_spared = group_index.least_spared_default;
+    defer round_forms.use(round_forms.all);
+    const both = round_forms.bit(.abreast) | round_forms.bit(.heads_in_wait);
+    round_forms.use(round_forms.all & ~both);
+    var want: Rounds = .{ .abreast = false, .in_wait = false };
+    try pair.settle(&want);
+    var bad: usize = 0;
+    for ([_]u16{ round_forms.bit(.abreast), round_forms.bit(.heads_in_wait), both }) |mask| {
+        errdefer std.debug.print("round order: forms 0x{x}\n", .{mask});
+        round_forms.use(round_forms.all & ~both | mask);
+        var got: Rounds = .{ .abreast = round_forms.on(.abreast), .in_wait = round_forms.on(.heads_in_wait) };
+        try pair.settle(&got);
+        const same = std.meta.eql(want.logits, got.logits) and std.meta.eql(want.states, got.states);
+        if (!same) std.debug.print("round order: forms 0x{x} leave other numbers\n", .{mask});
+        bad += @intFromBool(!same);
+    }
     try testing.expectEqual(0, bad);
 }
 

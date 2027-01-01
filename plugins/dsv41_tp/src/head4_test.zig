@@ -20,10 +20,15 @@ const gpa = std.heap.c_allocator;
 const head4 = dkern.head4;
 const inf = std.math.inf(f32);
 
-/// A rank's half of a made head, held in the codes a load makes, and its upper halves. Of its columns 41, 73, 700, 1033 and 1524 are the same.
-fn Half(comptime P: type) type {
+/// A rank's half of a made head, held in the codes a load makes, and its upper halves. Of its columns 41, 73, 700, 1033 and 1524 are the same. `own`: the
+/// scores come from BF16 weights that round to those codes (`HeadPart.own`).
+fn Half(comptime P: type, comptime own: bool) type {
     return struct {
         const Self = @This();
+        const COARSE = head4.COARSE;
+        const LEAD = if (own) head4.LEAD_OWN else head4.LEAD;
+        const REST = if (own) head4.REST_OWN else head4.REST;
+        const REST_PAIR = if (own) head4.REST_PAIR_OWN else head4.REST_PAIR;
         const k = 5120;
         /// `open`: the bound does not hold for such a row.
         const Case = struct { name: []const u8, x: A, mask: A = .{ .ctx = null }, open: bool = false };
@@ -37,6 +42,9 @@ fn Half(comptime P: type) type {
         codes: []u8 = undefined,
         scales: []u16 = undefined,
         biases: []u16 = undefined,
+        /// The BF16 weights.
+        exact: []u16 = &.{},
+        kern16: dkern.head16.Kernels = undefined,
 
         fn open(h: *Self, comptime pack: anytype, n: usize, rank: usize) !void {
             try h.b.open(pack);
@@ -59,6 +67,17 @@ fn Half(comptime P: type) type {
                 @memcpy(h.codes[c * k ..][0..k], h.codes[41 * k ..][0..k]);
                 for ([_][]u16{ h.scales, h.biases }) |x| @memcpy(x[c * k / 64 ..][0 .. k / 64], x[41 * k / 64 ..][0 .. k / 64]);
             };
+            if (own) {
+                h.exact = try gpa.alloc(u16, n * k);
+                for (h.exact, h.codes, 0..) |*w, c, i| {
+                    const s, const o = .{ number(h.scales[i / 64]), number(h.biases[i / 64]) };
+                    // Up to half a step beside its code, and cut to 16 bits.
+                    const v = s * (@as(f32, @floatFromInt(c)) + r.float(f32) - 0.5) + o;
+                    w.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+                }
+                for ([_]usize{ 73, 700, 1033, 1524 }) |c| if (c < n) @memcpy(h.exact[c * k ..][0..k], h.exact[41 * k ..][0..k]);
+            }
+            errdefer if (own) gpa.free(h.exact);
             h.sc = h.b.scope();
             errdefer h.sc.deinit();
             const rows: c_int = @intCast(n);
@@ -71,8 +90,12 @@ fn Half(comptime P: type) type {
             h.m = h.b.m;
             h.m.owned = .empty;
             errdefer h.free();
-            h.part = .{ .lin = lin, .lo = rank * n, .hi = (rank + 1) * n, .rows = n, .size = 2, .upper = try head4.Upper.of(&h.m, &lin) orelse return error.Declined };
-            h.kern = try .init();
+            h.kern16 = try .init();
+            errdefer h.kern16.deinit();
+            h.part = .{ .lin = lin, .lo = rank * n, .hi = (rank + 1) * n, .rows = n, .size = 2 };
+            if (own) h.part.own = .{ .w = try h.sc.keep(mlx.mlx_array_new_data(h.exact.ptr, &[_]c_int{ rows, k }, 2, .bfloat16)), .kern = &h.kern16 };
+            h.part.upper = try head4.Upper.of(&h.m, &lin, if (h.part.own) |o| o.w else null) orelse return error.Declined;
+            h.kern = try .init(own);
         }
 
         fn free(h: *Self) void {
@@ -82,12 +105,23 @@ fn Half(comptime P: type) type {
 
         fn close(h: *Self) void {
             h.kern.deinit();
+            h.kern16.deinit();
             h.free();
+            if (own) gpa.free(h.exact);
             h.sc.deinit();
             gpa.free(h.biases);
             gpa.free(h.scales);
             gpa.free(@as([]align(4) u8, @alignCast(h.codes)));
             h.b.close();
+        }
+
+        /// A row's scores in F32. Of the codes the product of the same numbers in F32: the sums before their rounding, as the rounding shows.
+        fn sums(sc: *Scope, part: *const dsv41.HeadPart, x: A) !A {
+            if (part.own) |*o| return o.scores(sc, x);
+            var floats = part.lin;
+            floats.s = try sc.astype(floats.s, .float32);
+            floats.b = try sc.astype(floats.b, .float32);
+            return floats.apply(sc, try sc.astype(x, .float32));
         }
 
         fn number(u: u16) f32 {
@@ -99,7 +133,8 @@ fn Half(comptime P: type) type {
             const g = (c * k + j) / 64;
             const code = h.codes[c * k + j];
             const s: f64 = number(h.scales[g]);
-            return .{ s * @as(f64, @floatFromInt(code)) + number(h.biases[g]), s * (7.5 - @as(f64, @floatFromInt(code & 15))) };
+            const mine = if (own) @as(f64, number(h.exact[c * k + j])) else s * @as(f64, @floatFromInt(code)) + number(h.biases[g]);
+            return .{ mine, s * (@as(f64, @floatFromInt(code & 240)) + 7.5) + number(h.biases[g]) - mine };
         }
 
         fn row(sc: *Scope, x: *const [k]f32) !A {
@@ -125,10 +160,10 @@ fn Half(comptime P: type) type {
 
         /// The same with the other sign, turned towards the column until it is just the best: its coarse score is as much too low as can be.
         fn hidden(h: *const Self, sc: *Scope, c: usize) !A {
-            var own: [k]f64 = undefined;
+            var ahead: [k]f64 = undefined;
             var left: [k]f64 = undefined;
-            for (&own, &left, 0..) |*u, *e, j| u.*, e.* = h.at(c, j);
-            for ([_]*[k]f64{ &own, &left }) |v| {
+            for (&ahead, &left, 0..) |*u, *e, j| u.*, e.* = h.at(c, j);
+            for ([_]*[k]f64{ &ahead, &left }) |v| {
                 var sq: f64 = 0;
                 for (v) |a| sq += a * a;
                 for (v) |*a| a.* /= @sqrt(sq);
@@ -144,17 +179,17 @@ fn Half(comptime P: type) type {
                     return d;
                 }
             };
-            const mine = Dots.of(h, c, .{ &own, &left });
+            const mine = Dots.of(h, c, .{ &ahead, &left });
             var most: f64 = 0;
             for (0..n) |i| {
                 if (i == c) continue;
-                const its = Dots.of(h, i, .{ &own, &left });
-                // g own - 40 left: column c wins from this g on.
+                const its = Dots.of(h, i, .{ &ahead, &left });
+                // g ahead - 40 left: column c wins from this g on.
                 if (mine[0] > its[0]) most = @max(most, 40 * (mine[1] - its[1]) / (mine[0] - its[0]));
             }
             var x: [k]f32 = undefined;
             // A score is rounded to 16 bits: a little more, for a lead that shows.
-            for (&x, own, left) |*v, u, e| v.* = @floatCast(most * 1.05 * u - 40 * e);
+            for (&x, ahead, left) |*v, u, e| v.* = @floatCast(most * 1.05 * u - 40 * e);
             return row(sc, &x);
         }
 
@@ -232,9 +267,9 @@ fn Half(comptime P: type) type {
 
 /// The best of the head's whole product and its column by the four launches: drawn rows, equal, blocked and hidden columns, and numbers past the bound's
 /// reach, on either rank's part of a mask.
-pub fn short(comptime P: type, comptime pack: anytype) !void {
+pub fn short(comptime P: type, comptime pack: anytype, comptime own: bool) !void {
     for (0..2) |rank| {
-        var h: Half(P) = .{};
+        var h: Half(P, own) = .{};
         try h.open(pack, 1024, rank);
         defer h.close();
         var sc = h.b.scope();
@@ -261,7 +296,9 @@ pub fn short(comptime P: type, comptime pack: anytype) !void {
 
 /// Each text of the pick alone that Metal refuses: what the load says of it, and the whole head's token by the way that is left.
 pub fn unmade(comptime P: type, comptime pack: anytype) !void {
-    var h: Half(P) = .{};
+    // The next test in this process must not find the planted error.
+    defer _ = mlx.takeErrorIf("Unable to build metal library");
+    var h: Half(P, false) = .{};
     try h.open(pack, 1024, 0);
     defer h.close();
     const m = &h.m;
@@ -289,7 +326,7 @@ pub fn unmade(comptime P: type, comptime pack: anytype) !void {
         m.dec = own;
         defer m.dec = own;
         dsv41.dropUpper(m);
-        if (!whole) m.head_part.upper = try head4.Upper.of(m, &m.head_part.lin) orelse return error.Declined;
+        if (!whole) m.head_part.upper = try head4.Upper.of(m, &m.head_part.lin, null) orelse return error.Declined;
         const kern: mlx.mlx_fast_metal_kernel = if (comptime name.len == 0) .{ .ctx = null } else if (whole)
             try dsv41.buildKernel("dsv41tp_dec_best_unmade", &ends.BEST_INS, &.{"best"}, bad ++ ends.BEST_SOURCE, "")
         else if (token)
@@ -333,8 +370,9 @@ fn planted(comptime t: head4.Text, comptime from: []const u8, comptime to: []con
 const neighbour = planted(head4.COARSE, "(c >> (4 * j)) & 15u", "(c >> (4 * (j ^ 1))) & 15u");
 
 /// Each planted fault gives another score or column in some case.
-pub fn shortFaults(comptime P: type, comptime pack: anytype) !void {
-    var h: Half(P) = .{};
+pub fn shortFaults(comptime P: type, comptime pack: anytype, comptime own: bool) !void {
+    const H = Half(P, own);
+    var h: H = .{};
     try h.open(pack, 1024, 1);
     defer h.close();
     var sc = h.b.scope();
@@ -342,14 +380,15 @@ pub fn shortFaults(comptime P: type, comptime pack: anytype) !void {
     const all = try h.cases(&sc);
     inline for (.{
         .{ "coarse", neighbour },
-        .{ "lead", planted(head4.LEAD, "v > top && !(MASKED && blocked[LO + n] != 0)", "v > top") },
-        .{ "lead", planted(head4.LEAD, "blocked[LO + n]", "blocked[n]") },
-        .{ "rest", planted(head4.REST, "metal::fma(far[n0], bar[1], near[n0])", "near[n0]") },
-        .{ "rest", planted(head4.REST, "metal::fma(far[n0], bar[1], near[n0])", "metal::fma(0.5f * far[n0], bar[1], near[n0])") },
-        .{ "rest", planted(head4.REST, "wins && !(MASKED && blocked[uint(LO) + n0] != 0)", "wins") },
-        .{ "rest", planted(head4.REST, "bar[1] < 0.0f || ", "") },
-        .{ "rest", planted(head4.REST, "open &= open - 1u;", "open &= open - 1u; open &= open - 1u;") },
-        .{ "rest", planted(head4.REST, "float(bfloat(simd_sum(res)))", "simd_sum(res)") },
+        .{ "lead", planted(H.LEAD, "v > top && !(MASKED && blocked[LO + n] != 0)", "v > top") },
+        .{ "lead", planted(H.LEAD, "blocked[LO + n]", "blocked[n]") },
+        .{ "rest", planted(H.REST, "metal::fma(far[n0], bar[1], near[n0])", "near[n0]") },
+        .{ "rest", planted(H.REST, "metal::fma(far[n0], bar[1], near[n0])", "metal::fma(0.5f * far[n0], bar[1], near[n0])") },
+        .{ "rest", planted(H.REST, "wins && !(MASKED && blocked[uint(LO) + n0] != 0)", "wins") },
+        .{ "rest", planted(H.REST, "bar[1] < 0.0f || ", "") },
+        .{ "rest", planted(H.REST, "open &= open - 1u;", "open &= open - 1u; open &= open - 1u;") },
+        // The last step of a score: its rounding, or a number of its neighbour's.
+        .{ "rest", if (own) planted(H.REST, "float4(wp[1]), float4(xp[1])", "float4(wp[1]), float4(xp[0])") else planted(H.REST, "float(bfloat(simd_sum(res)))", "simd_sum(res)") },
         .{ "last", planted(head4.LAST, "simd_min(top == most ? place : 0xFFFFFFFFu)", "simd_max(top == most ? place : 0u)") },
     }, 0..) |f, i| {
         const slot = &@field(h.kern, f[0]);
@@ -365,7 +404,7 @@ pub fn shortFaults(comptime P: type, comptime pack: anytype) !void {
 }
 
 /// The ranks' halves of one made head of 2,048 columns, each with `head4.Share`: the pair's best against the whole head's.
-fn Halves(comptime P: type) type {
+fn Halves(comptime P: type, comptime own: bool) type {
     return struct {
         const Self = @This();
         const n = 1024;
@@ -405,7 +444,7 @@ fn Halves(comptime P: type) type {
         };
         const Got = struct { score: f32, column: f32, full: [2]f32, tie: bool, both: A };
 
-        whole: Half(P) = .{},
+        whole: Half(P, own) = .{},
         part: [2]dsv41.HeadPart = undefined,
 
         fn open(p: *Self, comptime pack: anytype) !void {
@@ -419,7 +458,8 @@ fn Halves(comptime P: type) type {
                 const lo, const hi = .{ r * n, (r + 1) * n };
                 o.* = .{ .lin = lin, .lo = lo, .hi = hi, .rows = n, .size = 2, .upper = .{ .w = try rows(sc, up.w, lo, hi), .far = try rows(sc, up.far, lo, hi) } };
                 inline for (.{ "w", "s", "b" }) |f| @field(o.lin, f) = try rows(sc, @field(lin, f), lo, hi);
-                try dsv41.evalAll(&.{ o.lin.w, o.lin.s, o.lin.b, o.upper.?.w, o.upper.?.far });
+                if (p.whole.part.own) |all| o.own = .{ .w = try rows(sc, all.w, lo, hi), .kern = &p.whole.kern16 };
+                try dsv41.evalAll(&.{ o.lin.w, o.lin.s, o.lin.b, o.upper.?.w, o.upper.?.far, if (o.own) |mine| mine.w else o.lin.w });
             }
             Meet.cpu = mlx.mlx_default_cpu_stream_new();
         }
@@ -433,7 +473,7 @@ fn Halves(comptime P: type) type {
             return sc.slice(x, 0, @intCast(lo), @intCast(hi));
         }
 
-        const Case = struct { c: Half(P).Case, near_bound: bool = false };
+        const Case = struct { c: Half(P, own).Case, near_bound: bool = false };
 
         fn cases(p: *Self, sc: *Scope) ![36]Case {
             const h = &p.whole;
@@ -485,10 +525,7 @@ fn Halves(comptime P: type) type {
 
         /// A bound that holds for the row `x` alone and hardly more.
         fn nearest(sc: *Scope, part: *const dsv41.HeadPart, x: A, near: A, bar: A) !A {
-            var floats = part.lin;
-            floats.s = try sc.astype(floats.s, .float32);
-            floats.b = try sc.astype(floats.b, .float32);
-            const full = try floats.apply(sc, try sc.astype(x, .float32));
+            const full = try Half(P, own).sums(sc, part, x);
             try dsv41.evalAll(&.{full});
             const length = mlx.mlx_array_data_float32(bar).?[1];
             try testing.expect(length > 0);
@@ -507,8 +544,8 @@ fn Halves(comptime P: type) type {
 }
 
 /// The pair's token is the whole head's whenever the shared floor comes, and the floor leaves columns out.
-pub fn shared(comptime P: type, comptime pack: anytype) !void {
-    const H = Halves(P);
+pub fn shared(comptime P: type, comptime pack: anytype, comptime own: bool) !void {
+    const H = Halves(P, own);
     var p: H = .{};
     try p.open(pack);
     defer p.close();
@@ -536,8 +573,9 @@ pub fn shared(comptime P: type, comptime pack: anytype) !void {
 }
 
 /// A floor one step too high, that of the last step, that of a rank without a leader, and another column's bound give other words.
-pub fn sharedFaults(comptime P: type, comptime pack: anytype) !void {
-    const H = Halves(P);
+pub fn sharedFaults(comptime P: type, comptime pack: anytype, comptime own: bool) !void {
+    const H = Halves(P, own);
+    const REST_PAIR = Half(P, own).REST_PAIR;
     var p: H = .{};
     try p.open(pack);
     defer p.close();
@@ -563,9 +601,9 @@ pub fn sharedFaults(comptime P: type, comptime pack: anytype) !void {
     std.debug.print("head4: the floor of the last step: seen in {d} cases\n", .{seen});
     try testing.expect(seen > 0);
     inline for (.{
-        planted(head4.REST_PAIR, "at > most) most = at;", "at > most) most = at + metal::abs(at) * 0.0079f;"),
-        planted(head4.REST_PAIR, "head4_word(both + 4 * r + 1) >= 0.0f && ", ""),
-        planted(head4.REST_PAIR, "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane) : 0u);", "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane ^ 1) : 0u);"),
+        planted(REST_PAIR, "at > most) most = at;", "at > most) most = at + metal::abs(at) * 0.0079f;"),
+        planted(REST_PAIR, "head4_word(both + 4 * r + 1) >= 0.0f && ", ""),
+        planted(REST_PAIR, "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane) : 0u);", "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane ^ 1) : 0u);"),
     }, 0..) |text, i| {
         const slot = &p.whole.kern.rest_pair;
         const right = slot.*;
@@ -585,11 +623,11 @@ pub fn sharedFaults(comptime P: type, comptime pack: anytype) !void {
 
 /// The bound itself, which the proof stands on: for every column of a rank's half, the score before its rounding to 16 bits lies within it of the coarse
 /// one, for drawn rows and for the worst there are. That the words are the same shows this only where a column just misses it.
-pub fn shortBound(comptime P: type, comptime pack: anytype) !void {
+pub fn shortBound(comptime P: type, comptime pack: anytype, comptime own: bool) !void {
     const n = 64640;
     const drawn = 32;
     const columns = [_]usize{ 0, 20_011, 41_999, n - 1 };
-    var h: Half(P) = .{};
+    var h: Half(P, own) = .{};
     try h.open(pack, n, 0);
     defer h.close();
     const right = h.kern.coarse;
@@ -602,12 +640,8 @@ pub fn shortBound(comptime P: type, comptime pack: anytype) !void {
         var sc = h.b.scope();
         defer sc.deinit();
         const x = if (i < drawn) try h.along(&sc, 1009 * i, if (i % 2 == 1) 8 else 0, 1) else try h.worst(&sc, columns[i - drawn]);
-        // The product of the same numbers in F32: the sums before their rounding, as the rounding shows.
-        var floats = h.part.lin;
-        floats.s = try sc.astype(floats.s, .float32);
-        floats.b = try sc.astype(floats.b, .float32);
-        const full = try floats.apply(&sc, try sc.astype(x, .float32));
-        try expectSame(&.{try h.part.lin.apply(&sc, x)}, &.{try sc.astype(full, .bfloat16)});
+        const full = try Half(P, own).sums(&sc, &h.part, x);
+        if (!own) try expectSame(&.{try h.part.lin.apply(&sc, x)}, &.{try sc.astype(full, .bfloat16)});
         for ([_]mlx.mlx_fast_metal_kernel{ right, wrong }, &most, 0..) |kern, *top, fault| {
             h.kern.coarse = kern;
             const near, const bar = try head4.look(&sc, &h.kern, &h.part, h.part.upper.?, x, .{ .ctx = null }, false);

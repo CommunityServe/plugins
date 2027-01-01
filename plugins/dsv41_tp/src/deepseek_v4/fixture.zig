@@ -99,6 +99,15 @@ pub const Pack = struct {
         try p.put(try std.fmt.bufPrint(&buf, "{s}.biases", .{base}), "BF16", &.{ rows, per }, std.mem.sliceAsBytes(bi));
     }
 
+    /// `peaked` as BF16 numbers.
+    fn peakedWhole(p: *Pack, name: []const u8, rows: u64, in: u64, up: u64, down: u64, bias: f32) !void {
+        const v = try p.a.alloc(u16, rows * in);
+        @memset(v, 0);
+        @memset(v[up * in ..][0..in], bf16Bits(bias));
+        @memset(v[down * in ..][0..in], bf16Bits(-bias));
+        try p.put(name, "BF16", &.{ rows, in }, std.mem.sliceAsBytes(v));
+    }
+
     /// `<base>.weight` `[lead..., in]` as MXFP8: e4m3 codes four to a u32 word (exponents in a narrow band, never NaN)
     /// with one e8m0 scale per 32 inputs (`<base>.scales`, U8), values about `±sqrt(3 / in)`.
     pub fn mxfp8(p: *Pack, base: []const u8, lead: []const u64, in: u64) !void {
@@ -450,7 +459,7 @@ pub fn v41ReleaseEngramFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return releaseEngramFiles(a, seed, false, .{});
 }
 
-/// `v41ReleaseEngramFiles` with the release's BF16 embedding, and with experts enough and of a width that a lone row's steps take every
+/// `v41ReleaseEngramFiles` with the release's BF16 embedding and head, and with experts enough and of a width that a lone row's steps take every
 /// launch they take in the release.
 pub fn v41ReleaseWholeFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return releaseEngramFiles(a, seed, true, release_experts);
@@ -495,7 +504,10 @@ fn releaseEngramFiles(a: std.mem.Allocator, seed: u64, dense: bool, comptime x: 
 fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool, tables: bool, dense: bool, x: Experts) ![]const File {
     var p = Pack.init(a, seed);
     if (dense) try p.dense("embed.weight", &.{ x.vocab, 1024 }, 0.05, 0, true) else try p.affine("embed", &.{x.vocab}, 1024, 8, 64);
-    if (peaked) try p.peaked("head", x.vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{x.vocab}, 1024, 8, 64);
+    if (dense and peaked) try p.peakedWhole("head.weight", x.vocab, 1024, 5, 7, 1.0) //
+    else if (dense) try p.dense("head.weight", &.{ x.vocab, 1024 }, @sqrt(3.0 / 1024.0), 0, true) //
+    else if (peaked) try p.peaked("head", x.vocab, 1024, 8, 64, 5, 7, 1.0) //
+    else try p.affine("head", &.{x.vocab}, 1024, 8, 64);
     try p.norm("norm.weight", 1024);
     for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;

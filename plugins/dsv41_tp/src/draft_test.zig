@@ -60,7 +60,7 @@ pub fn digests(m: *const dsv41.Dsv41Model, st: *const dsv41.State, a: std.mem.Al
             h = .init(0);
             if (rows) |r| {
                 h.update(std.mem.asBytes(&r.used));
-                if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
+                if (r.used > 0) try add(&h, try sc.slice(r.array(), 0, 0, r.used), m.s);
             }
             try out.append(a, h.final());
         }
@@ -481,12 +481,13 @@ pub fn aloneLater(comptime P: type, comptime pack: anytype) !void {
             _ = try rig.prompt(1, 3);
             defer rig.release(1);
             const st = rig.m.slots.get(1).?;
-            // A prompt ends in a step of one token, whose row waits already.
-            try testing.expectEqual(1, st.late.items.len);
+            // A last token that rode in the pass before it has its row written, one that was a step of its own waits.
+            const waits = st.late.items.len;
+            try testing.expect(waits <= 1);
             if (always) try dspark.catchUp(mdl, gpa, &.{st});
             for (0..steps) |t| {
                 try add(h, try sc.keep(try dsv41.extendLast(mdl, gpa, st, &.{@intCast((t * 37 + 11) % 96)}, .{})), mdl.s);
-                try testing.expectEqual(if (always) 1 else @min(t + 2, window), st.late.items.len);
+                try testing.expectEqual(if (always) 1 else @min(waits + t + 1, window), st.late.items.len);
                 if (always) try dspark.catchUp(mdl, gpa, &.{st});
             }
             // Two tokens are no plain step: they write what waits.
@@ -524,10 +525,14 @@ pub fn pauses(comptime P: type, comptime pack: anytype) !void {
     for (&windows, &blocks, [_]bool{ true, false }) |*kept, *drafted, always| {
         // One request more takes every step, so that none is a lone one.
         var states: [N + 1]*dsv41.State = undefined;
-        for (&states, 0..) |*st, i| {
+        var waits: [N + 1]usize = undefined;
+        for (&states, &waits, 0..) |*st, *w, i| {
             _ = try rig.prompt(@intCast(1 + i), i);
             st.* = rig.m.slots.get(@intCast(1 + i)).?;
+            w.* = st.*.late.items.len;
         }
+        // A prompt of one token is a plain step, whose row waits. The last of two rode in the pass before it, which wrote its row.
+        try testing.expectEqualSlices(usize, &.{ 1, 0 }, waits[0..2]);
         defer for (0..N + 1) |i| rig.release(@intCast(1 + i));
         for (0..most) |t| {
             var here: [N + 1]*dsv41.State = undefined;
@@ -545,8 +550,7 @@ pub fn pauses(comptime P: type, comptime pack: anytype) !void {
             _ = try rig.call(.batched_rows, slots[0..n], positions[0..n], ids[0..n]);
             if (always) try dspark.catchUp(mdl, gpa, here[0..n]);
         }
-        // The last token of the prompt was a plain step too.
-        for (states[0..N], plain) |st, k| try testing.expectEqual(if (always) 0 else @min(k + 1, window), st.late.items.len);
+        for (states[0..N], plain, waits[0..N]) |st, k, w| try testing.expectEqual(if (always) 0 else @min(w + k, window), st.late.items.len);
         try dspark.catchUp(mdl, gpa, states[0..N]);
         for (states[0..N], kept) |st, *rows| {
             for (st.ds, rows[0..st.ds.len]) |*r, *x| x.* = try r.read(&sc, st.n - @min(st.n, window), st.n);

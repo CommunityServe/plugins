@@ -1,7 +1,7 @@
 //! A rank's best token of a lone row without the head's whole product, as Hy4.1's `fast/head4.zig`. A second copy holds the upper halves of the
 //! head's 8-bit codes: from it every column gets a coarse score, which is off by `far` times the row's length at most. The coarse leader is scored in
-//! full, and then every column that the bound does not rule out, in the words of MLX's product. The best of these is the best of all, the first of
-//! equal ones, as `ends.best` finds it.
+//! full, and then every column that the bound does not rule out: from the pack's own BF16 weights (`HeadPart.own`), against which `far` is then taken, or
+//! with a rounded head in the words of MLX's product. The best of these is the best of all, the first of equal ones, as `ends.best` finds it.
 //!
 //! With `Share` the ranks also tell each other what their coarse leaders reach, while they already score the rest: a column that cannot reach the higher of
 //! the two is no candidate for the token. No launch waits for that, so a floor that comes late costs time and no word.
@@ -27,7 +27,8 @@ const told = 4;
 pub const Upper = struct {
     /// The codes' upper halves, 8 a word, u32 `[n, k / 8]`.
     w: A,
-    /// F32 `[n]`: a column's score before its rounding to 16 bits and its coarse one lie no further apart than this times the row's length.
+    /// F32 `[n]`: a column's score, the pack's own or that of the 8-bit codes before its rounding to 16 bits, and its coarse one lie no further apart than
+    /// this times the row's length.
     far: A,
 
     /// Its bytes; 0 where the kernels do not serve such a head.
@@ -35,14 +36,17 @@ pub const Upper = struct {
         return if (n < 1024 or n % group != 0 or k == 0 or k > 5120 or k % 512 != 0) 0 else n * (k / 2 + 4);
     }
 
-    /// Reads the codes of `lin`, the rank's head, on the CPU. `m` owns the arrays. Null: not served.
-    pub fn of(m: *dsv41.Dsv41Model, lin: *const dsv41.Lin) !?Upper {
-        if (lin.s.ctx == null or lin.b.ctx == null or lin.qp.bits != 8 or lin.qp.group_size != group or lin.qp.mode != .affine) return null;
+    /// Reads the codes of `lin`, the rank's head, on the CPU, and the BF16 weights `own` that they were made from where those give the scores. `m` owns
+    /// the arrays. Null: not served.
+    pub fn of(m: *dsv41.Dsv41Model, lin: *const dsv41.Lin, own: ?A) !?Upper {
+        if (lin.w.ctx == null or lin.s.ctx == null or lin.b.ctx == null or lin.qp.bits != 8 or lin.qp.group_size != group or lin.qp.mode != .affine) return null;
         const shape = mlx.getShape(lin.w);
         if (shape.len != 2) return null;
         const n: usize, const k: usize = .{ @intCast(shape[0]), @intCast(shape[1] * 4) };
         if (bytes(n, k) == 0 or !ends.is(lin.s, .bfloat16, &.{ n, k / group }) or !ends.is(lin.b, .bfloat16, &.{ n, k / group })) return null;
-        try dsv41.evalAll(&.{ lin.w, lin.s, lin.b });
+        if (own) |w| if (!ends.is(w, .bfloat16, &.{ n, k })) return null;
+        try dsv41.evalAll(&.{ lin.w, lin.s, lin.b, own orelse lin.w });
+        const exact: ?[]const u16 = if (own) |w| (mlx.mlx_array_data_bfloat16(w) orelse return error.NoData)[0 .. n * k] else null;
         const codes = std.mem.sliceAsBytes((mlx.mlx_array_data_uint32(lin.w) orelse return error.NoData)[0 .. n * k / 4]);
         const scales = (mlx.mlx_array_data_bfloat16(lin.s) orelse return error.NoData)[0 .. n * k / group];
         const biases = (mlx.mlx_array_data_bfloat16(lin.b) orelse return error.NoData)[0 .. n * k / group];
@@ -59,11 +63,12 @@ pub const Upper = struct {
                 const two: @Vector(group / 2, u16) = @bitCast(c >> @splat(4));
                 const halves: @Vector(group / 2, u8) = @truncate(two | two >> @splat(4));
                 words[at * group / 8 ..][0 .. group / 8].* = @bitCast(halves);
-                const x = wrong(c, wide(scales[at]), wide(biases[at]));
+                const x = if (exact) |w| wrongOwn(c, wide(scales[at]), wide(biases[at]), w[at * group ..][0..group]) else wrong(c, wide(scales[at]), wide(biases[at]));
                 left += x[0];
                 all += x[1];
             }
-            // Both sums' roundings: at most 7 + 8 + 2 + k / 256 + 31 a side, under 140 of 2^-24 = 8.4e-6 of the summands' length for k <= 5120.
+            // Both sums' roundings: at most 7 + 8 + 2 + k / 256 + 31 a side, and k / 128 + 2 + 31 for the pack's own weights, with those of the comparison
+            // under 145 of 2^-24 = 8.7e-6 of the summands' length for k <= 5120.
             o.* = std.math.nextAfter(f32, @floatCast((@sqrt(left) + 1e-5 * @sqrt(all)) * (1 + 1e-6)), std.math.inf(f32));
             // The kernels' numbers stay finite for a row of up to 1e15.
             if (!(o.* < 1e6)) return null;
@@ -91,8 +96,53 @@ fn wrong(c: Codes, s: f64, b: f64) [2]f64 {
     return .{ s * s * left, s * s * sum(high * high) + 2 * @abs(s * b) * sum(high) + group * b * b };
 }
 
+/// `wrong` against the BF16 weights `w` that the codes were made from, whatever their rounding did.
+fn wrongOwn(c: Codes, s: f64, b: f64, w: *const [group]u16) [2]f64 {
+    const F = @Vector(group, f64);
+    const sum = struct {
+        fn sum(x: F) f64 {
+            const parts: [8]@Vector(group / 8, f64) = @bitCast(x);
+            var all = parts[0];
+            for (parts[1..]) |p| all += p;
+            return @reduce(.Add, all);
+        }
+    }.sum;
+    const bits: @Vector(group, u32) = @as(@Vector(group, u16), w.*);
+    const own: F = @as(@Vector(group, f32), @bitCast(bits << @splat(16)));
+    const high: F = @floatFromInt(c & @as(Codes, @splat(240)));
+    const left = own - ((high + @as(F, @splat(7.5))) * @as(F, @splat(s)) + @as(F, @splat(b)));
+    return .{ sum(left * left), wrong(c, s, b)[1] + sum(own * own) };
+}
+
 fn wide(u: u16) f64 {
     return @as(f32, @bitCast(@as(u32, u) << 16));
+}
+
+test "dsv41_tp head: the bound against the pack's weights covers the row that hits the look hardest, and the one against the codes does not" {
+    var rng: std.Random.DefaultPrng = .init(5);
+    var short: usize = 0;
+    for (0..200) |_| {
+        var w: [group]u16 = undefined;
+        for (&w) |*o| o.* = @truncate(@as(u32, @bitCast(rng.random().floatNorm(f32) * 0.02)) >> 16);
+        var low = std.math.inf(f64);
+        var high = -low;
+        for (w) |x| {
+            low = @min(low, wide(x));
+            high = @max(high, wide(x));
+        }
+        const s = (high - low) / 255;
+        var codes: [group]u8 = undefined;
+        // A row along the look's error meets its whole length.
+        var error2: f64 = 0;
+        for (&codes, w) |*c, x| {
+            c.* = @trunc(@round((wide(x) - low) / s));
+            const d = wide(x) - ((@as(f64, c.* & 240) + 7.5) * s + low);
+            error2 += d * d;
+        }
+        try std.testing.expect(wrongOwn(codes, s, low, &w)[0] >= error2 * (1 - 1e-12));
+        short += @intFromBool(wrong(codes, s, low)[0] < error2 * (1 - 1e-6));
+    }
+    try std.testing.expect(short > 50);
 }
 
 pub const SCORE = kernelSource("plugins/deepseek_v41/kernels/dec_head4_score.metal");
@@ -106,7 +156,21 @@ pub const LAST: Text = .{ .name = "dsv41tp_dec_head4_last", .ins = &.{"best"}, .
 /// that waits (`inside.build`).
 pub const LEAD_RING: Text = .{ .name = "dsv41tp_dec_head4_lead_ring", .ins = LEAD.ins, .outs = LEAD.outs, .header = PAIR, .source = dsv41.patched(LEAD.source, own_bar, kernelSource("plugins/deepseek_v41/kernels/dec_head4_lead_ring.metal")) };
 pub const REST_PAIR: Text = .{ .name = "dsv41tp_dec_head4_rest_pair", .ins = REST.ins ++ [_][*:0]const u8{"both"}, .outs = REST.outs, .header = PAIR, .source = kernelSource("plugins/deepseek_v41/kernels/dec_head4_rest_pair.metal") };
-const PAIR = inside.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_head4_pair.metal") ++ SCORE;
+const LINK = inside.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_head4_pair.metal");
+const PAIR = LINK ++ SCORE;
+/// The same launches that score from the pack's BF16 weights, in f32: a column has to reach the leader's score itself, for nothing rounds it to 16 bits.
+pub const SCORE_OWN = kernelSource("plugins/deepseek_v41/kernels/dec_head4_score_own.metal");
+pub const LEAD_OWN = scoredFrom(LEAD, SCORE_OWN);
+pub const REST_OWN = scoredFrom(REST, SCORE_OWN);
+pub const LEAD_RING_OWN = scoredFrom(LEAD_RING, LINK ++ SCORE_OWN);
+pub const REST_PAIR_OWN = scoredFrom(REST_PAIR, LINK ++ SCORE_OWN);
+
+fn scoredFrom(comptime t: Text, comptime header: [:0]const u8) Text {
+    const less = "y - metal::abs(y) * 0.0078126f";
+    const leads = comptime std.mem.indexOf(u8, t.source, less) != null;
+    return comptime .{ .name = t.name ++ "_own", .ins = t.ins, .outs = t.outs, .source = if (leads) dsv41.patched(t.source, less, "y") else t.source, .header = header };
+}
+
 const own_bar =
     \\  bar[0] = y - metal::abs(y) * 0.0078126f;
     \\  bar[1] = high > -INFINITY && sq > 1e-20f && sq < 1e30f ? metal::sqrt(sq) * 1.00001f : -1.0f;
@@ -125,8 +189,16 @@ pub const Kernels = struct {
     lead_ring: Handle,
     rest_pair: Handle,
 
-    pub fn init() !Kernels {
-        return .{ .coarse = try build(COARSE), .lead = try build(LEAD), .rest = try build(REST), .last = try build(LAST), .lead_ring = try build(LEAD_RING), .rest_pair = try build(REST_PAIR) };
+    /// `own`: for a head with the pack's BF16 weights beside it (`HeadPart.own`).
+    pub fn init(comptime own: bool) !Kernels {
+        return .{
+            .coarse = try build(COARSE),
+            .lead = try build(if (own) LEAD_OWN else LEAD),
+            .rest = try build(if (own) REST_OWN else REST),
+            .last = try build(LAST),
+            .lead_ring = try build(if (own) LEAD_RING_OWN else LEAD_RING),
+            .rest_pair = try build(if (own) REST_PAIR_OWN else REST_PAIR),
+        };
     }
 
     pub fn deinit(k: Kernels) void {
@@ -141,8 +213,13 @@ pub fn look(sc: *Scope, k: *const Kernels, part: *const dsv41.HeadPart, u: Upper
     const masked = mask.ctx != null;
     const near = try ends.launch(sc, k.coarse, &.{ x, u.w, part.lin.s, part.lin.b }, .{ .shape = .{ n, 0 }, .dims = 1, .dt = .float32 }, n * 8, 64, .{.{ "K", d }});
     // Without a mask the kernels do not read `blocked`.
-    const bar = try ends.launch(sc, if (rings) k.lead_ring else k.lead, &.{ near, if (masked) mask else x, x, part.lin.w, part.lin.s, part.lin.b }, .{ .shape = .{ if (rings) told else 2, 0 }, .dims = 1, .dt = .float32 }, 1024, 1024, .{ .{ "K", d }, .{ "N", n }, .{ "LO", part.lo }, .{ "MASKED", @as(usize, @intFromBool(masked)) } });
+    const bar = try ends.launch(sc, if (rings) k.lead_ring else k.lead, &.{ near, if (masked) mask else x, x, scoredBy(part), part.lin.s, part.lin.b }, .{ .shape = .{ if (rings) told else 2, 0 }, .dims = 1, .dt = .float32 }, 1024, 1024, .{ .{ "K", d }, .{ "N", n }, .{ "LO", part.lo }, .{ "MASKED", @as(usize, @intFromBool(masked)) } });
     return .{ near, bar };
+}
+
+/// The weights that give a column's score: the kernels are `Kernels.init`'s for the same.
+fn scoredBy(part: *const dsv41.HeadPart) A {
+    return if (part.own) |o| o.w else part.lin.w;
 }
 
 /// Gathers both ranks' `bar` F32 `[4]` in rank order, F32 `[8]`: one call more on the link, so both ranks give it or neither.
@@ -172,7 +249,7 @@ pub fn pick(sc: *Scope, k: *const Kernels, part: *const dsv41.HeadPart, u: Upper
     const near, const bar = try look(sc, k, part, u, x, mask, share != null);
     const both = if (share) |gather| try sc.keep(try gather(bar)) else none;
     if (both.ctx != null and !ends.is(both, .float32, &.{2 * told})) return error.HeadFloorShape;
-    const ins = [_]A{ near, bar, u.far, if (masked) mask else x, x, part.lin.w, part.lin.s, part.lin.b, both };
+    const ins = [_]A{ near, bar, u.far, if (masked) mask else x, x, scoredBy(part), part.lin.s, part.lin.b, both };
     const some = try ends.launch(sc, if (share != null) k.rest_pair else k.rest, ins[0 .. ins.len - @intFromBool(share == null)], .{ .shape = .{ n / 32 * 3, 0 }, .dims = 1, .dt = .float32 }, n, 64, .{ .{ "K", d }, .{ "LO", part.lo }, .{ "MASKED", @as(usize, @intFromBool(masked)) } });
     const best, const full = try ends.launches(2, sc, k.last, &.{some}, .{ .{ .shape = .{ 1, 2 }, .dt = .float32 }, .{ .shape = .{ 1, 0 }, .dims = 1, .dt = .float32 } }, 1024, 1024, .{.{ "N", n }});
     // No launch waits for `both`, so the last one may end before the CPU writes it: a node on the link's stream, behind the gather, holds its buffer.

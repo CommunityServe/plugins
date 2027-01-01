@@ -9,6 +9,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const few_rows = @import("deepseek_v41/prompt/few_rows.zig");
 const batch = @import("deepseek_v41/batch.zig");
 const attn = @import("deepseek_v41/decode/attn.zig");
 const wo_a = @import("deepseek_v41/decode/wo_a.zig");
@@ -673,12 +674,37 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
         y.* = try wo_a.apply(&sc, m, &m.layers[0], m.dec.wo_a, inv, meta, p.acc, p.m, p.l) orelse return error.LoneWoADeclined;
         try dsv41.evalAll(lone[i .. i + 1]);
     }
+    // The words of each row's own launch, but where the codes in blocks serve (2 to 8 rows): that form rounds the heads first and sums in another order.
     // Include odd runs past three, where the vector loop takes a final unpaired row.
-    for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
+    var plain = m.layers[0];
+    try testing.expect(m.dec.wo_a_few != null and plain.wo_a.blocks.ctx != null);
+    plain.wo_a.blocks = .{ .ctx = null };
+    for ([_]*const dsv41.Layer{ &plain, &m.layers[0] }) |ly| for (2..17) |n| {
+        const got = try batch.joinedWoA(&sc, m, ly, m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
-        for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
-    }
+        if (ly == &plain or !wo_a.servesFew(n)) {
+            for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
+            continue;
+        }
+        const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, try sc.concat(lone[0..n], 0), got, n, @intCast(mlx.getShape(got)[1]));
+        errdefer std.debug.print("wo_a of {d} rows from codes in blocks beside each row's own launch: {any}\n", .{ n, diff });
+        try testing.expect(diff.equal < 1 and diff.worst < 0.01 and diff.control > 0.5);
+        // There, too, a row's words do not depend on the rows beside it.
+        var bit: usize = 1;
+        while (bit < n) : (bit *= 2) for ([_]usize{ 0, bit }) |side| {
+            var places = at;
+            var mixed = parts;
+            for (places[0..n], mixed[0..n], at[8..][0..n], parts[8..][0..n], 0..) |*o, *p, pos, other, i| if (i & bit != side) {
+                o.*, p.* = .{ pos, other };
+            };
+            const beside = try batch.joinedWoA(&sc, m, ly, m.batch.wo_a.?, places[0..n], null, mixed[0..n]) orelse return error.BatchWoADeclined;
+            for (0..n) |i| if (i & bit == side) {
+                const row = try sc.slice(beside, 0, i, i + 1);
+                try dsv41.evalAll(&.{row});
+                try expectRow("wo_a in blocks", got, n, i, row);
+            };
+        };
+    };
 
     // The compiled fallback separates the merge from wo_a. Include a single request
     // with a different split count between two longer runs.
@@ -738,6 +764,105 @@ fn checkMoeTwin(m: *dsv41.Dsv41Model) !void {
             try expectRow("moe_twin", y, n, i, experts[i]);
         }
     }
+}
+
+/// A prompt's piece of few rows has the words of the same rows in a step on supported shapes, and any other piece the words of the prompt's
+/// launches. The two differ by rounding only.
+fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
+    defer few_rows.set(true);
+    const cap = few_rows.most + 8;
+    const ly = &m.layers[0];
+    const k = 2;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(61);
+    const x = try randomArray(&sc, rnd.random(), &.{ cap, @intCast(m.cfg.hidden_size) }, m.act);
+    var routes: [cap][k]u32 = undefined;
+    for (&routes, 0..) |*r, i| {
+        r[i % 2] = 0;
+        r[1 - i % 2] = @intCast(1 + i % 3);
+    }
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
+    const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
+    for ([_]usize{ 16, 17, 32, 33, 128, few_rows.most, few_rows.most + 1 }) |n| {
+        const h = try sc.slice(x, 0, 0, n);
+        const ids = try sc.slice(idx, 0, 0, n);
+        const wts = try sc.slice(weights, 0, 0, n);
+        const step = try dsv41.moeFused(&sc, m, ly, h, ids, wts) orelse return error.StepExpertsDeclined;
+        const prompt = try dsv41.moePartial(&sc, m, ly, h, ids, wts);
+        for ([_]bool{ false, true }) |on| {
+            few_rows.set(on);
+            const got = try dsv41.promptExperts(&sc, m, ly, h, ids, wts);
+            try dsv41.evalAll(&.{ step, prompt, got });
+            try expectRows("prompt end", got, n, 0, if (on and n > 16 and n <= few_rows.alone_most) step else prompt);
+        }
+        const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, step, prompt, n, @intCast(m.cfg.hidden_size));
+        try testing.expect(diff.control > 0.5);
+        try testing.expect(diff.worst < 0.01);
+    }
+}
+
+/// Check both width boundaries against the round launch and the prompt gathers.
+fn checkPromptNax(m: *dsv41.Dsv41Model) !void {
+    const nax = @import("deepseek_v41/decode/moe_nax.zig");
+    defer few_rows.set(true);
+    const cap = few_rows.alone_most + 1;
+    const ly = &m.layers[0];
+    const k = 2;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(62);
+    const x = try randomArray(&sc, rnd.random(), &.{ cap, @intCast(m.cfg.hidden_size) }, m.act);
+    var routes: [cap][k]u32 = undefined;
+    for (&routes, 0..) |*r, i| {
+        r[i % 2] = 0;
+        r[1 - i % 2] = @intCast(1 + i % 3);
+    }
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
+    const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
+    for ([_]usize{ 192, 193, 224, 256, 320, 383, 384, cap }) |n| {
+        var s = dsv41.Scope.init(gpa, m.s);
+        defer s.deinit();
+        const h = try s.slice(x, 0, 0, n);
+        const ids = try s.slice(idx, 0, 0, n);
+        const wts = try s.slice(weights, 0, 0, n);
+        const prompt = try dsv41.moePartial(&s, m, ly, h, ids, wts);
+        const step = if (n <= few_rows.alone_most)
+            try dsv41.moeFused(&s, m, ly, h, ids, wts) orelse return error.StepExpertsDeclined
+        else
+            prompt;
+        few_rows.set(true);
+        const got = try dsv41.promptExperts(&s, m, ly, h, ids, wts);
+        try dsv41.evalAll(&.{ step, prompt, got });
+        try testing.expectEqual(@as(u32, @intFromBool(n <= few_rows.alone_most)), few_rows.ran);
+        try expectRows("prompt nax", got, n, 0, if (n <= few_rows.alone_most) step else prompt);
+        if (n <= few_rows.alone_most) {
+            const diff = try nax.compare(&s, step, prompt, n, @intCast(m.cfg.hidden_size));
+            try testing.expect(diff.control > 0.5 and diff.worst < 0.01);
+        }
+    }
+}
+
+/// `checkPromptEnd`, then a whole prompt of 40 rows on the reference gathers and on the step launches: every layer's experts take the launches it names.
+pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, false);
+    defer rig.close();
+    try checkPromptEnd(rig.m.mdl);
+    try checkPromptNax(rig.m.mdl);
+    defer few_rows.set(true);
+    const wide = std.mem.indexOfScalar(usize, &lens, 40).?;
+    var out: [2][]const f32 = undefined;
+    for (&out, [_]bool{ false, true }) |*o, on| {
+        few_rows.set(on);
+        o.* = try rig.prompt(1, wide);
+        rig.release(1);
+        try testing.expectEqual(if (on) rig.m.mdl.n_layers else 0, few_rows.ran);
+    }
+    // No limit on how far the logits move: rounding of this size in the prompt's own launches moves this small model's further.
+    try testing.expect(!std.mem.eql(f32, out[0], out[1]));
+    for (out[1]) |x| try testing.expect(std.math.isFinite(x));
 }
 
 fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {

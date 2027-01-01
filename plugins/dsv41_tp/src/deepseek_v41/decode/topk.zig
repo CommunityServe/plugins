@@ -229,34 +229,83 @@ pub fn selectWideG(sc: *Scope, g: Geom, k: *const Kernels, scores: A, p0: usize,
 }
 
 fn selectRows(sc: *Scope, g: Geom, k: *const Kernels, a: Args, max_rows: usize) !?Out {
+    const b = try beginRows(sc, g, k, a, max_rows) orelse return null;
+    return try b.finish(sc, k);
+}
+
+/// How a call's picks are made. The rows of a call share it.
+const Route = union(enum) {
+    /// In registers, from the scores or the candidates' scores.
+    direct: Plan,
+    /// The best blocks and the picks inside them, in one launch.
+    whole: Plan,
+    /// The best blocks a chunk at a time, then a merge that reads them.
+    long: Long,
+
+    /// Null where no instantiation covers `n` scores a row. `gather`: they are the scores of candidate blocks. `made`: the row is the
+    /// candidate source's and has more than `g.kb` blocks.
+    fn of(g: Geom, tg: usize, rows: usize, n: usize, gather: bool, made: bool) ?Route {
+        if (gather or (!made and n <= route_ept * tg)) return .{ .direct = pickPlan(g, tg, rows, n, gather) orelse return null };
+        const kbl = if (made) g.kb else g.k + 1;
+        if (wholePlan(g, tg, rows, n, kbl)) |plan| return .{ .whole = plan };
+        return .{ .long = longPlans(g, tg, rows, n, kbl) orelse return null };
+    }
+};
+
+/// Whether `select` takes `rows` rows of `n` scores, read off the shape alone: `gather` with candidate blocks, `made` at their source.
+pub fn serves(g: Geom, k: *const Kernels, rows: usize, n: usize, gather: bool, made: bool) bool {
+    if (rows < 1 or rows > decode.max_rows or n < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return false;
+    if (gather and n != g.kb * g.bs) return false;
+    return Route.of(g, @intCast(k.tg), rows, n, gather, made and ceilDiv(n, g.bs) > g.kb) != null;
+}
+
+/// A call whose first launch is made: all of it, but for a long row, whose merge `finish` adds.
+pub const Begun = struct {
+    out: Out,
+    merge: ?struct { ins: [4]A, plan: Plan, made: bool } = null,
+
+    /// The arrays the first launch makes: a caller with several calls lets each wait for all of them.
+    pub fn first(b: *Begun) [2]*A {
+        return if (b.merge) |*x| .{ &x.ins[2], &x.ins[3] } else .{ &b.out.picks, &b.out.cand };
+    }
+
+    pub fn finish(b: *const Begun, sc: *Scope, k: *const Kernels) !Out {
+        const x = b.merge orelse return b.out;
+        const out = try run(sc, k.merge, &x.ins, x.plan);
+        return .{ .picks = out[0], .cand = if (x.made) out[1] else none };
+    }
+};
+
+/// `select` up to its merge.
+pub fn begin(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, a: Args) !?Begun {
+    return beginRows(sc, Geom.of(m), k, a, decode.max_rows);
+}
+
+fn beginRows(sc: *Scope, g: Geom, k: *const Kernels, a: Args, max_rows: usize) !?Begun {
     if (mlx.mlx_array_dtype(a.scores) != .float32) return null;
     const sh = mlx.getShape(a.scores);
     if (sh.len != 2 or sh[0] < 1 or sh[0] > max_rows or sh[1] < 1 or g.k == 0 or g.k > 1024 or g.bs == 0 or g.kb == 0) return null;
     const rows: usize = @intCast(sh[0]);
     const n: usize = @intCast(sh[1]);
-    const tg: usize = @intCast(k.tg);
-    const meta = try keep(sc, mlx.mlx_array_new_data(&[_]i32{ @intCast(a.p0), @intCast(a.ratio) }, &[_]c_int{2}, 1, .int32));
-    if (a.cand.ctx != null) {
+    const gather = a.cand.ctx != null;
+    if (gather) {
         const csh = mlx.getShape(a.cand);
         if (csh.len != 2 or csh[0] != sh[0] or csh[1] != g.kb or n != g.kb * g.bs) return null;
-        const plan = pickPlan(g, tg, rows, n, true) orelse return null;
-        return .{ .picks = (try run(sc, k.pick, &.{ a.scores, meta, a.cand }, plan))[0] };
     }
     const made = a.made and ceilDiv(n, g.bs) > g.kb;
-    if (!made and n <= route_ept * tg) {
-        const plan = pickPlan(g, tg, rows, n, false) orelse return null;
-        return .{ .picks = (try run(sc, k.pick, &.{ a.scores, meta, k.absent }, plan))[0] };
+    const route = Route.of(g, @intCast(k.tg), rows, n, gather, made) orelse return null;
+    const meta = try keep(sc, mlx.mlx_array_new_data(&[_]i32{ @intCast(a.p0), @intCast(a.ratio) }, &[_]c_int{2}, 1, .int32));
+    switch (route) {
+        .direct => |plan| return .{ .out = .{ .picks = (try run(sc, k.pick, &.{ a.scores, meta, if (gather) a.cand else k.absent }, plan))[0] } },
+        .whole => |plan| {
+            const out = try run(sc, k.blocks, &.{ a.scores, meta }, plan);
+            return .{ .out = .{ .picks = out[0], .cand = if (made) out[1] else none } };
+        },
+        .long => |long| {
+            const pairs = try run(sc, k.chunk, &.{ a.scores, meta }, long.chunk);
+            return .{ .out = undefined, .merge = .{ .ins = .{ a.scores, meta, pairs[0], pairs[1] }, .plan = long.merge, .made = made } };
+        },
     }
-    const kbl = if (made) g.kb else g.k + 1;
-    var out: [2]A = undefined;
-    if (wholePlan(g, tg, rows, n, kbl)) |plan| {
-        out = try run(sc, k.blocks, &.{ a.scores, meta }, plan);
-    } else {
-        const long = longPlans(g, tg, rows, n, kbl) orelse return null;
-        const pairs = try run(sc, k.chunk, &.{ a.scores, meta }, long.chunk);
-        out = try run(sc, k.merge, &.{ a.scores, meta, pairs[0], pairs[1] }, long.merge);
-    }
-    return .{ .picks = out[0], .cand = if (made) out[1] else none };
 }
 
 /// `select`'s picks where every key is a pick: a call of `rows` rows at positions p0.. over `n` keys at `ratio`, no
@@ -276,6 +325,18 @@ pub fn reachPicks(sc: *Scope, g: Geom, k: *const Kernels, rows: usize, n: usize,
 
 /// One launch of `kern` on `ins`, the outputs' arrays kept by the scope.
 fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, plan: Plan) ![2]A {
+    if (@import("builtin").is_test) if (decode.stand_in) |make| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("{d} {d} {d}", .{ plan.threads[0], plan.threads[1], plan.tg });
+        for (plan.targs[0..plan.n_targs]) |t| try w.print(" {s}={any}", .{ t.name, t.v });
+        var made: [2]A = .{ none, none };
+        for (made[0..plan.n_outs], plan.outs[0..plan.n_outs], 0..) |*o, spec, i| {
+            try w.print(" out{d}", .{i});
+            o.* = try keep(sc, try make(ins, w.buffered(), spec.shape[0..spec.ndim], spec.dt, sc.s));
+        }
+        return made;
+    };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (plan.outs[0..plan.n_outs]) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &o.shape, o.ndim, o.dt));

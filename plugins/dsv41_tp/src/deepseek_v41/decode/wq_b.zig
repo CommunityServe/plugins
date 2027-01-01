@@ -40,13 +40,11 @@ fn stepGroups(lone: bool, rows: usize) usize {
     return if ((lone and rows == 1) or narrow.query(rows)) 2 * groups() else groups();
 }
 
-test "dsv41_tp wq_b: only a row alone, and two and three with the setting on, are dealt to twice the threadgroups" {
+test "dsv41_tp wq_b: only a lone row and widths two and three get double the threadgroups" {
     const t = std.testing;
     try t.expectEqual(2 * groups(), stepGroups(true, 1));
     try t.expectEqual(groups(), stepGroups(false, 1));
-    for (2..9) |rows| try t.expectEqual(groups(), stepGroups(true, rows));
-    defer narrow.set(false);
-    narrow.set(true);
+    for (2..9) |rows| try t.expectEqual(if (rows <= 3) 2 * groups() else groups(), stepGroups(true, rows));
     for (1..9) |rows| try t.expectEqual(if (rows == 2 or rows == 3) 2 * groups() else groups(), stepGroups(false, rows));
 }
 
