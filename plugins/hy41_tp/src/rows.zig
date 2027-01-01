@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
+const forms = @import("forms.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -15,9 +16,39 @@ const shape = kit.mlx_ops.shape;
 
 pub const Token = fast.indexer.Token;
 
+/// Only a single user's prompt. Both halves remember the full pass length.
+pub const Prompt = struct {
+    rows: usize,
+    rank: u32,
+
+    pub fn of(mode: kit.abi.plugin.Mode, users: usize, counts: []const u32, rows: usize, rank: u32) ?Prompt {
+        if (mode != .prefill or users != 1 or counts.len != 0) return null;
+        return .{ .rows = rows, .rank = rank };
+    }
+
+    pub fn wholeRank(p: Prompt, rows: usize) ?u32 {
+        return if (p.rows == rows) p.rank else null;
+    }
+};
+
+test "hy41_tp reading: only an unsplit single prompt can sort, never rounds or riding rows" {
+    const t = std.testing;
+    const pass = Prompt.of(.prefill, 1, &.{}, 384, 1).?;
+    try t.expectEqual(1, pass.wholeRank(384).?);
+    try t.expectEqual(null, pass.wholeRank(192));
+    try t.expectEqual(null, pass.wholeRank(1));
+    try t.expectEqual(null, Prompt.of(.prefill, 1, &.{192}, 192, 0));
+    try t.expectEqual(null, Prompt.of(.prefill, 2, &.{}, 192, 0));
+    for ([_]kit.abi.plugin.Mode{ .batched_rows, .verify, .decode }) |mode|
+        try t.expectEqual(null, Prompt.of(mode, 1, &.{}, 192, 0));
+}
+
 pub const Rows = struct {
     tokens: []const Token,
     users: usize,
+    /// A prompt and a small round can both be as wide as a large group.
+    large: bool = false,
+    prompt: ?Prompt = null,
     /// Where each user's rows start, and the end of the last one's.
     starts: []const u32,
     /// F32 `[rows, rotary]`, the cosines, then the sines: at each row's token on an indexed layer, at its group's first token there, and at
@@ -50,7 +81,7 @@ pub const Rows = struct {
         const both = try g.concat(&.{ try g.cos(angles), try g.sin(angles) }, 2);
         var sets: [3]A = undefined;
         for (&sets, 0..) |*s, i| s.* = try g.reshape(try g.sliceAxis(both, 0, @intCast(i), @intCast(i + 1)), &.{ @intCast(n), -1 });
-        return .{ .tokens = tokens, .users = users, .starts = starts, .indexed = sets[0], .group = sets[1], .window = sets[2] };
+        return .{ .tokens = tokens, .users = users, .large = c.mode == .batched_rows and forms.large(users), .starts = starts, .indexed = sets[0], .group = sets[1], .window = sets[2] };
     }
 
     pub fn deinit(r: *const Rows, g: *Graph) void {
@@ -114,6 +145,7 @@ pub const Rows = struct {
         return .{
             .tokens = tokens,
             .users = r.users,
+            .large = r.large,
             .starts = starts,
             .indexed = try r.leadingOf(g, r.indexed, 0, counts),
             .group = try r.leadingOf(g, r.group, 0, counts),
@@ -222,7 +254,12 @@ pub fn beside(g: *Graph, x: A, other: A) !A {
 /// `x`, which came over the link, as an array of the stream that makes `own`, computed once `first` is. The GPU waits for the CPU by a fast
 /// fence where both are submitted together, by a shared event where the GPU's part comes in a later call: this is the GPU's part.
 pub fn landed(g: *Graph, x: A, own: A, first: A) !A {
-    return tied(g, &.{ own, x }, &.{first});
+    return landedBehind(g, x, own, &.{first});
+}
+
+/// `landed`, once all of `first` are: the GPU makes them before it waits.
+pub fn landedBehind(g: *Graph, x: A, own: A, first: []const A) !A {
+    return tied(g, &.{ own, x }, first);
 }
 
 /// `x`, the ranks' sum, on its way from now on. The GPU waits for it only where the first launch that reads the result begins, so what is handed
@@ -247,14 +284,28 @@ pub fn hop(g: *Graph, x: A) !A {
 /// Made at the first use of a thread, for as long as it runs.
 threadlocal var relay: ?mlx.mlx_stream = null;
 
-/// The last of `xs`, computed once `first` are. MLX runs this on the stream of the first of `xs`.
+/// Each of `xs`, computed once all of them and `first` are.
+pub fn together(g: *Graph, xs: []A, first: []const A) !void {
+    const out = try ties(xs, first);
+    defer _ = mlx.mlx_vector_array_free(out);
+    for (xs, 0..) |*x, i| x.* = try g.call(mlx.mlx_vector_array_get, .{ out, i });
+}
+
+/// The last of `xs`, computed once `first` are.
 fn tied(g: *Graph, xs: []const A, first: []const A) !A {
+    const out = try ties(xs, first);
+    defer _ = mlx.mlx_vector_array_free(out);
+    return g.call(mlx.mlx_vector_array_get, .{ out, xs.len - 1 });
+}
+
+/// MLX runs this on the stream of the first of `xs`. The caller frees it.
+fn ties(xs: []const A, first: []const A) !mlx.mlx_vector_array {
     const all = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(all);
     const deps = mlx.mlx_vector_array_new_data(first.ptr, first.len);
     defer _ = mlx.mlx_vector_array_free(deps);
     var out = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(out);
+    errdefer _ = mlx.mlx_vector_array_free(out);
     try mlx.check(mlx.mlx_depends(&out, all, deps));
-    return g.call(mlx.mlx_vector_array_get, .{ out, xs.len - 1 });
+    return out;
 }

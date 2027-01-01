@@ -32,7 +32,7 @@ pub fn pickOfTwo(g: *Graph, both: Array) !Array {
 }
 
 /// `normedProduct` of row `id[0]` of an embedding.
-pub var token_kernel: l.Kernel = .{
+const token_spec = l.Kernel{
     .name = "hy41tp_pick_token",
     .inputs = &.{ "x", "id", "norm", "w", "s", "b", "eps" },
     .outputs = &.{"out"},
@@ -46,13 +46,17 @@ pub var token_kernel: l.Kernel = .{
         break :body text;
     },
 };
+pub var token_kernel = token_spec;
+var token_bf = l.Projection.init(token_spec, 3);
 
-pub var low_kernel: l.Kernel = .{
+const low_spec = l.Kernel{
     .name = "hy41tp_pick_low",
     .inputs = &.{ "row", "token", "w", "s", "b", "scale", "slot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/pick_low.metal"),
 };
+pub var low_kernel = low_spec;
+var low_bf = l.Projection.init(low_spec, 2);
 
 /// `pick_row` of the sum of two rows, with a number that goes over the link beside its two.
 pub var chain_kernel: l.Kernel = .{
@@ -84,7 +88,7 @@ pub fn chains(g: *const Graph, c: *const Chain) bool {
     const low = shape(c.down.w)[0];
     // As in `normedWidth`: MLX multiplies other shapes by another kernel.
     if (in > 4096 or @rem(in, 512) != 0 or @rem(low, 8) != 0) return false;
-    return l.is(c.embed, .bfloat16, e) and l.is(c.row, .bfloat16, r) and l.is(c.logits, .float32, o) and c.down.has(&.{low}, in, 8) and c.out.has(&.{o[2]}, low, 8) and
+    return l.is(c.embed, .bfloat16, e) and l.is(c.row, .bfloat16, r) and l.is(c.logits, .float32, o) and c.down.supports(low, in) and c.out.supports(o[2], low) and
         shape(c.scale).len == 1 and shape(c.scale)[0] >= r[1] and l.is(c.scale, .bfloat16, shape(c.scale)) and l.ready(g.s);
 }
 
@@ -92,16 +96,16 @@ pub fn chains(g: *const Graph, c: *const Chain) bool {
 pub fn chainLow(g: *Graph, c: *const Chain, id: Array, at: c_int) !Array {
     const k = shape(c.norm)[0];
     const both = shape(c.row)[2];
-    const token = try l.launch(g, &token_kernel, &.{ c.embed, id, c.norm, c.token.w, c.token.scales, c.token.biases, try g.fromSlice(f32, &.{c.eps}, &.{1}) }, .{ .grid = .{ both * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, both }, .bfloat16 }});
+    const token = try token_bf.run(g, &token_kernel, &.{ c.embed, id, c.norm, c.token.w, c.token.scales, c.token.biases, try g.fromSlice(f32, &.{c.eps}, &.{1}) }, .{ .grid = .{ both * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, both }, .bfloat16 }});
     const n = shape(c.down.w)[0];
-    const out = try l.launch(g, &low_kernel, &.{ c.row, token[0], c.down.w, c.down.scales, c.down.biases, c.scale, try g.fromSlice(i32, &.{at}, &.{1}) }, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", @divExact(both, 2) }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
+    const out = try low_bf.run(g, &low_kernel, &.{ c.row, token[0], c.down.w, c.down.scales, c.down.biases, c.scale, try g.fromSlice(i32, &.{at}, &.{1}) }, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", @divExact(both, 2) }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
     return out[0];
 }
 
 /// The largest of draft `at`'s logits corrected by `low`, its place behind `from`, and `says` F32 of one number, F32 `[1, 4]`, for `pickOfTwo`.
 pub fn chainPick(g: *Graph, c: *const Chain, low: Array, says: Array, from: f32, at: c_int) !Array {
     const n = shape(c.logits)[2];
-    const more = try c.out.times(g, low, 8);
+    const more = try c.out.times(g, low, if (c.out.scales.ctx == null) 0 else 8);
     const out = try l.launch(g, &chain_kernel, &.{ c.logits, more, says, try g.fromSlice(f32, &.{from}, &.{1}), try g.fromSlice(i32, &.{at}, &.{1}) }, .{ .grid = .{ 1024, 1, 1 }, .group = 1024 }, &.{.{ "N", n }}, 1, .{.{ &.{ 1, 4 }, .float32 }});
     return out[0];
 }

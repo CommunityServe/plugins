@@ -30,6 +30,17 @@ pub const Form = union(enum) {
     }
 };
 
+/// Let a small target round use the eight-gate mix of a larger group.
+/// Form.of chooses sixteen slices throughout this interval.
+pub fn smallPairs(users: usize, rows: usize) bool {
+    return users >= 2 and users <= 4 and rows >= 17 and rows <= 40;
+}
+
+/// Short prompt passes use pairs on the same slices as the ordinary mix.
+pub fn promptPairs(rows: usize) bool {
+    return rows >= 128 and rows <= round_most;
+}
+
 /// The rows' streams and what the last sublayer adds to them: `h[i] + gates[4 + i] * rms_norm(y, norm)`.
 pub const Streams = struct {
     /// F32 `[R, 4, D]`.
@@ -39,8 +50,11 @@ pub const Streams = struct {
     /// The sublayer's output before its own norm, BF16 `[R, D]`, and that norm's weight F32 `[D]`.
     y: Array,
     norm: Array,
-    /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few where `forms.Form.inside` says so.
+    /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few.
     waits: bool = false,
+    large: bool = false,
+    /// `h` is a buffer that `enter` made and that no launch but the next `enter` reads. That one may write the new streams over it (`in_place`).
+    own: bool = false,
 };
 
 /// One hyper-connection's weights, F32.
@@ -62,6 +76,14 @@ pub const Entered = struct {
     /// The streams, for `Streams` with the sublayer's output.
     h: Array,
     gates: Array,
+    /// For `Streams.own`.
+    own: bool = false,
+
+    /// An array that `enter`'s own launch made, for who asks which stream and launch that was (`rows.landed`). Written in place `h` is the array of
+    /// a layer before, handed over long ago: MLX knows no stream of it any more and would take the link's.
+    pub fn made(e: *const Entered) Array {
+        return if (in_place and e.own) e.gates else e.h;
+    }
 };
 
 pub const Refusal = enum { no_gpu, width, formats };
@@ -92,7 +114,7 @@ const inputs = [_][*:0]const u8{ "y", "y_norm", "gates_in", "stream_in", "eps" }
 const row_inputs = inputs ++ [_][*:0]const u8{ "fn", "scale", "base", "x_norm", "counter" };
 const row_outputs = [_][*:0]const u8{ "x", "gates", "stream", "parts" };
 pub var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row.metal") };
-/// For one row, or a few (`forms.Form.again`). It reads `stream_in` after it has written `stream`. MLX gives each output of such a launch a buffer of its own (`CustomKernel::eval_gpu`).
+/// For one row, or a few. It reads `stream_in` after it has written `stream`. MLX gives each output of such a launch a buffer of its own (`CustomKernel::eval_gpu`).
 pub var row_one_kernel: l.Kernel = .{ .name = "hy41tp_hc_row_one", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row_one.metal") };
 const five_outputs = row_outputs ++ [_][*:0]const u8{"coeff"};
 /// The same, whose last threadgroup also gives `coeff`.
@@ -109,10 +131,8 @@ pub const rows_prologue = waits.replaced(waits.prologue, "mlxserve_wait_get(y, 4
 fn ofRows(comptime text: []const u8) [:0]const u8 {
     return waits.replaced(text, waits.prologue, rows_prologue, 1);
 }
-/// `row_kernel` and `row_one_kernel` that wait for `y`, for a few rows.
-pub var rows_wait_kernel: l.Kernel = .{ .name = "hy41tp_hc_rows_wait", .inputs = &row_inputs, .outputs = &row_outputs, .body = rows_wait_text, .header = waits.header };
+/// `row_one_kernel` that waits for `y`, for a few rows.
 pub var rows_again_wait_kernel: l.Kernel = .{ .name = "hy41tp_hc_rows_again_wait", .inputs = &row_inputs, .outputs = &row_outputs, .body = rows_again_wait_text, .header = waits.header };
-pub const rows_wait_text = ofRows(waits.waiting(@embedFile("kernels/hc_row.metal"), "const uint lane = thread_index_in_simdgroup", &.{.{ "y[row * D + d]", "landed[d]", 2 }}));
 pub const rows_again_wait_text = ofRows(row_wait_text);
 
 /// `row_five_kernel` that waits for `y`, and behind its NT threadgroups those of q_a's and kv_a's products of the five rows (`five.metal`). Metal
@@ -122,6 +142,13 @@ pub var five_wait_kernel: l.Kernel = .{
     .inputs = &(row_inputs ++ [_][*:0]const u8{ "q_w", "q_s", "q_b", "kv_w", "kv_s", "kv_b" }),
     .outputs = &(five_outputs ++ [_][*:0]const u8{ "q_rows", "kv_rows" }),
     .body = five_wait_text,
+    .header = waits.header,
+};
+var five_wait_plain_kernel: l.Kernel = .{
+    .name = "hy41tp_hc_five_wait_bf16",
+    .inputs = &(row_inputs ++ [_][*:0]const u8{ "q_w", "kv_w" }),
+    .outputs = &(five_outputs ++ [_][*:0]const u8{ "q_rows", "kv_rows" }),
+    .body = l.bf16 ++ five_wait_text,
     .header = waits.header,
 };
 pub const five_wait_text = joined: {
@@ -134,7 +161,46 @@ const five_part = waits.replaced(
     @embedFile("kernels/five_part.metal"),
     1,
 );
-var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
+var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = mix_header };
+/// The same words in less time: the squares' loop, one float a turn, is unrolled, and a slice, which lies within one stream, takes its gate once
+/// and its columns two at a time. 20 us less a launch in 16 slices, 28 to 31 in 4.
+var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(full)"), mixPairs("hy41tp_hc_mix_pairs4", "unroll_count(4)") };
+const round_most = 384;
+/// Whether such a call writes the new streams over the old where `Streams.own` lets it: those lines are in the cache, a new buffer's are not. Same words.
+/// MLX is not told of that write. The order holds without it: the close reads this launch's `parts`, and the next launch on these streams the close's gates.
+/// Only a test turns it off.
+pub var in_place = true;
+/// Launches that did.
+pub var placed: usize = 0;
+var place_kernel: l.Kernel = .{ .name = "hy41tp_hc_place", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{"parts"}, .body = place_text, .header = mix_header };
+const place_text = l.edited(pairsText("unroll_count(4)"), "*(device float2*)(stream + r * K", "*(device float2*)(stream_in + r * K");
+const mix_header = "#include <metal_simdgroup_matrix>\n";
+fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
+    return .{ .name = name, .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = pairsText(unroll), .header = mix_header };
+}
+fn pairsText(comptime unroll: []const u8) [:0]const u8 {
+    const squares = l.edited(@embedFile("kernels/hc_mix.metal"), "  if (r0 + sg < rows) for (int d = lane;", "  if (r0 + sg < rows)\n#pragma clang loop unroll_count(32)\n  for (int d = lane;");
+    const gate = l.edited(squares, "for (int k0 = first; k0 < first + KS; k0 += 8) {",
+        \\static_assert(NT % HC == 0, "a slice within one stream");
+        \\const int jh = slice / (NT / HC);
+        \\const float gate = gates_in[r * 8 + HC + jh];
+        \\
+    ++ "#pragma clang loop " ++ unroll ++ "\nfor (int k0 = first; k0 < first + KS; k0 += 8) {");
+    return l.edited(gate,
+        \\  if (live) for (int j = 0; j < 2; ++j) {
+        \\    const int k = k0 + mc + j, d = k % D;
+        \\    v[j] = fma(gates_in[r * 8 + HC + k / D], y_norm[d] * (float(y[r * D + d]) * yinv[mr]), stream_in[r * K + k]);
+        \\    stream[r * K + k] = v[j];
+        \\  }
+    ,
+        \\  if (live) {
+        \\    const int d = k0 + mc - jh * D;
+        \\    const float2 yy = float2(float(y[r * D + d]), float(y[r * D + d + 1])), nn = float2(y_norm[d], y_norm[d + 1]);
+        \\    v = fma(float2(gate), nn * (yy * yinv[mr]), *(const device float2*)(stream_in + r * K + k0 + mc));
+        \\    *(device float2*)(stream + r * K + k0 + mc) = v;
+        \\  }
+    );
+}
 var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
 
@@ -165,11 +231,18 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
         .eight => |slices| {
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
-            const mixed = try l.launch(g, &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
-                .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
-            });
+            const parts: l.Out = .{ &.{ eights * slices, 72 }, .float32 };
+            const at: l.Grid = .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 };
+            const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
+            // Measured with Hy4.1's streams, in 16 slices and in 4.
+            const unrolled = (x.large or r > round_most) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const mixed: [2]Array = if (in_place and x.own and r > round_most and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
+                placed += 1;
+                break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
+            } else try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &args, at, &ints, 2, .{ .{ sh, .float32 }, parts });
+            if (unrolled and r <= round_most) forms.launched(.pairs);
             const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });
-            return .{ .x = out[0], .gates = out[1], .h = mixed[0] };
+            return .{ .x = out[0], .gates = out[1], .h = mixed[0], .own = true };
         },
     }
 }
@@ -185,7 +258,9 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
     const few: usize = @intCast(r);
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
-    const again = forms.takes(.again, few);
+    // The same sums as row_kernel. At 9..16 the sum has already landed.
+    const extra = !five and d == 3072 and forms.extended(few, .streams);
+    const again = forms.few(few) or extra;
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
     const kernel = if (five)
@@ -194,11 +269,14 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
         (if (x.waits) &row_wait_kernel else &row_one_kernel)
     else if (again)
         (if (x.waits) &rows_again_wait_kernel else &row_one_kernel)
-    else if (x.waits) &rows_wait_kernel else &row_kernel;
+    else
+        &row_kernel;
     const outs = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } };
-    return l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
+    const result = try l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
         .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
     }, if (five) 5 else 4, if (five) outs ++ [_]l.Out{.{ &.{8}, .float32 }} else outs);
+    if (extra) forms.launched(.streams);
+    return result;
 }
 
 /// `enter` for one row that `refusal` serves, and the numbers which join products of five rows to one of `x` (`five.zig`), F32 `[8]`.
@@ -217,7 +295,10 @@ pub fn enterWithProducts(g: *Graph, x: Streams, site: *const Site, eps: Eps, q: 
     const cut: Cut = .{};
     const n = [2]c_int{ kit.mlx_ops.shape(q.w)[0], kit.mlx_ops.shape(kv.w)[0] };
     const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
-    const out = try l.launch(g, &five_wait_kernel, &.{ x.y, x.norm, x.gates, x.h, try epsArray(g, eps), site.mixes, site.scale, site.base, site.norm, counter, q.w, q.scales, q.biases, kv.w, kv.scales, kv.biases }, .{
+    const plain = q.scales.ctx == null;
+    const common = [_]Array{ x.y, x.norm, x.gates, x.h, try epsArray(g, eps), site.mixes, site.scale, site.base, site.norm, counter };
+    const args: []const Array = if (plain) &(common ++ [_]Array{ q.w, kv.w }) else &(common ++ [_]Array{ q.w, q.scales, q.biases, kv.w, kv.scales, kv.biases });
+    const out = try l.launch(g, if (plain) &five_wait_plain_kernel else &five_wait_kernel, args, .{
         .grid = .{ (cut.slices + @divExact(n[0] + n[1], product_outputs)) * cut.threads, 1, 1 },
         .group = cut.threads,
     }, &.{

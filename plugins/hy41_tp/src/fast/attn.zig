@@ -5,7 +5,9 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
-const after = @import("../rows.zig").after;
+const order = @import("../rows.zig");
+const keys = @import("keys.zig");
+const forms = @import("../forms.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -41,6 +43,8 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
+    /// `keys.rowsOf` it, where a load made them. One row and 9 to 16 rows stay with the codes.
+    keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
     rows: []const Row,
@@ -59,8 +63,14 @@ pub const Call = struct {
     /// call, and the gate's product beside the reads (`gateBehind`). The matrix unit works out 16 rows however many there are. The two round
     /// otherwise, so a row beside others keeps the matrix unit's words.
     alone: bool = false,
+    /// Whether the gate's product goes beside the reads for more rows too.
+    gate_beside: bool = false,
     /// `absorbed` of `q`, where something else waits for it too.
     absorbed: ?Array = null,
+    /// The rows of all calls that `attendTogether` reads side by side with this one, its own among them.
+    round: usize = 0,
+    /// A small part can belong to a larger round.
+    large: bool = false,
 };
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
@@ -74,7 +84,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const h: c_int = if (ops.shape(c.sinks).len == 1) ops.shape(c.sinks)[0] else return .heads;
     if (h < 16 or @rem(h, 16) != 0) return .heads;
     if (!l.is(c.q, .bfloat16, &.{ r, h * value }) or !l.is(c.gate, .bfloat16, &.{ r, h * value }) or !l.is(c.angles, .float32, &.{ r, rotary }) or
-        ops.dtype(c.sinks) != .float32 or !c.kv_b.has(&.{h * (key + value)}, latent, 8)) return .formats;
+        ops.dtype(c.sinks) != .float32 or !c.kv_b.supports(h * (key + value), latent)) return .formats;
     for (c.kv) |x| {
         const sh = ops.shape(x);
         if (ops.dtype(x) != .bfloat16 or sh.len < 2 or sh[sh.len - 1] != row_width) return .formats;
@@ -113,28 +123,48 @@ pub fn userEnd(rows: []const Row, at: usize) usize {
     return end;
 }
 
-var absorb_kernel: l.Kernel = .{
+const absorb_spec = l.Kernel{
     .name = "hy41tp_absorb",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb.metal"),
     .header = nax_header,
 };
+pub var absorb_kernel = absorb_spec;
+var absorb_bf = l.Projection.init(absorb_spec, 1);
 
-pub var absorb_vec_kernel: l.Kernel = .{
+pub var absorb_four_kernel: l.Kernel = .{
+    .name = "hy41tp_absorb_four",
+    .inputs = &.{ "q", "w", "s", "b", "rot" },
+    .outputs = &.{"out"},
+    .body = blk: {
+        @setEvalBranchQuota(200_000);
+        const base = @embedFile("kernels/absorb.metal");
+        const start = std.mem.indexOf(u8, base, "#ifdef HY_BF16").?;
+        const end = std.mem.indexOf(u8, base, "constexpr auto desc").?;
+        break :blk base[0..start] ++ @embedFile("kernels/absorb_four.metal") ++ "\n" ++ base[end..];
+    },
+    .header = nax_header,
+};
+
+const absorb_vec_spec = l.Kernel{
     .name = "hy41tp_absorb_vec",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb_vec.metal"),
 };
+pub var absorb_vec_kernel = absorb_vec_spec;
+var absorb_vec_bf = l.Projection.init(absorb_vec_spec, 1);
 
 const out_inputs = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" };
-pub var out_vec_kernel: l.Kernel = .{
+const out_vec_spec = l.Kernel{
     .name = "hy41tp_out_vec",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/out_vec.metal"),
 };
+pub var out_vec_kernel = out_vec_spec;
+var out_vec_bf = l.Projection.init(out_vec_spec, 4);
 
 /// Whether a read of 1 to 7 splits takes a text for just as many: not once a load could not make them. Then it takes the one for 8.
 pub var short_rows_ready = true;
@@ -142,14 +172,17 @@ pub var short_rows_ready = true;
 /// attn_out of one row. A lane for each split: a text for each number of them up to 8, and one of 32 lanes, shorter where all are there.
 fn outRow(g: *Graph, args: *const [out_inputs.len]Array, h: c_int, splits: c_int) !Array {
     const most: c_int = if (splits > 8) max_splits else if (short_rows_ready) splits else 8;
-    return (try l.launch(g, &out_vec_kernel, args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ 1, h * value }, .bfloat16 }}))[0];
+    return (try out_vec_bf.run(g, &out_vec_kernel, args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ 1, h * value }, .bfloat16 }}))[0];
 }
+
+/// The loader can also warm makeRow with plain BF16 weights.
+pub const makes_bf16 = true;
 
 /// Has Metal compile the texts of `outRow`, on a layer's own `kv_b` and `sinks`: one first launched in a reply would stop it. MLX makes a text of its
 /// arguments' types, so they are those of `attendBy`. How many it made; none for a layer that the kernel does not serve.
 pub fn makeRow(g: *Graph, kv_b: l.Packed, sinks: Array) !usize {
     const h = kit.mlx_ops.shape(sinks)[0];
-    if (h != 16 and h != 32) return 0;
+    if ((h != 16 and h != 32) or !kv_b.supports(h * (key + value), latent)) return 0;
     const gate = try g.zeros(&.{ 1, h * value }, .bfloat16);
     const splits = [_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, max_splits };
     for (splits) |n| {
@@ -171,20 +204,30 @@ pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array
     if (sh.len != 1) return null;
     const h = sh[0];
     const c: Call = .{ .q = q, .angles = angles, .kv_b = kv_b, .kv = &.{}, .rows = &.{}, .sinks = sinks, .gate = q, .alone = true };
-    if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.has(&.{h * (key + value)}, latent, 8) or !l.ready(g.s)) return null;
+    if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.supports(h * (key + value), latent) or !l.ready(g.s)) return null;
     return try absorb(g, &c, 1, h);
 }
 
+/// `absorb` of a call whose picks are not there yet, for its `absorbed`. Null where `refusal` names a reason.
+pub fn absorbedRows(g: *Graph, c: *const Call) !?Array {
+    if (refusal(g.s, c) != null) return null;
+    return try absorb(g, c, @intCast(c.rows.len), kit.mlx_ops.shape(c.sinks)[0]);
+}
+
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
-fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
+pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
     const args = [_]Array{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles };
     const shape = [_]c_int{ r, h, row_width };
     if (vectorParts(c, r, h)) |parts| {
-        const y = try l.launch(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
+        const y = try absorb_vec_bf.run(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
         return y[0];
     }
+    // A BF16 `kv_b` has those rows itself.
+    if (c.keys orelse if (c.kv_b.scales.ctx == null) c.kv_b.w else null) |w| if (try keys.absorb(g, w, c.q, c.angles, h)) |y| return y;
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const out = try l.launch(g, &absorb_kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
+    // BF16 rows need no staging of a query in two pieces, so they have one text for every width.
+    const kernel = if (c.kv_b.scales.ctx != null and r > 1) &absorb_four_kernel else &absorb_kernel;
+    const out = try absorb_bf.run(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }
 
@@ -217,9 +260,22 @@ var attn_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
+pub const Cut = struct { chunk: c_int, splits: c_int, simdgroups: c_int };
+
+/// `today` for a round of several users, whose `round` rows, `wide` threadgroups each and split, are read side by side: the fewest splits that leave two
+/// threadgroups a core of the 80, at most eight tiles each, and only the simdgroups that score. Fewer sums to write and to join.
+/// `readCut` also uses the 28-row split for smaller rounds of 17 to 27 rows.
+pub fn fewer(round: usize, wide: usize, today: Cut) Cut {
+    if (round < 28) return today;
+    const tiles: usize = @intCast(today.splits);
+    var splits: usize = 4;
+    while (splits > 1 and round * wide * splits / 2 >= 160 and splits / 2 * 8 >= tiles) splits /= 2;
+    return .{ .chunk = today.chunk, .splits = @intCast(@min(splits, tiles)), .simdgroups = 4 };
+}
+
 /// How a launch cuts the longest list of keys: the keys of a tile, the threadgroups that share a row's tiles, and their simdgroups. Up to a
 /// draft's 8 rows take short tiles, which fill the GPU; the cut depends on nothing else, so a row's words are the same at every such count.
-pub fn cut(rows: usize, most: usize) struct { chunk: c_int, splits: c_int, simdgroups: c_int } {
+pub fn cut(rows: usize, most: usize) Cut {
     const chunk: usize = if (rows <= 8) 64 else 128;
     if (rows > decode_rows) return .{ .chunk = @intCast(chunk), .splits = 1, .simdgroups = 4 };
     return .{ .chunk = @intCast(chunk), .splits = @intCast((most + chunk - 1) / chunk), .simdgroups = 16 };
@@ -233,19 +289,40 @@ pub fn facts(g: *Graph, rows: []const Row) !Array {
 /// From the queries `[R, H, 576]` in the KV rows' space: each split's unnormalised sum `[R, H, S, 512]`, largest score and weight sum `[R, H, S]`.
 pub const Read = fn (g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array;
 
+/// A single cache and the drafter's own blocks keep their cuts and joins.
+fn shortTarget(c: *const Call) bool {
+    const r = c.rows.len;
+    return c.kv.len > 1 and c.own == null and (forms.few(r) or (r >= 17 and r <= 27)) and forms.enabled(.attention);
+}
+
+fn readCut(c: *const Call, wide: usize, length: usize) Cut {
+    const r = c.rows.len;
+    const round = @max(c.round, r);
+    if (shortTarget(c)) {
+        if (r <= 8) return cut(9, length); // 128 keys per tile.
+        // A 20 to 25 row window takes longer in two splits beside another one.
+        if (round < 28 or (wide == 2 and r >= 20 and r <= 25 and round >= 40 and round < 80))
+            return fewer(28, wide, cut(r, length));
+    }
+    const s = cut(r, length);
+    return if (c.large and c.kv.len > 1 and r <= decode_rows) fewer(round, wide, s) else s;
+}
+
 pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
     var most: usize = 0;
     for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
-    const s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
+    const wide = @divExact(h, 16);
+    const s = readCut(c, @intCast(wide), most + @as(usize, @intCast(groups)) * group);
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
-    const wide = @divExact(h, 16);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
-    return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
+    const out = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
+    if (shortTarget(c)) forms.launched(.attention);
+    return out;
 }
 
 var shared_kernel: l.Kernel = .{
@@ -316,13 +393,25 @@ fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]A
     return shared(g, c, q, r, h, blockFours(c.rows, &fours), 128);
 }
 
-var out_kernel: l.Kernel = .{
+const out_spec = l.Kernel{
     .name = "hy41tp_attn_out",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/attn_out.metal"),
     .header = nax_header,
 };
+var out_kernel = out_spec;
+var out_bf = l.Projection.init(out_spec, 4);
+
+const out_lanes_spec = l.Kernel{
+    .name = "hy41tp_attn_out_lanes",
+    .inputs = &out_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/attn_out_lanes.metal"),
+    .header = nax_header,
+};
+pub var out_lanes_kernel = out_lanes_spec;
+pub var out_lanes_bf = l.Projection.init(out_lanes_spec, 4);
 
 /// o_proj's input, BF16 `[R, H * 256]`: every head's values times its gate. Null where `refusal` names a reason.
 pub fn attend(g: *Graph, c: *const Call) !?Array {
@@ -332,7 +421,7 @@ pub fn attend(g: *Graph, c: *const Call) !?Array {
 /// The gate's product, encoded behind `read`, which does not wait for it: MLX walks the graph from its end, so of the two that this ties, the
 /// first is encoded last.
 pub fn gateBehind(g: *Graph, gate: Array, read: Array) !Array {
-    return after(g, gate, &.{read});
+    return order.after(g, gate, &.{read});
 }
 
 /// `attend` with the reads made by `read`, which must serve the call.
@@ -340,24 +429,77 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     if (refusal(g.s, c) != null) return null;
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
-    const p = try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h);
-    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
+    return try join(g, c, try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h), r, h);
+}
+
+/// Tests exercise the per-call reference on the same inputs as the batched kernel, in the batch's `fewer` splits: another cut rounds otherwise.
+pub var refuse_batch = false;
+
+/// `attend` of calls beside each other, whose heads are the same: every stage of all of them behind one barrier. MLX walks a layer of so many users
+/// depth first and encoded one call behind the other. The caches' appends go before the first read, or they would stand between two.
+/// False, and nothing in `outs`, where `refusal` names a reason for one of them.
+pub fn attendTogether(g: *Graph, calls: []Call, outs: []Array) !bool {
+    var caches: usize = 0;
+    var rows: usize = 0;
+    if (@import("builtin").is_test and refuse_batch) {
+        for (calls) |*c| rows += c.rows.len;
+        for (calls) |*c| c.round = rows;
+        return false;
+    }
+    for (calls) |*c| {
+        if (refusal(g.s, c) != null) return false;
+        caches += c.kv.len;
+        rows += c.rows.len;
+    }
+    const h = kit.mlx_ops.shape(calls[0].sinks)[0];
+    const kv = try g.a.alloc(Array, caches);
+    defer g.a.free(kv);
+    const parts = try g.a.alloc([3]Array, calls.len);
+    defer g.a.free(parts);
+    var at: usize = 0;
+    for (calls, outs) |*c, *q| {
+        c.round = rows;
+        q.* = c.absorbed orelse try absorb(g, c, @intCast(c.rows.len), h);
+        @memcpy(kv[at..][0..c.kv.len], c.kv);
+        at += c.kv.len;
+    }
+    try order.together(g, outs, kv);
+    for (calls, outs, parts) |*c, q, *p| p.* = try (if (c.own != null) &blocks else &partials)(g, c, q, @intCast(c.rows.len), h);
+    try order.together(g, @as([*]Array, @ptrCast(parts.ptr))[0 .. 3 * parts.len], &.{});
+    for (calls, outs, parts) |*c, *o, p| o.* = try join(g, c, p, @intCast(c.rows.len), h);
+    return true;
+}
+
+/// The last stage: `p` is what the reads gave.
+fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
+    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone or c.gate_beside) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h) != null) {
         return try outRow(g, &args, h, kit.mlx_ops.shape(p[1])[2]);
     }
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+    if (forms.enabled(.lanes) and (shortTarget(c) or (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows))) {
+        const splits = kit.mlx_ops.shape(p[1])[2];
+        // Limit the compiled texts to the splits of long chats and those chosen by fewer.
+        if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
+            const out = try out_lanes_bf.run(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            forms.launched(.lanes);
+            return out[0];
+        }
+    }
+    const out = try out_bf.run(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
 }
 
-pub var norm_kernel: l.Kernel = .{
+const norm_spec = l.Kernel{
     .name = "hy41tp_q_norm_b",
     .inputs = &.{ "x", "norm", "w", "s", "b", "eps" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/q_norm_b.metal"),
 };
+pub var norm_kernel = norm_spec;
+var norm_bf = l.Projection.init(norm_spec, 2);
 
 /// The inputs of a `q_b` that `normedProduct`'s text takes with `norm`.
 pub fn normedWidth(norm: Array, q_b: l.Packed) ?c_int {
@@ -367,17 +509,17 @@ pub fn normedWidth(norm: Array, q_b: l.Packed) ?c_int {
     const n = kit.mlx_ops.shape(q_b.w)[0];
     // MLX norms a longer row with other threadgroups, and multiplies other shapes by another kernel.
     if (k > 4096 or @rem(k, 512) != 0 or @rem(n, 8) != 0) return null;
-    return if (l.is(norm, .bfloat16, sh) and q_b.has(&.{n}, k, 8)) k else null;
+    return if (l.is(norm, .bfloat16, sh) and q_b.supports(n, k)) k else null;
 }
 
 /// q_b's product of one row's normed latent query, both in one launch: `x` BF16 `[1, K]` as `q_a` gives it, `norm` BF16 `[K]`, `q_b` `[N, K]` at
-/// 8 bits. The words of MLX's norm and product. Null where it does not serve the call.
+/// 8 bits or BF16. At 8 bits the words are those of MLX's norm and product. Null where it does not serve the call.
 pub fn normedProduct(g: *Graph, x: Array, norm: Array, q_b: l.Packed, eps: f32) !?Array {
     const k = normedWidth(norm, q_b) orelse return null;
     const n = kit.mlx_ops.shape(q_b.w)[0];
     if (!l.is(x, .bfloat16, &.{ 1, k }) or !l.ready(g.s)) return null;
     const args = [_]Array{ x, norm, q_b.w, q_b.scales, q_b.biases, try g.fromSlice(f32, &.{eps}, &.{1}) };
-    const out = try l.launch(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
+    const out = try norm_bf.run(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
     return out[0];
 }
 
@@ -396,6 +538,13 @@ pub var row_one_kernel: l.Kernel = .{
     .body = @embedFile("kernels/kv_row_one.metal"),
 };
 
+pub var row_wide_kernel: l.Kernel = .{
+    .name = "hy41tp_kv_row_wide",
+    .inputs = &row_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/kv_row_wide.metal"),
+};
+
 pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(x);
     if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return .formats;
@@ -404,11 +553,13 @@ pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array
 
 /// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
 /// part turned by `angles` (`Call.angles`). Null where `kvRowsRefusal` names a reason.
-pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: bool) !?Array {
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
-    const at: l.Grid = if (alone) .{ .grid = .{ 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
-    const out = try l.launch(g, if (alone) &row_one_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
+    const wide = (sh[0] >= 2 and sh[0] <= 8 and forms.enabled(.kv)) or (large and sh[0] > 16 and sh[0] <= 384);
+    const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
+    const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
+    if (wide) forms.launched(.kv);
     return out[0];
 }

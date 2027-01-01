@@ -21,6 +21,7 @@ const config = @import("../config.zig");
 const bill = @import("bill.zig");
 const trunk = @import("trunk.zig");
 const attention = @import("attention.zig");
+const indexer = @import("indexer.zig");
 const drafter = @import("drafter.zig");
 
 const abi = kit.abi.plugin;
@@ -42,8 +43,8 @@ const users = 38;
 /// The host's caches, but a forward may look at what they hold only before its first append, and at a growing cache only where no window keeps
 /// the same rows: MLX would copy the cache whole.
 pub const Host = struct {
-    /// The driver's own, from its latest forward.
-    pub var real: ?*const abi.CacheOps = null;
+    /// The driver's own.
+    pub var real: ?*const abi.CacheOps = &kit.testing.cache_ops.For(kit.testing.cache_ops.Entry).ops;
     var guarded: abi.CacheOps = undefined;
     var cfg: *const config.Config = undefined;
     var appended: bool = false;
@@ -84,6 +85,9 @@ pub const Host = struct {
 /// At the reference's rows, the streams after each layer `[layers, rows, streams, hidden]` and the logits `[rows, vocabulary]`.
 pub const Numbers = struct { streams: A, logits: A };
 
+/// Why the last load that gave `error.LoadFailed` failed.
+pub var refused: abi.Str = .{};
+
 /// A model over the tiny pack, whole or as one rank, and the reference's numbers.
 pub const Bench = struct {
     tmp: testing.TmpDir,
@@ -94,6 +98,8 @@ pub const Bench = struct {
     want: Numbers,
     /// Of every logit `expectNear` read.
     seen: std.hash.Wyhash,
+    /// Where set, `together` reads this in place of the reference's ids: a text of its own for every user.
+    text: ?u64,
     t: driver.Trunk,
 
     pub fn open(b: *Bench, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
@@ -118,6 +124,7 @@ pub const Bench = struct {
         errdefer b.ref.deinit();
         b.want = .{ .streams = b.ref.get("streams").?, .logits = b.ref.get("logits").? };
         b.seen = .init(0);
+        b.text = null;
         b.t = try .parse(testing.io, a, dir, &.{&Host.served}, "{}");
         errdefer b.t.close(false);
         // Whatever the kit's host would ask for.
@@ -127,7 +134,9 @@ pub const Bench = struct {
         var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
-            std.debug.print("the load failed: {s}\n", .{why.why.slice()});
+            if (std.mem.eql(u8, why.why.slice(), "HY41TP_PluginBuild_Mismatch")) return error.HY41TP_PluginBuild_Mismatch;
+            if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
+            refused = why.why;
             return error.LoadFailed;
         };
     }
@@ -190,8 +199,15 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
-    /// The ids behind the first `at`, from the first again behind the last.
-    fn idsFrom(b: *Bench, at: usize, out: []u32) !void {
+    /// The ids of `user` behind the first `at`, the reference's from the first again behind the last.
+    fn idsFrom(b: *Bench, user: usize, at: usize, out: []u32) !void {
+        if (b.text) |text| {
+            for (out, at..) |*t, k| {
+                var r: std.Random.SplitMix64 = .init((text * users + user) * 100_000 + k);
+                t.* = @intCast(r.next() % 240);
+            }
+            return;
+        }
         const ids = b.ref.get("ids").?;
         try ops.eval(ids);
         const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
@@ -203,7 +219,7 @@ pub const Bench = struct {
         const at = cache.pos;
         const tokens = try g.a.alloc(u32, @intCast(n));
         defer g.a.free(tokens);
-        try b.idsFrom(at, tokens);
+        try b.idsFrom(0, at, tokens);
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
         cache.pos += tokens.len;
         var out: abi.ForwardOut = .{};
@@ -227,7 +243,7 @@ pub const Bench = struct {
         var slots: [users]u32 = undefined;
         var positions: [users]u32 = undefined;
         var handles: [users]abi.Handle = undefined;
-        for (who, 0..) |u, i| try b.idsFrom(caches[u].pos, tokens[i * n ..][0..n]);
+        for (who, 0..) |u, i| try b.idsFrom(u, caches[u].pos, tokens[i * n ..][0..n]);
         if (who.len == 1) {
             const row = try g.reshape(try g.fromSlice(u32, tokens, &.{@intCast(n)}), &.{ 1, -1 });
             return g.reshape(try g.adopt(try b.t.forward(&caches[who[0]], row, .{ .hidden = false })), &.{ @intCast(n), -1 });
@@ -369,6 +385,19 @@ pub fn newCache() !driver.Cache {
     return .init(gpa, fixture.layers);
 }
 
+/// Gives `to` the rows that `from` holds of the first `layers`, in `dt` or as they are: numbers of its own, for no cache may write into another's.
+pub fn copyRows(g: *ops.Graph, to: *driver.Cache, from: *const driver.Cache, layers: usize, dt: ?ops.Dtype) !void {
+    for (to.kv.entries[0..layers], from.kv.entries[0..layers]) |*o, *e| {
+        try testing.expectEqual(e.base, o.base);
+        for ([_]*A{ &o.keys, &o.values }, [_]A{ e.keys, e.values }) |own, v| {
+            try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(own.*));
+            const copy = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt orelse ops.dtype(v)));
+            try ops.eval(copy);
+            try mlx.check(mlx.mlx_array_set(own, copy));
+        }
+    }
+}
+
 pub fn expectRow(g: *ops.Graph, got: A, want: A, what: []const u8, layer: usize, row: i32) !void {
     try testing.expectEqualSlices(c_int, ops.shape(want), ops.shape(got));
     const far = try g.max(try g.reshape(try g.abs(try g.sub(got, want)), &.{-1}), 0, false);
@@ -505,6 +534,156 @@ test "hy41_tp: packed matrices give the numbers their codes stand for, with 4, 5
     }
 }
 
+test "hy41_tp lossless: experts in 12 bits say what the release's BF16 numbers say, word for word, for few rows and for many" {
+    var benches: [2]Bench = undefined;
+    var opened: usize = 0;
+    defer for (benches[0..opened]) |*b| b.close();
+    for (&benches, [_]bool{ false, true }) |*b, lossless| {
+        try b.open(.{ .released = true, .rounded = true, .lossless = lossless }, null, null);
+        opened += 1;
+        try testing.expectEqual(if (lossless) config.Kind.lossless else .affine, config.kind(&b.t.parsed));
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            const e = &layer.mlp.experts;
+            try testing.expectEqual(lossless, e.lossless != null);
+            // The window leaves some of a bank's numbers out: the list is read.
+            if (e.lossless) |x| for ([_]A{ x.gate_up.escapes, x.down.escapes }) |list| try testing.expect(mlx.mlx_array_size(list) > 20);
+        };
+    }
+    var caches: [2][2]driver.Cache = undefined;
+    for (&caches) |*cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*cs| for (cs) |*c| c.deinit();
+    // Three picks of eight experts: up to two rows read the picked ones alone.
+    for ([_]struct { []const usize, u32 }{ .{ &.{0}, 60 }, .{ &.{1}, 1 }, .{ &.{0}, 1 }, .{ &.{ 0, 1 }, 1 }, .{ &.{1}, 2 }, .{ &.{ 1, 0 }, 8 }, .{ &.{0}, 1 } }) |call| {
+        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+        var g = benches[0].g.scope();
+        defer g.deinit();
+        const want = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
+        const got = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
+        const same = try g.call(mlx.mlx_array_equal, .{ want, got, false });
+        try ops.eval(same);
+        var yes: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        try testing.expect(yes);
+    }
+}
+
+test "hy41_tp lossless: at the release's widths a pack without loss loads and builds every kind of pass" {
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    var caches: [3]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // Below 32 rows nothing is computed.
+    for ([_]u32{ 31, 1, 8 }) |n| for (&caches) |*c| try b.unread(c, n);
+    var g = b.g.scope();
+    defer g.deinit();
+    for ([_]u32{ 1, 8 }, [_][]const u32{ &.{}, &.{ 3, 8, 1 } }) |n, counts| _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
+}
+
+test "hy41_tp lossless: a load begins with the experts' kernels usable and none launched, whatever the load before it found" {
+    const ll = @import("fast/expert12.zig");
+    defer ll.load();
+    ll.usable = false;
+    ll.launched = .{ .few = 1, .plan = 2, .stream = 3, .sorted = 4 };
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true }, null, null);
+    defer b.close();
+    try testing.expect(ll.usable);
+    try testing.expectEqual(@TypeOf(ll.launched){}, ll.launched);
+}
+
+test "hy41_tp lossless: with 512 experts the experts of a pack without loss miss only the GPU, in a prompt, single rows, a draft's rows and several users" {
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    forgetDeclined();
+    trunk.submits = false;
+    defer trunk.submits = true;
+    const before = @import("fast/expert12.zig").launched;
+    var caches: [3]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // Below 32 rows nothing is computed.
+    for ([_]u32{ 31, 1, 8 }) |n| for (&caches) |*c| try b.unread(c, n);
+    var g = b.g.scope();
+    defer g.deinit();
+    for ([_]u32{ 1, 8 }, [_][]const u32{ &.{}, &.{ 3, 8, 1 } }) |n, counts| _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
+    try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
+    try testing.expect(!declined.seen(.experts).kit);
+    try testing.expectEqual(before, @import("fast/expert12.zig").launched);
+}
+
+test "hy41_tp gpu lossless: the model with the 12-bit experts' kernels says what it says with MLX's BF16 numbers, and every width takes its own launch" {
+    try @import("fast/testkit.zig").needNax();
+    const ll = @import("fast/expert12.zig");
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .released = true, .rounded = true, .lossless = true, .wide = true }, null, null);
+    defer b.close();
+    defer ll.usable = true;
+    try testing.expect(ll.usable);
+    var with: [18]driver.Cache = undefined;
+    var without: [18]driver.Cache = undefined;
+    for ([_]*[18]driver.Cache{ &with, &without }) |cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for ([_]*[18]driver.Cache{ &with, &without }) |cs| for (cs) |*c| c.deinit();
+    const every = [_]usize{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2 };
+    // The launch that at least one layer of the call must take: by its rows, and whether each row is another request's.
+    const calls = [_]struct { who: []const usize, rows: u32, counts: []const u32 = &.{}, way: ll.Way }{
+        .{ .who = &.{0}, .rows = 2100, .way = .sorted },
+        .{ .who = &.{1}, .rows = 900, .way = .sorted },
+        .{ .who = &.{2}, .rows = 31, .way = .plan },
+        .{ .who = &.{0}, .rows = 1, .way = .few },
+        .{ .who = &.{0}, .rows = 4, .way = .few },
+        .{ .who = &.{0}, .rows = 8, .way = .plan },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 1, .way = .few },
+        .{ .who = &.{ 1, 0, 2 }, .rows = 8, .way = .plan },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 }, .way = .plan },
+        .{ .who = &every, .rows = 1, .way = .plan },
+        .{ .who = &every, .rows = 16, .counts = &(@as([12]u32, @splat(16)) ++ [_]u32{ 1, 2, 3, 4, 5, 1 }), .way = .plan },
+        .{ .who = &every, .rows = 16, .counts = &@as([18]u32, @splat(16)), .way = .plan },
+        .{ .who = &.{1}, .rows = 1, .way = .few },
+    };
+    const countOf = struct {
+        fn of(x: @TypeOf(ll.launched), way: ll.Way) usize {
+            return switch (way) {
+                .few => x.few,
+                .plan => x.plan,
+                .stream => x.stream,
+                .sorted => x.sorted,
+            };
+        }
+    }.of;
+    for (calls, 0..) |call, i| {
+        var g = b.g.scope();
+        defer g.deinit();
+        forgetDeclined();
+        const before = ll.launched;
+        const got = try b.together(&g, &with, call.who, call.rows, call.counts);
+        try ops.eval(got);
+        const ran = ll.launched;
+        errdefer std.debug.print("call {d}: {d} rows of {d} users; launches few {d}, plan {d}, sorted {d}\n", .{ i, call.rows, call.who.len, ran.few - before.few, ran.plan - before.plan, ran.sorted - before.sorted });
+        if (declined.seen(.experts).kit or !declined.seen(.experts).why.eql(.empty)) return error.KernelDeclined;
+        try testing.expect(countOf(ran, call.way) > countOf(before, call.way));
+        // The same pack with the kernels off: MLX makes the picked experts' BF16 numbers and multiplies them.
+        ll.usable = false;
+        const want = try b.together(&g, &without, call.who, call.rows, call.counts);
+        try ops.eval(want);
+        ll.usable = true;
+        try testing.expectEqual(ran, ll.launched);
+        const far = try g.sqrt(try g.div(try g.sum(try g.reshape(try g.square(try g.sub(got, want)), &.{-1}), 0, false), try g.sum(try g.reshape(try g.square(want), &.{-1}), 0, false)));
+        try ops.eval(far);
+        var d: f32 = undefined;
+        try mlx.check(mlx.mlx_array_item_float32(&d, far));
+        std.debug.print("lossless call {d}: {d} rows of {d} users, {t}: {e} from MLX's BF16 numbers\n", .{ i, call.rows, call.who.len, call.way, d });
+        try testing.expect(d < 0.3);
+    }
+}
+
 test "hy41_tp: a pack in the release's types caches in BF16, and its streams and logits are F32" {
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true }, null, null);
@@ -523,6 +702,10 @@ test "hy41_tp: a pack in the release's types caches in BF16, and its streams and
 }
 
 test "hy41_tp: at the release's widths the kernels of attention, index, experts, streams and Engram tables miss only the GPU" {
+    // The way back from blocks computes at once; from ordinary rows it stays a graph.
+    const readers = @import("fast/experts.zig");
+    readers.test_one = false;
+    defer readers.test_one = null;
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
@@ -591,6 +774,9 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
+    const forms = @import("forms.zig");
+    const saved = forms.probe;
+    defer forms.probe = saved;
     // Every kernel declines F32.
     var plain: Bench = undefined;
     try plain.openOn(mlx.gpuStream(), .{ .bits = 4, .wide = true }, null, null);
@@ -612,7 +798,9 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         .{ .who = &.{ 2, 0, 1 }, .rows = 1 },
         .{ .who = &.{ 1, 0, 2 }, .rows = 8 },
         .{ .who = &.{ 0, 2 }, .rows = 1 },
+        .{ .who = &.{0}, .rows = 9 },
         .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } },
+        .{ .who = &.{ 0, 2 }, .rows = 8 },
         .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
         .{ .who = &every, .rows = 1 },
         // Rounds past the decode kernels' rows: 208 unlike blocks' and 288.
@@ -624,7 +812,10 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         var g = b.g.scope();
         defer g.deinit();
         forgetDeclined();
+        forms.probe = .{};
         const got = try b.together(&g, &fast, call.who, call.rows, call.counts);
+        const rows = ops.shape(got)[0];
+        if (rows >= 9 and rows <= 16) try testing.expect(forms.probe.product > 0);
         inline for (comptime std.enums.values(declined.Kernel)) |k| if (declined.seen(k).kit or !declined.seen(k).why.eql(.empty)) {
             std.debug.print("call {d}: {t} took the plain path\n", .{ i, k });
             return error.KernelDeclined;
@@ -645,17 +836,23 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
     const machine = kit.system.memoryOverrides();
     const was = machine.*;
     defer machine.* = was;
-    var benches: [2]Bench = undefined;
+    const readers = @import("fast/experts.zig");
+    defer readers.test_one = null;
+    var benches: [3]Bench = undefined;
     var opened: usize = 0;
     defer for (benches[0..opened]) |*b| b.close();
-    for (&benches, [_]u64{ 1 << 40, 1 << 30 }, [_]bool{ true, false }) |*b, bytes, on| {
+    for (&benches, [_]u64{ 1 << 40, 1 << 30, 1 << 40 }, [_]bool{ true, false, false }) |*b, bytes, on| {
+        readers.test_one = opened == 2;
         machine.device_working_set = bytes;
         try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
         opened += 1;
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(on, layer.mlp.experts.blocks != null);
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            try testing.expectEqual(on, layer.mlp.experts.blocks != null);
+            try testing.expectEqual(opened == 3, layer.mlp.experts.blocks_only);
+        };
     }
-    var caches: [2][3]driver.Cache = undefined;
+    var caches: [3][3]driver.Cache = undefined;
     for (&caches) |*cs| for (cs) |*c| {
         c.* = try newCache();
     };
@@ -664,13 +861,62 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
         var g = benches[0].g.scope();
         defer g.deinit();
         const with = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
-        const without = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
-        const same = try g.call(mlx.mlx_array_equal, .{ with, without, false });
-        try ops.eval(same);
-        var yes: bool = undefined;
-        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
-        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
-        try testing.expect(yes);
+        for (benches[1..], caches[1..]) |*b, *cs| {
+            const without = try b.together(&g, cs, call[0], call[1], &.{});
+            const same = try g.call(mlx.mlx_array_equal, .{ with, without, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+            try testing.expect(yes);
+        }
+    }
+}
+
+test "hy41_tp gpu forward: a prompt whose streams are written over the old ones has every word of one with new streams, also behind captured layers" {
+    try @import("fast/testkit.zig").needNax();
+    defer hc.in_place = true;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    const layers = config.of(&b.t.parsed).num_hidden_layers;
+    const all = [_]u32{ 0, 1, 2 };
+    var most: usize = 0;
+    for ([_][]const u32{ &.{}, &all }) |which| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var tokens: [905]i32 = undefined;
+        for (&tokens, 0..) |*o, i| o.* = @intCast((i * i + 7 * i) % 251);
+        const ids = try g.fromSlice(i32, &tokens, &.{ 1, tokens.len });
+        var caches: [2]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        var said: [2][1 + all.len + 2 * fixture.layers]A = undefined;
+        const n = 1 + which.len + 2 * layers;
+        for (&caches, &said, 0..) |*cache, *got, k| {
+            hc.in_place = k == 1;
+            const before = hc.placed;
+            var streams: [all.len]A = @splat(.{});
+            got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which, .captured = streams[0..which.len] }));
+            for (streams[0..which.len], got[1..][0..which.len]) |x, *o| o.* = try g.adopt(x);
+            for (cache.kv.entries[0..layers], 0..) |*e, i| got[1 + which.len + 2 * i ..][0..2].* = .{ try g.sliceAxis(e.keys, 2, 0, @min(ops.shape(e.keys)[2], tokens.len)), try g.sliceAxis(e.values, 2, 0, @min(ops.shape(e.values)[2], tokens.len)) };
+            try ops.asyncMany(got[0..n]);
+            const placed = hc.placed - before;
+            errdefer std.debug.print("{d} layers captured, {d} launches wrote in place\n", .{ which.len, placed });
+            if (k == 0) try testing.expectEqual(@as(usize, 0), placed) else if (which.len == 0) {
+                // Not the first launch, nor one behind a table, nor the last row's alone.
+                try testing.expect(placed >= layers and placed < 2 * layers);
+                most = placed;
+            } else try testing.expect(placed > 0 and placed < most);
+        }
+        for (said[0][0..n], said[1][0..n], 0..) |x, y, i| {
+            const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            errdefer std.debug.print("array {d} of {d}, {d} layers captured\n", .{ i, n, which.len });
+            try testing.expect(yes);
+        }
     }
 }
 
@@ -845,6 +1091,108 @@ test "hy41_tp: a step alone ties the index rows of the layers that pick groups, 
         try b.expectNear(&cache, 0, &([_]c_int{ 3, 1, 83 } ++ @as([11]c_int, @splat(1))));
         try testing.expectEqual(@as(usize, if (ties) 11 * 3 else 0), attention.tied);
     }
+}
+
+/// Groups of requests whose texts of `behind` tokens make the indexed layers pick, on one rank of a pair over a link that runs when MLX evaluates
+/// the round: with each of the three orders and with all the logits and the caches must be those of neither, to the last bit.
+fn expectSameOrders(b: *Bench, comptime behind: u32) !void {
+    const cfg = config.of(&b.t.parsed);
+    const layers = cfg.num_hidden_layers;
+    var indexed: usize = 0;
+    for (0..layers) |i| indexed += @intFromBool(cfg.indexed(i));
+    defer {
+        attention.round_order = true;
+        attention.behind_picks = true;
+        attention.gate_beside = true;
+        attention.gate_rows = attention.gate_least;
+        indexer.round_least = indexer.least_scores;
+    }
+    indexer.round_least = 1;
+    // Between the rounds of two requests and the others.
+    attention.gate_rows = 5;
+    b.text = 3;
+    const arms = [_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, true, true } };
+    // More than a launch reads the caches of.
+    const most = attn.max_users + 2;
+    var caches: [arms.len][most]driver.Cache = undefined;
+    for (&caches) |*of| for (of) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*of| for (of) |*c| c.deinit();
+    for (&caches) |*of| for (of, 0..) |*c, u| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var ids: [behind]u32 = undefined;
+        try b.idsFrom(u, 0, &ids);
+        try ops.eval(try g.adopt(try b.t.forward(c, try g.fromSlice(u32, &ids, &.{ 1, behind }), .{ .hidden = false })));
+    };
+    // The link gives this rank's picks for the other's rows too, so all texts are as long.
+    for ([_]struct { users: usize, rows: u32, unlike: bool }{
+        .{ .users = most, .rows = 1, .unlike = false },
+        .{ .users = most, .rows = 4, .unlike = true },
+        .{ .users = 5, .rows = 4, .unlike = true },
+        .{ .users = 2, .rows = 1, .unlike = false },
+    }) |x| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var who: [most]usize = undefined;
+        var counts: [most]u32 = undefined;
+        for (&who, &counts, 0..) |*u, *n, i| {
+            u.* = i;
+            n.* = @intCast(1 + (3 * i + 2) % x.rows);
+        }
+        var said: [arms.len]A = undefined;
+        for (arms, &caches, &said) |arm, *of, *logits| {
+            attention.round_order, attention.behind_picks, attention.gate_beside = arm;
+            attention.ordered = 0;
+            attention.filled = 0;
+            attention.gated = 0;
+            logits.* = try b.together(&g, of, who[0..x.users], x.rows, if (x.unlike) counts[0..x.users] else &.{});
+            try ops.eval(logits.*);
+            try testing.expectEqual(@as(usize, if (arm[0]) layers else 0), attention.ordered);
+            try testing.expectEqual(@as(usize, if (arm[1]) indexed else 0), attention.filled);
+            try testing.expectEqual(@as(usize, if (arm[2] and x.users > 2) layers else 0), attention.gated);
+        }
+        for (arms[1..], caches[1..], said[1..]) |arm, *of, logits| {
+            errdefer std.debug.print("OTHER WORDS: {any}, order {}, behind the picks {}, gate {}\n", .{ x, arm[0], arm[1], arm[2] });
+            try testing.expect(try equal(&g, said[0], logits));
+            for (caches[0][0..x.users], of[0..x.users]) |*c, *d| for (c.kv.entries[0..layers], d.kv.entries[0..layers]) |*e, *f| {
+                try testing.expectEqual(c.pos, d.pos);
+                for ([_]A{ e.keys, e.values }, [_]A{ f.keys, f.values }) |y, z| {
+                    const n = @min(ops.shape(y)[2], @as(c_int, @intCast(c.pos)));
+                    try testing.expect(try equal(&g, try g.sliceAxis(y, 2, 0, n), try g.sliceAxis(z, 2, 0, n)));
+                }
+            };
+        }
+    }
+}
+
+fn equal(g: *ops.Graph, x: A, y: A) !bool {
+    const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+    try ops.eval(same);
+    var yes: bool = undefined;
+    try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+    return yes;
+}
+
+test "hy41_tp round order: launches side by side and work in front of the wait for picks change no word, on either rank" {
+    const Later = @import("pair_test.zig").Later;
+    for (0..2) |rank| {
+        errdefer std.debug.print("rank {d}\n", .{rank});
+        var b: Bench = undefined;
+        try b.open(.{}, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+        defer b.close();
+        try expectSameOrders(&b, 44);
+    }
+}
+
+test "hy41_tp gpu round order: nor do they at the release's widths, behind 2,100 tokens a request" {
+    try @import("fast/testkit.zig").needNax();
+    const Later = @import("pair_test.zig").Later;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    try expectSameOrders(&b, 2100);
 }
 
 test "hy41_tp gpu one row: its own texts give single steps the words of the longer ones, after every layer, in the logits and the caches" {
@@ -1096,16 +1444,7 @@ const Nearer = struct {
     fn level(x: *Nearer) !void {
         var g = x.b[0].g.scope();
         defer g.deinit();
-        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| for (c.kv.entries[0..x.layers], x.caches[0].kv.entries[0..x.layers]) |*to, *from| {
-            try testing.expectEqual(from.base, to.base);
-            for ([_]*A{ &to.keys, &to.values }, [_]A{ from.keys, from.values }) |o, v| {
-                try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(o.*));
-                // Numbers of its own: no cache may write into another's.
-                const own = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt));
-                try ops.eval(own);
-                try mlx.check(mlx.mlx_array_set(o, own));
-            }
-        };
+        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| try copyRows(&g, c, &x.caches[0], x.layers, dt);
     }
 
     fn step(x: *Nearer, g: *ops.Graph, which: usize, id: i32) !Seen {

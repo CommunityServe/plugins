@@ -6,38 +6,30 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 The plugin claims a `hy_v4_flash` pack only when the pack holds the file `mlx-serve-hy41_tp.json`, which `tools/finish.py` writes (an empty `{}` is
 enough). Every other pack of that type, EXL3 packs among them, stays with [`hy4f`](../hy4f), which runs them on one Mac.
 
+**The usual pack is rounded.** It holds the experts in 4 bits, which is lossy: 9.1 % rms error against the BF16 release. The other matrices have 8 bits, and
+the Engram tables are exact. A [pack without loss](#pack-without-loss) takes twice the memory and writes at about half the speed for one user.
+
+What changed in each version, with its measurements, is in the [changelog](https://github.com/thoro/mlx-serve-plugins/blob/pair-20270101a/plugins/hy41_tp/CHANGELOG.md) of the plugin's own repository.
+
 ## What it needs
 
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
-- Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
-  41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
-  Of the head it holds the upper four bits a second time by the same rule, 0.09 GB.
-- Peak: two conversations of 998,368 tokens each, answered at the same time, took 156.7 GB on the first Mac and 156.6 GB on the second (0.3.3, context
-  1,048,576, the fork release below). The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
+- Memory: a rank holds 80 GB of weights, and copies that make it faster take 2 GB more. With 1 to 32 usual chats the peak was 95.8 GB on a Mac, with 32 agents and
+  up to 32 GB of kept chats 149.7 GB (0.4.1 on the fork release below).
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
-- The same server and the same build of this plugin on both Macs, and an mlx-serve newer than 26.12.6:
+- mlx-serve 27.1.1 and the same build of this plugin on both Macs.
 
-| In the server or its kit | Without it |
+Our fork's server has some hooks that 27.1.1 does not have. The plugin serves without them, and one line in the log names them at load:
+
+| Not in 27.1.1 | What it means there |
 |---|---|
-| `Caps.tensor_batched`, `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | Required |
-| A plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)) | No drafter |
-| Tensor groups that cut a saved prompt inside its sliding window ([#2129](https://github.com/ddalcu/mlx-serve/pull/2129)) | Some next turns read more again, see [Saved prompts](#saved-prompts) |
-| `NativeDrafter.plain_rounds`, not on main yet | One request's plain steps are slower, [see below](#one-requests-plain-steps) |
-| `NativeDrafter.plain_sampled`, not on main yet | The same for a request with a temperature |
-| `kit.blocks.fence_inside` in the kit, with the MLX patch `mlx-metal-fence-inside` in the server, not on main yet | MLX's own launches ring and wait for the link |
-| `PassHooks.keeps_pool`, not on main | The server empties its buffer pool between two passes of a prompt |
+| `NativeDrafter.plain_rounds`, `plain_sampled` | One user's steps without drafts are slower, [see below](#one-requests-plain-steps) |
+| `kit.blocks.fence_inside`, with its MLX patch | MLX's own launches ring and wait for the link |
+| `PassHooks.keeps_pool` | The server empties its buffer pool between two passes of a prompt |
 
-## Saved prompts
-
-The server keeps each prompt on both Macs, normally all of it but its last token, and not the answer. The next turn of a chat goes on from there:
-it reads the last answer and the new message.
-
-Before #2129 a tensor group could use a saved prompt of this model only whole, because the sliding layers keep a ring of the last rows. A request that
-leaves the saved prompt before its end cannot use it: the last message was edited, or another chat begins with the same long text. The server then goes
-on from the longest earlier prompt that is still saved and stands whole at the start of the new one. If there is none, it reads everything again.
-
-A server that cuts inside the ring goes on from where the two prompts part, if that is within about the last 2,048 tokens of the saved one, or
-anywhere in a prompt too short for the ring to have dropped rows. Further back it does as before.
+The server keeps each prompt on both Macs, normally all of it but its last token, and not the answer. The next turn of a chat goes on from there: it reads
+the last answer and the new message. A request that leaves the saved prompt earlier goes on from where the two part, if that is within about the last 2,048
+tokens of the saved one, because the sliding layers keep a ring of the last rows.
 
 ## Make the two packs
 
@@ -53,33 +45,52 @@ python3 tools/finish.py Hy4.1-flash packs/rank1
 
 - `cut.py` reads every shard back from the disk and compares it with the original. Start it again after a break: finished shards are skipped.
   It leaves 20 GB of the disk free (`--free-gb`) and waits when there is less.
-- `--experts 5`, `6` or `8` stores the experts with more bits. Only 4 bits, the default, ran on Macs.
+- `--experts 5`, `6` or `8` stores the experts with more bits. None of the three ran on Macs.
 - Our packs were cut on Linux, with 2 jobs in 8 GB of memory. Nobody has run the two scripts on macOS yet.
 
 Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the same folder name**, here `~/models/Hy4.1-flash-tp2`.
-`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. A pack made before 0.3.2 lacks the marker: put a file
-`mlx-serve-hy41_tp.json` with `{}` in it beside `config.json` on both Macs. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+
+### Pack without loss
+
+The experts take 12 bits a number without loss, all other matrices stay BF16. The Engram tables are the same files as in the 4-bit pack.
+
+```sh
+python3 tools/cut.py Hy4.1-flash lossless --experts lossless --no-engram --jobs 2 --keep-gb 400
+python3 tools/finish.py Hy4.1-flash lossless/rank0 --engram packs/rank0
+python3 tools/finish.py Hy4.1-flash lossless/rank1 --engram packs/rank1
+```
+
+- `--no-engram` leaves the Engram tables out, and `--engram` links them from the finished 4-bit packs on the same disk (hard links).
+  Without a 4-bit pack leave both options away: the pack then gets tables of its own.
+- `--keep-gb` must be larger than both packs together. At a smaller number `cut.py` stops there and waits for shards to be carried away.
+- Copy and start it like the 4-bit pack, under a folder name of its own. Both Macs need the same kind.
+
+| On each Mac | Without loss | 4 bits |
+|---|---:|---:|
+| Disk | 155 GB, 123 GB of it beside a 4-bit pack | 81 GB |
+| Weights in memory | 155 GB | 80 GB |
+| Peak with 32 short chats | 180 to 185 GB | 89.7 GB |
+| One user without drafts, tokens a second | 62 | 118 |
+| One user, new code / copied code / prose | 115 / 240 / 62 | 189 / 420 / 116 |
+| 32 users while all write, new code / prose | 876 / 564 | 1,307 / 866 |
+
+Our fork's server, 30 and 31 December, versions between 0.3.18 and 0.4.0. At 1,014 places of two texts the pack without loss chose the original's best token
+97.5 % of the time, the 4-bit pack 94.1 %.
 
 ## Install and start
 
-This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
-server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
-under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork's older releases also call `rank_bytes` with its arguments in different orders. Neither server
-notices: a library built for the other one can crash it when the model loads.
+`scripts/setup.sh` stages the kit of mlx-serve 27.1.1. Load the library only into that release: under the same interface version another server can
+number the plugin's abilities in another order and misread them without an error. For another server build its kit with `zig build kit` at its
+commit, name that folder in `MLX_SERVE_KIT`, and use a fresh checkout of this repository.
 
 ```sh
-# In an mlx-serve checkout with MLX staged, at the commit of the server that will load the plugin:
-zig build kit -Doptimize=ReleaseFast
-export MLX_SERVE_KIT="$(echo "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*)"
-
-# In a fresh checkout of this repository:
 scripts/build.sh hy41_tp
 scripts/check.sh hy41_tp
 scripts/install.sh hy41_tp
 ```
 
-Install on both Macs and set `"enabled": true` in `~/.mlx-serve/plugins.json`. RDMA has to be on (`rdma_ctl enable` in Recovery), and each Thunderbolt port needs
+Install on both Macs and set `"enabled": true` in `~/.mlx-serve/plugins.json` (one switch for all outside plugins). RDMA has to be on (`rdma_ctl enable` in Recovery), and each Thunderbolt port needs
 an IPv4 address. In the commands, replace `IP` with the first Mac's address on that link and `rdma_en3` with the port that `ibv_devinfo` shows; two cables
 are written `rdma_en3+rdma_en4`, in the same order on both Macs.
 
@@ -117,23 +128,31 @@ Two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. Tokens 
 
 ### On our fork's server
 
-Release [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), with `JACCL_KEEP_AWAKE=10` set on both Macs. It keeps the link awake and is off by default; without it expect less. Replies of 400 tokens.
+Version 0.4.1 on the release [`mac-20270101a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270101a), 31 December and 1 January, one load for each table.
+That server has the hooks that 27.1.1 lacks, so expect less on 27.1.1. Two loads of one version differ by up to 3 % in the work done and 9 % in tokens written.
 
-| Requests at once | 1 | 2 | 4 | 8 | 16 | 32 |
+Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer, pauses between answers included:
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| New code, greedy | 204 | 258 | 391 | 565 | 814 | 1,247 |
-| Prose, greedy | 120 | 162 | 260 | 369 | 508 | 770 |
-| Prose, greedy, no drafts | 123 | – | – | – | 499 | – |
+| Prose | 122 | 180 | 280 | 414 | 673 | 1,049 |
+| New code | 143 | 220 | 328 | 492 | 797 | 1,140 |
 
-These count the time while all of them write.
-
-| Prompt tokens | 500 | 8K | 32K | 128K |
+| Greedy | No drafts | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| Seconds to the first token, one request | 0.154 | 1.52 | 5.98 | 25.1 |
+| One user | 118.1 | 191.7 | 462.7 | 115.7 |
+| 32 users, while all write | | 1,547 | | 999 |
+
+One user and nothing else running, time to the first token:
+
+| New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
+|---|---:|---:|---:|---:|---:|---:|
+| Behind a kept chat of 33,000 tokens | 150 ms | 228 ms | 369 ms | 513 ms | 690 ms | 966 ms |
+| A new prompt | 132 ms | 202 ms | 335 ms | 477 ms | 654 ms | 944 ms |
 
 ### On the official server
 
-ddalcu/mlx-serve `ed5aaa328`, this plugin built with its kit, against the same source on our server. **One load a server.** The rows for one request are means over 6 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
+**Version 0.3.13**, 29 December: ddalcu/mlx-serve `ed5aaa328`, a commit of main between 26.12.6 and 27.1.1, against our fork's server of that day, the plugin built for each. One load a server. The rows for one request are means over 6 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
 
 | Requests at once | Our server | Official server | Slower by |
 |---|---:|---:|---:|
@@ -149,23 +168,23 @@ ddalcu/mlx-serve `ed5aaa328`, this plugin built with its kit, against the same s
 
 Peak memory in these runs: 127.8 GB a Mac on both servers.
 
-What it goes without on main:
-
-- One request's next plain step does not begin before the host has read the token.
-- Launches do not wait for the link themselves; MLX does it with launches of its own.
-- The kit's 8-bit kernel for more than 16 rows is the older, slower one.
-
-Main also reads a prompt's last token in a pass of its own, our server in the pass before it. The two round differently, so the same prompt can get
+The official server reads a prompt's last token in a pass of its own, our server in the pass before it. The two round differently, so the same prompt can get
 other words: none of 12 greedy replies without drafts was the same on both servers. That this one difference explains all 12 is read from the code, not measured.
 
-Not measured: other chips.
+Not measured: 0.4.1 on mlx-serve 27.1.1, other chips.
+
+## The one setting
+
+`HY41TP_ONE_EXPERTS=0` on both Macs holds the experts twice, in two layouts: 41.8 GB more on each, only where that fits beside two contexts of 1,048,576 tokens
+and 20 GB of kept prompts. Words stay the same. Two different values end the load with `HY41TP_ONE_EXPERTS_Mismatch`.
 
 ## Limits
 
 - **Text only.** A request with an image is refused with a 400.
 - **Two ranks only.** The converter makes packs for two, and no other number was run.
 - A greedy reply with drafts can differ from one without: where two tokens score almost the same, rounding decides.
-- The packs are rounded (table below), so replies are not those of the original weights word for word.
+- The same prompt sent twice can be answered in other words: where the prompt is kept already, its last token is read alone, which rounds otherwise.
+- There is no prompt cache on disk.
 
 ## Licence
 
@@ -180,17 +199,13 @@ The drafter guesses up to 7 tokens a round, for one request or for several toget
 without the drafter, then tries again; each time that fails at once it waits twice as long, up to 128 rounds.
 
 In a greedy draft round the two ranks exchange each row's likeliest token and its score, and so they do in a greedy plain step where the server knows
-`plain_rounds`. Any other plain step and a sampled round exchange all logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
+`plain_rounds`. A round of requests with a temperature and no `top_p`, `top_k` or `min_p` draws on the Macs and exchanges small summaries. Every other step
+exchanges all logits of its rows, 242 KB a row from each rank, and the server picks the token.
 
-## Rounds and steps of a few rows
+How caches are read, matrices multiplied, experts picked and streams mixed follows the number of rows in a round. Another number of rows can round
+otherwise. From 12 users on each Mac drafts for half of them. With long chats each Mac searches the index for half of the rows.
 
-These need nothing newer from the server than drafts do:
-
-- **Rounds of 1 to 4 requests.** The next round starts, and runs layer 0, before the host has read its drafts. A greedy request's next drafts start behind the
-  round before: the GPU counts the drafts that stay. With a temperature the server draws and says which stay, so there they wait. A round of fewer than 8
-  rows runs layer 0 with all 8 and rounds there as 8 rows do.
-- **Rounds and plain steps of 2 to 8 rows in all** take the kernels a row alone has where they gave the same words. Every 8-bit product runs in
-  one vector kernel, which gives each row the number it gets alone. MLX's kernels for few rows round otherwise.
+A prompt of one user goes in passes of up to 8,192 rows where memory allows it; `--prefill-chunk` sets a smaller width.
 
 ## One request's plain steps
 
@@ -201,7 +216,7 @@ Where the server's MLX lets a kernel look at the link itself, the launches that 
 wait for it themselves. This needs `MLX_METAL_FAST_SYNCH=1` in the environment of both servers. Such a launch gives up after some seconds: the
 server then ends its requests with an error and exits.
 
-The log says at load when the library was built for a server without `plain_rounds`. It serves there, one user's steps are slower.
+mlx-serve 27.1.1 has neither. It hands out a plain step as a forward, and the host reads each token before the next step begins.
 
 ## How the pack stores its tensors
 
@@ -209,8 +224,8 @@ The log says at load when the library was built for a server without `plain_roun
 
 | Tensors | Stored as |
 |---|---|
-| Matrices of attention, the dense layer, the shared expert, the latent projections, Engram's key and value projections, the head | MLX affine, 8 bits, groups of 64 |
-| Experts | MLX affine, 4, 5, 6 or 8 bits, groups of 64 |
+| Matrices of attention, the dense layer, the shared expert, the latent projections, Engram's key and value projections, the head | MLX affine, 8 bits, groups of 64. Without loss: BF16 |
+| Experts | MLX affine, 4, 5, 6 or 8 bits, groups of 64. Without loss: 12 bits a number |
 | The drafter's matrices (`model.dfly_layers`) | the same, but `kv_b_proj` with 8 bits |
 | Engram tables (`...multi_head_embedding.embedding`) | `.weight`: one FP8 (E4M3) byte a number. `.scales`: one BF16 number a row. The model rounds its table this way itself, so nothing is lost |
 
@@ -231,6 +246,8 @@ rows are the vocabulary.
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
 | `src/start.zig` | the first layers of the next plain step, begun behind the one before |
+| `src/drawn.zig`, `src/chances.zig` | rounds of requests with a temperature, drawn on the two Macs |
+| `src/read_once.zig`, `src/latent_sum.zig` | the experts of a prompt's two halves read once, and the sums of latent rows |
 | `src/gap.zig` | what a draft round starts before the host has read the one before, with counts |
 | `src/forms.zig` | what a round or a step of a few rows does otherwise than the plainest way |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |

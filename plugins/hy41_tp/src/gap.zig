@@ -1,21 +1,26 @@
 //! What a draft round does while the GPU still has the drafter's or the trunk's work, so that the GPU never waits for the host to read. Both ranks
-//! have the same forms (`forms.zig`) and choose by what both hold alike, so their link calls stay in one order.
+//! load the same plugin and choose by what both hold alike, so their link calls stay in one order.
 //!   neither:  trunk .. H | wait | drafter | wait | E S0 S1 .. H
 //!   start:    trunk .. H | wait | drafter E S0 | S1 .. H          the round's rows are chosen while the GPU has layer 0
 //!   behind:   trunk .. H drafter | wait | E S0 S1 .. H            the GPU counts the drafts that stay
 //! With `start` the rows the round then does not choose go no further than layer 0. A round of fewer rows is rounded there as that of all.
 
+const std = @import("std");
 const kit = @import("mlx_serve");
-const forms = @import("forms.zig");
 
 /// The most requests whose rounds do this.
 pub const most_users = 4;
 
 /// For tests: a fault to be found.
-pub var fault: enum { none, count, never } = .none;
+pub var fault: enum { none, count, never, no_drafts } = .none;
 
-pub fn on(form: forms.Form, users: usize) bool {
-    return users <= most_users and forms.on(form) and fault != .never;
+pub fn on(users: usize) bool {
+    return users <= most_users and (!@import("builtin").is_test or fault != .never);
+}
+
+// Tests compare the same layer-0 rounding against drafts computed synchronously.
+pub fn drafts(users: usize) bool {
+    return on(users) and (!@import("builtin").is_test or fault != .no_drafts);
 }
 
 pub const Count = struct {
@@ -59,4 +64,13 @@ pub const Counts = struct {
     pub fn load(c: *const Counts) void {
         if (c.all.begun + c.all.drafted > 0) c.all.tell("load", 0);
     }
+};
+
+/// What a round of more requests took from the caches ahead of its drafts: one array per indexed layer and slot that might complete a group, one
+/// history per slot. Tests read it.
+pub const Prepared = struct {
+    open_made: usize = 0,
+    open_used: usize = 0,
+    history_made: usize = 0,
+    history_used: usize = 0,
 };

@@ -8,20 +8,31 @@ const int HQ = q_shape[1];
 const int part = int(threadgroup_position_in_grid.x), h = int(threadgroup_position_in_grid.y), tid = int(thread_index_in_threadgroup);
 const int cw = tid % CW, ip = tid / CW, i0 = ip * IL, gr = (part * CG + cw * 4) / 64;
 threadgroup float4 sums[ROWS * 256];
+#ifdef HY_BF16
+const device bfloat4* wp = (const device bfloat4*)w + (size_t(h) * PER_HEAD + i0) * (LAT / 4) + part * CW + (cw);
+#else
 const device uint* cp = (const device uint*)w + (size_t(h) * PER_HEAD + i0) * (LAT / 4) + part * CW + cw;
 const size_t s0 = (size_t(h) * PER_HEAD + i0) * (LAT / 64) + gr;
+#endif
 float4 acc[ROWS][2];
 float shift[ROWS];
 for (int r = 0; r < ROWS; ++r) { acc[r][0] = float4(0.0f); acc[r][1] = float4(0.0f); shift[r] = 0.0f; }
 _Pragma("clang loop unroll(full)")
 for (int i = 0; i < IL; ++i) {
+#ifdef HY_BF16
+  const float4 v = float4(wp[i * (LAT / 4)]);
+  constexpr float sc = 1.0f, bi = 0.0f;
+#else
   const uint c = cp[i * (LAT / 4)];
   const float4 v = float4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24));
   const float sc = float(s[s0 + i * (LAT / 64)]), bi = float(b[s0 + i * (LAT / 64)]);
+#endif
   for (int r = 0; r < ROWS; ++r) {
     const float x = float(q[size_t(r) * HQ + h * HEAD + i0 + i]);
     acc[r][i & 1] = metal::fma(float4(x * sc), v, acc[r][i & 1]);
+#ifndef HY_BF16
     shift[r] = metal::fma(x, bi, shift[r]);
+#endif
   }
 }
 for (int r = 0; r < ROWS; ++r) sums[r * 256 + tid] = (acc[r][0] + acc[r][1]) + float4(shift[r]);

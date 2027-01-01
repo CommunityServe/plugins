@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
+const forms = @import("../forms.zig");
 const tk = @import("testkit.zig");
 
 const ops = kit.mlx_ops;
@@ -17,7 +18,13 @@ pub fn times(g: *l.Graph, w: l.Packed, x: Array, bits: c_int) !Array {
     const rows, const k = ops.shape(x)[0..2].*;
     if (rows == 1) if (try row(g, w, x, bits)) |y| return y;
     const wide = try g.astype(x, .float32);
-    if (rows <= l.Packed.few or rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
+    // Padding avoided repeated reads of the codes. At six through eight
+    // rows this MLX's F32 vector sums are both faster and nearer to float64.
+    if (rows <= l.Packed.few or rows >= least or (rows <= 8 and bits == 8 and k == 3072 and forms.enabled(.head))) {
+        const y = try g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
+        forms.launched(.head);
+        return y;
+    }
     const full = try g.concat(&.{ wide, try g.zeros(&.{ least - rows, k }, .float32) }, 0);
     return g.sliceAxis(try g.qmm(full, w.w, w.scales, w.biases, l.Packed.group, bits), 0, 0, rows);
 }
@@ -83,9 +90,19 @@ test "hy41_tp gpu head: a rank's half of the vocabulary at 1 to 128 rows" {
     var h = tk.Host.init(5);
     defer h.deinit();
     const m = try h.matrix(60416, 3072, 8, 0.05);
+    const saved = forms.probe;
+    defer forms.probe = saved;
     for ([_]usize{ 1, 2, 5 }) |rows| try check(&h, &m, rows, 97, 1e-5);
+    for (6..9) |r| {
+        forms.probe = .{ .old = .head };
+        try check(&h, &m, r, 97, 1e-3);
+        try t.expectEqual(0, forms.probe.head);
+        forms.probe = .{};
+        try check(&h, &m, r, 97, 1e-5);
+        try t.expectEqual(1, forms.probe.head);
+    }
     // The matrix unit reads F32 with 11 bits of its 24.
-    for ([_]usize{ 6, 16, 128 }) |rows| try check(&h, &m, rows, 97, 1e-3);
+    for ([_]usize{ 9, 16, 128 }) |rows| try check(&h, &m, rows, 97, 1e-3);
 }
 
 test "hy41_tp gpu head: the head's product of one row has the words of MLX's" {

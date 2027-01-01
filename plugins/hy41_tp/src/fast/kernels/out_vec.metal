@@ -16,6 +16,14 @@ threadgroup float4 z[LAT / 4];
 // The weights are asked for before the splits are joined.
 const int v0 = (part * 8 + sg) * NR;
 const size_t w0 = size_t(h) * PER_HEAD + KEY + v0;
+#ifdef HY_BF16
+bfloat4 weights[NR][4];
+#pragma clang loop unroll(full)
+for (int j = 0; j < NR; ++j) {
+  const device bfloat4* row = (const device bfloat4*)w + (w0 + j) * (LAT / 4) + lane * 4;
+  for (int k = 0; k < 4; ++k) weights[j][k] = row[k];
+}
+#else
 const device uint4* cp = (const device uint4*)w + w0 * (LAT / 16) + lane;
 uint4 c[NR];
 float sc[NR], bi[NR];
@@ -26,6 +34,7 @@ for (int j = 0; j < NR; ++j) {
   bi[j] = float(b[(w0 + j) * (LAT / 64) + lane / 4]);
 }
 
+#endif
 const int gi = h * VAL + v0 + (lane % NR);
 const float gl = float(gate[gi]);
 const float gy = 1.0f / (1.0f + metal::precise::exp(metal::abs(gl)));
@@ -61,10 +70,18 @@ for (int j = 0; j < NR; ++j) {
   float4 d = float4(0.0f);
   _Pragma("clang loop unroll(full)")
   for (int k = 0; k < 4; ++k) {
+#ifdef HY_BF16
+    d = metal::fma(zl[k], float4(weights[j][k]), d);
+#else
     const uint q = c[j][k];
     d = metal::fma(zl[k], float4(float(q & 255u), float((q >> 8) & 255u), float((q >> 16) & 255u), float(q >> 24)), d);
+#endif
   }
+#ifdef HY_BF16
+  const float v = metal::simd_sum((d[0] + d[1]) + (d[2] + d[3]));
+#else
   const float v = metal::simd_sum(metal::fma(sc[j], (d[0] + d[1]) + (d[2] + d[3]), bi[j] * zs));
+#endif
   const float weight = simd_shuffle(factor, ushort(j));
   if (lane == 0) {
     const size_t at = size_t(h) * VAL + v0 + j;

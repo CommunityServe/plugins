@@ -1,7 +1,7 @@
 //! One request's plain step waits for the GPU once, and the first `layers` layers of the next one run behind it, from the pick on the GPU: while its
 //! queue runs empty the next hand-over begins about 0.2 ms late.
 //!
-//! It changes the order of the link's calls, so both ranks do it or neither (`Rounds.agreed`). `E`: the tables' rows (gather), `S`: a layer's two
+//! The two ranks use the same build and submit the same link calls. `E`: the tables' rows (gather), `S`: a layer's two
 //! sums, `H`: the pick (gather).
 //!   off:                   E S0 S1 .. H | wait | E S0 S1 .. H
 //!   with N layers begun:   SN .. H E' S0' .. S(N-1)' | wait | SN .. H E' S0' .. S(N-1)'     (': of the next step)
@@ -19,21 +19,24 @@ const mlx = kit.mlx;
 const A = mlx.mlx_array;
 
 /// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as forwards, which
-/// begin nothing: it is then off, and the ranks do not ask each other about it.
+/// begin nothing: these servers cannot start the next step early.
 pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 
 /// Whether that server also hands its sampler to a step (`Forward.sampler`).
 pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
 
-var setting: bool = hooked;
+/// What this library goes without, as the server it is built for does not have it, for one line of the log. Empty: nothing.
+pub const without: []const u8 = blk: {
+    var s: []const u8 = "";
+    if (!hooked) s = s ++ ", plain_rounds (no plain step begins early)" else if (!samples) s = s ++ ", plain_sampled (only greedy plain steps begin early)";
+    if (!@hasField(kit.abi.plugin.PassHooks, "keeps_pool")) s = s ++ ", keeps_pool (each pass of a prompt makes its buffers anew)";
+    if (!@hasDecl(kit.blocks, "fence_inside")) s = s ++ ", fence_inside (MLX waits for the link between two launches)";
+    break :blk if (s.len > 0) s[2..] else s;
+};
 
-pub fn on() bool {
-    return setting;
-}
-
-/// For tests; null is what a load has.
-pub fn set(early: ?bool) void {
-    setting = early orelse hooked;
+/// Whether no step follows from this request's pick.
+pub fn endsHere(f: *const Forward) bool {
+    return if (comptime @hasDecl(Forward, "endsHere")) f.endsHere() else false;
 }
 
 /// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
@@ -60,18 +63,6 @@ const Forward = kit.abi.plugin.Forward;
 /// Whether `f` is a prompt's, as far as the server says it: the call of an older one ends before the field.
 fn ofPrompt(f: *const Forward) bool {
     return f.size >= @offsetOf(Forward, "prefill") + @sizeOf(bool) and f.prefill;
-}
-
-var draws: bool = samples;
-
-/// Whether sampled requests' plain steps begin early too, where the greedy ones do. Asked at the load.
-pub fn sampled() bool {
-    return draws;
-}
-
-/// For tests; null is what a load has.
-pub fn setSampled(to: ?bool) void {
-    draws = to orelse samples;
 }
 
 /// The most layers of a plain step that begin ahead of it.

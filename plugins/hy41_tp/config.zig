@@ -176,6 +176,7 @@ const Root = struct {
     image_token_id: u32,
     video_token_id: u32,
     quantization_config: ?struct {} = null,
+    hy41_pack: ?struct { kind: []const u8 = "affine" } = null,
 };
 
 /// The drafter's keys, beside `text_config`.
@@ -215,8 +216,16 @@ const DraftKeys = struct {
     }
 };
 
+/// What a pack's weights are. `affine`: codes with scales and biases, or floats, as each tensor says. `lossless`: every number as in the release, the
+/// experts in 12 bits (`src/fast/packed12.zig`). `hy41_pack.kind` in config.json names it; a pack that names none is `affine`.
+pub const Kind = enum { affine, lossless };
+
+/// The host reads a refusal's text whenever it likes, so it stays here.
+var unknown_kind: [120]u8 = undefined;
+
 const Document = struct {
     json: std.json.Parsed(Root),
+    kind: Kind = .affine,
     /// The pack's drafter, whether this load uses it or not.
     drafter: ?Drafter,
 };
@@ -242,6 +251,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         freeParsed(out);
         return refuse("reads its own weight layout only (README), not one named by a quantization_config, as the release's INT4 pack and EXL3 packs are");
     }
+    if (doc.json.value.hy41_pack) |x| doc.kind = std.meta.stringToEnum(Kind, x.kind) orelse {
+        defer freeParsed(out);
+        const text = "hy41_tp: this version does not know packs of the kind \"{s}\", only affine and lossless ones";
+        return .named(.unsupported, std.fmt.bufPrint(&unknown_kind, text, .{x.kind[0..@min(x.kind.len, 32)]}) catch unreachable);
+    };
     if (!c.served()) {
         freeParsed(out);
         return refuse("a model shape this plugin does not serve");
@@ -331,6 +345,10 @@ pub fn of(p: *const abi.Parsed) *const Config {
     return &document(p).json.value.text_config;
 }
 
+pub fn kind(p: *const abi.Parsed) Kind {
+    return document(p).kind;
+}
+
 /// The tokens Engram adds nothing at: padding, and the places of images and videos.
 pub fn silent(p: *const abi.Parsed) [3]u32 {
     const root = &document(p).json.value;
@@ -362,15 +380,18 @@ pub fn wide(name: []const u8) bool {
 
 const target_layers = "model.layers.";
 
-/// The tensor `name` of one of the `layers` without the layer and without what a matrix's three parts end in.
+/// The tensor `name` of one of the `layers` without the layer and without what a matrix's parts end in.
 fn partName(layers: []const u8, name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, name, layers)) return null;
     const at = std.mem.indexOfScalarPos(u8, name, layers.len, '.') orelse return null;
     return stemOf(name[at + 1 ..]);
 }
 
+/// The five parts of an expert bank in a pack without loss.
+const lossless_ends = [_][]const u8{ ".sign_mant", ".exps", ".base", ".places", ".escapes" };
+
 fn stemOf(name: []const u8) []const u8 {
-    for ([_][]const u8{ ".weight", ".scales", ".biases" }) |end| if (std.mem.endsWith(u8, name, end)) return name[0 .. name.len - end.len];
+    for ([_][]const u8{ ".weight", ".scales", ".biases" } ++ lossless_ends) |end| if (std.mem.endsWith(u8, name, end)) return name[0 .. name.len - end.len];
     return name;
 }
 
@@ -406,8 +427,10 @@ pub fn cutOf(name: []const u8) ?Cut {
 pub const Part = struct { outer: u64, len: u64, inner: u64, from: u64, to: u64, shape: [3]u64 };
 
 /// What rank `rank` of a pair holds of the whole tensor `name` of `whole`, or null for all of it.
-pub fn partOf(c: *const Config, name: []const u8, whole: []const u64, rank: u32) error{WeightLayout}!?Part {
+pub fn partOf(c: *const Config, name: []const u8, whole: []const u64, rank: u32) error{ WeightLayout, LosslessPackNotCutForTwoRanks }!?Part {
     const cut = cutOf(name) orelse return null;
+    // A bank's list hangs on the part it was made for: `tools/cut.py` cuts first.
+    for (lossless_ends[2..]) |end| if (std.mem.endsWith(u8, name, end)) return error.LosslessPackNotCutForTwoRanks;
     if (whole.len == 0 or whole.len > 3) return error.WeightLayout;
     const axis = switch (cut) {
         .rows, .gate_up => whole.len -| 2,
@@ -522,6 +545,8 @@ test "hy41_tp: a pair shares heads, inner widths, hash heads and the vocabulary;
         .{ at ++ "mlp.experts.gate_up_proj", .gate_up },
         .{ at ++ "mlp.experts.gate_up_proj.scales", .gate_up },
         .{ at ++ "mlp.experts.down_proj.weight", .cols },
+        .{ at ++ "mlp.experts.gate_up_proj.exps", .gate_up },
+        .{ at ++ "mlp.experts.down_proj.places", .cols },
         .{ at ++ "engram_layer.multi_head_embedding.embedding.weight", .heads },
         .{ at ++ "engram_layer.multi_head_embedding.embedding.scales", .heads },
         .{ at ++ "engram_layer.value_proj.weight", null },
@@ -565,6 +590,7 @@ test "hy41_tp: another weight layout, a missing key, an unknown word and a shape
     const cases = [_]struct { old: []const u8, new: []const u8, why: []const u8 }{
         .{ .old = "\"text_config\"", .new = "\"quantization_config\":{\"quant_method\":\"compressed-tensors\"},\"text_config\"", .why = "quantization_config" },
         .{ .old = "\"swiglu_limit\"", .new = "\"unread\"", .why = "config.json" },
+        .{ .old = "\"text_config\"", .new = "\"hy41_pack\":{\"kind\":\"nibbles\"},\"text_config\"", .why = "\"nibbles\"" },
         .{ .old = "\"rope_type\":\"default\"", .new = "\"rope_type\":\"yarn\"", .why = "config.json" },
         .{ .old = "\"engram_layer_ids\":[2,5]", .new = "\"engram_layer_ids\":[2,4]", .why = "shape" },
         .{ .old = "\"n_group\":1", .new = "\"n_group\":2", .why = "shape" },
@@ -577,6 +603,17 @@ test "hy41_tp: another weight layout, a missing key, an unknown word and a shape
         const v = parseJson(json, &p);
         try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), k.why) != null);
+    }
+}
+
+test "hy41_tp lossless: a pack's kind stands in its config.json, and one that names none is affine" {
+    for ([_][]const u8{ "", "\"hy41_pack\":{\"expert_bits\":4,\"ranks\":2},", "\"hy41_pack\":{\"kind\":\"affine\"},", "\"hy41_pack\":{\"kind\":\"lossless\",\"expert_bits\":12}," }, [_]Kind{ .affine, .affine, .affine, .lossless }) |key, want| {
+        const json = try std.mem.concat(testing.allocator, u8, &.{ "{", key, fixture.config_json[1..] });
+        defer testing.allocator.free(json);
+        var p: abi.Parsed = .{};
+        try testing.expect(parseJson(json, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(want, kind(&p));
     }
 }
 

@@ -47,7 +47,7 @@ const Rig = struct {
     want: [sets][2 * hops * each]Array,
     turn: usize = 0,
 
-    fn open(r: *Rig) !void {
+    fn open(r: *Rig, plain: bool) !void {
         try tk.needNax();
         try needFastFences();
         const before = fence_inside.counts() orelse return error.MlxWithoutThePatch;
@@ -57,7 +57,13 @@ const Rig = struct {
         r.g = l.Graph.init(t.allocator, tk.stream());
         errdefer r.g.deinit();
         const n = &r.host;
-        for (&r.w, inner) |*w, k| w.* = try (try n.matrix(width, @intCast(k), 8, 1 / @sqrt(@as(f32, @floatFromInt(k))))).arrays(&r.g, &.{width});
+        for (&r.w, inner) |*w, k| {
+            const scale = 1 / @sqrt(@as(f32, @floatFromInt(k)));
+            w.* = if (plain)
+                .{ .w = try tk.bf16Array(&r.g, try n.normal(@intCast(width * k), scale), &.{ width, k }), .scales = .{}, .biases = .{} }
+            else
+                try (try n.matrix(width, @intCast(k), 8, scale)).arrays(&r.g, &.{width});
+        }
         r.site = .{
             .mixes = try r.g.fromSlice(f32, try n.normal(8 * 4 * width, 0.02), &.{ 8, 4 * width }),
             .scale = try r.g.fromSlice(f32, try n.normal(2, 1), &.{2}),
@@ -92,7 +98,7 @@ const Rig = struct {
         for (0..2 * hops) |k| {
             const in = try g.concat(&.{ x, r.rest[i][k % 2] }, 1);
             const w = r.w[k % 2];
-            var y = if (rings) (try w.ringing(g, in)) orelse return error.Declined else try w.times(g, in, 8);
+            var y = if (rings) (try w.ringing(g, in)) orelse return error.Declined else try w.times(g, in, if (w.scales.ctx == null) 0 else 8);
             // The sum on the CPU's stream, straight from the product; more than one makes the link slower.
             for (0..k % 4 + 1) |_| {
                 var o = mlx.mlx_array_new();
@@ -139,9 +145,19 @@ fn tell(at: usize) void {
 
 test "hy41_tp gpu one row: the products that ring themselves give MLX's words across the CPU" {
     var r: Rig = undefined;
-    try r.open();
+    try r.open(false);
     defer r.close();
     for (0..8 * sets) |_| if (try r.next()) |at| {
+        tell(at);
+        return error.OtherWords;
+    };
+}
+
+test "hy41_tp gpu BF16 projections: every group writes its pairs before ringing across the CPU" {
+    var r: Rig = undefined;
+    try r.open(true);
+    defer r.close();
+    for (0..2 * sets) |_| if (try r.next()) |at| {
         tell(at);
         return error.OtherWords;
     };
@@ -155,7 +171,7 @@ const cached = l.edited(fence_inside.HEADER, "*(volatile coherent(system) device
 
 fn fault(name: [:0]const u8, body: [:0]const u8, header: [:0]const u8) !void {
     var r: Rig = undefined;
-    try r.open();
+    try r.open(false);
     defer r.close();
     // The kit's kernel is built at its first launch.
     try t.expectEqual(null, try r.next());

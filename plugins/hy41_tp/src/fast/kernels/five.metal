@@ -13,6 +13,15 @@ for (int i = 0; i < ROWS; ++i) {
 }
 #pragma clang loop unroll(disable)
 for (int k = 8 * lane; k < D; k += 256) {
+#ifdef HY_BF16
+  bfloat4 weights[OUTS][2];
+  #pragma clang loop unroll(full)
+  for (int o = 0; o < OUTS; ++o) {
+    const device bfloat4* pair = (const device bfloat4*)w + ((e + o) * D + k) / 4;
+    weights[o][0] = pair[0];
+    weights[o][1] = pair[1];
+  }
+#else
   uint2 codes[OUTS];
   float scale[OUTS], bias[OUTS];
   #pragma clang loop unroll(full)
@@ -22,6 +31,7 @@ for (int k = 8 * lane; k < D; k += 256) {
     scale[o] = float(s[at / 64]);
     bias[o] = float(b[at / 64]);
   }
+#endif
   float dots[ROWS][OUTS], sums[ROWS];
   #pragma clang loop unroll(full)
   for (int i = 0; i < ROWS; ++i) {
@@ -39,7 +49,11 @@ for (int k = 8 * lane; k < D; k += 256) {
     v[4] = gamma * (y_norm[d] * float(y[d]));
     float code[OUTS];
     #pragma clang loop unroll(full)
+#ifdef HY_BF16
+    for (int o = 0; o < OUTS; ++o) code[o] = float(weights[o][j / 4][j & 3]);
+#else
     for (int o = 0; o < OUTS; ++o) code[o] = float((codes[o][j / 4] >> (8 * (j & 3))) & 255u);
+#endif
     #pragma clang loop unroll(full)
     for (int i = 0; i < ROWS; ++i) {
       sums[i] += v[i];
@@ -50,7 +64,11 @@ for (int k = 8 * lane; k < D; k += 256) {
   #pragma clang loop unroll(full)
   for (int i = 0; i < ROWS; ++i) {
     #pragma clang loop unroll(full)
+#ifdef HY_BF16
+    for (int o = 0; o < OUTS; ++o) res[i][o] += dots[i][o];
+#else
     for (int o = 0; o < OUTS; ++o) res[i][o] += metal::fma(scale[o], dots[i][o], bias[o] * sums[i]);
+#endif
   }
 }
 #pragma clang loop unroll(full)

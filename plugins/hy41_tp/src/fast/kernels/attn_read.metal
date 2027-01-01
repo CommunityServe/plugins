@@ -3,7 +3,7 @@
 // behind the others. A threadgroup is one query row, 16 of its heads and every S-th tile of CHUNK keys from its own on, under a running
 // softmax: few rows take S = all their tiles, a prompt's rows S = 1. Scores read a KV row's 576 numbers, the sums its first 512.
 // meta, 8 ints a row: {user, first, count, cap, 0, 0, 0, 0}.
-// pacc is the threadgroup's unnormalised weighted sum, F32 or for a prompt's many rows BF16, pm its largest score (-inf: no key) and
+// pacc is the threadgroup's unnormalised weighted sum, of its array's type: F32 or for a prompt's many rows BF16, pm its largest score (-inf: no key) and
 // pl its weight sum.
 // copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_attn.metal and dec_attn_users.metal; edits: KV rows of 576 numbers in one
 // buffer a user, picks by group, tiles in turn as in the hy4f community plugin's sparse_sk.metal, the scale of 256-wide heads.
@@ -12,7 +12,7 @@ constexpr float SCALE = 0.0625f;
 // The 32-wide tiles of the sums a simdgroup owns: 1 of 16 simdgroups, or 4 of 4, which are the ones that score.
 constexpr int NPQ = LAT / 32 / PSG;
 static_assert(NPQ == 1 || NPQ == 4, "one or four tiles of the sums a simdgroup");
-using Part = metal::conditional_t<NPQ == 1, float, bfloat>;
+using Part = metal::conditional_t<sizeof(*pacc) == 4, float, bfloat>;
 
 const int qi = int(threadgroup_position_in_grid.y), sp = int(threadgroup_position_in_grid.z);
 if (qi >= q_shape[0]) return;

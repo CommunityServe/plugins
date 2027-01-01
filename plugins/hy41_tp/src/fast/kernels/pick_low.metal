@@ -22,6 +22,13 @@ for (int k = lane * 8; k < K; k += 256) {
   }
   for (int r = 0; r < 4; ++r) {
     const size_t from = size_t(first + r) * K + k;
+#ifdef HY_BF16
+    const device bfloat4* pair = (const device bfloat4*)w + from / 4;
+    for (int j = 0; j < 2; ++j) {
+      const float4 weights = float4(pair[j]);
+      for (int z = 0; z < 4; ++z) res[r] = metal::fma(v[j * 4 + z], weights[z], res[r]);
+    }
+#else
     float acc = 0.0f;
     for (int j = 0; j < 2; ++j) {
       const uint c = w[from / 4 + j];
@@ -31,6 +38,7 @@ for (int k = lane * 8; k < K; k += 256) {
       acc = metal::fma(v[j * 4 + 3], float(c >> 24), acc);
     }
     res[r] = res[r] + metal::fma(float(s[from / 64]), acc, sum * float(b[from / 64]));
+#endif
   }
 }
 for (int r = 0; r < 4; ++r) {

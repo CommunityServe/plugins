@@ -49,7 +49,7 @@ test "hy41_tp gpu engram: the rows of all Engram tables in one launch have the w
     }
 }
 
-/// One row before a table: streams, what waits in them, the table's vectors and its products. Every number is held as the release holds it.
+/// Rows before a table: streams, what waits in them, the table's vectors and its products. Every number is held as the release holds it.
 pub const Gate = struct {
     x: hc.Streams,
     table: engram.Table,
@@ -58,22 +58,27 @@ pub const Gate = struct {
 
     /// `size`: the streams' spread; `lean`: how far the keys lean towards their stream, so that the gates open or close.
     pub fn init(c: *Gate, h: *tk.Host, g: *l.Graph, size: f32, lean: f32) !void {
-        const rows = try h.normal(hc.mult * width, size);
+        return c.initRows(h, g, 1, size, lean);
+    }
+
+    pub fn initRows(c: *Gate, h: *tk.Host, g: *l.Graph, count: usize, size: f32, lean: f32) !void {
+        const r: c_int = @intCast(count);
+        const rows = try h.normal(count * hc.mult * width, size);
         c.x = .{
-            .h = try g.fromSlice(f32, rows, &.{ 1, hc.mult, width }),
-            .gates = try g.fromSlice(f32, try h.normal(2 * hc.mult, 0.5), &.{ 1, 2 * hc.mult }),
-            .y = try tk.bf16Array(g, try h.normal(width, 3), &.{ 1, width }),
+            .h = try g.fromSlice(f32, rows, &.{ r, hc.mult, width }),
+            .gates = try g.fromSlice(f32, try h.normal(count * 2 * hc.mult, 0.5), &.{ r, 2 * hc.mult }),
+            .y = try tk.bf16Array(g, try h.normal(count * width, 3), &.{ r, width }),
             .norm = try g.fromSlice(f32, try h.normal(width, 1), &.{width}),
         };
         var kinds: [3][hc.mult]l.Array = undefined;
         var biases: [1 + hc.mult]l.Array = undefined;
         for (&biases, &c.products, 0..) |*b, *p, i| {
             b.* = try vector(h, g, width, 0, 0.1);
-            const x = try h.normal(width, 1);
-            if (i > 0) for (x, rows[(i - 1) * width ..][0..width], 0..) |*v, r, d| {
-                v.* = tk.bf16(v.* + (if (i % 2 == 0) lean else -lean) * r / size * @as(f32, if (d % 7 == 0) 0.5 else 1));
+            const x = try h.normal(count * width, 1);
+            if (i > 0) for (0..count) |k| for (x[k * width ..][0..width], rows[(k * hc.mult + i - 1) * width ..][0..width], 0..) |*v, s, d| {
+                v.* = tk.bf16(v.* + (if (i % 2 == 0) lean else -lean) * s / size * @as(f32, if (d % 7 == 0) 0.5 else 1));
             };
-            p.* = try tk.bf16Array(g, x, &.{ 1, width });
+            p.* = try tk.bf16Array(g, x, &.{ r, width });
         }
         for (&kinds, [_]f32{ 1, 1, 0 }) |*kind, mid| for (kind) |*x| {
             x.* = try vector(h, g, width, mid, 0.2);
@@ -92,12 +97,17 @@ pub const Gate = struct {
 
     /// The words of the streams that one launch makes, or the ones it takes the place of.
     fn streams(c: *const Gate, g: *l.Graph, one: bool, quiet: bool) ![]const u32 {
-        ours.at_once = one;
+        return c.streamsOf(g, one, &.{@intFromBool(quiet)});
+    }
+
+    /// `quiet`: 1 at the rows whose token is silent.
+    fn streamsOf(c: *const Gate, g: *l.Graph, one: bool, quiet: []const i32) ![]const u32 {
+        ours.at_once = one or quiet.len > 1;
         defer ours.at_once = true;
-        const silent = try g.equal(try g.fromSlice(i32, &.{@intFromBool(quiet)}, &.{1}), try g.fromSlice(i32, &.{1}, &.{1}));
-        const out = try g.contiguous(try engram.settledWith(g, &c.table, c.x, c.products[0], &c.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }));
+        const silent = try g.equal(try g.fromSlice(i32, quiet, &.{@intCast(quiet.len)}), try g.fromSlice(i32, &.{1}, &.{1}));
+        const out = try g.contiguous(try engram.settledWith(g, &c.table, c.x, c.products[0], &c.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }, one));
         try kit.mlx_ops.eval(out);
-        return @ptrCast((kit.mlx.mlx_array_data_float32(out) orelse return error.NoData)[0 .. hc.mult * width]);
+        return @ptrCast((kit.mlx.mlx_array_data_float32(out) orelse return error.NoData)[0 .. quiet.len * hc.mult * width]);
     }
 };
 
@@ -125,9 +135,9 @@ test "hy41_tp gpu one row: an Engram table's part in the streams by one launch h
         for ([_][2][]const u8{
             .{ "bias[(1 + s) * D + first + i]", "bias[(1 + (s + 1) % HC) * D + first + i]" },
             .{ "bfloat(k[i] * k_inv)", "bfloat(k[i] * v_inv)" },
-            .{ "h[i] = fma(gates_in[HC + s],", "h[i] = fma(gates_in[s]," },
+            .{ "gates_in[row * 2 * HC + HC + s]", "gates_in[row * 2 * HC + s]" },
             .{ "metal::precise::sqrt(size > 1e-6f ? size : 1e-6f)", "(size > 1e-6f ? size : 1e-6f)" },
-            .{ "silent[0] ? 0.0f : add", "silent[0] ? add : add" },
+            .{ "silent[row] ? 0.0f : add", "silent[row] ? add : add" },
         }, 0..) |f, i| {
             errdefer std.debug.print("the fault {s}\n", .{f[1]});
             const held = ours.gate_kernel;
@@ -135,6 +145,44 @@ test "hy41_tp gpu one row: an Engram table's part in the streams by one launch h
             defer ours.gate_kernel = held;
             const silent = i == 4;
             try t.expect(!std.mem.eql(u32, if (silent) quiet else today, try c.streams(&g, true, silent)));
+        }
+    }
+}
+
+test "hy41_tp gpu engram: a table's part in the streams of several rows by one launch has the words of the launches it takes the place of" {
+    try tk.needNax();
+    var h = tk.Host.init(79);
+    defer h.deinit();
+    // MLX sums up to 31 rows and more of them by two kernels; 905 are half a prompt pass.
+    for ([_]usize{ 2, 3, 28, 31, 32, 73, 121, 905 }, 0..) |count, round| {
+        errdefer std.debug.print("{d} rows\n", .{count});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var c: Gate = undefined;
+        try c.initRows(&h, &g, count, ([_]f32{ 2, 0.01, 200 })[round % 3], ([_]f32{ 1, 0.05, 0, 10 })[round % 4]);
+        const quiet = try h.alloc(i32, count);
+        for (quiet, 0..) |*q, i| q.* = @intFromBool(i % 5 == 1);
+        ours.gate_kernel.handle = null;
+        const today = try c.streamsOf(&g, false, quiet);
+        try t.expect(ours.gate_kernel.handle == null);
+        try t.expectEqualSlices(u32, today, try c.streamsOf(&g, true, quiet));
+        try t.expect(ours.gate_kernel.handle != null);
+        // Of two rows the second is silent: its value and key do not show.
+        if (count == 2 or count > 73) continue;
+        // The faults: every row with the first one's gates, silence, sublayer's output, value or key.
+        for ([_][2][]const u8{
+            .{ "gates_in[row * 2 * HC + HC + s]", "gates_in[HC + s]" },
+            .{ "silent[row] ? 0.0f : add", "silent[0] ? 0.0f : add" },
+            .{ "(float(y[from + d]) * y_inv)", "(float(y[d]) * y_inv)" },
+            .{ "float(value[from + first + i])", "float(value[first + i])" },
+            .{ "float(key[from + first + i])", "float(key[first + i])" },
+            .{ "stream_in[HC * from + s * D + d]", "stream_in[s * D + d]" },
+        }) |f| {
+            errdefer std.debug.print("the fault {s}\n", .{f[1]});
+            const held = ours.gate_kernel;
+            ours.gate_kernel = try h.faulty(&held, f[0], f[1]);
+            defer ours.gate_kernel = held;
+            try t.expect(!std.mem.eql(u32, today, try c.streamsOf(&g, true, quiet)));
         }
     }
 }
@@ -278,7 +326,14 @@ test "hy41_tp one row: calls that an Engram launch does not take are declined by
     x.y = try g.astype(x.y, .float32);
     try t.expectEqual(.streams, ours.gateRefusal(g.s, x, v, &c.products, silent));
     const two: hc.Streams = .{ .h = try g.zeros(&.{ 2, hc.mult, width }, .float32), .gates = try g.zeros(&.{ 2, 2 * hc.mult }, .float32), .y = try g.zeros(&.{ 2, width }, .bfloat16), .norm = c.x.norm };
-    try t.expectEqual(.rows, ours.gateRefusal(g.s, two, v, &c.products, silent));
+    var pairs: [engram.most_early]l.Array = undefined;
+    for (&pairs) |*p| p.* = try g.zeros(&.{ 2, width }, .bfloat16);
+    try t.expectEqual(why, ours.gateRefusal(g.s, two, v, &pairs, try g.zeros(&.{2}, .bool_)));
+    try t.expectEqual(.formats, ours.gateRefusal(g.s, two, v, &pairs, silent));
+    try t.expectEqual(.formats, ours.gateRefusal(g.s, two, v, &c.products, try g.zeros(&.{2}, .bool_)));
+    var late = two;
+    late.waits = true;
+    try t.expectEqual(.rows, ours.gateRefusal(g.s, late, v, &pairs, try g.zeros(&.{2}, .bool_)));
     const wide: hc.Streams = .{ .h = try g.zeros(&.{ 1, hc.mult, 6144 }, .float32), .gates = c.x.gates, .y = try g.zeros(&.{ 1, 6144 }, .bfloat16), .norm = try g.zeros(&.{6144}, .float32) };
     try t.expectEqual(.width, ours.gateRefusal(g.s, wide, v, &c.products, silent));
     // As a pack holds the scales whose every vector is F32.

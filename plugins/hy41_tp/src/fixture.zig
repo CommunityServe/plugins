@@ -92,7 +92,35 @@ pub const Format = struct {
     half: bool = false,
     /// With `wide`: 512 small experts in place of 17 of the release's width.
     many: bool = false,
+    /// A pack without loss: the experts' numbers in 12 bits, every other matrix BF16. Goes with `released` and `rounded`.
+    lossless: bool = false,
+    /// With `wide`: each matrix has codes of its own. Otherwise two of one shape hold the same, and a layer that reads another's shows nowhere.
+    own: bool = false,
 };
+
+/// BF16 numbers in 12 bits as `tools/cut.py` writes them (`fast/packed12.zig`).
+pub const Code = struct { sign_mant: []u8, exps: []u8, places: []u32, escapes: []u16 };
+
+pub fn encode(a: std.mem.Allocator, x: []const u16, base: u8) !Code {
+    const out: Code = .{ .sign_mant = try a.alloc(u8, x.len), .exps = try a.alloc(u8, x.len / 2), .places = undefined, .escapes = undefined };
+    @memset(out.exps, 0);
+    var places: std.ArrayList(u32) = .empty;
+    var escapes: std.ArrayList(u16) = .empty;
+    for (x, 0..) |v, i| {
+        out.sign_mant[i] = @intCast((v >> 8 & 0x80) | (v & 0x7f));
+        const exponent: u8 = @intCast(v >> 7 & 0xff);
+        const inside = exponent >= base and exponent - base < 15;
+        if (!inside) {
+            try places.append(a, @intCast(i));
+            try escapes.append(a, v);
+        }
+        const code = if (inside) exponent - base else 15;
+        out.exps[i / 2] |= if (i % 2 == 0) code else code << 4;
+    }
+    try places.append(a, @intCast(x.len));
+    try escapes.append(a, 0);
+    return .{ .sign_mant = out.sign_mant, .exps = out.exps, .places = places.items, .escapes = escapes.items };
+}
 
 const lookup = 250;
 
@@ -195,6 +223,31 @@ const Pack = struct {
         return p.put(name, .BF16, shape, std.mem.sliceAsBytes(out));
     }
 
+    /// An expert bank of a pack without loss: cut for the rank first, then coded, with a window that leaves some numbers out.
+    fn lossless(p: *Pack, name: []const u8, whole: []const u64, x: []const f32) !void {
+        const all = try p.a.alloc(u16, x.len);
+        for (all, x) |*o, v| o.* = @intCast(@as(u32, @bitCast(bf16(v))) >> 16);
+        var shape: [3]u64 = whole[0..3].*;
+        var mine: std.ArrayList(u16) = .empty;
+        if (p.part) |share| {
+            const own = (try config.partOf(p.cfg, name, whole, share.rank)).?;
+            const step: usize = @intCast(own.inner);
+            for (0..@intCast(own.outer)) |i| {
+                const at = i * @as(usize, @intCast(own.len)) * step;
+                try mine.appendSlice(p.a, all[at + @as(usize, @intCast(own.from)) * step .. at + @as(usize, @intCast(own.to)) * step]);
+            }
+            shape = own.shape;
+            for ([_][]const u8{ "base", "sign_mant", "exps", "places", "escapes" }) |end| try p.cut.print(p.a, "{s}{s}.{s}", .{ if (p.cut.items.len == 0) "" else ",", name, end });
+        } else try mine.appendSlice(p.a, all);
+        const base: i32 = 114;
+        const code = try encode(p.a, mine.items, base);
+        try p.t.put("{s}.base", .{name}, .I32, &.{1}, std.mem.asBytes(&base));
+        try p.t.put("{s}.sign_mant", .{name}, .U8, &shape, code.sign_mant);
+        try p.t.put("{s}.exps", .{name}, .U8, &.{ shape[0], shape[1], shape[2] / 2 }, code.exps);
+        try p.t.put("{s}.places", .{name}, .U32, &.{code.places.len}, std.mem.sliceAsBytes(code.places));
+        try p.t.put("{s}.escapes", .{name}, .BF16, &.{code.escapes.len}, std.mem.sliceAsBytes(code.escapes));
+    }
+
     fn sides(p: *Pack, name: []const u8, shape: []const u64, x: []const f32) !void {
         if (p.format.long_scales and std.mem.startsWith(u8, name, "lm_head.")) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
         return p.halves(name, shape, x);
@@ -220,11 +273,19 @@ const Pack = struct {
     fn matrix(p: *Pack, comptime fmt: []const u8, args: anytype, shape: []const u64) !void {
         const name = try std.fmt.allocPrint(p.a, fmt, args);
         const bits: u5 = if (std.mem.indexOf(u8, name, ".experts.") == null) 8 else p.format.bits orelse 0;
+        if (p.format.lossless) {
+            const x = try p.values(name, shape);
+            // Rows of length one at the release's widths, about, as the drawn codes below.
+            if (p.format.wide) for (x) |*v| {
+                v.* = bf16(v.* * 7 / @sqrt(@as(f32, @floatFromInt(shape[shape.len - 1]))));
+            };
+            return if (std.mem.indexOf(u8, name, ".experts.") == null) p.halves(name, shape, x) else p.lossless(name, shape, x);
+        }
         if (p.format.wide) {
             var count: u64 = 1;
             for (shape) |n| count *= n;
             const words = try p.a.alloc(u32, @intCast(count * bits / 32));
-            var r: std.Random.SplitMix64 = .init(count);
+            var r: std.Random.SplitMix64 = .init(if (p.format.own) std.hash.Fnv1a_64.hash(name) else count);
             for (words) |*w| w.* = @truncate(r.next() >> 20);
             const scales = try p.a.alloc(f32, @intCast(count / config.group));
             const biases = try p.a.alloc(f32, scales.len);
@@ -431,8 +492,9 @@ pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const 
     }
     if (!config.draftOn(&parsed)) return error.FixtureConfig;
     try p.drafter(config.drafter(&parsed).?);
+    const kind = "{\"hy41_pack\":{\"kind\":\"lossless\",\"expert_bits\":12},";
     return a.dupe(fx.File, &.{
-        .{ .name = "config.json", .bytes = json },
+        .{ .name = "config.json", .bytes = if (format.lossless) try std.mem.concat(a, u8, &.{ kind, json[1..] }) else json },
         .{ .name = config.marker, .bytes = "{}\n" },
         .{ .name = "tokenizer.json", .bytes = try tokenizer.json(a, &.{}) },
         .{ .name = "tokenizer_config.json", .bytes =

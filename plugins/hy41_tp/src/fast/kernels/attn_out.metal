@@ -39,6 +39,7 @@ for (int u = tid; u < 16 * LAT / 4; u += TG) {
   *(threadgroup vec<bfloat, 4>*)(z + m * LAT + d) = vec<bfloat, 4>(acc);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifndef HY_BF16
 for (int u = tid; u < 16 * KG; u += TG) {
   float acc = 0.0f;
   for (int d = 0; d < 64; ++d) acc += float(z[u * 64 + d]);
@@ -46,11 +47,16 @@ for (int u = tid; u < 16 * KG; u += TG) {
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#endif
 constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> zt(z, dextents<int32_t, 2>(LAT, 16));
 const size_t w0 = size_t(h) * PER_HEAD + KEY;
+#ifdef HY_BF16
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> codes((device bfloat*)w + w0 * LAT, dextents<int32_t, 2>(LAT, VAL));
+#else
 tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> codes((device uint8_t*)w + w0 * LAT, dextents<int32_t, 2>(LAT, VAL));
+#endif
 const int v0 = (int(threadgroup_position_in_grid.x) * NSG + sg) * 32;
 auto a0 = zt.slice(0, 0);
 auto b0 = codes.slice(0, v0);
@@ -68,8 +74,12 @@ for (int k = 0; k < KG; ++k) {
   auto bk = codes.slice(k * 64, v0);
   op.run(a, bk, P);
   for (int e = 0; e < 16; ++e) {
+#ifdef HY_BF16
+    C[e] += P[e];
+#else
     const size_t at = (w0 + v0 + col[e]) * KG + k;
     C[e] = fma(float(s[at]), P[e], fma(float(b[at]), zsum[row[e] * KG + k], C[e]));
+#endif
   }
 }
 for (int e = 0; e < 16; ++e) {

@@ -64,7 +64,7 @@ const Ops = struct {
     }
 
     fn cacheRow(g: *Graph, c: *const five.Call, f: *const five.First) !Array {
-        return attention.rowsOf(g, try g.astype(try joined(g, f, f.kv), ops.dtype(c.x.y)), c.kv_norm, c.angles, c.eps.norm);
+        return attention.rowsOf(g, try g.astype(try joined(g, f, f.kv), ops.dtype(c.x.y)), c.kv_norm, c.angles, c.eps.norm, false);
     }
 };
 
@@ -249,7 +249,7 @@ const Got = struct {
         const x = ((try hc.enter(g, c.x, c.site, c.eps)) orelse return error.Declined).x;
         return .{
             .q = try tk.words(g, (try attn.normedProduct(g, try c.q_a.times(g, x, 8), c.q_norm, c.q_b, c.eps.norm)) orelse return error.Declined),
-            .kv = try tk.words(g, (try attn.kvRows(g, try c.kv_a.times(g, x, 8), c.kv_norm, c.angles, c.eps.norm)) orelse return error.Declined),
+            .kv = try tk.words(g, (try attn.kvRows(g, try c.kv_a.times(g, x, 8), c.kv_norm, c.angles, c.eps.norm, false)) orelse return error.Declined),
         };
     }
 

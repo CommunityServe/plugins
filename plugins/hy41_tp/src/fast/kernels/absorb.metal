@@ -11,6 +11,16 @@ const int g = int(threadgroup_position_in_grid.x), h = int(threadgroup_position_
 const int r0 = int(threadgroup_position_in_grid.z) * 16;
 const int sg = int(simdgroup_index_in_threadgroup);
 const int tid = int(thread_index_in_threadgroup);
+#ifdef HY_BF16
+// Only the head's 192 columns are needed. One piece, shared by both SIMD groups.
+threadgroup bfloat piece[16 * KEY];
+for (int i = tid; i < 16 * KEY / 4; i += 64) {
+  const int m = r0 + i / (KEY / 4);
+  const size_t j = size_t(m) * HQ + h * HEAD + (i % (KEY / 4)) * 4;
+  ((threadgroup bfloat4*)piece)[i] = m < R ? ((const device bfloat4*)q)[j / 4] : bfloat4(bfloat(0));
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
 threadgroup bfloat piece[2 * 16 * KEY];
 threadgroup float part[64];
 threadgroup float shift[16];
@@ -34,11 +44,16 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid < 16) shift[tid] = (part[4 * tid] + part[4 * tid + 1]) + (part[4 * tid + 2] + part[4 * tid + 3]);
 threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#endif
 constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, false, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> hi_t(piece, dextents<int32_t, 2>(KEY, 16));
+#ifdef HY_BF16
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> codes((device bfloat*)w + size_t(h) * PER_HEAD * LAT, dextents<int32_t, 2>(LAT, KEY));
+#else
 tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> lo_t(piece + 16 * KEY, dextents<int32_t, 2>(KEY, 16));
 tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> codes((device uint8_t*)w + size_t(h) * PER_HEAD * LAT, dextents<int32_t, 2>(LAT, KEY));
+#endif
 const int c0 = g * 64 + sg * 32;
 auto a0 = hi_t.slice(0, 0);
 auto b0 = codes.slice(c0, 0);
@@ -50,15 +65,21 @@ for (int k = 0; k < KEY; k += 64) {
   auto hk = hi_t.slice(k, 0);
   op.run(hk, bk, P);
   for (int e = 0; e < 16; ++e) C[e] += P[e];
+#ifndef HY_BF16
   auto lk = lo_t.slice(k, 0);
   op.run(lk, bk, P);
   for (int e = 0; e < 16; ++e) C[e] += P[e];
+#endif
 }
 const size_t stride = size_t(HQ / HEAD) * OUT;
 for (int e = 0; e < 16; ++e) {
   auto ids = P.get_multidimensional_index(e);
   const int c = int(ids[0]), m = int(ids[1]);
+#ifdef HY_BF16
+  if (r0 + m < R) out[size_t(r0 + m) * stride + h * OUT + c0 + c] = bfloat(C[e]);
+#else
   if (r0 + m < R) out[size_t(r0 + m) * stride + h * OUT + c0 + c] = bfloat(C[e] + shift[m]);
+#endif
 }
 
 // The rotary channels, in one of the head's groups: `rot` holds a row's 32 cosines, then its 32 sines.

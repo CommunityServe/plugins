@@ -13,13 +13,15 @@ const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
+const latent_sum = @import("src/latent_sum.zig");
+const read_once = @import("src/read_once.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.13";
+pub const version = "0.4.1";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -27,7 +29,7 @@ pub const plugin = kit.sdk.Plugin{
     .claims = &config.model_types,
 };
 
-pub const table = abi.ModelTable{
+pub const table: abi.ModelTable = .{
     .name = .of(plugin.name),
     .claims = &config.claims,
     .parse = &config.parse,
@@ -46,7 +48,6 @@ pub const table = abi.ModelTable{
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
-    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
     if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
     break :blk h;
 };
@@ -63,7 +64,32 @@ pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     rounds: ?rounds.Rounds = null,
     split: kit.host.BufferSplit = .{},
-    /// Whether the ranks know each other's `forms`.
+    /// Whether both ranks reported their draw readiness.
+    asked: bool = false,
+    draw_ready: bool = false,
+    /// The bytes that this rank has room for to add latent rows, until the first forward: 0 where it has none, or not the pack for it.
+    latent: u64 = 0,
+
+    /// Which way the experts are read, for either pack, as the calls themselves choose it; for a pack without loss also what the 4-bit one has
+    /// and it has not. Behind `makeTexts`, which finds out whether Metal takes the texts.
+    fn sayExperts(m: *Model) void {
+        const w = &m.base.weights;
+        const e = for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| break e,
+        } else return;
+        const ready = launch.ready(m.base.s);
+        var own: [256]u8 = undefined;
+        var each: [256]u8 = undefined;
+        const once = read_once.most(w.cfg, e);
+        kit.log.info("hy41_tp: the experts' launches by the rows of one request: {s}; with a row for each request: {s}; two halves of a prompt read them {s} up to {d} rows\n", .{
+            e.ways(w.cfg.swiglu_limit, ready, false, fast.experts.max_rows, &own) catch |err| @errorName(err),
+            e.ways(w.cfg.swiglu_limit, ready, true, fast.experts.decode_rows, &each) catch |err| @errorName(err),
+            if (once > 0) "in one launch" else "each for itself",
+            if (once > 0) once else @as(c_int, fast.experts.max_rows),
+        });
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac)\n", .{});
+    }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
     /// the launches that more rows take.
@@ -77,7 +103,8 @@ pub const Model = struct {
         fast.attn.short_rows_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.kv_b.bits != 8) continue;
+            // A BF16 matrix once `fast.attn` says that its `makeRow` takes one: today's would launch with scales that such a matrix has not.
+            if (a.kv_b.bits != 8 and !(a.kv_b.bits == 0 and @hasDecl(fast.attn, "makes_bf16"))) continue;
             const n = fast.attn.makeRow(&g, a.kv_b.codes(), a.sinks) catch |err| no: {
                 fast.attn.short_rows_ready = false;
                 break :no left("the attention's output", err);
@@ -88,7 +115,7 @@ pub const Model = struct {
         fast.five.query_wide_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.q_b.bits != 8) continue;
+            if (a.q_b.bits != 8 and !(a.q_b.bits == 0 and @hasDecl(fast.five, "makes_bf16"))) continue;
             const n = fast.five.makeRow(&g, a.q_norm, a.q_b.codes()) catch |err| no: {
                 fast.five.query_wide_ready = false;
                 break :no left("the query", err);
@@ -110,16 +137,28 @@ pub const Model = struct {
                 };
             },
         };
-        if (forms.on(.route)) for (w.layers) |*x| switch (x.mlp) {
+        var seen12: fast.expert12.Forms = .{};
+        for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| if (e.lossless) |*banks| {
+                made += fast.expert12.make(&g, banks, w.cfg.swiglu_limit, &seen12) catch |err| {
+                    fast.expert12.usable = false;
+                    kit.log.err("hy41_tp: the experts' kernels for 12 bits could not be made ({t}): MLX unpacks the experts for every pass, right and many times slower\n", .{err});
+                    break;
+                };
+            },
+        };
+        for (w.layers) |*x| switch (x.mlp) {
             .dense => {},
             .experts => |*e| if (e.narrow) |narrow| {
                 made += fast.experts.makeRoute(&g, narrow, e.bias) catch |err| left("the router of a few rows", err);
                 break;
             },
         };
-        if (forms.on(.chain)) if (m.rounds) |*r| {
+        w.head.warmHead(&g) catch |err| kit.log.warn("hy41_tp: BF16 vocabulary head warm-up failed ({t})\n", .{err});
+        if (m.rounds) |*r| {
             made += r.makeChain(&g) catch |err| left("the drafter's picks", err);
-        };
+        }
         if (m.rounds) |*r| made += r.makePick(&g) catch |err| no: {
             kit.log.info("hy41_tp: the pick's kernels could not be made ({t}): the first greedy reply compiles them\n", .{err});
             break :no 0;
@@ -140,12 +179,12 @@ pub const Model = struct {
         m.rounds = .{
             .a = gpa,
             .s = m.base.s,
+            .shared = &m.base.shared,
             .d = d,
             .t = .{ .cfg = w.cfg, .embed = w.embed, .head = w.head, .turns = w.turns, .tp = m.base.tp },
             .model = m,
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
-            .sampled = start.sampled(),
         };
         for (w.layers) |*l| switch (l.mlp) {
             .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {
@@ -227,12 +266,35 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     m.split = .of(ctx.host, buffer_mb);
     m.base.tp = try .fromLoadCtx(ctx);
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
+    // Estimate before reading the tensors. Still exchange the load word on a header error
+    // so the other rank can finish its vote.
+    const plan = bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
+    var copies: bill.Copies = if (plan) |h| .here(ctx.parsed, &h) else |_| .{ .blocks = .no_room, .head = .unused };
+    // Before reading any weights: a rank that failed midway through loading would no longer answer.
+    if (m.base.tp.active()) {
+        var g = m.weights.scope();
+        defer g.deinit();
+        const local = loadWord(fast.experts.oneExperts(), config.kind(ctx.parsed));
+        const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
+        try kit.mlx_ops.eval(all);
+        const flags = mlx.mlx_array_data_int32(all) orelse return error.NoData;
+        if (mlx.mlx_array_size(all) != 2) return error.HY41TP_PluginBuild_Mismatch;
+        for (flags[0..2]) |word| {
+            const diff = word ^ local;
+            if (diff & ~(kind_flag | one_flag) != 0) return error.HY41TP_PluginBuild_Mismatch;
+            if (diff & kind_flag != 0) return error.HY41_PACK_KIND_Mismatch;
+            if (diff & one_flag != 0) return error.HY41TP_ONE_EXPERTS_Mismatch;
+        }
+    }
+    const held = try plan;
+    forms.agreed = false;
+    forms.draw_ready = false;
+    fast.expert12.load();
+    read_once.joined12 = 0;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();
-    const held = try bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
-    var copies: bill.Copies = .here(ctx.parsed, &held);
-    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on };
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on, .blocks_only = copies.blocks == .only, .lossless = held.lossless };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
@@ -247,21 +309,80 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         ms = nowMs(io) - ms;
         if (x.t.upper == null) copies.head = .no_bound;
     };
-    bill.copied.store(copies.bytes(&held), .monotonic);
+    const ceiling = kit.system.deviceWorkingSet();
+    bill.copied.store(copies.given(c, &held, ceiling), .monotonic);
+    if (copies.latent == .on) m.latent = held.latent;
     launch.warms = true;
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
-    if (!start.hooked and m.rounds != null) kit.log.warn("[hy41_tp] built for a server without plain_rounds: no plain step begins early, whatever server loads it\n", .{});
+    if (start.without.len > 0) kit.log.warn("hy41_tp: built for a server without {s}\n", .{start.without});
     m.makeTexts();
     if (m.base.tp.active()) {
+        if (m.rounds) |*x| {
+            var g = m.weights.scope();
+            defer g.deinit();
+            const before = nowMs(io);
+            m.draw_ready = @import("src/drawn.zig").warm(&g, kit.mlx_ops.shape(x.t.head.w)[0], x.d.facts.block) catch |err| no: {
+                kit.log.warn("hy41_tp: fused draw unavailable ({t}), using the MLX graph\n", .{err});
+                break :no false;
+            };
+            if (m.draw_ready) kit.log.info("hy41_tp: fused draw kernels made in {d} ms\n", .{nowMs(io) - before});
+        }
+    }
+    if (launch.rings and m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
-    kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
+    kit.log.info("hy41_tp: pack {t}\n", .{config.kind(ctx.parsed)});
+    if (held.lossless) {
+        kit.log.info("hy41_tp: experts once, at 12 bits without loss, {d} MB; the other matrices as the release has them\n", .{held.experts >> 20});
+        kit.log.info("hy41_tp: the bill: {d} MB of weights and {d} MB for two chats of 1M tokens, a pass and kept prompts, of {d} MB that the GPU may hold\n", .{ held.all >> 20, bill.beside(c) >> 20, ceiling >> 20 });
+    } else if (fast.experts.oneExperts()) {
+        kit.log.info("hy41_tp: experts once, as {s} ({t}), {d} MB\n", .{ if (r.blocks_only) "blocks" else "rows", copies.blocks, held.experts >> 20 });
+    } else kit.log.info("hy41_tp: HY41TP_ONE_EXPERTS=0, experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
+    m.sayExperts();
+    if (fast.keys.held > 0) kit.log.info("hy41_tp: the rows of {d} layers' kv_b that make keys a second time in BF16\n", .{fast.keys.held});
+    fast.keys.held = 0;
     if (copies.head == .on) {
         kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
     } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});
+    if (copies.latent != .unused and !held.lossless) kit.log.info("hy41_tp: the shared expert whole, for a prompt's sums of latent rows: {t}, {d} MB\n", .{ copies.latent, m.latent / 1_000_000 });
     return m;
+}
+
+// The one-word load exchange carries a tag, 28 bits of build identity, the pack's kind and a layout bit.
+const one_flag: i32 = 1 << 0;
+const kind_flag: i32 = 1 << 1;
+
+pub fn loadWord(one: bool, kind: config.Kind) i32 {
+    comptime std.debug.assert(std.enums.values(config.Kind).len == 2);
+    const tag: u32 = ((@import("hy41_build").identity << 2) & 0x3ffffffc) | 0x80000000;
+    return @as(i32, @bitCast(tag)) | (if (one) one_flag else 0) | (if (kind == .lossless) kind_flag else 0);
+}
+
+/// Only ask about the draw kernels after both loads succeeded. Makes what both ranks have room for from the halves they hold.
+pub fn agree(m: *Model) !void {
+    if (!m.base.tp.active()) {
+        m.asked = true;
+        return;
+    }
+    const ready = 1;
+    const latent = 2;
+    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (m.latent > 0) @as(i32, latent) else 0);
+    const common = try weights.common(&m.weights, m.base.tp, local);
+    // The other rank has its answer, too: a second question would find nobody.
+    m.asked = true;
+    forms.agreed = true;
+    forms.draw_ready = common & ready != 0;
+    if (common & latent != 0) {
+        if (try latent_sum.hold(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights)) |wholes| m.base.weights.wholes = wholes;
+        try mlx.check(mlx.mlx_clear_cache());
+    }
+    if (m.latent > 0 and m.base.weights.wholes.len == 0) {
+        kit.log.info("hy41_tp: no sums of latent rows, one of the Macs has no room for them\n", .{});
+        _ = bill.copied.fetchSub(m.latent, .monotonic);
+        m.latent = 0;
+    }
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -279,6 +400,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (!m.asked) agree(m) catch |e| return .named(.failed, @errorName(e));
     // Whatever comes in place of the step that was begun needs its caches at rest.
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
     // A round's call has room for its longest block in each request.
@@ -317,9 +439,11 @@ test "hy41_tp: the host takes this plugin's manifest" {
 test {
     _ = config;
     _ = trunk;
+    _ = read_once;
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");
+    _ = @import("src/chances.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/start.zig");
     _ = forms;
@@ -329,5 +453,6 @@ test {
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");
     _ = @import("src/rounds_test.zig");
+    _ = @import("src/drawn.zig");
     _ = @import("src/fast/fast.zig");
 }

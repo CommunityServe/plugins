@@ -192,7 +192,7 @@ fn idsOf(g: *Graph, x: A) !A {
 }
 
 /// User `u`'s ids of the two tokens before this forward, i32 `[1, back]`: `past`, or the cached ones behind the pad token at the start.
-fn history(g: *Graph, cfg: *const Config, c: *const Ctx, u: usize, past: ?[back]u32) !A {
+pub fn history(g: *Graph, cfg: *const Config, c: *const Ctx, u: usize, past: ?[back]u32) !A {
     if (past) |p| return g.fromSlice(i32, &.{ @intCast(p[0]), @intCast(p[1]) }, &.{ 1, back });
     const known: c_int = @intCast(@min(back, c.positions[u]));
     const pads: [back]i32 = @splat(@intCast(cfg.engram_pad_id));
@@ -253,14 +253,17 @@ pub fn hashedAtOnce(g: *Graph, tables: []const Table, heads: [2]u32, id: A, past
 }
 
 /// This rank's bytes of every table for the tokens of `lookup`, `[tables, rows, own heads, width + 2]`.
-fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32) !A {
+fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, histories: ?[]const A) !A {
     const heads = ownHeads(c.tp, cfg.hashHeads());
     // Made once: a second slice of the cache would keep the layer's append from writing in place.
     const lone: ?A = if (held == null and shape(ids)[0] == 1 and shape(ids)[1] == 1) try history(g, cfg, c, 0, past) else null;
     if (fast.engram.at_once) if (lone) |before| if (try hashedAtOnce(g, tables, heads, ids, before)) |x| return x;
     const lines = try g.a.alloc(A, @intCast(shape(ids)[0]));
     defer g.a.free(lines);
-    for (lines, 0..) |*l, u| l.* = try g.concat(&.{ lone orelse try history(g, cfg, c, u, null), try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)) }, 1);
+    for (lines, 0..) |*l, u| {
+        const before = if (histories) |xs| xs[u] else lone orelse try history(g, cfg, c, u, null);
+        l.* = try g.concat(&.{ before, try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)) }, 1);
+    }
     // Each user's ids start `back` tokens early.
     const all = try g.concat(lines, 0);
     const read = try g.a.alloc(A, tables.len);
@@ -275,8 +278,9 @@ fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, id
 /// Every table's vectors for the tokens `ids` `[users, each]`, or for `held` of them alone (`Rows.within`), `[tables, rows, heads, width]` in F32.
 /// `past`: the ids of the two tokens before a single one, where the host knows them.
 /// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A) !A {
-    const own = try bytes(g, cfg, c, tables, ids, held, past);
+/// `histories` holds the previous ids for a sampled group in this forward's slot order.
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A, histories: ?[]const A) !A {
+    const own = try bytes(g, cfg, c, tables, ids, held, past, histories);
     const found = if (open) |xs| found: {
         const both = try weights.exchanged(g, c.tp, own);
         // Not what the GPU makes of them: its queue would wait there for the other rank.
@@ -304,10 +308,10 @@ pub fn rowsAtOnce(g: *Graph, tables: []const Table, found: A) !?A {
     return fast.engram.rows(g, found, norms[0..tables.len], eps);
 }
 
-/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. One row takes one launch.
-pub fn settledWith(g: *Graph, t: *const Table, x: streams.Streams, row: A, made: *const [most_early]A, silent: A, hc_eps: fast.hc.Eps) !A {
+/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. A single row or a prompt can take one launch.
+pub fn settledWith(g: *Graph, t: *const Table, x: streams.Streams, row: A, made: *const [most_early]A, silent: A, hc_eps: fast.hc.Eps, prompt: bool) !A {
     var ready = made.*;
-    if (fast.engram.at_once and shape(row)[0] == 1 and t.products() == most_early) {
+    if (fast.engram.at_once and (shape(row)[0] == 1 or prompt) and t.products() == most_early) {
         for (&ready, 0..) |*p, i| if (p.ctx == null) {
             p.* = try t.matrix(i).times(g, row);
         };

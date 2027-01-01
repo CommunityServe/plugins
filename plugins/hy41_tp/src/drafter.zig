@@ -2,8 +2,9 @@
 //! layers have cached. A block is the target's next token and mask tokens behind it, read in one pass; draft k comes from block row k. Its
 //! logits are corrected by the token drafted before it, so the drafts are picked one after the other, all on the GPU.
 //!
-//! Each rank of a pair holds the layers whole and reads the same block: the sums between halves would take as long as halves save. The head
-//! and the correction's last matrix are cut by rows, and the ranks compare their best tokens once a draft.
+//! Each rank of a pair holds the layers whole and reads the same block: the sums between halves would take as long as halves save. Of many
+//! blocks each rank can read half (`Share`). The head and the correction's last matrix are cut by rows, and the ranks compare their best tokens
+//! once a draft.
 //! After vLLM's vllm/models/hy_v4/nvidia/dfly.py at 77e128b7d (Apache-2.0), rewritten.
 
 const std = @import("std");
@@ -17,6 +18,7 @@ const facts = @import("rows.zig");
 const ff = @import("experts.zig");
 const trunk = @import("trunk.zig");
 const config = @import("../config.zig");
+const drawn = @import("drawn.zig");
 const forms = @import("forms.zig");
 const Config = config.Config;
 
@@ -63,6 +65,7 @@ pub const Drafter = struct {
         for (layers, 0..) |*l, i| {
             const at = "model.dfly_layers.{d}.";
             const own = at ++ "self_attn.";
+            const kv_b = try r.matrix(own ++ "kv_b_proj", .{i});
             l.* = .{
                 .attn_norm = try r.get(at ++ "input_layernorm.weight", .{i}),
                 .attention = .{
@@ -71,7 +74,8 @@ pub const Drafter = struct {
                     .q_b = try r.matrix(own ++ "q_b_proj", .{i}),
                     .kv_a = try r.matrix(own ++ "kv_a_proj_with_mqa", .{i}),
                     .kv_norm = try r.get(own ++ "kv_a_layernorm.weight", .{i}),
-                    .kv_b = try r.matrix(own ++ "kv_b_proj", .{i}),
+                    .kv_b = kv_b,
+                    .keys = try r.keyed(kv_b),
                     .gate = try r.matrix(own ++ "linear_gate", .{i}),
                     .sinks = try r.get(own ++ "learnable_sink_param", .{i}),
                     .out = try r.matrix(own ++ "o_proj", .{i}),
@@ -148,6 +152,9 @@ const Correction = struct {
 pub const Side = struct {
     /// How many of the forward's rows each user has, where they are unlike; the others count for nothing.
     counts: []const u32 = &.{},
+    /// Borrowed for this forward only, already submitted behind the previous round's drafts.
+    open_rows: ?[]A = null,
+    histories: ?[]const A = null,
     /// The target layers the drafter reads. What follows is what a forward leaves of its rows, one user's behind the other's.
     layers: []const u32,
     /// `[rows, hidden]`, behind the final norm.
@@ -195,6 +202,18 @@ pub fn history(g: *Graph, cached: A, picks: ?A, past: u32) !A {
     return g.take(cached, try g.concat(&.{ picked, try g.arange(@floatFromInt(own * pool), @floatFromInt(past), 1, .int32) }, 0), 0);
 }
 
+/// The tokens that `history` reads of a layer with `picks`, for `out`, which has room for `pool` more than all groups of `picks`. How many.
+pub fn tokensRead(out: []i32, picks: []const i32, past: u32) usize {
+    const own = (past - 1) / pool;
+    const groups = picks[0..@min(picks.len, own)];
+    for (groups, 0..) |p, i| for (out[i * pool ..][0..pool], 0..) |*o, k| {
+        o.* = p * pool + @as(i32, @intCast(k));
+    };
+    const rest = past - own * pool;
+    for (out[groups.len * pool ..][0..rest], own * pool..) |*o, at| o.* = @intCast(at);
+    return groups.len * pool + rest;
+}
+
 /// `history` behind `past` tokens and `kept` more, i32 `[1]` on the GPU, of which there are `most` at most: as many rows as there can be, those that are
 /// read in front, and by how much that is too long. Null where the number of picks read hangs on `kept`.
 pub fn longest(g: *Graph, cached: A, picks: ?A, past: u32, kept: A, most: u32) !?struct { rows: A, less: A } {
@@ -217,8 +236,42 @@ pub const Drafts = struct { ids: A, sure: A };
 /// `depth` drafts behind each of the target's next tokens `first`, i32 `[blocks]`.
 pub fn draft(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize) !Drafts {
     std.debug.assert(from.len > 0 and depth > 0 and depth < d.facts.block);
-    return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len);
+    return draftWith(d, t, g, from, first, depth, null, null);
 }
+
+/// With `share` the blocks `from` are this rank's part of those behind `first`.
+pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize, share: ?Share, draws: ?*drawn.Chain) !Drafts {
+    const s = share orelse return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len, draws);
+    const own = try block(d, t, g, from, try g.sliceAxis(first, 0, @intCast(s.from), @intCast(s.to)), depth);
+    return pick(d, t, g, try s.whole(g, t.tp, own, depth), first, s.users, draws);
+}
+
+/// With fewer blocks a half has so few rows that it costs nearly as much as the whole.
+pub const many = 12;
+
+/// The part of many blocks that this rank of a pair reads: the first or the last half. Both read the middle one of an odd number, for the link
+/// takes parts of one size.
+pub const Share = struct {
+    from: usize,
+    to: usize,
+    users: usize,
+
+    pub fn of(tp: weights.Tp, users: usize) ?Share {
+        if (!tp.active() or users < many) return null;
+        const n = (users + 1) / 2;
+        const from = if (tp.rank == 0) 0 else users - n;
+        return .{ .from = from, .to = from + n, .users = users };
+    }
+
+    /// The rows of all blocks, the same words on both ranks.
+    fn whole(s: *const Share, g: *Graph, tp: weights.Tp, own: A, each: usize) !A {
+        // One array of the GPU's stream: else each launch that reads it would wait for the link by itself.
+        const all = try facts.landed(g, try weights.exchanged(g, tp, own), own, own);
+        if (s.users % 2 == 0) return all;
+        const n: c_int = @intCast((s.to - s.from) * each);
+        return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n + @as(c_int, @intCast(each)), 2 * n) }, 0);
+    }
+};
 
 /// The blocks' rows `[blocks * each, hidden]` behind the drafter's last norm. A row reads its block up to itself, so rows past the last draft
 /// would change nothing.
@@ -274,7 +327,7 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
 /// The target's attention, over the rows it cached and the block's own up to each.
 fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const Source, layer: usize, x: A, angles: A) !A {
     const each = @divExact(@as(usize, @intCast(shape(x)[0])), from.len);
-    const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps, forms.large(from.len));
     const q = try m.q_b.times(g, try normed(g, try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps));
     const gate = try m.gate.times(g, x);
     const most = fast.attn.max_users;
@@ -287,7 +340,9 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = &.{},
+            .large = forms.large(from.len),
             .rows = &.{},
             .own = try p.of(g, own),
             .sinks = m.sinks,
@@ -343,7 +398,7 @@ fn attend(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const
 }
 
 /// The likeliest token of each block row `h`, corrected by the one picked before it.
-fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: usize) !Drafts {
+fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: usize, draws: ?*drawn.Chain) !Drafts {
     const c = &d.correction;
     const eps = t.cfg.rms_norm_eps;
     const users: c_int = @intCast(blocks);
@@ -357,8 +412,10 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     defer g.a.free(odds);
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
-    // One block alone: `forms.Form.chain`.
-    const joined = blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    // A lone block can use the chained draft picks.
+    const fused = draws != null and t.tp.active() and draws.?.canFuse(g, logits);
+    const short = (draws == null or fused) and blocks == 1 and t.tp.active() and fast.small.chains(g, &chain);
+    const joined = draws == null and short;
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);
     for (ids, odds, 0..) |*id, *o, i| {
@@ -374,16 +431,44 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
             o.* = try g.sliceAxis(try g.sliceAxis(both, 0, 0, 1), 1, 2, 3);
             continue;
         }
-        const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, eps);
-        const both = try g.add(try slot(g, from_row, k), try c.token.times(g, token));
-        const low = try g.mul(try c.down.times(g, try ff.gated(g, both)), try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h)));
+        const row = try slot(g, from_row, k);
+        const scale = try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h));
+        const low = if (short) try fast.small.chainLow(g, &chain, before, k) else try correction(c, t, g, row, scale, before);
         const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
-        const picked = try best(g, t.tp, try g.add(try slot(g, logits, k), try c.out.times(g, low)), says);
+        const more = try c.out.times(g, low);
+        if (fused) {
+            const x = draws.?;
+            // Only the preceding token differs. The first projection feeds
+            // both choices. Later equal histories share the score in Metal.
+            const extra = if (i == 0) more else try c.out.times(g, if (short)
+                try fast.small.chainLow(g, &chain, x.previous, k)
+            else
+                try correction(c, t, g, row, scale, x.previous));
+            const picked = try x.fusedPick(g, t.tp, logits, more, extra, before, says);
+            before = picked.ids;
+            id.* = try g.reshape(before, &.{ users, 1 });
+            o.* = picked.sure;
+            continue;
+        }
+        const base = try slot(g, logits, k);
+        const greedy = try g.add(base, more);
+        if (draws) |x| {
+            // The first correction is common. Later corrections use the preceding draw.
+            const scores = if (i == 0) greedy else try g.add(base, try c.out.times(g, try correction(c, t, g, row, scale, x.previous)));
+            try x.propose(g, t.tp, scores);
+        }
+        const picked = try bestWith(g, t.tp, greedy, says, draws);
         before = picked.ids;
         id.* = try g.reshape(before, &.{ users, 1 });
         o.* = picked.beside.?;
     }
     return .{ .ids = try g.concat(ids, 1), .sure = try g.concat(odds, 1) };
+}
+
+fn correction(c: *const Correction, t: *const Target, g: *Graph, row: A, scale: A, before: A) !A {
+    const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, t.cfg.rms_norm_eps);
+    const both = try g.add(row, try c.token.times(g, token));
+    return g.mul(try c.down.times(g, try ff.gated(g, both)), scale);
 }
 
 /// `[blocks * each, n]` as `[blocks, each, n]`.
@@ -398,7 +483,13 @@ fn slot(g: *Graph, x: A, k: c_int) !A {
 
 /// The likeliest token i32 `[rows]` of the whole vocabulary, from this rank's part of the logits. `beside`, F32 `[rows, 1]`, comes back as
 /// rank 0 has it: two GPUs need not agree on its last bit, and the ranks must decide alike.
-pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, beside: ?A } {
+const Best = struct { ids: A, beside: ?A };
+
+pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !Best {
+    return bestWith(g, tp, logits, beside, null);
+}
+
+fn bestWith(g: *Graph, tp: weights.Tp, logits: A, beside: ?A, draws: ?*drawn.Chain) !Best {
     const own = try g.astype(try g.argmax(logits, 1, true), .int32);
     if (!tp.active()) return .{ .ids = try g.reshape(own, &.{-1}), .beside = beside };
     const rows = shape(logits)[0];
@@ -406,7 +497,8 @@ pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, 
     // An F32 holds a token's id exactly.
     const mine = [_]A{ try g.astype(try g.takeAlong(logits, own, 1), .float32), try g.addScalar(try g.astype(own, .float32), from), beside orelse .{} };
     const n: c_int = if (beside == null) 2 else 3;
-    const both = try weights.gathered(g, tp, try g.concat(mine[0..@intCast(n)], 1), 1);
+    const packet = try g.concat(mine[0..@intCast(n)], 1);
+    const both = if (draws) |x| try x.exchange(g, tp, packet) else try weights.gathered(g, tp, packet, 1);
     const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, n, n + 1));
     const ids = try g.where(second, try g.sliceAxis(both, 1, n + 1, n + 2), try g.sliceAxis(both, 1, 1, 2));
     return .{ .ids = try g.astype(try g.reshape(ids, &.{rows}), .int32), .beside = if (beside == null) null else try g.sliceAxis(both, 1, 2, 3) };

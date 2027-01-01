@@ -112,7 +112,7 @@ const plain_gate: l.Kernel = .{
     .body = @embedFile("kernels/engram_gate.metal"),
 };
 
-pub const gate_wait_text = waits.waiting(@embedFile("kernels/engram_gate.metal"), "threadgroup float y_sums[ADDER_SGS]", &.{.{ "float(y[d])", "float(landed[d])", 3 }});
+pub const gate_wait_text = waits.waiting(@embedFile("kernels/engram_gate.metal"), "threadgroup float y_sums[ADDER_SGS]", &.{.{ "float(y[from + d])", "float(landed[from + d])", 3 }});
 pub var gate_kernel = plain_gate;
 /// The same that waits for `y` itself.
 pub var gate_wait_kernel: l.Kernel = blk: {
@@ -128,24 +128,27 @@ pub fn gateRefusal(s: kit.mlx_ops.Stream, x: hc.Streams, v: *const Vectors, prod
     const why = hc.streamsRefusal(s, x);
     if (why != null and why != .no_gpu) return .streams;
     const d = shape(x.h)[2];
-    if (shape(x.h)[0] != 1) return .rows;
+    const r = shape(x.h)[0];
+    // The text that waits for `y` is one row's.
+    if (r != 1 and x.waits) return .rows;
     // MLX norms a row of up to 4096 numbers in one threadgroup, four numbers a thread.
     if (d > 4096) return .width;
     for ([_]Array{ v.key_norm, v.query_norm, v.scale }) |y| if (!l.is(y, .bfloat16, &.{ hc.mult, d })) return .formats;
-    for (products) |p| if (!l.is(p, .bfloat16, &.{ 1, d })) return .formats;
-    if (!l.is(v.bias, .bfloat16, &.{ 1 + hc.mult, d }) or !l.is(v.gamma, .bfloat16, &.{d}) or !l.is(silent, .bool_, &.{1})) return .formats;
+    for (products) |p| if (!l.is(p, .bfloat16, &.{ r, d })) return .formats;
+    if (!l.is(v.bias, .bfloat16, &.{ 1 + hc.mult, d }) or !l.is(v.gamma, .bfloat16, &.{d}) or !l.is(silent, .bool_, &.{r})) return .formats;
     return if (why != null) .no_gpu else null;
 }
 
-/// One row's streams with the last sublayer's output and the table's part in them, F32 `[1, 4, D]`. `products`: the value's and each key's before
-/// their biases, BF16 `[1, D]`; `silent` `[1]`: whether the table adds nothing. `norm` is the epsilon of `x`'s own norm, `eps` that of the others.
+/// The streams of the rows with the last sublayer's output and the table's part in them, F32 `[rows, 4, D]`. `products`: the value's and each key's
+/// before their biases, BF16 `[rows, D]`; `silent` `[rows]`: whether the table adds nothing. `norm` is the epsilon of `x`'s own norm, `eps` that of
+/// the others.
 /// Null where `gateRefusal` names a reason.
 pub fn added(g: *Graph, x: hc.Streams, v: *const Vectors, products: *const [1 + hc.mult]Array, silent: Array, norm: f32, eps: f32) !?Array {
     if (gateRefusal(g.s, x, v, products, silent) != null) return null;
-    const d = shape(x.h)[2];
+    const r, const d = .{ shape(x.h)[0], shape(x.h)[2] };
     const by = try g.fromSlice(f32, &.{ norm, eps, 1 / @sqrt(@as(f32, @floatFromInt(d))) }, &.{3});
     const threads = @divExact(d, 4);
     const args = [_]Array{ x.y, x.norm, x.gates, x.h, by } ++ products.* ++ [_]Array{ v.bias, v.key_norm, v.query_norm, v.gamma, v.scale, silent };
-    const out = try l.launch(g, if (x.waits) &gate_wait_kernel else &gate_kernel, &args, .{ .grid = .{ hc.mult * threads, 1, 1 }, .group = threads }, &.{.{ "D", d }}, 1, .{.{ &.{ 1, hc.mult, d }, .float32 }});
+    const out = try l.launch(g, if (x.waits) &gate_wait_kernel else &gate_kernel, &args, .{ .grid = .{ r * hc.mult * threads, 1, 1 }, .group = threads }, &.{ .{ "D", d }, .{ "MANY", @intFromBool(r != 1) } }, 1, .{.{ &.{ r, hc.mult, d }, .float32 }});
     return out[0];
 }

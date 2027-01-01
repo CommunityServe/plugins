@@ -1,11 +1,13 @@
 #pragma METAL fp contract(off)
-// engram_gate: one row's streams with the last sublayer's output and a table's part in them. A threadgroup of D / 4 threads makes one stream, each
-// thread four numbers of it: out = h + add, h = stream_in + gate norm(y) as in hc_stream, add = main (sigmoid(sign(z) sqrt|z|) + scale), z the dot
-// product of the normed key and the normed h, main = norm(value) gamma. Each sum adds in the order, and each number is rounded to BF16 where the
-// launches do that it takes the place of (MLX's rms_norm, sum and elementwise kernels, and hc_stream).
+// engram_gate: the streams of a row with the last sublayer's output and a table's part in them. A threadgroup of D / 4 threads makes one stream of one
+// row, each thread four numbers of it; `MANY`: of several rows, a row's four streams one behind the other. out = h + add, h = stream_in + gate norm(y)
+// as in hc_stream, add = main (sigmoid(sign(z) sqrt|z|) + scale), z the dot product of the normed key and the normed h, main = norm(value) gamma. Each
+// sum adds in the order, and each number is rounded to BF16 where the launches do that it takes the place of (MLX's rms_norm, sum and elementwise
+// kernels, and hc_stream).
 constexpr int HC = 4, READS = 4, SGS = D / READS / 32, ADDERS = 256, ADDER_SGS = ADDERS / 32;
 const int tid = int(thread_index_in_threadgroup), sg = int(simdgroup_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
-const int s = int(threadgroup_position_in_grid.x), first = READS * tid;
+const int group = int(threadgroup_position_in_grid.x), s = MANY ? group % HC : group, row = MANY ? group / HC : 0, first = READS * tid;
+const size_t from = size_t(row) * D;
 const device bfloat* key = s == 0 ? key0 : s == 1 ? key1 : s == 2 ? key2 : key3;
 threadgroup float y_sums[ADDER_SGS], value_sums[32], key_sums[32], query_sums[32], dot_sums[32];
 if (sg == 0) value_sums[lane] = key_sums[lane] = query_sums[lane] = dot_sums[lane] = 0.0f;
@@ -15,12 +17,12 @@ float v[READS], k[READS];
 float vv = 0.0f, kk = 0.0f, yy = 0.0f;
 #pragma clang loop unroll(full)
 for (int i = 0; i < READS; ++i) {
-  v[i] = float(bfloat(float(value[first + i]) + float(bias[first + i])));
-  k[i] = float(bfloat(float(key[first + i]) + float(bias[(1 + s) * D + first + i])));
+  v[i] = float(bfloat(float(value[from + first + i]) + float(bias[first + i])));
+  k[i] = float(bfloat(float(key[from + first + i]) + float(bias[(1 + s) * D + first + i])));
   vv = fma(v[i], v[i], vv);
   kk = fma(k[i], k[i], kk);
 }
-if (tid < ADDERS) for (int d = tid; d < D; d += ADDERS) yy = fma(float(y[d]), float(y[d]), yy);
+if (tid < ADDERS) for (int d = tid; d < D; d += ADDERS) yy = fma(float(y[from + d]), float(y[from + d]), yy);
 vv = simd_sum(vv);
 kk = simd_sum(kk);
 yy = simd_sum(yy);
@@ -41,7 +43,7 @@ float hh = 0.0f;
 #pragma clang loop unroll(full)
 for (int i = 0; i < READS; ++i) {
   const int d = first + i;
-  h[i] = fma(gates_in[HC + s], y_norm[d] * (float(y[d]) * y_inv), stream_in[s * D + d]);
+  h[i] = fma(gates_in[row * 2 * HC + HC + s], y_norm[d] * (float(y[from + d]) * y_inv), stream_in[HC * from + s * D + d]);
   hh = fma(h[i], h[i], hh);
 }
 hh = simd_sum(hh);
@@ -72,5 +74,5 @@ for (int i = 0; i < READS; ++i) {
   const int d = first + i;
   const float main = float(bfloat(float(bfloat(v[i] * v_inv)) * float(gamma[d])));
   const float add = main * (gate + float(scale[s * D + d]));
-  out[s * D + d] = h[i] + (silent[0] ? 0.0f : add);
+  out[HC * from + s * D + d] = h[i] + (silent[row] ? 0.0f : add);
 }

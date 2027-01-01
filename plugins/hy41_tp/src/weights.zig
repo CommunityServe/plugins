@@ -4,6 +4,8 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const fast = @import("fast/fast.zig");
+const forms = @import("forms.zig");
+const bf16_head = @import("fast/plain.zig");
 const config = @import("../config.zig");
 
 const A = mlx.mlx_array;
@@ -19,15 +21,36 @@ pub const Matrix = struct {
     s: A = .{},
     b: A = .{},
     bits: c_int = 0,
+    /// Its numbers for wide rounds too, where `Reader.numbered` made them.
+    wide: ?A = null,
+
+    /// Compiles the kernel of a head in BF16 during the load.
+    pub fn warmHead(m: Matrix, g: *Graph) !void {
+        if (m.bits != 0) return;
+        const x = try g.zeros(&.{ 2, shape(m.w)[1] }, .bfloat16);
+        if (try bf16_head.logits(g, x, m.w)) |y| try kit.mlx_ops.eval(y);
+    }
 
     /// `x @ W^T`, for `x` `[rows, in]`.
     pub fn times(m: Matrix, g: *Graph, x: A) !A {
-        return if (m.bits == 0) m.each(g, x) else m.codes().times(g, x, m.bits);
+        if (m.bits == 0 and shape(m.w).len != 2) return m.each(g, x);
+        return m.codes().times(g, x, m.bits);
     }
 
     /// `x @ W^T` in F32, for `x` `[rows, in]`: the head's logits.
     pub fn logits(m: Matrix, g: *Graph, x: A) !A {
-        return if (m.bits == 0) m.each(g, try g.astype(x, .float32)) else fast.head.times(g, m.codes(), x, m.bits);
+        if (m.bits != 0) {
+            const y = try fast.head.times(g, m.codes(), x, m.bits);
+            forms.heads.codes += 1;
+            return y;
+        }
+        if (try bf16_head.logits(g, x, m.w)) |y| {
+            forms.heads.pack += 1;
+            return y;
+        }
+        const y = try m.each(g, try g.astype(x, .float32));
+        forms.heads.mlx += 1;
+        return y;
     }
 
     /// `x @ W^T`, for `x` `[matrices, rows, in]`.
@@ -43,7 +66,12 @@ pub const Matrix = struct {
 
     /// `x @ W[i]^T` for each of the matrices `i` `[rows, picks]`; `x` is `[rows, picks or 1, 1, in]`.
     pub fn picked(m: Matrix, g: *Graph, x: A, i: A) !A {
-        if (m.bits == 0) return g.call(mlx.mlx_gather_mm, .{ x, try m.turned(g), A{}, i, false });
+        if (m.bits == 0) {
+            const w = try m.turned(g);
+            if (mlx.streamIsGpu(g.s)) return g.call(mlx.mlx_gather_mm, .{ x, w, A{}, i, false });
+            // MLX's CPU has this product in F32 only.
+            return g.astype(try g.call(mlx.mlx_gather_mm, .{ try g.astype(x, .float32), try g.astype(w, .float32), A{}, i, false }), kit.mlx_ops.dtype(x));
+        }
         return g.call(mlx.mlx_gather_qmm, .{ x, m.w, m.s, m.b, A{}, i, true, some(config.group), some(m.bits), "affine", A{}, false });
     }
 
@@ -66,9 +94,15 @@ pub const Matrix = struct {
         return out;
     }
 
-    /// As the kernels take it. They decline floats.
+    /// As the kernels take it. BF16 weights have neither scales nor biases.
     pub fn codes(m: Matrix) fast.Packed {
-        return .{ .w = m.w, .scales = m.s, .biases = m.b };
+        return .{ .w = m.w, .scales = m.s, .biases = m.b, .wide = m.wide };
+    }
+
+    /// What a pass of `n` rows reads of it.
+    pub fn read(m: Matrix, n: usize) A {
+        if (m.wide) |w| if (fast.small_wide.reads(n, w)) return w;
+        return m.w;
     }
 
     fn turned(m: Matrix, g: *Graph) !A {
@@ -84,6 +118,9 @@ pub const Reader = struct {
     tp: Tp,
     /// Whether the experts are held a second time in blocks (`bill.zig` says when).
     blocks: bool = false,
+    blocks_only: bool = false,
+    /// Whether the experts are BF16 numbers in 12 bits.
+    lossless: bool = false,
 
     /// This rank's part of the pack's tensor `name`, held by `g` and still unread. The map lets go of it.
     fn take(r: *const Reader, g: *Graph, name: []const u8) !A {
@@ -111,9 +148,7 @@ pub const Reader = struct {
 
     /// `x` read now, into a buffer of its own: a half does not hold the whole, and no forward waits for a file.
     pub fn own(r: *const Reader, x: A) !A {
-        const y = try r.g.adopt(try kit.mlx_array.materializedOwnedCopy(r.g.s, x));
-        try kit.mlx_ops.eval(y);
-        return y;
+        return owned(r.g, x);
     }
 
     /// The arrays `xs`, of one shape and type, one behind the other on a new first axis in a buffer of their own. `xs` then show their parts of it.
@@ -139,12 +174,42 @@ pub const Reader = struct {
         return y;
     }
 
+    // A native bank must not escape this scope on a blocks-only load. In particular get() adopts
+    // into the reader's graph, so a scope just around the transpose would still keep the native copy.
+    pub fn expertBank(r: *const Reader, comptime stem: []const u8, layer: usize, lead: []const c_int) !Matrix {
+        if (!r.blocks_only) return (try r.matrices(stem, stem, .{layer})).as(r.g, lead);
+        var tmp = r.g.scope();
+        defer tmp.deinit();
+        var local = r.*;
+        local.g = &tmp;
+        const rows = try (try local.matrices(stem, stem, .{layer})).as(&tmp, lead);
+        const b = try r.blocked(rows);
+        return .{ .w = b.w, .s = b.scales, .b = b.biases, .bits = 4 };
+    }
+
+    /// An expert bank `[experts, rows, inputs]` of a pack without loss, in blocks in buffers of its own.
+    pub fn lossless12(r: *const Reader, comptime stem: []const u8, layer: usize, size: [3]c_int) !fast.packed12.Bank {
+        var g = r.g.scope();
+        defer g.deinit();
+        var local = r.*;
+        local.g = &g;
+        var stored: fast.packed12.Stored = undefined;
+        inline for (comptime std.meta.fieldNames(fast.packed12.Stored)) |name| @field(stored, name) = try local.get(stem ++ "." ++ name, .{layer});
+        if (!std.mem.eql(c_int, shape(stored.sign_mant), &size)) {
+            kit.log.err("hy41_tp: " ++ stem ++ " is {any} in the pack, not {any}\n", .{ layer, shape(stored.sign_mant), size });
+            return error.WeightLayout;
+        }
+        var b = try fast.packed12.inBlocks(&g, &stored);
+        for ([_]*A{ &b.sign_mant, &b.exps, &b.offsets, &b.cols, &b.escapes }) |x| x.* = try r.own(x.*);
+        return b;
+    }
+
     /// `m` in blocks, in buffers of its own.
     pub fn blocked(r: *const Reader, m: Matrix) !fast.Packed {
         if (m.bits != 4) return error.WeightLayout;
         var g = r.g.scope();
         defer g.deinit();
-        const p = try fast.experts.inBlocks(&g, m.codes());
+        const p = if (r.blocks_only) try fast.experts.onlyBlocks(&g, m.codes()) else try fast.experts.inBlocks(&g, m.codes());
         return .{ .w = try r.own(p.w), .scales = try r.own(p.scales), .biases = try r.own(p.biases) };
     }
 
@@ -186,6 +251,32 @@ pub const Reader = struct {
         return r.matrices(stem, stem ++ ".weight", args);
     }
 
+    /// Whether the load keeps what only the matrix units read, as the bill counts it.
+    fn unit(r: *const Reader) bool {
+        return @import("bill.zig").matrix_unit orelse fast.ready(r.g.s);
+    }
+
+    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own.
+    pub fn numbered(r: *const Reader, m: Matrix) !Matrix {
+        if (m.bits != 8 or !r.unit()) return m;
+        var g = r.g.scope();
+        defer g.deinit();
+        var out = m;
+        out.wide = try r.own(try fast.small_wide.blocks(&g, m.codes()) orelse return m);
+        fast.small_wide.held += 1;
+        return out;
+    }
+
+    /// `fast.keys.rowsOf` the `kv_b` `m` in a buffer of their own.
+    pub fn keyed(r: *const Reader, m: Matrix) !?A {
+        if (m.bits != 8 or !r.unit()) return null;
+        var g = r.g.scope();
+        defer g.deinit();
+        const rows = try r.own(try fast.keys.rowsOf(&g, m.codes()) orelse return null);
+        fast.keys.held += 1;
+        return rows;
+    }
+
     /// Two matrices as one: the second's rows behind the first's on axis 0, or its columns beside them on axis 1.
     pub fn joined(r: *const Reader, comptime first: []const u8, comptime second: []const u8, args: anytype, axis: c_int) !Matrix {
         var g = r.g.scope();
@@ -204,6 +295,13 @@ pub const Reader = struct {
     }
 };
 
+/// `x` made now, in a buffer of its own that `g` holds.
+pub fn owned(g: *Graph, x: A) !A {
+    const y = try g.adopt(try kit.mlx_array.materializedOwnedCopy(g.s, x));
+    try kit.mlx_ops.eval(y);
+    return y;
+}
+
 /// Every rank's `x`, one behind the other on `axis`.
 pub fn gathered(g: *Graph, tp: Tp, x: A, axis: usize) !A {
     return if (tp.active()) joined(g, try exchanged(g, tp, x), axis) else x;
@@ -217,8 +315,23 @@ pub fn exchanged(g: *Graph, tp: Tp, x: A) !A {
     return g.adopt(.{ .ctx = out.ctx });
 }
 
+/// The bits that both ranks' `word` has.
+pub fn common(g: *Graph, tp: Tp, word: i32) !i32 {
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const all = try exchanged(&tmp, tp, try tmp.fromSlice(i32, &.{word}, &.{1}));
+    try kit.mlx_ops.eval(all);
+    var both = word;
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| both &= w;
+    return both;
+}
+
 /// `gathered`, from what `exchanged` gave.
 pub fn joined(g: *Graph, all: A, axis: usize) !A {
     const n = @divExact(shape(all)[0], 2);
     return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n, 2 * n) }, @intCast(axis));
+}
+
+test {
+    _ = bf16_head;
 }

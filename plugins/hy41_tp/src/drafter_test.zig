@@ -118,6 +118,31 @@ test "hy41_tp: the drafter gives the reference's rows, tokens and confidences, f
     try b.expectNear(&(sixteen ++ .{0} ++ sixteen[1..].*), 4);
 }
 
+test "hy41_tp places: the host's are the rows that the GPU's launches take" {
+    var g: ops.Graph = .init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const best = 7;
+    const tokens = 100;
+    const cached = try g.reshape(try g.arange(0, tokens, 1, .int32), &.{ tokens, 1 });
+    var rnd = std.Random.DefaultPrng.init(7);
+    for (1..tokens + 1) |past| {
+        // As the indexer leaves them: ascending groups before the token's own, -1 behind them where there are fewer.
+        const own = (past - 1) / config.pool;
+        var groups: [tokens / config.pool]i32 = undefined;
+        for (&groups, 0..) |*o, i| o.* = @intCast(i);
+        rnd.random().shuffle(i32, groups[0..own]);
+        var picks: [best]i32 = @splat(-1);
+        const n = @min(best, own);
+        @memcpy(picks[0..n], groups[0..n]);
+        std.mem.sort(i32, picks[0..n], {}, std.sort.asc(i32));
+        const want = try drafter.history(&g, cached, try g.fromSlice(i32, &picks, &.{ 1, best }), @intCast(past));
+        try ops.eval(want);
+        var out: [(best + 1) * config.pool]i32 = undefined;
+        const got = out[0..drafter.tokensRead(&out, &picks, @intCast(past))];
+        try testing.expectEqualSlices(i32, (mlx.mlx_array_data_int32(want) orelse return error.NoData)[0..mlx.mlx_array_size(want)], got);
+    }
+}
+
 /// The link between two ranks that run in turns, over and over. What a rank hands in for a draft hangs on the drafts before it alone, so
 /// each run is given one more true part of the other rank, and the last one all of them.
 const Link = struct {
@@ -127,6 +152,7 @@ const Link = struct {
     gathers: usize = 0,
 
     fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        if (ops.dtype(.{ .ctx = x.ctx }) == .int32) return @import("pair_test.zig").Later(true).exchange(ctx, x, out);
         const l: *Link = @ptrCast(@alignCast(ctx.?));
         const y = l.join(.{ .ctx = x.ctx }) catch |e| return .named(.failed, @errorName(e));
         out.* = .{ .ctx = y.ctx };

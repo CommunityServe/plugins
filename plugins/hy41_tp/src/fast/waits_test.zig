@@ -8,7 +8,6 @@ const attn = @import("attn.zig");
 const engram = @import("engram.zig");
 const engram_test = @import("engram_test.zig");
 const facts = @import("../rows.zig");
-const forms = @import("../forms.zig");
 const five = @import("five.zig");
 const five_test = @import("five_test.zig");
 const hc = @import("hc.zig");
@@ -404,7 +403,6 @@ const Few = struct {
     }
 };
 
-const few_texts = [_]struct { *l.Kernel, forms.Mask }{ .{ &hc.rows_wait_kernel, 0 }, .{ &hc.rows_again_wait_kernel, forms.mask(&.{.again}) } };
 /// `x` for a launch of a few rows.
 fn ofRows(comptime x: []const u8, comptime reads: usize) []const u8 {
     return comptime waits.replaced(x, ")y + 4 * i;", ")y + uint(row) * D + 4 * i;", reads);
@@ -414,25 +412,23 @@ test "hy41_tp gpu forms: inside: a few rows' streams that wait for the sum thems
     var r: Rig = undefined;
     try r.open(.slow);
     defer r.close();
-    defer forms.set(forms.every);
     for ([_]c_int{ 2, 3, 5, 6, 8 }) |n| {
         const f: Few = try .init(&r, n);
-        forms.set(0);
         var want: Few.Out = undefined;
         try f.chain(&r, &r.g, false, &want);
         try evalAll(&want);
-        for (few_texts) |x| {
-            errdefer std.debug.print("\nerror: inside: {d} rows, {s}\n", .{ n, x[0].name });
-            forms.set(x[1]);
+        {
+            const kernel = &hc.rows_again_wait_kernel;
+            errdefer std.debug.print("\nerror: inside: {d} rows, {s}\n", .{ n, kernel.name });
             for (0..20) |_| try t.expectEqual(null, try f.other(&r, &want));
             if (n != 2 and n != 8) continue;
-            const good = x[0].*;
+            const good = kernel.*;
             // Every row takes the first one's sum; the sum is read before the wait; it is read behind the wait, but through the caches.
             for ([_][]const u8{ waits.prologue, ofRows(read_first, 1), ofRows(cached, 2) }, 0..) |bad, i| {
-                x[0].* = try r.host.faulty(&good, hc.rows_prologue, bad);
+                kernel.* = try r.host.faulty(&good, hc.rows_prologue, bad);
                 defer {
-                    if (x[0].handle) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-                    x[0].* = good;
+                    if (kernel.handle) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+                    kernel.* = good;
                 }
                 for (0..200) |_| {
                     if (try f.other(&r, &want) != null) break;
@@ -447,7 +443,7 @@ test "hy41_tp gpu forms: inside: a few rows' streams that wait for the sum thems
 }
 
 test "hy41_tp forms: inside: a few rows' texts that wait read the sum behind the wait alone, each row its own" {
-    for ([_][]const u8{ hc.rows_wait_text, hc.rows_again_wait_text }) |text| {
+    for ([_][]const u8{hc.rows_again_wait_text}) |text| {
         try fence_inside.check(text, .{ .waits = &.{"y"} });
         try t.expectEqual(4, std.mem.count(u8, text, "mlxserve_wait_get(y, "));
         try t.expectEqual(4, std.mem.count(u8, text, "mlxserve_wait_get(y, uint(row) * D + 4 * i"));
