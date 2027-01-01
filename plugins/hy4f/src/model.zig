@@ -40,6 +40,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const AffineKv = @import("affine_kv.zig").Affine;
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -57,6 +58,7 @@ const sparse_sk = @import("sparse_sk.zig");
 const vattn = @import("vattn.zig");
 const kvb_mix = @import("kvb_mix.zig");
 const router_nax = @import("router_nax.zig");
+const small_gemv = @import("small_gemv.zig");
 const gate_fused = @import("gate_fused.zig");
 const swiglu_fused = @import("swiglu_fused.zig");
 const qb_rope = @import("qb_rope.zig");
@@ -154,9 +156,11 @@ pub const Model = struct {
     act: Dtype,
     /// `[V, H]` as stored.
     embed: Array,
+    embed_quant: ?Linear = null,
     hc_head: Hc,
     norm: Array,
     head: Linear,
+    fast_head: Array = .{},
     layers: []Layer,
     /// One attention piece's score bytes (the proofs set it small to cut a prompt into many pieces).
     attn_piece_bytes: u64 = config_mod.attn_piece_bytes,
@@ -213,6 +217,7 @@ pub const Model = struct {
     /// as stored (fp16) in the kernel, f32 activations and accumulation (`kvb_mix.matmul`: the f32 path's values bit for
     /// bit); off: f32 matmuls on an f32 cast of kv_b made every forward.
     kvb_mix: bool = false,
+    rowwise_verify: bool = false,
     /// The same past `kvb_mix.verify_max_rows` rows (prompt chunks), the absorb writing
     /// the attention's query whole (`kvb_mix.absorbCat`).
     kvb_pf: bool = false,
@@ -226,7 +231,6 @@ pub const Model = struct {
 /// The sparse path's planted faults: no sink in the softmax, a window one key wider, the own group dropped.
 pub const SparseFault = enum { none, no_sink, window_plus_one, no_own_group };
 
-
 /// `x @ w` with kv_b's half `w`: on kv_b as stored in f32 (`Model.kvb_mix` for decode and verify rows, `Model.kvb_pf` for
 /// prompt chunks, where `kvb_mix.matmul` serves: the next form's bits), or in f32 on `w` cast up.
 fn kvbMatmul(m: *const Model, g: *Graph, x: Array, w: Array) !Array {
@@ -238,7 +242,7 @@ fn kvbMatmul(m: *const Model, g: *Graph, x: Array, w: Array) !Array {
 /// on `kvb_mix`'s tile kernel, the same words) and `Config.kvb_occ` (the un-absorb's launches in that
 /// kernel's 32-bit offset variant, `tile_occ`, the same words).
 fn kvbSwitches(m: *const Model) kvb_mix.Switches {
-    return .{ .mix = m.kvb_mix, .pf = m.kvb_pf, .tile = m.cfg.kvb_tile, .tile_occ = m.cfg.kvb_occ, .half = m.cfg.pf_kvb_half };
+    return .{ .mix = m.kvb_mix, .pf = m.kvb_pf, .tile = m.cfg.kvb_tile, .tile_occ = m.cfg.kvb_occ, .half = m.cfg.pf_kvb_half, .bf16 = m.cfg.bf16_kvb, .rowwise = m.rowwise_verify };
 }
 
 /// The absorbed attention's query `[1, H, S, kv_lora + rope]`: the nope part through kv_b's k half beside the roped
@@ -365,6 +369,10 @@ pub const pool_min_groups: c_int = 64;
 /// `groupKeys`, so the keys are bit-identical to it) and the state replaced; otherwise the state is returned as held.
 /// `kv_start` is the view's first position: the keys must start at 0. `min_groups`: `Model.idx_pool_groups`.
 pub fn cachedGroupKeys(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int) !Array {
+    return cachedGroupKeysView(c, g, ix, cops, cache, l, tks, kv_start, p0, min_groups, null);
+}
+
+fn cachedGroupKeysView(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int, packed_kv: ?AffineKv) !Array {
     if (kv_start != 0) return error.Hy4fIdxCacheKeysNotFromZero;
     const r: c_int = @intCast(c.idx_ratio);
     const hd: c_int = @intCast(c.idx_head_dim);
@@ -383,7 +391,7 @@ pub fn cachedGroupKeys(c: *const Config, g: *Graph, ix: *const Indexer, cops: *c
         keys = try g.sliceAxis(st, 0, 0, groups);
     } else {
         const lo: c_int = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
-        const rows = try g.sliceAxis(tks, 0, lo * r, groups * r);
+        const rows = try f32s(g, if (packed_kv) |a| try a.indexRows(g, lo * r, groups * r) else try g.sliceAxis(tks, 0, lo * r, groups * r));
         // `Config.idx_poolf`: the re-pool and the concat in one launch (the same words), where it serves
         const pooled = if (c.idx_poolf) try idx_sel.poolKeys(g, if (lo > 0) st else null, lo, rows, ix.kv, ix.kg, ix.ape, ix.key_norm, c.rms_norm_eps, c.theta_indexed, r, @intCast(c.qk_rope)) else null;
         keys = pooled orelse blk: {
@@ -460,6 +468,10 @@ pub fn pooliReleaseHeld() void {
 /// engine's copy re-pools. The buffer holds at least G rows (`growGroupKeys` grows it before the forward's graph, never
 /// inside it); a new one (the first forward past the threshold, a grown one) re-pools every group.
 pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int) !GroupKeys {
+    return cachedGroupKeysInPlaceView(c, g, ix, cops, cache, l, tks, kv_start, p0, min_groups, null);
+}
+
+fn cachedGroupKeysInPlaceView(c: *const Config, g: *Graph, ix: *const Indexer, cops: *const abi.CacheOps, cache: abi.Handle, l: u32, tks: Array, kv_start: c_int, p0: c_int, min_groups: c_int, packed_kv: ?AffineKv) !GroupKeys {
     if (kv_start != 0) return error.Hy4fIdxCacheKeysNotFromZero;
     const r: c_int = @intCast(c.idx_ratio);
     const hd: c_int = @intCast(c.idx_head_dim);
@@ -479,7 +491,7 @@ pub fn cachedGroupKeysInPlace(c: *const Config, g: *Graph, ix: *const Indexer, c
     // the address a donated update keeps (0: a new buffer, or one not evaluated yet)
     const in_addr: usize = if (buf.ctx != null and cap >= groups) dataAddr(buf) else 0;
     const lo: c_int = @max(0, @min(valid, groups - @max(min_groups, @divTrunc(hd, r) + 1)));
-    const rows = try g.sliceAxis(tks, 0, lo * r, groups * r);
+    const rows = try f32s(g, if (packed_kv) |a| try a.indexRows(g, lo * r, groups * r) else try g.sliceAxis(tks, 0, lo * r, groups * r));
     const pooled = if (c.idx_poolf) try idx_sel.poolFresh(g, lo, rows, ix.kv, ix.kg, ix.ape, ix.key_norm, c.rms_norm_eps, c.theta_indexed, r, @intCast(c.qk_rope)) else null;
     const fresh = pooled orelse try groupKeysAt(c, g, ix, rows, lo);
     if (pooli_hold_fault) {
@@ -862,7 +874,7 @@ pub fn attendPieces(m: *const Model, g: *Graph, qcat: Array, keys: Array, latent
 /// query, and it sums in another order than the base path (the two differ by rounding on the core, which the 2048-key
 /// selection then amplifies). With `Model.sparse_sk` a prompt forward (more than `nax_min_rows` rows) takes `attendSk`
 /// first (f32, the f32 matmuls' precision).
-fn attendSparse(m: *const Model, g: *Graph, qcat: Array, keys: Array, sinks: Array, pos: c_int, kv_start: c_int, window: ?u32, sel: ?Sel, cap: ?SelOut) !Array {
+fn attendSparse(m: *const Model, g: *Graph, qcat: Array, keys: Array, packed_kv: ?AffineKv, sinks: Array, pos: c_int, kv_start: c_int, window: ?u32, sel: ?Sel, cap: ?SelOut) !Array {
     const c = &m.cfg;
     const nh = ops.shape(qcat)[1];
     const s = ops.shape(qcat)[2];
@@ -875,7 +887,7 @@ fn attendSparse(m: *const Model, g: *Graph, qcat: Array, keys: Array, sinks: Arr
     const sk = if (fault == .no_sink) try g.broadcast(try g.scalar(neg_big, .float32), ops.shape(sinks)) else sinks;
     const r: c_int = @intCast(c.idx_ratio);
     const prompt = s > nax_min_rows;
-    if (prompt and m.sparse_sk and sparse_sk.serves(nh, lat, dk) and ops.shape(qcat)[3] == dk and ops.dtype(keys) == .float32) {
+    if (prompt and m.sparse_sk and sparse_sk.serves(nh, lat, dk) and ops.shape(qcat)[3] == dk and sparse_sk.cacheType(ops.dtype(keys))) {
         if (try attendSk(m, g, qcat, keys, sk, pos, t, w, sel, cap, scale)) |o| return o;
     }
     const gather = sel != null;
@@ -899,8 +911,13 @@ fn attendSparse(m: *const Model, g: *Graph, qcat: Array, keys: Array, sinks: Arr
         const o = if (picks) |pk| blk: {
             const pi = try p.sliceAxis(pk.idx, 0, q0, q1);
             const pv = try p.sliceAxis(pk.valid, 0, q0, q1);
-            if (vrows) if (try gatherCoreSelOn(p, q, keys, lat, sk, pi, pv, scale, m.vattn_fault, m.verify_gemm, m.vgemm_fault)) |v| break :blk v;
-            break :blk try gatherCore(p, q, keys, lat, sk, pi, pv, scale);
+            // Keep absolute indices for capture. Only remap the local attention tile.
+            const count = n * ops.shape(pi)[1];
+            const compact = packed_kv != null and !prompt and count < t;
+            const bank = if (compact) try packed_kv.?.selected(p, pi) else keys;
+            const ids = if (compact) try p.reshape(try p.arange(0, @floatFromInt(count), 1, .int32), ops.shape(pi)) else pi;
+            if (vrows) if (try gatherCoreSelOn(p, q, bank, lat, sk, ids, pv, scale, m.vattn_fault, m.verify_gemm, m.vgemm_fault)) |v| break :blk v;
+            break :blk try gatherCore(p, q, bank, lat, sk, ids, pv, scale);
         } else blk: {
             // the block's keys: from its first query's window start (sliding) or the first key, through its last query
             const j1 = pos + q1 - kv_start;
@@ -1120,7 +1137,7 @@ fn gatherCoreGemm(g: *Graph, q: Array, keys: Array, lat: c_int, sinks: Array, id
     const n = ops.shape(q)[2];
     const dk = ops.shape(q)[3];
     const t = ops.shape(keys)[2];
-    if (!vattn.gemmServes(n) or ops.dtype(q) != .float32 or ops.dtype(keys) != .float32) return null;
+    if (!vattn.gemmServes(n) or ops.dtype(q) != .float32 or !sparse_sk.cacheType(ops.dtype(keys))) return null;
     const k2 = try g.reshape(keys, &.{ t, dk });
     const raw = (try vattn.gatherScores(g, try g.reshape(q, &.{ nh, n, dk }), k2, idx, gfault)) orelse return null; // [n, H, W]
     const sm = (try vattn.probs(g, raw, sinks, scale, nh, n, .{ .sel = valid }, fault)) orelse return null;
@@ -1195,8 +1212,12 @@ fn attention(m: *const Model, g: *Graph, ly: *const Layer, l: u32, cops: *const 
 
     var view: abi.KvView = .{};
     const st: abi.Stream = .{ .ctx = g.s.ctx };
-    // the latent cache in f32
-    const kv_dt: Dtype = .float32;
+    // Store both halves at the width the host was billed. Pool and accumulate in f32.
+    const kv_dt: Dtype = switch (config_mod.kvDtype(c)) {
+        .bf16 => .bfloat16,
+        .f16 => .float16,
+        else => .float32,
+    };
     var xf: Array = .{};
     if (ly.indexed) {
         const ix = &a.indexer.?;
@@ -1212,6 +1233,12 @@ fn attention(m: *const Model, g: *Graph, ly: *const Layer, l: u32, cops: *const 
         if (!cops.append_ring(cache, l, .{ .ctx = ck.ctx }, .{ .ctx = kp.ctx }, keep, c.sliding_window, c.ring(), st, &view).isOk()) return error.CacheAppendRefused;
     }
     defer cops.release(&view);
+    const packed_kv = if (c.requires_affine_experts) try AffineKv.from(&view) else null;
+    if (l == 0 and pos == 0 and c.requires_affine_experts) {
+        if (packed_kv) |pk| {
+            kit.log.info("hy4f: cache view affine {d}-bit group {d}\n", .{ pk.bits, pk.group });
+        } else kit.log.info("hy4f: cache view {s}\n", .{@tagName(ops.dtype(.{ .ctx = view.k.ctx }))});
+    }
     const rk: Array = .{ .ctx = view.k.ctx };
     const rv: Array = .{ .ctx = view.v.ctx };
     const t = ops.shape(rk)[2];
@@ -1220,11 +1247,12 @@ fn attention(m: *const Model, g: *Graph, ly: *const Layer, l: u32, cops: *const 
     var sel: ?Sel = null;
     if (ly.indexed and pos + @as(u32, @intCast(s)) > c.candidate()) {
         const ix = &a.indexer.?;
-        const tks = try g.reshape(try f32s(g, rv), &.{ t, -1 });
+        // Cached pooling widens only the rows it needs. Avoid a full-history cast per token.
+        const tks = try g.reshape(if (c.idx_cache) rv else try f32s(g, rv), &.{ t, -1 });
         const gk: GroupKeys = if (c.idx_cache and c.idx_pooli)
-            try cachedGroupKeysInPlace(c, g, ix, cops, cache, l, tks, kv_start, p0, m.idx_pool_groups)
+            try cachedGroupKeysInPlaceView(c, g, ix, cops, cache, l, tks, kv_start, p0, m.idx_pool_groups, packed_kv)
         else
-            .{ .keys = if (c.idx_cache) try cachedGroupKeys(c, g, ix, cops, cache, l, tks, kv_start, p0, m.idx_pool_groups) else try groupKeys(c, g, ix, tks) };
+            .{ .keys = if (c.idx_cache) try cachedGroupKeysView(c, g, ix, cops, cache, l, tks, kv_start, p0, m.idx_pool_groups, packed_kv) else try groupKeys(c, g, ix, tks) };
         sel = .{ .ix = ix, .x = xf, .q_resid = try g.reshape(q_resid, &.{ s, -1 }), .keys = gk.keys, .keys_all = gk.all };
     } else if (ly.indexed and c.idx_cache) try dropGroupKeys(cops, cache, l);
     const window: ?u32 = if (ly.indexed) null else c.sliding_window;
@@ -1241,7 +1269,7 @@ fn attention(m: *const Model, g: *Graph, ly: *const Layer, l: u32, cops: *const 
     const o = blk: {
         const qcat = try kvbQuery(m, g, q_nope, q_pe, a.wk); // [1, H, S, lat + rope]
         const o_lat = if (m.attn_sparse)
-            try attendSparse(m, g, qcat, if (ly.indexed) rk else try g.concat(&.{ rk, rv }, 3), a.sinks, p0, kv_start, window, sel, sel_out)
+            try attendSparse(m, g, qcat, if (ly.indexed) rk else try g.concat(&.{ rk, rv }, 3), packed_kv, a.sinks, p0, kv_start, window, sel, sel_out)
         else pieces: {
             const vk = try f32s(g, rk);
             const vv = try f32s(g, rv);
@@ -1449,6 +1477,11 @@ fn dumpArms(pos: u32, rows: c_int) void {
 /// (src/ws_attr_test.zig).
 pub var layer_probe: ?*const fn (l: u32) void = null;
 
+pub fn embedRows(m: *const Model, g: *Graph, ids: Array) !Array {
+    if (m.embed_quant) |*table| return kit.bases.blocks.embed.gatherRows(g, table, ids, m.act);
+    return g.take(m.embed, ids, 0);
+}
+
 pub fn slot(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: abi.Handle, ids: Array, pos: u32, fwd: ?engram.Fwd, cap: ?*SelCap) !Array {
     // the kept group keys' buffers grown in their own step, before this forward's graph
     try growGroupKeys(&m.cfg, m.s, cops, cache, pos + @as(u32, @intCast(ops.shape(ids)[0])));
@@ -1461,7 +1494,7 @@ pub fn slot(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: a
     var streams = blk: {
         var t = parent.scope();
         defer t.deinit();
-        const e = try f32s(&t, try t.reshape(try t.take(m.embed, ids, 0), &.{ 1, s, 1, hs }));
+        const e = try f32s(&t, try t.reshape(try embedRows(m, &t, ids), &.{ 1, s, 1, hs }));
         break :blk try parent.keep(try t.contiguous(try t.broadcast(e, &.{ 1, s, H4, hs })));
     };
     // The streams between layers: each layer's output lives in its own graph until the next layer has read it.
@@ -1523,8 +1556,8 @@ pub fn layer(m: *const Model, parent: *Graph, ly: *const Layer, l: u32, cops: *c
     };
     const out = try hcApply(g, streams, mm.post, try postNorm(g, y, post_norm, c.rms_norm_eps));
     // A prompt layer's output evaluated before the next layer is built, or handed to the GPU (`Switches.cadence`);
-    // decode adds no sync (but under the attribution probe, `layer_probe`, each layer is evaluated for its own peak).
-    if (s > 1) try promptEnd(c, &.{out}) else if (layer_probe != null) try ops.eval(out);
+    // affine decode uses the same bounded overlap. The attribution probe evaluates each layer for its own peak.
+    if (s > 1 or config_mod.pipelineDecode(c)) try promptEnd(c, &.{out}) else if (layer_probe != null) try ops.eval(out);
     return parent.keep(out);
 }
 
@@ -1598,7 +1631,7 @@ fn commit(outs: []const Array) !void {
     const v = mlx.mlx_vector_array_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_array_free(v);
     try mlx.check(mlx.mlx_async_eval(v));
-    if (pf_evals.commits == 0) kit.log.info("hy4f: the prompt cadence engaged: a prompt layer's output handed to the GPU without the host's wait\n", .{});
+    if (pf_evals.commits == 0) kit.log.info("hy4f: overlapping GPU execution with preparation of the next layer\n", .{});
     pf_evals.commits += 1;
 }
 
@@ -1680,7 +1713,7 @@ fn slotFused(m: *const Model, parent: *Graph, cops: *const abi.CacheOps, cache: 
     const streams = blk: {
         var t = parent.scope();
         defer t.deinit();
-        const e = try f32s(&t, try t.reshape(try t.take(m.embed, ids, 0), &.{ 1, s, 1, hs }));
+        const e = try f32s(&t, try t.reshape(try embedRows(m, &t, ids), &.{ 1, s, 1, hs }));
         break :blk try parent.keep(try t.contiguous(try t.broadcast(e, &.{ 1, s, H4, hs })));
     };
     const pre1 = hc_mod.rowsServe(m.s, &.{ 1, s, H4, hs }, .float32);
@@ -1754,9 +1787,9 @@ fn layerFused(m: *const Model, parent: *Graph, ly: *const Layer, l: u32, cops: *
     };
     const yn = try postNorm(g, y, post_norm, c.rms_norm_eps);
     st = try siteOut(g, one, mi, yn);
-    // A prompt layer's end as `layer`'s (`promptEnd`: evaluated, or handed to the GPU under `Switches.cadence`); decode
-    // adds no sync (but under the attribution probe, `layer_probe`, each layer is evaluated for its own peak).
-    if (ops.shape(ai.x)[1] > 1) switch (st) {
+    // A prompt layer's end as `layer`'s (`promptEnd`: evaluated, or handed to the GPU under `Switches.cadence`); affine
+    // decode uses the same bounded overlap. The attribution probe evaluates each layer for its own peak.
+    if (ops.shape(ai.x)[1] > 1 or config_mod.pipelineDecode(c)) switch (st) {
         .full => |w| try promptEnd(c, &.{w}),
         .deferred => |d| try promptEnd(c, &.{ d.y, d.post, d.h }),
     } else if (layer_probe != null) switch (st) {
@@ -1770,5 +1803,9 @@ fn layerFused(m: *const Model, parent: *Graph, ly: *const Layer, l: u32, cops: *
 pub fn head(m: *const Model, parent: *Graph, h: Array) !Array {
     var t = parent.scope();
     defer t.deinit();
-    return parent.keep(try proj(&t, &m.head, try t.astype(h, m.act)));
+    const x = try t.astype(h, m.act);
+    if (m.fast_head.ctx != null and mlx.streamIsGpu(t.s)) {
+        if (try small_gemv.gemvF32(&t, x, m.fast_head)) |y| return parent.keep(y);
+    }
+    return parent.keep(try proj(&t, &m.head, x));
 }

@@ -519,3 +519,41 @@ test "hy4f gpu: sk skw: the served layout through the model on a 2,608-token run
     std.debug.print("hy4f sk layout run red layout={s} fault=qk_step: {d} of {d} logit words moved (must be > 0)\n", .{ name, moved, red.len });
     try testing.expect(moved > 0);
 }
+
+test "hy4f gpu: sk: dense KV precision matches widening the same rounded rows" {
+    if (gt.skip() or !sparse_sk.available()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var g = Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    const a = arena.allocator();
+    const q = try gt.wave(&g, &.{ 1, 32, 9, 576 }, 0.3, 0.3);
+    const k = try gt.wave(&g, &.{ 1, 1, 256, 576 }, 1, 0.1);
+    const sinks = try gt.wave(&g, &.{32}, 1, 0.2);
+    const idx = try g.broadcast(try g.arange(0, 256, 1, .int32), &.{ 9, 256 });
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        const small = try g.astype(k, dt);
+        const wide = try g.astype(small, .float32);
+        const va = @import("vattn.zig");
+        const q3 = try g.reshape(try g.sliceAxis(q, 2, 0, 8), &.{ 32, 8, 576 });
+        const pick8 = try g.sliceAxis(idx, 0, 0, 8);
+        const sm = try gt.wave(&g, &.{ 8, 32, 257 }, 0.2, 0.1);
+        const k2 = try g.reshape(small, &.{ 256, 576 });
+        const w2 = try g.reshape(wide, &.{ 256, 576 });
+        const score = (try va.gatherScores(&g, q3, k2, pick8, .none)) orelse return error.DenseCacheRefused;
+        const wide_score = (try va.gatherScores(&g, q3, w2, pick8, .none)) orelse return error.WideCacheRefused;
+        try testing.expectEqualSlices(f32, try host(a, &g, wide_score), try host(a, &g, score));
+        const pv = (try va.gatherPv(&g, sm, k2, pick8, 512, .none)) orelse return error.DenseCacheRefused;
+        const wide_pv = (try va.gatherPv(&g, sm, w2, pick8, 512, .none)) orelse return error.WideCacheRefused;
+        try testing.expectEqualSlices(f32, try host(a, &g, wide_pv), try host(a, &g, pv));
+        for ([_]sparse_sk.Mode{ .window, .causal, .index }) |mode| {
+            const pick: ?Array = if (mode == .index) idx else null;
+            const expected = (try sparse_sk.attend(&g, q, wide, mode, pick, 256, sinks, 1.0 / 16.0)) orelse return error.WideCacheRefused;
+            const want = try host(a, &g, expected);
+            for ([_]sparse_sk.Occ{ .{}, .served }) |occ| {
+                const actual = (try sparse_sk.attendOcc(&g, q, small, mode, pick, 256, sinks, 1.0 / 16.0, occ, .none)) orelse return error.DenseCacheRefused;
+                try testing.expectEqualSlices(f32, want, try host(a, &g, actual));
+            }
+        }
+    }
+}

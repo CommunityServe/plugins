@@ -1,10 +1,10 @@
-// `Config.kvb_tile`'s form of `kvb_nax` at a prompt chunk's rows: kv_b's half `B` [H, K, N] fp16 times the f32 rows `A`
+// `Config.kvb_tile`'s form of `kvb_nax` at a prompt chunk's rows: kv_b's half `B` [H, K, N] fp16 or bf16 times the f32 rows `A`
 // [1, H, M, K] (runtime strides), f32 out, on the tensor units, the words `kvb_nax` (MLX's NAX GEMM) gives.
 // After MLX's steel NAX headers (kit `lane_qmm.prefillHeader`).
 //
 // One threadgroup takes BM rows of one head and all N columns: simdgroup (wm, wn) the rows 32 wm .. 32 wm + 32 and the
 // columns SN wn .. SN wn + SN. The rows' A is staged once per KS-wide K slab in threadgroup memory (each A element is read
-// from device memory once per threadgroup, not once per simdgroup), B is read as fp16 from device memory into f32
+// from device memory once per threadgroup, not once per simdgroup), B is read as stored from device memory into f32
 // fragments (exact), the accumulators stay in registers over the whole K.
 //
 // Words: every output fragment gets the same `BaseNAXFrag::mma` calls (matmul2d 16 x 32 x 16, relaxed precision,
@@ -39,12 +39,12 @@
 template <int HM>
 using kvb_at = metal::conditional_t<HM != 0, half, float>;
 
-template <int K, int N, int H, int BM, int SN, int KS, int PE, int FAULT, int OCC, int HM = 0>
+template <int K, int N, int H, int BM, int SN, int KS, int PE, int FAULT, int OCC, int HM, typename WT>
 METAL_FUNC void kvb_tile(
     const device float* A,
     const constant int* xshape,
     const constant int64_t* xs,
-    const device half* B,
+    const device WT* B,
     const device float* pe,
     const constant int64_t* ps,
     device float* D,
@@ -83,7 +83,7 @@ METAL_FUNC void kvb_tile(
   static_assert((OCC & 1) == 0 || int64_t(K) * int64_t(N) < (int64_t(1) << 32), "OCC 1: a head's B block past 2^32 elements");
   const bool a32 = (OCC & 1) != 0 && lda >= 0 && sk >= 0 && lda * BM + sk * K < (int64_t(1) << 32);
   (void)a32;
-  const device half* Bh = B + size_t(FAULT == 1 ? K - 1 : K) * size_t(N) * size_t(h);
+  const device WT* Bh = B + size_t(FAULT == 1 ? K - 1 : K) * size_t(N) * size_t(h);
   constexpr int ldd = PE > 0 ? NC : H * N;
   device float* Dh = D + (PE > 0 ? size_t(M) * NC * size_t(h) : size_t(N) * size_t(h)) + size_t(c_row) * ldd;
 
@@ -138,7 +138,7 @@ METAL_FUNC void kvb_tile(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const device half* Bk = Bh + size_t(k0) * N + tn;
+    const device WT* Bk = Bh + size_t(k0) * N + tn;
     if constexpr (OCC == 0) {
     STEEL_PRAGMA_NO_UNROLL
     for (short kk1 = 0; kk1 < KS; kk1 += 32) {

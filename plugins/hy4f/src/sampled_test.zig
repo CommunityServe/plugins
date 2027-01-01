@@ -111,7 +111,7 @@ fn roundForward(t1: *const [1]u32, pos: *const [1]u32, handles: *const [1]abi.Ha
 
 /// One verify (the sampled hook's own: `round_mod.verify`, `plant` drafts or the drafter's) of slot `slot` from `t1` at
 /// `pos` on `cache`, then `finish(accepted)` and the host's settle: the verified ids and rows' logits (in `a`).
-const Verify = struct { ids: [config.dfly_block]u32, rows: u32, logits: []f32 };
+const Verify = struct { ids: [config.max_dfly_block]u32, rows: u32, logits: []f32 };
 
 /// `hooks`: through the plugin's `NativeDrafter.verify` and `finish` (the engine's calls; no plant there).
 fn verifyFinish(p: *dg.Proof, a: std.mem.Allocator, cache: *gt.Dense, slot: u32, t1: u32, pos: u32, plant: round_mod.Plant, accepted: u32, hooks: bool) !Verify {
@@ -151,6 +151,38 @@ fn seedTail(p: *dg.Proof, slot: u32, t: *const @import("dfly.zig").Tail) !void {
 
 fn tailOf(p: *dg.Proof, slot: u32) !*@import("dfly.zig").Tail {
     return p.ld().dfly.?.findTail(slot) orelse error.NoRecord;
+}
+
+test "hy4f gpu: sampled DFly2.1 settles zero, partial and full acceptance through the native hooks" {
+    if (gt.skip()) return error.SkipZigTest;
+    const p = try dg.Proof.initDfly21();
+    defer p.deinit();
+    const a = p.arena.allocator();
+    const prompt = reference.proof_tokens;
+    var prefix: gt.Dense = .{};
+    defer prefix.deinit();
+    const p0: u32 = prompt.len;
+    const anchor = argmaxRow(try forwardLast(p, a, &prefix, &prompt, 0, 1));
+    const seed = try tailOf(p, 1);
+    for ([_]u32{ 0, 3, config.dfly21_drafts }) |accepted| {
+        var verified = clone(&prefix);
+        defer verified.deinit();
+        var plain = clone(&prefix);
+        defer plain.deinit();
+        try seedTail(p, 2, seed);
+        const result = try verifyFinish(p, a, &verified, 2, anchor, p0, .{}, accepted, true);
+        try testing.expectEqual(@as(u32, config.max_dfly_block), result.rows);
+        const next = p0 + 1 + accepted;
+        try testing.expectEqual(next, (try tailOf(p, 2)).at);
+        const kept = result.ids[0 .. 1 + accepted];
+        _ = try forwardLast(p, a, &plain, kept, p0, 3);
+        const probe = [_]u32{anchor};
+        const after_verify = try forwardLast(p, a, &verified, &probe, next, 2);
+        const after_plain = try forwardLast(p, a, &plain, &probe, next, 3);
+        var gap: f32 = 0;
+        for (after_verify, after_plain) |u, v| gap = @max(gap, @abs(u - v));
+        try testing.expect(gap <= reference.tol);
+    }
 }
 
 // ── the host side: the filter, the engine's accept, the test ──

@@ -19,6 +19,7 @@ const Graph = ops.Graph;
 
 /// The most rows (`x`'s leading dims) the kernel takes: the draft block's and the verify's.
 pub const max_rows: c_int = 6;
+pub const max_f32_rows: c_int = 8;
 const max_dims = 4;
 
 /// The planted defects the tests must catch (the kernel's FAULT): the input's chunks dealt over one simdgroup fewer
@@ -53,13 +54,17 @@ pub fn takes(dt: ops.Dtype) bool {
 /// The rows of `x @ w^T` when the kernel takes it (`x` and `w` both bf16 or both fp16, `w` `[out, in]`, `x` `[..., in]`
 /// with 1 ..= 6 rows), else null.
 pub fn rows(x: Array, w: Array) ?c_int {
+    return rowsUpTo(x, w, max_rows);
+}
+
+fn rowsUpTo(x: Array, w: Array, limit: c_int) ?c_int {
     if (!takes(ops.dtype(w)) or ops.dtype(x) != ops.dtype(w)) return null;
     const ws = ops.shape(w);
     const xs = ops.shape(x);
     if (ws.len != 2 or xs.len == 0 or xs.len > max_dims or ws[0] < 1 or ws[1] < 1 or xs[xs.len - 1] != ws[1]) return null;
     var m: i64 = 1;
     for (xs[0 .. xs.len - 1]) |d| m *= d;
-    return if (m >= 1 and m <= max_rows) @as(c_int, @intCast(m)) else null;
+    return if (m >= 1 and m <= limit) @as(c_int, @intCast(m)) else null;
 }
 
 /// Whether `w`'s data starts 16-byte aligned: the kernel's 128-bit loads of a row whose length is a multiple of 16 bytes
@@ -77,6 +82,16 @@ var kernel: ?hc.Kernel = null;
 /// `x @ w^T` (`rows` takes it) in f32, `[..., out]`: each value MLX's output class in the inputs' dtype, widened.
 pub fn gemv(g: *Graph, x: Array, w: Array) !Array {
     const m = rows(x, w) orelse return error.Hy4fSmallGemvShape;
+    return launch(g, x, w, m, false);
+}
+
+/// Retain the float32 accumulator for a head stored exactly in bf16.
+pub fn gemvF32(g: *Graph, x: Array, w: Array) !?Array {
+    const m = rowsUpTo(x, w, max_f32_rows) orelse return null;
+    return try launch(g, x, w, m, true);
+}
+
+fn launch(g: *Graph, x: Array, w: Array, m: c_int, f32_out: bool) !Array {
     const ws = ops.shape(w);
     const xs = ops.shape(x);
     var sh: [max_dims]c_int = undefined;
@@ -87,7 +102,7 @@ pub fn gemv(g: *Graph, x: Array, w: Array) !Array {
     const k = try hc.kernel(&kernel, "hy4_small_gemv", &.{ "x", "w" }, &.{"y"}, SOURCE, HEADER);
     var out: [1]Array = undefined;
     const dt = ops.dtype(w);
-    const ints = [_]hc.IntArg{ .{ "F16", @intFromBool(dt == .float16) }, .{ "M", m }, .{ "IN", ws[1] }, .{ "OUT", ws[0] }, .{ "R", p.rows }, .{ "SG", p.simdgroups }, .{ "FAULT", @intFromEnum(fault) } };
+    const ints = [_]hc.IntArg{ .{ "F16", @intFromBool(dt == .float16) }, .{ "F32_OUT", @intFromBool(f32_out) }, .{ "M", m }, .{ "IN", ws[1] }, .{ "OUT", ws[0] }, .{ "R", p.rows }, .{ "SG", p.simdgroups }, .{ "FAULT", @intFromEnum(fault) } };
     try hc.launch(g, k, &.{ x, w }, &.{.{ .shape = sh[0..xs.len], .dt = .float32 }}, .{ @divTrunc(ws[0] + p.rows - 1, p.rows) * tpg, 1, 1 }, .{ tpg, 1, 1 }, &.{.{ "T", dt }}, &ints, &out);
     _ = launches.fetchAdd(1, .monotonic);
     return out[0];

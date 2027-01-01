@@ -1,6 +1,7 @@
 //! `Model.kvb_mix` (`Options.kvb_mix`): the absorbed MLA's kv_b matmuls (the absorb `q_nope x W_uk` and the un-absorb
 //! `o_lat x W_uv`) read kv_b's halves as stored (fp16) inside the kernel, f32 activations and f32 accumulation, instead
 //! of MLX's f32 matmul on an f32 copy of the halves made every forward (2.1 GB of copies a decode token at Hy4's size).
+//! Affine Hy4.1 also reads its BF16 halves directly at decode, verify and tiled prompt widths under `Switches.bf16`.
 //! The same math as the option-off path, and its bits:
 //! - one row (decode): `kernels/kvb_gemv.metal`, MLX's `gemv_t` (the kernel MLX runs for a one-row f32 matmul) with
 //!   the matrix read as fp16, in MLX's per-output order;
@@ -44,7 +45,15 @@ const gpa = std.heap.c_allocator;
 /// offsets (`Config.kvb_occ`), else the base kernel; the same words.
 /// `half` (`Config.pf_kvb_half`, HY4F_PF_KVB_HALF; NOT EXACT): the tile kernel's launches on fp16 operands
 /// (kernels/kvb_tile.metal's HM 1), f32 accumulation.
-pub const Switches = struct { mix: bool = false, pf: bool = false, tile: bool = false, tile_occ: bool = false, half: bool = false };
+pub const Switches = struct {
+    mix: bool = false,
+    pf: bool = false,
+    tile: bool = false,
+    tile_occ: bool = false,
+    half: bool = false,
+    bf16: bool = false,
+    rowwise: bool = false,
+};
 
 /// The most rows a decode or verify window has (glm5_next's HC_PRE_MAX_ROWS; the verify widths 1..16).
 pub const verify_max_rows: c_int = 16;
@@ -168,18 +177,21 @@ var devc_cache: ?u8 = null;
 const GEMV_SOURCE = kernelSource("kvb_gemv.metal");
 const NAX_SOURCE = kernelSource("kvb_nax.metal");
 const TILE_SOURCE = kernelSource("kvb_tile.metal");
-const gemv_body = "kvb_gemv<NK, NN, BN, SM, FMA, FAULT>(x, x_strides, w, out, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);\n";
+const gemv_body = "kvb_gemv<NK, NN, BN, SM, FMA, FAULT, NH>(x, x_strides, w, out, threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);\n";
 const nax_body = "kvb_nax<NK, NN, NH, BM, BN, BK, WM, WN, SW, AM != 0, 0, FAULT>(x, x_shape, x_strides, w, (const device float*)nullptr, out, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid);\n";
 const cat_body = "kvb_nax<NK, NN, NH, BM, BN, BK, WM, WN, SW, AM != 0, PE, FAULT>(x, x_shape, x_strides, w, pe, out, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid);\n";
 const tile_body = "threadgroup kvb_at<HM> kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, 0, FAULT, OCC, HM>(x, x_shape, x_strides, w, (const device float*)nullptr, (const constant int64_t*)nullptr, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
 const tile_cat_body = "threadgroup kvb_at<HM> kvb_as[BM * (KS + 4)];\nkvb_tile<NK, NN, NH, BM, SN, KS, PE, FAULT, OCC, HM>(x, x_shape, x_strides, w, pe, pe_strides, out, kvb_as, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, threadgroup_position_in_grid, thread_index_in_threadgroup);\n";
 
 var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gemv_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var cat_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var tile_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var tile_cat_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var tile_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var tile_cat_bf16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var nax_header: ?[:0]const u8 = null;
 var tile_header: ?[:0]const u8 = null;
 var said_gemv = false;
@@ -219,7 +231,7 @@ fn tileHeader() ![:0]const u8 {
     return h;
 }
 
-/// `x @ w` per head in f32: `x` f32 `[1, H, rows, K]` (any strides), `w` kv_b's half `[1, H, K, N]` fp16. f32
+/// `x @ w` per head in f32: `x` f32 `[1, H, rows, K]` (any strides), `w` kv_b's half `[1, H, K, N]` in fp16 or bf16. f32
 /// `[1, H, rows, N]` (a transposed view of `[1, rows, H, N]`), the option-off path's values bit for bit. Null where
 /// it does not serve (off a GPU stream, other dtypes or ranks, `route` = .mlx): the caller runs MLX's matmul.
 pub fn matmul(g: *Graph, x: Array, w: Array, sw: Switches) !?Array {
@@ -230,9 +242,11 @@ pub fn matmul(g: *Graph, x: Array, w: Array, sw: Switches) !?Array {
 /// `matmul`'s product as the launch writes it: f32 `[1, rows, H, N]` row-major (of which `matmul`'s `[1, H, rows, N]`
 /// is the transposed view), for a reader that takes the rows where they lie. Null where `matmul` is.
 pub fn matmulRows(g: *Graph, x: Array, w: Array, sw: Switches) !?Array {
-    const d = check(g, x, w) orelse return null;
+    const d = check(g, x, w, sw) orelse return null;
     const tf = device.tf32Matmul();
-    const r = route(d.rows, d.h, tf, sw);
+    // Match the reduction order of single-token decode for each verified row.
+    const separate = sw.rowwise and sw.mix and sw.bf16 and ops.dtype(w) == .bfloat16 and d.rows <= verify_max_rows;
+    const r: Route = if (separate) .gemv else route(d.rows, d.h, tf, sw);
     if (r == .mlx) return null;
     const out = if (tileServes(d.rows, d.h, d.k, d.n, tf, sw)) try launchTile(g, x, w, null, d, sw.tile_occ, sw.half) else try launch(g, r, x, w, null, d);
     return try g.reshape(out, &.{ 1, d.rows, d.h, d.n });
@@ -274,7 +288,7 @@ pub fn matmulStored(g: *Graph, x: Array, w: Array) !?Array {
 /// Under `Config.kvb_tile` (`tileServes`) the base tile kernel reads `pe` at its strides; otherwise `kvb_nax` reads it
 /// made contiguous.
 pub fn absorbCat(g: *Graph, x: Array, w: Array, pe: Array, sw: Switches) !?Array {
-    const d = check(g, x, w) orelse return null;
+    const d = check(g, x, w, sw) orelse return null;
     const tf = device.tf32Matmul();
     if (d.rows <= verify_max_rows or route(d.rows, d.h, tf, sw) != .nax) return null;
     const ps = ops.shape(pe);
@@ -285,8 +299,12 @@ pub fn absorbCat(g: *Graph, x: Array, w: Array, pe: Array, sw: Switches) !?Array
 
 const Dims = struct { h: c_int, rows: c_int, k: c_int, n: c_int };
 
-fn check(g: *Graph, x: Array, w: Array) ?Dims {
-    return checkOf(g, x, w, .float16);
+fn check(g: *Graph, x: Array, w: Array, sw: Switches) ?Dims {
+    if (!sw.bf16 or ops.dtype(w) != .bfloat16) return checkOf(g, x, w, .float16);
+    const d = checkOf(g, x, w, .bfloat16) orelse return null;
+    // Only the exact tiled prompt path is qualified for BF16. Otherwise use the widened MLX reference.
+    if (d.rows > verify_max_rows and (sw.half or !tileServes(d.rows, d.h, d.k, d.n, device.tf32Matmul(), sw))) return null;
+    return d;
 }
 
 /// `check` for a weight stored as `wt` (fp16: the model's kv_b; bf16 or fp16: the drafter's, `matmulStored`).
@@ -317,10 +335,13 @@ fn launch(g: *Graph, r: Route, x: Array, w: Array, pe: ?Array, d: Dims) !Array {
     if (r == .gemv) {
         const p = gemvShape(d.n, d.k);
         const block_n = gemvBlockN(p);
-        kern = try kernelFor(&gemv_kernel, "hy4f_kvb_gemv", gemv_body, GEMV_SOURCE, false);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(d.n + block_n - 1, block_n) * p.bn * 32, 1, d.h));
+        kern = if (ops.dtype(w) == .bfloat16)
+            try kernelFor(&gemv_bf16_kernel, "hy4f_kvb_gemv_bf16", gemv_body, GEMV_SOURCE, false)
+        else
+            try kernelFor(&gemv_kernel, "hy4f_kvb_gemv", gemv_body, GEMV_SOURCE, false);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(d.n + block_n - 1, block_n) * p.bn * 32, d.rows, d.h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, p.bn * 32, 1, 1));
-        inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "BN", p.bn }, .{ "SM", p.sm }, .{ "FMA", @as(c_int, @intFromBool(gemv_fma)) }, .{ "FAULT", @intFromEnum(fault) } }) |kv| {
+        inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BN", p.bn }, .{ "SM", p.sm }, .{ "FMA", @as(c_int, @intFromBool(gemv_fma)) }, .{ "FAULT", @backingInt(fault) } }) |kv| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
         }
     } else {
@@ -338,7 +359,7 @@ fn launch(g: *Graph, r: Route, x: Array, w: Array, pe: ?Array, d: Dims) !Array {
             try kernelFor(&nax_kernel, "hy4f_kvb_nax", nax_body, try naxHeader(), false);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tn * tile * tgs, @divTrunc(tm + tile - 1, tile), d.h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tgs, 1, 1));
-        inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "BN", p.bn }, .{ "BK", p.bk }, .{ "WM", p.wm }, .{ "WN", p.wn }, .{ "SW", p.swizzle_log }, .{ "AM", @as(c_int, @intFromBool(@rem(d.rows, p.bm) == 0)) }, .{ "FAULT", @intFromEnum(fault) } }) |kv| {
+        inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "BN", p.bn }, .{ "BK", p.bk }, .{ "WM", p.wm }, .{ "WN", p.wn }, .{ "SW", p.swizzle_log }, .{ "AM", @as(c_int, @intFromBool(@rem(d.rows, p.bm) == 0)) }, .{ "FAULT", @backingInt(fault) } }) |kv| {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
         }
         if (pe != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PE", pw));
@@ -358,7 +379,7 @@ fn launch(g: *Graph, r: Route, x: Array, w: Array, pe: ?Array, d: Dims) !Array {
         gemv_runs += 1;
         if (!said_gemv) {
             said_gemv = true;
-            kit.log.info("hy4f: kv_b read as stored in the one-row kernel ({d} heads, {d} x {d})\n", .{ d.h, d.k, d.n });
+            kit.log.info("hy4f: kv_b read as stored ({s}) in the one-row kernel ({d} heads, {d} x {d})\n", .{ @tagName(ops.dtype(w)), d.h, d.k, d.n });
         }
     } else if (pe != null) {
         cat_runs += 1;
@@ -397,11 +418,17 @@ fn launchTile(g: *Graph, x: Array, w: Array, pe: ?Array, d: Dims, occ: bool, hal
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, d.h, d.rows, d.n + pw }, 4, .float32))
     else
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ d.rows, d.h, d.n }, 3, .float32));
-    const kern = if (pe != null) try kernelFor(&tile_cat_kernel, "hy4f_kvb_tile_cat", tile_cat_body, try tileHeader(), true) else try kernelFor(&tile_kernel, "hy4f_kvb_tile", tile_body, try tileHeader(), false);
+    const bf16 = ops.dtype(w) == .bfloat16;
+    const kern = if (pe != null)
+        if (bf16) try kernelFor(&tile_cat_bf16_kernel, "hy4f_kvb_tile_cat_bf16", tile_cat_body, try tileHeader(), true) else try kernelFor(&tile_cat_kernel, "hy4f_kvb_tile_cat", tile_cat_body, try tileHeader(), true)
+    else if (bf16)
+        try kernelFor(&tile_bf16_kernel, "hy4f_kvb_tile_bf16", tile_body, try tileHeader(), false)
+    else
+        try kernelFor(&tile_kernel, "hy4f_kvb_tile", tile_body, try tileHeader(), false);
     const nt = tileThreads(p, d.n);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, nt, @divTrunc(d.rows + p.bm - 1, p.bm), d.h));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
-    inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "SN", p.sn }, .{ "KS", p.ks }, .{ "FAULT", @intFromEnum(fault) }, .{ "OCC", @as(c_int, @intFromBool(occ)) }, .{ "HM", @as(c_int, @intFromBool(half)) } }) |kv| {
+    inline for (.{ .{ "NK", d.k }, .{ "NN", d.n }, .{ "NH", d.h }, .{ "BM", p.bm }, .{ "SN", p.sn }, .{ "KS", p.ks }, .{ "FAULT", @backingInt(fault) }, .{ "OCC", @as(c_int, @intFromBool(occ)) }, .{ "HM", @as(c_int, @intFromBool(half)) } }) |kv| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }
     if (pe != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PE", pw));

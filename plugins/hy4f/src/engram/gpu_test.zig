@@ -240,6 +240,10 @@ fn Geo(comptime spec: Spec) type {
             cfg: root.Config,
 
             pub fn init(tag: []const u8, opts: root.Opts) !*Setup {
+                return initCodec(tag, opts, .trellis);
+            }
+
+            pub fn initCodec(tag: []const u8, opts: root.Opts, codec: table_mod.Codec) !*Setup {
                 // TF32 off where the run leaves it unset (the float64 bars hold MLX's f32 op chain); a run that sets it
                 // (gpu-test-tf32, -Dgpu-filter's second process) keeps its own: MLX reads it once, at its first f32
                 // matmul, and the switch's projections follow MLX's reading (`kit.mlx_device.tf32Matmul`)
@@ -249,9 +253,10 @@ fn Geo(comptime spec: Spec) type {
                 const a = st.arena.allocator();
                 st.w = try W.random(a, 11);
                 st.cfg = (try root.Config.parse(gpa, config_json)).?;
+                st.cfg.codec = codec;
                 const h = try hashOf(&st.cfg, &lookup_table, PAD);
                 std.debug.assert(h.table_rows[0] == spec.rows);
-                st.fx = try Fixture.write(gpa, tag, &.{LAYER}, &h);
+                st.fx = try Fixture.writeCodec(gpa, tag, &.{LAYER}, &h, codec);
                 try st.w.put(a, &st.arrays, LAYER);
                 const lt = mlx.mlx_array_new_data(&lookup_table, &[_]c_int{VOCAB}, 1, .int32);
                 try st.arrays.put(a, "model.layers.1.engram_layer.lookup_table", lt);
@@ -979,5 +984,51 @@ test "hy4f gpu: engram the open holds each layer's tensors once, their bytes the
             const n = if (h < H) try std.fmt.bufPrint(&nb, "model.layers.1.engram_layer.key_projs.{d}.weight", .{h}) else "model.layers.1.engram_layer.value_proj.weight";
             try testing.expectEqualSlices(f32, try hostF32(&g, st.arrays.get(n).?), jw[h * D * E ..][0 .. D * E]);
         }
+    }
+}
+
+test "hy4f gpu: signed INT8 Engram SSD rows decode exactly" {
+    if (gt.skip()) return error.SkipZigTest;
+    const st = try Hy4.Setup.initCodec("i8", .{ .gemv = true, .pf = true }, .signed_int8);
+    defer st.deinit();
+    try testing.expect(st.e.pf);
+    try testing.expect(st.e.w[0].kv != null);
+    const ids = [_]u32{ 4, 5, 6 };
+    const b = try st.e.prefetch(&.{.{ .ids = &ids, .history = &.{ 1, 2 } }});
+    defer st.e.finish(b);
+    try st.e.store.wait(b, 0);
+    const lr = &b.layers[0];
+    const w = &st.e.w[0];
+    const sm: fused.Small = .{ .n_head = w.n_head, .bias = w.bias, .n_key = w.n_key, .n_query = w.n_query, .scales = w.scales, .gamma = w.gamma, .signed_int8 = true };
+    const geo: fused.Geo = .{ .n = Hy4.N, .hd = Hy4.HD, .d = Hy4.D, .h = H };
+    var g = ops.Graph.init(gpa, mlx.gpuStream());
+    defer g.deinit();
+    const out = try g.contiguous(try fused.decoded(&g, sm, geo, ids.len, lr, b.keep));
+    try ops.eval(out);
+    const data = mlx.mlx_array_data_float16(out) orelse return error.NoData;
+    for (lr.slot, 0..) |slot, i| {
+        for (0..Hy4.HD) |j| {
+            const want: f16 = @as(f16, @floatFromInt(Fixture.i8Code(lr.uniq[slot], j))) * 0.125;
+            try testing.expectEqual(want, data[i * Hy4.HD + j]);
+        }
+    }
+    try testing.expect(st.e.stats().bytes_read > 0 or b.stats.bytes_read > 0);
+}
+
+test "hy4f gpu: engram gemv: Hy4's signed INT8 stream updates match the composed path" {
+    if (gt.skip()) return error.SkipZigTest;
+    const off = try Hy4.Setup.initCodec("i8off", .{}, .signed_int8);
+    defer off.deinit();
+    const on = try Hy4.Setup.initCodec("i8on", .{ .gemv = true, .pf = true }, .signed_int8);
+    defer on.deinit();
+    try testing.expect(on.e.pf and on.e.w[0].kv != null);
+    var ids: [128]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = if (i % 4 == 3) PAD else @intCast(4 + i % 4);
+    for ([_]usize{ 1, 2, 6, 7, 8, 128 }) |rows| {
+        const ref = try Hy4.gpuOut(off, testing.allocator, ids[0..rows], &.{ 1, 2 });
+        defer testing.allocator.free(ref);
+        const out = try Hy4.gpuOut(on, testing.allocator, ids[0..rows], &.{ 1, 2 });
+        defer testing.allocator.free(out);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(out));
     }
 }

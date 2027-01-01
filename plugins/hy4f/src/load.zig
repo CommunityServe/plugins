@@ -91,11 +91,58 @@ const Loader = struct {
     fn f32T(l: *Loader, n: []const u8) !Array {
         return f32TOf(l.g, try l.need(n));
     }
-    /// The projection `base` (the quant plugin's form, else `<base>.weight` `[out, in]` dense) over `in_dim` inputs.
+    fn affine(l: *Loader, base: []const u8, weight: Array, in_dim: u32, experts: ?u32, out_dim: ?u32) !Linear {
+        const group_size = 64;
+        const shape = ops.shape(weight);
+        const rank: usize = if (experts == null) 2 else 3;
+        if (shape.len != rank or in_dim == 0 or in_dim % group_size != 0)
+            return error.Hy4AffineGeometry;
+        if (experts) |n| if (shape[0] != n) return error.Hy4AffineGeometry;
+        if (out_dim) |n| if (shape[rank - 2] != n) return error.Hy4AffineGeometry;
+        if (shape[rank - 1] <= 0) return error.Hy4AffineGeometry;
+        const packed_bits = @as(u64, @intCast(shape[rank - 1])) * 32;
+        if (packed_bits % in_dim != 0) return error.Hy4AffineGeometry;
+        const bits = packed_bits / in_dim;
+        if (bits != 4 and bits != 8) return error.Hy4AffineBits;
+
+        var buf: [272]u8 = undefined;
+        const scales = try l.need(try std.fmt.bufPrint(&buf, "{s}.scales", .{base}));
+        const biases = try l.need(try std.fmt.bufPrint(&buf, "{s}.biases", .{base}));
+        switch (ops.dtype(scales)) {
+            .bfloat16, .float16, .float32 => {},
+            else => return error.Hy4AffineScaleDtype,
+        }
+        if (ops.dtype(biases) != ops.dtype(scales)) return error.Hy4AffineScaleDtype;
+        const groups = ops.shape(scales);
+        if (groups.len != rank or groups[rank - 1] != in_dim / group_size or
+            !std.mem.eql(c_int, groups[0 .. rank - 1], shape[0 .. rank - 1]) or
+            !std.mem.eql(c_int, groups, ops.shape(biases))) return error.Hy4AffineGeometry;
+        return .{
+            .w = try l.g.keep(weight),
+            .s = try l.g.keep(scales),
+            .b = try l.g.keep(biases),
+            .bits = @intCast(bits),
+            .group_size = group_size,
+        };
+    }
+
+    fn affineBank(l: *Loader, base: []const u8, in_dim: u32, experts: u32, out_dim: u32) !?moe.Bank {
+        var buf: [272]u8 = undefined;
+        const w = l.src.tensor(try std.fmt.bufPrint(&buf, "{s}.weight", .{base}));
+        if (w.ctx == null) return null;
+        const weight: Array = .{ .ctx = w.ctx };
+        if (ops.dtype(weight) != .uint32) return error.Hy4AffineBankDtype;
+        const q = try l.affine(base, weight, in_dim, experts, out_dim);
+        if (q.bits != 4) return error.Hy4AffineBankBits;
+        return .{ .w = q.w, .s = q.s, .b = q.b, .qp = .{ .bits = q.bits, .group_size = q.group_size } };
+    }
+
+    /// A registered external format, a native affine projection, or a dense projection.
     fn linear(l: *Loader, base: []const u8, in_dim: u32) !Linear {
         if (try l.quant.linear(base, in_dim)) |q| return q;
         var nb: [272]u8 = undefined;
         const w = try l.need(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}));
+        if (ops.dtype(w) == .uint32) return l.affine(base, w, in_dim, null, null);
         return .{ .w = try l.g.contiguous(try l.g.transpose(w, &.{ 1, 0 })) };
     }
     /// A hyper-connection site's `<p>_fn`, `<p>_base`, `<p>_scale` (`head`: `hc_head`'s).
@@ -121,6 +168,21 @@ const Loader = struct {
 /// The pack's tensor `t` as f32 in `g`: a reference on it when stored f32, else its widening (a new array).
 pub fn f32Copy(g: *Graph, t: Array) !Array {
     return if (ops.dtype(t) == .float32) g.keep(t) else g.astype(t, .float32);
+}
+
+fn fastHead(g: *Graph, source: Array) !?Array {
+    var t = g.scope();
+    defer t.deinit();
+    const w = try t.contiguous(source);
+    if (ops.dtype(w) == .bfloat16) return try g.keep(w);
+    if (ops.dtype(w) != .float32) return null;
+    try ops.eval(w);
+    const n = mlx.mlx_array_size(w);
+    const data = mlx.mlx_array_data_float32(w) orelse return error.Hy4fHeadWeightUnreadable;
+    for (data[0..n]) |x| {
+        if (@as(u32, @bitCast(x)) & 0xffff != 0) return null;
+    }
+    return try g.astype(w, .bfloat16);
 }
 
 /// The pack's `[out, in]` tensor `t` as a row-contiguous f32 `[in, out]`, the one array `g` keeps (the router, the
@@ -198,6 +260,13 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     ld.quant = try outside_model.Load.open(gpa, ctx, src.*, s);
     errdefer ld.quant.deinit();
     defer ld.quant.close();
+    if (c.requires_affine_experts and ld.quant.format != null) return error.Hy41NativeAffineRequired;
+    if (c.requires_affine_experts) {
+        if (c.dfly) |d| {
+            kit.log.info("hy4f: Hy4.1 affine text inference with DFly2.1 (up to {d} proposals, up to {d} query rows)\n", .{ d.drafts, if (c.dfly_batch_head) d.drafts else d.queryRows() });
+            if (c.dfly_batch_head) kit.log.info("hy4f: batched DFly2.1 vocabulary projection enabled\n", .{});
+        } else kit.log.info("hy4f: Hy4.1 affine text inference with native speculation disabled\n", .{});
+    }
     const layers = try gpa.alloc(model.Layer, c.num_hidden_layers);
     errdefer gpa.free(layers);
     const fused = o.hc_fused;
@@ -210,6 +279,10 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
 
     const sparse = o.attn_sparse;
     const embed = try l.need("model.embed_tokens.weight");
+    const embed_quant: ?Linear = if (ops.dtype(embed) == .uint32)
+        try l.affine("model.embed_tokens", embed, hs, null, c.vocab_size)
+    else
+        null;
     const act: ops.Dtype = if (config.linearsF32(ops.dtype(embed) == .float32)) .float32 else .bfloat16;
     // The fused finishes (gate_fused.zig, swiglu_fused.zig, qb_rope.zig, norm_fused.zig): this plugin's turboexl3 bound
     // to the server's launcher before any forward.
@@ -226,6 +299,7 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
         .s = s,
         .act = act,
         .embed = try g.keep(embed),
+        .embed_quant = embed_quant,
         .hc_head = try l.hc("model.hc_head.hc_head", true),
         .norm = try l.f32Of("model.norm.weight"),
         .head = try l.linear("lm_head", hs),
@@ -243,6 +317,12 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
         .verify_idx = o.verify_idx,
         .verify_gemm = o.verify_gemm,
     };
+    if (c.fast_head and act == .bfloat16 and ld.m.head.ext == null and ld.m.head.s.ctx == null and mlx.streamIsGpu(s)) {
+        if (try fastHead(g, try l.need("lm_head.weight"))) |weight| {
+            ld.m.fast_head = weight;
+            kit.log.info("hy4f: BF16 vocabulary projection enabled with F32 accumulation and output\n", .{});
+        } else kit.log.info("hy4f: vocabulary projection has no exact BF16 representation\n", .{});
+    }
     if (sparse and ld.m.sparse_sk and !@import("sparse_sk.zig").available()) kit.log.info("hy4f: the prompt attention kernel needs the tensor units and MLX's TF32 setting on: the f32 MLX route runs\n", .{});
     const unbuilt: moe.Bank = .{ .w = .{ .ctx = null }, .qp = .{ .bits = 4, .group_size = 64 } };
     // `Config.router_nax`: the MoE layers and those whose router kept the f32 copy (not fp16, or not 16-byte aligned)
@@ -259,7 +339,16 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
         const heads = c.headsOf(i);
         const nh: c_int = @intCast(heads);
         // kv_b `[H x (nope + v), lat]`: per head its nope k rows, then its v rows.
-        const kvb = try g.reshape(try l.need(try l.name(P ++ "self_attn.kv_b_proj.weight", .{i})), &.{ nh, nope + vh, lat });
+        const kvb_weight = try l.need(try l.name(P ++ "self_attn.kv_b_proj.weight", .{i}));
+        const kvb_dense = if (ops.dtype(kvb_weight) == .uint32) blk: {
+            const q = try l.affine(try l.name(P ++ "self_attn.kv_b_proj", .{i}), kvb_weight, c.kv_lora_rank, null, @intCast(nh * (nope + vh)));
+            // The latent-attention kernels consume dense K and V views, never packed U32 words.
+            break :blk try g.call(mlx.mlx_dequantize, .{
+                q.w,                                         q.s,      q.b,     mlx.mlx_optional_int.some(@intCast(q.group_size)),
+                mlx.mlx_optional_int.some(@intCast(q.bits)), "affine", Array{}, mlx.mlx_optional_dtype{ .value = .bfloat16, .has_value = true },
+            });
+        } else kvb_weight;
+        const kvb = try g.reshape(kvb_dense, &.{ nh, nope + vh, lat });
         var attn: model.Attn = .{
             .q_a = try l.linear(try l.name(P ++ "self_attn.q_a_proj", .{i}), hs),
             .q_a_norm = try l.f32Of(try l.name(P ++ "self_attn.q_a_layernorm.weight", .{i})),
@@ -332,7 +421,12 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
             };
             if (try ld.quant.experts(try l.name(P ++ "mlp.experts", .{i}), c.routed_hidden, c.moe_intermediate_size)) |fb| {
                 e.experts.format_banks = fb;
+            } else if (try l.affineBank(try l.name(P ++ "mlp.experts.gate_proj", .{i}), c.routed_hidden, c.num_experts, c.moe_intermediate_size)) |gate| {
+                e.experts.gate = gate;
+                e.experts.up = (try l.affineBank(try l.name(P ++ "mlp.experts.up_proj", .{i}), c.routed_hidden, c.num_experts, c.moe_intermediate_size)) orelse return error.MissingWeight;
+                e.experts.down = (try l.affineBank(try l.name(P ++ "mlp.experts.down_proj", .{i}), c.moe_intermediate_size, c.num_experts, c.routed_hidden)) orelse return error.MissingWeight;
             } else {
+                if (c.requires_affine_experts) return error.Hy41MissingAffineExpertBank;
                 e.dense = .{
                     .gate = try stackExperts(&l, i, "gate_proj", c.num_experts),
                     .up = try stackExperts(&l, i, "up_proj", c.num_experts),
@@ -375,7 +469,7 @@ pub fn load(ctx: *const abi.LoadCtx) !*Loaded {
     // The drafter (`Config.dfly`): a fixture's tensors ride its shards, a pack's are `dfly.safetensors`.
     if (c.dfly) |dc| {
         ld.dfly = if (src.tensor(config.dfly_prefix ++ "final_norm.weight").ctx != null) try dfly.load(&ld.m, src) else try dfly.loadFile(&ld.m, ctx.model_dir.slice());
-        kit.log.info("hy4f: DFly2 drafter loaded: {d} layers on target KV layers {any}, selections of {any}, MLP {d}\n", .{ dc.layers, dc.kv_layers[0..dc.layers], dc.index_layers[0..dc.layers], dc.mlp });
+        kit.log.info("hy4f: DFly drafter loaded: {d} layers on target KV layers {any}, selections of {any}, MLP {d}\n", .{ dc.layers, dc.kv_layers[0..dc.layers], dc.index_layers[0..dc.layers], dc.mlp });
     }
     errdefer if (ld.dfly) |d| d.deinit();
     ld.engram = try engram.open(ctx, s, .{ .gemv = c.engram_gemv, .pf = c.engram_pf }, c.engram_ahead, o.engram_adopt);

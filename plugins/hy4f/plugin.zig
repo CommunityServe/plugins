@@ -85,7 +85,7 @@ var spec_hooks: abi.SpecHooks = .{ .warmup_shapes = &warmupShapes };
 fn warmupShapes(p: *const abi.Parsed, out: [*]u32, cap: u32) callconv(.c) u32 {
     if (cap == 0 or p.private == null) return 0;
     const d = config.of(p).dfly orelse return 0;
-    out[0] = d.drafts + 1;
+    out[0] = @min(p.spec.native_block, d.drafts + 1);
     return 1;
 }
 
@@ -134,11 +134,15 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
 
 /// `Bill.prefill_bytes`: one prompt forward's working set (`config.promptBytes`) for the parse's config as a GPU load
 /// runs it, on the routes this process's forward takes (`serveOf`). The engine's own terms hold the KV and the
-/// margin; `kv_bits` (the forward keeps f32 rows) and `warm` (the engine's credit) price nothing here.
+/// margin. A quantized prompt can use the host’s lazy dense view for one layer at a time.
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
-    _ = .{ kv_bits, warm };
+    _ = warm;
     const c = config.configFor(config.of(p).*, .gpu);
-    return config.promptBytes(&c, serveOf(&c), seq, chunk);
+    const base = config.promptBytes(&c, serveOf(&c), seq, chunk);
+    if (kv_bits != 4 and kv_bits != 8 and kv_bits != 9) return base;
+    // Reserve both expanded sides, including allocator slack for a backing buffer.
+    const row_bytes = config.kvPerToken(&c, config.denseRows(&c)) / @max(1, c.indexedCount());
+    return base +| ((seq +| (seq / 2) +| 1) *| row_bytes);
 }
 
 /// The runtime facts the forward's routes read for `c` (a config as its load runs it). The prompt attention kernel's
@@ -160,7 +164,8 @@ pub fn serveOf(c: *const config.Config) config.Serve {
 }
 
 /// The text model only; never an Engram table (`config.keeps`).
-fn keepKey(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    if (config.of(p).requires_affine_experts and std.mem.startsWith(u8, key.slice(), "model.dfly_layers.")) return false;
     return config.keeps(key.slice());
 }
 
@@ -216,6 +221,9 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     const ld: *load_mod.Loaded = @ptrCast(@alignCast(mp));
     if (ld.pending.open and ld.pending.v.slot == slot) ld.pending.clear();
+    if (ld.dfly) |d| if (d.findTail(slot)) |t| {
+        t.policy.first = 0.75;
+    };
     pf_reuse.release();
 }
 
@@ -264,7 +272,11 @@ fn run(ld: *load_mod.Loaded, f: *const abi.Forward, cops: *const abi.CacheOps, o
         var sel_out: [config.max_dfly_layers]ops.Array = undefined;
         var cap: ?model.SelCap = if (ld.dfly) |d| round_mod.capture(d, &g, rows - 1, &sel_out) else null;
         const h = try round_mod.forwardSlot(ld, &g, cops, cache, ids_u, host, pos, if (cap) |*cp| cp else null);
-        if (ld.dfly) |d| try round_mod.keepTail(d, &g, if (f.slots.len > i) f.slots.slice()[i] else @intCast(i), h, &cap.?, pos, rows - 1);
+        if (ld.dfly) |d| {
+            const slot = if (f.slots.len > i) f.slots.slice()[i] else @as(u32, @intCast(i));
+            try round_mod.keepTail(d, &g, slot, h, &cap.?, pos, rows - 1);
+            if (d.cfg.adaptive) d.tailFor(slot).policy = .{};
+        }
         try hiddens.append(gpa, h);
         // A last-row prompt: the head runs on the chunk's last `head_tail_rows` rows (its linear on the chunk's own
         // path), then keeps the last row (`Caps.prompt_last_row`'s bytes); the hidden stays whole.
@@ -365,4 +377,3 @@ test {
     _ = @import("src/f32t_test.zig");
     _ = @import("src/ws_attr_test.zig");
 }
-

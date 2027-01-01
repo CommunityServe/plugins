@@ -23,6 +23,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
+const dump = @import("dump.zig");
 const config = @import("../config.zig");
 const model = @import("model.zig");
 const load_mod = @import("load.zig");
@@ -30,7 +31,7 @@ const dfly = @import("dfly.zig");
 const engram_hook = @import("engram_hook.zig");
 
 const gpa = std.heap.c_allocator;
-const max_rows = config.dfly_block;
+const max_rows = config.max_dfly_block;
 
 pub const Result = struct {
     round: abi.Round = .{},
@@ -111,7 +112,10 @@ pub fn slotOf(f: *const abi.Forward) u32 {
 /// One slot's forward of `ids` `[rows]` uint32 at `pos` (`host` the same ids on the host, which the Engram hashes; null
 /// without an Engram): the Engram's rows read ahead and its id history moved on, the final normed hidden `[rows, H]` f32.
 pub fn forwardSlot(ld: *load_mod.Loaded, g: *ops.Graph, cops: *const abi.CacheOps, cache: abi.Handle, ids: ops.Array, host: ?[]const u32, pos: u32, cap: ?*model.SelCap) !ops.Array {
-    const m = &ld.m;
+    return forwardModel(ld, &ld.m, g, cops, cache, ids, host, pos, cap);
+}
+
+fn forwardModel(ld: *load_mod.Loaded, m: *const model.Model, g: *ops.Graph, cops: *const abi.CacheOps, cache: abi.Handle, ids: ops.Array, host: ?[]const u32, pos: u32, cap: ?*model.SelCap) !ops.Array {
     const e = ld.engram orelse return model.slot(m, g, cops, cache, ids, pos, null, cap);
     var hb: [2]u32 = undefined;
     const hist = try engram_hook.history(cops, cache, pos, &hb);
@@ -168,16 +172,35 @@ pub fn meterLine(d: *dfly.Dfly, slot: u32, buf: []u8) []const u8 {
     // `Dfly.typical`: the delta, and the kept drafts that were not their row's argmax (the tokens that differ from
     // the exact accept's choice at their own prefix)
     const tail = if (d.cfg.typical > 0) std.fmt.bufPrint(buf[head.len..], " typical={d:.3} lossy_accepts={d}", .{ d.cfg.typical, t.lossy }) catch "" else "";
+    const confidence = if (t.confidence_count > 0) std.fmt.bufPrint(buf[head.len + tail.len ..], " mean_confidence={d:.3}", .{
+        t.confidence_sum / @as(f64, @floatFromInt(t.confidence_count)),
+    }) catch "" else "";
+    if (t.propose_ns != 0) kit.log.info("hy4f-cost rounds={d} proposal_us={d:.2} verify_us={d:.2}\n", .{ t.rounds, @as(f64, @floatFromInt(t.propose_ns)) / (r * 1000), @as(f64, @floatFromInt(t.verify_ns)) / (r * 1000) });
+    if (d.cfg.adaptive and t.propose_ns != 0) kit.log.info("hy4f-adaptive checked 0/1/2/3={d}/{d}/{d}/{d}\n", .{ t.policy.widths[0], t.policy.widths[1], t.policy.widths[2], t.policy.widths[3] });
+    if (d.cfg.adaptive and t.propose_ns != 0) kit.log.info("hy4f-adaptive checked 4/5/6/7={d}/{d}/{d}/{d}\n", .{ t.policy.widths[4], t.policy.widths[5], t.policy.widths[6], t.policy.widths[7] });
+    t.policy = .{};
+    t.propose_ns = 0;
+    t.verify_ns = 0;
     t.rounds = 0;
     t.lossy = 0;
     t.drafted = 0;
     t.accepted = 0;
-    return buf[0 .. head.len + tail.len];
+    t.confidence_sum = 0;
+    t.confidence_count = 0;
+    return buf[0 .. head.len + tail.len + confidence.len];
+}
+
+fn ns() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
 /// One verify: its rows and what its settle reads (graph arrays in `round`; in `Pending`, references the load holds
 /// between `verify` and `finish`).
 pub const Verified = struct {
+    start_ns: u64 = 0,
+    middle_ns: u64 = 0,
     cops: *const abi.CacheOps,
     cache: abi.Handle,
     p0: u32,
@@ -194,6 +217,8 @@ pub const Verified = struct {
     hidden: ops.Array = .{ .ctx = null },
     sel: [config.max_dfly_layers]ops.Array = @splat(.{ .ctx = null }),
     n_sel: usize = 0,
+    confidence_sum: f64 = 0,
+    confidence_count: u32 = 0,
 };
 
 /// A sampled round's open verify (`verify` until `finish`; the ABI's `finish` names no slot, and a `verify` while one
@@ -219,7 +244,7 @@ pub const Pending = struct {
 /// planted ones in a proof), none while the source row is not at `p0` (then the round is a plain decode step that sets
 /// it) nor on a host that does not settle, none from a stop id on; then one forward over `t1` and them in `g` (the
 /// selections into `sel_out`). Returns the verify and its logits `[rows, vocab]` (the head's dtype).
-fn verifyRows(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, g: *ops.Graph, sel_out: *[config.max_dfly_layers]ops.Array) !struct { v: Verified, logits: ops.Array } {
+fn verifyRows(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, greedy: bool, g: *ops.Graph, sel_out: *[config.max_dfly_layers]ops.Array) !struct { v: Verified, logits: ops.Array } {
     const m = &ld.m;
     const d = ld.dfly orelse return error.Hy4fNoDrafter;
     // A host without the native round's cache hands a native round none: this model's KV is the engine's.
@@ -239,15 +264,26 @@ fn verifyRows(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, g: *ops
         if (!told_unsettled.swap(true, .monotonic)) kit.log.warn("hy4f: this mlx-serve does not settle the caches after a draft round (Forward.settles_round): the drafter stays off\n", .{});
     }
     var v: Verified = .{ .cops = cops, .cache = cache, .p0 = p0, .slot = slot };
+    v.start_ns = ns();
     v.ids[0] = t1;
     if (plant.drafts) |pd| {
         @memcpy(v.ids[1 .. 1 + k], pd[0..k]);
     } else if (k > 0) {
+        const adaptive = greedy and d.cfg.adaptive;
+        if (adaptive) k = tail.policy.proposalCap(k);
         const dr = try dfly.draft(d, m, g, cops, cache, tail, t1, p0, k);
-        try ops.eval(dr.tokens);
+        if (dr.confidence) |a| {
+            try ops.evalMany(&.{ dr.tokens, a });
+            const values = mlx.mlx_array_data_float32(a) orelse return error.NoData;
+            for (values[0..k]) |p| if (!std.math.isFinite(p)) return error.Hy4fDflyNonFiniteConfidence;
+            if (adaptive) k = tail.policy.choose(values[0..k]);
+            for (values[0..k]) |p| v.confidence_sum += p;
+            v.confidence_count = k;
+        } else try ops.eval(dr.tokens);
         const toks = mlx.mlx_array_data_uint32(dr.tokens) orelse return error.NoData;
         @memcpy(v.ids[1 .. 1 + k], toks[0..k]);
     }
+    v.middle_ns = ns();
     k = draftsBeforeStop(v.ids[1 .. 1 + k], stopIds(f));
     v.k = k;
     v.rows = k + 1;
@@ -259,10 +295,18 @@ fn verifyRows(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, g: *ops
     }
     var cap = capture(d, g, 0, sel_out);
     const id_arr = try g.fromSlice(u32, v.ids[0..v.rows], &.{@intCast(v.rows)});
-    v.hidden = try forwardSlot(ld, g, cops, cache, id_arr, v.ids[0..v.rows], p0, &cap);
+    // Keep prefill, the one-token target, and the proposal network unchanged.
+    var verifier = ld.m;
+    verifier.rowwise_verify = greedy and d.cfg.adaptive and m.cfg.bf16_kvb;
+    v.hidden = try forwardModel(ld, &verifier, g, cops, cache, id_arr, v.ids[0..v.rows], p0, &cap);
     v.n_sel = cap.out.len;
     @memcpy(v.sel[0..v.n_sel], cap.out);
-    return .{ .v = v, .logits = try model.head(m, g, v.hidden) };
+    const logits = try model.head(m, g, v.hidden);
+    if (dump.dir(p0)) |dir| {
+        try dump.write(dir, p0, "verify_ids", id_arr, m.s);
+        try dump.write(dir, p0, "verify_logits", logits, m.s);
+    }
+    return .{ .v = v, .logits = logits };
 }
 
 /// The settle both forms share, after a verify `v` that kept `t1` and its first `a` drafts (the host settles the KV to
@@ -278,6 +322,8 @@ fn settle(ld: *load_mod.Loaded, g: *ops.Graph, v: *const Verified, a: u32, lossy
     t.drafted += v.k;
     t.accepted += a;
     t.lossy += lossy;
+    t.confidence_sum += v.confidence_sum;
+    t.confidence_count += v.confidence_count;
 }
 
 /// One greedy round (`NativeDrafter.step`): the verify (`verifyRows`), the accept against each row's argmax under the
@@ -288,7 +334,7 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
     var g = ops.Graph.init(gpa, m.s);
     defer g.deinit();
     var sel_out: [config.max_dfly_layers]ops.Array = undefined;
-    const vr = try verifyRows(ld, f, plant, &g, &sel_out);
+    const vr = try verifyRows(ld, f, plant, true, &g, &sel_out);
     const v = &vr.v;
     var logits = vr.logits;
     if (f.suppress_mask.ctx) |mp| {
@@ -314,6 +360,10 @@ pub fn round(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, res: *Re
     if (plant.accept_wrong and a < k) a += 1;
     // the rewind (the host settles the KV to p0 + 1 + a)
     try settle(ld, &g, v, a, lossy);
+    const metrics = d.tailFor(v.slot);
+    if (d.cfg.adaptive and plant.drafts == null) metrics.policy.observe(v.k, a);
+    metrics.propose_ns += v.middle_ns - v.start_ns;
+    metrics.verify_ns += ns() - v.middle_ns;
     res.round = .{ .n = 1 + a, .accepted = a, .next_token = arg[a], .rows = v.rows, .position = v.p0 + 1 + a };
     @memcpy(res.round.tokens[0 .. 1 + a], v.ids[0 .. 1 + a]);
     @memcpy(res.drafts[0..k], v.ids[1..v.rows]);
@@ -331,7 +381,7 @@ pub fn verify(ld: *load_mod.Loaded, f: *const abi.Forward, plant: Plant, out: *a
     var g = ops.Graph.init(gpa, m.s);
     defer g.deinit();
     var sel_out: [config.max_dfly_layers]ops.Array = undefined;
-    const vr = try verifyRows(ld, f, plant, &g, &sel_out);
+    const vr = try verifyRows(ld, f, plant, false, &g, &sel_out);
     const v = vr.v;
     var logits = if (ops.dtype(vr.logits) == .float32) vr.logits else try g.astype(vr.logits, .float32);
     if (plant.shift_logits and v.rows > 1) {

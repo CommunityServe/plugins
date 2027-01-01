@@ -8,7 +8,7 @@
 //! shapes), a sliding layer its window (512 slots, the rows computed in the kernel), an indexed layer below the
 //! threshold every row up to its own (the causal prefix, the threshold's 2048 slots).
 //! copied_from: CommunityServe/plugins plugins/glm53f/src/dsa_nax.zig
-//! `sparse`; edits: f32 only (no fp16 inputs), q and keys as 576-wide rows (no slicing of the cache or the query),
+//! `sparse`; edits: f32 queries, dense cache inputs, q and keys as 576-wide rows (no slicing of the cache or the query),
 //! the mode and slot count as template constants, the window's and the prefix's rows computed in the kernel, the
 //! TF32 gate, its own kernel name.
 
@@ -92,9 +92,13 @@ pub fn fits(heads: c_int, latent: c_int, width: c_int) bool {
     return @rem(heads, 32) == 0 and latent == lat and width == row;
 }
 
+pub fn cacheType(dt: ops.Dtype) bool {
+    return dt == .float32 or dt == .bfloat16 or dt == .float16;
+}
+
 /// The latent output `[1, H, L, 512]` f32 of queries at the LAST `L` rows of the `K` viewed: `q` `[1, H, L, 576]`
-/// (the absorbed nope part, then the roped part), `keys` `[1, 1, K, 576]` (the latent, then the roped key), both
-/// f32; `idx` int32 `[L, slots]` for `.index` (-1, a row past `K` or past the query: unused), null otherwise; `slots`
+/// (the absorbed nope part, then the roped part), `keys` `[1, 1, K, 576]` (the latent, then the roped key).
+/// The query is f32 and the cache is f32, bf16 or f16; `idx` int32 `[L, slots]` for `.index` (-1, a row past `K` or past the query: unused), null otherwise; `slots`
 /// the slots of a query (the window for `.window`, at least `K` for `.causal`); `sinks` f32 `[H]`; scores over
 /// `scale`. Null off the GPU or outside the shape.
 pub fn attend(g: *Graph, q: Array, keys: Array, mode: Mode, idx: ?Array, slots: c_int, sinks: Array, scale: f32) !?Array {
@@ -113,7 +117,7 @@ pub fn attendOcc(g: *Graph, q: Array, keys: Array, mode: Mode, idx: ?Array, slot
     const qs = ops.shape(q);
     const ks = ops.shape(keys);
     if (qs.len != 4 or ks.len != 4 or qs[0] != 1 or ks[0] != 1 or ks[1] != 1 or qs[3] != row or ks[3] != row) return null;
-    if (ops.dtype(q) != .float32 or ops.dtype(keys) != .float32 or ops.dtype(sinks) != .float32) return null;
+    if (ops.dtype(q) != .float32 or !cacheType(ops.dtype(keys)) or ops.dtype(sinks) != .float32) return null;
     const h = qs[1];
     const l = qs[2];
     const k = ks[2];
@@ -161,6 +165,7 @@ pub fn attendOcc(g: *Graph, q: Array, keys: Array, mode: Mode, idx: ?Array, slot
     // one threadgroup per (query, 32 heads): 8 simdgroups, two head groups of 16 x four key (QK) or dim (PV) quarters
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, l * 256, @divExact(h, 32), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "KV_T", ops.dtype(keys)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MODE", @intFromEnum(mode)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", slots));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "UNROLL", occ.unroll));
