@@ -39,7 +39,7 @@ pub fn serves(f: *const abi.Forward) bool {
 pub fn forward(m: *trunk.Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
     var why: abi.Verdict = .ok;
     run(m, ops, f, out, &why) catch |e| {
-        host.clear(out, f.capture_layers.len);
+        kit.bases.run.clearForwardOut(out, f.capture_layers.len);
         return if (why.isOk()) abi.Verdict.named(.failed, @errorName(e)) else why;
     };
     return .ok;
@@ -122,7 +122,7 @@ const Pass = struct {
             why.* = v;
             return error.PromptSpanRefused;
         }
-        errdefer host.clear(&so, p.f.capture_layers.len);
+        errdefer kit.bases.run.clearForwardOut(&so, p.f.capture_layers.len);
         try p.take(&so);
         const sl: kh.slots.Slots = .{ .ops = p.ops, .caches = p.f.caches.slice(), .positions = &at };
         try p.file(@as(u64, pos) + rows, SlotState{ .sl = sl });
@@ -163,7 +163,7 @@ const Pass = struct {
             sub.want_hidden = false;
             var so: abi.ForwardOut = .{};
             try host.finish(m, &sub, ref(hs[1]), &so);
-            errdefer host.clear(&so, 0);
+            errdefer kit.bases.run.clearForwardOut(&so, 0);
             try p.take(&so);
         }
         const vec = mlx.mlx_vector_array_new();
