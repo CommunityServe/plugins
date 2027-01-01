@@ -41,19 +41,12 @@ it at a close call between two tokens.
 
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
 - Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
-- The same server and the same build of this plugin on every Mac (the Macs compare the plugin's version at load), and an mlx-serve with the features below.
-
-| In the server or its kit | Without it |
-|---|---|
-| `Caps.tensor_batched`, `Caps.tensor_media` | Required |
-| `kit.bases.tp`, `mlx_kernel_cache`, `quant.fp4`, `vision.splice` ([#2095](https://github.com/ddalcu/mlx-serve/pull/2095)) | Required |
-| A plugin's own drafter on every rank ([#2111](https://github.com/ddalcu/mlx-serve/pull/2111)) | One token a step, no drafts |
-| `DistHooks.rank_bytes` ([#2109](https://github.com/ddalcu/mlx-serve/pull/2109)) | The server estimates a rank's memory from the size of the pack |
+- mlx-serve 27.1.1 and the same build of this plugin on every Mac. The Macs compare the plugin's version at load.
 
 ## Speed
 
-Flash on two M5 Ultra with 256 GB each (80 GPU cores), macOS 27.2.1, with `NEMOCHONK_TP_FAST=1`, on fork releases that have all of the above.
-Those also overlapped steps without drafts (`MLX_SERVE_TP_STEP_OVERLAP=1`), which newer servers do not:
+Flash on two M5 Ultra with 256 GB each (80 GPU cores), macOS 27.2.1, with `NEMOCHONK_TP_FAST=1`, on two of our fork's releases.
+Those also overlapped steps without drafts (`MLX_SERVE_TP_STEP_OVERLAP=1`), which mlx-serve 27.1.1 does not:
 
 | | Tokens a second |
 |---|---:|
@@ -62,7 +55,7 @@ Those also overlapped steps without drafts (`MLX_SERVE_TP_STEP_OVERLAP=1`), whic
 | Decode, 16 requests at once, 8 of them sampled, short lists, all together with their prompts (0.2.0, [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), two waves) | 373 and 379 |
 | Prefill, 99,804 tokens, 7 of them cached: the first token after 33.0 s (0.2.0, `mac-20261226`, one run) | 3,028 |
 
-Not measured: this version, Nano, the plugin without `NEMOCHONK_TP_FAST`, mlx-serve main, other chips.
+Not measured: this version, Nano, the plugin without `NEMOCHONK_TP_FAST`, mlx-serve 27.1.1, other chips.
 
 ## Start
 
@@ -87,18 +80,11 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 
 ## Install and test
 
-This repository's shared kit (26.12.6) is older than the ABI this plugin needs, so `scripts/setup.sh` alone is not enough yet. Build the
-server and its kit from one commit, and use a fresh checkout of this repository for the plugin. Load the plugin only into that server:
-under the same interface version another one can number the plugin's abilities in another order and misread them without an error.
-mlx-serve main and the fork's releases up to `mac-20261227` also call `rank_bytes` with its arguments in different orders. Neither server
-notices: a library built for the other one can fail or crash it when the model loads.
+`scripts/setup.sh` stages the kit of mlx-serve 27.1.1. Load the library only into that release: under the same interface version another server can
+number the plugin's abilities in another order and misread them without an error. For another server build its kit with `zig build kit` at its
+commit, name that folder in `MLX_SERVE_KIT`, and use a fresh checkout of this repository.
 
 ```sh
-# In an mlx-serve checkout with MLX staged, at the commit of the server that will load the plugin:
-zig build kit -Doptimize=ReleaseFast
-export MLX_SERVE_KIT="$(echo "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*)"
-
-# In a fresh checkout of this repository:
 scripts/build.sh nemochonk_tp
 scripts/check.sh nemochonk_tp
 scripts/install.sh nemochonk_tp
@@ -108,5 +94,5 @@ scripts/install.sh nemochonk_tp
 against a float64 reference. The kernel tests need a Mac's GPU and skip elsewhere. The reference comparisons with the
 PyTorch model skip without their fixture files.
 
-Install on every Mac, set `"enabled": true` in `~/.mlx-serve/plugins.json`, and put
+Install on every Mac, set `"enabled": true` in `~/.mlx-serve/plugins.json` (one switch for all outside plugins), and put
 `mlx-serve-nemochonk_tp.json` into the pack folder there.

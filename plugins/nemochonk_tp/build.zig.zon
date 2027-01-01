@@ -1,6 +1,6 @@
 .{
     .name = .nemochonk_tp,
-    .version = "0.2.4",
+    .version = "0.2.11",
     .fingerprint = 0x95fa878e035f653b,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .mlx_serve_kit = .{ .path = "../../.kit/kit" } },
