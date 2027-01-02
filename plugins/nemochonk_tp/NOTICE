@@ -1,0 +1,49 @@
+The files under src/ marked copied_from, and src/kernels/, come from mlx-serve (https://github.com/ddalcu/mlx-serve)
+and from the maintainer's own work on it. The commit 18091d328 those files name is of that work and is not public; what it
+took from mlx-serve was main at 8fff1f70. All of it is under mlx-serve's license:
+
+MIT License
+
+Copyright (c) 2026 David Dalcu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+The MIT terms above cover mlx-serve's own code. The parts below are under their own licenses. LICENSE-APACHE-2.0 holds the
+text of the Apache License, Version 2.0.
+
+oMLX, by jundot
+Copyright oMLX contributors
+Licensed under the Apache License, Version 2.0, and changed since it was taken over.
+
+  * The sorted experts' matrix product on the tensor units (`src/sdk/gather_qmm_nax.zig`,
+    `src/kernels/gather_qmm_nax_mapped.metal`, `src/kernels/gather_qmm_nax_mapped_header.metal`), from
+    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92.
+  * The sparse attention on the tensor units and its indexer's scores (`src/sdk/dsa_nax.zig`,
+    `src/kernels/dsa_sparse_nax.metal`, `src/kernels/dsa_sparse_nax_header.metal`, `src/kernels/dsa_indexer_nax.metal`), from
+    `omlx/patches/glm_moe_dsa/sparse_mla_nax.py` and `omlx/patches/glm_moe_dsa/indexer_nax.py`.
+
+MLX, by Apple
+Copyright (c) 2023-2025 Apple Inc., MIT License (the terms above)
+
+  * The tile loops and dequantization inside those kernels follow MLX's `steel/gemm/nax.h` and `quantized_nax.h`.
+  * The products on the matrix units (`src/sdk/gate_gemm.zig`, `src/kernels/gate_gemm_loop.metal`,
+    `src/kernels/gate_gemm_nt.metal`) are MLX's `steel/gemm/gemm_nax.h` and `steel_gemm_fused_nax.h` with small changes, by
+    way of turboexl3's copy (https://github.com/davidtai/turboexl3).
