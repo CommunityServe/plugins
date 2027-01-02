@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const experts = @import("experts.zig");
 const l = @import("launch.zig");
 const mlx = kit.mlx;
 const spec = kit.testing.kernel_contract.spec;
@@ -171,67 +170,4 @@ pub fn distance(got: []const u16, want: []const f64) f64 {
         s += w * w;
     }
     return @sqrt(d / s);
-}
-
-/// The BF16 numbers nearest to an 8-bit matrix's, rounded once behind the sum.
-pub fn unpacked(g: *l.Graph, p: l.Packed) !Array {
-    const w = try g.call(mlx.mlx_dequantize, .{
-        p.w,                           try g.astype(p.scales, .float32), try g.astype(p.biases, .float32),
-        mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8),     "affine",
-        mlx.mlx_array{ .ctx = null },  mlx.mlx_optional_dtype.none(),
-    });
-    return g.astype(w, .bfloat16);
-}
-
-/// Normal numbers that MLX draws, for shapes too large for `Host`.
-pub fn normal(g: *l.Graph, shape: []const c_int, dt: kit.mlx_ops.Dtype, scale: f32) !Array {
-    const x = try g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, dt, @as(f32, 0), scale, mlx.mlx_array{ .ctx = null } });
-    try kit.mlx_ops.eval(x);
-    return x;
-}
-
-/// `[lead.., k]` weights of about 0.05 at `bits`, from random codes.
-pub fn matrix(g: *l.Graph, lead: []const c_int, k: c_int, bits: c_int) !l.Packed {
-    var sh: [4]c_int = undefined;
-    @memcpy(sh[0..lead.len], lead);
-    const shape = sh[0 .. lead.len + 1];
-    shape[lead.len] = @divExact(k * bits, 32);
-    const w = try g.call(mlx.mlx_random_bits, .{ shape.ptr, shape.len, @as(c_int, 4), mlx.mlx_array{ .ctx = null } });
-    try kit.mlx_ops.eval(w);
-    shape[lead.len] = @divExact(k, 64);
-    const step = 0.17 / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(bits)));
-    return .{ .w = w, .scales = try constant(g, shape, step), .biases = try constant(g, shape, -0.085) };
-}
-
-fn constant(g: *l.Graph, shape: []const c_int, v: f32) !Array {
-    const x = try g.contiguous(try g.astype(try g.full(shape, try g.fromSlice(f32, &.{v}, &.{}), .float32), .bfloat16));
-    try kit.mlx_ops.eval(x);
-    return x;
-}
-
-/// The release's experts on one rank of a pair.
-pub fn expertsOf(g: *l.Graph, bits: c_int) !experts.Weights {
-    const hidden = 3072;
-    const latent = 1536;
-    const inner = 768;
-    return .{
-        .latent = try matrix(g, &.{latent}, hidden, 8),
-        .shared = try matrix(g, &.{2 * inner}, hidden, 8),
-        .close = try matrix(g, &.{hidden}, latent + inner, 8),
-        .gate_up = try matrix(g, &.{ 512, 2, inner }, latent, bits),
-        .down = try matrix(g, &.{ 512, latent }, inner, bits),
-        .bits = bits,
-        .limit = 10,
-    };
-}
-
-/// Each row's experts, for requests of `per` rows: a request's later rows take every fifth from its first. Returns how many experts all name.
-pub fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
-    var named: std.StaticBitSet(512) = .empty;
-    for (ids, 0..) |*row, r| for (row, 0..) |*id, j| {
-        id.* = if (r % per > 0 and random.float(f32) < 0.2) ids[r - r % per][j] else random.uintLessThan(u32, 512);
-        while (std.mem.indexOfScalar(u32, row[0..j], id.*) != null) id.* = random.uintLessThan(u32, 512);
-        named.set(id.*);
-    };
-    return named.count();
 }

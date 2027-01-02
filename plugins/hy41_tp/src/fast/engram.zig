@@ -15,7 +15,7 @@ const shape = kit.mlx_ops.shape;
 /// Tables a launch of `rows` or of `hashed` takes.
 pub const most_tables = 4;
 
-/// For tests: off, one row takes the launches that serve every other call. Same words.
+/// For tests: off, each call takes the launches that serve the ones nothing here fits. Same words.
 pub var at_once = true;
 
 /// `streams`: `hc.zig` does not serve what waits in them.

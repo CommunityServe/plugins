@@ -253,7 +253,7 @@ pub fn hashedAtOnce(g: *Graph, tables: []const Table, heads: [2]u32, id: A, past
 }
 
 /// This rank's bytes of every table for the tokens of `lookup`, `[tables, rows, own heads, width + 2]`.
-fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, histories: ?[]const A) !A {
+fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, histories: ?[]const A, hashes: []A) !A {
     const heads = ownHeads(c.tp, cfg.hashHeads());
     // Made once: a second slice of the cache would keep the layer's append from writing in place.
     const lone: ?A = if (held == null and shape(ids)[0] == 1 and shape(ids)[1] == 1) try history(g, cfg, c, 0, past) else null;
@@ -268,8 +268,9 @@ fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, id
     const all = try g.concat(lines, 0);
     const read = try g.a.alloc(A, tables.len);
     defer g.a.free(read);
-    for (tables, read) |*t, *x| {
+    for (tables, read, 0..) |*t, *x, i| {
         const every = try hashed(g, t, all);
+        if (hashes.len != 0) hashes[i] = every;
         x.* = try bytesOf(g, t, if (held) |h| try g.take(every, h, 0) else every, heads);
     }
     return g.concat(read, 0);
@@ -279,8 +280,8 @@ fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, id
 /// `past`: the ids of the two tokens before a single one, where the host knows them.
 /// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
 /// `histories` holds the previous ids for a sampled group in this forward's slot order.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A, histories: ?[]const A) !A {
-    const own = try bytes(g, cfg, c, tables, ids, held, past, histories);
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A, histories: ?[]const A, hashes: []A) !A {
+    const own = try bytes(g, cfg, c, tables, ids, held, past, histories, hashes);
     const found = if (open) |xs| found: {
         const both = try weights.exchanged(g, c.tp, own);
         // Not what the GPU makes of them: its queue would wait there for the other rank.
@@ -308,10 +309,13 @@ pub fn rowsAtOnce(g: *Graph, tables: []const Table, found: A) !?A {
     return fast.engram.rows(g, found, norms[0..tables.len], eps);
 }
 
-/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. A single row or a prompt can take one launch.
+/// The most rows of a round that take one launch: it won 0.26 to 0.45 ms a round of 2 to 32 rows, and nothing at 33 to 64 (1 January, log types-164634).
+pub const most_round = 32;
+
+/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. In one launch where that serves and pays.
 pub fn settledWith(g: *Graph, t: *const Table, x: streams.Streams, row: A, made: *const [most_early]A, silent: A, hc_eps: fast.hc.Eps, prompt: bool) !A {
     var ready = made.*;
-    if (fast.engram.at_once and (shape(row)[0] == 1 or prompt) and t.products() == most_early) {
+    if (fast.engram.at_once and (prompt or shape(row)[0] <= most_round) and t.products() == most_early) {
         for (&ready, 0..) |*p, i| if (p.ctx == null) {
             p.* = try t.matrix(i).times(g, row);
         };

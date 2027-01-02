@@ -265,6 +265,14 @@ test "hy41_tp gpu one row, inside: the launches that wait for a sum themselves g
     };
 }
 
+test "hy41_tp gpu one row, inside: soak of the launches that wait, off unless HY41TP_SOAK_S names its seconds, an hour at most" {
+    const time = try ring_test.soakSeconds() orelse return;
+    var r: Rig = undefined;
+    try r.open(.mixed);
+    defer r.close();
+    try ring_test.soak(&r, time, Rig.hops, Rig.tell);
+}
+
 const wait = blk: {
     const from = std.mem.indexOf(u8, waits.prologue, "if (thread_index_in_threadgroup == 0) mlxserve_wait").?;
     const to = std.mem.indexOf(u8, waits.prologue, "threadgroup bfloat4 landed4").?;

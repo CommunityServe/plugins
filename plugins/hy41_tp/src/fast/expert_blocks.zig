@@ -282,7 +282,7 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
 pub var streamed_calls: usize = 0;
 
 /// The release's 512-expert banks can stream the widest chunk plus a tail strictly shorter
-/// than TAIL_MERGE_MAX. Other banks keep the measured range.
+/// than TAIL_MERGE_MAX. Keep the original timing range for other banks.
 fn streamsAt(m: c_int, e: c_int, k: c_int, n: c_int) bool {
     const experts = @import("experts.zig");
     const rows = @divTrunc(m, e);
@@ -318,31 +318,33 @@ test "hy41_tp prompt tiles: one weight tile a group from 28 slots an expert thro
 test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of the sorted blocks" {
     const t = std.testing;
     const tk = @import("testkit.zig");
+    const timing = @import("timing.zig");
     const route = kit.blocks.moe.verify_kernels;
     const experts = @import("experts.zig");
+    const topk = experts.topk;
     try tk.needNax();
     var g = Graph.init(t.allocator, mlx.gpuStream());
     defer g.deinit();
     const rows = 4200;
-    const slots = rows * experts.topk;
+    const slots = rows * topk;
     var prng = std.Random.DefaultPrng.init(42);
-    const picks = try g.a.alloc([experts.topk]u32, rows);
+    const picks = try g.a.alloc([topk]u32, rows);
     defer g.a.free(picks);
-    _ = tk.picks(prng.random(), picks, rows);
+    _ = timing.picks(prng.random(), picks, rows);
     const ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(picks.ptr))[0..slots], &.{slots});
     const was_wide = experts.wideScan(true);
     defer _ = experts.wideScan(was_wide);
-    var by = (try route.moePrefillRoutePack(g.s, ids, experts.topk, 512)) orelse return error.Declined;
+    var by = (try route.moePrefillRoutePack(g.s, ids, topk, 512)) orelse return error.Declined;
     defer by.deinit();
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
-    var x = try tk.normal(&g, &.{ rows, 1, 1536 }, .bfloat16, 0.4);
+    var x = try timing.normal(&g, &.{ rows, 1, 1536 }, .bfloat16, 0.4);
     for ([_]bool{ true, false }) |paired| {
         const k: c_int = if (paired) 1536 else 768;
         const n: c_int = if (paired) 768 else 1536;
         const limit: c_int = if (paired) 10 else 0;
         const row = if (paired) by.lhs else null;
         // Both readers see the same random blocks. Call the old sorted kernel directly.
-        const w = try tk.matrix(&g, &.{ 512, 1536 }, k, 4);
+        const w = try timing.matrix(&g, &.{ 512, 1536 }, k, 4);
         const want = try launch(&g, x, w, by.sorted, row, table, limit, .{
             .plan = mm.plan(slots, 512, k, n, paired),
             .paired = paired,

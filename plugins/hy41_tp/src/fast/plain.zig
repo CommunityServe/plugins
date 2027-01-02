@@ -117,4 +117,109 @@ test "hy41_tp gpu BF16 logits: all vector widths, tiles, odd tails and a changed
         for (0..@intCast(r)) |i| try t.expect(got[i * n] != want[i * n]);
     }
 }
+
+const trial = @import("../trial.zig");
 const forms = @import("../forms.zig");
+
+fn expanded(g: *l.Graph, data: tk.Matrix) !Matrix {
+    const p = try data.arrays(g, &.{@intCast(data.n)});
+    var m: Matrix = .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 8 };
+    try m.expandHead(g);
+    return m;
+}
+
+test "hy41_tp BF16 head: every affine word rounds once and a changed code is visible" {
+    var h = tk.Host.init(9041);
+    defer h.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const data = try h.matrix(96, 512, 8, 0.02);
+    const m = try expanded(&g, data);
+    try t.expect(l.is(m.head_bf16.?, .bfloat16, &.{ 96, 512 }));
+    const got = try tk.words(&g, m.head_bf16.?);
+    // A basis input makes each F32 logit of the shipped code product one weight.
+    const basis = try h.alloc(f32, data.k * data.k);
+    @memset(basis, 0);
+    for (0..data.k) |j| basis[j * data.k + j] = 1;
+    const eye = try tk.bf16Array(&g, basis, &.{ 512, 512 });
+    const direct = try floats(&g, try @import("head.zig").times(&g, m.codes(), eye, 8));
+    var differs: usize = 0;
+    for (got, data.codes, 0..) |u, code, i| {
+        const mul = data.scales[i / 64] * @as(f32, @floatFromInt(code));
+        const bias = data.biases[i / 64];
+        const want = tk.bf16(mul + bias);
+        try t.expectEqual(want, tk.fromBf16(u));
+        try t.expectEqual(tk.bf16(direct[i % data.k * data.n + i / data.k]), tk.fromBf16(u));
+        differs += @intFromBool(want != tk.bf16(tk.bf16(mul) + bias));
+    }
+    try t.expect(differs > 0);
+    const fault = got.len - 65;
+    data.codes[fault] ^= 128;
+    data.pack();
+    const bad = try expanded(&g, data);
+    const other = try tk.words(&g, bad.head_bf16.?);
+    for (got, other, 0..) |a, b, i| try t.expectEqual(i == fault, a != b);
+}
+
+test "hy41_tp BF16 head: the codes and expanded rows give the same F32 products for exactly representable weights" {
+    const n = 96;
+    const k = 512;
+    var h = tk.Host.init(111);
+    defer h.deinit();
+    const data = try h.matrix(n, k, 8, 1);
+    @memset(data.scales, 0x1p-8);
+    @memset(data.biases, -0.5);
+    trial.load(true);
+    defer trial.load(false);
+    const before = forms.heads;
+    var served: usize = 0;
+    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 16, 33, 65, 116, 192, 384 }) |r| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const m = try expanded(&g, data);
+        const input = try h.alloc(f32, @as(usize, @intCast(r)) * k);
+        for (input) |*v| v.* = if (h.prng.random().boolean()) 1 else -1;
+        const x = try tk.bf16Array(&g, input, &.{ r, k });
+        const plain: Matrix = .{ .w = m.head_bf16.? };
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+        const want = try floats(&g, try m.logits(&g, x));
+        const off = forms.heads;
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 6 }, 0, 7));
+        try t.expectEqualSlices(f32, want, try floats(&g, try m.logits(&g, x)));
+        const use = r > 1 and l.ready(g.s);
+        served += @intFromBool(use);
+        try t.expectEqual(off.expanded + @as(u64, @intFromBool(use)), forms.heads.expanded);
+        try t.expectEqual(off.codes + @as(u64, @intFromBool(!use)), forms.heads.codes);
+        // This product really reads the expanded rows even on CPU, where plain.logits declines.
+        try t.expectEqualSlices(f32, want, try floats(&g, try plain.logits(&g, x)));
+        try t.expectEqualSlices(f32, want, try floats(&g, try m.logits(&g, try g.astype(x, .float32))));
+    }
+    try t.expect(forms.heads.codes > before.codes);
+    if (served > 0) {
+        try t.expectEqual(15, served);
+        try t.expectEqual(before.pack + 16, forms.heads.pack);
+    } else try t.expectEqual(before.mlx + 16, forms.heads.mlx);
+}
+
+test "hy41_tp gpu BF16 head: a missing launch fails even if the fallback gives the same logits" {
+    try tk.needNax();
+    var h = tk.Host.init(63);
+    defer h.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const m = try expanded(&g, try h.matrix(64, 512, 8, 0.01));
+    trial.load(true);
+    defer trial.load(false);
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
+    try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 0, 1 << 6 }, 0, 8));
+    const before = forms.heads;
+    for (0..4) |_| {
+        trial.round(&many);
+        for ([_]c_int{ 1, 2, 7, 33 }) |r| {
+            const x = try g.zeros(&.{ r, 512 }, .bfloat16);
+            try ops.eval(try m.logits(&g, x));
+        }
+    }
+    try t.expectEqual(before.codes + 10, forms.heads.codes);
+    try t.expectEqual(before.expanded + 6, forms.heads.expanded);
+}

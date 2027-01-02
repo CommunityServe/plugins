@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const fast = @import("fast/fast.zig");
 const forms = @import("forms.zig");
+const trial = @import("trial.zig");
 const bf16_head = @import("fast/plain.zig");
 const config = @import("../config.zig");
 
@@ -23,12 +24,30 @@ pub const Matrix = struct {
     bits: c_int = 0,
     /// Its numbers for wide rounds too, where `Reader.numbered` made them.
     wide: ?A = null,
+    /// Vocabulary only, ordinary [out, in] rows, distinct from `wide`'s tiled layout.
+    head_bf16: ?A = null,
 
-    /// Compiles the kernel of a head in BF16 during the load.
+    /// The reader has already cut the rows to this rank. Widen the affine operands before
+    /// dequantizing so scale * code + bias rounds to BF16 only once, after the addition.
+    pub fn expandHead(m: *Matrix, g: *Graph) !void {
+        if (m.bits != 8 or m.head_bf16 != null) return error.WeightLayout;
+        var tmp = g.scope();
+        defer tmp.deinit();
+        const floats = try tmp.call(mlx.mlx_dequantize, .{
+            m.w,                try tmp.astype(m.s, .float32), try tmp.astype(m.b, .float32),
+            some(config.group), some(8),                       "affine",
+            A{},                mlx.mlx_optional_dtype.none(),
+        });
+        const w = try tmp.astype(floats, .bfloat16);
+        try kit.mlx_ops.eval(w);
+        m.head_bf16 = try g.keep(w);
+    }
+
+    /// The comparison starts with codes, so warm the other path explicitly during loading.
     pub fn warmHead(m: Matrix, g: *Graph) !void {
-        if (m.bits != 0) return;
-        const x = try g.zeros(&.{ 2, shape(m.w)[1] }, .bfloat16);
-        if (try bf16_head.logits(g, x, m.w)) |y| try kit.mlx_ops.eval(y);
+        const w = m.head_bf16 orelse if (m.bits == 0) m.w else return;
+        const x = try g.zeros(&.{ 2, shape(w)[1] }, .bfloat16);
+        if (try bf16_head.logits(g, x, w)) |y| try kit.mlx_ops.eval(y);
     }
 
     /// `x @ W^T`, for `x` `[rows, in]`.
@@ -40,6 +59,14 @@ pub const Matrix = struct {
     /// `x @ W^T` in F32, for `x` `[rows, in]`: the head's logits.
     pub fn logits(m: Matrix, g: *Graph, x: A) !A {
         if (m.bits != 0) {
+            if (m.head_bf16) |w| {
+                if (trial.bf16Head() and shape(x).len == 2 and shape(x)[0] >= 2) {
+                    if (try bf16_head.logits(g, x, w)) |y| {
+                        forms.heads.expanded += 1;
+                        return y;
+                    }
+                }
+            }
             const y = try fast.head.times(g, m.codes(), x, m.bits);
             forms.heads.codes += 1;
             return y;

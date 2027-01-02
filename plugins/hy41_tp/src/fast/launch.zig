@@ -309,7 +309,7 @@ pub const mlx_outputs = 3072;
 /// From here on MLX takes every product of `mlx_outputs` or more.
 pub const mlx_wide = 28;
 
-/// A load turns it on: tests compile what they use.
+/// A load turns it on: tests and timings compile what they use.
 pub var warms = false;
 var warmed: std.AutoHashMapUnmanaged([2]c_int, void) = .empty;
 /// A kernel of the kit serves at least 2.6 times the rows it begins at, or to the last of 128, so none lies between two of these.

@@ -88,6 +88,7 @@ pub var count: Count = .{};
 /// Vocabulary products of every width, including drafts. Count only the implementation that accepted the call.
 pub const Heads = struct {
     codes: u64 = 0,
+    expanded: u64 = 0,
     pack: u64 = 0,
     mlx: u64 = 0,
 };
@@ -113,7 +114,7 @@ pub fn tell(slot: u32) void {
     };
     const old = S.previous;
     S.previous = heads;
-    if (!std.meta.eql(old, heads)) kit.log.debug("[heads] slot={d} codes={d} pack={d} mlx={d}\n", .{ slot, heads.codes - old.codes, heads.pack - old.pack, heads.mlx - old.mlx });
+    if (!std.meta.eql(old, heads)) kit.log.debug("[heads] slot={d} codes={d} bf16={d} pack={d} mlx={d}\n", .{ slot, heads.codes - old.codes, heads.expanded - old.expanded, heads.pack - old.pack, heads.mlx - old.mlx });
     const n = count.since(S.was);
     S.was = count;
     if (n.passes > 0) kit.log.debug("[rows] slot={d} passes {d} rows {d} layers {d} routed {d} many {d} handed {d} waited {d} twice {d} nears {d} drafts {d} chained {d}\n", .{ slot, n.passes, n.rows, n.layers, n.routed, n.many, n.handed, n.waited, n.twice, n.nears, n.drafts, n.chained });

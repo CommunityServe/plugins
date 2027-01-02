@@ -89,7 +89,7 @@
       "name": "hy41_tp",
       "title": "Hy4.1-flash - text on two Macs",
       "kind": "model",
-      "version": "0.4.1",
+      "version": "0.4.3",
       "summary": "The text model of Tencent's Hy4.1-flash (hy_v4_flash), split over two Macs by tensor (--dist tensor): four residual streams, gated latent attention with an index over all tokens or a window, routed experts in a latent space, and Engram's n-gram tables. With the release's own drafter, DFly2.1.",
       "models": [
         "tencent/Hy4.1-flash in this plugin's own weight layout (README), marked with mlx-serve-hy41_tp.json: affine matrices, or without loss 12-bit experts and BF16 matrices, and FP8 Engram rows, cut for one rank by tools/cut.py; the release's INT4 pack and EXL3 packs are not claimed"

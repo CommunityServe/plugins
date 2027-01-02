@@ -6,6 +6,7 @@ const key_rows = @import("keys.zig");
 const l = @import("launch.zig");
 const small_wide = @import("small_wide.zig");
 const tk = @import("testkit.zig");
+const trials = @import("trials.zig");
 const forms = @import("../forms.zig");
 
 const t = std.testing;
@@ -477,8 +478,36 @@ test "hy41_tp gpu attention: window layers at 1, 8, 16, 17, 128 and a prompt's 2
     }
 }
 
-test "hy41_tp attention: in fours every row of a drafter's blocks reads its own tokens" {
+fn checkShared(comptime together: c_int) !void {
+    try tk.needNax();
+    // The last threadgroup is not full, and the window crosses the end of the ring.
+    var full = try Inputs.window(32, 1, 201, 512);
+    defer full.deinit();
+    try checkBy(&full, &.{ 0, 3, 100, 200 }, trials.window(together));
+    // A prompt's first tokens: each row reads all up to its own.
+    var first = try Inputs.window(16, 1, 129, 1);
+    defer first.deinit();
+    for (first.rows, 0..) |*r, i| {
+        r.first = 0;
+        r.count = @intCast(1 + i);
+    }
+    try checkBy(&first, &.{ 0, 1, 2, 127, 128 }, trials.window(together));
+}
+
+test "hy41_tp attention: in fours every row reads its own tokens, a decode step's in tiles at fixed places of the text" {
     var out: [attn.decode_rows]attn.Four = undefined;
+    // Three users' rows across the end of a ring, and a text's first ones, which read all tokens so far.
+    var windows = try Inputs.window(16, 3, 7, 512);
+    defer windows.deinit();
+    for (windows.rows[14..], 0..) |*r, i| r.* = .{ .user = 2, .first = 0, .count = @intCast(1 + i), .cap = 520, .token = 0 };
+    for ([_]u32{ 64, 128 }) |tile| {
+        const fours = trials.windowFours(windows.rows, tile, &out);
+        for (fours) |f| {
+            const lead = windows.rows[@intCast(f.row)];
+            try t.expect(@rem(@as(i32, @intCast(lead.token)) - f.from[0], @as(i32, @intCast(tile))) == 0 and f.from[0] < tile);
+        }
+        try expectOwn(&windows, fours);
+    }
     var block = try Inputs.block(16, 3, 7, 200);
     defer block.deinit();
     var rows: [21]attn.Row = undefined;
@@ -504,6 +533,29 @@ fn expectOwn(x: *Inputs, fours: []const attn.Four) !void {
         next += 1;
     };
     try t.expectEqual(x.rows.len, next);
+}
+
+test "hy41_tp gpu near: a decode step's rows share loads of their window, 1 to 128 rows of up to 16 users" {
+    try tk.needNax();
+    inline for (.{ 64, 128 }) |tile| for ([_]struct { usize, usize, usize, []const usize }{
+        .{ 1, 1, 512, &.{0} }, .{ 1, 8, 512, &.{ 0, 3, 4, 7 } }, .{ 1, 3, 1, &.{ 0, 2 } }, .{ 3, 5, 65, &.{ 0, 4, 14 } }, .{ 16, 1, 512, &.{ 0, 15 } }, .{ 16, 8, 512, &.{ 0, 63, 127 } },
+    }) |s| {
+        var x = try Inputs.window(32, s[0], s[1], s[2]);
+        defer x.deinit();
+        try checkBy(&x, s[3], trials.near(tile));
+    };
+}
+
+test "hy41_tp gpu near: a row has the words of its own one-row call" {
+    inline for (.{ 64, 128 }) |tile| try sameWords(trials.near(tile));
+}
+
+test "hy41_tp gpu trials: one and two rows of a prompt to a load of their window" {
+    inline for (.{ 1, 2 }) |together| try checkShared(together);
+}
+
+test "hy41_tp gpu wide: four rows of a prompt to a load of their window" {
+    try checkShared(4);
 }
 
 test "hy41_tp gpu attention: indexed layers at 1, 8, 128 and a prompt's 200 rows, with rows that have fewer picks" {

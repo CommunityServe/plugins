@@ -178,11 +178,12 @@ test "hy41_tp read once: halves of a pass from 960 rows on are both past the rou
 
 test "hy41_tp gpu read once: combined sorted products keep every BF16 word of both closes" {
     const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
     const single = @import("fast/expert_blocks.zig");
     try tk.needNax();
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
     defer root.deinit();
-    const w = try tk.expertsOf(&root, 4);
+    const w = try timing.expertsOf(&root, 4);
     // The wider joins must read the blocks. A silent fallback would multiply by zeros.
     var blocked = w;
     blocked.blocks = .{ .gate_up = try bank.inBlocks(&root, w.gate_up), .down = try bank.inBlocks(&root, w.down) };
@@ -207,12 +208,12 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
         for (sizes, &front, &want) |n, *f, *ref| {
             const ids = try g.a.alloc([bank.topk]u32, @intCast(n));
             defer g.a.free(ids);
-            _ = tk.picks(prng.random(), ids, @intCast(n));
+            _ = timing.picks(prng.random(), ids, @intCast(n));
             const to: bank.Route = .{
                 .ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(ids.ptr))[0 .. ids.len * bank.topk], &.{ n, bank.topk }),
-                .weights = try tk.normal(&g, &.{ n, bank.topk }, .float32, 0.2),
+                .weights = try timing.normal(&g, &.{ n, bank.topk }, .float32, 0.2),
             };
-            const x = try tk.normal(&g, &.{ n, 3072 }, .bfloat16, 0.03);
+            const x = try timing.normal(&g, &.{ n, 3072 }, .bfloat16, 0.03);
             ref.* = (try bank.half(&g, &apart, x, to, false)) orelse return error.Declined;
             try ops.eval(ref.*);
             f.* = try Front.project(&g, &w, x, to);
@@ -255,6 +256,7 @@ fn testBank12(g: *Graph, comptime rows: c_int, comptime k: c_int) !expert12.Bank
 
 test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of both closes" {
     const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
     const order = @import("rows.zig");
     try tk.needNax();
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
@@ -266,14 +268,14 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
     const k = 1536;
     const n = 768;
     const hidden = 3072;
-    const narrow = try tk.normal(&root, &.{ 512, hidden }, .bfloat16, 0.02);
+    const narrow = try timing.normal(&root, &.{ 512, hidden }, .bfloat16, 0.02);
     const m: ff.Experts = .{
         .router = try root.astype(narrow, .float32),
         .narrow = narrow,
-        .bias = try tk.normal(&root, &.{512}, .float32, 0.05),
-        .latent = .{ .w = try tk.normal(&root, &.{ k, hidden }, .bfloat16, 0.02) },
-        .shared = .{ .w = try tk.normal(&root, &.{ 2 * n, hidden }, .bfloat16, 0.02) },
-        .close = .{ .w = try tk.normal(&root, &.{ hidden, k + n }, .bfloat16, 0.02) },
+        .bias = try timing.normal(&root, &.{512}, .float32, 0.05),
+        .latent = .{ .w = try timing.normal(&root, &.{ k, hidden }, .bfloat16, 0.02) },
+        .shared = .{ .w = try timing.normal(&root, &.{ 2 * n, hidden }, .bfloat16, 0.02) },
+        .close = .{ .w = try timing.normal(&root, &.{ hidden, k + n }, .bfloat16, 0.02) },
         .gate_up = .{ .w = .{} },
         .down = .{ .w = .{} },
         .blocks = null,
@@ -290,7 +292,7 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
         var inputs: [2]A = undefined;
         var want: [2]A = undefined;
         for (sizes, &inputs, &want) |r, *x, *y| {
-            x.* = try tk.normal(&g, &.{ r, hidden }, .bfloat16, 1);
+            x.* = try timing.normal(&g, &.{ r, hidden }, .bfloat16, 1);
             var batch: order.Rows = undefined;
             batch.tokens = tokens[0..@intCast(r)];
             batch.users = 1;

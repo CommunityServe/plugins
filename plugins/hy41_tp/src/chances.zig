@@ -1,5 +1,5 @@
 //! How often a draft stays when the drafter says how sure it is of it, counted over all requests of this load. The drafter says 0.85 where 0.62
-//! stay (19,994 places counted). Every rank sees the same rounds, so all count alike.
+//! stay (`out/sure/sampled.jsonl`, 19,994 places). Every rank sees the same rounds, so all count alike.
 
 const std = @import("std");
 

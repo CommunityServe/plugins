@@ -70,13 +70,11 @@ pub const most_layers = 4;
 /// How many do. Tests compare with fewer. It joins link calls: both ranks must have the same.
 pub var layers: u32 = most_layers;
 
-/// A plain step's first layers, submitted before the host knew its token: what the layers behind read of them.
-///
-/// Their caches grow, and MLX copies a cache whole if an append meets a read in flight. The host cuts the rows these wrote off again, as it
-/// cuts refused drafts, and the step that takes this writes them once more when the reads are long over, with a hand-over in
-/// its middle. Behind its last layer the next step's appends would come while the GPU still has the launch that orders the writes, which holds the
-/// caches: MLX then copies them.
-pub const Begun = struct {
+/// The most requests whose plain round begins the next one (`Rounds.goesOnPlain`): one row each, so as many as the forms of few rows serve.
+pub const most_users = 8;
+
+/// One request's row of a step that was begun.
+pub const Seat = struct {
     slot: u32,
     /// Tokens before its row, and the row's token once the host knows it.
     at: u32,
@@ -84,6 +82,18 @@ pub const Begun = struct {
     /// The token before its row, and the two before it where the host knows both.
     before: u32,
     past: ?[2]u32,
+};
+
+/// A plain step's first layers, submitted before the host knew its token: what the layers behind read of them.
+///
+/// Their caches grow, and MLX copies a cache whole if an append meets a read in flight. The host cuts the rows these wrote off again, as it
+/// cuts refused drafts, and the step that takes this writes them once more when the reads are long over, with a hand-over in
+/// its middle. Behind its last layer the next step's appends would come while the GPU still has the launch that orders the writes, which holds the
+/// caches: MLX then copies them.
+pub const Begun = struct {
+    /// Of each request, in the order of its rows.
+    seats: [most_users]Seat = undefined,
+    users: usize = 0,
     /// Layers 0 to `layers` - 1 are here.
     layers: u32 = 1,
     /// The streams behind the last of them; `norm` is the weights'.
@@ -97,6 +107,22 @@ pub const Begun = struct {
     index: [most_layers]A = @splat(.{}),
     /// What each layer's cache takes of the row.
     row: [most_layers][2]A = @splat(@splat(.{})),
+
+    pub fn who(b: *const Begun) []const Seat {
+        return b.seats[0..b.users];
+    }
+
+    /// Whether the plain step of these lanes, each `slot`, `at` and its token first in `ids`, is the one that was begun.
+    pub fn fits(b: *const Begun, lanes: anytype) bool {
+        if (b.users != lanes.len) return false;
+        for (b.who(), lanes) |*s, *l| if (l.n != 0 or s.slot != l.slot or s.at != l.at or s.id != l.ids[0]) return false;
+        return true;
+    }
+
+    pub fn holds(b: *const Begun, slot: u32) bool {
+        for (b.who()) |*s| if (s.slot == slot) return true;
+        return false;
+    }
 
     pub fn deinit(b: *Begun, a: std.mem.Allocator) void {
         for ([_]A{ b.x.h, b.x.gates, b.x.y, b.found }) |x| free(x);

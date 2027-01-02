@@ -8,6 +8,7 @@ const few_forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const round_rows = @import("../rounds.zig").max_rows;
 const tk = @import("testkit.zig");
+const trials = @import("trials.zig");
 
 const t = std.testing;
 const topk = experts.topk;
@@ -442,6 +443,26 @@ test "hy41_tp gpu one row, experts: the second product has the words of the kit'
         experts.down_row_kernel = try host.faulty(&own, "constexpr int N = OUTER;", "constexpr int N = no_such_name;");
         try t.expect(std.meta.isError(experts.makeRow(&g, &w)));
     };
+}
+
+test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but for rounding" {
+    try tk.needNax();
+    const rows = 17;
+    for ([_]u4{ 4, 5, 6, 8 }) |bits| {
+        var b = try Block.init(bits);
+        defer b.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
+        const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
+        const plan = try experts.plan(&g, ids, rows, bank);
+        const own = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan));
+        const other = try tk.words(&g, try experts.passes(&g, &trials.unpacked, &w, x, ids, plan));
+        const want = try b.host.alloc(f64, own.len);
+        for (want, own) |*o, v| o.* = tk.fromBf16(v);
+        try t.expect(tk.distance(other, want) < 0.01);
+    }
 }
 
 test "hy41_tp gpu experts: 5, 6 and 8 bits" {

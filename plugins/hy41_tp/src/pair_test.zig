@@ -540,6 +540,7 @@ test "hy41_tp round order: users together say the same to the last bit with the 
     for ([_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ true, true, true } }) |arm| {
         errdefer std.debug.print("order {}, behind the picks {}, gate {}\n", .{ arm[0], arm[1], arm[2] });
         attention.round_order, attention.behind_picks, attention.gate_beside = arm;
+        // The load ends in the first forward and starts the counts at none, too.
         attention.ordered = 0;
         attention.filled = 0;
         attention.gated = 0;
@@ -721,6 +722,9 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
 
 test "hy41_tp BF16 head: both ranks read the pack's own words and logits, whole or cut" {
     const tk = @import("fast/testkit.zig");
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
     const k = 64;
     const n = 128;
     var want: [2 * n * k]f32 = undefined;
@@ -736,6 +740,7 @@ test "hy41_tp BF16 head: both ranks read the pack's own words and logits, whole 
             const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
             const head = m.base.weights.head;
             try testing.expectEqual(0, head.bits);
+            try testing.expect(head.head_bf16 == null);
             try testing.expectEqual(head.w.ctx, m.rounds.?.t.head.w.ctx);
             try testing.expectEqual(.bfloat16, ops.dtype(head.w));
             const own = want[rank * n * k ..][0 .. n * k];
@@ -749,6 +754,88 @@ test "hy41_tp BF16 head: both ranks read the pack's own words and logits, whole 
                 try testing.expectEqual(tk.bf16(own[i * k + k - 1]), scores[n + i]);
             }
         }
+    }
+}
+
+test "hy41_tp BF16 head: a pair bills and holds just its own expanded rows, shared with the drafter" {
+    const tk = @import("fast/testkit.zig");
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    const n = 128;
+    const k = 3072;
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, .{ 0, 1 });
+    defer p.close();
+    try p.agree();
+    for (&p.ranks, 0..) |*b, rank| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const head = m.base.weights.head;
+        const copy = head.head_bf16 orelse return error.MissingHead;
+        try testing.expectEqual(copy.ctx, m.rounds.?.t.head.head_bf16.?.ctx);
+        try testing.expectEqualSlices(c_int, &.{ n, k }, ops.shape(copy));
+        try testing.expectEqual(8, head.bits);
+        const codes = std.mem.sliceAsBytes(mlx.mlx_array_data_uint32(head.w).?[0 .. n * k / 4]);
+        const scales = try tk.words(&b.g, head.s);
+        const biases = try tk.words(&b.g, head.b);
+        const words = try tk.words(&b.g, copy);
+        for (words, codes, 0..) |word, code, i| {
+            const v = tk.fromBf16(scales[i / 64]) * @as(f32, @floatFromInt(code)) + tk.fromBf16(biases[i / 64]);
+            try testing.expectEqual(tk.bf16(v), tk.fromBf16(word));
+        }
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+        const h = try bill.held(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank));
+        try testing.expectEqual(2 * n * k, h.expanded);
+        try testing.expectEqual(h.head + h.expanded + h.latent, bill.copied.load(.monotonic));
+        const c = config.of(&b.t.parsed);
+        const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
+        try testing.expectEqual(try heldBytes(&m.weights), h.all + h.head + h.expanded + h.latent + made);
+    }
+}
+
+test "hy41_tp BF16 head: a peer without room vetoes the copy on either side of the link" {
+    const Peer = struct {
+        var rank: usize = undefined;
+        var saw_vote: bool = false;
+
+        fn gather(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const a: A = .{ .ctx = x.ctx };
+            ops.eval(a) catch |err| return .named(.failed, @errorName(err));
+            const local = mlx.mlx_array_data_int32(a).?[0];
+            const peer = plugin.loadWord(fast.experts.oneExperts(), .affine);
+            saw_vote = local != peer;
+            var pair: [2]i32 = @splat(peer);
+            pair[rank] = local;
+            out.ctx = mlx.mlx_array_new_data(&pair, &.{2}, 1, .int32).ctx;
+            return .ok;
+        }
+    };
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    for (0..2) |rank| {
+        Peer.rank = rank;
+        Peer.saw_vote = false;
+        var b: Bench = undefined;
+        try b.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Peer.gather }, null);
+        defer b.close();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(Peer.saw_vote);
+        try testing.expect(m.base.weights.head.head_bf16 == null and m.rounds.?.t.head.head_bf16 == null);
+        try testing.expect(m.rounds.?.t.upper != null);
     }
 }
 
@@ -1041,7 +1128,6 @@ test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and give
         for (&p.ranks) |*b| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = 1;
         p.job = &Answers.job;
         latent_sum.least = least;
-        latent_sum.ran = 0;
         try p.both();
         const want = Answers.said;
         const sums = p.sums;
@@ -1079,7 +1165,6 @@ test "hy41_tp latent sum: one rank without room, or one that cannot make its mat
         latent_sum.broken = null;
     }
     latent_sum.least = 9;
-    latent_sum.ran = 0;
     for ([_][2]u64{ .{ 5, 0 }, .{ 0, 5 }, .{ 5, 5 }, .{ 5, 5 } }, [_]?u32{ null, null, 0, 1 }) |room, broken| {
         latent_sum.broken = broken;
         var p: Pair = .{};
@@ -1091,6 +1176,32 @@ test "hy41_tp latent sum: one rank without room, or one that cannot make its mat
         try testing.expectEqual(2, bill.copied.load(.monotonic));
         try testing.expectEqual(0, latent_sum.ran);
         for (&p.ranks) |*b| try testing.expectEqual(0, @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes.len);
+    }
+}
+
+test "hy41_tp pass head: tracing whole and halved prompts keeps every logit and the link order" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    try p.agree();
+    p.job = &Answers.passHead;
+    const leader: *plugin.Model = @ptrCast(@alignCast(p.ranks[0].t.model));
+    const saved = trunk.halves;
+    defer trunk.halves = saved;
+    for ([_]bool{ false, true }) |cut| {
+        trunk.halves = if (cut) .{ .from = 128, .tile = 4 } else saved;
+        leader.trace_prompts = false;
+        try p.both();
+        const want = Answers.said;
+        const order = p.operations;
+        const count = p.gathers + p.sums;
+        try testing.expect(count <= order.len);
+        leader.trace_prompts = true;
+        try p.both();
+        try testing.expect(leader.base.weights.pass_head == null);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&Answers.said));
+        try testing.expectEqual(count, p.gathers + p.sums);
+        try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
     }
 }
 

@@ -201,7 +201,7 @@ const Run = struct {
         for (r.slots[0..r.users]) |slot| {
             const x = try own.records.getOrPutValue(own.a, slot, .{});
             x.value_ptr.* = .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } };
-            x.value_ptr.other.gain = x.value_ptr.gain;
+            for (&x.value_ptr.others.values) |*o| o.gain = x.value_ptr.gain;
         }
     }
 
@@ -1113,6 +1113,255 @@ test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the w
     try ringsSame(&.{4});
 }
 
+/// Plain rounds of groups that begin the next one (`Rounds.goesOnPlain`), and all that can come in place of it.
+const Led = struct {
+    var caches: [2]u64 = undefined;
+    var counted: [2]gap.Count = undefined;
+    var seen: [2]u64 = undefined;
+    const groups = [_][]const usize{ &.{ 0, 1 }, &.{ 0, 1, 2 }, &.{ 2, 0, 3, 1 }, everyone[0..8] };
+
+    /// Greedy: each word is checked by `play`.
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 9, 150);
+        defer r.end();
+        const own = &r.m.rounds.?;
+        for (groups) |who| {
+            const plain: Call = .{ .who = who, .cap = 0 };
+            for (0..9) |_| try testing.expect(try r.play(plain));
+            // One of them alone, then somebody else.
+            try testing.expect(try r.play(.{ .who = who[1..2], .cap = 0 }));
+            for (0..2) |_| try testing.expect(try r.play(plain));
+            try testing.expect(try r.play(.{ .who = &.{8}, .cap = 0 }));
+            for (0..2) |_| try testing.expect(try r.play(plain));
+            // The host's copies.
+            try testing.expect(try r.play(.{ .who = who, .cap = 0, .copied = 3 }));
+            try testing.expect(try r.play(plain));
+            // A prompt between two rounds.
+            r.leave(8);
+            try r.enter(8);
+            try r.prompt(8);
+            for (0..2) |_| try testing.expect(try r.play(plain));
+            // One stops, and the others go on without it; then it is back.
+            try testing.expect(try r.play(.{ .who = who, .cap = 0, .stop = r.texts[who[0]].ids[r.at[who[0]] + 1] }));
+            try testing.expect(try r.play(.{ .who = who[1..], .cap = 0 }));
+            try testing.expect(try r.play(plain));
+            // All rest from the drafter: as many rounds without drafts, and the one behind them reads some again.
+            for (who) |u| own.records.getPtr(r.slots[u]).?.rest = 5;
+            while (r.rest() > 0) try testing.expect(try r.play(.{ .who = who, .reads = 0 }));
+            try testing.expect(own.begun == null);
+            try testing.expect(try r.play(.{ .who = who }));
+            for (0..2) |_| try testing.expect(try r.play(plain));
+        }
+        // One leaves with a round begun, and the next request in its slot.
+        r.leave(0);
+        try testing.expect(own.begun == null);
+        try r.enter(0);
+        try r.prompt(0);
+        for (0..3) |_| try testing.expect(try r.play(.{ .who = groups[1], .cap = 0 }));
+        caches[r.m.base.tp.rank] = try Left.hash(&r);
+        counted[r.m.base.tp.rank] = own.counts.all;
+    }
+
+    /// Drawn: the coins hang on the seed and the place alone, so the words are those of a run that begins nothing early.
+    fn drawn(b: *Bench) !void {
+        const temps = [_]f32{ 0.7, 1, 0, 0.35, 0.5, 1 };
+        var r: Run = undefined;
+        try open(&r, b, temps.len, 1);
+        defer r.end();
+        const own = &r.m.rounds.?;
+        var h: std.hash.Wyhash = .init(0);
+        for ([_]usize{ 2, 4, 6 }) |n| for (0..14) |turn| {
+            // The last of them rest; before that nobody may draft.
+            const rests_now = turn >= 7;
+            if (turn == 7) for (r.slots[0..n]) |slot| {
+                (try own.records.getOrPutValue(own.a, slot, .{})).value_ptr.rest = 7;
+            };
+            var fs: [temps.len]abi.Forward = undefined;
+            var outs: [temps.len]abi.ForwardOut = @splat(.{});
+            var handles: [temps.len]abi.Handle = undefined;
+            var pos: [temps.len]u32 = undefined;
+            for (fs[0..n], 0..) |*f, u| {
+                handles[u] = r.caches[u].slot.handle();
+                pos[u] = @intCast(r.at[u]);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .settles_round = true,
+                    .cache_ops = Host.real,
+                    .slots = .of(r.slots[u..][0..1]),
+                    .caches = .of(handles[u..][0..1]),
+                    .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
+                    .positions = .of(pos[u..][0..1]),
+                    .accept_cap = if (rests_now) depth else 0,
+                    .draft_temperature = temps[u],
+                    .draft_seed = std.hash.Wyhash.hash(turn, std.mem.asBytes(&u)),
+                    .suppress_mask = .{ .ctx = r.mask.ctx },
+                };
+            }
+            try testing.expect(hooks.step_group.?(r.m, &fs, &outs, @intCast(n)).isOk());
+            for (outs[0..n], 0..) |*out, u| {
+                try testing.expectEqual(1, out.round.rows);
+                h.update(std.mem.asBytes(&out.round.next_token));
+                r.at[u] += 1;
+                r.texts[u].ids[r.at[u]] = out.round.next_token;
+                try r.caches[u].kv.truncate(r.at[u], b.g.s);
+            }
+        };
+        caches[r.m.base.tp.rank] = try Left.hash(&r);
+        counted[r.m.base.tp.rank] = own.counts.all;
+        seen[r.m.base.tp.rank] = h.final();
+    }
+
+    fn same(what: *const fn (*Bench) anyerror!void, pair: bool, plain: u64, led: u64) !void {
+        defer unsetLayers();
+        const ranks: usize = if (pair) 2 else 1;
+        var want: [2]u64 = undefined;
+        var words_of: [2]u64 = undefined;
+        for ([_]?u32{ null, 1, start.most_layers }) |layers| {
+            errdefer std.debug.print("{?d} layers, counted {any}\n", .{ layers, counted[0..ranks] });
+            setLayers(layers);
+            forms.agreed = true;
+            seen = @splat(0);
+            if (pair) {
+                var p: Pair = .{ .job = what };
+                try p.open(.{ .drafts = true }, null);
+                defer p.close();
+                forms.agreed = true;
+                try p.both();
+                try testing.expectEqualDeep(counted[0], counted[1]);
+                try testing.expectEqual(seen[0], seen[1]);
+            } else {
+                var b: Bench = undefined;
+                try b.open(.{ .drafts = true }, null, null);
+                defer b.close();
+                try what(&b);
+            }
+            if (layers == null) {
+                want = caches;
+                words_of = seen;
+                try testing.expectEqual([2]u64{ 0, 0 }, .{ counted[0].plain, counted[0].led });
+                continue;
+            }
+            try testing.expectEqual([2]u64{ plain, led }, .{ counted[0].plain, counted[0].led });
+            try testing.expectEqualSlices(u64, want[0..ranks], caches[0..ranks]);
+            try testing.expectEqualSlices(u64, words_of[0..ranks], seen[0..ranks]);
+        }
+    }
+};
+
+// A group begins 25 rounds in `job`, that of two 24 (one of them alone is no group), and takes 18: what came between let the others go. Then 3 and 2.
+test "hy41_tp led: plain rounds of 2 to 8 requests begun behind the one before say the same and leave the same caches on two ranks, whatever comes between" {
+    try Led.same(&Led.job, true, 102, 74);
+}
+
+test "hy41_tp led: so do those of one machine alone" {
+    try Led.same(&Led.job, false, 102, 74);
+}
+
+test "hy41_tp led: drawn rounds without drafts draw the same words behind layers begun early" {
+    try Led.same(&Led.drawn, true, 39, 39);
+}
+
+/// Plain rounds of 2, then of 4 requests over a link that runs when MLX evaluates it, beside a rank that hands in what this one does: what they say
+/// and leave with nothing begun, against 1 and 2 layers begun. On the GPU at the release's widths.
+fn ledLinked(gpu: bool, rank: u32) !void {
+    const Later = @import("pair_test.zig").Later;
+    defer unsetLayers();
+    const users = 4;
+    const turns = 12;
+    const link: kit.abi.plugin.DistOps = .{ .rank = rank, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange };
+    const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .drafts = true };
+    var said: [2][2 * turns][users]u32 = @splat(@splat(@splat(0)));
+    var want: u64 = undefined;
+    for ([_]?u32{ null, 1, 2 }) |layers| {
+        errdefer std.debug.print("rank {d}, {?d} layers\n", .{ rank, layers });
+        setLayers(layers);
+        var b: Bench = undefined;
+        if (gpu) try b.openOn(mlx.gpuStream(), pack, &link, null) else try b.open(pack, &link, null);
+        defer b.close();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        var first = try reference.newCache();
+        defer first.deinit();
+        _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
+        var mask: [words]bool = @splat(false);
+        mask[banned] = true;
+        var r: Run = .{ .b = &b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
+        var here: usize = 0;
+        defer for (0..here) |u| r.leave(u);
+        var ids: [512]u32 = undefined;
+        var word: [users]u32 = undefined;
+        for (&word, 0..) |*o, u| {
+            try r.enter(u);
+            here += 1;
+            if (gpu) r.caches[u].kv.reserve(2560 + 256);
+            for (&ids, 0..) |*id, k| id.* = @intCast((k * (37 + 2 * u) + 11) % 240);
+            for (0..if (gpu) 5 else 1) |_| o.* = try r.say(u, ids[0 .. (if (gpu) ids.len else 96) - 7 * u]);
+            r.at[u] = r.caches[u].kv.step;
+        }
+        const before = m.rounds.?.counts.all;
+        const now = &said[@intFromBool(layers != null)];
+        const declined = @import("declined.zig").seen(.engram_gate);
+        declined.* = .{};
+        const gate = &@import("fast/engram.zig").gate_kernel;
+        gate.handle = null;
+        for (now, 0..) |*by, i| {
+            const n: usize = if (i < turns) 2 else users;
+            // The host may go on with another token than the one picked.
+            if (i % turns == 7) word[1] = (word[1] + 1) % banned;
+            var at: [users]u32 = undefined;
+            var handles: [users]abi.Handle = undefined;
+            var fs: [users]abi.Forward = undefined;
+            var outs: [users]abi.ForwardOut = @splat(.{});
+            for (fs[0..n], 0..) |*f, u| {
+                at[u] = @intCast(r.at[u]);
+                handles[u] = r.caches[u].slot.handle();
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .tokens = .of(word[u..][0..1]),
+                    .slots = .of(r.slots[u..][0..1]),
+                    .positions = .of(at[u..][0..1]),
+                    .caches = .of(handles[u..][0..1]),
+                    .cache_ops = Host.real,
+                    .accept_cap = 0,
+                    .suppress_mask = .{ .ctx = r.mask.ctx },
+                    .settles_round = true,
+                };
+            }
+            try testing.expect(hooks.step_group.?(m, &fs, &outs, @intCast(n)).isOk());
+            for (outs[0..n], 0..) |*out, u| {
+                try testing.expectEqual(1, out.round.rows);
+                word[u] = out.round.next_token;
+                by[u] = word[u];
+                r.at[u] += 1;
+                try r.caches[u].kv.truncate(r.at[u], b.g.s);
+            }
+        }
+        const left = try Left.hash(&r);
+        // The Engram tables of a round ask for their one launch, which declines without a GPU.
+        if (gpu) try testing.expect(gate.handle != null) else try testing.expect(declined.why.count() > 0);
+        const after = m.rounds.?.counts.all;
+        // All begin one. The first of each size finds none for its requests, and the one with another token lets its own go.
+        try testing.expectEqual([2]u64{ if (layers == null) 0 else 2 * turns, if (layers == null) 0 else 2 * (turns - 2) }, .{ after.plain - before.plain, after.led - before.led });
+        if (layers == null) {
+            want = left;
+            continue;
+        }
+        try testing.expectEqualDeep(said[0], said[1]);
+        try testing.expectEqual(want, left);
+    }
+}
+
+test "hy41_tp led: over a link that runs late groups say the same and leave the same caches with 1 and 2 layers begun, on either rank" {
+    for (0..2) |rank| try ledLinked(false, @intCast(rank));
+}
+
+test "hy41_tp led: gpu, so they do at the release's widths" {
+    try @import("fast/testkit.zig").needNax();
+    for (0..2) |rank| try ledLinked(true, @intCast(rank));
+}
+
 /// Plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches. Step `wrong` reads another token than the one
 /// picked. `crossed`: of the steps' sums.
 fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, crossed: ?*Crossed) !u64 {
@@ -1541,7 +1790,7 @@ test "hy41_tp: of two groups that take turns, only the one whose drafts do not p
     try open(&r, &b, 4, 120);
     defer r.end();
     const own = &r.m.rounds.?;
-    for (r.slots[0..4], 0..) |slot, u| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = if (u < 2) 0 else 3e6, .rounds = 1e6 } });
+    for (r.slots[0..4], 0..) |slot, u| try own.records.put(own.a, slot, .{ .rule = .few, .gain = .{ .read = 4e6, .kept = if (u < 2) 0 else 3e6, .rounds = 1e6 } });
     for (0..4) |k| {
         try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .reads = if (k > 0) 0 else null }));
         try testing.expectEqual(0, r.begun(&.{ 0, 1 }));
@@ -1647,7 +1896,9 @@ test "hy41_tp gpu one row: a load of a rank makes the pick's kernels, with the h
         // A head of BF16 numbers has kernels of its own for two of them.
         const held = own.t;
         defer own.t = held;
-        own.t.head = .{ .w = try @import("fast/testkit.zig").unpacked(&g, held.head.codes()) };
+        var numbers = held.head;
+        try numbers.expandHead(&g);
+        own.t.head = .{ .w = numbers.head_bf16.? };
         own.t.upper = try .of(&g, own.t.head.codes());
         try testing.expectEqual(5, try own.makePick(&g));
         try testing.expect(fast.head4.kernels.rest_bf16.handle != null);
@@ -1892,7 +2143,7 @@ fn gappedAs(job: *const fn (*Bench) anyerror!void, pair: bool, want: gap.Count) 
     for (0..if (pair) 2 else 1) |rank| try testing.expectEqual(caches[rank], Gapped.caches[rank]);
 }
 
-const mixed_both: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 218, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
+const mixed_both: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 288, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
 const grid_both: gap.Count = .{ .rounds = 121, .begun = 121, .taken = 121, .cut = 28, .rows = 112, .drafted = 117, .read = 113, .thrown = 0, .left = 4 };
 
 test "hy41_tp gap: one machine says the same, whatever comes between rounds: both" {
@@ -2095,6 +2346,8 @@ const Stacked = struct {
             var slot: u32 = 5000;
         };
         S.slot += 100;
+        // What the run before taught the model would change how many drafts this one's first round reads.
+        own.stays = @splat(.{});
         var r: Run = .{ .b = b, .m = m, .mask = mask, .users = x.users, .next_slot = S.slot };
         var ids: [512]u32 = undefined;
         var word: [most_users]u32 = undefined;
@@ -2111,7 +2364,7 @@ const Stacked = struct {
         }
         var said: Said = .{};
         for (0..n) |i| {
-            for (r.slots[0..x.users]) |slot| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } });
+            try r.trust();
             var tokens: [most_users][1]u32 = undefined;
             var positions: [most_users][1]u32 = undefined;
             var handles: [most_users][1]abi.Handle = undefined;
@@ -2424,10 +2677,11 @@ fn drawnLifetime(b: *Bench) !void {
 }
 
 const PreparedPair = struct {
+    const trial = @import("trial.zig");
     const turns = 5;
     /// Bits 0, 1 and 4: the three orders of a round's launches. 2 and 3: the index rows and the Engram ids behind the drafts.
     var mask: u32 = 0;
-    var counters: [2][turns]gap.Prepared = undefined;
+    var counters: [2][turns]trial.Prepared = undefined;
     var caches: [2]u64 = undefined;
 
     fn set(to: u32) void {

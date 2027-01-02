@@ -390,6 +390,7 @@ test "hy41_tp index share: a round of more users than a launch reads, cut within
 
 test "hy41_tp gpu index share: both ranks' picks of a round of long chats are those of today's launches" {
     const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
     try tk.needNax();
     var root = Graph.init(std.testing.allocator, mlx.gpuStream());
     defer root.deinit();
@@ -408,10 +409,10 @@ test "hy41_tp gpu index share: both ranks' picks of a round of long chats are th
         const tokens = try host.alloc(Token, n);
         roundOf(tokens, each, case.least, case.more);
         const keys = try host.alloc(A, case.users);
-        for (keys, 0..) |*k, u| k.* = try tk.normal(&g, &.{ 1, 1, @intCast((case.least + case.more * u + 11) / 4 * 4), 128 }, .bfloat16, 1);
+        for (keys, 0..) |*k, u| k.* = try timing.normal(&g, &.{ 1, 1, @intCast((case.least + case.more * u + 11) / 4 * 4), 128 }, .bfloat16, 1);
         const rows: c_int = @intCast(n);
-        const q = try tk.normal(&g, &.{ rows, 2048 }, .bfloat16, 1);
-        const heads = try tk.normal(&g, &.{ rows, 16 }, .bfloat16, 1);
+        const q = try timing.normal(&g, &.{ rows, 2048 }, .bfloat16, 1);
+        const heads = try timing.normal(&g, &.{ rows, 16 }, .bfloat16, 1);
         const angles = try g.fromSlice(f32, try host.angles(n), &.{ rows, 64 });
         // As `picks` makes them without a pair: a launch for each 16 users.
         var parts: [2]A = undefined;
@@ -432,6 +433,7 @@ test "hy41_tp gpu index share: both ranks' picks of a round of long chats are th
 
 test "hy41_tp gpu index share: every wide pick with both ranks and uneven tiles" {
     const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
     try tk.needNax();
     var root = Graph.init(std.testing.allocator, mlx.gpuStream());
     defer root.deinit();
@@ -444,10 +446,10 @@ test "hy41_tp gpu index share: every wide pick with both ranks and uneven tiles"
         const n: c_int = @intCast(case[1]);
         const tokens = try host.alloc(Token, case[1]);
         for (tokens, 0..) |*v, i| v.* = .{ .user = 0, .at = pos + @as(u32, @intCast(i)) };
-        const q = try tk.normal(&g, &.{ n, 2048 }, .bfloat16, 1);
-        const keys = try tk.normal(&g, &.{ 1, 1, @intCast(pos + case[1]), 128 }, .bfloat16, 1);
+        const q = try timing.normal(&g, &.{ n, 2048 }, .bfloat16, 1);
+        const keys = try timing.normal(&g, &.{ 1, 1, @intCast(pos + case[1]), 128 }, .bfloat16, 1);
         const angles = try g.fromSlice(f32, try host.angles(case[1]), &.{ n, 64 });
-        const heads = try tk.normal(&g, &.{ n, 16 }, .bfloat16, 1);
+        const heads = try timing.normal(&g, &.{ n, 16 }, .bfloat16, 1);
         const want = (try fast.indexer.picks(&g, q, heads, &.{keys}, tokens, angles)) orelse return error.Declined;
         try expectOwned(&g, q, heads, &.{keys}, tokens, angles, fast.indexer.best, want);
     }

@@ -15,13 +15,15 @@ const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
 const latent_sum = @import("src/latent_sum.zig");
 const read_once = @import("src/read_once.zig");
+const trial = @import("src/trial.zig");
+const pass_trace = @import("src/pass_trace.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.4.1";
+pub const version = "0.4.3";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -48,6 +50,7 @@ pub const table: abi.ModelTable = .{
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
+    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
     if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
     break :blk h;
 };
@@ -64,8 +67,9 @@ pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     rounds: ?rounds.Rounds = null,
     split: kit.host.BufferSplit = .{},
-    /// Whether both ranks reported their draw readiness.
+    /// Whether both ranks reported their draw readiness and trial participation.
     asked: bool = false,
+    trace_prompts: bool = false,
     draw_ready: bool = false,
     /// The bytes that this rank has room for to add latent rows, until the first forward: 0 where it has none, or not the pack for it.
     latent: u64 = 0,
@@ -88,7 +92,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac)\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); the trial's bf16_head changes nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -185,6 +189,7 @@ pub const Model = struct {
             .model = m,
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
+            .trace = .init(),
         };
         for (w.layers) |*l| switch (l.mlp) {
             .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {
@@ -265,25 +270,28 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer unload(m);
     m.split = .of(ctx.host, buffer_mb);
     m.base.tp = try .fromLoadCtx(ctx);
+    m.trace_prompts = m.base.tp.rank == 0 and pass_trace.wanted();
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
     // Estimate before reading the tensors. Still exchange the load word on a header error
     // so the other rank can finish its vote.
     const plan = bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
     var copies: bill.Copies = if (plan) |h| .here(ctx.parsed, &h) else |_| .{ .blocks = .no_room, .head = .unused };
+    if (copies.bf16 == .on and !(bill.matrix_unit orelse launch.ready(s))) copies.bf16 = .no_matrix_unit;
     // Before reading any weights: a rank that failed midway through loading would no longer answer.
     if (m.base.tp.active()) {
         var g = m.weights.scope();
         defer g.deinit();
-        const local = loadWord(fast.experts.oneExperts(), config.kind(ctx.parsed));
+        const local = loadWord(fast.experts.oneExperts(), config.kind(ctx.parsed)) | (if (copies.bf16 == .on) expand_flag else 0);
         const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
         try kit.mlx_ops.eval(all);
         const flags = mlx.mlx_array_data_int32(all) orelse return error.NoData;
         if (mlx.mlx_array_size(all) != 2) return error.HY41TP_PluginBuild_Mismatch;
         for (flags[0..2]) |word| {
             const diff = word ^ local;
-            if (diff & ~(kind_flag | one_flag) != 0) return error.HY41TP_PluginBuild_Mismatch;
+            if (diff & ~(expand_flag | kind_flag | one_flag) != 0) return error.HY41TP_PluginBuild_Mismatch;
             if (diff & kind_flag != 0) return error.HY41_PACK_KIND_Mismatch;
             if (diff & one_flag != 0) return error.HY41TP_ONE_EXPERTS_Mismatch;
+            if (word & expand_flag == 0 and copies.bf16 == .on) copies.bf16 = .peer;
         }
     }
     const held = try plan;
@@ -296,6 +304,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const a = m.arena.allocator();
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on, .blocks_only = copies.blocks == .only, .lossless = held.lossless };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
+    // draftWith inherits this very same rank-local head.
+    if (copies.bf16 == .on) try m.base.weights.head.expandHead(&m.weights);
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -330,7 +340,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
             if (m.draw_ready) kit.log.info("hy41_tp: fused draw kernels made in {d} ms\n", .{nowMs(io) - before});
         }
     }
-    if (launch.rings and m.base.tp.active()) {
+    if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
     kit.log.info("hy41_tp: pack {t}\n", .{config.kind(ctx.parsed)});
@@ -347,12 +357,17 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
     } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});
     if (copies.latent != .unused and !held.lossless) kit.log.info("hy41_tp: the shared expert whole, for a prompt's sums of latent rows: {t}, {d} MB\n", .{ copies.latent, m.latent / 1_000_000 });
+    if (m.base.weights.head.bits == 0 and kit.mlx_ops.dtype(m.base.weights.head.w) == .bfloat16) {
+        kit.log.info("hy41_tp: BF16 vocabulary head from pack, +0 MB\n", .{});
+    } else kit.log.info("hy41_tp: BF16 vocabulary head beside codes (trial bit 6): {t}, +{d} MB\n", .{ copies.bf16, if (copies.bf16 == .on) held.expanded / 1_000_000 else 0 });
     return m;
 }
 
-// The one-word load exchange carries a tag, 28 bits of build identity, the pack's kind and a layout bit.
+// The one-word load exchange carries a tag, 28 bits of build identity, the pack's
+// kind, a layout bit and one vote. Both votes must be set to reserve the expanded head.
 const one_flag: i32 = 1 << 0;
 const kind_flag: i32 = 1 << 1;
+const expand_flag: i32 = 1 << 30;
 
 pub fn loadWord(one: bool, kind: config.Kind) i32 {
     comptime std.debug.assert(std.enums.values(config.Kind).len == 2);
@@ -362,18 +377,23 @@ pub fn loadWord(one: bool, kind: config.Kind) i32 {
 
 /// Only ask about the draw kernels after both loads succeeded. Makes what both ranks have room for from the halves they hold.
 pub fn agree(m: *Model) !void {
+    var both = trial.wanted();
+    // With what the ranks agreed on by then.
+    defer trial.load(both);
     if (!m.base.tp.active()) {
         m.asked = true;
         return;
     }
     const ready = 1;
-    const latent = 2;
-    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (m.latent > 0) @as(i32, latent) else 0);
+    const listens = 2;
+    const latent = 4;
+    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (both) @as(i32, listens) else 0) | (if (m.latent > 0) @as(i32, latent) else 0);
     const common = try weights.common(&m.weights, m.base.tp, local);
     // The other rank has its answer, too: a second question would find nobody.
     m.asked = true;
     forms.agreed = true;
     forms.draw_ready = common & ready != 0;
+    both = common & listens != 0;
     if (common & latent != 0) {
         if (try latent_sum.hold(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights)) |wholes| m.base.weights.wholes = wholes;
         try mlx.check(mlx.mlx_clear_cache());
@@ -400,6 +420,8 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    var head: pass_trace.Head = undefined;
+    const probe = head.begin(m.trace_prompts and f.mode == .prefill, if (f.cache_ops) |ops| pass_trace.from(ops) else null);
     if (!m.asked) agree(m) catch |e| return .named(.failed, @errorName(e));
     // Whatever comes in place of the step that was begun needs its caches at rest.
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
@@ -408,11 +430,17 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (m.rounds) |*r| if (r.side.make == null and counts.len == 0) r.sent(f);
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
+    if (counts.len == 0) _ = trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
     m.split.follow(counts.len > 0 or rows <= decode_rows);
+    if (probe) |h| m.base.weights.pass_head = h;
+    defer if (probe != null) {
+        m.base.weights.pass_head = null;
+    };
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     // What only begins a step leaves nothing to draft from.
     if (m.rounds) |*r| if (r.side.make == null) r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
+    if (v.isOk()) if (probe) |h| h.finish(f.rows, if (f.positions.len > 0) f.positions.slice()[0] else 0);
     return v;
 }
 
@@ -440,6 +468,7 @@ test {
     _ = config;
     _ = trunk;
     _ = read_once;
+    _ = trial;
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");

@@ -354,7 +354,7 @@ const stream_rows = 96;
 
 /// The widest chunk (8192) can absorb strictly fewer than TAIL_MERGE_MAX rows. For 512 experts
 /// that is at most 139248 slots. scanTiles sizes its descriptor list by slots (1963 uint4s here).
-/// Its fixed MAXE counts experts. Beyond 128 slots per expert only speed was in question.
+/// Its fixed MAXE counts experts. The old ceiling of 128 slots per expert was a timing boundary.
 const longest_pass = experts.max_rows - 1;
 
 /// At least 12 slots per expert, whole steps of 128 inputs, whole tiles of 64 outputs and a whole

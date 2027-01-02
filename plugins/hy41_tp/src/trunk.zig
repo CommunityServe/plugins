@@ -13,8 +13,9 @@ const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
 const latent_sum = @import("latent_sum.zig");
-const read_once = @import("read_once.zig");
+const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
+const trace = @import("pass_trace.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -42,7 +43,7 @@ const Layer = struct {
 /// The layers of a prompt that the GPU has before it at most: enough that it does not wait for the next to be built, and their memory is bounded.
 const ahead = 2;
 
-/// Off, a forward computes nothing before its result is asked for: a test that looks at the calls alone.
+/// Off, a forward computes nothing before its result is asked for: a test that looks at the calls alone, or a timing to compare with.
 pub var submits = true;
 
 pub const Trunk = struct {
@@ -65,6 +66,7 @@ pub const Trunk = struct {
         head: weights.Matrix,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
+        pass_head: ?*trace.Head = null,
     };
 
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *Graph, ids: A, r: run.Run) !run.Out {
@@ -97,15 +99,24 @@ pub const Trunk = struct {
         const histories = if (w.side) |side| side.histories else null;
         const open = prepared orelse if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, rows.starts);
         defer if (prepared == null) g.a.free(open);
+        const marks = if (w.pass_head) |h| &h.data else null;
+        const watch: ?trace.Watch = if (marks) |times| .{
+            .marks = times,
+            .hashes = if (times[0] == 0 and begun == null and n > 1) g.a.alloc(A, w.tables.len) catch &.{} else &.{},
+        } else null;
+        defer if (watch) |v| g.a.free(v.hashes);
         const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
         if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories) else .{};
+        if (w.pass_head) |h| h.point(&h.before);
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.seats[0].past else null, if (early) open else null, histories, if (watch) |v| v.hashes else &.{}) else .{};
+        if (w.pass_head) |h| h.point(&h.after);
+        if (watch) |v| v.poll(found);
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const once = read_once.takes(n, w.lossless) and (!@import("builtin").is_test or n <= halves.through);
+        const once = read_trial.takes(n, w.lossless) and (!@import("builtin").is_test or n <= halves.through);
         if (cutOf(&r, &c, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
@@ -131,18 +142,21 @@ pub const Trunk = struct {
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
+                defer if (watch) |v| v.poll(found);
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
                 if (once) {
                     try b.attention(i, last and last_row);
                     if (!last) {
                         try a.feedTogether(&b, i);
+                        if (w.pass_head) |h| h.layer(i);
                         try sent.wait(g, i, b.x.y);
                     }
                     continue;
                 }
                 if (i > 0) {
                     try b.feedForward(i - 1);
+                    if (w.pass_head) |h| h.layer(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
                 }
                 if (!last) try a.feedForward(i);
@@ -203,7 +217,9 @@ pub const Trunk = struct {
                     continue;
                 };
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
+                if (w.pass_head) |h| h.layer(i);
                 if (prompt) try sent.wait(g, i, f.x.y);
+                if (watch) |v| v.poll(found);
             }
             if (late) |b| {
                 try f.land();
@@ -268,8 +284,8 @@ test "hy41_tp read once: both ranks take one 12-bit stream through the longest m
                 if (rank == 0) first = cut else try t.expectEqual(first, cut);
                 try t.expectEqual(n >= 960, cut != null);
                 if (cut) |a| {
-                    try t.expect(read_once.takes(n, true));
-                    try t.expect(read_once.takesHalves(a, n - a));
+                    try t.expect(read_trial.takes(n, true));
+                    try t.expect(read_trial.takesHalves(a, n - a));
                     // Both halves apart and the join must use the same activation and reduction.
                     for ([_]c_int{ a, n - a, n }) |rows| {
                         try t.expect(bank.pastPlan(rows, 512));
@@ -375,7 +391,7 @@ const Flow = struct {
                 try f.feedForwardIn(&lg, i);
             }
             if (f.w.layers[i].attention.index != null) b.index[i] = g.escape(f.beside.index[i]);
-            if (i > 0 and i + 1 < b.layers and !handsOver(1, i)) continue;
+            if (i > 0 and i + 1 < b.layers and !handsOver(f.rows.tokens.len, i)) continue;
             try f.land();
             // The tables' vectors last: the GPU would wait there for the other rank.
             var all: [7]A = undefined;
@@ -436,16 +452,19 @@ const Flow = struct {
         var lg = f.g.scope();
         defer lg.deinit();
         f.c.g = &lg;
-        var views: [start.most_layers]kit.abi.plugin.KvView = @splat(.{});
+        var views: [start.most_layers * start.most_users]kit.abi.plugin.KvView = @splat(.{});
         defer for (&views) |*v| kit.bases.kv.release(f.c, v);
-        var all: [most_first + 2 * start.most_layers]A = undefined;
-        const at = if (when == .now) when.now.len else 0;
-        for (views[0..b.layers], b.row[0..b.layers], 0..) |*v, row, i| {
+        var all: [most_first + 2 * start.most_layers * start.most_users]A = undefined;
+        var n = if (when == .now) when.now.len else 0;
+        const at = n;
+        for (b.row[0..b.layers], 0..) |row, i| {
             f.c.layer = @intCast(i);
-            v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, f.c.caches[0], f.c.positions[0], row[0], row[1]);
-            all[at + 2 * i ..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+            for (views[i * f.rows.users ..][0..f.rows.users], f.c.caches[0..f.rows.users], f.c.positions[0..f.rows.users], 0..) |*v, cache, from, u| {
+                v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, cache, from, try f.rows.of(&lg, row[0], u), try f.rows.of(&lg, row[1], u));
+                all[n..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+                n += 2;
+            }
         }
-        const n = at + 2 * b.layers;
         switch (when) {
             .now => |xs| {
                 @memcpy(all[0..at], xs);
@@ -636,7 +655,7 @@ const Flow = struct {
         const eps = streams.epsOf(cfg);
         const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
         const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
-        const own = try read_once.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
+        const own = try read_trial.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
             try ff.experts(&g, cfg, experts, first.x, &a.rows),
             try ff.experts(&g, cfg, experts, second.x, &b.rows),
         };

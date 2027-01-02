@@ -9,13 +9,14 @@ enough). Every other pack of that type, EXL3 packs among them, stays with [`hy4f
 **The usual pack is rounded.** It holds the experts in 4 bits, which is lossy: 9.1 % rms error against the BF16 release. The other matrices have 8 bits, and
 the Engram tables are exact. A [pack without loss](#pack-without-loss) takes twice the memory and writes at about half the speed for one user.
 
-What changed in each version, with its measurements, is in the [changelog](https://github.com/thoro/mlx-serve-plugins/blob/pair-20270101a/plugins/hy41_tp/CHANGELOG.md) of the plugin's own repository.
+This folder is a copy of the one in the [plugin's own repository](https://github.com/thoro/mlx-serve-plugins), but for this README, `MLX_SERVE_REF` and the server
+named in `plugin.json`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md); its numbers are from our fork's server.
 
 ## What it needs
 
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
-- Memory: a rank holds 80 GB of weights, and copies that make it faster take 2 GB more. With 1 to 32 usual chats the peak was 95.8 GB on a Mac, with 32 agents and
-  up to 32 GB of kept chats 149.7 GB (0.4.1 on the fork release below).
+- Memory: a rank holds 80 GB of weights, and copies that make it faster take 2 GB more. With 32 agents and up to 32 GB of
+  kept chats the peak was 153 GB on a Mac (the runs [below](#speed)).
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
 - mlx-serve 27.1.1 and the same build of this plugin on both Macs.
 
@@ -124,54 +125,31 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 
 ## Speed
 
-Two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. Tokens a second of all requests together.
+mlx-serve 27.1.1 and version 0.4.2, the 4-bit pack, on two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. 2 January 2027, one load.
+0.4.3 has the same code. Tokens a second of all requests together, greedy:
 
-### On our fork's server
-
-Version 0.4.1 on the release [`mac-20270101a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270101a), 31 December and 1 January, one load for each table.
-That server has the hooks that 27.1.1 lacks, so expect less on 27.1.1. Two loads of one version differ by up to 3 % in the work done and 9 % in tokens written.
-
-Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer, pauses between answers included:
-
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---:|---:|---:|---:|---:|---:|
-| Prose | 122 | 180 | 280 | 414 | 673 | 1,049 |
-| New code | 143 | 220 | 328 | 492 | 797 | 1,140 |
-
-| Greedy | No drafts | New code | Copied code | Prose |
+| | No drafts | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | 118.1 | 191.7 | 462.7 | 115.7 |
-| 32 users, while all write | | 1,547 | | 999 |
+| One user, mean of 6 prompts (range) | 102.1, one prompt | 185.0 (164.1 to 204.3) | 444.7 (397.4 to 497.2) | 97.9 (94.3 to 100.9) |
+| 32 users, while all write | | 1,443 | | 900 |
 
-One user and nothing else running, time to the first token:
+32 agents, each with a chat of its own and about 3,000 new tokens a turn, for 240 seconds:
+
+| Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
+|---:|---:|---:|---:|---:|---:|---:|
+| 607 | 2.95 | 84 ms | 30.2 | 1.1 s / 2.8 s | 25.3 s | 44 % |
+
+One user and nothing else running, time to the first token, median of 5:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | 150 ms | 228 ms | 369 ms | 513 ms | 690 ms | 966 ms |
-| A new prompt | 132 ms | 202 ms | 335 ms | 477 ms | 654 ms | 944 ms |
+| Behind a kept chat of 33,000 tokens | 180 ms | 255 ms | 400 ms | 554 ms | 730 ms | 1,086 ms |
+| A new prompt | 151 ms | 227 ms | 358 ms | 506 ms | 689 ms | 1,020 ms |
 
-### On the official server
+The official server reads a prompt's last token in a pass of its own, our fork's server in the pass before it. The two round differently, so the same prompt can
+get other words on the two servers.
 
-**Version 0.3.13**, 29 December: ddalcu/mlx-serve `ed5aaa328`, a commit of main between 26.12.6 and 27.1.1, against our fork's server of that day, the plugin built for each. One load a server. The rows for one request are means over 6 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
-
-| Requests at once | Our server | Official server | Slower by |
-|---|---:|---:|---:|
-| 1, new code, greedy, drafts | 183.0 | 175.4 | 3.4 % |
-| 1, new code, greedy, no drafts | 119.0 | 101.8 | 14.5 % |
-| 1, prose, temperature 0.9, drafts | 111.4 | 99.8 | 10.4 % |
-| 1, prose, temperature 0.9, no drafts | 115.6 | 101.0 | 12.6 % |
-| 4, new code, greedy, drafts | 294.7 | 275.1 | 6.6 % |
-| 4, prose, greedy, drafts | 245.6 | 232.1 | 5.5 % |
-| 4, greedy, no drafts | 246.9 | 236.8 | 4.1 % |
-| 16, new code, greedy, drafts | 645.4 | 566.4 | 12.2 % |
-| 16, prose, greedy, drafts | 471.9 | 448.5 | 5.0 % |
-
-Peak memory in these runs: 127.8 GB a Mac on both servers.
-
-The official server reads a prompt's last token in a pass of its own, our server in the pass before it. The two round differently, so the same prompt can get
-other words: none of 12 greedy replies without drafts was the same on both servers. That this one difference explains all 12 is read from the code, not measured.
-
-Not measured: 0.4.1 on mlx-serve 27.1.1, other chips.
+Not measured: the pack without loss on this server, other chips.
 
 ## The one setting
 
@@ -263,6 +241,7 @@ rows are the vocabulary.
 | `src/declined.zig` | logs why a call took the plain path |
 | `tools/cut.py`, `tools/finish.py` | make the two packs from the release |
 | `src/fixture.zig` | the packs the tests build: a tiny one, and one of the release's widths |
+| `src/trial.zig`, `src/pass_trace.zig`, `timing.zig`, `src/fast/timing.zig`, `chains.zig`, `trials.zig` | our measuring tools. They do nothing in a server unless `MLXTP_TRIAL=1` or a name in `MLX_SERVE_DIAG` asks for them |
 
 ## Tests
 

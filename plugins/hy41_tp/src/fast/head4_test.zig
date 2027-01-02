@@ -22,7 +22,9 @@ const Head = struct {
 
     fn of(g: *l.Graph, m: *const tk.Matrix, bf16: bool) !Head {
         const p = try m.arrays(g, &.{@intCast(m.n)});
-        const w: l.Packed = if (bf16) (Matrix{ .w = try g.keep(try tk.unpacked(g, p)) }).codes() else p;
+        var e: Matrix = .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 8 };
+        if (bf16) try e.expandHead(g);
+        const w: l.Packed = if (bf16) (Matrix{ .w = e.head_bf16.? }).codes() else p;
         return .{ .w = w, .u = (try head4.Upper.of(g, w)).? };
     }
 

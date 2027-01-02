@@ -102,7 +102,7 @@ pub const Gate = struct {
 
     /// `quiet`: 1 at the rows whose token is silent.
     fn streamsOf(c: *const Gate, g: *l.Graph, one: bool, quiet: []const i32) ![]const u32 {
-        ours.at_once = one or quiet.len > 1;
+        ours.at_once = one;
         defer ours.at_once = true;
         const silent = try g.equal(try g.fromSlice(i32, quiet, &.{@intCast(quiet.len)}), try g.fromSlice(i32, &.{1}, &.{1}));
         const out = try g.contiguous(try engram.settledWith(g, &c.table, c.x, c.products[0], &c.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }, one));
@@ -184,6 +184,25 @@ test "hy41_tp gpu engram: a table's part in the streams of several rows by one l
             defer ours.gate_kernel = held;
             try t.expect(!std.mem.eql(u32, today, try c.streamsOf(&g, true, quiet)));
         }
+    }
+}
+
+test "hy41_tp engram: a round of up to 32 rows asks for the one launch, a prompt at any number" {
+    const declined = @import("../declined.zig").seen(.engram_gate);
+    var h = tk.Host.init(83);
+    defer h.deinit();
+    for ([_]struct { usize, bool, bool }{ .{ 1, false, true }, .{ 2, false, true }, .{ 32, false, true }, .{ 33, false, false }, .{ 33, true, true } }) |c| {
+        const count, const prompt, const asks = c;
+        errdefer std.debug.print("{d} rows, prompt {}\n", .{ count, prompt });
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var gate: Gate = undefined;
+        try gate.initRows(&h, &g, count, 2, 0.05);
+        declined.* = .{};
+        ours.gate_kernel.handle = null;
+        const silent = try g.equal(try g.zeros(&.{@intCast(count)}, .int32), try g.fromSlice(i32, &.{1}, &.{1}));
+        _ = try engram.settledWith(&g, &gate.table, gate.x, gate.products[0], &gate.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }, prompt);
+        try t.expectEqual(asks, ours.gate_kernel.handle != null or declined.why.contains(.no_gpu));
     }
 }
 

@@ -28,9 +28,9 @@ pub const max_rows = @import("attn.zig").max_rows;
 pub const decode_rows = 192;
 /// A round's plan handles up to 384 rows. Short single-user prompts can already sort at 129.
 /// Longer prompts go through the kit's sorted gathers, whose
-/// tiles share a read among more slots of an expert than a pass here takes.
+/// tiles share a read among more slots of an expert than a pass here takes. The timing group `crowd` says from where on they are quicker.
 pub const round_plan_rows = 384;
-/// What `half` goes by. Only a test moves it.
+/// What `half` goes by. Only a timing or a test moves it.
 pub var planned: c_int = round_plan_rows;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
 /// among 8 rows of one request enough share one for the tiles to win. And they round within the activation: such a row has other last bits
@@ -342,6 +342,7 @@ pub fn itemsOf(d: Shape, outputs: c_int) c_int {
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool };
 
 fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
+    // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
     const tb = if (w.blocks_only) single.groups(p.inputs) else @as(c_int, @intFromBool(p.blocked));
