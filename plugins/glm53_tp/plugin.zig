@@ -27,7 +27,7 @@ const fixture = @import("src/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.4.8";
+pub const version = "0.4.10";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "glm53_tp",
@@ -61,7 +61,7 @@ pub const table = abi.ModelTable{
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &widestPass, .chunk = &passRows };
-    // A server without the field empties its buffer pool between two passes.
+    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
     if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
     break :blk h;
 };
@@ -149,7 +149,6 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     // The stacked experts' sources stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     m.pool_before = own_pool.lower();
-    if (!@hasField(abi.PassHooks, "keeps_pool")) kit.log.warn("glm53_tp: built for a server without keeps_pool (each pass of a prompt makes its buffers anew)\n", .{});
     return m;
 }
 

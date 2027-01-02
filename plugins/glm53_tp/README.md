@@ -21,6 +21,9 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
 experts, layer capture. The plugin has no settings of its own; for more than 16 requests at once start the first Mac with
 `--max-concurrent 32`.
 
+This folder is a copy of the one in the [plugin's own repository](https://github.com/thoro/mlx-serve-plugins), but for this README, `MLX_SERVE_REF` and the server
+named in `plugin.json`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md); its numbers are from our fork's server.
+
 ## What it does
 
 - **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
