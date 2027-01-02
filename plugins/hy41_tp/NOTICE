@@ -1,0 +1,37 @@
+`NumpyRng` in `src/engram.zig`, the loop of `src/fast/kernels/ahead.metal`, and in that folder `attn_read.metal`, `idx_score.metal`,
+`idx_top.metal`, `idx_top_header.metal` and `expert_plan.metal` come from mlx-serve (https://github.com/ddalcu/mlx-serve), under its license:
+
+MIT License
+
+Copyright (c) 2026 David Dalcu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+`src/fast/kernels/hc_*.metal` come from `hc_pre_body.metal` and `hc_onepass.metal` of the hy4f plugin
+(https://github.com/CommunityServe/plugins, Copyright (c) 2026 CommunityServe, MIT License, the terms above), which has them
+from mlx-serve's `glm5_next` (Copyright (c) 2026 David Dalcu, MIT). The design of `hc_row.metal` is oMLX's `hc_pre_fused`
+(https://github.com/jundot/omlx, 0.7.0, by jundot, Copyright oMLX contributors, Apache License 2.0).
+
+-------------------------------------------------------------------------------
+
+`src/drafter.zig` is `vllm/models/hy_v4/nvidia/dfly.py` of vLLM (https://github.com/vllm-project/vllm) at 77e128b7d,
+rewritten in Zig over the target's own attention. Copyright contributors to the vLLM project, Apache License 2.0; the text
+of that license is LICENSE-APACHE-2.0 in this folder.
