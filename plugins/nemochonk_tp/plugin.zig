@@ -32,7 +32,7 @@ pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
 /// The library reports it, and the Macs of a pair compare it.
-pub const version = "0.2.11";
+pub const version = "0.2.13";
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -125,7 +125,6 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var cfg = config.of(ctx.parsed).*;
     levers.load();
-    if (!@hasField(abi.PassHooks, "keeps_pool")) @import("mlx_serve").log.warn("nemochonk_tp: built for a server without keeps_pool (each pass of a prompt makes its buffers anew)\n", .{});
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     const rank = try Rank.fromLoadCtx(ctx);
     if (rank.active() and !config.supportsTensor(ctx.parsed, rank.group.world_size)) return error.DistShardUneven;

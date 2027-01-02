@@ -8,6 +8,9 @@ draft rounds of its own.
 The plugin claims a NemoChonk pack only when the pack folder holds `mlx-serve-nemochonk_tp.json` (an empty `{}` is
 enough). Every other NemoChonk pack stays with the server's own plugin. A marked pack also loads on one Mac if it fits.
 
+This folder is a copy of the one in the [plugin's own repository](https://github.com/thoro/mlx-serve-plugins), but for this README, `MLX_SERVE_REF` and the server
+named in `plugin.json`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md); its numbers are from our fork's server.
+
 ## What it serves
 
 - Text, and images where the pack has the vision tower. Rank zero runs the tower and the host sends every rank the image
