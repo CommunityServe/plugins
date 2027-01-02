@@ -5,6 +5,7 @@
 //! its sums round, follows from the chunk's rows.
 
 const std = @import("std");
+const trial = @import("../trial.zig");
 const kit = @import("mlx_serve");
 const log = kit.log;
 const mlx = kit.mlx;
@@ -33,6 +34,7 @@ pub fn on() bool {
 }
 
 pub fn note(rows: usize) void {
+    if (trial.listens()) trial.observed.rode = rows;
     if (ran[0] == 0) log.info("[dsv41-last-rows] a prompt's last {d} rows ride in the pass before them\n", .{rows});
     ran[0] +|= 1;
     ran[1] +|= @intCast(rows);

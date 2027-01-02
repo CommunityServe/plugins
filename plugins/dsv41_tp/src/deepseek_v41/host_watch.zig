@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const clock = @import("clock.zig");
+const round_gaps = @import("round_gaps.zig");
 
 /// What the host is doing. In a submission MLX may hold it by a brake of its own: with more than ten tasks on their way `wait_for_capacity` waits
 /// until one ends. In an evaluation we wait for a result.
@@ -80,11 +80,11 @@ const held_ns = 50 * std.time.ns_per_ms;
 
 /// Waits until `flag` is set by `host`, but not for one that is held, and at most `most_ns`.
 pub fn until(flag: *const std.atomic.Value(bool), host: Thread, most_ns: i64, ends: *Ends) void {
-    const t0 = clock.now();
+    const t0 = round_gaps.now();
     var since = t0;
     var ran: ?u64 = null;
     while (!flag.load(.acquire)) {
-        const now = clock.now();
+        const now = round_gaps.now();
         const l = look(host);
         if (l == null or !l.?.sleeps or ran == null or ran.? != l.?.ran) {
             since = now;

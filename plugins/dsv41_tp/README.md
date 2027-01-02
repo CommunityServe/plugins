@@ -7,13 +7,14 @@ their halves through the server's `--dist tensor` route.
 Every weight that chooses a token is read as the pack stores it: the experts (4 bits, MXFP4), the trunk (FP8) and the vocabulary head (BF16). Two settings
 give up exactness for speed, the [expert vote](#settings) and the 8-bit head. Both are off by default.
 
-What changed in each version, with its measurements, is in the [changelog](https://github.com/thoro/mlx-serve-plugins/blob/pair-20270101a/plugins/dsv41_tp/CHANGELOG.md) of the plugin's own repository.
+This folder is a copy of the one in the [plugin's own repository](https://github.com/thoro/mlx-serve-plugins), but for this README, `MLX_SERVE_REF` and the server
+named in `plugin.json`. What changed in each version is in [CHANGELOG.md](CHANGELOG.md); its numbers are from our fork's server.
 
 ## What it serves
 
 - Text, for up to 32 requests in one decode step. More live requests run as several steps.
 - Images, where the pack has the vision tower.
-- Drafts with the pack's DSpark stages, for 1 to 32 requests in one round, greedy or sampled. The model checks every
+- Drafts with the pack's DSpark stages, for up to 32 requests in one round, or 64 with [`DSV41TP_GROUP`](#settings), greedy or sampled. The model checks every
   draft. A request that sets both top-k and top-p lets the server draw its tokens.
 - A prompt cache in memory.
 - Layered ablation profiles whose one site is the attention output. Such a request drafts outside the groups, and its
@@ -32,7 +33,7 @@ rank's Engram tables are missing or cut for the other rank.
   each runs parts of the model whole and the two results must be equal to the last bit.
 - macOS 27 or later on both, or an older one on both. From macOS 27 on, wide rounds also run the attention output
   projections and the drafter's int8 copy of the vocabulary head on the matrix units.
-- Memory: after loading, each Mac holds 167 GB. Contexts and the prompt cache come on top: 180 GB with 32 agents.
+- Memory: after loading, each Mac holds 167 GB. Contexts and the prompt cache come on top: 199 GB at most in the runs [below](#speed), with up to 32 GB of kept chats.
 - Disk: the pack [DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless](https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless) has 512 GB of files.
 - The same server and the same build of this plugin on both Macs, and the pack on each, whole or cut for its rank by
   `mlx-serve dist-cut`.
@@ -67,54 +68,28 @@ Do this on both Macs. Then set `"enabled": true` in `~/.mlx-serve/plugins.json` 
 
 ## Speed
 
-Two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. Tokens a second of all requests together.
+mlx-serve 27.1.1 and version 0.7.2, on two M5 Ultra with 80 GPU cores and 256 GB each, joined over Thunderbolt. 2 January 2027, one load,
+without the expert vote. Tokens a second of all requests together, greedy:
 
-### On our fork's server
-
-Version 0.7.1 on the release [`mac-20270101a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270101a), 31 December, without the expert vote, one load for each table.
-That server has the hooks that 27.1.1 lacks, so expect less on 27.1.1. Two loads of one version differ by up to 3 % in the work done and 9 % in tokens written.
-
-Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer, pauses between answers included:
-
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---:|---:|---:|---:|---:|---:|
-| Prose | 107 | 146 | 224 | 338 | 518 | 771 |
-| New code | 172 | 218 | 318 | 470 | 696 | 939 |
-
-| Greedy | No drafts | New code | Copied code | Prose |
+| | No drafts | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | 102.4 | 198.3 | 315.8 | 105.9 |
-| 32 users, while all write | | 1,117 | | 776 |
+| One user, mean of 6 prompts (range) | 84.1, one prompt | 195.7 (182.7 to 213.6) | 307.7 (260.9 to 330.2) | 106.1 (100.5 to 110.9) |
+| 32 users, while all write | | 1,038 | | 733 |
 
-One user and nothing else running, time to the first token:
+32 agents, each with a chat of its own and about 3,000 new tokens a turn, for 240 seconds:
+
+| Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
+|---:|---:|---:|---:|---:|---:|---:|
+| 558 | 3.03 | 117 ms | 27.4 | 1.3 s / 7.7 s | 27.9 s | 27 % |
+
+One user and nothing else running, time to the first token, median of 5:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | 179 ms | 235 ms | 338 ms | 444 ms | 547 ms | 723 ms |
-| A new prompt | 192 ms | 244 ms | 338 ms | 448 ms | 552 ms | 715 ms |
+| Behind a kept chat of 33,000 tokens | 181 ms | 248 ms | 346 ms | 440 ms | 550 ms | 724 ms |
+| A new prompt | 188 ms | 242 ms | 344 ms | 446 ms | 554 ms | 718 ms |
 
-### On the official server
-
-**Version 0.6.13**, 29 December: ddalcu/mlx-serve `ed5aaa328`, a commit of main between 26.12.6 and 27.1.1, against our fork's server of that day, the plugin built for each. One load a server. The rows for one request are means over 5 prompts, each other row is one measurement. 300 tokens a reply, `JACCL_KEEP_AWAKE` not set. The rows for 4 and 16 count from the first token of the first reply to the end of the last.
-
-| Requests at once | Our server | Official server | Slower by |
-|---|---:|---:|---:|
-| 1, new code, greedy, drafts | 187.5 | 183.6 | 2.1 % |
-| 1, new code, greedy, no drafts | 102.9 | 88.1 | 14.4 % |
-| 1, prose, temperature 0.9, drafts | 109.1 | 105.7 | 3.2 % |
-| 1, prose, temperature 0.9, no drafts | 100.4 | 86.2 | 14.1 % |
-| 4, new code, greedy, drafts | 333.6 | 314.3 | 5.8 % |
-| 4, prose, greedy, drafts | 199.3 | 187.5 | 5.9 % |
-| 4, greedy, no drafts | 204.2 | 189.2 | 7.3 % |
-| 16, new code, greedy, drafts | 576.2 | 554.7 | 3.7 % |
-| 16, prose, greedy, drafts | 402.7 | 369.6 | 8.2 % |
-
-Peak memory in these runs: 162.8 GB a Mac on our server, 161.9 GB on the official one.
-
-All 12 greedy replies without drafts had the same words on both servers. A chat's next turn read the last answer again on the official server: 1,293 of
-1,511 prompt tokens came from the cache, 1,494 on ours. mlx-serve 27.1.1 does the same.
-
-Not measured: 0.7.1 on mlx-serve 27.1.1, other chips.
+Not measured: 0.7.3, more than 32 requests on this server, other chips.
 
 ## Settings
 
@@ -125,6 +100,7 @@ Set them in the environment of both processes, with the same value. A load with 
 | `DSV41TP_EXPERT_VOTE` | off | Lossy. Trades quality for speed when many requests run together, see below |
 | `DSV41TP_HEAD_8BIT` | off | Lossy. `1` takes the tokens from a copy of the vocabulary head rounded to 8 bits. The log says so |
 | `DSV41TP_RIDE_ROUNDS` | `1` | While a prompt is read, the others write after each pass of 32,768 tokens, and during the last one. `0` turns it off. No effect on 27.1.1, which lacks `forward_company` |
+| `DSV41TP_GROUP` | `32` | The most requests that write in one round, 32 to 192. mlx-serve 27.1.1 puts at most 64 into one |
 
 **The expert vote:** rounds of 33 rows and more read fewer experts, and a reply then depends on the requests it shares a round with. A row is one token of
 one request, a draft included.
@@ -185,6 +161,7 @@ These need nothing newer from the server:
 - One request's rounds of 2 to 6 rows, and plain steps of 2 to 4 requests, run launches made for few rows. They round otherwise than wider ones.
 - The last rows of a prompt run in the pass before them.
 - From 8 requests on, the attention's index work goes a kind of launch at a time for all of them, not request by request. The words are the same.
+- A prompt's pass of 1,809 to 3,839 rows runs each Mac's rows in two pieces, and the next layer starts on the first. The words are the same.
 
 Where the server's MLX lets a kernel look at the link itself, the launches that make a part of a sum tell the CPU so themselves, and those that read a sum
 wait for it themselves. This needs `MLX_METAL_FAST_SYNCH=1` in the environment of both servers. Such a launch gives up after some seconds: the
@@ -234,6 +211,7 @@ pair need an M5 or later and skip elsewhere.
 | `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
 | `src/together_test.zig`, `gap_test.zig` | Several requests' plain steps, and one request's drafts begun early, against those that begin nothing |
 | `src/rows_test.zig` | The launches of few rows against those of a row alone |
+| `src/deepseek_v41/trial.zig`, `round_gaps.zig`, `pass_trace.zig` | Our measuring tools. They do nothing unless `MLXTP_TRIAL=1` or a name in `MLX_SERVE_DIAG` asks for them |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.

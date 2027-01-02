@@ -35,6 +35,53 @@ fn swapped(comptime text: [:0]const u8, comptime swaps: []const [2][]const u8) [
     }
 }
 
+// Q/KV of a small group's 17 to 32 rows: tiles of 16 columns. The 32 input rows and the eight parts of K
+// stay, and with them every sum; the columns, scale vectors and partials of a group are halved. A lane owns four
+// columns and four rows. Each replacement is counted, so a change to the common product cannot
+// leave the body and its header out of step.
+fn columns16(comptime source: [:0]const u8, comptime changes: []const struct { []const u8, []const u8, usize }) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(2_000_000);
+        var text = source;
+        for (changes) |change| {
+            const old, const new, const count = change;
+            const size = text.len - old.len * count + new.len * count;
+            if (std.mem.count(u8, text, old) != count) @compileError("changed Q/KV tile source: " ++ old);
+            var buf: [size:0]u8 = undefined;
+            _ = std.mem.replace(u8, text, old, new, &buf);
+            buf[size] = 0;
+            const result = buf;
+            text = &result;
+        }
+        return text;
+    }
+}
+
+const SHORT_HEADER = columns16(HEADER, &.{
+    .{ "M, 32, 32, false", "M, 16, 32, false", 1 },
+    .{ "ext(32, 32)", "ext(32, 16)", 1 },
+    .{ "bs = b.template slice<32, 32>", "bs = b.template slice<32, 16>", 1 },
+    .{ "i < M;", "i < M / 2;", 2 },
+});
+
+const SHORT_SOURCE = columns16(SOURCE, &.{
+    .{ "    if (live > 16) dec_wide_dot<32>", "    dec_wide_dot<32>", 1 },
+    .{ "    else dec_wide_dot<16>(xp + k0, wp + k0, K, live, c);\n", "", 1 },
+    .{ "1024", "512", 3 },
+    .{ "lane * 32 + i", "lane * 16 + i", 2 },
+    .{ "[32] = {}", "[16] = {}", 2 },
+    .{ "i < 32;", "i < 16;", 4 },
+    .{ "uint(N) / 32", "uint(N) / 16", 2 },
+    .{ "n0 = cols % (uint(N) / 16) * 32", "n0 = cols % (uint(N) / 16) * 16", 1 },
+    .{ "sp[8]", "sp[4]", 1 },
+    .{ "e[8]", "e[4]", 1 },
+    .{ "s[8]", "s[4]", 1 },
+    .{ "j < 8;", "j < 4;", 3 },
+    .{ "(i / 8) % 2 * 4 + i % 4", "i % 4", 1 },
+    .{ "(i / 8) % 2 * 16 + fn", "fn", 1 },
+    .{ "(i / 16 * 2 + (i % 8) / 4)", "(i / 4)", 1 },
+});
+
 /// The loop over bf16 weights: no codes, no scales.
 const DENSE_HEADER = swapped(HEADER, &.{
     .{ "inline void dec_wide_dot(const device half* x, const device uchar* w,", "inline void dec_wide_dot(const device bfloat* x, const device bfloat* w," },
@@ -135,6 +182,8 @@ fn keptSplit(k: usize, rows: usize) usize {
 pub const Kernel = struct {
     codes: mlx.mlx_fast_metal_kernel,
     codes_joined: mlx.mlx_fast_metal_kernel,
+    /// `codes` in tiles of 16 columns, the same words.
+    codes16: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
     dense_slim: mlx.mlx_fast_metal_kernel,
     dense_roped: mlx.mlx_fast_metal_kernel,
@@ -160,11 +209,13 @@ pub const Kernel = struct {
         const slim = try dsv41.buildKernel("dsv41tp_dec_wide_slim", &.{ "x", "w" }, &.{"y"}, SLIM_SOURCE, DENSE_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(slim);
         const codes_roped = try dsv41.buildKernel("dsv41tp_dec_wide_codes_roped", &.{ "x", "w", "scales", "periods", "off" }, &.{"y"}, CODES_ROPED_SOURCE, HEADER);
-        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_slim = slim, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(codes_roped);
+        const codes16 = try dsv41.buildKernel("dsv41tp_dec_query16", &.{ "x", "w", "scales" }, &.{"y"}, SHORT_SOURCE, SHORT_HEADER);
+        return .{ .codes = codes, .codes16 = codes16, .codes_joined = joined, .dense = dense, .dense_slim = slim, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped, self.dense_slim, self.codes_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes16, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped, self.dense_slim, self.codes_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     /// The kernel of a bf16 weight with K in `split` parts.
@@ -274,7 +325,8 @@ pub const Kernel = struct {
 
     /// One tile of a grouped step. A blocked kernel writes all groups side by side,
     /// the ordinary kernel writes one ungrouped product. Keep apply's width limit intact.
-    pub fn few(sc: *dsv41.Scope, kernel: mlx.mlx_fast_metal_kernel, l: *const dsv41.Lin, x: A, split: usize, blocked: bool) !?A {
+    /// `cols`: the columns of the kernel's tile, 32 or `codes16`'s.
+    pub fn few(sc: *dsv41.Scope, kernel: mlx.mlx_fast_metal_kernel, l: *const dsv41.Lin, x: A, split: usize, blocked: bool, cols: usize) !?A {
         if (mlx.mlx_array_dtype(x) != .bfloat16 or (split != 2 and split != 8)) return null;
         const s = mlx.getShape(x);
         if (s.len != (if (blocked) @as(usize, 3) else 2)) return null;
@@ -282,6 +334,9 @@ pub const Kernel = struct {
         if (p.rows >= least or p.k % (128 * split) != 0) return null;
         const w = if (blocked) l.blocks else l.w;
         if (w.ctx == null or !std.mem.eql(c_int, mlx.getShape(w), mlx.getShape(l.w))) return null;
+        // The narrow text holds the 32-row tile alone.
+        if (cols == 16 and p.rows <= 16) return null;
+        p.cols = cols;
         p.split = split;
         const h = try sc.astype(try sc.reshape(x, &.{ ci(p.groups), ci(p.rows), ci(p.k) }), .float16);
         return try launch(kernel, sc, &.{ h, w, l.s }, 2, .bfloat16, p);
@@ -305,7 +360,7 @@ pub const Kernel = struct {
         return .{ .groups = groups, .rows = rows, .k = k, .n = n, .split = splitOf(k, rows) };
     }
 
-    const Shape = struct { groups: usize, rows: usize, k: usize, n: usize, split: usize, head: usize = 0, last: usize = 0 };
+    const Shape = struct { groups: usize, rows: usize, k: usize, n: usize, split: usize, cols: usize = 32, head: usize = 0, last: usize = 0 };
 
     /// `axes`: 3 with the groups in front, 2 with their columns side by side.
     fn launch(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, ins: []const A, axes: usize, out: mlx.mlx_dtype, p: Shape) !A {
@@ -315,7 +370,7 @@ pub const Kernel = struct {
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, axes, out));
         const threads = 32 * p.split;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(p.groups * (p.n / 32) * ((p.rows + 31) / 32) * threads), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(p.groups * (p.n / p.cols) * ((p.rows + 31) / 32) * threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(threads), 1, 1));
         for ([_]struct { [*:0]const u8, usize }{ .{ "K", p.k }, .{ "N", p.n }, .{ "SPLIT", p.split } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
         if (p.head > 0) for ([_]struct { [*:0]const u8, usize }{ .{ "HD", p.head }, .{ "RD", p.last } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
@@ -379,7 +434,7 @@ fn checkWords(sc: *dsv41.Scope, a: A, b: A) !void {
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
-    const none: Kernel = .{ .codes = undefined, .codes_joined = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined, .dense_slim = undefined, .codes_roped = undefined };
+    const none: Kernel = .{ .codes = undefined, .codes16 = undefined, .codes_joined = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined, .dense_slim = undefined, .codes_roped = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
     for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));

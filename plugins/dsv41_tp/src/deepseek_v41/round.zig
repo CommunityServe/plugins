@@ -5,8 +5,33 @@ const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 const row_steps = @import("row_steps.zig");
 
-/// The most requests a round groups.
-pub const max_slots = 32;
+/// The most requests a round groups where `DSV41TP_GROUP` asks for so many.
+pub const max_slots = 192;
+
+/// The most it groups unless that is set.
+pub const usual_slots = 32;
+
+/// A setting that no build knows: both ranks refuse it together (`LoadOptions.group`).
+pub const unknown_width = std.math.maxInt(u8);
+var width: u8 = usual_slots;
+
+/// Reads `DSV41TP_GROUP` for this load.
+pub fn read() u8 {
+    return configure(if (std.c.getenv("DSV41TP_GROUP")) |v| std.mem.span(v) else null);
+}
+
+fn configure(v: ?[]const u8) u8 {
+    width = usual_slots;
+    const asked = std.fmt.parseInt(u8, v orelse return width, 10) catch return unknown_width;
+    if (asked < usual_slots or asked > max_slots) return unknown_width;
+    width = asked;
+    return asked;
+}
+
+/// The most requests this load groups with the matrix-unit experts.
+pub fn groupWidth() usize {
+    return width;
+}
 
 /// The most it groups without the matrix-unit experts.
 pub const default_slots = 16;
@@ -26,6 +51,32 @@ pub const Block = struct {
 pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
     std.debug.assert(slots != 0 and rows >= 2 * slots);
     return @min(block, rows / slots - 1);
+}
+
+/// How many tokens the stages draft for each of `slots` requests, for rounds of up to `limit` rows. Past the usual width their rows stay in one
+/// launch of the experts, which holds as many as a round.
+pub fn draftWidth(block: usize, slots: usize, limit: usize, pass: usize) usize {
+    if (slots <= usual_slots) return stageWidth(block, slots, stageRows(limit, pass));
+    return @max(1, @min(block, limit / slots));
+}
+
+test "dsv41_tp round: past 32 requests the stages' rows stay in one launch, and each request has a draft" {
+    for ([_][2]usize{ .{ 32, 5 }, .{ 33, 5 }, .{ 48, 5 }, .{ 64, 5 }, .{ 76, 5 }, .{ 77, 4 }, .{ 96, 4 }, .{ 97, 3 }, .{ 128, 3 }, .{ 129, 2 }, .{ 192, 2 } }) |c|
+        try testing.expectEqual(c[1], draftWidth(5, c[0], 384, 64));
+    for (1..usual_slots + 1) |n| try testing.expectEqual(stageWidth(5, n, stageRows(384, 64)), draftWidth(5, n, 384, 64));
+    for (usual_slots + 1..max_slots + 1) |n| try testing.expect(n * draftWidth(5, n, 384, 64) <= 384);
+}
+
+test "dsv41_tp round: the group is 32 wide unless DSV41TP_GROUP asks for more, and a width out of range is refused" {
+    defer _ = configure(null);
+    for ([_]struct { ?[]const u8, u8 }{ .{ null, 32 }, .{ "32", 32 }, .{ "48", 48 }, .{ "64", 64 }, .{ "192", 192 } }) |c| {
+        try testing.expectEqual(c[1], configure(c[0]));
+        try testing.expectEqual(c[1], groupWidth());
+    }
+    for ([_][]const u8{ "", "0", "31", "x", "300", std.fmt.comptimePrint("{d}", .{max_slots + 1}) }) |bad| {
+        try testing.expectEqual(unknown_width, configure(bad));
+        try testing.expectEqual(usual_slots, groupWidth());
+    }
 }
 
 /// The rows the stages draft for. A round of one expert pass drafts what it verifies. A wider one drafts up to twice
@@ -152,17 +203,28 @@ fn likeliest(offers: []Offer) ?*Offer {
 
 /// Spend spare rows on the most likely surviving prefixes. Reserve each
 /// committed token. Break ties by shorter prefix, then stable request order.
-/// Past `sure` rows a draft must also earn its row: tokens a second have to rise.
-pub fn fit(offers: []Offer, limit: usize, sure: usize) void {
+/// Past `sure` rows a draft must also earn its row: tokens a second have to rise, by `price` or else by the constants above.
+pub fn fit(offers: []Offer, limit: usize, sure: usize, price: ?*const row_steps.Price) void {
     std.debug.assert(offers.len <= limit);
+    const row: f32 = if (price) |p| @floatCast(p.row()) else row_ms;
     var tokens: f32 = @floatFromInt(offers.len);
     for (offers.len..limit) |rows| {
         const winner = likeliest(offers) orelse break;
         const chance = winner.chance[winner.keep];
-        if (rows >= sure and chance * roundMs(rows) <= row_ms * tokens) break;
+        if (rows >= sure) {
+            const ms: f32 = if (price) |p| @floatCast(p.ms(offers.len, rows)) else roundMs(rows);
+            if (chance * ms <= row * tokens) break;
+        }
         tokens += chance;
         winner.keep += 1;
     }
+}
+
+/// The price `fit` goes by in place of its constants, which were measured with 32 requests: a round of 64 takes 139 ms and not 115, one of
+/// 128 takes 190 and not 158, so they refuse drafts that pay. Null up to 32 requests and until the rounds tell.
+/// Both ranks hold the same price to the bit (`row_steps`), and so the same plan.
+pub fn learnedLevel(slots: usize, price: *const row_steps.Price) ?*const row_steps.Price {
+    return if (slots > usual_slots and price.tells(slots, sure_rows)) price else null;
 }
 
 /// Where a round of many requests ends: at the `own` rows of the rules above, back at the step behind it, or on at the next one.
@@ -417,7 +479,7 @@ test "dsv41_tp round: a long copy competes with the probability of reaching a st
     var stage: Block = .{ .n = 3 };
     @memcpy(stage.sure[0..3], &[_]f32{ 0.99, 0.5, 1 });
     var offers = [_]Offer{ Offer.from(&stage, &calib, &stats), Offer.from(&.{ .n = 8 }, null, &stats), .{ .n = 0 } };
-    fit(&offers, 7, 7);
+    fit(&offers, 7, 7, null);
     try testing.expectEqual(1, offers[0].keep);
     try testing.expectEqual(3, offers[1].keep);
     try testing.expectEqual(0, offers[2].keep);
@@ -425,7 +487,7 @@ test "dsv41_tp round: a long copy competes with the probability of reaching a st
 
 test "dsv41_tp round: identical copied runs share one full expert pass equally" {
     var offers: [default_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
-    fit(&offers, 64, 64);
+    fit(&offers, 64, 64, null);
     for (offers) |o| try testing.expectEqual(3, o.keep);
 }
 
@@ -436,11 +498,162 @@ test "dsv41_tp round: past 128 rows a likely draft gets a row, a doubtful one do
             o.* = .{ .n = 15 };
             for (o.chance[0..15], 1..) |*x, k| x.* = std.math.pow(f32, c[0], @floatFromInt(k));
         }
-        fit(&offers, 384, sure_rows);
+        fit(&offers, 384, sure_rows, null);
         var rows: usize = offers.len;
         for (offers) |o| rows += o.keep;
         try testing.expectEqual(c[1], rows);
     }
+}
+
+/// What the price had learned in a load on two M5 Ultra (types-172101, 1 January 2027): ms of a round of 128 rows, of a row more, of a step.
+const Learned = struct {
+    n: u32,
+    ms: f64,
+    row: f64,
+    step: f64,
+
+    fn price(l: Learned) row_steps.Price {
+        return .{ .at = .{ l.ms - 32 * l.row - 2 * l.step, 0, l.row * row_steps.tile, l.step }, .seen = 400, .doubt = @splat(@splat(0)) };
+    }
+};
+const learned_prices = [_]Learned{
+    .{ .n = 32, .ms = 114.1, .row = 0.405, .step = 0.515 },
+    .{ .n = 48, .ms = 118.7, .row = 0.452, .step = 1.043 },
+    .{ .n = 64, .ms = 125.1, .row = 0.346, .step = 1.600 },
+    .{ .n = 96, .ms = 133.7, .row = 0.305, .step = 1.530 },
+    .{ .n = 128, .ms = 136.7, .row = 0.252, .step = 3.100 },
+};
+
+fn rowsOf(offers: []const Offer) usize {
+    var rows = offers.len;
+    for (offers) |o| rows += o.keep;
+    return rows;
+}
+
+const full = 384;
+
+/// The widths of a round of up to `full` rows as the plugin deals them: the rule, then the step.
+fn planned(offers: []Offer, price: *const row_steps.Price) usize {
+    for (offers) |*o| o.keep = 0;
+    fit(offers, full, sure_rows, learnedLevel(offers.len, price));
+    const own = rowsOf(offers);
+    _ = toStep(offers, own, full, price);
+    return own;
+}
+
+test "dsv41_tp learned level: where a round of 32 to 128 requests ends, by hand from a load's prices" {
+    // Every request brings the same falling chances. A draft needs (ms of a row) x (words so far) / (ms so far).
+    for (learned_prices, [_]struct { chance: [4]f32, constants: usize, learned: usize }{
+        // Up to 32 requests nothing changes. By its learned price the fourth needed 0.40 and the round would go on to 160.
+        .{ .chance = .{ 0.9, 0.8, 0.6, 0.48 }, .constants = 128, .learned = 128 },
+        // At 128 rows the second needs 0.50 by the constants, 0.46 by the price; the third is hopeless here and below.
+        .{ .chance = .{ 0.9, 0.48, 0.3, 0.1 }, .constants = 128, .learned = 144 },
+        // 0.57 against 0.43.
+        .{ .chance = .{ 0.9, 0.5, 0.3, 0.1 }, .constants = 128, .learned = 192 },
+        // At 192 rows 0.65 against 0.46.
+        .{ .chance = .{ 0.9, 0.55, 0.3, 0.1 }, .constants = 192, .learned = 288 },
+        // At 256 rows 0.71 against 0.56. The third would still pay at 384, where the round is full.
+        .{ .chance = .{ 0.9, 0.62, 0.61, 0.6 }, .constants = 256, .learned = 384 },
+    }) |l, c| {
+        var offers: [128]Offer = undefined;
+        for (offers[0..l.n]) |*o| {
+            o.* = .{ .n = 4 };
+            o.chance[0..4].* = c.chance;
+        }
+        const price = l.price();
+        // Until the rounds tell, the constants.
+        for ([_]*const row_steps.Price{ &.{}, &price }, [_]usize{ c.constants, c.learned }) |p, want| {
+            errdefer std.debug.print("{d} requests: {d} rows, not {d}\n", .{ l.n, rowsOf(offers[0..l.n]), want });
+            try testing.expectEqual(want, planned(offers[0..l.n], p));
+            try testing.expectEqual(want, rowsOf(offers[0..l.n]));
+        }
+    }
+}
+
+test "dsv41_tp learned level: it is for over 32 requests and waits for a price that tells" {
+    const price = learned_prices[2].price();
+    for (1..max_slots + 1) |n| try testing.expectEqual(n > 32, learnedLevel(n, &price) != null);
+    try testing.expectEqual(null, learnedLevel(64, &.{}));
+    // The steps are known and the requests' share is not: 64 of them are five shares from where the price starts.
+    var far = price;
+    far.doubt[1][1] = 4;
+    try testing.expect(far.knows(64, 144, 128) and learnedLevel(64, &far) == null);
+    far.doubt[1][1] = 1;
+    try testing.expect(learnedLevel(64, &far) != null);
+}
+
+test "dsv41_tp learned level: two ranks with unlike clocks plan alike, never over 384 rows, and up to 32 requests by the constants" {
+    var rng: std.Random.DefaultPrng = .init(23);
+    const r = rng.random();
+    var ranks: [2]row_steps.Price = @splat(.{});
+    var changed: usize = 0;
+    var went: usize = 0;
+    for (0..1200) |i| {
+        // The group grows as in a load; then any width.
+        const n = if (i < 1000) ([_]usize{ 32, 48, 64, 96, 128 })[i / 200] else r.intRangeAtMost(usize, 1, max_slots);
+        var offers: [3][max_slots]Offer = undefined;
+        someOffers(r, offers[0][0..n], 5);
+        for (offers[1..]) |*o| @memcpy(o[0..n], offers[0][0..n]);
+        fit(offers[2][0..n], full, sure_rows, null);
+        // The rule of the constants once more, over all chances from the best down: they fall along each request's drafts.
+        var chances: [5 * max_slots]f32 = undefined;
+        var all: usize = 0;
+        for (offers[2][0..n]) |o| for (o.chance[0..o.n]) |c| {
+            chances[all] = c;
+            all += 1;
+        };
+        std.mem.sort(f32, chances[0..all], {}, std.sort.desc(f32));
+        var rows = n;
+        var tokens: f32 = @floatFromInt(n);
+        for (chances[0..all]) |c| {
+            if (rows == 384 or (rows >= 128 and c * (103 + 0.48 * (@as(f32, @floatFromInt(rows)) - 128)) <= 0.48 * tokens)) break;
+            tokens += c;
+            rows += 1;
+        }
+        try testing.expectEqual(rows, rowsOf(offers[2][0..n]));
+        went += @intFromBool(learnedLevel(n, &ranks[0]) != null);
+        for (offers[0..2], &ranks) |*o, *price| {
+            const own = planned(o[0..n], price);
+            try testing.expect(own <= 384 and rowsOf(o[0..n]) <= 384);
+            if (n <= 32) try testing.expectEqual(rows, own);
+            if (price == &ranks[0]) changed += @intFromBool(own != rows);
+        }
+        for (offers[0][0..n], offers[1][0..n]) |a, b| try testing.expectEqual(a.keep, b.keep);
+        const run = rowsOf(offers[0][0..n]);
+        // The load's fit, and a second clock that runs differently.
+        const ms = 52.5 + 0.225 * @as(f64, @floatFromInt(n)) + 0.453 * @as(f64, @floatFromInt(run)) + 3 * r.floatNorm(f64);
+        for (&ranks, [_]f64{ ms, 1.4 * ms + 9 }) |*p, own| p.ran(n, run, @intFromFloat(own * std.time.ns_per_ms));
+        var wire: [8]u8 = @splat(0);
+        for (&ranks, 0..) |*p, rank| p.tell(wire[4 * rank ..][0..4]);
+        for (&ranks) |*p| p.told(&wire);
+    }
+    errdefer std.debug.print("went by the price {d} times, changed {d}\n", .{ went, changed });
+    try testing.expect(went > 850 and changed > 300);
+}
+
+test "dsv41_tp round: however many drafts pay, a round has 384 rows, and each request keeps its own" {
+    // Rows that cost next to nothing: by this price every draft pays.
+    const cheap = row_steps.stairs(100, 1e-6, 0);
+    for ([_]usize{ 32, 33, 64, 128, 129, 191, max_slots }) |n| for ([_]usize{ full, 256 }) |limit| for ([_]?*const row_steps.Price{ null, learnedLevel(n, &cheap) }, 0..) |price, i| {
+        try testing.expectEqual(i == 1 and n > usual_slots, price != null);
+        var offers: [max_slots]Offer = undefined;
+        for (offers[0..n]) |*o| {
+            o.* = .{ .n = max_drafts };
+            @memset(o.chance[0..max_drafts], 1);
+        }
+        // More sure drafts than rows: 32 requests bring 512 rows, 192 bring 3,072. The constants stop where the words outweigh the time.
+        fit(offers[0..n], limit, sure_rows, price);
+        if (price != null) try testing.expectEqual(limit, rowsOf(offers[0..n])) else try testing.expect(rowsOf(offers[0..n]) <= limit);
+        var most: u32 = 0;
+        var least: u32 = max_drafts;
+        for (offers[0..n]) |o| {
+            most = @max(most, o.keep);
+            least = @min(least, o.keep);
+        }
+        try testing.expect(most - least <= 1);
+        _ = toStep(offers[0..n], rowsOf(offers[0..n]), limit, &cheap);
+        try testing.expect(rowsOf(offers[0..n]) <= limit);
+    };
 }
 
 test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to survive" {
@@ -452,7 +665,7 @@ test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to s
         @memset(b.sure[0..5], if (i < 8) 0.99 else 0.6);
         o.* = .from(&b, &calib, &stats);
     }
-    fit(&offers, 80, 80);
+    fit(&offers, 80, 80, null);
     var rows: usize = offers.len;
     for (offers, 0..) |o, i| {
         rows += o.keep;

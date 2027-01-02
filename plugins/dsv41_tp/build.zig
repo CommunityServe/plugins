@@ -20,7 +20,7 @@ fn sourceId(b: *std.Build) !u64 {
     var walk = try src.walk(b.allocator);
     defer walk.deinit();
     var names: std.ArrayList([]const u8) = .empty;
-    try names.appendSlice(b.allocator, &.{ "build.zig", "build.zig.zon", "config.zig", "plugin.zig" });
+    try names.appendSlice(b.allocator, &.{ "build.zig", "build.zig.zon", "config.zig", "plugin.zig", "MLX_SERVE_REF" });
     b.dependOnDirectoryContents(b.path("src"));
     while (try walk.next(io)) |entry| {
         const name = b.fmt("src/{s}", .{entry.path});

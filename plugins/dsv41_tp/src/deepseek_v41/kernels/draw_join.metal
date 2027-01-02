@@ -1,6 +1,6 @@
 // Read both packets once after the link. Propagate both ids, and build
 // Store.picked directly in host order (N greedy rows then M sampled rows).
-const uint i = thread_index_in_threadgroup;
+const uint i = thread_position_in_grid.x;
 const uint n = cfg[0], m = cfg[1], width = cfg[2], k = cfg[3];
 const uint stride = 3 * n + 4 * m;
 if (i < n) {

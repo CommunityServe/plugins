@@ -19,7 +19,7 @@ const mlx = @import("mlx_serve").mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const engram = @import("engram.zig");
 const late_array = @import("late_array.zig");
-const clock = @import("clock.zig");
+const round_gaps = @import("round_gaps.zig");
 const host_watch = @import("host_watch.zig");
 
 const A = mlx.mlx_array;
@@ -230,7 +230,7 @@ pub const Late = struct {
     /// Begins the read for the tokens `ids`, unless someone has.
     fn begin(l: *Late, ids: []const u32) void {
         if (l.state.cmpxchgStrong(.waiting, .starting, .acq_rel, .acquire) != null) return;
-        l.began = clock.now();
+        l.began = round_gaps.now();
         l.pf = l.source.start(&l.source, ids) catch null;
         l.state.store(if (l.pf != null) .given else .failed, .release);
     }
@@ -324,9 +324,9 @@ pub const Late = struct {
 
     /// `planted` before table `ek`'s rows are taken. False: they are not to be read.
     fn plant(l: *const Late, ek: usize) bool {
-        const t0 = clock.now();
+        const t0 = round_gaps.now();
         switch (planted) {
-            .slow => while (clock.now() - t0 < 20 * std.time.ns_per_ms) std.Thread.yield() catch {},
+            .slow => while (round_gaps.now() - t0 < 20 * std.time.ns_per_ms) std.Thread.yield() catch {},
             .host_first => if (is_test and ek > 0) host_watch.until(&l.closed, l.host, std.time.ns_per_s, &hosts),
             .unread => return ek == 0,
             else => {},

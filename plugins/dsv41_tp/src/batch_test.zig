@@ -195,7 +195,7 @@ pub fn Rig(comptime P: type) type {
                 std.debug.print("forward: {s}\n", .{v.why.slice()});
                 return error.Forward;
             }
-            if (mode != .prefill) try testing.expectEqual(2 * self.m.mdl.n_layers * ((slots.len + 31) / 32), Peer.sums);
+            if (mode != .prefill) try testing.expectEqual(2 * self.m.mdl.n_layers * (std.math.divCeil(usize, slots.len, self.m.mdl.batch.stepSlots()) catch unreachable), Peer.sums);
             return self.observe(try self.rowsOf(out.logits, slots.len));
         }
 

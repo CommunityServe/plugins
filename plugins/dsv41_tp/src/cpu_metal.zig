@@ -10,6 +10,8 @@ const gpa = std.heap.c_allocator;
 
 pub var strangers: usize = 0;
 pub var launches: usize = 0;
+/// Launches of `combineProduct`.
+pub var combined: usize = 0;
 pub var last_stranger: []const u8 = "";
 
 /// Activations leave as bf16, each off by a share up to `size` before it is rounded, as another launch class's sums leave them. The same numbers get
@@ -623,6 +625,21 @@ fn moeCombine(l: *Launch) !void {
     };
 }
 
+/// The shared expert's product rounded once, then `moeCombine` of it.
+fn combineProduct(l: *Launch) !void {
+    combined += 1;
+    const n = l.dim(1, 0);
+    products(try l.read(0), try l.read(1), l.dim(1, 1), l.out[0]);
+    const dn = try l.read(2);
+    const inv = try l.read(3);
+    const k = l.arg("TOPK");
+    for (l.out[0], 0..) |*o, i| {
+        var v = l.cast(o.*);
+        for (inv[i / n * k ..][0..k]) |p| v += dn[@as(usize, @intFromFloat(p)) * n + i % n];
+        o.* = l.cast(v);
+    }
+}
+
 fn engram(l: *Launch) !void {
     const x = try l.read(0);
     const kv = try l.read(1);
@@ -826,6 +843,7 @@ const known = [_]struct { []const u8, *const fn (*Launch) anyerror!void }{
     .{ "dsv41tp_moe_csort", &routeSort },
     .{ "dsv41tp_moe_act", &moeAct },
     .{ "dsv41tp_moe_combine", &moeCombine },
+    .{ "dsv41tp_combine_epi_gemm", &combineProduct },
     .{ "dsv41tp_engram", &engram },
     .{ "dsv41tp_attn_decode", &attention },
     .{ "dsv41tp_attn_split", &attention },

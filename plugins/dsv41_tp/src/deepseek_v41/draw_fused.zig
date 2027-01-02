@@ -22,6 +22,8 @@ const select = math ++ @embedFile("kernels/draw_select.metal");
 // form from two requests on, and loses for one. Count all greedy lanes,
 // including mixed groups.
 const shared_from = 2;
+/// Lanes of the join a threadgroup takes: every greedy and drawn one of 32 requests.
+const join_lanes = 64;
 
 fn ci(x: usize) c_int {
     return @intCast(x);
@@ -174,10 +176,14 @@ pub const Kernels = struct {
         }
     }
 
+    /// Blocks drawn here. Only tests read it.
+    pub var chains: u32 = 0;
+
     pub fn chain(k: *const Kernels, sc: *Scope, mdl: *const model.Dsv41Model, c: *const drawn.Chain, logits: A, h: A, first: A, n: usize, width: usize, gather: Gather) !A {
         const s = c.s;
         const m = s.n;
         std.debug.assert(m > 0 and m <= n and n <= round.max_slots and width > 0 and width <= 5);
+        chains +%= 1;
         const hd = &mdl.dspark.?.heads;
         // Give the unused mask the same Metal address space as a real mask.
         const mask = if (c.mask.ctx != null) c.mask else try sc.keep(mlx.mlx_array_new_data(&@as([8]bool, @splat(false)), &.{8}, 1, .bool_));
@@ -223,7 +229,7 @@ pub const Kernels = struct {
             const both = try sc.keep(try gather(packet));
             const joined = try launch(sc, k.join, &.{ both, c.temp, coins, history, cfg }, 2, .{
                 .{ &.{ci(n + m)}, .int32 }, .{ &.{ci((2 * n + 3 * m) * width)}, .float32 },
-            }, 1, 64, 0);
+            }, (n + m + join_lanes - 1) / join_lanes, join_lanes, 0);
             prev = joined[0];
             history = joined[1];
         }
@@ -440,9 +446,11 @@ test "dsv41_tp drawn fused: one request and groups draw the graph's words from i
     var stops: [vocab / 3]u32 = undefined;
     for (&stops, 0..) |*x, i| x.* = @intCast(vocab + 3 * i + 2);
     const every = vocab / 24 | 1;
-    // One request runs the tiled form, all others the shared one.
-    for ([_][3]usize{ .{ 1, 1, 5 }, .{ 2, 1, 5 }, .{ 3, 2, 5 }, .{ 4, 4, 5 }, .{ 9, 7, 3 }, .{ 32, 32, 5 } }) |shape| for ([_]Gather{ duplicate, uneven(1, 0.5), uneven(0.5, 1) }) |gather| {
+    // One request runs the tiled form, all others the shared one. From 86 requests on the greedy triples take more than one group of the pick, also where
+    // fewer draw.
+    for ([_][3]usize{ .{ 1, 1, 5 }, .{ 2, 1, 5 }, .{ 3, 2, 5 }, .{ 4, 4, 5 }, .{ 9, 7, 3 }, .{ 32, 32, 5 }, .{ 33, 32, 5 }, .{ 48, 7, 5 }, .{ 64, 64, 5 }, .{ 86, 1, 2 }, .{ round.max_slots, 2, 2 }, .{ round.max_slots, round.max_slots, 2 } }) |shape| for ([_]Gather{ duplicate, uneven(1, 0.5), uneven(0.5, 1) }, [_][]const u8{ "alike", "1 : 0.5", "0.5 : 1" }) |gather, ranks| {
         const n, const m, const width = shape;
+        errdefer std.debug.print("drawn fused: red at n={d} requests, m={d} drawn, width={d}, ranks {s}; greedy index i is request i/{d}, drawn index i is lane i/{d}\n", .{ n, m, width, ranks, 2 * width, 3 * width });
         var inner = Scope.init(t.allocator, s);
         defer inner.deinit();
         const rows = ci(n * width);
@@ -461,7 +469,9 @@ test "dsv41_tp drawn fused: one request and groups draw the graph's words from i
         for (q[0..width], store.mass[0..width]) |*x, y| x.* = try inner.sub(y, try inner.f(0));
         try model.evalAll(q[0..width]);
         mdl.batch.draw_fused = kernels;
+        const before = Kernels.chains;
         const got = try pick(&inner, &mdl, lg, h, first, gather, null, &plan);
+        try t.expectEqual(before + 1, Kernels.chains);
         try model.evalAll(&.{ ref, got });
         const all = 2 * n * width + 3 * m * width;
         const a = mlx.mlx_array_data_float32(ref).?[0..all];

@@ -480,18 +480,10 @@ fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
 /// The sorted gather of `x`'s rows, one an `idx`; null where the kernel does not serve it. `pre_tiles`: an expert-run
 /// pass of `idx`, read where it was made at the chosen plan's tile height.
 pub fn sortedGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedBands(x, w, sc, bi, idx, pre_tiles, bits, group, mx, s, 1);
-}
-
-/// With two bands each expert occupies two consecutive indices, only
-/// one of which is used by this launch. Keep the original plan, tile
-/// height and canary. The actual column count still sets grid and stride.
-pub fn sortedBands(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream, comptime bands: c_int) !?mlx.mlx_array {
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    if (bands == 2 and (@rem(ws[0], 2) != 0 or @rem(ws[1], 64) != 0)) return null;
-    const p = promptPlan(xs[0], @divExact(ws[0], bands), xs[2], ws[1] * bands, false, mx and group == 32 and bits == 4);
+    const p = promptPlan(xs[0], ws[0], xs[2], ws[1], false, mx and group == 32 and bits == 4);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles: ?Tiles = if (pre_tiles) |t| if (t.bm == p.bm) t else null else null;

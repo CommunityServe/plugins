@@ -17,7 +17,10 @@ const gpa = std.heap.c_allocator;
 const V = 15;
 const H = 8;
 const R = 8; // a rank's rows of the head; the last rank has 7 and a padded one
-const writers = 24;
+/// As many write in the usual group and in a wide one.
+const usual = 24;
+const round = @import("deepseek_v41/round.zig");
+const wide = round.max_slots;
 const Part = struct { rows: usize, rounds: usize };
 /// Rounds without and with a mask, at a wide and a narrow row limit: 1,500 in all. What a fault adds to the count grows with the rounds of one
 /// law, so most of them are of one kind. That is enough for each fault that was planted in the draws: one random number used twice, a
@@ -25,6 +28,13 @@ const Part = struct { rows: usize, rounds: usize };
 const parts = [2][2]Part{
     .{ .{ .rows = 384, .rounds = 1000 }, .{ .rows = 64, .rounds = 125 } },
     .{ .{ .rows = 384, .rounds = 250 }, .{ .rows = 64, .rounds = 125 } },
+};
+
+const most_rows = @import("deepseek_v41/decode/moe_nax.zig").max_rows;
+/// A wide group draws as many words in fewer rounds, and its rows fit no narrower limit.
+const wide_parts = [2][1]Part{
+    .{.{ .rows = most_rows, .rounds = 1000 * usual / wide }},
+    .{.{ .rows = most_rows, .rounds = 500 * usual / wide }},
 };
 
 const Live = struct {
@@ -97,7 +107,7 @@ const Counts = struct {
 
 const Req = struct { slot: u32, kind: usize, pos: u32, token: u32, prev: ?u32, rng: std.Random.DefaultPrng };
 
-fn Program(comptime P: type) type {
+fn Program(comptime P: type, comptime writers: usize) type {
     return struct {
         const Self = @This();
         models: *[2]P.Model,
@@ -111,6 +121,8 @@ fn Program(comptime P: type) type {
         failed: [2]?anyerror = @splat(null),
         drafts: [2]u64 = @splat(0),
         kept: [2]u64 = @splat(0),
+        /// Rounds with as many rows as one may have, drawn drafts among them.
+        full: [2]usize = @splat(0),
         solo: bool = false,
         starts: [2][6]usize = @splat(@splat(0)),
 
@@ -154,7 +166,7 @@ fn Program(comptime P: type) type {
         fn run(p: *Self, r: usize) !void {
             const m = &p.models[r];
             const nd = P.table.spec.?.native_drafter.?;
-            m.mdl.batch.group_slots = 32;
+            m.mdl.batch.group_slots = @max(32, writers);
             m.mdl.batch.round_rows = p.rows;
             const mask: A = if (p.blocked) |b| mlx.mlx_array_new_data(b, &.{V}, 1, .bool_) else .{ .ctx = null };
             defer if (mask.ctx != null) {
@@ -205,6 +217,8 @@ fn Program(comptime P: type) type {
                     if (!again) next_slot += 1;
                     try open(m, q);
                 };
+                // By the rule's chances no round of this drafter is full. In three rounds of four every draft is sure, whatever was drawn.
+                if (writers > usual and rand.uintLessThan(u32, 4) != 0) for (&reqs) |*q| @import("wide_test.zig").sure(m.slots.get(q.slot).?);
                 var order: [writers]usize = undefined;
                 for (&order, 0..) |*o, i| o.* = i;
                 rand.shuffle(usize, &order);
@@ -250,6 +264,14 @@ fn Program(comptime P: type) type {
                     std.debug.print("rank {d}: {s}\n", .{ r, v.why.slice() });
                     return error.RoundFailed;
                 }
+                var rows: usize = 0;
+                var drawn_rows: usize = 0;
+                for (outs[0..n], m.open[0..n]) |*o, *open_round| {
+                    rows += o.round.rows;
+                    if (open_round.drawing) drawn_rows += o.round.rows - 1;
+                }
+                if (rows > p.rows) return error.RoundTooWide;
+                p.full[r] += @intFromBool(rows == p.rows and drawn_rows > n / 2);
                 for (outs[0..n], order[0..n], 0..) |*o, i, j| {
                     const q = &reqs[i];
                     if (p.solo and m.ahead.sent) {
@@ -320,7 +342,11 @@ fn Program(comptime P: type) type {
     };
 }
 
-pub fn replies(comptime P: type, comptime solo: bool) !void {
+pub const Group = enum { solo, usual, wide };
+
+pub fn replies(comptime P: type, comptime group: Group) !void {
+    const solo = group == .solo;
+    const writers = if (group == .wide) wide else usual;
     var rng: std.Random.DefaultPrng = .init(99);
     const rand = rng.random();
     var embed: [V][H]f32 = undefined;
@@ -387,7 +413,7 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
     defer drawn.set(true);
 
     var blocked: [V]bool = @splat(false);
-    for (parts, [_]bool{ false, true }) |limits, masked| {
+    for (if (group == .wide) wide_parts else parts, [_]bool{ false, true }) |limits, masked| {
         for ([_]usize{ 2, 9 }) |id| blocked[id] = masked;
         const counts = try gpa.create(Counts);
         defer gpa.destroy(counts);
@@ -401,7 +427,7 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
                 gap.set(.{ .freed = gpu });
                 // The two runs share a seed. Count each word only once.
                 counts.* = .{};
-                var p: Program(P) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = 384, .rounds = if (gpu) 3072 else 768, .seed = 456 + @as(u64, @intFromBool(masked)), .counts = counts, .logits = &logits, .solo = true };
+                var p: Program(P, writers) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = 384, .rounds = if (gpu) 3072 else 768, .seed = 456 + @as(u64, @intFromBool(masked)), .counts = counts, .logits = &logits, .solo = true };
                 defer for (&p.trace) |*t| t.deinit(gpa);
                 try p.play();
                 if (!gpu) {
@@ -415,11 +441,15 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
                 }
             }
         } else for (limits) |part| {
-            var p: Program(P) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = part.rows, .rounds = part.rounds, .seed = 31 + part.rows + @intFromBool(masked), .counts = counts, .logits = &logits };
+            var p: Program(P, writers) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = part.rows, .rounds = part.rounds, .seed = 31 + part.rows + @intFromBool(masked), .counts = counts, .logits = &logits };
             defer for (&p.trace) |*t| t.deinit(gpa);
             try p.play();
             // Drafts were drawn, some held and some did not.
             try testing.expect(p.kept[0] > part.rounds and p.drafts[0] > p.kept[0] + part.rounds);
+            if (group == .wide) {
+                std.debug.print("WIDE LAW masked={}: {d} of {d} rounds were full, with drawn drafts\n", .{ masked, p.full[0], part.rounds });
+                try testing.expect(3 * p.full[0] > part.rounds);
+            }
         }
         // How far each kind of request is off, in standard deviations, given one word before and given two.
         var off: [kinds][2]f64 = @splat(@splat(0));

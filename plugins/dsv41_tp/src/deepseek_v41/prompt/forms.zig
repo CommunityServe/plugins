@@ -13,12 +13,13 @@ pub const Form = struct {
     /// the kernels their number gives, so the pass rounds unlike a whole one. Its own query heads and its rows of the shared expert run under the
     /// exchange that brings the other's. Acts in an uncut pass of more than 256 rows, normally excluding the first 16 past a multiple of 256.
     share: bool = false,
-    /// The experts' sum crosses in pieces, and the next layer starts on the first. Acts from 1,024 to 8,192 rows in an uncut pass.
-    pipe: bool = false,
     /// Each Mac sends only the rows the other one owns. Acts up to 8,192 rows where the Macs share the rows.
     scatter: bool = false,
     /// Behind the encoder only the compressor's rows and the replayed ones cross. Acts in an uncut pass whose rows the Macs share.
     ced: bool = false,
+    /// Each Mac's own rows run in two pieces of whole spans. The first piece goes on to the experts while attention's last spans run. Where no round of
+    /// the writers rides in the pass, the experts' sum crosses in the same pieces and the next layer starts on the first. Acts in an uncut shared pass.
+    pieces: bool = false,
 };
 
 pub const Line = struct { from: usize, form: Form };
@@ -33,11 +34,17 @@ pub const Line = struct { from: usize, form: Form };
 /// A line stands only where its form was surely faster at two neighbouring sizes. At 8,000 scatter alone was 3.3 ms (1.8) faster and 14 (11) slower in
 /// another load, so nothing is sure there.
 const shared: Form = .{ .share = true, .scatter = true, .ced = true };
+/// One load of 2 January, one user behind 33,200 kept tokens, against `shared`, ms with their 95 % range: the experts' input in pieces -3.8 (-5.1 to -2.5)
+/// at 2,000 and 2,100, -8.8 (-9.7 to -7.8) at 2,900 to 3,700; the experts' sum on top -1.6 (-2.6 to -0.7) and -7.0 (-8.9 to -5.1). For 28 writers a
+/// prompt of 3,000 rows cost 10.3 (4.0 to 18.1) less with the input in pieces, and the sum in pieces alone made it 7.6 (-0.6 to +14.5) dearer.
+const in_pieces: Form = .{ .share = true, .scatter = true, .ced = true, .pieces = true };
 const table = [_]Line{
     .{ .from = 996, .form = shared },
     // The first Mac has 768 rows and the second few: up to 3 ms slower than whole up to about 1,100 rows (calculated from the sizes around it).
     .{ .from = 1025, .form = .{} },
     .{ .from = 1116, .form = shared },
+    // From here on every piece has more than a span's 256 rows, and no word changes: MLX can add the products of fewer in another order (`RowCut`).
+    .{ .from = 1793, .form = in_pieces },
     // From here on a cut pass's first half has 2,048 rows, as at 4,090, where the cut brought 50.6 ms. Sharing was not timed past 3,500.
     .{ .from = 3840, .form = .{ .cut = true, .scatter = true } },
     // Past the cut's last rows: a longer pass has halves of its own.
@@ -46,6 +53,12 @@ const table = [_]Line{
 
 /// For a test: the two Macs' rows of what ran under an exchange change places.
 pub var swapped: enum { none, heads, act } = .none;
+
+/// For a test: every pass keeps its rows in one piece.
+pub var whole = false;
+
+/// For tests: the layers that took each half of `Form.pieces`, both Macs' together.
+pub var ran: struct { inputs: usize = 0, sums: usize = 0 } = .{};
 
 var forced: ?Form = null;
 var logged = false;
@@ -57,7 +70,9 @@ pub fn force(form: ?Form) void {
 
 /// The form of a pass of `rows` rows. Its halves ask with the pass's rows, not with their own.
 pub fn of(rows: usize) Form {
-    return forced orelse pick(&table, rows);
+    var form = forced orelse pick(&table, rows);
+    if (whole) form.pieces = false;
+    return form;
 }
 
 fn pick(lines: []const Line, rows: usize) Form {
@@ -68,16 +83,20 @@ fn pick(lines: []const Line, rows: usize) Form {
     return form;
 }
 
+pub fn count(comptime half: enum { inputs, sums }) void {
+    if (@import("builtin").is_test) _ = @atomicRmw(usize, &@field(ran, @tagName(half)), .Add, 1, .monotonic);
+}
+
 pub fn note(rows: usize) void {
     const f = of(rows);
     if (logged or std.meta.eql(f, .{})) return;
-    log.info("[dsv41-prompt-forms] a pass of {d} rows: cut {}, share {}, pipe {}, scatter {}, ced {}\n", .{ rows, f.cut, f.share, f.pipe, f.scatter, f.ced });
+    log.info("[dsv41-prompt-forms] a pass of {d} rows: cut {}, share {}, scatter {}, ced {}, pieces {}\n", .{ rows, f.cut, f.share, f.scatter, f.ced, f.pieces });
     logged = true;
 }
 
 test "dsv41_tp prompt forms: a line holds up to the next one, with plain rows before the first" {
     const t = std.testing;
-    const lines = [_]Line{ .{ .from = 1024, .form = .{ .pipe = true } }, .{ .from = 2048, .form = .{ .cut = true, .scatter = true } }, .{ .from = 6417, .form = .{} } };
+    const lines = [_]Line{ .{ .from = 1024, .form = .{ .share = true } }, .{ .from = 2048, .form = .{ .cut = true, .scatter = true } }, .{ .from = 6417, .form = .{} } };
     for ([_]usize{ 1, 1023, 1024, 2047, 2048, 6416, 6417, 32768 }, [_]Form{ .{}, .{}, lines[0].form, lines[0].form, lines[1].form, lines[1].form, .{}, .{} }) |rows, want| {
         try t.expectEqual(want, pick(&lines, rows));
     }
@@ -90,18 +109,20 @@ test "dsv41_tp prompt forms: each size the pair was timed at has the form that w
     // New tokens. The last four are a step of their own; behind a kept chat the pass has the chat's last four rows for them.
     for ([_]struct { Form, []const usize }{
         .{ .{}, &.{ 300, 500, 750, 7000, 8000 } },
-        .{ shared, &.{ 1000, 1300, 1600, 2000, 2500, 3000, 3500 } },
+        .{ shared, &.{ 1000, 1300, 1600 } },
+        .{ in_pieces, &.{ 2000, 2100, 2500, 2900, 3000, 3500, 3700 } },
         .{ cut, &.{ 4090, 4200, 5000, 5600, 6200 } },
     }) |c| for (c[1]) |tokens| for ([_]usize{ 4, 0 }) |less| try t.expectEqual(c[0], of(tokens - less));
     // Where the first Mac's part is more than twice the second's.
     for ([_]usize{ 1025, 1041, 1100, 1115 }) |rows| try t.expectEqual(Form{}, of(rows));
 }
 
-test "dsv41_tp prompt forms: the table's lines ascend, and none asks for what a cut pass cannot do" {
+test "dsv41_tp prompt forms: the table's lines ascend, and none asks for what its pass cannot do" {
     var last: usize = 0;
     for (table) |l| {
         try std.testing.expect(l.from > last);
-        try std.testing.expect(!l.form.cut or !l.form.pipe and !l.form.ced and !l.form.share);
+        try std.testing.expect(!l.form.cut or !l.form.ced and !l.form.share);
+        try std.testing.expect(!l.form.pieces or l.form.share and l.form.scatter);
         last = l.from;
     }
 }

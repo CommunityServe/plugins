@@ -389,6 +389,29 @@ pub fn faults(comptime P: type, comptime pack: anytype, fault: Fault) !void {
     };
 }
 
+/// Both ends, chain after chain for DSV41TP_SOAK_S seconds, an hour at most. Off, and passed, without it.
+pub fn soak(comptime P: type, comptime pack: anytype) !void {
+    const text = std.c.getenv("DSV41TP_SOAK_S") orelse return;
+    const seconds = @min(std.fmt.parseInt(i64, std.mem.span(text), 10) catch return error.BadSoakSeconds, 3600);
+    var r: Rig(P) = undefined;
+    try r.open(pack, .mixed);
+    defer r.close();
+    const start = now();
+    var ran: usize = 0;
+    var wrong: usize = 0;
+    while (now() - start < seconds) : (ran += 1) if (try r.next(.both)) |at| {
+        wrong += 1;
+        if (wrong <= 10) tell(at);
+    };
+    std.debug.print("SOAK {d} s: {d} sums rung and waited for inside the kernels, {d} chains of {d} wrong\n", .{ now() - start, ran * 2 * hops, wrong, ran });
+    if (wrong > 0) return error.OtherWords;
+    if (ran == 0) return error.NothingRan;
+}
+
+fn now() i64 {
+    return @divTrunc(nanos(), std.time.ns_per_s);
+}
+
 fn nanos() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);

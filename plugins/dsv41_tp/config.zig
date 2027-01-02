@@ -72,6 +72,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.has_vision = c.dsv41_vision;
     out.shell.model_type = abi.Str.of(model_type);
     out.caps.slot_state = true;
+    out.caps.lora = true;
     out.caps.batches_decode = true;
     out.caps.tensor_batched = true;
     out.caps.batch_pads_kv = false; // each request keeps a state of its own, so a step pads none of them
@@ -134,7 +135,7 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     // The engine's drafters and grouped prompts are refused or skipped by the host where these are off.
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
     try testing.expect(!drafts(&p));
-    try testing.expect(c.prefix_cache and !c.glp and !c.lora and !c.images and !c.batches_prefill);
+    try testing.expect(c.prefix_cache and !c.glp and c.lora and !c.images and !c.batches_prefill);
     // The host refuses a layered profile from a plugin that does not say it reads one.
     try testing.expectEqual(host_ablation, c.ablation);
     if (@hasField(abi.Caps, "ablation_layers")) try testing.expectEqual(host_ablation, c.ablation_layers);

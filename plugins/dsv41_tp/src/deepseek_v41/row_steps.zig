@@ -82,6 +82,17 @@ pub const Price = struct {
         return p.spread(x)[1] <= sure and p.ms(slots, @min(a, b)) > 0;
     }
 
+    /// What one row more costs, its share of the steps included.
+    pub fn row(p: *const Price) f64 {
+        return (@max(0, p.at[2]) + @max(0, p.at[3])) / tile;
+    }
+
+    /// Whether the rounds so far tell what a step of rows costs, and to a twentieth what so many requests take at `rows` rows.
+    pub fn tells(p: *const Price, slots: usize, rows: usize) bool {
+        const off = p.ms(slots, rows) / 20;
+        return p.knows(slots, rows + tile, rows) and p.spread(place(slots, rows))[1] <= off * off;
+    }
+
     pub fn learn(p: *Price, slots: usize, rows: usize, took: f64) void {
         p.seen +|= 1;
         if (p.seen <= first) {
@@ -121,6 +132,70 @@ pub const Price = struct {
         const l = p.last orelse return;
         p.last = null;
         if (word != 0 and other != 0) p.learn(l.slots, l.rows, @as(f64, @floatFromInt(word)) / 100);
+    }
+};
+
+/// What the choice by steps cut from the rule's drafts of a round or added to them, and how many of those matched: a log line a round with the diag
+/// token `round-gaps`. A draft that was cut is compared with the words that came in its place.
+pub const Look = struct {
+    const Ids = [rounds.MAX_DRAFTS]u32;
+    const most = @import("round.zig").max_slots;
+    /// Of a request: drafts that did not run, from the place `pos` on.
+    const Left = struct { slot: u32 = 0, pos: usize = 0, n: u32 = 0, ids: Ids = undefined };
+    pub const Lane = struct { slot: u32, rule: u32, new: u32, ids: Ids, chance: [rounds.MAX_DRAFTS]f32 };
+    pub const Sum = struct {
+        /// Drafts, what they were expected to match, and what is known to have matched in this round.
+        n: u32 = 0,
+        chance: f32 = 0,
+        hit: u32 = 0,
+    };
+    pub const Line = struct { rule: usize = 0, new: usize = 0, kept: u32 = 0, cut: Sum = .{}, add: Sum = .{}, was_hit: u32 = 0, was_open: u32 = 0 };
+
+    lanes: [most]Lane = undefined,
+    n: usize = 0,
+    left: [most]Left = @splat(.{}),
+
+    /// Request `i` kept `keep` drafts, `next` follows them; its next round starts at `pos`. Returns what is known now.
+    fn close(l: *Look, i: usize, keep: u32, next: u32, pos: usize, line: *Line) void {
+        const a = &l.lanes[i];
+        const lo = @min(a.rule, a.new);
+        const hi = @max(a.rule, a.new);
+        line.rule += 1 + a.rule;
+        line.new += 1 + a.new;
+        line.kept += keep;
+        // The words behind this round's first one, against what the round before left out.
+        const was = &l.left[i];
+        if (was.n > 0 and was.slot == a.slot and was.pos + 1 + keep == pos) {
+            var k: u32 = 0;
+            while (k < was.n and k < keep + 1 and was.ids[k] == (if (k < keep) a.ids[k] else next)) k += 1;
+            line.was_hit += k;
+            if (k == keep + 1) line.was_open += was.n - k;
+        } else line.was_open += was.n;
+        was.* = .{};
+        const to = if (a.new < a.rule) &line.cut else &line.add;
+        to.n += hi - lo;
+        for (a.chance[lo..hi]) |c| to.chance += c;
+        if (a.new == hi) {
+            to.hit += keep -| lo;
+        } else if (keep == lo and a.ids[lo] == next) {
+            to.hit += 1;
+            was.* = .{ .slot = a.slot, .pos = pos, .n = hi - lo - 1 };
+            @memcpy(was.ids[0..was.n], a.ids[lo + 1 .. hi]);
+        }
+    }
+
+    pub fn end(l: *Look, rank: u32, keeps: []const u32, nexts: []const u32, places: []const usize, price: *const Price, ns: i64) Line {
+        var line: Line = .{};
+        for (0..l.n, keeps, nexts, places) |i, keep, next, pos| l.close(i, keep, next, pos, &line);
+        for (l.left[l.n..]) |*was| was.* = .{};
+        kit.log.info("[row-steps] rank={d} slots={d} rule={d} new={d} kept={d} ms={d:.2} cut={d} cut_p={d:.2} cut_hit={d} add={d} add_p={d:.2} add_hit={d} was_hit={d} was_open={d} ms_rule={d:.2} ms_new={d:.2} step={d:.2} row={d:.3} seen={d}\n", .{
+            rank,         l.n,             line.rule,                line.new,                line.kept,       @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms,
+            line.cut.n,   line.cut.chance, line.cut.hit,             line.add.n,              line.add.chance, line.add.hit,
+            line.was_hit, line.was_open,   price.ms(l.n, line.rule), price.ms(l.n, line.new), price.at[3],     price.at[2] / tile,
+            price.seen,
+        });
+        l.n = 0;
+        return line;
     }
 };
 
@@ -251,4 +326,37 @@ test "dsv41_tp row steps: both ranks learn rank 0's clock from the exchange, wha
         for (ranks) |p| try testing.expect(p.seen == 343 and p.last == null);
     }
     try testing.expectApproxEqAbs(8, ranks[1].at[3], 1.5);
+}
+
+test "dsv41_tp row steps: the look counts the cut and the added drafts that matched, also those that never ran" {
+    var ids: [rounds.MAX_DRAFTS]u32 = @splat(0);
+    ids[0..5].* = .{ 11, 12, 13, 14, 15 };
+    const half: [rounds.MAX_DRAFTS]f32 = @splat(0.5);
+    const p: Price = .{};
+    var l: Look = .{};
+    const lanes = [_]Look.Lane{
+        .{ .slot = 7, .rule = 4, .new = 1, .ids = ids, .chance = half },
+        .{ .slot = 9, .rule = 1, .new = 4, .ids = ids, .chance = half },
+        .{ .slot = 3, .rule = 1, .new = 3, .ids = ids, .chance = half },
+        .{ .slot = 4, .rule = 2, .new = 2, .ids = ids, .chance = half },
+    };
+    @memcpy(l.lanes[0..4], &lanes);
+    l.n = 4;
+    // 7 keeps its one and goes on with the first of the three cut; 9 keeps two of the three added, 3 both, 4 has none.
+    const a = l.end(0, &.{ 1, 3, 3, 2 }, &.{ 12, 99, 98, 97 }, &.{ 106, 208, 306, 407 }, &p, 1);
+    try testing.expectEqual(Look.Line{ .rule = 12, .new = 14, .kept = 9, .cut = .{ .n = 3, .chance = 1.5, .hit = 1 }, .add = .{ .n = 5, .chance = 2.5, .hit = 4 } }, a);
+    // The next round of 7 keeps none and goes on with the second: nobody will know about the third. Of its own cut ones nothing matched.
+    @memcpy(l.lanes[0..4], &lanes);
+    l.n = 4;
+    const b = l.end(0, &.{ 0, 0, 0, 0 }, &.{ 13, 1, 1, 1 }, &.{ 107, 209, 307, 408 }, &p, 1);
+    try testing.expectEqual(Look.Line{ .rule = 12, .new = 14, .cut = .{ .n = 3, .chance = 1.5 }, .add = .{ .n = 5, .chance = 2.5 }, .was_hit = 1, .was_open = 1 }, b);
+    // Another request in 7's place is not compared with what 7 left.
+    @memcpy(l.lanes[0..4], &lanes);
+    l.n = 4;
+    _ = l.end(0, &.{ 1, 0, 0, 0 }, &.{ 12, 1, 1, 1 }, &.{ 109, 210, 308, 409 }, &p, 1);
+    @memcpy(l.lanes[0..4], &lanes);
+    l.lanes[0].slot = 8;
+    l.n = 4;
+    const c = l.end(0, &.{ 0, 0, 0, 0 }, &.{ 13, 1, 1, 1 }, &.{ 110, 211, 309, 410 }, &p, 1);
+    try testing.expectEqual(0, c.was_hit);
 }

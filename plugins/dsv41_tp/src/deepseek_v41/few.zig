@@ -6,6 +6,8 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const dkern = @import("decode/decode.zig");
+const trunk = @import("trunk.zig");
+const trial = @import("trial.zig");
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
@@ -20,20 +22,31 @@ fn ci(n: usize) c_int {
 }
 
 // Only tests count the actual launches, independently for each rank.
-const Counts = struct { qkv: usize = 0, qb: usize = 0, oa: usize = 0, ob: usize = 0, mixes: usize = 0 };
-threadlocal var launches: if (builtin.is_test) Counts else void = if (builtin.is_test) .{} else {};
+// `narrow`: those of `qkv` on tiles of 16 columns.
+pub const Counts = struct { qkv: usize = 0, narrow: usize = 0, qb: usize = 0, oa: usize = 0, ob: usize = 0, mixes: usize = 0 };
+pub threadlocal var launches: if (builtin.is_test) Counts else void = if (builtin.is_test) .{} else {};
 
 /// Bare steps of five or more writers use the same path as verify. A lone
 /// writer has its own merge and projection. From 33 the wide path takes over.
 fn eligible(slots: usize, rows: usize) bool {
-    return slots >= 2 and slots <= rows and (slots <= 8 or slots == rows) and (rows >= 6 or (rows == 5 and slots == 5)) and rows < dkern.wide_proj.least;
+    return slots >= 2 and slots <= rows and (slots <= 8 or slots == rows) and (rows >= 6 or five(rows) or (rows == 5 and slots == 5)) and rows < dkern.wide_proj.least;
+}
+
+/// MLX's faster products start at six rows, so a round of five took its one-row ones.
+fn five(rows: usize) bool {
+    return rows == 5 and trunk.small(rows);
+}
+
+/// Q/KV in tiles of 16 columns: twice the threadgroups, the words of the tiles of 32.
+fn columns(rows: usize) bool {
+    return rows >= 17 and trunk.small(rows);
 }
 
 fn split(comptime which: Kind, rows: usize) usize {
     if (which == .oa) return 8;
     // A cold chain of 40 layers (fewnext, 31 December) saved >1 us on
-    // both projections from 17. Q/KV traded places with MLX up to 25.
-    if (rows < (if (which == .qkv) @as(usize, 26) else 17)) return 0;
+    // both projections from 17. Q/KV in tiles of 32 columns traded places with MLX up to 25.
+    if (!five(rows) and rows < (if (which == .qkv and !columns(rows)) @as(usize, 26) else 17)) return 0;
     return if (which == .qb) 2 else 8;
 }
 
@@ -48,9 +61,16 @@ fn product(comptime which: Kind, sc: *Scope, m: *const Model, l: *const Lin, x: 
     if (shape.len != (if (which == .oa) @as(usize, 3) else 2)) return null;
     const rows: usize = @intCast(shape[shape.len - 2]);
     if (!take(which, slots, rows) or m.chunk != null or m.act != .bfloat16) return null;
-    const kernel = if (which == .oa) (m.dec.wo_a_few orelse return null).product else (m.batch.wide_proj orelse return null).codes;
-    const y = try Wide.few(sc, kernel, l, x, split(which, rows), which == .oa) orelse return null;
-    if (builtin.is_test) @field(launches, @tagName(which)) += 1;
+    const narrow = which == .qkv and columns(rows);
+    const kernel = if (which == .oa) (m.dec.wo_a_few orelse return null).product else blk: {
+        const wide = m.batch.wide_proj orelse return null;
+        break :blk if (narrow) wide.codes16 else wide.codes;
+    };
+    const y = try Wide.few(sc, kernel, l, x, split(which, rows), which == .oa, if (narrow) 16 else 32) orelse return null;
+    if (builtin.is_test) {
+        @field(launches, @tagName(which)) += 1;
+        launches.narrow += @intFromBool(narrow);
+    }
     return y;
 }
 
@@ -83,11 +103,13 @@ pub fn output(sc: *Scope, m: *const Model, li: usize, heads: A, slots: usize, ro
     return try product(.ob, sc, m, &ly.wo_b, oa, slots) orelse try ly.wo_b.apply(sc, oa);
 }
 
-/// Only the agreed Flash shape can start the next norm across a sum.
-/// A nonzero choice uses two stream rows per group.
+/// The mix outputs a threadgroup of a small round's stream mix takes, beside `mixRows` stream rows; 0: the round keeps the
+/// other form. Only the agreed Flash shape can start the next norm across a sum.
 pub fn mixCols(slots: usize, rows: usize, agreed: bool, hosted: bool) usize {
     if (!agreed or hosted or !eligible(slots, rows)) return 0;
     return switch (rows) {
+        5...9 => if (trunk.small(rows)) 2 else 0,
+        10, 15 => if (trunk.small(rows)) 3 else 0,
         11, 12 => 2,
         13, 14, 17...20, 26 => 3,
         16, 21...25 => 4,
@@ -95,9 +117,16 @@ pub fn mixCols(slots: usize, rows: usize, agreed: bool, hosted: bool) usize {
     };
 }
 
+fn mixRows(rows: usize) usize {
+    return switch (rows) {
+        7...10, 15 => 3,
+        else => 2,
+    };
+}
+
 pub fn mix(sc: *Scope, m: *const Model, x: A, hc: *const dsv41.Hc, eps: A, cols: usize) !dsv41.Split {
     if (cols == 0) return dsv41.hcMixSplitWide(sc, m, x, hc, eps);
-    const z = try dsv41.hcMixTiles(sc, m, x, hc, eps, 2, cols);
+    const z = try dsv41.hcMixTiles(sc, m, x, hc, eps, mixRows(@intCast(mlx.getShape(x)[0])), cols);
     const sp = try dsv41.hcSplitWide(sc, m, z, eps);
     if (builtin.is_test) launches.mixes += 1;
     return sp;
@@ -105,26 +134,46 @@ pub fn mix(sc: *Scope, m: *const Model, x: A, hc: *const dsv41.Hc, eps: A, cols:
 
 const t = std.testing;
 
-test "dsv41_tp few: the widths by requests and rows" {
-    launches = .{};
-    for ([_]usize{ 1, 2, 4, 5, 8, 9, 16, 26, 32 }) |slots| {
-        for (1..385) |n| {
-            const group = slots > 1 and slots <= n and (slots <= 8 or slots == n);
-            try t.expectEqual(group and n >= @as(usize, if (slots == 5) 5 else 6) and n <= 32, take(.oa, slots, n));
-            inline for (.{ Kind.qkv, Kind.qb, Kind.ob }) |kind| {
-                try t.expectEqual(group and n >= @as(usize, if (kind == .qkv) 26 else 17) and n <= 32, take(kind, slots, n));
-            }
+fn agree(_: trial.Words) !void {}
+
+fn install(bits: u16) !void {
+    _ = trial.begin("1");
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1010, 0, 1, trial.bit(.base) | bits }, 0, agree);
+}
+
+test "dsv41_tp few: the widths of a small group's round, and of every other launch; a lone writer takes none" {
+    defer _ = trial.begin(null);
+    for ([_]?u16{ null, 0, trial.bit(.table_rows), trial.bit(.dummy) }) |bits| {
+        if (bits) |v| try install(v) else _ = trial.begin(null);
+        launches = .{};
+        for ([_]usize{ 1, 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 26, 32 }) |slots| for (1..385) |n| for ([_]bool{ true, false }) |own| {
+            trial.round(slots);
+            // Not its own trunk: a round inside a prompt, or a launch that the drafter or a prompt makes.
+            const saved = trunk.enter(slots, n, !own);
+            defer trunk.leave(saved);
+            const group = slots > 1 and slots <= n and (slots <= 8 or slots == n) and n <= 32;
+            const small = own and group and slots <= 8;
+            try t.expectEqual(group and n >= @as(usize, if (small or slots == 5) 5 else 6), take(.oa, slots, n));
+            inline for (.{ Kind.qb, Kind.ob }) |kind| try t.expectEqual(group and (n >= 17 or (small and n == 5)), take(kind, slots, n));
+            try t.expectEqual(group and (n >= 26 or (small and (n == 5 or n >= 17))), take(.qkv, slots, n));
+            try t.expectEqual(small and n >= 17, columns(n));
             try t.expectEqual(0, mixCols(slots, n, false, false));
             try t.expectEqual(0, mixCols(slots, n, true, true));
+            // Independent tables from five rows on: the outputs a small group's round takes side by side, and the rows beside them.
+            const widths = [_]usize{ 2, 2, 2, 2, 2, 3, 2, 2, 3, 3, 3, 4, 3, 3, 3, 3, 4, 4, 4, 4, 4, 3 };
+            const tall = [_]usize{ 2, 2, 3, 3, 3, 3, 2, 2, 2, 2, 3 };
+            const since = if (small) n >= 5 else n >= 11 and n != 15;
+            const expected = if (group and since and n <= 26) widths[n - 5] else 0;
             const cols = mixCols(slots, n, true, false);
-            // Independent table indexed from eleven, including the gap at fifteen.
-            const widths = [_]usize{ 2, 2, 3, 3, 0, 4, 3, 3, 3, 3, 4, 4, 4, 4, 4, 3 };
-            const expected = if (group and n >= 11 and n <= 26) widths[n - 11] else 0;
             try t.expectEqual(expected, cols);
-            if (cols != 0) try t.expect(24 % cols == 0);
-        }
+            if (cols != 0) {
+                try t.expect(24 % cols == 0);
+                try t.expectEqual(if (n <= 15) tall[n - 5] else 2, mixRows(n));
+            }
+        };
         // A shape check by itself must leave every count at zero.
         try t.expectEqual(Counts{}, launches);
+        try t.expectEqual(0, trial.observed.took);
     }
 }
 
@@ -136,7 +185,7 @@ fn flat(sc: *Scope, y: A) !A {
 
 /// On Linux, exercise the actual dispatch and argument preparation. Recover the
 /// original codes from the packed tiles and use MLX to stand in for Metal.
-fn emulate(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !A {
+pub fn emulate(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !A {
     try t.expectEqualStrings("wide product", text);
     try t.expectEqual(3, ins.len);
     try t.expectEqual(.float16, mlx.mlx_array_dtype(ins[0]));
@@ -159,9 +208,47 @@ fn emulate(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_d
     return sc.out(out);
 }
 
+/// The largest relative RMS distance of a row of `y` `[rows, groups * n]` from `x` over the dense f32 `w`, summed in f64.
+fn error64(sc: *Scope, x: A, w: A, y: A, rows: usize) !f64 {
+    const fx = try sc.astype(x, .float32);
+    const fy = try sc.astype(y, .float32);
+    try dsv41.evalAll(&.{ fx, w, fy });
+    const ws = mlx.getShape(w);
+    const k: usize = @intCast(ws[ws.len - 1]);
+    const n: usize = @intCast(ws[ws.len - 2]);
+    const groups = mlx.mlx_array_size(w) / (n * k);
+    const a = mlx.mlx_array_data_float32(fx).?[0 .. groups * rows * k];
+    const b = mlx.mlx_array_data_float32(w).?[0 .. groups * n * k];
+    const got = mlx.mlx_array_data_float32(fy).?[0 .. rows * groups * n];
+    const V = @Vector(8, f64);
+    var worst: f64 = 0;
+    for (0..rows) |r| {
+        var off: f64 = 0;
+        var all: f64 = 0;
+        for (0..groups) |g| for (0..n) |c| {
+            const row = a[(g * rows + r) * k ..][0..k];
+            const col = b[(g * n + c) * k ..][0..k];
+            var sum: V = @splat(0);
+            var i: usize = 0;
+            while (i < k) : (i += 8) sum += @as(V, @floatCast(@as(@Vector(8, f32), row[i..][0..8].*))) * @as(V, @floatCast(@as(@Vector(8, f32), col[i..][0..8].*)));
+            const exact = @reduce(.Add, sum);
+            const d = exact - got[(r * groups + g) * n + c];
+            off += d * d;
+            all += exact * exact;
+        };
+        worst = @max(worst, @sqrt(off / all));
+    }
+    return worst;
+}
+
 fn checkProduct(comptime which: Kind, m: *Model) !void {
     const groups = if (which == .oa) 2 else 1;
-    const k = if (which == .qb) 256 else 1024;
+    // The release's K.
+    const k = switch (which) {
+        .qkv => 5120,
+        .qb => 1280,
+        .oa, .ob => 4096,
+    };
     const n = 64;
     var bank = Scope.init(t.allocator, m.s);
     defer bank.deinit();
@@ -169,25 +256,33 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
     if (which == .oa) l.blocks = try dkern.wo_a.codeBlocks(&bank, l.w);
     const dense = try l.dense(&bank, .float32);
     const wt = if (groups > 1) try bank.transpose(dense, &.{ 0, 2, 1 }) else try bank.t2(dense);
-    const first = switch (which) {
-        .oa => 6,
-        .qkv => 26,
-        .qb, .ob => 17,
-    };
-    for ([_]usize{ first - 1, first, 4, 8, 9, 20, 26, 27, 32, 33 }) |r| {
+    for (4..34) |r| {
         var sc = Scope.init(t.allocator, m.s);
         defer sc.deinit();
+        errdefer std.debug.print("few: {t} at {d} rows\n", .{ which, r });
         const x = try dkern.wide_proj.inputs(&sc, groups, r, k);
         const ref = try flat(&sc, try sc.matmul(try sc.astype(x, .float32), wt));
         const plain = try flat(&sc, try l.apply(&sc, x));
         const normal = try dkern.moe_nax.compare(&sc, ref, plain, r, groups * n);
         try t.expect(normal.worst < 0.01 and normal.control > 0.5);
-        for ([_]usize{ 1, 2, 4, 8, r }) |writers| {
+        // Where a small group's round left MLX's product, or the wider tile: the error of what it took before.
+        const changed = r == 5 or (which == .qkv and r >= 17 and r <= 32);
+        const before = if (changed) try error64(&sc, x, dense, plain, r) else 0;
+        for ([_]usize{ 1, 2, 4, 8, r }, 0..) |writers, i| {
             launches = .{};
+            const saved = trunk.enter(writers, r, false);
+            defer trunk.leave(saved);
             const got = try product(which, &sc, m, &l, x, writers);
-            const ran = (r >= first or (which == .oa and writers == 5 and r == 5)) and r <= 32 and writers >= 2 and writers <= r;
+            const small = writers >= 2 and writers <= 8 and writers <= r;
+            const from: usize = switch (which) {
+                .oa => 6,
+                .qkv => if (small) 17 else 26,
+                .qb, .ob => 17,
+            };
+            const ran = (r >= from or (r == 5 and small)) and r <= 32 and writers >= 2 and writers <= r;
+            const narrow = which == .qkv and small and r >= 17 and r <= 32;
             try t.expectEqual(ran, got != null);
-            var counts: Counts = .{};
+            var counts: Counts = .{ .narrow = @intFromBool(narrow) };
             @field(counts, @tagName(which)) = @intFromBool(ran);
             try t.expectEqual(counts, launches);
             const y = got orelse continue;
@@ -196,6 +291,23 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
             // control compares every result against the neighboring reference row.
             try t.expect(err.worst < 0.01 and err.control > 0.5);
             try t.expect((try dkern.moe_nax.compare(&sc, plain, y, r, groups * n)).worst < 0.01);
+            if (changed and i == 1) {
+                const now = try error64(&sc, x, dense, y, r);
+                errdefer std.debug.print("few: {t} at {d} rows is {d} from the sums in f64, its old form {d}\n", .{ which, r, now, before });
+                try t.expect(now > 0 and now < 0.0025 and now <= 1.05 * before);
+            }
+            if (narrow) {
+                const wide = (try Wide.few(&sc, m.batch.wide_proj.?.codes, &l, x, 8, false, 32)).?;
+                try @import("../lone_test.zig").expectSame(&.{wide}, &.{y});
+                try @import("../lone_test.zig").expectOther(&.{wide}, &.{try Wide.few(&sc, m.batch.wide_proj.?.codes, &l, try sc.add(x, x), 8, false, 32) orelse return error.Declined});
+            }
+            // The same launch for a prompt's guests.
+            const guest = trunk.enter(writers, r, true);
+            defer trunk.leave(guest);
+            launches = .{};
+            _ = try product(which, &sc, m, &l, x, writers);
+            try t.expectEqual(0, launches.narrow);
+            if (r == 5 and writers != 5) try t.expectEqual(Counts{}, launches);
         }
     }
     if (which == .oa) {
@@ -208,6 +320,8 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
 }
 
 test "dsv41_tp few: grouped and plain products at both boundaries, counts and F32 reference with shifted row control" {
+    _ = trial.begin(null);
+    defer _ = trial.begin(null);
     const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and kit.mlx_device.naxAvailable();
     const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -244,15 +358,18 @@ fn checkGrouped(m: *Model) !void {
     const blocks = ly.wo_a.blocks;
     const wide = m.batch.wide_proj;
     var chunk: @import("prompt/ride_rounds.zig").Chunk = undefined;
-    for ([_]usize{ 5, 6, 16, 17, 25, 26, 32 }) |r| {
+    for ([_]usize{ 5, 5, 6, 16, 17, 25, 26, 32 }, 0..) |r, at| {
         var sc = Scope.init(t.allocator, m.s);
         defer sc.deinit();
-        const slots = if (r == 5) r else @min(r, 8);
+        const slots = if (at == 0) 2 else @min(r, 8);
         const x = try dkern.wide_proj.inputs(&sc, 1, r, 1024);
         const heads = try dkern.wide_proj.inputs(&sc, 1, r, 2048);
         const p = try dsv41.qkvRows(&sc, m, ly, x);
         const y = try dsv41.attnOutRoped(&sc, m, ly, heads);
         // With and without each optional handle, as well as a hosted round.
+        // An unrelated trial may change from block to block at the same width.
+        _ = trial.begin("1");
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 1, trial.bit(.base) | trial.bit(.table_rows) }, 0, agree);
         for ([_]bool{ true, false, true, false, true }, [_]bool{ false, true, true, false, true }, 0..) |has_blocks, has_wide, i| {
             const hosted = i == 4;
             ly.wo_a.blocks = if (has_blocks) blocks else .{ .ctx = null };
@@ -263,17 +380,22 @@ fn checkGrouped(m: *Model) !void {
                 m.batch.wide_proj = wide;
                 m.chunk = null;
             }
+            trial.round(slots);
+            const saved = trunk.enter(slots, r, hosted);
+            defer trunk.leave(saved);
             launches = .{};
             const q = try queries(&sc, m, 0, x, slots);
             const a = try output(&sc, m, 0, heads, slots, r);
-            const second = has_wide and r >= 17 and !hosted;
+            const second = has_wide and (r == 5 or r >= 17) and !hosted;
             const first = has_blocks and !hosted;
             try t.expectEqual(Counts{
                 .oa = @intFromBool(first),
                 .ob = @intFromBool(second),
-                .qkv = @intFromBool(second and r >= 26),
+                .qkv = @intFromBool(second),
+                .narrow = @intFromBool(second and r >= 17),
                 .qb = @intFromBool(second),
             }, launches);
+            try t.expectEqual(0, trial.observed.took);
             try t.expectEqual(second, q != null);
             try t.expectEqual(first or second, a != null);
             if (q) |got| {
@@ -292,7 +414,7 @@ fn close(sc: *Scope, a: A, b: A, rows: usize) !void {
     try t.expect(err.worst < 0.015 and err.control > 0.5);
 }
 
-test "dsv41_tp few: two-row mixes, full F32 splits, controls and wrong scale" {
+test "dsv41_tp few: mixes in tiles, full F32 splits, controls and wrong scale" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
     const words = @import("../lone_test.zig");
     const s = mlx.gpuStream();
@@ -322,6 +444,8 @@ test "dsv41_tp few: two-row mixes, full F32 splits, controls and wrong scale" {
     fault.scale = try bank.mul(hc.scale, try bank.f(-1));
     const all = try dkern.wide_proj.inputs(&bank, 27, 4, 5120);
     const norm = try bank.ones(&.{5120}, .bfloat16);
+    defer _ = trial.begin(null);
+    _ = trial.begin(null);
     for (10..28) |n| {
         var sc = Scope.init(t.allocator, s);
         defer sc.deinit();
@@ -330,11 +454,14 @@ test "dsv41_tp few: two-row mixes, full F32 splits, controls and wrong scale" {
             (try dsv41.hcStage(&sc, &m, x, null, try sc.ones(&.{ ci(n), 4 }, .float32), &hc, norm)).sp
         else
             try dsv41.hcMixSplitWide(&sc, &m, x, &hc, eps);
-        for ([_]usize{ 1, 2, 4, 8 }) |writers| {
+        // A small group's round, a lone writer, and as many writers as rows, which keep the two-row tiles from nine on.
+        for ([_]usize{ 1, 2, 4, 8, n }) |writers| {
             launches = .{};
+            const saved = trunk.enter(writers, n, false);
+            defer trunk.leave(saved);
             const cols = mixCols(writers, n, true, false);
             const got = try mix(&sc, &m, x, &hc, eps, cols);
-            const ran = writers > 1 and ((n >= 11 and n <= 14) or (n >= 16 and n <= 26));
+            const ran = writers > 1 and writers <= n and n <= 26 and (writers <= 8 or (n >= 11 and n != 15));
             try t.expectEqual(Counts{ .mixes = @intFromBool(ran) }, launches);
             try words.expectSame(&.{ ref.pre, ref.post, ref.comb }, &.{ got.pre, got.post, got.comb });
             if (ran and writers == 2) {

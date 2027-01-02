@@ -3,7 +3,8 @@ const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgrou
 const uint lane = thread_index_in_simdgroup, r = threadgroup_position_in_grid.x;
 constexpr uint blocks = (V + 255) / 256;
 const uint n = cfg[0], k = cfg[3], width = cfg[2];
-if (!r && tid < 3 * n) packet[tid] = triple[tid];
+// The greedy triples of over 85 requests are more words than one group has threads: each of the M groups copies every M-th run of 256.
+for (uint i = r * 256 + tid; i < 3 * n; i += uint(cfg[1]) * 256) packet[i] = triple[i];
 threadgroup float totals[8];
 threadgroup DrawPick picked;
 const uint p = r * (blocks + 1);

@@ -14,6 +14,7 @@ const Rig = @import("batch_test.zig").Rig;
 const draft_test = @import("draft_test.zig");
 const pair_test = @import("pair_test.zig");
 const batch = @import("deepseek_v41/batch.zig");
+const most_slots = @import("deepseek_v41/round.zig").max_slots;
 const testing = std.testing;
 
 /// What a run leaves: each step's logits, and each user's state behind it.
@@ -103,7 +104,10 @@ fn follow(comptime P: type, rig: *Rig(P), on: bool, c: Case) !Run {
     rig.m.ahead.clear();
     group_index.set(on);
     defer group_index.set(true);
-    var users: [32]usize = undefined;
+    const wide = rig.m.mdl.batch.group_slots;
+    rig.m.mdl.batch.group_slots = @max(wide, c.n);
+    defer rig.m.mdl.batch.group_slots = wide;
+    var users: [most_slots]usize = undefined;
     for (users[0..c.n], 0..) |*u, i| u.* = i;
     for (0..c.n) |u| try prefill(rig, c, u);
     defer for (0..c.n + 1) |u| rig.release(slotOf(u));
@@ -121,22 +125,22 @@ fn follow(comptime P: type, rig: *Rig(P), on: bool, c: Case) !Run {
         }
         if (t == 4) std.mem.swap(usize, &users[0], &users[n - 1]);
         out.wide += @intFromBool(n >= group_index.least);
-        var slots: [32]u32 = undefined;
-        var pos: [32]u32 = undefined;
-        var ids: [32][8]u32 = undefined;
+        var slots: [most_slots]u32 = undefined;
+        var pos: [most_slots]u32 = undefined;
+        var ids: [most_slots][8]u32 = undefined;
         for (users[0..n], slots[0..n], pos[0..n], ids[0..n]) |u, *slot, *p, *id| {
             slot.* = slotOf(u);
             p.* = @intCast(rig.m.slots.get(slot.*).?.n);
             for (id, 0..) |*x, i| x.* = token(u + 3, p.* + i);
         }
         if (c.rows == 1) {
-            var first: [32]u32 = undefined;
+            var first: [most_slots]u32 = undefined;
             for (first[0..n], ids[0..n]) |*x, id| x.* = id[0];
             try out.logits.append(a, try rig.call(.batched_rows, slots[0..n], pos[0..n], first[0..n]));
         } else {
-            var fs: [32]abi.Forward = undefined;
-            var outs: [32]abi.ForwardOut = @splat(.{});
-            var keep: [32]u32 = undefined;
+            var fs: [most_slots]abi.Forward = undefined;
+            var outs: [most_slots]abi.ForwardOut = @splat(.{});
+            var keep: [most_slots]u32 = undefined;
             for (fs[0..n], 0..) |*f, i| {
                 // Users bring unlike counts of rows.
                 const drafts = @min(c.rows - 1, 1 + (i + t) % c.rows);
@@ -144,6 +148,13 @@ fn follow(comptime P: type, rig: *Rig(P), on: bool, c: Case) !Run {
                 keep[i] = @intCast((i + 2 * t) % (drafts + 1));
             }
             try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, @intCast(n)).isOk());
+            // The round cuts the drafts to its rows, and keeps none that it did not verify.
+            var rows: usize = 0;
+            for (outs[0..n], keep[0..n]) |o, *k| {
+                rows += o.round.n;
+                k.* = @min(k.*, o.round.n - 1);
+            }
+            try testing.expect(rows <= batch.split_rows);
             for (outs[0..n]) |o| try out.logits.append(a, try rig.rowsOf(o.logits, o.round.n));
             try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, @intCast(n)).isOk());
         }
@@ -189,6 +200,14 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
         .{ .n = 9, .least = 118, .spread = 36 },
         .{ .n = 16, .rows = 6, .least = 118, .spread = 36 },
         .{ .n = 9, .rows = 6, .least = 130, .spread = 24 },
+        // Groups past the usual width, as many rows as a round takes.
+        .{ .n = 33, .rows = 6 },
+        .{ .n = 48, .odd = 1 },
+        .{ .n = 64, .rows = 6, .odd = 140 },
+        .{ .n = 65, .rows = 5 },
+        .{ .n = 96, .rows = 4, .least = 118, .spread = 36 },
+        .{ .n = 128, .rows = 3 },
+        .{ .n = 192, .rows = 2, .odd = 140 },
     };
     defer group_index.setLong(true);
     var layers: u32 = 0;
@@ -235,8 +254,12 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
     const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks };
     const sets = [_][]const round_forms.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
     var bad: usize = 0;
-    // Two, three and four blocks of users, one user without a key, one with more keys than the others.
-    for ([_]Case{ .{ .n = 16, .rows = 6 }, .{ .n = 24, .rows = 5, .odd = 1 }, .{ .n = 32, .rows = 6 }, .{ .n = 9, .rows = 8, .odd = 140 } }) |c| {
+    // Two, three and four blocks of users, one user without a key, one with more keys than the others. Then groups whose merge takes several launches.
+    for ([_]Case{
+        .{ .n = 16, .rows = 6 },  .{ .n = 24, .rows = 5, .odd = 1 }, .{ .n = 32, .rows = 6 }, .{ .n = 9, .rows = 8, .odd = 140 },
+        .{ .n = 33, .rows = 6 },  .{ .n = 48, .rows = 6, .odd = 1 }, .{ .n = 64, .rows = 6 }, .{ .n = 96, .rows = 4, .odd = 140 },
+        .{ .n = 128, .rows = 3 }, .{ .n = 192, .rows = 2 },
+    }) |c| {
         round_forms.set(&.{});
         const want = try follow(P, &rig, true, c);
         for (sets) |these| {

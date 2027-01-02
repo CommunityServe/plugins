@@ -3,11 +3,13 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/attn.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("mlx_serve").mlx;
 const device = @import("mlx_serve").mlx_device;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
+const trunk = @import("../trunk.zig");
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
@@ -253,6 +255,23 @@ pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv4
     return usersPartialsOn(sc, kern, m, q, users, scale, step, null);
 }
 
+/// For tests: the launches that `listGrid` cut.
+pub threadlocal var lists_cut: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
+const ListGrid = struct { splits: c_int, groups: c_int };
+
+/// The cut of a small group's whole launch over 128 window keys and 512 picks, at the row counts where it is faster than
+/// what `splitsFor` and `simdgroupsFor` give. At 12 rows the words stay. Five splits hold 128 keys each: less FP32 to
+/// write and to merge, the sums added in another order.
+fn listGrid(step: usize, rows: usize, heads: c_int, window: usize, picks_count: usize) ?ListGrid {
+    if (!trunk.small(step) or step != rows or heads != 32 or window != 128 or picks_count != 512) return null;
+    return switch (step) {
+        12 => .{ .splits = 8, .groups = 4 },
+        11, 13...15, 24, 32 => .{ .splits = 5, .groups = 8 },
+        else => null,
+    };
+}
+
 /// `usersPartials` with `psg` simdgroups a threadgroup, whatever the step would take.
 fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, step: usize, psg: ?c_int) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS or users[0].reads.len == 0) return null;
@@ -300,7 +319,34 @@ fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.
     }
     inputs[3 * USERS + 1] = meta;
     inputs[3 * USERS + 2] = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    if (psg == null) if (listGrid(step, rows, qs[1], m.cfg.sliding_window, K)) |grid| {
+        if (builtin.is_test) lists_cut += 1;
+        return try launch(sc, kern, &inputs, qs[0], qs[1], grid.splits, @intCast(K), grid.groups);
+    };
     return try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K), psg orelse simdgroupsFor(step, qs[1], S));
+}
+
+test "dsv41_tp small lists: the cut of a small group's own whole launch alone, every split within what it holds" {
+    const t = std.testing;
+    for ([_]usize{ 1, 2, 4, 8, 9, 32 }) |writers| for (1..385) |n| {
+        const saved = trunk.enter(writers, n, false);
+        defer trunk.leave(saved);
+        const grid = listGrid(n, n, 32, 128, 512);
+        try t.expectEqual(writers >= 2 and writers <= 8 and ((n >= 11 and n <= 15) or n == 24 or n == 32), grid != null);
+        if (grid) |g| {
+            try t.expectEqual(@as(c_int, if (n == 12) 8 else 5), g.splits);
+            try t.expectEqual(@as(c_int, if (n == 12) 4 else 8), g.groups);
+            try t.expect(g.splits * BK >= 128 + 512 and g.splits <= MAX_SPLITS);
+        }
+        // A piece of the round, and lists of another length.
+        try t.expectEqual(null, listGrid(n, n - 1, 32, 128, 512));
+        for ([_]usize{ 0, 511 }) |k| try t.expectEqual(null, listGrid(n, n, 32, 128, k));
+        try t.expectEqual(null, listGrid(n, n, 16, 128, 512));
+        try t.expectEqual(null, listGrid(n, n, 32, 129, 512));
+        const guest = trunk.enter(writers, n, true);
+        defer trunk.leave(guest);
+        try t.expectEqual(null, listGrid(n, n, 32, 128, 512));
+    };
 }
 
 test "dsv41_tp grouped attention: four and sixteen simdgroups a threadgroup give the same words" {
